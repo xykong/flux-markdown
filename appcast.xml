@@ -7,6 +7,30 @@
         <language>zh-CN</language>
 
         <item>
+            <title>Version 1.61.923</title>
+            <link>https://github.com/xykong/flux-markdown/releases/tag/v1.61.923</link>
+            <sparkle:version>923</sparkle:version>
+            <sparkle:shortVersionString>1.61.923</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
+            <pubDate>Wed, 02 Dec 2026 07:18:05 +0000</pubDate>
+            <enclosure
+                url="https://github.com/xykong/flux-markdown/releases/download/v1.61.923/FluxMarkdown.dmg"
+                sparkle:edSignature="4AwEEc2trAXmopGqB1ebzScBCtAxaTjaXGPC5AKctLa6CtrX5LUNumsIbvqVUW8Zk8UHwOv6B95ygQ9W+AQyBg=="
+                length="46447113"
+                type="application/octet-stream" />
+            <description><![CDATA[
+                <h2>更新内容</h2>
+<h3>Fixed</h3>
+<ul>
+<li><strong>Local images in the app</strong>: Images referenced by absolute paths inside the Markdown document’s folder now load. For images stored elsewhere, use <strong>Choose Image Folder…</strong> beside a failed image to grant access for the open document. Thanks to <a href="https://github.com/sergiomanr">@sergiomanr</a> for reporting <a href="https://github.com/xykong/flux-markdown/issues/81">#81</a>.</li>
+</ul>
+<p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.61.923">查看完整更新日志</a></p>
+            ]]></description>
+        </item>
+        
+
+
+        <item>
             <title>Version 1.60.918</title>
             <link>https://github.com/xykong/flux-markdown/releases/tag/v1.60.918</link>
             <sparkle:version>918</sparkle:version>
