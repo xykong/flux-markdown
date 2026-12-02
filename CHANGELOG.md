@@ -1,5 +1,6 @@
 ## [Unreleased]
-_无待发布的变更_
+### Fixed
+- **Local images in the app**: Images referenced by absolute paths inside the Markdown document’s folder now load. For images stored elsewhere, use **Choose Image Folder…** beside a failed image to grant access for the open document. Thanks to [@sergiomanr](https://github.com/sergiomanr) for reporting [#81](https://github.com/xykong/flux-markdown/issues/81).
 
 ## [1.60.918] - 2026-11-24
 ### Fixed

@@ -53,7 +53,7 @@ export function installErrorFeedback(root: HTMLElement): () => void {
                 const icon = document.createElement('span'); icon.textContent = '!'; icon.setAttribute('aria-hidden','true');
                 const label = document.createElement('span'); label.textContent = labels[language] || labels.en;
                 trigger.append(icon, document.createTextNode(' '), label);
-                const post = (action: 'record' | 'inspect'): void => {
+                const post = (action: 'record' | 'inspect' | 'recover'): void => {
                     if (generation !== eventGeneration || !root.contains(element)) return;
                     const bridge = window.webkit?.messageHandlers.errorFeedback;
                     if (bridge) bridge.postMessage({action, kind, generation:eventGeneration, id, reason, ...sourceRange});
@@ -64,6 +64,19 @@ export function installErrorFeedback(root: HTMLElement): () => void {
                     }
                 };
                 trigger.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();post('inspect');});
+                if (kind === 'images' && element.dataset.chooseImageFolder === 'true') {
+                    const titles: Record<string, string> = {en:'Choose Image Folder…', zh:'选择图片文件夹…', de:'Bildordner auswählen…', fr:'Choisir le dossier des images…', es:'Elegir carpeta de imágenes…', ar:'اختيار مجلد الصور…'};
+                    const choose = document.createElement('button');
+                    choose.type = 'button';
+                    choose.dataset.feedbackAction = 'recover';
+                    choose.textContent = titles[language] || titles.en;
+                    choose.addEventListener('click', event => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        post('recover');
+                    });
+                    controls.append(choose);
+                }
                 controls.append(trigger);
                 const inline = element.tagName === 'IMG' || element.tagName === 'SPAN';
                 const region = document.createElement(inline ? 'span' : 'div');

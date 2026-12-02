@@ -2,6 +2,32 @@ import XCTest
 
 final class MarkdownImageDataCollectorTests: XCTestCase {
 
+    func testAbsoluteImagesAreLimitedToDocumentAndChosenFolders() throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let noteFolder = root.appendingPathComponent("notes")
+        let chosen = root.appendingPathComponent("assets")
+        let other = root.appendingPathComponent("assets-other")
+        for folder in [noteFolder, chosen, other] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let note = noteFolder.appendingPathComponent("note.md")
+        let inside = noteFolder.appendingPathComponent("one.png")
+        let external = chosen.appendingPathComponent("two images.png")
+        let outside = other.appendingPathComponent("three.png")
+        let extra = chosen.appendingPathComponent("extra.png")
+        for image in [inside, external, outside, extra] { try Data([1]).write(to: image) }
+        let link = chosen.appendingPathComponent("linked.png")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+        let markdown = [inside, external, outside, link].map { "![image](<\($0.path)>)" }.joined(separator: "\n")
+        func images(in folders: [URL]) -> Set<URL> {
+            MarkdownImageDataCollector.referencedLocalImageURLs(from: note, content: markdown, absoluteImageFolders: folders)
+        }
+        XCTAssertEqual(images(in: []), [])
+        XCTAssertEqual(images(in: [noteFolder]), [inside])
+        XCTAssertEqual(images(in: [noteFolder, chosen]), [inside, external])
+    }
+
     func testRepeatedAliasMissingUnreadableAndInvalidImagePartitions() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

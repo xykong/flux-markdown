@@ -85,6 +85,18 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
           return true;
         } finally {window.blockCopyResult=original;}
         """),
+        ("absolute app PNG and folder recovery", """
+        window.setFeedbackGeneration('absolute-images');
+        const base = absoluteImageBase;
+        await window.renderMarkdown(`![ok](<${base}/issue81.png>)\\n\\n![unavailable](<${base}/absent81.png>)`,
+          {context:'app', baseUrl:base, canChooseImageFolder:true});
+        const root = document.getElementById('markdown-preview');
+        const end = Date.now()+5000;
+        while (!root.querySelector('[data-feedback-action="recover"]') && Date.now()<end) await new Promise(r=>setTimeout(r,20));
+        const images=root.querySelectorAll('img');
+        return images.length===2 && images[0].naturalWidth===1 && images[1].naturalWidth===0 &&
+          !!images[1].parentElement.querySelector('[data-feedback-action="recover"]');
+        """),
         ("production image count boundaries", """
         for(const context of ['app','quicklook']) for(const count of [31,32,33]) {
           const markdown=Array.from({length:count},(_,i)=>`![Image ${i+1}](boundary-${i+1}.png)`).join('\\n\\n')+'\\n\\nIMAGE-BOUNDARY-END';
@@ -1232,6 +1244,10 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         }
         let boundaryMarkdown = (1...33).map { "![Image \($0)](boundary-\($0).png)" }.joined(separator: "\n")
         images.allowedFileURLs.formUnion(MarkdownImageDataCollector.referencedLocalImageURLs(from: markdownURL, content: boundaryMarkdown))
+        let absolutePNG = imageDirectory.resolvingSymlinksInPath().appendingPathComponent("issue81.png")
+        try! Data(contentsOf: imageURL).write(to: absolutePNG)
+        images.allowedFileURLs.formUnion(MarkdownImageDataCollector.referencedLocalImageURLs(
+            from: markdownURL, content: "![ok](<\(absolutePNG.path)>)", absoluteImageFolders: [imageDirectory]))
         let invalidImage = imageDirectory.appendingPathComponent("invalid.png")
         try! Data("invalid image bytes".utf8).write(to: invalidImage)
         images.allowedFileURLs.insert(invalidImage)
@@ -1388,7 +1404,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
           }
         })();
         """
-        webView.callAsyncJavaScript(viewportGeometry + "\n" + js, arguments: ["strictTiming": ProcessInfo.processInfo.environment["CI"] == nil, "needsFocus":focusWindow != nil, "expectedWidth":size.width, "expectedHeight":size.height, "imageBase": CommandLine.arguments[2], "svgMarkdown": svgMarkdown, "svgImageData": svgImageData, "sizingSVGData": sizingSVGData], in: nil, in: .page) { result in
+        webView.callAsyncJavaScript(viewportGeometry + "\n" + js, arguments: ["strictTiming": ProcessInfo.processInfo.environment["CI"] == nil, "needsFocus":focusWindow != nil, "expectedWidth":size.width, "expectedHeight":size.height, "imageBase": CommandLine.arguments[2], "absoluteImageBase": URL(fileURLWithPath: CommandLine.arguments[2]).resolvingSymlinksInPath().path, "svgMarkdown": svgMarkdown, "svgImageData": svgImageData, "sizingSVGData": sizingSVGData], in: nil, in: .page) { result in
             switch result {
             case .success(let value) where value as? Bool == true:
                 if name == "native production clipboard byte boundaries", self.boundaryRequestCount != 7 {

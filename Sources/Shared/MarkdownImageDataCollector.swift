@@ -21,12 +21,13 @@ enum MarkdownImageDataCollector {
         from markdownURL: URL,
         content: String,
         limits: Limits = .default,
-        fileExtensions: Set<String>? = nil
+        fileExtensions: Set<String>? = nil,
+        absoluteImageFolders: [URL] = []
     ) -> [String: String] {
         var imageData: [String: String] = [:]
         var collectedImageCount = 0
         var collectedBytes: UInt64 = 0
-        for reference in budgetedReferences(from: markdownURL, content: content, limits: limits) {
+        for reference in budgetedReferences(from: markdownURL, content: content, limits: limits, absoluteImageFolders: absoluteImageFolders) {
             guard collectedImageCount < limits.maxImageCount else { break }
             let imagePath = reference.path
             let imageURL = reference.url
@@ -47,7 +48,7 @@ enum MarkdownImageDataCollector {
 
             if imagePath.hasPrefix("./") {
                 imageData[String(imagePath.dropFirst(2))] = dataURL
-            } else {
+            } else if !imagePath.hasPrefix("/") {
                 imageData["./\(imagePath)"] = dataURL
             }
         }
@@ -55,14 +56,14 @@ enum MarkdownImageDataCollector {
         return imageData
     }
 
-    static func referencedLocalImageURLs(from markdownURL: URL, content: String) -> Set<URL> {
-        Set(budgetedReferences(from: markdownURL, content: content, limits: .default).map(\.url))
+    static func referencedLocalImageURLs(from markdownURL: URL, content: String, absoluteImageFolders: [URL] = []) -> Set<URL> {
+        Set(budgetedReferences(from: markdownURL, content: content, limits: .default, absoluteImageFolders: absoluteImageFolders).map(\.url))
     }
 
-    private static func budgetedReferences(from url: URL, content: String, limits: Limits) -> [LocalImageReference] {
+    private static func budgetedReferences(from url: URL, content: String, limits: Limits, absoluteImageFolders: [URL]) -> [LocalImageReference] {
         var sizes: [URL: UInt64] = [:]
         var total: UInt64 = 0
-        return localImageReferences(from: url, content: content).filter { reference in
+        return localImageReferences(from: url, content: content, absoluteImageFolders: absoluteImageFolders).filter { reference in
             if sizes[reference.url] != nil { return true }
             guard let bytes = fileSize(of: reference.url) else { return false }
             guard sizes.count < limits.maxImageCount, bytes <= limits.maxImageBytes,
@@ -82,7 +83,7 @@ enum MarkdownImageDataCollector {
         let url: URL
     }
 
-    private static func localImageReferences(from markdownURL: URL, content: String) -> [LocalImageReference] {
+    private static func localImageReferences(from markdownURL: URL, content: String, absoluteImageFolders: [URL]) -> [LocalImageReference] {
         let nsContent = content as NSString
         let fullRange = NSRange(location: 0, length: nsContent.length)
         var pathMatches: [(location: Int, path: String)] = []
@@ -132,15 +133,24 @@ enum MarkdownImageDataCollector {
         let resolvedBaseDirectory = markdownURL.deletingLastPathComponent()
             .resolvingSymlinksInPath()
             .standardizedFileURL
+        let roots = absoluteImageFolders.map { $0.resolvingSymlinksInPath().standardizedFileURL.pathComponents }
         var seenPaths = Set<String>()
 
         return pathMatches
             .sorted { $0.location < $1.location }
             .compactMap { match in
-                guard shouldInline(match.path), seenPaths.insert(match.path).inserted else { return nil }
+                guard seenPaths.insert(match.path).inserted else { return nil }
 
-                let imageURL = resolveImageURL(match.path, relativeTo: resolvedBaseDirectory)
-                    .standardizedFileURL
+                let imageURL: URL
+                if match.path.hasPrefix("/") {
+                    guard !match.path.hasPrefix("//"), !roots.isEmpty,
+                          let decoded = match.path.removingPercentEncoding else { return nil }
+                    imageURL = URL(fileURLWithPath: decoded).standardizedFileURL
+                    guard roots.contains(where: { imageURL.pathComponents.starts(with: $0) }) else { return nil }
+                } else {
+                    guard shouldInline(match.path) else { return nil }
+                    imageURL = resolveImageURL(match.path, relativeTo: resolvedBaseDirectory).standardizedFileURL
+                }
                 guard mimeType(for: imageURL) != nil else { return nil }
 
                 // Do not turn a symlink into an implicit escape from the explicitly named path.

@@ -178,3 +178,17 @@ describe('compact native feedback dialog entry', () => {
         stop();
     });
 });
+
+test('offers a folder chooser for a failed app absolute image and keeps its path out of feedback', () => {
+    const postMessage = jest.fn();
+    window.webkit = {messageHandlers:{logger:{postMessage:jest.fn()},linkClicked:{postMessage:jest.fn()},errorFeedback:{postMessage}}};
+    setFeedbackGeneration('image-folder');
+    document.body.innerHTML = '<img class="image-load-failed" data-choose-image-folder="true" src="local-md:///private/example.png">';
+    const stop = installErrorFeedback(document.body);
+    const recover = document.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]');
+    expect(recover).not.toBeNull();
+    recover!.click();
+    expect(postMessage.mock.calls.map(call => call[0].action)).toEqual(['record', 'recover']);
+    expect(JSON.stringify(postMessage.mock.calls)).not.toContain('example.png');
+    stop();
+});

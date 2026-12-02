@@ -93,6 +93,7 @@ struct MarkdownWebView: NSViewRepresentable {
         coordinator.errorRegistry.onRecover = { [weak coordinator] incident in
             guard let coordinator else { return }
             if incident.reason == .moduleUnavailable || [.renderer, .source].contains(incident.kind) { coordinator.retryPreview() }
+            else if incident.kind == .images { coordinator.chooseImageFolder() }
             else { coordinator.handleOpenInExternalEditor() }
         }
         coordinator.armRendererTimeout()
@@ -164,6 +165,23 @@ struct MarkdownWebView: NSViewRepresentable {
             rendererTimeout = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: work)
         }
+        private var selectedImageFolders: Set<URL> = []
+
+        func chooseImageFolder() {
+            guard let document = currentFileURL, let window = currentWebView?.window else { return }
+            let generation = errorRegistry.scope
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.directoryURL = document.deletingLastPathComponent()
+            panel.beginSheetModal(for: window) { [weak self] response in
+                guard response == .OK, let folder = panel.url, let self,
+                      self.currentFileURL == document, self.errorRegistry.scope == generation else { return }
+                self.selectedImageFolders.insert(folder)
+                self.retryPreview()
+            }
+        }
+
         func retryPreview() {
             guard let webView = currentWebView else { return }
             isWebViewLoaded = false
@@ -494,29 +512,10 @@ struct MarkdownWebView: NSViewRepresentable {
             if fileURL != currentFileURL {
                 navigationRenderVersion += 1
                 diskIsTruncated = nil
+                selectedImageFolders.removeAll()
                 currentFileURL = fileURL
                 startFileMonitoring()
                 (webView as? NativeMagnifyingWebView)?.readingZoom = AppearancePreference.shared.zoomLevel
-            }
-
-            if let url = fileURL {
-                // Configure the scheme handler with the base directory
-                // This allows loading local images via local-md:// scheme
-                // which is critical for sandboxed access and proper relative path resolution
-                let baseDir = url.deletingLastPathComponent()
-                // We need to access the security scoped resource for the directory
-                // The handler will manage its own access, but we need to pass the URL
-                // Note: In the main app, we might already have access via the document
-                // but passing the URL allows the handler to work consistently
-                if let handler = webView.configuration.urlSchemeHandler(forURLScheme: "local-md") as? LocalSchemeHandler {
-                    handler.baseDirectory = baseDir
-                    handler.allowedFileURLs = url.pathExtension.lowercased() == "tsv" ? [] : MarkdownImageDataCollector.referencedLocalImageURLs(
-                        from: url,
-                        content: content
-                    )
-                }
-            } else if let handler = webView.configuration.urlSchemeHandler(forURLScheme: "local-md") as? LocalSchemeHandler {
-                handler.allowedFileURLs = []
             }
 
             pendingRender = { [weak self] in
@@ -571,6 +570,14 @@ struct MarkdownWebView: NSViewRepresentable {
 
             let safeContentArg = String(contentJsonArray.dropFirst().dropLast())
 
+            let imageFolders = fileURL.map { [$0.deletingLastPathComponent()] + Array(selectedImageFolders) } ?? []
+            if let handler = webView.configuration.urlSchemeHandler(forURLScheme: "local-md") as? LocalSchemeHandler {
+                handler.baseDirectory = fileURL?.deletingLastPathComponent()
+                handler.allowedFileURLs = fileURL.flatMap { url in
+                    url.pathExtension.lowercased() == "tsv" ? nil : MarkdownImageDataCollector.referencedLocalImageURLs(
+                        from: url, content: content, absoluteImageFolders: imageFolders)
+                } ?? []
+            }
             let feedbackGeneration = errorRegistry.beginDocument()
             errorRegistry.sourceContext = { (content, fileURL) }
             ErrorFeedback.capture(.renderer, phase: .started, scope: errorRegistry.scope)
@@ -583,11 +590,12 @@ struct MarkdownWebView: NSViewRepresentable {
                 options.merge(ReadingJourneyBridge.options(for:url)){_,new in new}
                 options["filename"] = url.lastPathComponent
                 options["baseUrl"] = baseUrlString
+                options["canChooseImageFolder"] = true
                 if url.pathExtension.lowercased() != "tsv" {
                     // SVG metadata is needed to choose a readable intrinsic size.
                     // Raster images stay on the existing bounded local scheme.
                     options["imageData"] = MarkdownImageDataCollector.collectImageData(
-                        from: url, content: content, fileExtensions: ["svg"])
+                        from: url, content: content, fileExtensions: ["svg"], absoluteImageFolders: imageFolders)
                 }
             }
 

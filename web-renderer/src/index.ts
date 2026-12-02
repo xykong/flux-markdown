@@ -460,6 +460,7 @@ function buildMd(enableTypst = true): MarkdownIt {
         const srcIndex = token.attrIndex('src');
         if (srcIndex >= 0) {
             const originalSrc = token.attrs[srcIndex][1];
+            if (env.canChooseImageFolder && /^\/(?!\/)/.test(originalSrc)) token.attrSet('data-choose-image-folder', 'true');
             if (relativeImageSource(originalSrc)) token.attrSet('data-original-image-source', originalSrc);
             token.attrs[srcIndex][1] = resolveImageSource(originalSrc, env);
         }
@@ -598,6 +599,7 @@ let lastShowLineNumbers: boolean = false;
 interface RenderOptions {
     filename?: string;
     baseUrl?: string;
+    canChooseImageFolder?: boolean;
     theme?: string;
     imageData?: Record<string, string>;
     fontSize?: number;
@@ -659,6 +661,8 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
 
         const source = img.getAttribute('src');
         if (!source) return;
+        if (!options.canChooseImageFolder) delete img.dataset.chooseImageFolder;
+        else if (/^\/(?!\/)/.test(source)) img.dataset.chooseImageFolder = 'true';
         // Raw HTML images bypass markdown-it's image rule.
         if (relativeImageSource(source)) img.setAttribute('data-original-image-source', source);
         const resolvedSource = constrainSVGImage(img, resolveImageSource(source, options));
@@ -1165,7 +1169,7 @@ window.renderMarkdown = async function (text: string, options: RenderOptions = {
         const prefix = text.slice(0, text.length - body.length);
         const key = followKey(options);
         const parseEnvironment = (lineOffset: number, seed?: FollowSnapshot) => ({
-            baseUrl: options.baseUrl, imageData: options.imageData, renderVersion: options.renderVersion, sourceLineOffset: lineOffset,
+            baseUrl: options.baseUrl, canChooseImageFolder: options.canChooseImageFolder, imageData: options.imageData, renderVersion: options.renderVersion, sourceLineOffset: lineOffset,
             references: {} as Record<string, unknown>,
             abbreviations: undefined as Record<string, string> | undefined,
             headingSlugs: new Set(seed?.headings.filter(heading => heading.line < lineOffset).map(heading => heading.id)),

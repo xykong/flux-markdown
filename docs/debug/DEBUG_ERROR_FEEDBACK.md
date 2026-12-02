@@ -200,3 +200,5 @@ the normal Command-C recovery. Oversized formatted selections offer Command-C
 without repeating the same oversized request. The diagnostic event excludes
 the selection and clipboard payload. Dismissed or replaced selections cannot
 revive errors from older clipboard acknowledgements.
+
+In the main app, a failed absolute local image also offers **Choose Image Folder…** beside its feedback action. The existing incident bridge opens the native folder picker. The path is excluded from the bridge message. See [Issue 81 verification](DEBUG_ISSUE_81_ABSOLUTE_IMAGES.md).
