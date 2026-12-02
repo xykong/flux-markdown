@@ -4,7 +4,7 @@ PortSystem          1.0
 PortGroup           github 1.0
 PortGroup           xcode 1.0
 
-github.setup        xykong flux-markdown 1.60.918 v
+github.setup        xykong flux-markdown 1.61.923 v
 github.tarball_from releases
 
 categories          aqua sysutils
@@ -29,9 +29,9 @@ distname            FluxMarkdown-${version}-macports-source
 worksrcdir          FluxMarkdown-${version}
 extract.suffix      .tar.gz
 
-checksums           rmd160  28a9315e872d760577c4af6587ac86cca013919c \
-                    sha256  727ac0878ea4b3036d88bdba234e505bacf46acefe2816d9a9b1fb75493c1e01 \
-                    size    32977688
+checksums           rmd160  ea924ff931a3c6f1c8af71a097a837a0ffb50c85 \
+                    sha256  c533a22e745ba8e82c5e7003fed494b35a4985afb13ccab51805006c6b66c610 \
+                    size    32986660
 
 # The xcode PortGroup owns build and staged installation. Preserve the
 # project's per-target entitlements for the Quick Look extension and helpers.
