@@ -448,3 +448,13 @@ describe('rendered preview markdown copy preserves exact inter-block line breaks
         expect(ev.isPrevented()).toBe(false);
     });
 });
+
+test('a partial heading keeps its Markdown marker when the next paragraph is also selected', () => {
+    document.body.innerHTML = '<main><h3 data-source-line="1" data-source-line-end="1">First title</h3><p data-source-line="2" data-source-line-end="2">next</p></main>';
+    const root = document.querySelector('main')!;
+    rememberRenderedSource(root, '### First title\nnext', 0);
+    const range = document.createRange();
+    range.setStart(root.querySelector('h3')!.firstChild!, 6);
+    range.setEnd(root.querySelector('p')!.firstChild!, 4);
+    expect(selectedContent(root, range, 'markdown')).toBe('### title\nnext');
+});

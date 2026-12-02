@@ -111,6 +111,33 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         }
         return true;
         """),
+        ("rendered copy format is scoped to interactive Markdown", """
+        const root = document.getElementById('markdown-preview');
+        async function copyAfter(source, options, select) {
+            await window.renderMarkdown(source, options);
+            const range = document.createRange();
+            select(range);
+            const selection = getSelection();
+            selection.removeAllRanges(); selection.addRange(range);
+            const data = new DataTransfer();
+            const event = new ClipboardEvent('copy', {bubbles:true, cancelable:true, clipboardData:data});
+            document.dispatchEvent(event);
+            selection.removeAllRanges();
+            return {handled:event.defaultPrevented, text:data.getData('text/plain')};
+        }
+        for (const options of [{context:'app',format:'tsv'}, {context:'finder',format:'markdown'}]) {
+            const result = await copyAfter('Alpha\\tBeta',{...options, defaultCopyFormat:'markdown'}, r=>r.selectNodeContents(root));
+            if (result.handled) throw new Error('Copy was intercepted in '+JSON.stringify(options));
+        }
+        for (const context of ['app','quicklook']) {
+            const result = await copyAfter('### Alpha Beta\\n\\n> Quoted text',{context,defaultCopyFormat:'markdown'}, r=>{
+                r.setStart(root.querySelector('h3').firstChild,6);
+                r.setEnd(root.querySelector('blockquote p').firstChild,6);
+            });
+            if (!result.handled || result.text !== '### Beta\\n\\n> Quoted') throw new Error(JSON.stringify(result));
+        }
+        return true;
+        """),
         ("Source view blank lines in native selection and Quick Look copy", """
         const root=document.getElementById('markdown-preview');
         const received=[];

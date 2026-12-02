@@ -1040,9 +1040,7 @@ window.renderMarkdown = async function (text: string, options: RenderOptions = {
     }
 
     outputDiv.classList.remove('source-mode');
-    if (options.defaultCopyFormat !== undefined) {
-        window.setDefaultCopyFormat(options.defaultCopyFormat);
-    }
+    window.setDefaultCopyFormat(options.defaultCopyFormat ?? 'rich-text');
 
     document.documentElement.setAttribute('data-document-format', 'markdown');
 
@@ -1866,7 +1864,9 @@ window.setDefaultCopyFormat = function(format: string) {
 };
 
 document.addEventListener('copy', (e: ClipboardEvent) => {
-    copySelectionWithFormat(e, document.getElementById('markdown-preview'), currentDefaultCopyFormat);
+    const { context, documentFormat } = document.documentElement.dataset;
+    const usePreference = documentFormat === 'markdown' && (context === 'app' || context === 'quicklook');
+    copySelectionWithFormat(e, document.getElementById('markdown-preview'), usePreference ? currentDefaultCopyFormat : 'rich-text');
 });
 
 window.setFontSize = function(px: number) {

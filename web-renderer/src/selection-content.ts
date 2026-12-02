@@ -145,9 +145,14 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                     allMapped = false;
                     break;
                 }
-                const pieceText = element.hasAttribute('data-selection-source')
-                    ? (element as HTMLElement).dataset.selectionSource || ''
-                    : converter.turndown(element as HTMLElement).replace(/\s+$/, '');
+                // Turndown converts the children of its input. Include the block
+                // itself so partial headings, lists and quotes retain their markers.
+                let pieceText = element.getAttribute('data-selection-source');
+                if (pieceText === null) {
+                    const wrapper = document.createDocumentFragment();
+                    wrapper.append(element.cloneNode(true));
+                    pieceText = converter.turndown(wrapper).trimEnd();
+                }
                 if (pieceText) pieces.push({ text: pieceText, start, end });
             }
             if (allMapped && pieces.length > 0) {
