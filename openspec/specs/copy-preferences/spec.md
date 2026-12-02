@@ -23,4 +23,3 @@ The app and expanded Quick Look SHALL use WebKit’s native Copy by default. Use
 
 - **WHEN** the user selects cells in a rendered TSV after choosing the Markdown copy preference
 - **THEN** the renderer leaves the native Copy event untouched
-
