@@ -10,7 +10,7 @@ alone is not enough. FluxMarkdown's own document window is outside this change.
 
 ## What Changes
 
-- Keep WebKit's own selection menu and Command-C; add Copy as Markdown to that
+- Keep WebKit's own selection menu and default Command-C behavior. Add Copy as Markdown to that
   menu, directly after Copy.
 - Show a small toolbar beside a finished selection, with one button that copies
   plain text and one that copies Markdown. Both work with a click.
@@ -23,7 +23,7 @@ alone is not enough. FluxMarkdown's own document window is outside this change.
 - In the Quick Look extension, show Speech's Start Speaking and Stop Speaking
   directly in the selection menu: after any submenu of that menu opens, Quick Look
   stops passing the pointer to the preview until it is closed.
-- Preserve the app's existing copying behavior and compact-preview policy.
+- Preserve compact-preview policy. The later add-default-copy-format change permits an explicit override of rendered Markdown copying in the app and expanded Quick Look.
 
 ## Impact
 

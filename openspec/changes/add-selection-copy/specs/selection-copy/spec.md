@@ -46,10 +46,10 @@ disable this feature and preserve their existing selection and copy behavior.
 
 ### Requirement: Standard Copy command
 Command-C and the Copy item of the selection menu SHALL keep WebKit's standard
-copy behavior in full Quick Look. The feature SHALL NOT intercept them.
+copy behavior in full Quick Look with the default rich-text setting. In rendered Markdown, the explicit user preference defined in the add-default-copy-format change MAY override this behavior.
 
 #### Scenario: Copy a selection with Command-C
-- **WHEN** the user selects document text and presses Command-C
+- **WHEN** the user selects rendered document text and presses Command-C with the default rich-text setting
 - **THEN** WebKit copies the selection as it does without this feature
 
 ### Requirement: Selection format choices

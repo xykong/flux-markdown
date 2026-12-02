@@ -1,5 +1,9 @@
 ## [Unreleased]
-_无待发布的变更_
+### Added
+- **Default copy format**: In rendered Markdown, the app and expanded Quick Look can copy a selection as Markdown or plain text with Command-C. Rich text remains the default. Contributed by [@Schnee013](https://github.com/Schnee013) in [PR #80](https://github.com/xykong/flux-markdown/pull/80).
+
+### Fixed
+- **Copying selections as Markdown**: Preserve the original spacing between blocks, including headings immediately followed by paragraphs and multiple blank lines. Partial headings and quotes retain their Markdown markers. Contributed by [@Schnee013](https://github.com/Schnee013) in [PR #80](https://github.com/xykong/flux-markdown/pull/80).
 
 ## [1.61.923] - 2026-12-02
 ### Fixed
