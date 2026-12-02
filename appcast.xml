@@ -7,6 +7,34 @@
         <language>zh-CN</language>
 
         <item>
+            <title>Version 1.62.932</title>
+            <link>https://github.com/xykong/flux-markdown/releases/tag/v1.62.932</link>
+            <sparkle:version>932</sparkle:version>
+            <sparkle:shortVersionString>1.62.932</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
+            <pubDate>Wed, 02 Dec 2026 09:04:45 +0000</pubDate>
+            <enclosure
+                url="https://github.com/xykong/flux-markdown/releases/download/v1.62.932/FluxMarkdown.dmg"
+                sparkle:edSignature="Xy5+OSXwGUwxj6ke3sjDekwtRiOo+WD+1CHUfPhbji12SpX4HIuBtEvas6v8ySt3cJMpZgcBi153HNWrNZvqBg=="
+                length="46506158"
+                type="application/octet-stream" />
+            <description><![CDATA[
+                <h2>更新内容</h2>
+<h3>Added</h3>
+<ul>
+<li><strong>Default copy format</strong>: In rendered Markdown, the app and expanded Quick Look can copy a selection as Markdown or plain text with Command-C. Rich text remains the default. Contributed by <a href="https://github.com/Schnee013">@Schnee013</a> in <a href="https://github.com/xykong/flux-markdown/pull/80">PR #80</a>.</li>
+</ul>
+<h3>Fixed</h3>
+<ul>
+<li><strong>Copying selections as Markdown</strong>: Preserve the original spacing between blocks, including headings immediately followed by paragraphs and multiple blank lines. Partial headings and quotes retain their Markdown markers. Contributed by <a href="https://github.com/Schnee013">@Schnee013</a> in <a href="https://github.com/xykong/flux-markdown/pull/80">PR #80</a>.</li>
+</ul>
+<p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.62.932">查看完整更新日志</a></p>
+            ]]></description>
+        </item>
+        
+
+
+        <item>
             <title>Version 1.61.923</title>
             <link>https://github.com/xykong/flux-markdown/releases/tag/v1.61.923</link>
             <sparkle:version>923</sparkle:version>
