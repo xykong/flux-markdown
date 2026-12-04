@@ -379,3 +379,12 @@
 "Rich Text" = "نص منسّق";
 "Markdown Source" = "مصدر Markdown";
 "Plain Text" = "نص عادي";
+
+/* Startup settings */
+"General" = "عام";
+"Reopen previous documents on launch" = "إعادة فتح المستندات السابقة عند بدء التشغيل";
+"Turn this off to start without reopening documents, including after an update. Recent files and reading positions are kept." = "أوقف هذا الخيار ليبدأ التطبيق دون إعادة فتح المستندات، حتى بعد التحديث. تبقى الملفات الأخيرة ومواضع القراءة محفوظة.";
+
+/* Update recovery panel */
+"Installation and Feedback Options" = "التثبيت وخيارات الملاحظات";
+"Feedback opens GitHub with this error and optional diagnostics. You review it before posting." = "يُفتح GitHub مع هذا الخطأ وبيانات تشخيص اختيارية. يمكنك مراجعة البلاغ قبل نشره.";

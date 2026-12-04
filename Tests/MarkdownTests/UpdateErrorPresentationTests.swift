@@ -13,7 +13,7 @@ final class UpdateErrorPresentationTests: XCTestCase {
         }
         UpdateDiagnostics.shared.beginSession()
         UpdateDiagnostics.shared.event(.downloadCompleted)
-        let driver = UpdateErrorUserDriver(presentAlert: { _ in
+        let driver = UpdateErrorUserDriver(presentRecovery: { _ in
             UpdateDiagnostics.shared.event(.cycleFinished)
             return .alertSecondButtonReturn
         }, reportIncident: { draft in
@@ -28,11 +28,18 @@ final class UpdateErrorPresentationTests: XCTestCase {
     func testDownloadActionShowsRecoveryAndAcknowledgesOnce() {
         var opened: URL?
         var acknowledgements = 0
-        let driver = UpdateErrorUserDriver(presentAlert: { alert in
-            XCTAssertEqual(alert.messageText, "Could Not Update FluxMarkdown")
-            XCTAssertTrue(alert.informativeText.contains("download"))
-            XCTAssertTrue(alert.informativeText.contains("manually"))
-            XCTAssertEqual(alert.buttons.map(\.title), ["Download Latest Version", "Report This Problem", "Close"])
+        let driver = UpdateErrorUserDriver(presentRecovery: { panel in
+            XCTAssertEqual(panel.heading.stringValue, "Update could not be completed")
+            XCTAssertTrue(panel.guidance.stringValue.contains("download"))
+            XCTAssertTrue(panel.guidance.stringValue.contains("manually"))
+            XCTAssertEqual(panel.actionButtons.map(\.title), ["Close", "Report This Problem", "Download Latest Version"])
+            XCTAssertEqual(panel.actionButtons.first?.keyEquivalent, "\u{1b}")
+            XCTAssertEqual(panel.actionButtons.last?.keyEquivalent, "\r")
+            XCTAssertTrue(panel.details.isHidden)
+            panel.disclosure.performClick(nil)
+            XCTAssertFalse(panel.details.isHidden)
+            panel.disclosure.performClick(nil)
+            XCTAssertTrue(panel.details.isHidden)
             return .alertFirstButtonReturn
         }, openURL: { opened = $0; return true })
         driver.showUpdaterError(NSError(domain: "SUSparkleErrorDomain", code: 4005)) { acknowledgements += 1 }
@@ -42,7 +49,7 @@ final class UpdateErrorPresentationTests: XCTestCase {
 
     func testReportCapturesFailureBeforeHandoffAndAcknowledgesFirst() {
         var actions: [String] = []
-        let driver = UpdateErrorUserDriver(presentAlert: { _ in .alertSecondButtonReturn },
+        let driver = UpdateErrorUserDriver(presentRecovery: { _ in .alertSecondButtonReturn },
                                           openURL: { _ in XCTFail("Reporting must use its own route"); return false },
                                           reportIncident: { draft in
             actions.append("report")
@@ -55,27 +62,44 @@ final class UpdateErrorPresentationTests: XCTestCase {
 
     func testCloseAcknowledgesWithoutOpeningBrowser() {
         var acknowledgements = 0
-        let driver = UpdateErrorUserDriver(presentAlert: { _ in .alertThirdButtonReturn },
+        let driver = UpdateErrorUserDriver(presentRecovery: { _ in .alertThirdButtonReturn },
                                           openURL: { _ in XCTFail("Close must not open a website"); return false })
         driver.showUpdaterError(NSError(domain: "SUSparkleErrorDomain", code: 4005)) { acknowledgements += 1 }
         XCTAssertEqual(acknowledgements, 1)
     }
 
+    func testMaterialsEditorGetsTheSameDraftAfterAcknowledgement() {
+        let previousPresenter = ErrorFeedback.materialPresenter
+        defer { ErrorFeedback.materialPresenter = previousPresenter }
+        var acknowledged = false
+        var presentations = 0
+        ErrorFeedback.materialPresenter = { draft in
+            XCTAssertTrue(acknowledged, "The modal must release the updater before opening the editor")
+            XCTAssertTrue(draft.incident.report.contains("SUSparkleErrorDomain:4005"))
+            presentations += 1
+        }
+        let driver = UpdateErrorUserDriver(
+            presentRecovery: { _ in UpdateRecoveryPanel.materialsResponse },
+            reportIncident: { _ in XCTFail("Editing an attachment does not open GitHub") }
+        )
+        driver.showUpdaterError(NSError(domain: "SUSparkleErrorDomain", code: 4005)) { acknowledged = true }
+        XCTAssertEqual(presentations, 1)
+    }
+
     func testBrowserFailureOffersCopyableDownloadURL() {
         var alerts = 0
-        let driver = UpdateErrorUserDriver(presentAlert: { alert in
+        let driver = UpdateErrorUserDriver(presentRecovery: { _ in .alertFirstButtonReturn },
+                                          presentAlert: { alert in
             alerts += 1
-            if alerts == 2 {
-                XCTAssertEqual(alert.messageText, "Could Not Open Download Page")
-                let field = alert.accessoryView as? NSTextField
-                XCTAssertEqual(field?.stringValue, UpdateErrorUserDriver.downloadURL.absoluteString)
-                XCTAssertEqual(field?.isSelectable, true)
-            }
-            return alerts == 1 ? .alertFirstButtonReturn : .alertSecondButtonReturn
+            XCTAssertEqual(alert.messageText, "Could Not Open Download Page")
+            let field = alert.accessoryView as? NSTextField
+            XCTAssertEqual(field?.stringValue, UpdateErrorUserDriver.downloadURL.absoluteString)
+            XCTAssertEqual(field?.isSelectable, true)
+            return .alertSecondButtonReturn
         }, openURL: { _ in false })
         var acknowledgements = 0
         driver.showUpdaterError(NSError(domain: "SUSparkleErrorDomain", code: 4005)) { acknowledgements += 1 }
-        XCTAssertEqual(alerts, 2)
+        XCTAssertEqual(alerts, 1)
         XCTAssertEqual(acknowledgements, 1)
     }
 
@@ -112,7 +136,7 @@ final class UpdateErrorPresentationTests: XCTestCase {
             .write(to: contents.appendingPathComponent("Info.plist"))
         let bundle = try XCTUnwrap(Bundle(url: contents.deletingLastPathComponent()))
         var alerts = 0
-        let driver = UpdateErrorUserDriver(hostBundle: bundle, presentAlert: { _ in
+        let driver = UpdateErrorUserDriver(hostBundle: bundle, presentRecovery: { _ in
             alerts += 1
             return .alertThirdButtonReturn
         })

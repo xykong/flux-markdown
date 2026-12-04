@@ -1,5 +1,9 @@
 ## [Unreleased]
-_无待发布的变更_
+### Added
+- **Start without reopening documents**: Turn off **Reopen previous documents on launch** in **Settings → General** to prevent automatic reopening, including after updates. Recent files, saved reading positions, and Finder Quick Look are unchanged. Thanks to [@4pure](https://github.com/4pure) for requesting this in [#82](https://github.com/xykong/flux-markdown/issues/82).
+
+### Changed
+- **Update recovery**: A compact dialog highlights the official download and keeps one-click feedback available. Expand **Installation and Feedback Options** for manual installation instructions and diagnostic controls.
 
 ## [1.62.932] - 2026-12-02
 ### Added

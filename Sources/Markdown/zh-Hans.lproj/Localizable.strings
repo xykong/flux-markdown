@@ -384,3 +384,12 @@
 "Rich Text" = "富文本";
 "Markdown Source" = "Markdown 源码";
 "Plain Text" = "纯文本";
+
+/* Startup settings */
+"General" = "通用";
+"Reopen previous documents on launch" = "启动时重新打开上次的文档";
+"Turn this off to start without reopening documents, including after an update. Recent files and reading positions are kept." = "关闭后，启动时不再自动打开文档，更新后重启也一样。最近打开的文件和阅读位置仍会保留。";
+
+/* Update recovery panel */
+"Installation and Feedback Options" = "安装说明与反馈选项";
+"Feedback opens GitHub with this error and optional diagnostics. You review it before posting." = "反馈会在 GitHub 打开，包含本次错误及可选的诊断信息。发布前可先查看。";

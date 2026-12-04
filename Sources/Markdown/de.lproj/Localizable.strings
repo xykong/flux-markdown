@@ -384,3 +384,12 @@
 "Rich Text" = "Formatierter Text";
 "Markdown Source" = "Markdown-Quelltext";
 "Plain Text" = "Klartext";
+
+/* Startup settings */
+"General" = "Allgemein";
+"Reopen previous documents on launch" = "Vorherige Dokumente beim Start erneut öffnen";
+"Turn this off to start without reopening documents, including after an update. Recent files and reading positions are kept." = "Wenn diese Option aus ist, werden beim Start keine Dokumente erneut geöffnet, auch nicht nach einem Update. Zuletzt verwendete Dateien und Lesepositionen bleiben erhalten.";
+
+/* Update recovery panel */
+"Installation and Feedback Options" = "Installation und Feedback-Optionen";
+"Feedback opens GitHub with this error and optional diagnostics. You review it before posting." = "Das Feedback öffnet GitHub mit diesem Fehler und optionalen Diagnosedaten. Vor dem Veröffentlichen kannst du es prüfen.";

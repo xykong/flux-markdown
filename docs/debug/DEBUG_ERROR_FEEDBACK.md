@@ -202,3 +202,15 @@ the selection and clipboard payload. Dismissed or replaced selections cannot
 revive errors from older clipboard acknowledgements.
 
 In the main app, a failed absolute local image also offers **Choose Image Folder…** beside its feedback action. The existing incident bridge opens the native folder picker. The path is excluded from the bridge message. See [Issue 81 verification](DEBUG_ISSUE_81_ABSOLUTE_IMAGES.md).
+
+### Update recovery panel redesign
+
+The previous `NSAlert` put all diagnostic controls and three full-width actions on
+the first screen. Replace it with a compact native recovery panel. The heading
+and one line of guidance lead to a single horizontal action row. Keep the
+official download as the default action, GitHub feedback as a direct secondary
+action, and Escape as a non-destructive dismissal. A collapsed disclosure shows
+manual DMG instructions and the shared diagnostic controls. The same frozen
+incident drives both the direct report and optional review. Verify the real
+panel in light and dark appearance and check localized button lengths, focus,
+disclosure and acknowledgement before release.

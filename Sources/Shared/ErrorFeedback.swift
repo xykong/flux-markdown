@@ -280,7 +280,7 @@ enum ErrorFeedback {
 
 final class IncidentFeedbackControls: NSStackView {
     private let draft: IncidentDraft
-    init(draft: IncidentDraft) {
+    init(draft: IncidentDraft, prepareMaterials: (() -> Void)? = nil) {
         self.draft = draft
         super.init(frame: NSRect(x: 0, y: 0, width: 420, height: 90))
         orientation = .vertical; alignment = .leading; spacing = 8
@@ -290,7 +290,9 @@ final class IncidentFeedbackControls: NSStackView {
         include.state = draft.includeDiagnostics ? .on : .off
         let inspect = NSButton(title: ErrorFeedback.text("Review Feedback…"), target: self, action: #selector(review))
         addArrangedSubview(info); addArrangedSubview(include); addArrangedSubview(inspect)
-        addArrangedSubview(ErrorActionButton(title: ErrorFeedback.text("Attach Reproduction Materials…")) { ErrorFeedback.prepareMaterials(draft) })
+        addArrangedSubview(ErrorActionButton(title: ErrorFeedback.text("Attach Reproduction Materials…")) {
+            if let prepareMaterials { prepareMaterials() } else { ErrorFeedback.prepareMaterials(draft) }
+        })
         if Bundle.main.bundleIdentifier != "com.xykong.Markdown.QuickLook" {
             let follow = NSButton(checkboxWithTitle: ErrorFeedback.text("Check my submitted Issues for replies"), target: self, action: #selector(toggleFollow(_:)))
             follow.state = ErrorFeedback.followRepliesEnabled?() == false ? .off : .on; addArrangedSubview(follow)

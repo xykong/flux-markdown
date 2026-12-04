@@ -1,92 +1,84 @@
 import Foundation
 import Cocoa
+import os.log
 
-/// Manages persistence of the last opened file for restoration after updates
+enum LaunchDocumentRestoration {
+    static let preferenceKey = "reopenDocumentsOnLaunch"
+    static let defaultEnabled = true
+
+    static func isEnabled(in store: UserDefaults) -> Bool {
+        store.object(forKey: preferenceKey) as? Bool ?? defaultEnabled
+    }
+}
+
+/// Manages persistence of the last opened file for restoration after updates.
 public class UpdateRestorationManager {
     public static let shared = UpdateRestorationManager()
-    
+
     private let lastOpenedFileKey = "lastOpenedFilePath"
     private let pendingUpdateKey = "pendingUpdate"
-    
     private let store: UserDefaults
-    
-    private init() {
-        // Main-app-only storage — no need for cross-process sharing
-        self.store = UserDefaults.standard
+    private static let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "UpdateRestoration")
+
+    init(store: UserDefaults = .standard) {
+        // Main-app-only storage — no need for cross-process sharing.
+        self.store = store
     }
-    
-    /// Save the path of the currently open file
+
     public func saveLastOpenedFile(url: URL) {
         store.set(url.path, forKey: lastOpenedFileKey)
         store.synchronize()
-        print("✅ Saved last opened file: \(url.path)")
     }
-    
-    /// Get the path of the last opened file
+
     public func getLastOpenedFile() -> URL? {
         guard let path = store.string(forKey: lastOpenedFileKey) else { return nil }
-        let url = URL(fileURLWithPath: path)
-        
-        if FileManager.default.fileExists(atPath: path) {
-            print("📁 Found last opened file: \(path)")
-            return url
-        } else {
+        guard FileManager.default.fileExists(atPath: path) else {
             clearLastOpenedFile()
             return nil
         }
+        return URL(fileURLWithPath: path)
     }
-    
-    /// Clear the saved file path
+
     public func clearLastOpenedFile() {
         store.removeObject(forKey: lastOpenedFileKey)
         store.synchronize()
-        print("🗑️ Cleared last opened file")
     }
-    
-    /// Mark that an update is pending (called before update starts)
+
     public func markUpdatePending() {
         store.set(true, forKey: pendingUpdateKey)
         store.synchronize()
-        print("⏳ Update marked as pending")
     }
-    
-    /// Check if an update was pending (called after app restart)
+
     public func isUpdatePending() -> Bool {
-        let pending = store.bool(forKey: pendingUpdateKey)
-        if pending {
-            print("🔄 Update was pending, will restore last file")
-        }
-        return pending
+        store.bool(forKey: pendingUpdateKey)
     }
-    
-    /// Clear the pending update flag
+
     public func clearUpdatePending() {
         store.removeObject(forKey: pendingUpdateKey)
         store.synchronize()
-        print("✅ Cleared pending update flag")
     }
-    
-    /// Restore the last opened file (should be called on app startup after update)
+
+    /// Consume the update marker even if the user opted out or the file is gone.
+    func takePendingRestoration() -> URL? {
+        guard isUpdatePending() else { return nil }
+        clearUpdatePending()
+        guard LaunchDocumentRestoration.isEnabled(in: store) else { return nil }
+        return getLastOpenedFile()
+    }
+
+    /// Restore the last opened file on app startup after an update.
     public func restoreLastOpenedFile() {
-        guard isUpdatePending() else { return }
-        
-        defer { clearUpdatePending() }
-        
-        guard let fileURL = getLastOpenedFile() else {
-            print("⚠️ No valid file to restore")
-            return
-        }
-        
-        print("🔄 Attempting to restore file after update...")
-        
-        // Schedule the file opening with a slight delay to ensure the app is fully launched
+        guard let fileURL = takePendingRestoration() else { return }
+
+        // Schedule the file opening with a slight delay to ensure the app is fully launched.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
             NSDocumentController.shared.openDocument(withContentsOf: fileURL, display: true) { _, _, error in
-                if let error = error {
-                    print("❌ Failed to restore document: \(error.localizedDescription)")
-                    self?.clearLastOpenedFile()
+                if error != nil {
+                    os_log("Could not reopen the previous document after the update", log: Self.logger, type: .error)
+                    self.clearLastOpenedFile()
                 } else {
-                    print("✅ Successfully restored document after update")
+                    os_log("Reopened the previous document after the update", log: Self.logger, type: .info)
                 }
             }
         }

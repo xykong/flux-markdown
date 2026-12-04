@@ -47,6 +47,7 @@ private struct SettingsWindowSizer: NSViewRepresentable {
 // MARK: - Models
 
 enum SettingsTab: String, CaseIterable, Identifiable {
+    case general
     case appearance
     case rendering
     case editor
@@ -55,6 +56,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
+        case .general: return NSLocalizedString("General", comment: "General settings tab")
         case .appearance: return NSLocalizedString("Appearance", comment: "Appearance settings tab")
         case .rendering: return NSLocalizedString("Rendering", comment: "Rendering settings tab")
         case .editor: return NSLocalizedString("Editor", comment: "Editor settings tab")
@@ -63,6 +65,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
     var icon: String {
         switch self {
+        case .general: return "gearshape"
         case .appearance: return "paintbrush.fill"
         case .rendering: return "cpu"
         case .editor: return "textformat"
@@ -77,7 +80,7 @@ struct SettingsView: View {
     static let preferredHeight: CGFloat = 500
 
     @ObservedObject private var preference = AppearancePreference.shared
-    @State private var selectedTab: SettingsTab? = .appearance
+    @State private var selectedTab: SettingsTab? = .general
 
     var body: some View {
         HStack(spacing: 0) {
@@ -103,6 +106,8 @@ struct SettingsView: View {
                     ScrollView {
                         VStack(spacing: 20) {
                             switch tab {
+                            case .general:
+                                GeneralSettingsView()
                             case .appearance:
                                 AppearanceSettingsView(preference: preference)
                             case .rendering:
@@ -144,6 +149,23 @@ struct SettingsView: View {
                 .fill(isSelected ? Color.accentColor.opacity(0.15) : Color.clear)
         )
         .foregroundColor(isSelected ? .accentColor : .primary)
+    }
+}
+
+private struct GeneralSettingsView: View {
+    @AppStorage(LaunchDocumentRestoration.preferenceKey)
+    private var reopensDocuments = LaunchDocumentRestoration.defaultEnabled
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(NSLocalizedString("Reopen previous documents on launch", comment: "Document restoration toggle"),
+                   isOn: $reopensDocuments)
+            Text(NSLocalizedString("Turn this off to start without reopening documents, including after an update. Recent files and reading positions are kept.",
+                                     comment: "Document restoration setting description"))
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

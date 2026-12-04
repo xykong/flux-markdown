@@ -57,6 +57,8 @@ if CommandLine.arguments.contains("--quicklook-self-test") {
     app.setActivationPolicy(.accessory)
     app.run()
 } else {
+    // Install the AppKit restore override before SwiftUI creates its application singleton.
+    _ = LaunchRestorationApplication.shared
     let preference = AppearancePreference.shared
     var environment = DiagnosticEnvironment.current()
     environment["applicationLanguagesBeforeBootstrap"] = applicationLanguagesBeforeBootstrap
