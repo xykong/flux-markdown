@@ -7,6 +7,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     let updaterController = AppUpdaterController()
 
     private var preferenceObservationTimer: Timer?
+    private var launchWelcomeWindow: NSWindowController?
 
     func applicationWillUpdate(_ notification: Notification) {
         DocumentMenuPolicy.reconcile(NSApp.mainMenu)
@@ -61,10 +62,39 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         if CommandLine.arguments.contains("--register-only") {
             NSApplication.shared.terminate(nil)
+            return
         }
 
         RecentDocumentHistory.shared.migrate(NSDocumentController.shared.recentDocumentURLs)
         UpdateRestorationManager.shared.restoreLastOpenedFile()
+        showWelcomeIfRestorationWasSkipped()
+    }
+
+    private func showWelcomeIfRestorationWasSkipped() {
+        guard !LaunchDocumentRestoration.isEnabled(in: .standard) else { return }
+
+        // In a Resume launch, SwiftUI on some macOS versions doesn't create its
+        // WindowGroup when AppKit declines the saved window. Let SwiftUI and any
+        // explicit open event run first, then supply the same welcome view if needed.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self,
+                  !LaunchDocumentRestoration.isEnabled(in: .standard),
+                  NSDocumentController.shared.documents.isEmpty,
+                  !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) else { return }
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 720, height: 620),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.title = "FluxMarkdown"
+            window.isRestorable = false
+            window.contentViewController = NSHostingController(rootView: WelcomeView())
+            window.center()
+            let controller = NSWindowController(window: window)
+            self.launchWelcomeWindow = controller
+            controller.showWindow(nil)
+        }
     }
 
     @objc func handleURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
