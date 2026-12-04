@@ -7,6 +7,34 @@
         <language>zh-CN</language>
 
         <item>
+            <title>Version 1.64.942</title>
+            <link>https://github.com/xykong/flux-markdown/releases/tag/v1.64.942</link>
+            <sparkle:version>942</sparkle:version>
+            <sparkle:shortVersionString>1.64.942</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
+            <pubDate>Fri, 04 Dec 2026 04:25:07 +0000</pubDate>
+            <enclosure
+                url="https://github.com/xykong/flux-markdown/releases/download/v1.64.942/FluxMarkdown.dmg"
+                sparkle:edSignature="g1vE/UXFHExfPQCxgS7VppgIzzriFwP/NWauLz1Ib4F8NgvlRloqz726AWBSYd9J0UrJwOvUTUZxz5I4uWz1Cg=="
+                length="46534934"
+                type="application/octet-stream" />
+            <description><![CDATA[
+                <h2>更新内容</h2>
+<h3>Added</h3>
+<ul>
+<li><strong>Start without reopening documents</strong>: Turn off <strong>Reopen previous documents on launch</strong> in <strong>Settings → General</strong> to prevent automatic reopening, including after updates. Recent files, saved reading positions, and Finder Quick Look are unchanged. Thanks to <a href="https://github.com/4pure">@4pure</a> for requesting this in <a href="https://github.com/xykong/flux-markdown/issues/82">#82</a>.</li>
+</ul>
+<h3>Changed</h3>
+<ul>
+<li><strong>Update recovery</strong>: A compact dialog highlights the official download and keeps one-click feedback available. Expand <strong>Installation and Feedback Options</strong> for manual installation instructions and diagnostic controls.</li>
+</ul>
+<p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.64.942">查看完整更新日志</a></p>
+            ]]></description>
+        </item>
+        
+
+
+        <item>
             <title>Version 1.62.932</title>
             <link>https://github.com/xykong/flux-markdown/releases/tag/v1.62.932</link>
             <sparkle:version>932</sparkle:version>
