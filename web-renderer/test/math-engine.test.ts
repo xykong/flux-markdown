@@ -6,6 +6,21 @@ import * as safeMath from '../src/safe-html';
 function source(id: string, payload: string, display = true): MathSource {
     return { id, payload, display, raw: payload, firstLine: 1, lastLine: 1 };
 }
+test('renders bold Greek symbols inline and under accents without bolding ordinary symbols', async () => {
+    const result = await renderMathSources([
+        source('inline', String.raw`\boldsymbol{\omega}+\omega`, false),
+        source('display', String.raw`\dot{\boldsymbol{\omega}} \times \mathbf{r}`),
+    ], 'bold-greek');
+    expect(result.errors).toEqual([]);
+    const root = document.createElement('div');
+    root.innerHTML = result.items.map(item => item.html).join('');
+    expect(root.querySelectorAll('mjx-container svg path').length).toBeGreaterThan(0);
+    const [inline, display] = root.querySelectorAll('mjx-assistive-mml math');
+    const [bold, ordinary] = inline.querySelectorAll('mi');
+    expect(bold.getAttribute('mathvariant')).toBe('bold-italic');
+    expect(ordinary.getAttribute('mathvariant')).not.toBe('bold-italic');
+    expect(display.querySelector('mover mi[mathvariant="bold-italic"]')).not.toBeNull();
+});
 test('renders a complete document with forward reference and assistive semantics', async () => {
     const result = await renderMathSources([
         source('ref', String.raw`\eqref{eq:x}`, false),

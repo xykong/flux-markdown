@@ -1,5 +1,6 @@
 ## [Unreleased]
-_无待发布的变更_
+### Fixed
+- **Bold symbols in LaTeX math**: Render `\boldsymbol{…}` in inline and display formulas, including bold Greek letters under accents, in the app and Finder Quick Look.
 
 ## [1.64.942] - 2026-12-04
 ### Added

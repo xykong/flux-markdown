@@ -4,6 +4,7 @@ import { AmsTags } from '@mathjax/src/js/input/tex/ams/AmsConfiguration.js';
 import { Configuration } from '@mathjax/src/js/input/tex/Configuration.js';
 import TexError from '@mathjax/src/js/input/tex/TexError.js';
 import '@mathjax/src/js/input/tex/base/BaseConfiguration.js';
+import '@mathjax/src/js/input/tex/boldsymbol/BoldsymbolConfiguration.js';
 import '@mathjax/src/js/input/tex/newcommand/NewcommandConfiguration.js';
 import '@mathjax/src/js/input/tex/textmacros/TextMacrosConfiguration.js';
 
@@ -66,7 +67,7 @@ Configuration.create('flux-math-identity', {
 export function createMathInput(namespace: string): TeX<unknown, unknown, unknown> {
     if (!/^[a-zA-Z][a-zA-Z0-9-]*$/.test(namespace)) throw new Error('Invalid math namespace');
     return new TeX({
-        packages: ['base', 'ams', 'newcommand', 'textmacros', 'flux-math-identity'],
+        packages: ['base', 'ams', 'boldsymbol', 'newcommand', 'textmacros', 'flux-math-identity'],
         tags: 'flux-ams', fluxMathNamespace: namespace,
         baseURL: '',
         maxBuffer: 64 * 1024, maxMacros: 1000,

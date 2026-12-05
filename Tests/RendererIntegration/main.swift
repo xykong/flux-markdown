@@ -908,6 +908,25 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         button.click();
         return !exported.includes('data-feedback-action=');
         """),
+        ("bold Greek symbols in nested Markdown list math", #"""
+        const markdown = [
+          '- Test case',
+          String.raw`  1. Inline: $(\boldsymbol{\omega}, \dot{\boldsymbol{\omega}})$`,
+          String.raw`     $$\dot{\boldsymbol{\omega}} \times \mathbf{r} + \boldsymbol{\omega} \times (\boldsymbol{\omega} \times \mathbf{r})$$`
+        ].join('\n');
+        const root = document.getElementById('markdown-preview');
+        for (const context of ['app', 'quicklook', 'finder']) {
+          await window.renderMarkdown(markdown, {context, uiLanguage:'en'});
+          const formulas = [...root.querySelectorAll('.flux-math-source')];
+          if (root.querySelector('.math-error, merror, [data-mml-node="merror"]') ||
+              formulas.length !== 2 || formulas.some(formula =>
+                !formula.querySelector('mjx-container svg path') ||
+                !formula.querySelector('mjx-assistive-mml mi[mathvariant="bold-italic"]'))) {
+              throw new Error(context + ': missing bold Greek inline or display math');
+          }
+        }
+        return true;
+        """#),
         ("compact mathematical feedback entry", """
         window.setFeedbackGeneration('33333333-3333-3333-3333-333333333333');
         await window.renderMarkdown('$$'+String.fromCharCode(10)+String.fromCharCode(92)+'unknownMarkdownPreviewCommand{x}'+String.fromCharCode(10)+'$$',{uiLanguage:'zh-Hans'});
