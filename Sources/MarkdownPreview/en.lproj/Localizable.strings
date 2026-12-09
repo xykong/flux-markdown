@@ -224,3 +224,14 @@
 "Reveal in Finder" = "Reveal in Finder";
 "The file is too large to open in FluxMarkdown. Reveal it in Finder to open it with another editor." = "The file is too large to open in FluxMarkdown. Reveal it in Finder to open it with another editor.";
 "Copy as Markdown" = "Copy as Markdown";
+
+/* === Shared UI & Error Feedback Parity === */
+"Cancel" = "Cancel";
+"Diagnostic report" = "Diagnostic report";
+"Light" = "Light";
+"Dark" = "Dark";
+"System" = "System";
+"Rich Text" = "Rich Text";
+"Markdown Source" = "Markdown Source";
+"Plain Text" = "Plain Text";
+"Clear Menu" = "Clear Menu";

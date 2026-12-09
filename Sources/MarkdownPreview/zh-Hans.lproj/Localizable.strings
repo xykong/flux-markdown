@@ -77,7 +77,7 @@
 "Open in FluxMarkdown" = "用 FluxMarkdown 打开";
 "How to Install…" = "如何安装…";
 "Download and open FluxMarkdown.dmg, quit FluxMarkdown, then drag the app into Applications and choose Replace." = "下载并打开 FluxMarkdown.dmg，退出 FluxMarkdown，再将应用拖入“应用程序”并选择“替换”。";
-"Could not save the report. You can copy it instead." = "无法保存报告，可以改为复制报告。";
+"Could not save the report. You can copy it instead." = "无法保存报告，请使用复制报告。";
 "Copy Link" = "复制链接";
 "Preview could not start" = "无法启动预览";
 "Download and reinstall FluxMarkdown, or open the document in your editor." = "请下载并重新安装 FluxMarkdown，或在编辑器中打开文档。";
@@ -224,3 +224,14 @@
 "Reveal in Finder" = "在 Finder 中显示";
 "The file is too large to open in FluxMarkdown. Reveal it in Finder to open it with another editor." = "文件过大，无法用 FluxMarkdown 打开。请在 Finder 中找到该文件，并用其他编辑器打开。";
 "Copy as Markdown" = "复制为 Markdown";
+
+/* === Shared UI & Error Feedback Parity === */
+"Cancel" = "取消";
+"Diagnostic report" = "诊断报告";
+"Light" = "浅色";
+"Dark" = "深色";
+"System" = "系统";
+"Rich Text" = "富文本";
+"Markdown Source" = "Markdown 源码";
+"Plain Text" = "纯文本";
+"Clear Menu" = "清除菜单";

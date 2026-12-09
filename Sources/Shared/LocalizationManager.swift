@@ -29,7 +29,9 @@ public enum LocalizationManager {
     /// SwiftUI's `Settings` scene, and Sparkle.
     public private(set) static var launchPreference: String = "system"
     private static var didBootstrap = false
-    public private(set) static var activeLanguage: String?
+    public static var activeLanguage: String? {
+        SwizzleBundleStorage.activeLanguage
+    }
 
     /// Install the bundle subclass, persist `AppleLanguages` so AppKit /
     /// SwiftUI / Sparkle pick up the chosen language on this process run, and
@@ -65,19 +67,35 @@ public enum LocalizationManager {
         guard let dir = lprojName(for: preference),
               let path = Bundle.main.path(forResource: dir, ofType: "lproj"),
               let bundle = Bundle(path: path) else {
-            activeLanguage = nil
-            SwizzleBundleStorage.activeBundle = nil
+            SwizzleBundleStorage.set(bundle: nil, language: nil)
             return
         }
-        activeLanguage = dir
-        SwizzleBundleStorage.activeBundle = bundle
+        SwizzleBundleStorage.set(bundle: bundle, language: dir)
     }
 }
 
-/// Holds the currently-selected sub-bundle. Module-private so only
-/// `LocalizationManager` mutates it.
+/// Thread-safe holder for the currently-selected sub-bundle.
 fileprivate enum SwizzleBundleStorage {
-    static var activeBundle: Bundle?
+    private static let lock = NSLock()
+    private static var _activeBundle: Bundle?
+    private static var _activeLanguage: String?
+
+    static var activeBundle: Bundle? {
+        lock.lock(); defer { lock.unlock() }
+        return _activeBundle
+    }
+
+    static var activeLanguage: String? {
+        lock.lock(); defer { lock.unlock() }
+        return _activeLanguage
+    }
+
+    static func set(bundle: Bundle?, language: String?) {
+        lock.lock()
+        _activeBundle = bundle
+        _activeLanguage = language
+        lock.unlock()
+    }
 }
 
 /// Subclass installed on `Bundle.main` so every `NSLocalizedString` lookup

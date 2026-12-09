@@ -57,22 +57,58 @@ enum WebRendererHost {
         return PreviewFileReader.wrapMermaidIfNeeded(content, for: url)
     }
 
+    /// Immutable preference snapshot safe to pass across threads into detached render builders.
+    struct RenderingPreferences {
+        let fontSize: Double
+        let codeHighlightTheme: String
+        let enableMermaid: Bool
+        let enableKatex: Bool
+        let enableEmoji: Bool
+        let enableTypst: Bool
+        let collapseBlockquotesByDefault: Bool
+        let showLineNumbers: Bool
+        let showCopyButtons: Bool
+        let defaultCopyFormat: String
+        let contentsSide: String
+        let uiLanguage: String
+
+        init(from preference: AppearancePreference = .shared, fontSizeOverride: Double? = nil) {
+            self.fontSize = fontSizeOverride ?? preference.baseFontSize
+            self.codeHighlightTheme = preference.codeHighlightTheme
+            self.enableMermaid = preference.enableMermaid
+            self.enableKatex = preference.enableKatex
+            self.enableEmoji = preference.enableEmoji
+            self.enableTypst = preference.enableTypst
+            self.collapseBlockquotesByDefault = preference.collapseBlockquotesByDefault
+            self.showLineNumbers = preference.showLineNumbers
+            self.showCopyButtons = preference.showCopyButtons
+            self.defaultCopyFormat = preference.defaultCopyFormat.rawValue
+            self.contentsSide = preference.contentsSide.rawValue
+            self.uiLanguage = preference.uiLanguage
+        }
+    }
+
     /// Applies user rendering preferences consistently across Host App, QuickLook, and CLI.
+    static func applyRenderingPreferences(to options: inout [String: Any],
+                                          preferences: RenderingPreferences) {
+        options["fontSize"] = preferences.fontSize
+        options["codeHighlightTheme"] = preferences.codeHighlightTheme
+        options["enableMermaid"] = preferences.enableMermaid
+        options["enableKatex"] = preferences.enableKatex
+        options["enableEmoji"] = preferences.enableEmoji
+        options["enableTypst"] = preferences.enableTypst
+        options["collapseBlockquotes"] = preferences.collapseBlockquotesByDefault
+        options["showLineNumbers"] = preferences.showLineNumbers
+        options["showCopyButtons"] = preferences.showCopyButtons
+        options["defaultCopyFormat"] = preferences.defaultCopyFormat
+        options["contentsSide"] = preferences.contentsSide
+        options["uiLanguage"] = preferences.uiLanguage
+    }
+
     static func applyRenderingPreferences(to options: inout [String: Any],
                                           preference: AppearancePreference = .shared,
                                           fontSizeOverride: Double? = nil) {
-        options["fontSize"] = fontSizeOverride ?? preference.baseFontSize
-        options["codeHighlightTheme"] = preference.codeHighlightTheme
-        options["enableMermaid"] = preference.enableMermaid
-        options["enableKatex"] = preference.enableKatex
-        options["enableEmoji"] = preference.enableEmoji
-        options["enableTypst"] = preference.enableTypst
-        options["collapseBlockquotes"] = preference.collapseBlockquotesByDefault
-        options["showLineNumbers"] = preference.showLineNumbers
-        options["showCopyButtons"] = preference.showCopyButtons
-        options["defaultCopyFormat"] = preference.defaultCopyFormat.rawValue
-        options["contentsSide"] = preference.contentsSide.rawValue
-        options["uiLanguage"] = preference.uiLanguage
+        applyRenderingPreferences(to: &options, preferences: RenderingPreferences(from: preference, fontSizeOverride: fontSizeOverride))
     }
 
     /// Enforces that non-user-click main-frame navigations may only load the bundled renderer scheme.

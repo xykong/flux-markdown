@@ -14,10 +14,6 @@
 "Appearance" = "Erscheinungsbild";
 "Check for Updates..." = "Nach Updates suchen…";
 
-/* === Context Menu / Search === */
-"Context menu search item" = "Suchen…";
-"Search menu item" = "Suchen…";
-
 /* === Toolbar Tooltips === */
 "Reload File (⌘R)" = "Datei neu laden (⌘R)";
 "Zoom Out" = "Verkleinern";

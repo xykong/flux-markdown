@@ -253,6 +253,10 @@ struct AppearanceSettingsView: View {
                     preference.uiLanguage = "fr"
                 }
                 Divider().padding(.leading, 12)
+                LanguageOptionRow(label: "Español", value: "es", current: preference.uiLanguage) {
+                    preference.uiLanguage = "es"
+                }
+                Divider().padding(.leading, 12)
                 LanguageOptionRow(label: "中文", value: "zh", current: preference.uiLanguage) {
                     preference.uiLanguage = "zh"
                 }
@@ -302,8 +306,13 @@ struct AppearanceSettingsView: View {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         task.arguments = ["-n", "-a", bundleURL.path]
-        try? task.run()
-        NSApp.terminate(nil)
+        do {
+            try task.run()
+            NSApp.terminate(nil)
+        } catch {
+            let incident = ErrorFeedback.capture(.renderer, error: error)
+            ErrorFeedback.present(incident)
+        }
     }
 
     private func LanguageOptionRow(label: String, value: String, current: String, action: @escaping () -> Void) -> some View {
@@ -328,28 +337,32 @@ struct AppearanceSettingsView: View {
 
     private func ThemeOptionButton(mode: AppearanceMode, icon: String, label: String, current: AppearanceMode, action: @escaping () -> Void) -> some View {
         let isSelected = current == mode
-        return ZStack(alignment: .bottom) {
-            if isSelected {
-                Color.accentColor.opacity(0.12)
-            } else {
-                Color(NSColor.controlBackgroundColor)
-            }
-            VStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 18))
-                Text(label)
-                    .font(.system(size: 12))
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 14)
-            .foregroundColor(isSelected ? .accentColor : .secondary)
-            .contentShape(Rectangle())
-            .onTapGesture { action() }
+        return Button(action: action) {
+            ZStack(alignment: .bottom) {
+                if isSelected {
+                    Color.accentColor.opacity(0.12)
+                } else {
+                    Color(NSColor.controlBackgroundColor)
+                }
+                VStack(spacing: 6) {
+                    Image(systemName: icon)
+                        .font(.system(size: 18))
+                    Text(label)
+                        .font(.system(size: 12))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+                .foregroundColor(isSelected ? .accentColor : .secondary)
 
-            Rectangle()
-                .fill(isSelected ? Color.accentColor : Color.clear)
-                .frame(height: 2)
+                Rectangle()
+                    .fill(isSelected ? Color.accentColor : Color.clear)
+                    .frame(height: 2)
+            }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(PlainButtonStyle())
+        .accessibilityLabel(Text(label))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .noFocusRing()
     }
 }
@@ -370,7 +383,7 @@ struct RenderingSettingsView: View {
                 FeatureToggleRow(
                     title: NSLocalizedString("Mermaid Diagrams", comment: "Mermaid toggle title"),
                     subtitle: NSLocalizedString("Flowcharts, sequence diagrams, and more", comment: "Mermaid toggle subtitle"),
-                    icon: "diagram",
+                    icon: "point.topleft.down.curvedto.point.bottomright.up",
                     isOn: Binding(get: { preference.enableMermaid }, set: { preference.enableMermaid = $0 })
                 )
                 Divider().padding(.leading, 52)

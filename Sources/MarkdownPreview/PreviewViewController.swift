@@ -152,6 +152,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     /// The limit applied to the current read, named by the incomplete-preview notice.
     private var previewReadLimit = MarkdownPreviewPolicy.previewLimit
     private var previewRevision: PreviewFileRevision?
+    private var lastTailSnapshot: PreviewFileReader.Snapshot?
+    private var didReceiveHandshakeForCurrentLoad = false
     /// Size of the file at the last complete read, and where a tail window starts in it.
     private var previewFileSize: UInt64 = 0
     private var windowStartByte: UInt64 = 0
@@ -176,6 +178,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     /// Records where a read came from, for the notices, the renderer's line numbers and Follow.
     private func applyWindow(_ snapshot: PreviewFileReader.Snapshot, limit: Int) {
         previewRevision = snapshot.revision
+        lastTailSnapshot = snapshot.tailCheckpoint != nil ? snapshot : nil
         previewReadLimit = limit
         previewFileSize = snapshot.size
         windowStartByte = snapshot.startByte
@@ -240,50 +243,20 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var securityScopedURL: URL?
     private var isSecurityScopedAccessActive: Bool = false
     
-    // MARK: - Process Pool Management
-    
-    /// Shared process pool for all WKWebView instances to reduce memory footprint.
-    /// Without this, each WKWebView creates its own Web Content process, leading to
-    /// 30+ processes (60-80MB each) when previewing multiple markdown files.
-    /// With a shared pool, all WebViews share 1-2 Web Content processes (~100-200MB total).
-    private static let sharedProcessPool = WKProcessPool()
+    // MARK: - Size Persistence Constants (forwarded to QuickLookWindowSizing)
 
-    // MARK: - Size Persistence Constants
+    public static let minimumPersistedWindowSize = QuickLookWindowSizing.minimumPersistedWindowSize
 
-    /// Minimum window size that should be persisted.
-    /// Sizes below this threshold are considered "near-minimum accidental sizes"
-    /// and will be rejected during both persistence and restore.
-    ///
-    /// Chosen threshold: 320x240
-    /// - Rationale: This is a safe minimum that allows readable content display
-    /// - Below this, the preview would be too small to be useful
-    /// - Significantly above the previous 200x200 threshold that allowed 203x269
-    public static let minimumPersistedWindowSize = CGSize(width: 320, height: 240)
-
-    // MARK: - Size Validation Helpers (Testable)
-
-    /// Determines whether a size is valid for persistence.
-    /// - Parameter size: The window size to validate
-    /// - Returns: `true` if the size meets minimum thresholds, `false` otherwise
     public static func isSizeValidForPersistence(_ size: CGSize) -> Bool {
-        return size.width >= minimumPersistedWindowSize.width &&
-               size.height >= minimumPersistedWindowSize.height
+        QuickLookWindowSizing.isSizeValidForPersistence(size)
     }
 
-    /// Clamps a persisted size for restore, rejecting obviously-bad sizes.
-    /// - Parameter size: The persisted size from UserDefaults (may be nil)
-    /// - Returns: The clamped size, or `nil` if the size should be ignored
     public static func clampPersistedSizeForRestore(_ size: CGSize?) -> CGSize? {
-        guard let size = size else { return nil }
-        return isSizeValidForPersistence(size) ? size : nil
+        QuickLookWindowSizing.clampPersistedSizeForRestore(size)
     }
 
-    /// Determines whether an invalid persisted size should be auto-cleared.
-    /// - Parameter size: The persisted size from UserDefaults (may be nil)
-    /// - Returns: `true` if the size exists but is invalid and should be cleared, `false` otherwise
     public static func shouldClearInvalidPersistedSize(_ size: CGSize?) -> Bool {
-        guard let size = size else { return false }
-        return !isSizeValidForPersistence(size)
+        QuickLookWindowSizing.shouldClearInvalidPersistedSize(size)
     }
 
     public override var acceptsFirstResponder: Bool {
@@ -333,66 +306,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var fileReadInFlight = false
     
     private func logScreenEnvironment(context: String) {
-        os_log("📊 [%{public}@] ===== SCREEN ENVIRONMENT =====", log: logger, type: .default, context)
-        
+        #if DEBUG
         let allScreens = NSScreen.screens
-        os_log("📊 [%{public}@] Total screens: %d", log: logger, type: .default, context, allScreens.count)
-        
-        for (index, screen) in allScreens.enumerated() {
-            let frame = screen.frame
-            let visibleFrame = screen.visibleFrame
-            let scale = screen.backingScaleFactor
-            let isMain = (screen == NSScreen.main)
-            os_log("📊 [%{public}@] Screen[%d] isMain=%{public}@ frame=(%.0f,%.0f,%.0fx%.0f) visible=(%.0f,%.0f,%.0fx%.0f) scale=%.1f",
-                   log: logger, type: .default, context, index,
-                   isMain ? "YES" : "NO",
-                   frame.origin.x, frame.origin.y, frame.width, frame.height,
-                   visibleFrame.origin.x, visibleFrame.origin.y, visibleFrame.width, visibleFrame.height,
-                   scale)
-        }
-        
-        let mouseLocation = NSEvent.mouseLocation
-        var mouseScreenIndex = -1
-        for (index, screen) in allScreens.enumerated() {
-            if screen.frame.contains(mouseLocation) {
-                mouseScreenIndex = index
-                break
-            }
-        }
-        os_log("📊 [%{public}@] Mouse location=(%.0f,%.0f) onScreen[%d]",
-               log: logger, type: .default, context,
-               mouseLocation.x, mouseLocation.y, mouseScreenIndex)
-        
-        if let window = self.view.window {
-            let windowFrame = window.frame
-            let windowScreen = window.screen
-            var windowScreenIndex = -1
-            if let ws = windowScreen {
-                windowScreenIndex = allScreens.firstIndex(of: ws) ?? -1
-            }
-            os_log("📊 [%{public}@] Window frame=(%.0f,%.0f,%.0fx%.0f) onScreen[%d]",
-                   log: logger, type: .default, context,
-                   windowFrame.origin.x, windowFrame.origin.y, windowFrame.width, windowFrame.height,
-                   windowScreenIndex)
-        } else {
-            os_log("📊 [%{public}@] Window: nil", log: logger, type: .default, context)
-        }
-        
-        let viewFrame = self.view.frame
-        let preferredSize = self.preferredContentSize
-        os_log("📊 [%{public}@] View frame=(%.0f,%.0f,%.0fx%.0f) preferredContentSize=(%.0fx%.0f)",
-               log: logger, type: .default, context,
-               viewFrame.origin.x, viewFrame.origin.y, viewFrame.width, viewFrame.height,
-               preferredSize.width, preferredSize.height)
-        
-        if let savedSize = AppearancePreference.shared.quickLookSize {
-            os_log("📊 [%{public}@] Saved quickLookSize=(%.0fx%.0f)",
-                   log: logger, type: .default, context, savedSize.width, savedSize.height)
-        } else {
-            os_log("📊 [%{public}@] Saved quickLookSize=nil", log: logger, type: .default, context)
-        }
-        
-        os_log("📊 [%{public}@] ===== END SCREEN ENVIRONMENT =====", log: logger, type: .default, context)
+        os_log("📊 [%{public}@] screens=%d preferred=(%.0fx%.0f)", log: logger, type: .debug,
+               context, allScreens.count, preferredContentSize.width, preferredContentSize.height)
+        #endif
     }
     
     public override init(nibName nibNameOrNil: NSNib.Name?, bundle nibBundleOrNil: Bundle?) {
@@ -588,7 +506,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         os_log("🔵 configuring WebView...", log: logger, type: .default)
         
         let webConfiguration = WKWebViewConfiguration()
-        webConfiguration.processPool = PreviewViewController.sharedProcessPool
+        webConfiguration.processPool = WebRendererHost.sharedProcessPool
         
         let preferences = WKPreferences()
         webConfiguration.preferences = preferences
@@ -610,14 +528,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         errorRegistry.onFailure = { [weak self] draft in
             guard let self else { return }; IncidentNotice.fallback(in: self.view, draft: draft)
         }
-        userContentController.add(self, name: "logger")
-        userContentController.add(self, name: "linkClicked")
-        userContentController.add(self, name: "readingToolsLayout")
-        userContentController.add(self, name: "errorFeedback")
-        userContentController.add(self, name: "blockCopy")
-        userContentController.add(self, name: "selectionCopy")
-        userContentController.add(self, name: "readingJourney")
-        userContentController.add(self, name: "diagramAction")
+        WebRendererHost.registerMessageHandlers(self, on: userContentController, names: WebRendererHost.quickLookMessageHandlers)
         webConfiguration.userContentController = userContentController
         
         let schemeHandler = LocalSchemeHandler()
@@ -843,11 +754,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
         // An offset in a tail window means nothing for the beginning shown next time.
         if let url = currentURL, !showsTailWindow {
-            webView?.evaluateJavaScript("window.scrollY || document.documentElement.scrollTop") { result, error in
+            webView?.evaluateJavaScript("window.scrollY || document.documentElement.scrollTop") { [weak self] result, error in
+                guard let self else { return }
                 if let scrollY = result as? Double, scrollY >= 0 {
                     AppearancePreference.shared.setScrollPosition(for: url.path, value: scrollY)
-                    os_log("📊 [viewWillDisappear] Saved scroll position: %.0f for %{public}@", 
-                           log: self.logger, type: .default, scrollY, url.lastPathComponent)
+                    os_log("📊 [viewWillDisappear] Saved scroll position: %.0f for %{private}@",
+                           log: self.logger, type: .debug, scrollY, url.lastPathComponent)
                 } else if let error = error {
                     os_log("🔴 [viewWillDisappear] Failed to get scroll position: %{public}@",
                            log: self.logger, type: .error, error.localizedDescription)
@@ -855,7 +767,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }
         }
         
-        os_log("📊 [viewWillDisappear] Disabling tracking NOW", log: logger, type: .default)
+        os_log("📊 [viewWillDisappear] Disabling tracking NOW", log: logger, type: .debug)
         isResizeTrackingEnabled = false
         didUserResizeSinceOpen = false
         sawLiveResizeStartForWindow = nil
@@ -863,6 +775,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         saveSizeWorkItem = nil
         resizeTrackingWorkItem?.cancel()
         resizeTrackingWorkItem = nil
+        pendingResume?.cancel()
+        pendingResume = nil
+        toastPresenter.dismiss()
+        if let keyDownEventMonitor {
+            NSEvent.removeMonitor(keyDownEventMonitor)
+            self.keyDownEventMonitor = nil
+        }
         
         cleanupWebView()
         stopSecurityScopedAccessIfNeeded()
@@ -871,18 +790,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private func cleanupWebView() {
         guard let webView = webView else { return }
         
-        os_log("🔵 Cleaning up WKWebView (PID: %d, WebView: %p)", log: logger, type: .default, getpid(), webView)
+        os_log("🔵 Cleaning up WKWebView (PID: %d, WebView: %p)", log: logger, type: .debug, getpid(), webView)
         
         cancelHandshakeTimeout()
         
         webView.stopLoading()
         webView.navigationDelegate = nil
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "logger")
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "linkClicked")
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "readingToolsLayout")
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "errorFeedback")
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "blockCopy")
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "selectionCopy")
+        WebRendererHost.removeMessageHandlers(from: webView.configuration.userContentController, names: WebRendererHost.quickLookMessageHandlers)
         
         for recognizer in webView.gestureRecognizers where recognizer is NSClickGestureRecognizer {
             webView.removeGestureRecognizer(recognizer)
@@ -892,7 +806,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         
         self.webView = nil
         
-        os_log("🔵 WKWebView cleanup complete", log: logger, type: .default)
+        os_log("🔵 WKWebView cleanup complete", log: logger, type: .debug)
     }
     
     deinit {
@@ -1043,12 +957,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             if self.isWebViewLoaded {
                 self.renderCurrentMode()
                 
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                    guard let self, let webView = self.webView else { return }
                     let scrollJS = "window.scrollTo({ top: \(scrollY), behavior: 'auto' });"
-                    self.webView.evaluateJavaScript(scrollJS) { _, error in
-                        if error == nil {
-                            os_log("🔵 Restored scroll position: %.0f after mode switch", 
-                                   log: self.logger, type: .default, scrollY)
+                    webView.evaluateJavaScript(scrollJS) { [weak self] _, error in
+                        if error == nil, let logger = self?.logger {
+                            os_log("🔵 Restored scroll position: %.0f after mode switch",
+                                   log: logger, type: .debug, scrollY)
                         }
                     }
                 }
@@ -1271,9 +1186,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             window.updateTheme('\(theme)');
         }
         """
-        webView.evaluateJavaScript(js) { _, error in
-            if let error = error {
-                os_log("🔴 updateTheme JS error: %{public}@", log: self.logger, type: .error, error.localizedDescription)
+        webView?.evaluateJavaScript(js) { [weak self] _, error in
+            if let error = error, let logger = self?.logger {
+                os_log("🔴 updateTheme JS error: %{public}@", log: logger, type: .error, error.localizedDescription)
             }
         }
     }
@@ -1352,11 +1267,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             """
         }
         
-        self.webView.evaluateJavaScript(callJs) { (innerResult, innerError) in
-            guard self.renderVersion.isCurrent(usageRenderVersion) else { return }
+        self.webView?.evaluateJavaScript(callJs) { [weak self] (innerResult, innerError) in
+            guard let self, self.renderVersion.isCurrent(usageRenderVersion) else { return }
             if self.scrollToTopAfterRender {
                 self.scrollToTopAfterRender = false
-                self.webView.evaluateJavaScript("window.scrollTo({ top: 0, behavior: 'auto' });", completionHandler: nil)
+                self.webView?.evaluateJavaScript("window.scrollTo({ top: 0, behavior: 'auto' });", completionHandler: nil)
             }
             if let innerError = innerError {
                 os_log("🔴 JS Execution Error (renderSource): %{public}@", log: self.logger, type: .error, innerError.localizedDescription)
@@ -1513,6 +1428,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     }
     
     public func preparePreviewOfFile(at url: URL, completionHandler handler: @escaping (Error?) -> Void) {
+        LocalizationManager.apply(languageCode: AppearancePreference.shared.uiLanguage)
         windowStartByte = 0; windowStartLine = 0; scrollToTopAfterRender = false
         stopFollowing()
         stopFileMonitoring()
@@ -1520,10 +1436,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         followPollBusy = false
         followState.reset()
         previewRevision = nil
+        lastTailSnapshot = nil
         webView?.evaluateJavaScript("window.invalidateRender && window.invalidateRender();", completionHandler: nil)
         _ = errorRegistry.beginDocument()
         for notice in view.subviews.compactMap({ $0 as? IncidentNotice }) { notice.removeFromSuperview() }
-        os_log("🔵 preparePreviewOfFile called for: %{public}@", log: logger, type: .default, url.path)
+        os_log("🔵 preparePreviewOfFile called for: %{private}@", log: logger, type: .default, url.path)
         renderVersion.next()
         let readVersion = fileReadVersion.next()
         fileReadInFlight = false
@@ -1649,17 +1566,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             localSchemeHandler?.allowedFileURLs = []
         }
 
-        let capturedUILanguage = AppearancePreference.shared.uiLanguage
-        let capturedCollapseBlockquotes = AppearancePreference.shared.collapseBlockquotesByDefault
-        let capturedContentsSide = AppearancePreference.shared.contentsSide.rawValue
-        let capturedShowCopyButtons = AppearancePreference.shared.showCopyButtons
-        let capturedDefaultCopyFormat = AppearancePreference.shared.defaultCopyFormat.rawValue
-        let capturedShowLineNumbers = AppearancePreference.shared.showLineNumbers
         let capturedPrevMarkdown = self.prevMarkdown
         let capturedPreviewMode = self.currentPreviewMode
         let capturedFontSize: Double = (capturedPreviewMode == .compact)
             ? AppearancePreference.shared.finderPaneFontSize
             : AppearancePreference.shared.baseFontSize
+        let capturedPreferences = WebRendererHost.RenderingPreferences(from: .shared, fontSizeOverride: capturedFontSize)
         self.prevMarkdown = nil
         usage.rendering()
         usageReady = false
@@ -1675,7 +1587,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             guard let self = self else { return }
             
             let contextValue = capturedPreviewMode == .compact ? "finder" : "quicklook"
-            var options: [String: Any] = ["theme": theme, "context": contextValue, "uiLanguage": capturedUILanguage, "collapseBlockquotes": capturedCollapseBlockquotes, "showLineNumbers": capturedShowLineNumbers, "showCopyButtons": capturedShowCopyButtons, "defaultCopyFormat": capturedDefaultCopyFormat, "contentsSide": capturedContentsSide, "fontSize": capturedFontSize, "renderVersion": capturedRenderVersion]
+            var options: [String: Any] = ["theme": theme, "context": contextValue, "renderVersion": capturedRenderVersion]
+            WebRendererHost.applyRenderingPreferences(to: &options, preferences: capturedPreferences)
             options["documentGeneration"] = capturedDocumentGeneration
             options["followFile"] = capturedFollowCapability
             if appended != nil { options["followAppendBase"] = baseLength }
@@ -1723,19 +1636,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 ErrorFeedback.capture(.renderer, phase: .started, scope: self.errorRegistry.scope)
                 self.webView.evaluateJavaScript("window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)');", completionHandler: nil)
                 self.logDiagnosticStage(.renderStarted)
-                self.webView.callAsyncJavaScript(
+                self.webView?.callAsyncJavaScript(
                     callJs,
                     arguments: ["probeHeading": QuickLookProbeEvidence.heading, "probeBoldText": QuickLookProbeEvidence.boldText],
                     in: nil,
                     in: WKContentWorld.page
-                ) { result in
-                    guard self.renderVersion.isCurrent(capturedRenderVersion), self.currentURL == capturedURL else { return }
+                ) { [weak self] result in
+                    guard let self, self.renderVersion.isCurrent(capturedRenderVersion), self.currentURL == capturedURL else { return }
                     self.followRenderBusy = false
                     switch result {
                     case .failure(let error):
                         self.stopFollowing()
                         os_log("🔴 JS Execution Error (renderMarkdown): %{public}@", log: self.logger, type: .error, error.localizedDescription)
-                self.showFailure(.renderer, error: error)
+                        self.showFailure(.renderer, error: error)
                     case .success(let value):
                         if (value as? [String: Any])?["needsFullRender"] as? Bool == true {
                             self.renderPendingMarkdown()
@@ -1765,18 +1678,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     
                     if self.scrollToTopAfterRender {
                         self.scrollToTopAfterRender = false
-                        self.webView.evaluateJavaScript("window.scrollTo({ top: 0, behavior: 'auto' });", completionHandler: nil)
+                        self.webView?.evaluateJavaScript("window.scrollTo({ top: 0, behavior: 'auto' });", completionHandler: nil)
                     } else if !self.followState.enabled, let url = self.currentURL,
                        let savedScrollY = AppearancePreference.shared.getScrollPosition(for: url.path),
                        savedScrollY > 0, ReadingJourneyStore.shared.state(for:url)==nil {
                         
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                            guard self.renderVersion.isCurrent(capturedRenderVersion), self.currentURL == capturedURL else { return }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                            guard let self, self.renderVersion.isCurrent(capturedRenderVersion), self.currentURL == capturedURL else { return }
                             let scrollJS = "window.scrollTo({ top: \(savedScrollY), behavior: 'auto' });"
-                            self.webView.evaluateJavaScript(scrollJS) { _, error in
+                            self.webView?.evaluateJavaScript(scrollJS) { [weak self] _, error in
+                                guard let self else { return }
                                 if error == nil {
-                                    os_log("📊 [renderPendingMarkdown] Restored scroll position: %.0f for %{public}@",
-                                           log: self.logger, type: .default, savedScrollY, url.lastPathComponent)
+                                    os_log("📊 [renderPendingMarkdown] Restored scroll position: %.0f for %{private}@",
+                                           log: self.logger, type: .debug, savedScrollY, url.lastPathComponent)
                                 } else {
                                     os_log("🔴 [renderPendingMarkdown] Failed to restore scroll position: %{public}@",
                                            log: self.logger, type: .error, error!.localizedDescription)
@@ -1790,17 +1704,18 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     }
     
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        os_log("🔵 WebView didFinish navigation (waiting for handshake)", log: logger, type: .debug)
-        // Always reset isWebViewLoaded on navigation finish.
-        // This handles browser-initiated reloads (e.g., right-click > Reload)
-        // where didStartProvisionalNavigation may not be called.
-        isWebViewLoaded = false
-        isSearchReady = false
-        startHandshakeTimeout()
+        os_log("🔵 WebView didFinish navigation (handshakeReceived=%{public}@)", log: logger, type: .debug, didReceiveHandshakeForCurrentLoad ? "true" : "false")
+        // Do not clobber a rendererReady handshake that arrived before didFinish.
+        if !didReceiveHandshakeForCurrentLoad {
+            isWebViewLoaded = false
+            isSearchReady = false
+            startHandshakeTimeout()
+        }
     }
 
     public func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         os_log("🔵 WebView didStartProvisionalNavigation (resetting state)", log: logger, type: .debug)
+        didReceiveHandshakeForCurrentLoad = false
         isWebViewLoaded = false
         isSearchReady = false
         cancelHandshakeTimeout()
@@ -1821,15 +1736,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     public func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard navigationAction.navigationType == .linkActivated,
               let url = navigationAction.request.url else {
-            decisionHandler(.allow)
+            let allowed = WebRendererHost.allowsNonLinkNavigation(
+                url: navigationAction.request.url,
+                isMainFrame: navigationAction.targetFrame?.isMainFrame ?? true
+            )
+            decisionHandler(allowed ? .allow : .cancel)
             return
         }
         
-        os_log("🔵 Link clicked: %{public}@", log: logger, type: .default, url.absoluteString)
-        os_log("🔵   - scheme: %{public}@, isFileURL: %{public}@, path: %{public}@", 
-               log: logger, type: .default, 
-               url.scheme ?? "nil", 
-               url.isFileURL ? "YES" : "NO", 
+        os_log("🔵 Link clicked: %{private}@", log: logger, type: .debug, url.absoluteString)
+        os_log("🔵   - scheme: %{public}@, isFileURL: %{public}@, path: %{private}@",
+               log: logger, type: .debug,
+               url.scheme ?? "nil",
+               url.isFileURL ? "YES" : "NO",
                url.path)
         
         if let fragment = url.fragment, !fragment.isEmpty {
@@ -1844,29 +1763,29 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             let isSameDocument = targetPath.isEmpty || currentPath == targetPath || url.scheme == nil
             
             if isSameDocument {
-                os_log("🔵 Same-document anchor link, letting JavaScript handle it", log: logger, type: .default)
+                os_log("🔵 Same-document anchor link, letting JavaScript handle it", log: logger, type: .debug)
                 decisionHandler(.cancel)
                 return
             }
         }
         
         if url.scheme == "http" || url.scheme == "https" {
-            os_log("🔵 Opening external URL in browser: %{public}@", log: logger, type: .default, url.absoluteString)
+            os_log("🔵 Opening external URL in browser: %{private}@", log: logger, type: .debug, url.absoluteString)
             NSWorkspace.shared.open(url)
             decisionHandler(.cancel)
             return
         }
         
         if url.isFileURL {
-            os_log("🔵 Opening local file with default app: %{public}@ (extension: %{public}@)", 
-                   log: logger, type: .default, url.path, url.pathExtension)
+            os_log("🔵 Opening local file with default app: %{private}@ (extension: %{public}@)",
+                   log: logger, type: .debug, url.path, url.pathExtension)
             NSWorkspace.shared.open(url)
             decisionHandler(.cancel)
             return
         }
         
-        os_log("🔵 Allowing navigation (unhandled scheme: %{public}@)", log: logger, type: .default, url.scheme ?? "nil")
-        decisionHandler(.allow)
+        os_log("🔵 Blocking unhandled link scheme: %{public}@", log: logger, type: .debug, url.scheme ?? "nil")
+        decisionHandler(.cancel)
     }
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -1896,6 +1815,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 os_log("🟢 Renderer Handshake Received!", log: logger, type: .default)
                 cancelHandshakeTimeout()
                 
+                didReceiveHandshakeForCurrentLoad = true
                 isWebViewLoaded = true
                 logDiagnosticStage(.handshake)
                 renderCurrentMode()
@@ -1904,7 +1824,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             themeTrailingConstraint?.constant = -ReadingToolbarLayout.trailingInset(body: message.body, zoom: 1)
             view.needsLayout = true
         } else if message.name == "linkClicked", let href = message.body as? String {
-            os_log("🔵 Link clicked from JS: %{public}@", log: logger, type: .default, href)
+            os_log("🔵 Link clicked from JS: %{private}@", log: logger, type: .debug, href)
             handleLinkClick(href: href)
         }
     }
@@ -1925,9 +1845,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         if href.starts(with: "http://") || href.starts(with: "https://") {
             if let url = URL(string: href) {
-                os_log("🔵 Opening external URL: %{public}@", log: logger, type: .default, href)
+                os_log("🔵 Opening external URL: %{private}@", log: logger, type: .debug, href)
                 let success = NSWorkspace.shared.open(url)
-                os_log("🔵 NSWorkspace.open result: %{public}@", log: logger, type: .default, success ? "SUCCESS" : "FAILED")
+                os_log("🔵 NSWorkspace.open result: %{public}@", log: logger, type: .debug, success ? "SUCCESS" : "FAILED")
                 
                 if !success {
                     os_log("🔴 Failed to open URL in QuickLook Extension sandbox", log: logger, type: .error)
@@ -1937,12 +1857,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return
         }
         
-        os_log("🔵 Local file link clicked: %{public}@", log: logger, type: .default, href)
+        os_log("🔵 Local file link clicked: %{private}@", log: logger, type: .debug, href)
         showLinkUnsupportedToast()
     }
     
-    private var toastView: NSView?
-    private var toastDismissWorkItem: DispatchWorkItem?
+    private let toastPresenter = QuickLookToastPresenter()
     
     private func showLinkUnsupportedToast() {
         showFailure(.link)
@@ -1958,97 +1877,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     }
 
     private func showToast(message: String, hint: String?, iconName: String, duration: TimeInterval = 3) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-
-            self.toastDismissWorkItem?.cancel()
-            self.toastDismissWorkItem = nil
-            self.toastView?.removeFromSuperview()
-            self.toastView = nil
-            
-            let toastContainer = NSView()
-            toastContainer.wantsLayer = true
-            toastContainer.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.95).cgColor
-            toastContainer.layer?.cornerRadius = 8
-            toastContainer.translatesAutoresizingMaskIntoConstraints = false
-            
-            let iconImageView = NSImageView()
-            iconImageView.image = NSImage(systemSymbolName: iconName, accessibilityDescription: nil)
-            iconImageView.contentTintColor = .white
-            iconImageView.translatesAutoresizingMaskIntoConstraints = false
-            
-            let messageLabel = NSTextField(labelWithString: message)
-            messageLabel.textColor = .white
-            messageLabel.font = .systemFont(ofSize: 13, weight: .medium)
-            messageLabel.translatesAutoresizingMaskIntoConstraints = false
-            
-            let hintLabel = hint.map { text -> NSTextField in
-                let label = NSTextField(wrappingLabelWithString: text)
-                label.textColor = NSColor.white.withAlphaComponent(0.9)
-                label.font = .systemFont(ofSize: 11)
-                label.translatesAutoresizingMaskIntoConstraints = false
-                return label
-            }
-            
-            toastContainer.addSubview(iconImageView)
-            toastContainer.addSubview(messageLabel)
-            if let hintLabel {
-                toastContainer.addSubview(hintLabel)
-            }
-            self.view.addSubview(toastContainer)
-
-            var constraints = [
-                toastContainer.topAnchor.constraint(equalTo: self.view.topAnchor, constant: 16),
-                toastContainer.centerXAnchor.constraint(equalTo: self.view.centerXAnchor),
-                toastContainer.widthAnchor.constraint(lessThanOrEqualToConstant: 500),
-                toastContainer.widthAnchor.constraint(lessThanOrEqualTo: self.view.widthAnchor, constant: -32),
-                
-                iconImageView.leadingAnchor.constraint(equalTo: toastContainer.leadingAnchor, constant: 12),
-                iconImageView.centerYAnchor.constraint(equalTo: toastContainer.centerYAnchor),
-                iconImageView.widthAnchor.constraint(equalToConstant: 20),
-                iconImageView.heightAnchor.constraint(equalToConstant: 20),
-                
-                messageLabel.leadingAnchor.constraint(equalTo: iconImageView.trailingAnchor, constant: 8),
-                messageLabel.trailingAnchor.constraint(equalTo: toastContainer.trailingAnchor, constant: -12),
-                messageLabel.topAnchor.constraint(equalTo: toastContainer.topAnchor, constant: 10)
-            ]
-
-            if let hintLabel {
-                constraints += [
-                    hintLabel.leadingAnchor.constraint(equalTo: messageLabel.leadingAnchor),
-                    hintLabel.trailingAnchor.constraint(equalTo: messageLabel.trailingAnchor),
-                    hintLabel.topAnchor.constraint(equalTo: messageLabel.bottomAnchor, constant: 2),
-                    hintLabel.bottomAnchor.constraint(equalTo: toastContainer.bottomAnchor, constant: -10)
-                ]
-            } else {
-                constraints.append(messageLabel.bottomAnchor.constraint(equalTo: toastContainer.bottomAnchor, constant: -10))
-            }
-
-            NSLayoutConstraint.activate(constraints)
-            
-            self.toastView = toastContainer
-            
-            toastContainer.alphaValue = 0
-            NSAnimationContext.runAnimationGroup({ context in
-                context.duration = 0.3
-                toastContainer.animator().alphaValue = 1
-            })
-            
-            let dismissWorkItem = DispatchWorkItem { [weak self] in
-                guard let self = self, let toast = self.toastView else { return }
-                
-                NSAnimationContext.runAnimationGroup({ context in
-                    context.duration = 0.3
-                    toast.animator().alphaValue = 0
-                }, completionHandler: {
-                    toast.removeFromSuperview()
-                    self.toastView = nil
-                    self.toastDismissWorkItem = nil
-                })
-            }
-            self.toastDismissWorkItem = dismissWorkItem
-            DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: dismissWorkItem)
-        }
+        toastPresenter.show(in: view, message: message, hint: hint, iconName: iconName, duration: duration)
     }
     
     private func startHandshakeTimeout() {
@@ -2231,24 +2060,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         windowFrame: CGRect? = nil,
         visibleScreenFrame: CGRect? = nil
     ) -> Bool {
-        guard !isFullScreenTransitionInProgress, !styleMask.contains(.fullScreen) else {
-            return false
-        }
-
-        guard let windowFrame, let visibleScreenFrame else {
-            return true
-        }
-
-        // Quick Look full screen is hosted in a remote window that does not
-        // forward full-screen notifications or expose .fullScreen here.
-        let tolerance: CGFloat = 2
-        let fillsVisibleScreen =
-            abs(windowFrame.minX - visibleScreenFrame.minX) <= tolerance &&
-            abs(windowFrame.minY - visibleScreenFrame.minY) <= tolerance &&
-            abs(windowFrame.maxX - visibleScreenFrame.maxX) <= tolerance &&
-            abs(windowFrame.maxY - visibleScreenFrame.maxY) <= tolerance
-
-        return !fillsVisibleScreen
+        QuickLookWindowSizing.shouldTrackWindowSize(
+            styleMask: styleMask,
+            isFullScreenTransitionInProgress: isFullScreenTransitionInProgress,
+            windowFrame: windowFrame,
+            visibleScreenFrame: visibleScreenFrame
+        )
     }
 
     @objc private func windowWillEnterFullScreen(_ notification: Notification) {
@@ -2313,28 +2130,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     #endif
     
     private func constrainSizeToScreen(_ size: CGSize, screen: NSScreen?) -> CGSize {
-        guard let screen = screen else { return size }
-        
-        let screenFrame = screen.visibleFrame
-        let maxWidth = screenFrame.width * 0.95
-        let maxHeight = screenFrame.height * 0.95
-        
-        if size.width <= maxWidth && size.height <= maxHeight {
-            return size
-        }
-        
-        let widthRatio = maxWidth / size.width
-        let heightRatio = maxHeight / size.height
-        let ratio = min(widthRatio, heightRatio)
-        
-        let constrainedSize = CGSize(width: size.width * ratio, height: size.height * ratio)
-        os_log("🔵 Constraining size from %.0fx%.0f to %.0fx%.0f for screen %.0fx%.0f",
-               log: logger, type: .debug,
-               size.width, size.height,
-               constrainedSize.width, constrainedSize.height,
-               screenFrame.width, screenFrame.height)
-        
-        return constrainedSize
+        QuickLookWindowSizing.constrainSizeToScreen(size, screen: screen, logger: logger)
     }
     
     private func getTargetScreen() -> NSScreen? {
@@ -2401,10 +2197,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let following = followState.enabled
         let limit = MarkdownPreviewPolicy.readLimit(for: url)
         let previousRevision = !following && showsTailWindow ? nil : previewRevision
+        let previousTailSnapshot = following ? lastTailSnapshot : nil
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result<PreviewFileReader.Snapshot?, Error> {
                 if onlyIfChanged, try PreviewFileReader.revision(at: url) == previousRevision { return nil }
-                return following ? try PreviewFileReader.readTail(url, window: limit) : try PreviewFileReader.read(url, limit: limit)
+                return following ? try PreviewFileReader.readTail(url, window: limit, previous: previousTailSnapshot) : try PreviewFileReader.read(url, limit: limit)
             }
             DispatchQueue.main.async {
                 guard self.fileReadVersion.isCurrent(version), self.currentURL == url else { completion?(false); return }

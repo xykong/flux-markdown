@@ -332,20 +332,20 @@ final class ToolbarButtonHitAreaTests: XCTestCase {
         )
     }
 
-    func testMainAppToolbarOutcomeToastsKeepImmediateHistoricalFeedback() throws {
+    func testMainAppToolbarOutcomeToastsComeFromScopedWindowCompletion() throws {
         let root = try projectRoot()
         let mainAppSourcePath = root.appendingPathComponent("Sources/Markdown/MarkdownApp.swift").path
         let mainAppSource = try String(contentsOfFile: mainAppSourcePath, encoding: .utf8)
 
         XCTAssertEqual(
             mainAppSource.components(separatedBy: "showToolbarToast(reloadSuccessToastMessage)").count - 1,
-            2,
-            "Reload should keep the historical immediate visible feedback and still handle the scoped reload success notification."
+            1,
+            "Reload success toast should only be triggered after ToolbarFeedbackObserver confirms actual reload success, avoiding a false success flash when reload fails."
         )
         XCTAssertEqual(
             mainAppSource.components(separatedBy: "showToolbarToast(resetZoomToastMessage)").count - 1,
-            2,
-            "Reset zoom should show immediate toolbar feedback and still handle the scoped completion notification."
+            1,
+            "Reset zoom toast should be triggered once from the scoped completion notification instead of flickering twice."
         )
     }
 

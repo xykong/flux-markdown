@@ -143,6 +143,11 @@ struct WindowAccessor: NSViewRepresentable {
         if let fileURL, let window = nsView.window { Self.applyPendingSearchPlacement(to: window, for: fileURL) }
     }
 
+    static func dismantleNSView(_ nsView: WindowObservingView, coordinator: Coordinator) {
+        nsView.onWindowAttach = nil
+        coordinator.stopMonitoring()
+    }
+
     @discardableResult static func applyPendingSearchPlacement(to window: NSWindow, for url: URL) -> CGRect? {
         guard let placement = DocumentWindowPlacementStore.shared.consume(for: url), !isInFullScreenContext(window) else { return nil }
         let screens = NSScreen.screens.compactMap { screen -> SearchWindowPlacement.Screen? in
@@ -282,7 +287,7 @@ struct WindowAccessor: NSViewRepresentable {
             case settled
         }
 
-        var window: NSWindow?
+        weak var window: NSWindow?
         var observers: [NSObjectProtocol] = []
         private var startupPhase: StartupPhase = .settled
         private var isFullScreenTransitionInProgress = false
@@ -292,17 +297,20 @@ struct WindowAccessor: NSViewRepresentable {
         private var isRestoringCrossScreenSize = false
         
         deinit {
+            stopMonitoring()
+        }
+
+        func stopMonitoring() {
             observers.forEach { NotificationCenter.default.removeObserver($0) }
+            observers.removeAll()
+            window = nil
         }
         
         func monitor(window: NSWindow, startupPhase: StartupPhase) {
+            stopMonitoring()
             self.window = window
             self.startupPhase = startupPhase
             self.lastScreenID = WindowAccessor.screenIdentifier(for: window.screen)
-            
-            // Clean up old observers
-            observers.forEach { NotificationCenter.default.removeObserver($0) }
-            observers.removeAll()
             
             let center = NotificationCenter.default
             
@@ -310,16 +318,19 @@ struct WindowAccessor: NSViewRepresentable {
                 MainActor.assumeIsolated { self?.saveFrame() }
             })
 
-            observers.append(center.addObserver(forName: NSWindow.willMoveNotification, object: window, queue: .main) { [weak self] _ in
+            observers.append(center.addObserver(forName: NSWindow.willMoveNotification, object: window, queue: .main) { [weak self, weak window] _ in
                 MainActor.assumeIsolated {
-                    guard let self, !window.inLiveResize, !WindowAccessor.isInFullScreenContext(window) else { return }
+                    guard let self, let window, !window.inLiveResize, !WindowAccessor.isInFullScreenContext(window) else { return }
                     self.frameBeforeScreenMove = window.frame
                     self.screenBeforeMoveID = self.lastScreenID ?? WindowAccessor.screenIdentifier(for: window.screen)
                 }
             })
 
-            observers.append(center.addObserver(forName: NSWindow.didMoveNotification, object: window, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.handleWindowMove(window) }
+            observers.append(center.addObserver(forName: NSWindow.didMoveNotification, object: window, queue: .main) { [weak self, weak window] _ in
+                MainActor.assumeIsolated {
+                    guard let window else { return }
+                    self?.handleWindowMove(window)
+                }
             })
 
             observers.append(center.addObserver(forName: NSWindow.willEnterFullScreenNotification, object: window, queue: .main) { [weak self] _ in
@@ -339,6 +350,10 @@ struct WindowAccessor: NSViewRepresentable {
                     self?.isFullScreenTransitionInProgress = false
                     self?.saveFrame()
                 }
+            })
+
+            observers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.stopMonitoring() }
             })
 
             settleStartupPersistenceGate(after: 1.0)

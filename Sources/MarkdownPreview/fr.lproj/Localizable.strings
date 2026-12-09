@@ -77,7 +77,7 @@
 "Open in FluxMarkdown" = "Ouvrir dans FluxMarkdown";
 "How to Install…" = "Comment installer…";
 "Download and open FluxMarkdown.dmg, quit FluxMarkdown, then drag the app into Applications and choose Replace." = "Téléchargez et ouvrez FluxMarkdown.dmg, quittez FluxMarkdown, puis faites glisser l’app dans Applications et choisissez Remplacer.";
-"Could not save the report. You can copy it instead." = "Impossible d’enregistrer le rapport. Vous pouvez le copier à la place.";
+"Could not save the report. You can copy it instead." = "Impossible d’enregistrer le rapport. Vous pouvez le copier.";
 "Copy Link" = "Copier le lien";
 "Preview could not start" = "Impossible de démarrer l’aperçu";
 "Download and reinstall FluxMarkdown, or open the document in your editor." = "Téléchargez et réinstallez FluxMarkdown, ou ouvrez le document dans votre éditeur.";
@@ -224,3 +224,14 @@
 "Reveal in Finder" = "Afficher dans le Finder";
 "The file is too large to open in FluxMarkdown. Reveal it in Finder to open it with another editor." = "Le fichier est trop volumineux pour FluxMarkdown. Affichez-le dans le Finder pour l’ouvrir avec un autre éditeur.";
 "Copy as Markdown" = "Copier en Markdown";
+
+/* === Shared UI & Error Feedback Parity === */
+"Cancel" = "Annuler";
+"Diagnostic report" = "Rapport de diagnostic";
+"Light" = "Clair";
+"Dark" = "Sombre";
+"System" = "Système";
+"Rich Text" = "Texte enrichi";
+"Markdown Source" = "Source Markdown";
+"Plain Text" = "Texte brut";
+"Clear Menu" = "Effacer le menu";

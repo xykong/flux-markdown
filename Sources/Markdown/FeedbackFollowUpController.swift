@@ -15,8 +15,18 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var nextCheck = Date.distantPast
     private var rateLimitUntil = Date.distantPast
     private var window: NSWindow?
-    private var notified: Set<String> {
-        get { Set(UserDefaults.standard.stringArray(forKey: "feedback.notifiedReplies") ?? []) }
+    static func appendNotifiedID(_ id: String, to existing: [String], limit: Int = 1000) -> [String] {
+        guard !existing.contains(id) else { return existing }
+        var updated = existing
+        updated.append(id)
+        if updated.count > limit {
+            updated.removeFirst(updated.count - limit)
+        }
+        return updated
+    }
+
+    private var notifiedLog: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "feedback.notifiedReplies") ?? [] }
         set { UserDefaults.standard.set(Array(newValue.suffix(1000)), forKey: "feedback.notifiedReplies") }
     }
     private var cache: [String: (String?, Data)] = [:]
@@ -169,15 +179,23 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private func notifyNewReplies() {
         guard systemNotificationsAvailable, enabled else { return }
         let grouped = Dictionary(grouping: state.unread, by: { $0.issue.number })
+        var sent = notifiedLog
+        var sentSet = Set(sent)
+        var changed = false
         for items in grouped.values {
-            guard let item = items.first, let latest = items.last, !notified.contains(latest.id) else { continue }
-            var sent = notified; sent.insert(latest.id); notified = sent
+            guard let item = items.first, let latest = items.last, !sentSet.contains(latest.id) else { continue }
+            sent = Self.appendNotifiedID(latest.id, to: sent, limit: 1000)
+            sentSet.insert(latest.id)
+            changed = true
             let content = UNMutableNotificationContent()
             content.title = "FluxMarkdown · #\(item.issue.number)"
             content.body = ErrorFeedback.text("Your Issue has a new reply. Click to open it.")
             content.userInfo = ["reply": item.id]
             content.threadIdentifier = "issue-\(item.issue.number)"
             UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "issue-\(item.issue.number)", content: content, trigger: nil))
+        }
+        if changed {
+            notifiedLog = sent
         }
     }
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {

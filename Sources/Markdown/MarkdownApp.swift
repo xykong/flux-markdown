@@ -7,7 +7,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private static let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "App")
     let updaterController = AppUpdaterController()
 
-    private var preferenceObservationTimer: Timer?
     private var launchWelcomeWindow: NSWindowController?
 
     func applicationWillUpdate(_ notification: Notification) {
@@ -55,9 +54,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         _ = StarReminderStore.shared
         NotificationCenter.default.addObserver(forName: Notification.Name("FluxMarkdown.TestQuickLook"), object: nil, queue: .main) { _ in
             QuickLookSelfTest.shared.show()
-        }
-        preferenceObservationTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in
-            AppearancePreference.shared.observePreferenceChanges()
         }
         os_log("Sparkle updater controller initialized", log: AppDelegate.logger, type: .info)
 
@@ -143,13 +139,39 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+private struct DocumentViewModeKey: FocusedValueKey {
+    typealias Value = Binding<ViewMode>
+}
+
+private extension FocusedValues {
+    var documentViewMode: Binding<ViewMode>? {
+        get { self[DocumentViewModeKey.self] }
+        set { self[DocumentViewModeKey.self] = newValue }
+    }
+}
+
+private struct ViewModeCommandButton: View {
+    @FocusedBinding(\.documentViewMode) private var viewMode: ViewMode?
+
+    var body: some View {
+        Button(action: {
+            guard let current = viewMode else { return }
+            viewMode = (current == .preview) ? .source : .preview
+        }) {
+            Text(viewMode == .source
+                 ? NSLocalizedString("Show Preview", comment: "Show preview menu item")
+                 : NSLocalizedString("Show Source", comment: "Show source menu item"))
+        }
+        .keyboardShortcut("m", modifiers: [.command, .shift])
+        .disabled(viewMode == nil)
+    }
+}
+
 struct MarkdownApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @ObservedObject var preference = AppearancePreference.shared
     @ObservedObject private var readingJourney=ReadingJourneyStore.shared
     @ObservedObject private var feedbackFollowUp = FeedbackFollowUpController.shared
-
-    @State private var viewMode: ViewMode = .preview
 
     var body: some Scene {
         WindowGroup {
@@ -158,7 +180,7 @@ struct MarkdownApp: App {
         .windowStyle(.titleBar)
 
         DocumentGroup(newDocument: MarkdownDocument()) { file in
-            DocumentPreviewScene(file: file, preference: preference, viewMode: $viewMode)
+            DocumentPreviewScene(file: file, preference: preference)
         }
         .commands {
             DocumentPathCommands()
@@ -251,14 +273,7 @@ struct MarkdownApp: App {
                 Button(NSLocalizedString("Forward",comment:"Reading navigation")){NotificationCenter.default.post(name:Notification.Name("FluxMarkdown.readingForward"),object:nil)}.keyboardShortcut("]").disabled(!readingJourney.canForward)
                 Divider()
 
-                Button(action: {
-                    viewMode = (viewMode == .preview) ? .source : .preview
-                }) {
-                    Text(viewMode == .source
-                         ? NSLocalizedString("Show Preview", comment: "Show preview menu item")
-                         : NSLocalizedString("Show Source", comment: "Show source menu item"))
-                }
-                .keyboardShortcut("m", modifiers: [.command, .shift])
+                ViewModeCommandButton()
 
                 Button(NSLocalizedString("Reset Zoom", comment: "Reset zoom menu item")) {
                     NotificationCenter.default.post(name: .resetZoom, object: nil)
@@ -314,7 +329,7 @@ struct MarkdownApp: App {
 private struct DocumentPreviewScene: View {
     let file: FileDocumentConfiguration<MarkdownDocument>
     @ObservedObject var preference: AppearancePreference
-    @Binding var viewMode: ViewMode
+    @State private var viewMode: ViewMode = .preview
     @StateObject private var starReminder = StarReminderSession()
     @State private var toolbarToast: ToolbarToastState?
     @State private var nativeToolbarTrailingInset: CGFloat = 10
@@ -324,10 +339,9 @@ private struct DocumentPreviewScene: View {
     private let reloadFailureToastMessage = NSLocalizedString("Reload failed", comment: "Reload failure toast")
     private let resetZoomToastMessage = NSLocalizedString("Zoom reset", comment: "Reset zoom toast")
 
-    init(file: FileDocumentConfiguration<MarkdownDocument>, preference: AppearancePreference, viewMode: Binding<ViewMode>) {
+    init(file: FileDocumentConfiguration<MarkdownDocument>, preference: AppearancePreference) {
         self.file = file
         self.preference = preference
-        self._viewMode = viewMode
         let savedFrame = AppearancePreference.shared.hostWindowFrame
         self.initialContentSize = WindowAccessor.initialDocumentContentSize(savedFrame: savedFrame)
     }
@@ -370,7 +384,6 @@ private struct DocumentPreviewScene: View {
                     helpText: NSLocalizedString("Reload File (⌘R)", comment: "Reload file tooltip"),
                     appearance: preference.currentMode.nsAppearance
                 ) {
-                    showToolbarToast(reloadSuccessToastMessage)
                     NotificationCenter.default.post(name: .reloadFile, object: nil)
                 }
 
@@ -389,7 +402,6 @@ private struct DocumentPreviewScene: View {
                     helpText: NSLocalizedString("Reset Zoom (⌘0)", comment: "Reset zoom tooltip"),
                     appearance: preference.currentMode.nsAppearance
                 ) {
-                    showToolbarToast(resetZoomToastMessage)
                     NotificationCenter.default.post(name: .resetZoom, object: nil)
                 }
 
@@ -483,6 +495,7 @@ private struct DocumentPreviewScene: View {
                 showToolbarToast(resetZoomToastMessage)
             }
         })
+        .focusedSceneValue(\.documentViewMode, $viewMode)
         .interfaceLayoutDirection(for: preference.uiLanguage)
     }
 
@@ -635,29 +648,6 @@ private final class ToolbarFeedbackToastHostView: NSView {
         }
     }
 
-}
-
-private struct ToolbarFeedbackToast: View {
-    let message: String
-
-    var body: some View {
-        Text(message)
-            .font(.system(size: 13, weight: .medium))
-            .foregroundColor(Color(NSColor.labelColor))
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color(NSColor.windowBackgroundColor).opacity(0.94))
-                    .shadow(color: Color.black.opacity(0.18), radius: 10, x: 0, y: 4)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(Color(NSColor.separatorColor).opacity(0.45), lineWidth: 1)
-            )
-            .transition(.move(edge: .top).combined(with: .opacity))
-            .accessibilityLabel(message)
-    }
 }
 
 private struct ToolbarFeedbackObserver: NSViewRepresentable {

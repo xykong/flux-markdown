@@ -14,10 +14,6 @@
 "Appearance" = "外观";
 "Check for Updates..." = "检查更新...";
 
-/* === Context Menu / Search === */
-"Context menu search item" = "查找...";
-"Search menu item" = "查找...";
-
 /* === Toolbar Tooltips === */
 "Reload File (⌘R)" = "重新加载文件 (⌘R)";
 "Zoom Out" = "缩小";

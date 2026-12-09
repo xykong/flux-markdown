@@ -219,3 +219,14 @@
 "Reveal in Finder" = "إظهار في فايندر";
 "The file is too large to open in FluxMarkdown. Reveal it in Finder to open it with another editor." = "الملف أكبر من أن يفتحه FluxMarkdown. أظهره في فايندر لفتحه في محرر آخر.";
 "Copy as Markdown" = "نسخ بصيغة Markdown";
+
+/* === Shared UI & Error Feedback Parity === */
+"Cancel" = "إلغاء";
+"Diagnostic report" = "تقرير التشخيص";
+"Light" = "فاتح";
+"Dark" = "داكن";
+"System" = "النظام";
+"Rich Text" = "نص منسّق";
+"Markdown Source" = "مصدر Markdown";
+"Plain Text" = "نص عادي";
+"Clear Menu" = "مسح القائمة";

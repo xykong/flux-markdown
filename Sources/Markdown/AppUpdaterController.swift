@@ -232,7 +232,14 @@ final class AppUpdaterController: ObservableObject {
         updater = SPUUpdater(hostBundle: .main, applicationBundle: .main,
                              userDriver: driver, delegate: UpdateDelegate.shared)
         checkObservation = updater.observe(\.canCheckForUpdates, options: [.initial, .new]) { [weak self] updater, _ in
-            self?.canCheckForUpdates = updater.canCheckForUpdates
+            let canCheck = updater.canCheckForUpdates
+            if Thread.isMainThread {
+                self?.canCheckForUpdates = canCheck
+            } else {
+                DispatchQueue.main.async {
+                    self?.canCheckForUpdates = canCheck
+                }
+            }
         }
         do {
             try updater.start()

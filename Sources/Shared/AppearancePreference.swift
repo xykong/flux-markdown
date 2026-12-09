@@ -95,7 +95,6 @@ public class AppearancePreference: ObservableObject {
             } else {
                 localStore.removeObject(forKey: hostWindowFrameKey)
             }
-            localStore.synchronize()
         }
     }
 
@@ -146,7 +145,6 @@ public class AppearancePreference: ObservableObject {
             } else {
                 localStore.removeObject(forKey: quickLookSizeKey)
             }
-            localStore.synchronize()
         }
     }
 
@@ -157,7 +155,6 @@ public class AppearancePreference: ObservableObject {
         }
         set {
             localStore.set(newValue, forKey: zoomLevelKey)
-            localStore.synchronize()
         }
     }
     
@@ -370,6 +367,7 @@ public class AppearancePreference: ObservableObject {
         // Sync @Published backing store from disk so views have the correct initial value.
         let raw = sharedStore.string(forKey: key) ?? AppearanceMode.system.rawValue
         self._currentMode = AppearanceMode(rawValue: raw) ?? .system
+        self.lastObservedSettings = diagnosticSettings.mapValues { String(describing: $0) }
     }
 
     /// Coalesces rapid preference changes into a single disk write.
@@ -401,12 +399,21 @@ public class AppearancePreference: ObservableObject {
         return values
     }
 
+    private var lastObservedSettings: [String: String] = [:]
+
     func observePreferenceChanges() {
-        guard let history else { return }
-        history.observe(settings: diagnosticSettings)
-        // Keep the @Published theme in sync with an observed external write.
+        let currentSettings = diagnosticSettings
+        let normalized = currentSettings.mapValues { String(describing: $0) }
+        let changed = !lastObservedSettings.isEmpty && normalized != lastObservedSettings
+        lastObservedSettings = normalized
+        history?.observe(settings: currentSettings)
+        // Keep the @Published theme and SwiftUI observers in sync with any external write.
         let mode = AppearanceMode(rawValue: sharedStore.string(forKey: key) ?? "system") ?? .system
-        if mode != _currentMode { _currentMode = mode }
+        if mode != _currentMode {
+            _currentMode = mode
+        } else if changed {
+            objectWillChange.send()
+        }
     }
 
     private func recordSetting(key: String, newValue: Any, source: SettingChangeSource) {
@@ -460,7 +467,6 @@ public class AppearancePreference: ObservableObject {
         set {
             let array = newValue.map { $0.toDictionary() }
             localStore.set(array, forKey: scrollPositionsKey)
-            localStore.synchronize()
         }
     }
     
@@ -483,7 +489,6 @@ public class AppearancePreference: ObservableObject {
     
     public func clearScrollPositions() {
         localStore.removeObject(forKey: scrollPositionsKey)
-        localStore.synchronize()
     }
     
     // Helper to apply appearance to a view
