@@ -124,7 +124,16 @@
   }
 
   .markdown-body,
-  .markdown-body.dark {
+  .markdown-body.dark,
+  [data-theme="dark"] .markdown-body {
+    color-scheme: light;
+    --bgColor-default: #ffffff;
+    --fgColor-default: #000000;
+    --bgColor-muted: #f6f8fa;
+    --bgColor-neutral-muted: #818b981f;
+    --borderColor-default: #d1d9e0;
+    --borderColor-muted: #d1d9e0b3;
+    --fgColor-muted: #59636e;
     background: #fff !important;
     color: #000 !important;
   }

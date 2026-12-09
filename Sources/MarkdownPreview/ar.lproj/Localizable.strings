@@ -230,3 +230,7 @@
 "Markdown Source" = "مصدر Markdown";
 "Plain Text" = "نص عادي";
 "Clear Menu" = "مسح القائمة";
+
+"FluxMarkdown could not relaunch automatically" = "تعذر إعادة تشغيل FluxMarkdown تلقائيًا";
+"Your preference has been saved. Quit FluxMarkdown and open it again to apply the change." = "تم حفظ تفضيلك. أنهِ FluxMarkdown ثم افتحه مجددًا لتطبيق التغيير.";
+"Quit FluxMarkdown" = "إنهاء FluxMarkdown";

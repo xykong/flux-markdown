@@ -132,8 +132,10 @@ final class AuditEpic5Tests: XCTestCase {
                        "Dead SwiftUI ToolbarFeedbackToast must be removed.")
         XCTAssertFalse(source.contains("preferenceObservationTimer"),
                        "Redundant 10-second polling timer in AppDelegate must be removed.")
-        XCTAssertTrue(source.contains("@FocusedBinding"),
-                      "ViewMode should be scoped per document window and bridged to commands via @FocusedBinding.")
+        XCTAssertFalse(source.contains(".focusedSceneValue"),
+                       "MarkdownApp must not use macOS 12-only .focusedSceneValue (deploymentTarget is macOS 11.0).")
+        XCTAssertTrue(source.contains("DocumentViewModeContext") && source.contains("DocumentViewModeSelection"),
+                      "ViewMode should be scoped per document window via macOS 11-compatible DocumentViewModeSelection.")
         XCTAssertEqual(source.components(separatedBy: "showToolbarToast(reloadSuccessToastMessage)").count - 1, 1,
                        "Reload toast should only fire after ToolbarFeedbackObserver confirms actual reload success.")
     }
@@ -191,5 +193,53 @@ final class AuditEpic5Tests: XCTestCase {
         }
         XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
         LocalizationManager.apply(languageCode: "system")
+    }
+
+    func testDocumentViewModeSelectionTracksPerWindowModeIndependently() {
+        let selection = DocumentViewModeSelection(observeWindows: false)
+        let winA = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        let winB = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+
+        var modeA = false
+        var modeB = true
+        selection.register(isSource: modeA, toggle: {
+            modeA.toggle()
+            selection.register(isSource: modeA, toggle: {}, for: winA)
+        }, for: winA)
+        selection.register(isSource: modeB, toggle: {
+            modeB.toggle()
+            selection.register(isSource: modeB, toggle: {}, for: winB)
+        }, for: winB)
+
+        XCTAssertNil(selection.isSourceMode)
+
+        selection.select(winA)
+        XCTAssertEqual(selection.isSourceMode, false)
+        selection.toggleActiveWindow()
+        XCTAssertEqual(modeA, true)
+        XCTAssertEqual(modeB, true, "Toggling Window A must not affect Window B.")
+        XCTAssertEqual(selection.isSourceMode, true)
+
+        selection.select(winB)
+        XCTAssertEqual(selection.isSourceMode, true)
+        selection.select(nil)
+        XCTAssertNil(selection.isSourceMode)
+    }
+
+    func testSharedPreferenceStoreClearsCacheWhenFileDeleted() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pref-del-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("preferences.plist")
+        let writer = SharedPreferenceStore(fileURL: fileURL, alwaysReload: false)
+        let reader = SharedPreferenceStore(fileURL: fileURL, alwaysReload: true)
+
+        writer.set("dark", forKey: "appearanceMode")
+        writer.synchronize()
+        XCTAssertEqual(reader.string(forKey: "appearanceMode"), "dark")
+
+        try FileManager.default.removeItem(at: fileURL)
+        XCTAssertNil(reader.string(forKey: "appearanceMode"), "Deleted preference plist must clear cached values.")
     }
 }

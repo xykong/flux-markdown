@@ -139,31 +139,57 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-private struct DocumentViewModeKey: FocusedValueKey {
-    typealias Value = Binding<ViewMode>
-}
+private struct DocumentViewModeContext: NSViewRepresentable {
+    let isSource: Bool
+    let toggle: () -> Void
 
-private extension FocusedValues {
-    var documentViewMode: Binding<ViewMode>? {
-        get { self[DocumentViewModeKey.self] }
-        set { self[DocumentViewModeKey.self] = newValue }
+    final class ContextView: NSView {
+        var isSource: Bool = false
+        var toggle: () -> Void = {}
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            refresh()
+        }
+
+        func refresh() {
+            guard let window else { return }
+            let currentIsSource = isSource
+            let currentToggle = toggle
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window else { return }
+                DocumentViewModeSelection.shared.register(isSource: currentIsSource, toggle: currentToggle, for: window)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> ContextView {
+        let view = ContextView()
+        view.isSource = isSource
+        view.toggle = toggle
+        return view
+    }
+
+    func updateNSView(_ view: ContextView, context: Context) {
+        view.isSource = isSource
+        view.toggle = toggle
+        view.refresh()
     }
 }
 
 private struct ViewModeCommandButton: View {
-    @FocusedBinding(\.documentViewMode) private var viewMode: ViewMode?
+    @ObservedObject private var selection = DocumentViewModeSelection.shared
 
     var body: some View {
         Button(action: {
-            guard let current = viewMode else { return }
-            viewMode = (current == .preview) ? .source : .preview
+            selection.toggleActiveWindow()
         }) {
-            Text(viewMode == .source
+            Text(selection.isSourceMode == true
                  ? NSLocalizedString("Show Preview", comment: "Show preview menu item")
                  : NSLocalizedString("Show Source", comment: "Show source menu item"))
         }
         .keyboardShortcut("m", modifiers: [.command, .shift])
-        .disabled(viewMode == nil)
+        .disabled(selection.isSourceMode == nil)
     }
 }
 
@@ -495,7 +521,9 @@ private struct DocumentPreviewScene: View {
                 showToolbarToast(resetZoomToastMessage)
             }
         })
-        .focusedSceneValue(\.documentViewMode, $viewMode)
+        .background(DocumentViewModeContext(isSource: viewMode == .source) {
+            viewMode = (viewMode == .preview) ? .source : .preview
+        })
         .interfaceLayoutDirection(for: preference.uiLanguage)
     }
 

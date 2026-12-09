@@ -13,18 +13,18 @@ def prune_items(xml_text, max_items):
     if max_items is None or max_items <= 0:
         return xml_text
     matches = list(re.finditer(r'[ \t]*<item\b[^>]*>.*?</item>[ \t]*\n?', xml_text, re.S))
-    if len(matches) <= max_items:
-        return xml_text
-    kept = []
-    pos = 0
-    for idx, match in enumerate(matches):
-        kept.append(xml_text[pos:match.start()])
-        if idx < max_items:
-            kept.append(match.group(0))
-        pos = match.end()
-    kept.append(xml_text[pos:])
-    # Collapse excessive blank lines left by removed trailing items.
-    return re.sub(r'\n{3,}([ \t]*</channel>)', r'\n    \1', ''.join(kept))
+    if len(matches) > max_items:
+        kept = []
+        pos = 0
+        for idx, match in enumerate(matches):
+            kept.append(xml_text[pos:match.start()])
+            if idx < max_items:
+                kept.append(match.group(0))
+            pos = match.end()
+        kept.append(xml_text[pos:])
+        xml_text = ''.join(kept)
+    # Collapse blank or whitespace-only lines left by removed trailing items.
+    return re.sub(r'(?:[ \t]*\n){2,}([ \t]*</channel>)', r'\n\1', xml_text)
 
 
 def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS):

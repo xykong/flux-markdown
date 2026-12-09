@@ -225,3 +225,10 @@ or silent dismissal. Unchecked Help, README, Troubleshooting, and Release Notes 
 opens now offer a contextual copy-link fallback if `NSWorkspace.shared.open` fails.
 `ErrorFeedback.report` safely dispatches off-main-thread callers to the main queue instead
 of trapping on `precondition(Thread.isMainThread)`.
+
+### Language-change automatic relaunch failure (2026-12-10)
+
+`SettingsView.relaunchApp()` checks both `Process.run()` and `/usr/bin/open` exit status.
+If automatic relaunch fails, it captures `FailureKind.relaunch` (distinct from `.renderer`)
+and presents shared `ErrorFeedback` with an executable **Quit FluxMarkdown** primary action
+and contextual reporting across all 6 languages (`testAllIncidentGuidanceHasTranslationsForBothBundles`).

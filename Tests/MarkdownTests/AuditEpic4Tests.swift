@@ -258,4 +258,32 @@ final class AuditEpic4Tests: XCTestCase {
         wait(for: [failed], timeout: 15)
         XCTAssertFalse(badOK)
     }
+
+    func testIncrementalTailScanMatchesColdScanWhenBlankLineEndsAtExactCut() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tail-exact-cut-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("log.md")
+        // Build a prefix ending with a blank line at exact byte offset 200.
+        let line1 = String(repeating: "a", count: 98) + "\n"      // 99 bytes
+        let line2 = String(repeating: "b", count: 99) + "\n"      // 100 bytes
+        let blank = "\n"                                           // 1 byte -> offset 200
+        let tail = "First tail line\nSecond tail line\n\nLater paragraph\n"
+        let prefix = line1 + line2 + blank
+        XCTAssertEqual(prefix.utf8.count, 200)
+        try Data((prefix + tail).utf8).write(to: fileURL)
+
+        let window = tail.utf8.count // cut = (200 + tail) - tail = 200 (exact blank line end!)
+        let cold1 = try PreviewFileReader.readTail(fileURL, window: window)
+        XCTAssertEqual(cold1.startByte, 200)
+        XCTAssertEqual(cold1.content, tail)
+        XCTAssertEqual(cold1.tailCheckpoint?.lastLineWasBlank, true)
+
+        // Incremental re-read at exact same cut must match cold scan (not skip to "Later paragraph").
+        let incSame = try PreviewFileReader.readTail(fileURL, window: window, previous: cold1)
+        XCTAssertEqual(incSame.startByte, cold1.startByte)
+        XCTAssertEqual(incSame.startLine, cold1.startLine)
+        XCTAssertEqual(incSame.content, cold1.content)
+    }
 }

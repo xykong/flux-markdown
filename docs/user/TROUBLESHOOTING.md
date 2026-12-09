@@ -154,7 +154,7 @@ macOS App Sandbox 会限制文件访问权限。如果 Markdown 文件引用了�
 
 多个注册可能来自旧安装、开发构建或其他位置，数量本身不证明冲突。开发版使用 ad-hoc 签名时，Gatekeeper 的拒绝也不能单独确定 QuickLook 失效原因。
 
-当前 `Info.plist` 已声明 `LSHandlerRank=Owner` 和 `net.daringfireball.markdown`。Owner 是文件处理角色声明，不是“Finder 一定使用这个预览器”的保证；已有诊断不能据此再次宣称问题已解决。
+当前 `Info.plist` 已声明 `LSHandlerRank=Alternate` 和 `net.daringfireball.markdown`（避免抢占用户默认编辑器）。`LSHandlerRank` 是宿主应用的文件处理角色声明，不是“Finder 一定使用这个预览器”的保证；已有诊断不能据此再次宣称问题已解决。
 
 ### 再确认是否调用扩展
 

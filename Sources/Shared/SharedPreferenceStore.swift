@@ -278,6 +278,8 @@ public class SharedPreferenceStore {
         } else if FileManager.default.fileExists(atPath: fileURL.path) {
             os_log("WARNING: plist at %{private}@ exists but failed to parse — keeping cached values",
                    log: logger, type: .error, fileURL.path)
+        } else {
+            cache = [:]
         }
     }
 

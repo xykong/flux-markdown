@@ -22,13 +22,14 @@ private let selfTeamIdentifier: String? = {
 }()
 
 private func auditTokenData(for connection: NSXPCConnection) -> Data? {
-    guard let value = connection.value(forKey: "auditToken") as? NSValue else { return nil }
+    guard connection.responds(to: NSSelectorFromString("auditToken")),
+          let value = connection.value(forKey: "auditToken") as? NSValue else { return nil }
     var token = audit_token_t()
     let size = MemoryLayout<audit_token_t>.size
     var valueSize = 0
     NSGetSizeAndAlignment(value.objCType, &valueSize, nil)
     guard valueSize == size else { return nil }
-    value.getValue(&token)
+    value.getValue(&token, size: size)
     return withUnsafeBytes(of: &token) { Data($0) }
 }
 

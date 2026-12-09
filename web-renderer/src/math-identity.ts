@@ -1,10 +1,14 @@
 import './math-compat';
 import { TeX } from '@mathjax/src/js/input/tex.js';
 import { AmsTags } from '@mathjax/src/js/input/tex/ams/AmsConfiguration.js';
+import BaseMethods from '@mathjax/src/js/input/tex/base/BaseMethods.js';
 import { Configuration } from '@mathjax/src/js/input/tex/Configuration.js';
+import { HandlerType } from '@mathjax/src/js/input/tex/HandlerTypes.js';
 import TexError from '@mathjax/src/js/input/tex/TexError.js';
+import { CommandMap } from '@mathjax/src/js/input/tex/TokenMap.js';
 import '@mathjax/src/js/input/tex/base/BaseConfiguration.js';
 import '@mathjax/src/js/input/tex/boldsymbol/BoldsymbolConfiguration.js';
+import '@mathjax/src/js/input/tex/cancel/CancelConfiguration.js';
 import '@mathjax/src/js/input/tex/newcommand/NewcommandConfiguration.js';
 import '@mathjax/src/js/input/tex/textmacros/TextMacrosConfiguration.js';
 
@@ -59,7 +63,20 @@ class FluxAmsTags extends AmsTags {
     }
 }
 
+new CommandMap('flux-colon-relations', {
+    coloneq: [BaseMethods.Macro, '\\mathrel{:=}'],
+    coloneqq: [BaseMethods.Macro, '\\mathrel{:=}'],
+    Coloneq: [BaseMethods.Macro, '\\mathrel{::=}'],
+    Coloneqq: [BaseMethods.Macro, '\\mathrel{::=}'],
+    eqcolon: [BaseMethods.Macro, '\\mathrel{=:}'],
+    eqqcolon: [BaseMethods.Macro, '\\mathrel{=:}'],
+    Eqcolon: [BaseMethods.Macro, '\\mathrel{=::}'],
+    Eqqcolon: [BaseMethods.Macro, '\\mathrel{=::}'],
+    dblcolon: [BaseMethods.Macro, '\\mathrel{::}'],
+});
+
 Configuration.create('flux-math-identity', {
+    handler: { [HandlerType.MACRO]: ['flux-colon-relations'] },
     tags: { 'flux-ams': FluxAmsTags },
     options: { fluxMathNamespace: 'fxeq' },
 });
@@ -67,7 +84,7 @@ Configuration.create('flux-math-identity', {
 export function createMathInput(namespace: string): TeX<unknown, unknown, unknown> {
     if (!/^[a-zA-Z][a-zA-Z0-9-]*$/.test(namespace)) throw new Error('Invalid math namespace');
     return new TeX({
-        packages: ['base', 'ams', 'boldsymbol', 'newcommand', 'textmacros', 'flux-math-identity'],
+        packages: ['base', 'ams', 'boldsymbol', 'cancel', 'newcommand', 'textmacros', 'flux-math-identity'],
         tags: 'flux-ams', fluxMathNamespace: namespace,
         baseURL: '',
         maxBuffer: 64 * 1024, maxMacros: 1000,

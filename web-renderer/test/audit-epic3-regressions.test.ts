@@ -22,6 +22,7 @@ import '../src/index';
 import { DiffAnimator } from '../src/diff-animator';
 import { HelpOverlay } from '../src/help-overlay';
 import { readingLabels } from '../src/reading-controls';
+import { renderTypstBlock } from '../src/typst-renderer';
 
 describe('Epic 3 TDD regressions', () => {
     beforeEach(() => {
@@ -141,5 +142,32 @@ describe('Epic 3 TDD regressions', () => {
         expect(printCss).toContain('.graphviz-diagram');
         expect(printCss).toContain('#help-overlay');
         expect(printCss).toContain('#link-status-bar');
+        expect(printCss).toContain('[data-theme="dark"] .markdown-body');
+
+        const calloutsCss = fs.readFileSync(path.join(stylesDir, 'callouts.css'), 'utf8');
+        expect(calloutsCss).toContain('.markdown-body .mermaid-error-message');
+        expect(calloutsCss).toContain('.markdown-body .mermaid-error-source');
+
+        const typstCss = fs.readFileSync(path.join(stylesDir, 'typst.css'), 'utf8');
+        expect(typstCss).toContain('@media print');
+        expect(typstCss).toContain('filter: none !important');
+        expect(typstCss).toContain('.markdown-body .typst-error-source');
+    });
+
+    test('QuickLook Typst transpilation renders :=, =:, ::= and cancel(x) via MathJax 4 mathtools/cancel without errors', async () => {
+        for (const expr of ['x := y', 'a =: b', 'x ::= y', 'cancel(x) + 1']) {
+            const html = await renderTypstBlock(expr, 'quicklook');
+            expect(html).not.toContain('typst-error');
+            expect(html).toContain('typst-transpiled');
+            expect(html).toContain('<svg');
+        }
+    });
+
+    test('exported HTML locks both dark and light .markdown-body theme tokens independently of viewing browser color scheme', async () => {
+        await window.renderMarkdown('# Dark Export', { context: 'app', theme: 'dark' });
+        const exported = window.exportHTML();
+        expect(exported).toContain('data-theme="dark"');
+        expect(exported).toContain('[data-theme="dark"] .markdown-body');
+        expect(exported).toContain('[data-theme="default"] .markdown-body');
     });
 });

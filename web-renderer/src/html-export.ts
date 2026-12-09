@@ -107,6 +107,52 @@ export function exportDocumentHTML(): string {
 
         /* Extracted application styles */
 ${cssText}
+
+        /* Lock exported document theme variables independently of the viewing browser's OS color scheme */
+        [data-theme="dark"] .markdown-body {
+            color-scheme: dark;
+            --fgColor-accent: #4493f8;
+            --bgColor-attention-muted: #bb800926;
+            --bgColor-default: #0d1117;
+            --bgColor-muted: #151b23;
+            --bgColor-neutral-muted: #656c7633;
+            --borderColor-accent-emphasis: #1f6feb;
+            --borderColor-attention-emphasis: #9e6a03;
+            --borderColor-danger-emphasis: #da3633;
+            --borderColor-default: #3d444d;
+            --borderColor-done-emphasis: #8957e5;
+            --borderColor-success-emphasis: #238636;
+            --fgColor-attention: #d29922;
+            --fgColor-danger: #f85149;
+            --fgColor-default: #f0f6fc;
+            --fgColor-done: #ab7df8;
+            --fgColor-muted: #9198a1;
+            --fgColor-success: #3fb950;
+            --borderColor-muted: #3d444db3;
+            --borderColor-neutral-muted: var(--borderColor-muted);
+        }
+        [data-theme="default"] .markdown-body {
+            color-scheme: light;
+            --fgColor-accent: #0969da;
+            --bgColor-attention-muted: #fff8c5;
+            --bgColor-default: #ffffff;
+            --bgColor-muted: #f6f8fa;
+            --bgColor-neutral-muted: #818b981f;
+            --borderColor-accent-emphasis: #0969da;
+            --borderColor-attention-emphasis: #9a6700;
+            --borderColor-danger-emphasis: #cf222e;
+            --borderColor-default: #d1d9e0;
+            --borderColor-done-emphasis: #8250df;
+            --borderColor-success-emphasis: #1a7f37;
+            --fgColor-attention: #9a6700;
+            --fgColor-danger: #d1242f;
+            --fgColor-default: #1f2328;
+            --fgColor-done: #8250df;
+            --fgColor-muted: #59636e;
+            --fgColor-success: #1a7f37;
+            --borderColor-muted: #d1d9e0b3;
+            --borderColor-neutral-muted: var(--borderColor-muted);
+        }
     </style>
 </head>
 <body>

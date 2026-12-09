@@ -30,7 +30,7 @@ app: check_toolchain generate
 	@rm -f build_error.log
 	@echo "✅ Build completed: $(or $(CONFIGURATION),Release) configuration"
 
-test: generate
+test: check_toolchain generate
 	@cd web-renderer && npm run typecheck && npm test
 	@xcodebuild test -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Debug -destination 'platform=macOS,arch=$(HOST_ARCH)' $(if $(LOCAL_DEPLOYMENT_TARGET),MACOSX_DEPLOYMENT_TARGET=$(LOCAL_DEPLOYMENT_TARGET)) -skip-testing:MarkdownTests/RenderBenchmarkTests
 

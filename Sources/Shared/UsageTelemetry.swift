@@ -46,6 +46,10 @@ final class UsageTelemetry {
         session = URLSession(configuration: config, delegate: redirectBlocker, delegateQueue: nil)
     }
 
+    deinit {
+        session.invalidateAndCancel()
+    }
+
     private func fileStat(_ file: URL) -> (exists: Bool, sec: Int, nsec: Int, size: Int64, inode: UInt64) {
         var st = stat()
         let ok = file.withUnsafeFileSystemRepresentation { path -> Bool in
@@ -73,7 +77,8 @@ final class UsageTelemetry {
         let file = directory.appendingPathComponent("counters.json")
         let meta = fileStat(file)
         cacheLock.lock()
-        if let cached = cachedSnapshot,
+        if meta.exists,
+           let cached = cachedSnapshot,
            meta.size == cachedFileSize,
            meta.inode == cachedFileInode,
            meta.sec == cachedFileMtimeSec,

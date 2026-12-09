@@ -201,6 +201,7 @@ enum PreviewFileReader {
         fileprivate let device: dev_t
         fileprivate let inode: ino_t
         let scanner: MarkdownLineScanner
+        let lastLineWasBlank: Bool
         let headSample: Data
         let boundarySample: Data
     }
@@ -280,13 +281,15 @@ enum PreviewFileReader {
         var scanned: UInt64 = 0
         var bytesReadForScan: UInt64 = 0
         var lastBeforeCutScanner = scanner
+        var lastBeforeCutWasBlank = false
 
         // Validate incremental checkpoint: same device/inode, non-shrinking, checkpoint <= cut,
-        // and unchanged head + boundary samples (catches in-place head rewrites).
+        // non-empty samples, and unchanged head + boundary samples (catches in-place head rewrites).
         if cut > 0, let cp = previous?.tailCheckpoint,
            cp.device == revision.device, cp.inode == revision.inode,
            let prevSize = previous?.revision.size, size >= prevSize,
-           cp.scanner.offset > 0, cp.scanner.offset <= cut {
+           cp.scanner.offset > 0, cp.scanner.offset <= cut,
+           !cp.headSample.isEmpty, !cp.boundarySample.isEmpty {
             let headCheck = readSample(file, at: 0, length: cp.headSample.count)
             let boundaryOffset = cp.scanner.offset >= UInt64(cp.boundarySample.count)
                 ? cp.scanner.offset - UInt64(cp.boundarySample.count) : 0
@@ -294,9 +297,10 @@ enum PreviewFileReader {
             if headCheck == cp.headSample && boundaryCheck == cp.boundarySample {
                 scanner = cp.scanner
                 lastBeforeCutScanner = cp.scanner
+                lastBeforeCutWasBlank = cp.lastLineWasBlank
                 scanned = cp.scanner.offset
                 finder = WindowStartFinder(cut: cut, size: size)
-                _ = finder.lineEnded(next: cp.scanner.offset, wasBlank: false, lines: cp.scanner.line, inFence: cp.scanner.inFence)
+                _ = finder.lineEnded(next: cp.scanner.offset, wasBlank: cp.lastLineWasBlank, lines: cp.scanner.line, inFence: cp.scanner.inFence)
                 try file.seek(toOffset: scanned)
             } else {
                 try file.seek(toOffset: 0)
@@ -314,6 +318,7 @@ enum PreviewFileReader {
                         if state.offset <= cut {
                             // Capture exact scanner state at the latest line end <= cut.
                             lastBeforeCutScanner = state
+                            lastBeforeCutWasBlank = wasBlank
                         }
                         return finder.lineEnded(next: state.offset, wasBlank: wasBlank, lines: state.line, inFence: state.inFence)
                     }
@@ -335,13 +340,16 @@ enum PreviewFileReader {
             let headSample = readSample(file, at: 0, length: Int(min(64, size)))
             let boundaryLen = Int(min(64, lastBeforeCutScanner.offset))
             let boundarySample = readSample(file, at: lastBeforeCutScanner.offset - UInt64(boundaryLen), length: boundaryLen)
-            checkpoint = TailScanCheckpoint(
-                device: revision.device,
-                inode: revision.inode,
-                scanner: lastBeforeCutScanner,
-                headSample: headSample,
-                boundarySample: boundarySample
-            )
+            if !headSample.isEmpty && !boundarySample.isEmpty {
+                checkpoint = TailScanCheckpoint(
+                    device: revision.device,
+                    inode: revision.inode,
+                    scanner: lastBeforeCutScanner,
+                    lastLineWasBlank: lastBeforeCutWasBlank,
+                    headSample: headSample,
+                    boundarySample: boundarySample
+                )
+            }
         }
         try file.seek(toOffset: chosen.byte)
         let data = try file.read(upToCount: Int(size - chosen.byte)) ?? Data()

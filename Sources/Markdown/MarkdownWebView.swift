@@ -206,6 +206,7 @@ struct MarkdownWebView: NSViewRepresentable {
         // File monitoring
         private let fileReadVersion = RenderVersionCounter()
         private var fileReadInFlight = false
+        private var isExportingPDF = false
         private var fileMonitor: DispatchSourceFileSystemObject?
         private var monitoredFileDescriptor: Int32 = -1
         private var lastKnownFileSize: UInt64 = 0
@@ -455,7 +456,8 @@ struct MarkdownWebView: NSViewRepresentable {
         }
         
         @objc func handleExportPDF() {
-            guard let webView = currentWebView,
+            guard !isExportingPDF,
+                  let webView = currentWebView,
                   let win = webView.window,
                   win.isKeyWindow || win.windowController?.document === NSDocumentController.shared.currentDocument else { return }
 
@@ -826,35 +828,45 @@ struct MarkdownWebView: NSViewRepresentable {
         }
         
         func exportPDF(webView: WKWebView, to destinationURL: URL, fontSize: Double? = nil) {
+            guard !isExportingPDF else { return }
             guard webView.window != nil else {
                 os_log("exportPDF: webView has no window", log: logger, type: .error)
                 return
             }
 
+            isExportingPDF = true
             let resolvedSize = fontSize ?? (AppearancePreference.shared.baseFontSize * ((webView as? NativeMagnifyingWebView)?.readingZoom ?? 1))
             let exportScope = errorRegistry.scope
             webView.callAsyncJavaScript(RendererExportPreparation.pdfScript, arguments: ["fontSize":resolvedSize], in: nil, in: .page) { [weak self] result in
-                guard self?.errorRegistry.scope == exportScope else { return }
+                guard let self else { return }
+                guard self.errorRegistry.scope == exportScope else {
+                    self.isExportingPDF = false
+                    return
+                }
                 if case .failure(let error) = result {
+                    self.isExportingPDF = false
                     os_log("exportPDF: failed to inject font-size variable: %{public}@",
-                           log: self?.logger ?? .default, type: .error, error.localizedDescription)
-                    self?.showFailure(.exportPDF, error: error, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() })
+                           log: self.logger, type: .error, error.localizedDescription)
+                    self.showFailure(.exportPDF, error: error, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() })
                     return
                 }
                 guard case .success(let value) = result, let preparation = RendererExportPreparation.decode(value) else {
-                    self?.showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() })
+                    self.isExportingPDF = false
+                    self.showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() })
                     return
                 }
                 if preparation == .mathematics {
-                    self?.showMathematicalExportFailure(.exportPDF, scope: exportScope)
+                    self.isExportingPDF = false
+                    self.showMathematicalExportFailure(.exportPDF, scope: exportScope)
                     return
                 }
-                self?.runPrintOperation(webView: webView, to: destinationURL)
+                self.runPrintOperation(webView: webView, to: destinationURL)
             }
         }
 
         private func runPrintOperation(webView: WKWebView, to destinationURL: URL) {
             guard let window = webView.window else {
+                isExportingPDF = false
                 os_log("exportPDF: webView has no window when starting print operation", log: logger, type: .error)
                 showFailure(.exportPDF, recoveryTitle: "Choose Another Folder", recovery: { [weak self] in self?.handleExportPDF() })
                 return
@@ -862,6 +874,7 @@ struct MarkdownWebView: NSViewRepresentable {
 
             let log = self.logger
             WebRendererHost.exportPDF(from: webView, in: window, to: destinationURL) { [weak self] success in
+                self?.isExportingPDF = false
                 if success {
                     os_log("Exported PDF to: %{private}@", log: log, type: .default, destinationURL.path)
                 } else {

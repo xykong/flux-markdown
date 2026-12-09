@@ -5,7 +5,7 @@ enum IncidentSource: String, Codable { case app, quicklook, cli }
 enum IncidentReason: String, Codable { case operationFailed, invalidInput, moduleUnavailable, resourceUnavailable, mathSyntax, mathOutput, mathReference, mathLimit }
 enum IncidentPhase: String, Codable { case started, failed, completed, timeout }
 enum FailureKind: String, Codable, CaseIterable {
-    case diagramExport, attribution, copy, usageSettings, update, fileRead, fileTooLarge, reload, exportHTML, exportPDF, renderer, rendererResources, source
+    case diagramExport, attribution, copy, usageSettings, update, relaunch, fileRead, fileTooLarge, reload, exportHTML, exportPDF, renderer, rendererResources, source
     case mermaid, typst, graphviz, vega, math, search, quickLook, images, previewLimit, previewLimitBeyondApp, link, browser
 
     var title: String {
@@ -16,6 +16,7 @@ enum FailureKind: String, Codable, CaseIterable {
         case .copy: return "Text could not be copied"
         case .usageSettings: return "Usage statistics preference could not be saved"
         case .update: return "Update could not be completed"
+        case .relaunch: return "FluxMarkdown could not relaunch automatically"
         case .fileRead, .fileTooLarge: return "Document could not be opened"
         case .reload: return "Document could not be reloaded"
         case .exportHTML, .exportPDF: return "Export could not be completed"
@@ -37,6 +38,7 @@ enum FailureKind: String, Codable, CaseIterable {
         case .copy: return "Select the text to copy it manually, or try the copy button again."
         case .usageSettings: return "Close FluxMarkdown and Quick Look to stop this session. Check available disk space, then try turning statistics off again."
         case .update: return "You can download the latest version and install it manually."
+        case .relaunch: return "Your preference has been saved. Quit FluxMarkdown and open it again to apply the change."
         case .fileRead: return "Choose a readable UTF-8 Markdown file, or open it in your editor to check it."
         case .fileTooLarge: return "Open this document in your editor, or split it into smaller files before trying again."
         case .reload: return "Try reloading again when the file is available. Your current document has not been discarded."

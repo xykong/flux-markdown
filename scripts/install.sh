@@ -71,6 +71,11 @@ if [ "$INSTALL_MODE" = "development" ]; then
     TEMP_QUICKLOOK_ENTITLEMENTS=$(mktemp)
     trap 'rm -f "$TEMP_QUICKLOOK_ENTITLEMENTS"' EXIT
     /usr/bin/sed "s|\$HOME|$HOME|g" "$QUICKLOOK_ENTITLEMENTS" > "$TEMP_QUICKLOOK_ENTITLEMENTS"
+    SEARCH_LAUNCHER_PATH="$QUICKLOOK_EXTENSION_PATH/Contents/XPCServices/FluxMarkdownSearchLauncher.xpc"
+    SEARCH_LAUNCHER_ENTITLEMENTS="$PROJECT_ROOT/Sources/SearchLauncher/SearchLauncher.entitlements"
+    if [ -d "$SEARCH_LAUNCHER_PATH" ]; then
+        /usr/bin/codesign --force --sign - --entitlements "$SEARCH_LAUNCHER_ENTITLEMENTS" "$SEARCH_LAUNCHER_PATH"
+    fi
     if [ -d "$QUICKLOOK_EXTENSION_PATH" ]; then
         /usr/bin/codesign --force --sign - --entitlements "$TEMP_QUICKLOOK_ENTITLEMENTS" "$QUICKLOOK_EXTENSION_PATH"
     fi

@@ -21,6 +21,17 @@
 [data-theme="dark"] .typst-math-block.typst-native svg {
     filter: invert(1) hue-rotate(180deg);
 }
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="default"]) .typst-math-block.typst-native svg {
+        filter: invert(1) hue-rotate(180deg);
+    }
+}
+@media print {
+    .typst-math-block.typst-native svg,
+    [data-theme="dark"] .typst-math-block.typst-native svg {
+        filter: none !important;
+    }
+}
 
 /* Error state */
 .typst-math-block.typst-error {
@@ -46,7 +57,8 @@
     color: #feb2b2;
 }
 
-.typst-error-source {
+.markdown-body .typst-error-source,
+.typst-error pre.typst-error-source {
     background-color: #fed7d7;
     color: #742a2a;
     padding: 12px;
@@ -57,14 +69,18 @@
     white-space: pre-wrap;
 }
 
-[data-theme="dark"] .typst-error-source {
+[data-theme="dark"] .markdown-body .typst-error-source,
+[data-theme="dark"] .typst-error pre.typst-error-source {
     background-color: #3b1a1a;
     color: #feb2b2;
 }
 
-.typst-error-message {
+.markdown-body .typst-error-message,
+.typst-error pre.typst-error-message {
     font-size: 12px;
     color: #718096;
+    background-color: transparent;
+    padding: 0;
     margin: 0;
     white-space: pre-wrap;
 }

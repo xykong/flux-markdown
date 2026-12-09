@@ -389,3 +389,7 @@
 /* Update recovery panel */
 "Installation and Feedback Options" = "Installation and Feedback Options";
 "Feedback opens GitHub with this error and optional diagnostics. You review it before posting." = "Feedback opens GitHub with this error and optional diagnostics. You review it before posting.";
+
+"FluxMarkdown could not relaunch automatically" = "FluxMarkdown could not relaunch automatically";
+"Your preference has been saved. Quit FluxMarkdown and open it again to apply the change." = "Your preference has been saved. Quit FluxMarkdown and open it again to apply the change.";
+"Quit FluxMarkdown" = "Quit FluxMarkdown";

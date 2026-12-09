@@ -235,3 +235,7 @@
 "Markdown Source" = "Markdown-Quelltext";
 "Plain Text" = "Klartext";
 "Clear Menu" = "Menü löschen";
+
+"FluxMarkdown could not relaunch automatically" = "FluxMarkdown konnte nicht automatisch neu gestartet werden";
+"Your preference has been saved. Quit FluxMarkdown and open it again to apply the change." = "Ihre Einstellung wurde gespeichert. Beenden Sie FluxMarkdown und öffnen Sie es erneut, um die Änderung anzuwenden.";
+"Quit FluxMarkdown" = "FluxMarkdown beenden";

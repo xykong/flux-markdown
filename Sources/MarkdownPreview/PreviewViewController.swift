@@ -387,13 +387,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         guard followState.paused, !followState.linesWaiting, let url = currentURL else { return }
         let shown = previewRevision
         let session = followState.session
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let changed = (try? PreviewFileReader.revision(at: url)).map { $0 != shown } ?? false
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.async {
                 guard let self, changed, self.currentURL == url,
                       self.previewRevision == shown, !self.fileReadInFlight, !self.followRenderBusy,
                       self.followState.markLinesWaiting(in: session) else { return }
-                self.webView.evaluateJavaScript("window.quickLookFollowWaiting && window.quickLookFollowWaiting(true);", completionHandler: nil)
+                self.webView?.evaluateJavaScript("window.quickLookFollowWaiting && window.quickLookFollowWaiting(true);", completionHandler: nil)
             }
         }
     }
@@ -754,15 +754,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
         // An offset in a tail window means nothing for the beginning shown next time.
         if let url = currentURL, !showsTailWindow {
-            webView?.evaluateJavaScript("window.scrollY || document.documentElement.scrollTop") { [weak self] result, error in
-                guard let self else { return }
+            let log = self.logger
+            webView?.evaluateJavaScript("window.scrollY || document.documentElement.scrollTop") { result, error in
                 if let scrollY = result as? Double, scrollY >= 0 {
                     AppearancePreference.shared.setScrollPosition(for: url.path, value: scrollY)
                     os_log("📊 [viewWillDisappear] Saved scroll position: %.0f for %{private}@",
-                           log: self.logger, type: .debug, scrollY, url.lastPathComponent)
+                           log: log, type: .debug, scrollY, url.lastPathComponent)
                 } else if let error = error {
                     os_log("🔴 [viewWillDisappear] Failed to get scroll position: %{public}@",
-                           log: self.logger, type: .error, error.localizedDescription)
+                           log: log, type: .error, error.localizedDescription)
                 }
             }
         }
@@ -1634,7 +1634,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 let feedbackGeneration = self.errorRegistry.scope.uuidString
                 self.errorRegistry.sourceContext = { (content, capturedURL) }
                 ErrorFeedback.capture(.renderer, phase: .started, scope: self.errorRegistry.scope)
-                self.webView.evaluateJavaScript("window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)');", completionHandler: nil)
+                self.webView?.evaluateJavaScript("window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)');", completionHandler: nil)
                 self.logDiagnosticStage(.renderStarted)
                 self.webView?.callAsyncJavaScript(
                     callJs,

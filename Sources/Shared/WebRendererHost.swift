@@ -140,25 +140,29 @@ enum WebRendererHost {
         printInfo.rightMargin  = 0
         printInfo.isHorizontallyCentered = false
         printInfo.isVerticallyCentered   = false
+        let stagingURL = destinationURL.deletingLastPathComponent()
+            .appendingPathComponent(".flux-pdf-\(UUID().uuidString).tmp")
         printInfo.jobDisposition = .save
-        printInfo.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = destinationURL
+        printInfo.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = stagingURL
 
         let printOperation = webView.printOperation(with: printInfo)
         printOperation.showsPrintPanel    = false
         printOperation.showsProgressPanel = false
         printOperation.view?.frame = NSRect(origin: .zero, size: paperSize)
 
-        let runner = PDFPrintOperationRunner(destinationURL: destinationURL, completion: completion)
+        let runner = PDFPrintOperationRunner(stagingURL: stagingURL, destinationURL: destinationURL, completion: completion)
         runner.start(printOperation, for: window)
     }
 }
 
 private final class PDFPrintOperationRunner: NSObject {
     private static var activeRunners: Set<PDFPrintOperationRunner> = []
+    private let stagingURL: URL
     private let destinationURL: URL
     private let completion: (Bool) -> Void
 
-    init(destinationURL: URL, completion: @escaping (Bool) -> Void) {
+    init(stagingURL: URL, destinationURL: URL, completion: @escaping (Bool) -> Void) {
+        self.stagingURL = stagingURL
         self.destinationURL = destinationURL
         self.completion = completion
     }
@@ -177,13 +181,29 @@ private final class PDFPrintOperationRunner: NSObject {
     @objc private func printOperationDidRun(_ printOperation: NSPrintOperation,
                                             success: Bool,
                                             contextInfo: UnsafeMutableRawPointer?) {
-        let url = destinationURL
+        let staging = stagingURL
+        let destination = destinationURL
         let callback = completion
         DispatchQueue.main.async {
             Self.activeRunners.remove(self)
-            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let fm = FileManager.default
+            defer { try? fm.removeItem(at: staging) }
+            let attrs = try? fm.attributesOfItem(atPath: staging.path)
             let fileSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
-            callback(success && fileSize > 0)
+            guard success && fileSize > 0 else {
+                callback(false)
+                return
+            }
+            do {
+                if fm.fileExists(atPath: destination.path) {
+                    _ = try fm.replaceItemAt(destination, withItemAt: staging)
+                } else {
+                    try fm.moveItem(at: staging, to: destination)
+                }
+                callback(true)
+            } catch {
+                callback(false)
+            }
         }
     }
 }

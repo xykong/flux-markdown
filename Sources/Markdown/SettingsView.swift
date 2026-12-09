@@ -308,11 +308,22 @@ struct AppearanceSettingsView: View {
         task.arguments = ["-n", "-a", bundleURL.path]
         do {
             try task.run()
-            NSApp.terminate(nil)
+            task.waitUntilExit()
+            if task.terminationStatus == 0 {
+                NSApp.terminate(nil)
+            } else {
+                presentRelaunchFailure(error: nil)
+            }
         } catch {
-            let incident = ErrorFeedback.capture(.renderer, error: error)
-            ErrorFeedback.present(incident)
+            presentRelaunchFailure(error: error)
         }
+    }
+
+    private func presentRelaunchFailure(error: Error?) {
+        let incident = ErrorFeedback.capture(.relaunch, error: error)
+        ErrorFeedback.present(incident, recoveryTitle: "Quit FluxMarkdown", recovery: {
+            NSApp.terminate(nil)
+        })
     }
 
     private func LanguageOptionRow(label: String, value: String, current: String, action: @escaping () -> Void) -> some View {

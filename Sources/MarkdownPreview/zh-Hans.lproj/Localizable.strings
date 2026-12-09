@@ -235,3 +235,7 @@
 "Markdown Source" = "Markdown 源码";
 "Plain Text" = "纯文本";
 "Clear Menu" = "清除菜单";
+
+"FluxMarkdown could not relaunch automatically" = "FluxMarkdown 无法自动重启";
+"Your preference has been saved. Quit FluxMarkdown and open it again to apply the change." = "你的偏好设置已保存。请退出 FluxMarkdown 后重新打开以应用更改。";
+"Quit FluxMarkdown" = "退出 FluxMarkdown";

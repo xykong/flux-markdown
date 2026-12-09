@@ -35,7 +35,11 @@ struct WelcomeView: View {
         }
         .background(WelcomeWindowAccessor { window in
             self.window = window
+            closeIfAnyDocumentIsOpen()
         })
+        .onAppear {
+            closeIfAnyDocumentIsOpen()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeMainNotification)) { _ in
             closeIfAnyDocumentIsOpen()
         }
