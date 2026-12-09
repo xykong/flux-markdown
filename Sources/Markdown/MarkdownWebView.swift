@@ -854,35 +854,20 @@ struct MarkdownWebView: NSViewRepresentable {
         }
 
         private func runPrintOperation(webView: WKWebView, to destinationURL: URL) {
-            // Build a fresh NSPrintInfo — do NOT use NSPrintInfo.shared to avoid the
-            // no-printer imageable-area scaling bug.
-            let a4PaperSize = NSSize(width: 595.0, height: 842.0)
-            let printInfo = NSPrintInfo()
-            printInfo.paperSize = a4PaperSize
-            printInfo.horizontalPagination = .fit
-            printInfo.verticalPagination = .automatic
-            printInfo.topMargin    = 0
-            printInfo.bottomMargin = 0
-            printInfo.leftMargin   = 0
-            printInfo.rightMargin  = 0
-            printInfo.isHorizontallyCentered = false
-            printInfo.isVerticallyCentered   = false
-            printInfo.jobDisposition = .save
-            printInfo.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = destinationURL
-
-            let printOperation = webView.printOperation(with: printInfo)
-            printOperation.showsPrintPanel    = false
-            printOperation.showsProgressPanel = false
-            printOperation.view?.frame = NSRect(origin: .zero, size: a4PaperSize)
-
-            // NSPrintOperation is an AppKit UI object and must execute on the main thread.
-            dispatchPrecondition(condition: .onQueue(.main))
-            let success = printOperation.run()
-            if success {
-                os_log("Exported PDF to: %{private}@", log: logger, type: .default, destinationURL.path)
-            } else {
-                os_log("exportPDF: NSPrintOperation.run() failed", log: logger, type: .error)
+            guard let window = webView.window else {
+                os_log("exportPDF: webView has no window when starting print operation", log: logger, type: .error)
                 showFailure(.exportPDF, recoveryTitle: "Choose Another Folder", recovery: { [weak self] in self?.handleExportPDF() })
+                return
+            }
+
+            let log = self.logger
+            WebRendererHost.exportPDF(from: webView, in: window, to: destinationURL) { [weak self] success in
+                if success {
+                    os_log("Exported PDF to: %{private}@", log: log, type: .default, destinationURL.path)
+                } else {
+                    os_log("exportPDF: NSPrintOperation failed", log: log, type: .error)
+                    self?.showFailure(.exportPDF, recoveryTitle: "Choose Another Folder", recovery: { [weak self] in self?.handleExportPDF() })
+                }
             }
         }
 

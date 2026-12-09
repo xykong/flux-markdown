@@ -1,5 +1,4 @@
 import MarkdownIt from 'markdown-it';
-// @ts-ignore
 import anchor from 'markdown-it-anchor';
 import { extractHeadings, buildHeadingTree, extractOutline, HeadingNode, headingSlug } from '../src/outline';
 

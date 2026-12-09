@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import PDFKit
 import WebKit
 
 private final class TelemetryRedirectTestProtocol: URLProtocol {
@@ -192,5 +193,69 @@ final class AuditEpic4Tests: XCTestCase {
         let dirAttrs = try FileManager.default.attributesOfItem(atPath: dir.path)
         let dirPerms = (dirAttrs[.posixPermissions] as? NSNumber)?.intValue
         XCTAssertEqual(dirPerms, 0o700)
+    }
+
+    func testWebRendererHostExportPDFProducesMultiPagePDFAndDetectsUnwritablePath() throws {
+        final class NavWaiter: NSObject, WKNavigationDelegate {
+            let onFinish: () -> Void
+            init(onFinish: @escaping () -> Void) { self.onFinish = onFinish }
+            func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { onFinish() }
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pdf-export-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let a4 = NSSize(width: 595.0, height: 842.0)
+        let window = NSWindow(
+            contentRect: NSRect(x: -10000, y: -10000, width: a4.width, height: a4.height),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let webView = WKWebView(frame: NSRect(origin: .zero, size: a4))
+        window.contentView = webView
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+
+        let loaded = expectation(description: "html loaded")
+        let waiter = NavWaiter { loaded.fulfill() }
+        webView.navigationDelegate = waiter
+
+        var html = "<!doctype html><html><head><style>@page{size:A4 portrait;margin:15mm;}</style></head><body><h1>PDF Regression Title</h1>"
+        for i in 1...55 {
+            html += "<h2>Heading \(i)</h2><p>Paragraph \(i) verifies non-blocking multi-page A4 print export via runModal.</p>"
+        }
+        html += "</body></html>"
+        webView.loadHTMLString(html, baseURL: nil)
+        wait(for: [loaded], timeout: 10)
+
+        let outURL = dir.appendingPathComponent("multi-page.pdf")
+        let exported = expectation(description: "multi-page pdf exported")
+        var exportOK = false
+        WebRendererHost.exportPDF(from: webView, in: window, to: outURL) { ok in
+            XCTAssertTrue(Thread.isMainThread)
+            exportOK = ok
+            exported.fulfill()
+        }
+        wait(for: [exported], timeout: 15)
+        XCTAssertTrue(exportOK)
+
+        let doc = try XCTUnwrap(PDFDocument(url: outURL))
+        XCTAssertGreaterThanOrEqual(doc.pageCount, 2)
+        let text = doc.string ?? ""
+        XCTAssertTrue(text.contains("PDF Regression Title"))
+        XCTAssertTrue(text.contains("Heading 55"))
+
+        let badURL = dir.appendingPathComponent("missing-subdir/out.pdf")
+        let failed = expectation(description: "unwritable destination reports failure")
+        var badOK = true
+        WebRendererHost.exportPDF(from: webView, in: window, to: badURL) { ok in
+            XCTAssertTrue(Thread.isMainThread)
+            badOK = ok
+            failed.fulfill()
+        }
+        wait(for: [failed], timeout: 15)
+        XCTAssertFalse(badOK)
     }
 }

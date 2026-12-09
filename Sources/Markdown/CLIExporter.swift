@@ -200,37 +200,20 @@ final class CLIExporter: NSObject {
     }
 
     private func runPrintOperation() {
-        dispatchPrecondition(condition: .onQueue(.main))
         let a4PaperSize = NSSize(width: 595.0, height: 842.0)
-        let printInfo = NSPrintInfo()
-        printInfo.paperSize = a4PaperSize
-        printInfo.horizontalPagination = .fit
-        printInfo.verticalPagination = .automatic
-        printInfo.topMargin    = 0
-        printInfo.bottomMargin = 0
-        printInfo.leftMargin   = 0
-        printInfo.rightMargin  = 0
-        printInfo.isHorizontallyCentered = false
-        printInfo.isVerticallyCentered   = false
-        printInfo.jobDisposition = .save
-        printInfo.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = outputURL
-
         offscreenWindow.setContentSize(a4PaperSize)
         webView.frame = NSRect(origin: .zero, size: a4PaperSize)
 
-        let printOperation = webView.printOperation(with: printInfo)
-        printOperation.showsPrintPanel    = false
-        printOperation.showsProgressPanel = false
-        printOperation.view?.frame = NSRect(origin: .zero, size: a4PaperSize)
-
-        // NSPrintOperation is an AppKit UI object and must execute on the main thread.
-        let success = printOperation.run()
-        if success && FileManager.default.fileExists(atPath: outputURL.path) {
-            fputs("✅ PDF exported to: \(outputURL.path)\n", stdout)
-            exit(0)
-        } else {
-            fputs("Error: PDF file not created at \(outputURL.path)\n", stderr)
-            CLIErrorGuidance.printReport(); exit(1)
+        let capturedOutputURL = outputURL
+        WebRendererHost.exportPDF(from: webView, in: offscreenWindow, to: capturedOutputURL, paperSize: a4PaperSize) { [weak self] success in
+            self?.deadline?.cancel()
+            if success {
+                fputs("✅ PDF exported to: \(capturedOutputURL.path)\n", stdout)
+                exit(0)
+            } else {
+                fputs("Error: PDF file not created at \(capturedOutputURL.path)\n", stderr)
+                CLIErrorGuidance.printReport(); exit(1)
+            }
         }
     }
 }

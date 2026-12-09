@@ -117,4 +117,73 @@ enum WebRendererHost {
         guard let url else { return false }
         return url.scheme == RendererBundleSchemeHandler.scheme || url.absoluteString == "about:blank"
     }
+
+    /// Exports a `WKWebView` to a multi-page A4 PDF using `NSPrintOperation.runModal(for:delegate:didRun:contextInfo:)`
+    /// on the main thread. Calling synchronous `NSPrintOperation.run()` on a `WKWebView` blocks/spins
+    /// inside `WKPrintingView`, whereas calling it off the main thread violates AppKit threading rules.
+    /// Completion always runs on the main queue and verifies that a non-empty PDF file was written.
+    static func exportPDF(from webView: WKWebView,
+                          in window: NSWindow,
+                          to destinationURL: URL,
+                          paperSize: NSSize = NSSize(width: 595.0, height: 842.0),
+                          completion: @escaping (Bool) -> Void) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        // Build a fresh NSPrintInfo — do NOT use NSPrintInfo.shared to avoid the
+        // no-printer imageable-area scaling bug.
+        let printInfo = NSPrintInfo()
+        printInfo.paperSize = paperSize
+        printInfo.horizontalPagination = .fit
+        printInfo.verticalPagination = .automatic
+        printInfo.topMargin    = 0
+        printInfo.bottomMargin = 0
+        printInfo.leftMargin   = 0
+        printInfo.rightMargin  = 0
+        printInfo.isHorizontallyCentered = false
+        printInfo.isVerticallyCentered   = false
+        printInfo.jobDisposition = .save
+        printInfo.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = destinationURL
+
+        let printOperation = webView.printOperation(with: printInfo)
+        printOperation.showsPrintPanel    = false
+        printOperation.showsProgressPanel = false
+        printOperation.view?.frame = NSRect(origin: .zero, size: paperSize)
+
+        let runner = PDFPrintOperationRunner(destinationURL: destinationURL, completion: completion)
+        runner.start(printOperation, for: window)
+    }
+}
+
+private final class PDFPrintOperationRunner: NSObject {
+    private static var activeRunners: Set<PDFPrintOperationRunner> = []
+    private let destinationURL: URL
+    private let completion: (Bool) -> Void
+
+    init(destinationURL: URL, completion: @escaping (Bool) -> Void) {
+        self.destinationURL = destinationURL
+        self.completion = completion
+    }
+
+    func start(_ printOperation: NSPrintOperation, for window: NSWindow) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        Self.activeRunners.insert(self)
+        printOperation.runModal(
+            for: window,
+            delegate: self,
+            didRun: #selector(printOperationDidRun(_:success:contextInfo:)),
+            contextInfo: nil
+        )
+    }
+
+    @objc private func printOperationDidRun(_ printOperation: NSPrintOperation,
+                                            success: Bool,
+                                            contextInfo: UnsafeMutableRawPointer?) {
+        let url = destinationURL
+        let callback = completion
+        DispatchQueue.main.async {
+            Self.activeRunners.remove(self)
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let fileSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+            callback(success && fileSize > 0)
+        }
+    }
 }
