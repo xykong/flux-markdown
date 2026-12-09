@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import WebKit
 
 /// Shared WKWebView host primitives that keep the Host App, QuickLook Extension,
@@ -121,6 +122,8 @@ enum WebRendererHost {
     /// Exports a `WKWebView` to a multi-page A4 PDF using `NSPrintOperation.runModal(for:delegate:didRun:contextInfo:)`
     /// on the main thread. Calling synchronous `NSPrintOperation.run()` on a `WKWebView` blocks/spins
     /// inside `WKPrintingView`, whereas calling it off the main thread violates AppKit threading rules.
+    /// Attaches an in-memory CorePrinting generic printer (`PMCreateGenericPrinter`) so PDF export
+    /// succeeds even on Macs with zero configured printers (avoiding `-30872 kPMNoDefaultPrinter`).
     /// Completion always runs on the main queue and verifies that a non-empty PDF file was written.
     static func exportPDF(from webView: WKWebView,
                           in window: NSWindow,
@@ -128,9 +131,24 @@ enum WebRendererHost {
                           paperSize: NSSize = NSSize(width: 595.0, height: 842.0),
                           completion: @escaping (Bool) -> Void) {
         dispatchPrecondition(condition: .onQueue(.main))
+        let parentDir = destinationURL.deletingLastPathComponent()
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: parentDir.path, isDirectory: &isDir),
+              isDir.boolValue,
+              FileManager.default.isWritableFile(atPath: parentDir.path) else {
+            DispatchQueue.main.async { completion(false) }
+            return
+        }
+
+        let stagingURL = parentDir
+            .appendingPathComponent(".flux-pdf-\(UUID().uuidString).pdf")
+
         // Build a fresh NSPrintInfo — do NOT use NSPrintInfo.shared to avoid the
         // no-printer imageable-area scaling bug.
-        let printInfo = NSPrintInfo()
+        let printInfo = NSPrintInfo(dictionary: [
+            .jobDisposition: NSPrintInfo.JobDisposition.save,
+            .jobSavingURL: stagingURL,
+        ])
         printInfo.paperSize = paperSize
         printInfo.horizontalPagination = .fit
         printInfo.verticalPagination = .automatic
@@ -140,10 +158,22 @@ enum WebRendererHost {
         printInfo.rightMargin  = 0
         printInfo.isHorizontallyCentered = false
         printInfo.isVerticallyCentered   = false
-        let stagingURL = destinationURL.deletingLastPathComponent()
-            .appendingPathComponent(".flux-pdf-\(UUID().uuidString).tmp")
-        printInfo.jobDisposition = .save
-        printInfo.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = stagingURL
+
+        let session = PMPrintSession(printInfo.pmPrintSession())
+        let settings = PMPrintSettings(printInfo.pmPrintSettings())
+        var genericPrinter: PMPrinter?
+        if PMCreateGenericPrinter(&genericPrinter) == noErr, let printer = genericPrinter {
+            _ = PMSessionSetCurrentPMPrinter(session, printer)
+            _ = PMRelease(PMObject(printer))
+        }
+        _ = PMSessionSetDestination(
+            session,
+            settings,
+            PMDestinationType(kPMDestinationFile),
+            kPMDocumentFormatPDF as CFString,
+            stagingURL as CFURL
+        )
+        printInfo.updateFromPMPrintSettings()
 
         let printOperation = webView.printOperation(with: printInfo)
         printOperation.showsPrintPanel    = false
