@@ -18,12 +18,6 @@ declare module 'vega-lite' {
     export function compile(spec: any, options?: any): { spec: any };
 }
 
-declare module '@iktakahiro/markdown-it-katex' {
-    import MarkdownIt from 'markdown-it';
-    const plugin: (md: MarkdownIt) => void;
-    export default plugin;
-}
-
 interface WebkitMessageHandlers {
     selectionCopy?: { postMessage: (request: { id: string; generation: string; text: string }) => void };
     readingJourney?: { postMessage: (request: Record<string, unknown>) => void };
@@ -54,6 +48,8 @@ declare module '*?url' {
     const url: string;
     export default url;
 }
+
+declare module '*.css';
 
 
 declare module 'markdown-it-deflist' {

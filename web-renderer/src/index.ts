@@ -162,7 +162,6 @@ logToSwift("JS: index.ts loaded, starting execution...");
 
 import 'github-markdown-css/github-markdown.css';
 import './styles/highlight-adaptive.css';
-import 'katex/dist/katex.min.css';
 import './styles/table-of-contents.css';
 import './styles/image-fallback.css';
 import './styles/search.css';
@@ -764,10 +763,15 @@ async function renderVegaDiagrams(roots: readonly Element[], theme: string, isCu
     const vegaBlocks = queryRoots(roots, 'pre.hljs code.language-vega, pre.hljs code.language-vega-lite');
     if (vegaBlocks.length === 0) return;
 
+    const needsVegaLite = vegaBlocks.some(block => block.classList.contains('language-vega-lite'));
     let vegaModule: typeof import('vega') | null = null;
     let vegaLiteModule: typeof import('vega-lite') | null = null;
     try {
-        [vegaModule, vegaLiteModule] = await Promise.all([import('vega'), import('vega-lite')]);
+        if (needsVegaLite) {
+            [vegaModule, vegaLiteModule] = await Promise.all([import('vega'), import('vega-lite')]);
+        } else {
+            vegaModule = await import('vega');
+        }
         if (!isCurrent()) return;
     } catch (err) {
         logToSwift('[Vega] Failed to load modules: ' + err);
@@ -1453,6 +1457,10 @@ window.renderMarkdown = async function (text: string, options: RenderOptions = {
                 }
 
                 const mermaidDivs = queryRoots(roots, '.mermaid');
+                if (mermaidDivs.some(div => (div.textContent || '').includes('$$'))) {
+                    await import('katex/dist/katex.min.css');
+                    if (!isCurrent()) return;
+                }
                 for (const div of mermaidDivs) {
                     const code = div.textContent || '';
                     const processedCode = preprocessMermaidNewlines(
@@ -1503,11 +1511,11 @@ window.renderMarkdown = async function (text: string, options: RenderOptions = {
                             .replace(/&#10;/g, '\n')
                             .replace(/&amp;/g, '&');
                         try {
-                            const rendered = await renderTypstBlock(decodedSource, context);
+                            const rendered = await renderTypstBlock(decodedSource, context, outputDiv, isCurrent);
                             if (!isCurrent()) return;
                             const block = document.createElement('div');
                             if (protectSelection && !await waitForSafeCommit(outputDiv,isCurrent)) return;
-                        block.innerHTML = sanitizeDiagramHTML(rendered);
+                            block.innerHTML = rendered;
                             const fence = placeholder.closest('pre');
                             if (fence) {
                                 copySourceRange(fence, block);
