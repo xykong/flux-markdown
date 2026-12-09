@@ -128,7 +128,7 @@ fi
 
 echo ""
 echo "Cask changes completed. Verify the tap remote before announcing availability. Update command:"
-echo "   brew update && brew upgrade flux-markdown"
+echo "   brew update && brew upgrade --cask flux-markdown"
 echo ""
 echo "📋 To submit to official homebrew-cask:"
 echo "   ./scripts/submit-to-homebrew.sh"

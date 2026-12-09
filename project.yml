@@ -68,6 +68,26 @@ targets:
       - sdk: QuickLookUI.framework
       - target: SearchLauncher
         embed: true
+    postBuildScripts:
+      - name: Strip Host-Only Typst WASM & Fonts from QuickLook Extension
+        basedOnDependencyAnalysis: false
+        script: |
+          RESOURCES_DIR="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}"
+          ASSETS_DIR=""
+          for candidate in "$RESOURCES_DIR/dist/assets" "$RESOURCES_DIR/WebRenderer/assets"; do
+            if [ -d "$candidate" ]; then
+              ASSETS_DIR="$candidate"
+              break
+            fi
+          done
+          if [ -z "$ASSETS_DIR" ]; then
+            echo "error: Could not locate QuickLook WebRenderer assets directory under $RESOURCES_DIR" >&2
+            exit 1
+          fi
+          rm -f "$ASSETS_DIR"/typst_ts_*_bg-*.wasm \
+                "$ASSETS_DIR"/NewCM*.otf \
+                "$ASSETS_DIR"/typst-native-*.js \
+                "$ASSETS_DIR"/wasm-pack-shim-*.js
 
   SearchLauncher:
     type: xpc-service

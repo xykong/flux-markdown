@@ -95,6 +95,22 @@ class AppcastTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('@last-reporter', self.items()[0].findtext('description'))
 
+    def test_prunes_older_items_beyond_retention_window(self):
+        extra = '\n'.join(
+            f'<item><title>v1.0.{i}</title><sparkle:shortVersionString>1.0.{i}</sparkle:shortVersionString><description>n{i}</description></item>'
+            for i in range(25, 0, -1)
+        )
+        (self.root / 'appcast.xml').write_text(
+            f'<rss xmlns:sparkle="{NS["s"]}"><channel>\n<language>zh-CN</language>\n{extra}\n</channel></rss>'
+        )
+        result = self.generate()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        versions = [item.findtext('s:shortVersionString', namespaces=NS) for item in self.items()]
+        self.assertEqual(len(versions), 15)
+        self.assertEqual(versions[0], '1.2.3')
+        self.assertEqual(versions[1], '1.0.25')
+        self.assertEqual(versions[-1], '1.0.12')
+
 
 if __name__ == '__main__':
     unittest.main()

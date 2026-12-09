@@ -29,7 +29,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
         guard let url = urlSchemeTask.request.url else { return }
         
-        guard let baseDir = baseDirectory else {
+        guard baseDirectory != nil else {
             os_log("🔴 Base directory not set", log: logger, type: .error)
             urlSchemeTask.didFailWithError(NSError(domain: "LocalSchemeHandler", code: -1, userInfo: [NSLocalizedDescriptionKey: "Base directory not set"]))
             return

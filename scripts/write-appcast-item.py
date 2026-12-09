@@ -1,13 +1,33 @@
 """Insert an already-rendered item as data, without interpreting its contents."""
+import argparse
 from pathlib import Path
 import re
 import sys
 import xml.etree.ElementTree as ET
 
 SPARKLE = 'http://www.andymatuschak.org/xml-namespaces/sparkle'
+DEFAULT_MAX_ITEMS = 15
 
 
-def write_item(path, version, item):
+def prune_items(xml_text, max_items):
+    if max_items is None or max_items <= 0:
+        return xml_text
+    matches = list(re.finditer(r'[ \t]*<item\b[^>]*>.*?</item>[ \t]*\n?', xml_text, re.S))
+    if len(matches) <= max_items:
+        return xml_text
+    kept = []
+    pos = 0
+    for idx, match in enumerate(matches):
+        kept.append(xml_text[pos:match.start()])
+        if idx < max_items:
+            kept.append(match.group(0))
+        pos = match.end()
+    kept.append(xml_text[pos:])
+    # Collapse excessive blank lines left by removed trailing items.
+    return re.sub(r'\n{3,}([ \t]*</channel>)', r'\n    \1', ''.join(kept))
+
+
+def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS):
     original = path.read_text()
     root = ET.fromstring(original)
     incoming = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{item}</rss>')
@@ -31,9 +51,35 @@ def write_item(path, version, item):
                             updated, count=1, flags=re.S)
     if count != 1:
         raise ValueError('Missing appcast language insertion point')
+    updated = prune_items(updated, max_items)
     ET.fromstring(updated)  # Validate before touching the live feed.
     path.write_text(updated)
 
 
+def prune_file(path, max_items=DEFAULT_MAX_ITEMS):
+    original = path.read_text()
+    ET.fromstring(original)
+    updated = prune_items(original, max_items)
+    ET.fromstring(updated)
+    path.write_text(updated)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Update or prune Sparkle appcast.xml items.')
+    parser.add_argument('path', type=Path)
+    parser.add_argument('version', nargs='?')
+    parser.add_argument('--max-items', type=int, default=DEFAULT_MAX_ITEMS,
+                        help=f'Maximum items to retain in appcast.xml (default: {DEFAULT_MAX_ITEMS}; 0 keeps all)')
+    parser.add_argument('--prune-only', action='store_true',
+                        help='Only prune existing items to --max-items without inserting a new item')
+    args = parser.parse_args(argv)
+    if args.prune_only:
+        prune_file(args.path, max_items=args.max_items)
+    else:
+        if not args.version:
+            parser.error('version is required unless --prune-only is set')
+        write_item(args.path, args.version, sys.stdin.read(), max_items=args.max_items)
+
+
 if __name__ == '__main__':
-    write_item(Path(sys.argv[1]), sys.argv[2], sys.stdin.read())
+    main()

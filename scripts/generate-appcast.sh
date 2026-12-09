@@ -119,13 +119,16 @@ fi
 # Check if this version already exists in appcast
 if grep -q "<sparkle:shortVersionString>$FULL_VERSION</sparkle:shortVersionString>" "$APPCAST_FILE"; then
     echo "⚠️  Warning: Version $FULL_VERSION already exists in appcast.xml"
-    read -p "   Do you want to replace it? (y/N): " -n 1 -r
-    echo
-    if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-        echo "❌ Cancelled."
-        exit 0
+    if [ "${APPCAST_FORCE_REPLACE:-0}" != "1" ]; then
+        if ! read -p "   Do you want to replace it? (y/N): " -n 1 -r; then
+            REPLY="n"
+        fi
+        echo
+        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+            echo "❌ Cancelled."
+            exit 0
+        fi
     fi
-    
 fi
 
 # Pass content through stdin, never interpolate release text into executable code.

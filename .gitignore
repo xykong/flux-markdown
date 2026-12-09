@@ -101,3 +101,6 @@ playground.ts
 
 # Local Vite acceptance-preview cache
 .vite/
+
+# Generated review/verification PDF outputs
+output/

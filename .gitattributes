@@ -1,0 +1,26 @@
+# Exclude non-build research, debug, media, CI, and scratch assets from git archive tarballs
+# (e.g. GitHub source downloads and MacPorts source exports).
+# Note: Tests/MarkdownTests/ and benchmark/swift-bench/ remain exported because
+# project.yml references them for xcodegen generate during MacPorts packaging.
+output/ export-ignore
+docs/assets/ export-ignore
+docs/research/ export-ignore
+docs/debug/ export-ignore
+docs/design/ export-ignore
+docs/history/ export-ignore
+docs/release/ export-ignore
+assets/dmg/ export-ignore
+openspec/ export-ignore
+web-renderer/test/ export-ignore
+scripts/research/ export-ignore
+Tests/fixtures/ export-ignore
+Tests/RendererIntegration/ export-ignore
+benchmark/fixtures/ export-ignore
+benchmark/js-bench/ export-ignore
+benchmark/ql-bench/ export-ignore
+benchmark/quicklook-load/ export-ignore
+benchmark/results/ export-ignore
+go/ export-ignore
+.github/ export-ignore
+.opencode/ export-ignore
+.gitattributes export-ignore

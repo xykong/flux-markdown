@@ -1,4 +1,6 @@
-.PHONY: all build_renderer generate app install install-debug dmg release delete-release
+.PHONY: all build_renderer generate app test install install-debug dmg release delete-release check_toolchain clean
+
+HOST_ARCH := $(shell uname -m)
 
 all: app
 
@@ -23,10 +25,14 @@ generate: build_renderer
 	MARKETING_VERSION=$$full_v CURRENT_PROJECT_VERSION=$$build xcodegen generate --quiet
 
 app: check_toolchain generate
-	@echo "🔨 Building application in $(or $(CONFIGURATION),Release) configuration..."
-	@xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown -configuration $(or $(CONFIGURATION),Release) -destination 'platform=macOS,arch=arm64' $(if $(LOCAL_DEPLOYMENT_TARGET),MACOSX_DEPLOYMENT_TARGET=$(LOCAL_DEPLOYMENT_TARGET)) build -quiet 2> build_error.log || (cat build_error.log; rm -f build_error.log; exit 1)
+	@echo "🔨 Building application in $(or $(CONFIGURATION),Release) configuration ($(HOST_ARCH))..."
+	@xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown -configuration $(or $(CONFIGURATION),Release) -destination 'platform=macOS,arch=$(HOST_ARCH)' $(if $(LOCAL_DEPLOYMENT_TARGET),MACOSX_DEPLOYMENT_TARGET=$(LOCAL_DEPLOYMENT_TARGET)) build -quiet 2> build_error.log || (cat build_error.log; rm -f build_error.log; exit 1)
 	@rm -f build_error.log
 	@echo "✅ Build completed: $(or $(CONFIGURATION),Release) configuration"
+
+test: generate
+	@cd web-renderer && npm run typecheck && npm test
+	@xcodebuild test -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Debug -destination 'platform=macOS,arch=$(HOST_ARCH)' $(if $(LOCAL_DEPLOYMENT_TARGET),MACOSX_DEPLOYMENT_TARGET=$(LOCAL_DEPLOYMENT_TARGET)) -skip-testing:MarkdownTests/RenderBenchmarkTests
 
 install:
 	@echo "🚀 Building and installing Release configuration..."; \
@@ -50,9 +56,12 @@ delete-release:
 %:
 	@:
 
-.PHONY: check_toolchain clean
 check_toolchain:
 	@./scripts/check-build-toolchain.sh $(or $(LOCAL_DEPLOYMENT_TARGET),11.0)
 
 clean:
-	xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown clean
+	@if [ -d FluxMarkdown.xcodeproj ]; then \
+		xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown clean; \
+	else \
+		echo "FluxMarkdown.xcodeproj not found; nothing to clean."; \
+	fi
