@@ -75,11 +75,9 @@ struct FeedbackFollowUpState: Codable {
         return true
     }
     func save(to url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(self)
         guard data.count <= 8 * 1024 * 1024 else { throw CocoaError(.fileWriteOutOfSpace) }
-        try data.write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try PrivateFileWriter.writeAtomic(data, to: url)
     }
     static func load(from url: URL) throws -> Self {
         let data = try BoundedFileReader.read(url, maxBytes: 8 * 1024 * 1024)

@@ -168,7 +168,7 @@ enum MarkdownImageDataCollector {
         if let range = path.range(of: #"\s+(?:"[^"]*"|'[^']*')$"#, options: .regularExpression) {
             path.removeSubrange(range)
         }
-        return path.replacingOccurrences(of: #"\([() ])"#, with: "$1", options: .regularExpression)
+        return path.replacingOccurrences(of: #"\\([() ])"#, with: "$1", options: .regularExpression)
     }
 
     private static func shouldInline(_ imagePath: String) -> Bool {

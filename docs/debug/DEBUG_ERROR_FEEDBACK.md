@@ -214,3 +214,14 @@ manual DMG instructions and the shared diagnostic controls. The same frozen
 incident drives both the direct report and optional review. Verify the real
 panel in light and dark appearance and check localized button lengths, focus,
 disclosure and acknowledgement before release.
+
+
+### Welcome view, URL handoff & external Help links (2026-12-09)
+
+Drop and file-open errors in `WelcomeView` and URL-initiated document open failures in
+`AppDelegate.handleURLEvent` now capture `.fileRead` and present shared `ErrorFeedback`
+with executable "Choose Another File" recovery instead of raw `localizedDescription` text
+or silent dismissal. Unchecked Help, README, Troubleshooting, and Release Notes browser
+opens now offer a contextual copy-link fallback if `NSWorkspace.shared.open` fails.
+`ErrorFeedback.report` safely dispatches off-main-thread callers to the main queue instead
+of trapping on `precondition(Thread.isMainThread)`.

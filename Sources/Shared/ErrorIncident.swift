@@ -278,9 +278,7 @@ final class ErrorIncidentStore {
             var data = try JSONEncoder().encode(values)
             while data.count > 65536, !values.isEmpty { values.removeFirst(); data = try JSONEncoder().encode(values) }
             guard let fileURL else { return }
-            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: fileURL, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+            try PrivateFileWriter.writeAtomic(data, to: fileURL)
             unavailable = false
         } catch { unavailable = true }
     }

@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 import os.log
 
 final class IncidentDraft {
@@ -131,7 +132,12 @@ enum ErrorFeedback {
     }
 
     static func report(_ requestDraft: IncidentDraft, review: Bool = false, failure: ((IncidentDraft) -> Void)? = nil, openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }, collectSupplement: Bool = true) {
-        precondition(Thread.isMainThread)
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async {
+                report(requestDraft, review: review, failure: failure, openURL: openURL, collectSupplement: collectSupplement)
+            }
+            return
+        }
         let draft = remember(requestDraft)
         guard pending.count < 100 else { failure?(draft); return }
         guard pending.insert(draft.incident.id).inserted else { return }
@@ -481,9 +487,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate {
         submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…"); submit.target = self; submit.action = #selector(openPage); submit.keyEquivalent = "\r"
         actions.addArrangedSubview(cancel); actions.addArrangedSubview(submit); content.addArrangedSubview(actions)
         for text in [heading, guidance, status, attachmentInfo] { text.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true }
-        window.contentView!.addSubview(content)
-        for scroll in scrollViews { scroll.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true }
-        NSLayoutConstraint.activate([content.leadingAnchor.constraint(equalTo: window.contentView!.leadingAnchor, constant: 24), content.trailingAnchor.constraint(equalTo: window.contentView!.trailingAnchor, constant: -24), content.topAnchor.constraint(equalTo: window.contentView!.topAnchor, constant: 20), content.bottomAnchor.constraint(lessThanOrEqualTo: window.contentView!.bottomAnchor, constant: -20)])
+        if let rootView = window.contentView {
+            rootView.addSubview(content)
+            for scroll in scrollViews { scroll.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true }
+            NSLayoutConstraint.activate([content.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: 24), content.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -24), content.topAnchor.constraint(equalTo: rootView.topAnchor, constant: 20), content.bottomAnchor.constraint(lessThanOrEqualTo: rootView.bottomAnchor, constant: -20)])
+        }
         window.initialFirstResponder = notes; window.center()
         prepareAttachment()
     }
@@ -603,7 +611,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate {
     @objc private func toggleDocument(_ sender: NSButton) { draft.includeDocument = sender.state == .on; prepareAttachment() }
     @objc private func reviewAttachment() { if let url = draft.attachmentURL { NSWorkspace.shared.activateFileViewerSelecting([url]) } }
     @objc private func chooseDocument() {
-        let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false; panel.allowedFileTypes = ["md", "markdown", "mdx", "txt", "tsv"]
+        let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
+        let extensions = ["md", "markdown", "mdown", "mdx", "rmd", "qmd", "mdoc", "mdc", "mmd", "livemd", "mkd", "mkdn", "mkdown", "mdwn", "txt", "tsv"]
+        var types = extensions.compactMap { UTType(filenameExtension: $0) }
+        types.append(.plainText)
+        panel.allowedContentTypes = types
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             let snapshot = try FeedbackReproduction.document(url)

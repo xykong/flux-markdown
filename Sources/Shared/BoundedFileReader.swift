@@ -1,5 +1,40 @@
 import Foundation
 
+/// Atomic 0o600 file writes without a 0o644→chmod TOCTOU window.
+enum PrivateFileWriter {
+    static func writeAtomic(_ data: Data, to url: URL, directoryPermissions: Int = 0o700) throws {
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: directoryPermissions])
+        let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        let fd = Darwin.open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var succeeded = false
+        defer {
+            Darwin.close(fd)
+            if !succeeded { try? FileManager.default.removeItem(at: tempURL) }
+        }
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                written += n
+            }
+        }
+        guard Darwin.rename(tempURL.path, url.path) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        succeeded = true
+    }
+}
+
 /// Read at most maxBytes + 1, so a changed file cannot bypass a prior stat limit.
 enum BoundedFileReader {
     static let documentLimit = 32 * 1024 * 1024
@@ -81,6 +116,12 @@ struct MarkdownLineScanner {
     /// whether the ended line was blank, the lines completed and whether a fence is
     /// open after it; returning true stops the scan.
     mutating func feed(_ bytes: UnsafeRawBufferPointer, lineEnded: (_ next: UInt64, _ wasBlank: Bool, _ lines: Int, _ inFence: Bool) -> Bool) -> Bool {
+        feedWithSnapshot(bytes) { state, wasBlank in
+            lineEnded(state.offset, wasBlank, state.line, state.inFence)
+        }
+    }
+
+    mutating func feedWithSnapshot(_ bytes: UnsafeRawBufferPointer, lineEnded: (_ state: MarkdownLineScanner, _ wasBlank: Bool) -> Bool) -> Bool {
         guard let base = bytes.baseAddress else { return false }
         let start = offset
         var index = 0
@@ -101,7 +142,8 @@ struct MarkdownLineScanner {
                 line += 1
                 phase = 0; leading = 0; markerByte = 0; run = 0; trailing = false; blank = true
                 offset = start + UInt64(index)
-                if lineEnded(offset, wasBlank, line, inFence) { return true }
+                let snapshot = self
+                if lineEnded(snapshot, wasBlank) { return true }
                 continue
             }
             let space = byte == 0x20 || byte == 0x09 || byte == 0x0D
@@ -126,11 +168,15 @@ struct MarkdownLineScanner {
 
 /// Identity and timestamps used to skip reading unchanged preview files.
 struct PreviewFileRevision: Equatable {
-    private let device: dev_t
-    private let inode: ino_t
+    fileprivate let device: dev_t
+    fileprivate let inode: ino_t
     let size: UInt64
     private let modified: timespec
     private let changed: timespec
+
+    func hasSameIdentity(as other: PreviewFileRevision) -> Bool {
+        device == other.device && inode == other.inode
+    }
 
     fileprivate init(_ status: stat) throws {
         guard status.st_mode & S_IFMT == S_IFREG else { throw CocoaError(.fileReadUnsupportedScheme) }
@@ -149,6 +195,16 @@ struct PreviewFileRevision: Equatable {
 }
 
 enum PreviewFileReader {
+    /// Captures scanner state at a line boundary <= cut so append-only Follow polls
+    /// scan only newly appended bytes instead of rescanning from byte 0.
+    struct TailScanCheckpoint {
+        fileprivate let device: dev_t
+        fileprivate let inode: ino_t
+        let scanner: MarkdownLineScanner
+        let headSample: Data
+        let boundarySample: Data
+    }
+
     struct Snapshot {
         let content: String
         let isTruncated: Bool
@@ -157,8 +213,15 @@ enum PreviewFileReader {
         /// For a tail window: where it starts in the file, and how many lines precede it.
         var startByte: UInt64 = 0
         var startLine = 0
+        var tailCheckpoint: TailScanCheckpoint? = nil
+        /// Diagnostic metric: bytes scanned while locating the tail window start.
+        var bytesScanned: UInt64 = 0
     }
     static let previewLimit = 500 * 1024
+
+    static func wrapMermaidIfNeeded(_ content: String, for url: URL) -> String {
+        url.pathExtension.lowercased() == "mmd" ? "```mermaid\n\(content)\n```" : content
+    }
 
     static func revision(at url: URL) throws -> PreviewFileRevision {
         var status = stat()
@@ -185,15 +248,27 @@ enum PreviewFileReader {
         let revision = try revision(of: file)
         let data = try file.read(upToCount: limit + 1) ?? Data()
         let preview = try decode(data, limit: limit)
-        let content = url.pathExtension.lowercased() == "mmd" ? "```mermaid\n\(preview.content)\n```" : preview.content
+        let content = wrapMermaidIfNeeded(preview.content, for: url)
         return Snapshot(content: content, isTruncated: preview.isTruncated, revision: revision)
+    }
+
+    private static func readSample(_ file: FileHandle, at offset: UInt64, length: Int) -> Data {
+        guard length > 0 else { return Data() }
+        do {
+            try file.seek(toOffset: offset)
+            return try file.read(upToCount: length) ?? Data()
+        } catch {
+            return Data()
+        }
     }
 
     /// Reads the end of a file, at most `window` bytes, starting at a line that is
     /// outside a top-level fenced code block and follows a blank line. Without such
     /// a line it starts at the first line outside a fence after the cut, then at the
     /// first line after the cut, then at the first character boundary after it.
-    static func readTail(_ url: URL, window: Int) throws -> Snapshot {
+    /// When `previous` carries a valid checkpoint for the same growing file, resumes
+    /// from the checkpoint in O(delta) instead of rescanning from byte 0.
+    static func readTail(_ url: URL, window: Int, previous: Snapshot? = nil) throws -> Snapshot {
         _ = try revision(at: url)
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
@@ -203,13 +278,45 @@ enum PreviewFileReader {
         var finder = WindowStartFinder(cut: cut, size: size)
         var scanner = MarkdownLineScanner()
         var scanned: UInt64 = 0
+        var bytesReadForScan: UInt64 = 0
+        var lastBeforeCutScanner = scanner
+
+        // Validate incremental checkpoint: same device/inode, non-shrinking, checkpoint <= cut,
+        // and unchanged head + boundary samples (catches in-place head rewrites).
+        if cut > 0, let cp = previous?.tailCheckpoint,
+           cp.device == revision.device, cp.inode == revision.inode,
+           let prevSize = previous?.revision.size, size >= prevSize,
+           cp.scanner.offset > 0, cp.scanner.offset <= cut {
+            let headCheck = readSample(file, at: 0, length: cp.headSample.count)
+            let boundaryOffset = cp.scanner.offset >= UInt64(cp.boundarySample.count)
+                ? cp.scanner.offset - UInt64(cp.boundarySample.count) : 0
+            let boundaryCheck = readSample(file, at: boundaryOffset, length: cp.boundarySample.count)
+            if headCheck == cp.headSample && boundaryCheck == cp.boundarySample {
+                scanner = cp.scanner
+                lastBeforeCutScanner = cp.scanner
+                scanned = cp.scanner.offset
+                finder = WindowStartFinder(cut: cut, size: size)
+                _ = finder.lineEnded(next: cp.scanner.offset, wasBlank: false, lines: cp.scanner.line, inFence: cp.scanner.inFence)
+                try file.seek(toOffset: scanned)
+            } else {
+                try file.seek(toOffset: 0)
+            }
+        }
+
         while cut > 0, finder.safe == nil, scanned < size {
             // Drain each chunk at once; otherwise a 1 GiB scan holds every chunk until the read returns.
             let more = try autoreleasepool { () throws -> Bool in
                 guard let chunk = try file.read(upToCount: Int(min(4 * 1024 * 1024, size - scanned))), !chunk.isEmpty else { return false }
                 scanned += UInt64(chunk.count)
+                bytesReadForScan += UInt64(chunk.count)
                 _ = chunk.withUnsafeBytes { bytes in
-                    scanner.feed(bytes) { finder.lineEnded(next: $0, wasBlank: $1, lines: $2, inFence: $3) }
+                    scanner.feedWithSnapshot(bytes) { state, wasBlank in
+                        if state.offset <= cut {
+                            // Capture exact scanner state at the latest line end <= cut.
+                            lastBeforeCutScanner = state
+                        }
+                        return finder.lineEnded(next: state.offset, wasBlank: wasBlank, lines: state.line, inFence: state.inFence)
+                    }
                 }
                 return true
             }
@@ -223,10 +330,31 @@ enum PreviewFileReader {
             let skip = probe.prefix { $0 >= 0x80 && $0 <= 0xBF }.count
             chosen = (cut + UInt64(skip), finder.linesBeforeCut)
         }
+        var checkpoint: TailScanCheckpoint? = nil
+        if cut > 0 && lastBeforeCutScanner.offset > 0 {
+            let headSample = readSample(file, at: 0, length: Int(min(64, size)))
+            let boundaryLen = Int(min(64, lastBeforeCutScanner.offset))
+            let boundarySample = readSample(file, at: lastBeforeCutScanner.offset - UInt64(boundaryLen), length: boundaryLen)
+            checkpoint = TailScanCheckpoint(
+                device: revision.device,
+                inode: revision.inode,
+                scanner: lastBeforeCutScanner,
+                headSample: headSample,
+                boundarySample: boundarySample
+            )
+        }
         try file.seek(toOffset: chosen.byte)
         let data = try file.read(upToCount: Int(size - chosen.byte)) ?? Data()
         guard let decoded = completePrefix(data) else { throw CocoaError(.fileReadInapplicableStringEncoding) }
-        return Snapshot(content: decoded, isTruncated: false, revision: revision, startByte: chosen.byte, startLine: chosen.line)
+        return Snapshot(
+            content: wrapMermaidIfNeeded(decoded, for: url),
+            isTruncated: false,
+            revision: revision,
+            startByte: chosen.byte,
+            startLine: chosen.line,
+            tailCheckpoint: checkpoint,
+            bytesScanned: bytesReadForScan
+        )
     }
 
     static func decode(_ input: Data, limit: Int = previewLimit) throws -> (content: String, isTruncated: Bool) {

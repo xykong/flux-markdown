@@ -64,11 +64,11 @@ final class UsageTelemetrySession {
         }
         let now = Date(), second = Int(now.timeIntervalSince1970)
         if seconds > 0 { guard second != lastSecond else { return }; lastSecond = second }
-        guard let state = telemetry.transaction(wait: false, { $0 }) else { pendingSeconds = 0; return }
+        guard let state = telemetry.readSnapshot() else { pendingSeconds = 0; return }
         if generation != state.installationID { pendingSeconds = 0; counted = false; generation = state.installationID }
         guard state.enabled else { pendingSeconds = 0; return }
         if !state.disclosed {
-            telemetry.transaction { $0.disclosed = true }
+            telemetry.markDisclosed()
             disclose(in: view)
         }
         if UsageTelemetryState.day(now) != UsageTelemetryState.day(pendingDate) { flush() }

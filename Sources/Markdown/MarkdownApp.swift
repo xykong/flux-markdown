@@ -4,6 +4,7 @@ import Sparkle
 import os.log
 
 class AppDelegate: NSObject, NSApplicationDelegate {
+    private static let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "App")
     let updaterController = AppUpdaterController()
 
     private var preferenceObservationTimer: Timer?
@@ -58,7 +59,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         preferenceObservationTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in
             AppearancePreference.shared.observePreferenceChanges()
         }
-        print("✅ Sparkle updater controller initialized")
+        os_log("Sparkle updater controller initialized", log: AppDelegate.logger, type: .info)
 
         if CommandLine.arguments.contains("--register-only") {
             NSApplication.shared.terminate(nil)
@@ -100,7 +101,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func handleURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
         guard let urlString = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue,
               let url = URL(string: urlString) else {
-            print("❌ Invalid URL event")
+            os_log("Invalid URL event received", log: AppDelegate.logger, type: .error)
             return
         }
 
@@ -114,10 +115,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let searchID = request.wantsSearch ? DocumentPositionStore.searchRequests.set(.search, for: request.fileURL) : nil
         let placementID = request.windowPlacement.map { DocumentWindowPlacementStore.shared.set($0, for: request.fileURL) }
         NSDocumentController.shared.openDocument(withContentsOf: request.fileURL, display: true) { document, alreadyOpen, error in
-            if error != nil {
+            if let error {
                 if let id { DocumentPositionStore.shared.discard(for: request.fileURL, id: id) }
                 if let searchID { DocumentPositionStore.searchRequests.discard(for: request.fileURL, id: searchID) }
                 if let placementID { DocumentWindowPlacementStore.shared.discard(for: request.fileURL, id: placementID) }
+                let incident = ErrorFeedback.capture(.fileRead, error: error)
+                ErrorFeedback.present(incident, recoveryTitle: "Choose Another File", recovery: {
+                    NSDocumentController.shared.openDocument(nil)
+                })
                 return
             }
             if alreadyOpen, let window = document?.windowControllers.first?.window {
@@ -203,18 +208,14 @@ struct MarkdownApp: App {
 
             CommandGroup(replacing: .help) {
                 Button(NSLocalizedString("FluxMarkdown Help", comment: "Help menu item")) {
-                    if let url = URL(string: "https://github.com/xykong/flux-markdown/blob/master/docs/user/HELP.md") {
-                        NSWorkspace.shared.open(url)
-                    }
+                    Self.openExternalURL("https://github.com/xykong/flux-markdown/blob/master/docs/user/HELP.md")
                 }
                 .keyboardShortcut("?", modifiers: [.command])
                 
                 Divider()
                 
                 Button(NSLocalizedString("README", comment: "README menu item")) {
-                    if let url = URL(string: "https://github.com/xykong/flux-markdown#readme") {
-                        NSWorkspace.shared.open(url)
-                    }
+                    Self.openExternalURL("https://github.com/xykong/flux-markdown#readme")
                 }
                 
                 Button(NSLocalizedString("Repair Quick Look…", comment: "QuickLook recovery menu")) {
@@ -242,9 +243,7 @@ struct MarkdownApp: App {
                 }
 
                 Button(NSLocalizedString("Release Notes", comment: "Release notes menu item")) {
-                    if let url = URL(string: "https://github.com/xykong/flux-markdown/releases") {
-                        NSWorkspace.shared.open(url)
-                    }
+                    Self.openExternalURL("https://github.com/xykong/flux-markdown/releases")
                 }
             }
             CommandGroup(after: .toolbar) {
@@ -297,6 +296,17 @@ struct MarkdownApp: App {
 
         Settings {
             SettingsView()
+        }
+    }
+
+    private static func openExternalURL(_ rawURL: String) {
+        guard let url = URL(string: rawURL) else { return }
+        if !NSWorkspace.shared.open(url) {
+            let incident = ErrorFeedback.capture(.browser)
+            ErrorFeedback.present(incident, recoveryTitle: "Copy Link", recovery: {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(url.absoluteString, forType: .string)
+            })
         }
     }
 }
@@ -477,7 +487,7 @@ private struct DocumentPreviewScene: View {
     }
 
     private func showToolbarToast(_ message: String) {
-        NSLog("✅ Toolbar feedback toast requested: %@", message)
+        os_log("Toolbar feedback toast requested: %{public}@", log: OSLog(subsystem: "com.markdownquicklook.app", category: "Toolbar"), type: .debug, message)
         let id = UUID()
         let toast = ToolbarToastState(id: id, message: message)
 
@@ -695,7 +705,7 @@ struct CheckForUpdatesView: View {
 
     var body: some View {
         Button(NSLocalizedString("Check for Updates...", comment: "Check for updates menu item")) {
-            print("🔍 [DEBUG] Triggering update check...")
+            os_log("Triggering manual update check", log: OSLog(subsystem: "com.markdownquicklook.app", category: "Updater"), type: .info)
             updaterController.checkForUpdates()
         }
         .disabled(!updaterController.canCheckForUpdates)

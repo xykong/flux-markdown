@@ -44,6 +44,8 @@ final class CLIExporter: NSObject {
     private var rendererReady = false
     private var deadline: DispatchWorkItem?
     private var rendererBundleSchemeHandler: RendererBundleSchemeHandler?
+    private var loadedContent = ""
+    private var loadedTruncated = false
 
     init(input: URL, output: URL) {
         self.inputURL  = input
@@ -54,8 +56,29 @@ final class CLIExporter: NSObject {
         let timeout = DispatchWorkItem { fputs("Error: PDF export timed out\n", stderr); CLIErrorGuidance.printReport(); exit(1) }
         deadline = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: timeout)
+        readInputOnce()
         setupWebView()
         loadRenderer()
+    }
+
+    private func readInputOnce() {
+        do {
+            if inputURL.pathExtension.lowercased() == "tsv" {
+                let preview = try PreviewFileReader.read(inputURL)
+                loadedContent = preview.content
+                loadedTruncated = preview.isTruncated
+            } else {
+                let data = try BoundedFileReader.read(inputURL, maxBytes: BoundedFileReader.documentLimit)
+                guard let text = String(data: data, encoding: .utf8) else {
+                    throw CocoaError(.fileReadInapplicableStringEncoding)
+                }
+                loadedContent = PreviewFileReader.wrapMermaidIfNeeded(text, for: inputURL)
+                loadedTruncated = false
+            }
+        } catch {
+            fputs("Error: cannot read input\n", stderr)
+            CLIErrorGuidance.printReport(); exit(1)
+        }
     }
 
     private func setupWebView() {
@@ -74,11 +97,10 @@ final class CLIExporter: NSObject {
 
         let handler = LocalSchemeHandler()
         handler.baseDirectory = inputURL.deletingLastPathComponent()
-        if let data = try? BoundedFileReader.read(inputURL, maxBytes: BoundedFileReader.documentLimit),
-           let content = String(data: data, encoding: .utf8) {
+        if inputURL.pathExtension.lowercased() != "tsv" {
             handler.allowedFileURLs = MarkdownImageDataCollector.referencedLocalImageURLs(
                 from: inputURL,
-                content: content
+                content: loadedContent
             )
         }
         config.setURLSchemeHandler(handler, forURLScheme: "local-md")
@@ -88,8 +110,6 @@ final class CLIExporter: NSObject {
             rendererBundleSchemeHandler = rendererHandler
         }
 
-
-        // A4 width in points; height is a reasonable viewport for rendering
         let renderWidth: CGFloat  = 595.28
         let renderHeight: CGFloat = 1200
 
@@ -120,23 +140,7 @@ final class CLIExporter: NSObject {
     }
 
     private func renderAndExport() {
-        let content: String
-        var truncated = false
-        do {
-            if inputURL.pathExtension.lowercased() == "tsv" {
-                let preview = try PreviewFileReader.read(inputURL)
-                content = preview.content
-                truncated = preview.isTruncated
-            } else {
-                let data = try BoundedFileReader.read(inputURL, maxBytes: BoundedFileReader.documentLimit)
-                guard let text = String(data: data, encoding: .utf8) else { throw CocoaError(.fileReadInapplicableStringEncoding) }
-                content = text
-            }
-        } catch {
-            fputs("Error: cannot read input\n", stderr)
-            CLIErrorGuidance.printReport(); exit(1)
-        }
-
+        let content = loadedContent
         guard let contentData = try? JSONSerialization.data(withJSONObject: [content]),
               let jsonArray   = String(data: contentData, encoding: .utf8) else {
             fputs("Error: cannot encode content\n", stderr)
@@ -144,22 +148,23 @@ final class CLIExporter: NSObject {
         }
         let safeArg = String(jsonArray.dropFirst().dropLast())
 
-        let fontSize = AppearancePreference.shared.baseFontSize
+        let pref = AppearancePreference.shared
+        let fontSize = pref.baseFontSize
         var options: [String: Any] = [
             "context":            "app",
             "baseUrl":            inputURL.deletingLastPathComponent().path,
             "theme":              "light",
             "fontSize":           fontSize,
-            "codeHighlightTheme": "default",
-            "enableMermaid":      true,
-            "enableKatex":        true,
-            "enableEmoji":        true,
-            "enableTypst":        true,
-            "uiLanguage":         "en",
+            "codeHighlightTheme": pref.codeHighlightTheme,
+            "enableMermaid":      pref.enableMermaid,
+            "enableKatex":        pref.enableKatex,
+            "enableEmoji":        pref.enableEmoji,
+            "enableTypst":        pref.enableTypst,
+            "uiLanguage":         pref.uiLanguage,
         ]
         if inputURL.pathExtension.lowercased() == "tsv" {
             options["format"] = "tsv"
-            options["isTruncated"] = truncated
+            options["isTruncated"] = loadedTruncated
         } else {
             options["imageData"] = MarkdownImageDataCollector.collectImageData(
                 from: inputURL, content: content, fileExtensions: ["svg"])
@@ -170,27 +175,32 @@ final class CLIExporter: NSObject {
             CLIErrorGuidance.printReport(); exit(1)
         }
 
-        let js = "await window.renderMarkdown(\(safeArg), \(optJson)); await window.waitForExportReady();"
-        webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { [weak self] result in
-            if case .failure(let error) = result {
+        let js = "await window.renderMarkdown(\(safeArg), \(optJson));\n" + RendererExportPreparation.pdfScript
+        webView.callAsyncJavaScript(js, arguments: ["fontSize": fontSize], in: nil, in: .page) { [weak self] result in
+            switch result {
+            case .failure(let error):
                 fputs("Error: export rendering failed: \(error.localizedDescription)\n", stderr)
                 CLIErrorGuidance.printReport(); exit(1)
+            case .success(let value):
+                switch RendererExportPreparation.decode(value) {
+                case .ready:
+                    fputs("Capturing PDF via NSPrintOperation…\n", stderr)
+                    DispatchQueue.main.async {
+                        self?.runPrintOperation()
+                    }
+                case .mathematics:
+                    fputs("Error: export blocked by mathematics rendering error in document\n", stderr)
+                    CLIErrorGuidance.printReport(); exit(1)
+                case .none:
+                    fputs("Error: unexpected export readiness response\n", stderr)
+                    CLIErrorGuidance.printReport(); exit(1)
+                }
             }
-            self?.capturePDF()
-        }
-    }
-
-    private func capturePDF() {
-        fputs("Capturing PDF via NSPrintOperation…\n", stderr)
-
-        let fontSize = AppearancePreference.shared.baseFontSize
-        let injectJS = "document.documentElement.style.setProperty('--print-font-size', '\(fontSize)px');"
-        webView.evaluateJavaScript(injectJS) { [weak self] _, _ in
-            self?.runPrintOperation()
         }
     }
 
     private func runPrintOperation() {
+        dispatchPrecondition(condition: .onQueue(.main))
         let a4PaperSize = NSSize(width: 595.0, height: 842.0)
         let printInfo = NSPrintInfo()
         printInfo.paperSize = a4PaperSize
@@ -213,23 +223,30 @@ final class CLIExporter: NSObject {
         printOperation.showsProgressPanel = false
         printOperation.view?.frame = NSRect(origin: .zero, size: a4PaperSize)
 
-        let capturedOutputURL = outputURL
-        DispatchQueue.global(qos: .userInitiated).async {
-            let success = printOperation.run()
-            DispatchQueue.main.async {
-                if success && FileManager.default.fileExists(atPath: capturedOutputURL.path) {
-                    print("✅ PDF exported to: \(capturedOutputURL.path)")
-                    exit(0)
-                } else {
-                    fputs("Error: PDF file not created at \(capturedOutputURL.path)\n", stderr)
-                    CLIErrorGuidance.printReport(); exit(1)
-                }
-            }
+        // NSPrintOperation is an AppKit UI object and must execute on the main thread.
+        let success = printOperation.run()
+        if success && FileManager.default.fileExists(atPath: outputURL.path) {
+            fputs("✅ PDF exported to: \(outputURL.path)\n", stdout)
+            exit(0)
+        } else {
+            fputs("Error: PDF file not created at \(outputURL.path)\n", stderr)
+            CLIErrorGuidance.printReport(); exit(1)
         }
     }
 }
 
 extension CLIExporter: WKNavigationDelegate {
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if navigationAction.targetFrame?.isMainFrame != false,
+           let url = navigationAction.request.url,
+           url.scheme != RendererBundleSchemeHandler.scheme {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         fputs("CLIExporter: webView didFinish navigation\n", stderr)
     }
@@ -242,6 +259,11 @@ extension CLIExporter: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFailProvisionalNavigation nav: WKNavigation!, withError error: Error) {
         defer { CLIErrorGuidance.printReport(); exit(1) }
         fputs("CLIExporter: didFailProvisional: \(error.localizedDescription)\n", stderr)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        fputs("CLIExporter: WebContent process terminated unexpectedly\n", stderr)
+        CLIErrorGuidance.printReport(); exit(1)
     }
 }
 

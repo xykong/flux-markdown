@@ -8,10 +8,39 @@ private let extensionURL = Bundle.main.bundleURL.deletingLastPathComponent()
 private let appURL = extensionURL.deletingLastPathComponent()
     .deletingLastPathComponent().deletingLastPathComponent()
 
+private let selfTeamIdentifier: String? = {
+    var selfCode: SecCode?
+    guard SecCodeCopySelf(SecCSFlags(rawValue: 0), &selfCode) == errSecSuccess, let selfCode else { return nil }
+    var staticCode: SecStaticCode?
+    guard SecCodeCopyStaticCode(selfCode, SecCSFlags(rawValue: 0), &staticCode) == errSecSuccess, let staticCode else { return nil }
+    var info: CFDictionary?
+    guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+          let dict = info as? [String: Any],
+          let team = dict[kSecCodeInfoTeamIdentifier as String] as? String,
+          !team.isEmpty else { return nil }
+    return team
+}()
+
+private func auditTokenData(for connection: NSXPCConnection) -> Data? {
+    guard let value = connection.value(forKey: "auditToken") as? NSValue else { return nil }
+    var token = audit_token_t()
+    let size = MemoryLayout<audit_token_t>.size
+    var valueSize = 0
+    NSGetSizeAndAlignment(value.objCType, &valueSize, nil)
+    guard valueSize == size else { return nil }
+    value.getValue(&token)
+    return withUnsafeBytes(of: &token) { Data($0) }
+}
+
 private func trustedPreview(_ connection: NSXPCConnection) -> Bool {
     guard connection.effectiveUserIdentifier == getuid(), connection.processIdentifier > 0 else { return false }
     var code: SecCode?
-    let attributes = [kSecGuestAttributePid as String: NSNumber(value: connection.processIdentifier)] as CFDictionary
+    let attributes: CFDictionary
+    if let tokenData = auditTokenData(for: connection) {
+        attributes = [kSecGuestAttributeAudit as String: tokenData as CFData] as CFDictionary
+    } else {
+        return false
+    }
     guard SecCodeCopyGuestWithAttributes(nil, attributes, SecCSFlags(rawValue: 0), &code) == errSecSuccess,
           let code, SecCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate), nil) == errSecSuccess else { return false }
     var staticCode: SecStaticCode?
@@ -22,9 +51,14 @@ private func trustedPreview(_ connection: NSXPCConnection) -> Bool {
           let dictionary = info as? [String: Any],
           let executable = dictionary[kSecCodeInfoMainExecutable as String] as? URL else { return false }
     let expected = extensionURL.appendingPathComponent("Contents/MacOS/MarkdownPreview")
-    return SearchLaunchPolicy.acceptsPeer(sameUser: true, validSignature: true,
+    return SearchLaunchPolicy.acceptsPeer(
+        sameUser: true,
+        validSignature: true,
         identifier: dictionary[kSecCodeInfoIdentifier as String] as? String ?? "",
-        expectedExecutable: executable.standardizedFileURL.resolvingSymlinksInPath() == expected.standardizedFileURL.resolvingSymlinksInPath())
+        expectedExecutable: executable.standardizedFileURL.resolvingSymlinksInPath() == expected.standardizedFileURL.resolvingSymlinksInPath(),
+        expectedTeamIdentifier: selfTeamIdentifier,
+        peerTeamIdentifier: dictionary[kSecCodeInfoTeamIdentifier as String] as? String
+    )
 }
 
 private final class Launcher: NSObject, SearchLaunchServing {

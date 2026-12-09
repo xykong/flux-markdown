@@ -6,10 +6,7 @@ struct WelcomeView: View {
     @ObservedObject private var preference = AppearancePreference.shared
     @State private var isTargeted = false
     @State private var window: NSWindow?
-    @State private var openErrorMessage: String?
     @State private var isOpening = false
-
-    @Environment(\.openURL) private var openURL
 
     private let settingsWindowManager = SettingsWindowManager.shared
 
@@ -33,21 +30,16 @@ struct WelcomeView: View {
                 header
                 dropZone
                 tips
-
-                if let message = openErrorMessage {
-                    Text(message)
-                        .font(.footnote)
-                        .foregroundColor(.red)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 520)
-                }
             }
             .padding(36)
         }
         .background(WelcomeWindowAccessor { window in
             self.window = window
         })
-        .onReceive(Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeMainNotification)) { _ in
+            closeIfAnyDocumentIsOpen()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
             closeIfAnyDocumentIsOpen()
         }
         .interfaceLayoutDirection(for: preference.uiLanguage)
@@ -159,8 +151,13 @@ struct WelcomeView: View {
                     .foregroundColor(Color.secondary.opacity(0.6))
 
                 Button(NSLocalizedString("Troubleshooting", comment: "Troubleshooting button")) {
-                    if let url = URL(string: "https://github.com/xykong/flux-markdown/blob/master/docs/user/HELP.md") {
-                        openURL(url)
+                    if let url = URL(string: "https://github.com/xykong/flux-markdown/blob/master/docs/user/HELP.md"),
+                       !NSWorkspace.shared.open(url) {
+                        let incident = ErrorFeedback.capture(.browser)
+                        ErrorFeedback.present(incident, recoveryTitle: "Copy Link", recovery: {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                        })
                     }
                 }
                 .buttonStyle(BorderlessButtonStyle())
@@ -197,7 +194,6 @@ struct WelcomeView: View {
     }
 
     private func openFilePicker() {
-        openErrorMessage = nil
         isOpening = true
 
         let panel = NSOpenPanel()
@@ -214,20 +210,31 @@ struct WelcomeView: View {
         }
     }
 
+    private func reportOpenFailure(_ error: Error) {
+        let incident = ErrorFeedback.capture(.fileRead, error: error)
+        ErrorFeedback.present(incident, recoveryTitle: "Choose Another File", recovery: {
+            openFilePicker()
+        })
+    }
+
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
-        openErrorMessage = nil
+        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !fileProviders.isEmpty else { return false }
         isOpening = true
 
-        for provider in providers {
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var urls: [URL] = []
+        var firstError: Error?
+
+        for provider in fileProviders {
+            group.enter()
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, error in
+                defer { group.leave() }
                 if let error {
-                    DispatchQueue.main.async {
-                        openErrorMessage = error.localizedDescription
-                        isOpening = false
-                    }
+                    lock.lock(); if firstError == nil { firstError = error }; lock.unlock()
                     return
                 }
-
                 let url: URL?
                 if let data = item as? Data {
                     url = URL(dataRepresentation: data, relativeTo: nil)
@@ -238,15 +245,22 @@ struct WelcomeView: View {
                 } else {
                     url = nil
                 }
-
                 if let url {
-                    DispatchQueue.main.async {
-                        open(urls: [url])
-                    }
+                    lock.lock(); urls.append(url); lock.unlock()
                 }
             }
         }
 
+        group.notify(queue: .main) {
+            if !urls.isEmpty {
+                open(urls: urls)
+            } else {
+                isOpening = false
+                if let firstError {
+                    reportOpenFailure(firstError)
+                }
+            }
+        }
         return true
     }
 
@@ -257,18 +271,18 @@ struct WelcomeView: View {
         }
 
         var remaining = urls.count
+        var reportedFailure = false
         for url in urls {
             NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, error in
-                if let error {
-                    DispatchQueue.main.async {
-                        openErrorMessage = error.localizedDescription
-                    }
-                }
-
                 DispatchQueue.main.async {
                     remaining -= 1
                     if remaining <= 0 {
                         isOpening = false
+                        closeIfAnyDocumentIsOpen()
+                    }
+                    if let error, !reportedFailure {
+                        reportedFailure = true
+                        reportOpenFailure(error)
                     }
                 }
             }
@@ -410,7 +424,8 @@ private final class SettingsWindowManager: NSObject {
         }
 
         let title = keyAfter.title.lowercased()
-        if title.contains("settings") || title.contains("preferences") {
+        let localizedSettings = NSLocalizedString("Settings", comment: "Settings window title").lowercased()
+        if title.contains("settings") || title.contains("preferences") || title.contains(localizedSettings) {
             return true
         }
 
@@ -423,19 +438,16 @@ private final class SettingsWindowManager: NSObject {
             return true
         }
 
-        let title = item.title.lowercased()
-        if title.contains("settings") || title.contains("preferences") {
-            return true
-        }
-
-        if item.title.contains("设置") || item.title.contains("偏好") {
-            return true
-        }
-
         if let actionName = item.action.map({ NSStringFromSelector($0).lowercased() }) {
             if actionName.contains("showsettings") || actionName.contains("showpreferences") {
                 return true
             }
+        }
+
+        let title = item.title.lowercased()
+        let localizedSettings = NSLocalizedString("Settings", comment: "Settings window title").lowercased()
+        if title.contains("settings") || title.contains("preferences") || title.contains(localizedSettings) {
+            return true
         }
 
         return false

@@ -129,8 +129,12 @@ struct FeedbackAttachmentJob: Codable {
     var zip: URL { folder.appendingPathComponent("reproduction.zip") }
     static func load(_ id: UUID) throws -> Self {
         let url = root.appendingPathComponent(id.uuidString).appendingPathComponent("job.json")
-        let data = try Data(contentsOf: url)
-        guard data.count <= 32 * 1024 * 1024 else { throw FeedbackAttachmentError.tooLarge }
+        let data: Data
+        do {
+            data = try BoundedFileReader.read(url, maxBytes: 32 * 1024 * 1024)
+        } catch let error as CocoaError where error.code == .fileReadTooLarge {
+            throw FeedbackAttachmentError.tooLarge
+        }
         let job = try JSONDecoder().decode(Self.self, from: data)
         guard job.incident.id == id, job.incident.isValid, FeedbackAttachmentReceipt.hex(job.key) else { throw FeedbackAttachmentError.invalid }; return job
     }
@@ -138,8 +142,7 @@ struct FeedbackAttachmentJob: Codable {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: Self.root.path)
         let url = folder.appendingPathComponent("job.json")
-        try JSONEncoder().encode(self).write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try PrivateFileWriter.writeAtomic(try JSONEncoder().encode(self), to: url)
     }
     static func prepare(_ draft: IncidentDraft, zip: URL) throws -> Self {
         let fingerprint = draft.attachmentFingerprint ?? FeedbackAttachmentClient.digest(Data((draft.materialContext?.document ?? "").utf8) + Data(draft.report.utf8))

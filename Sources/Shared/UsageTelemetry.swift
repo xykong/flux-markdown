@@ -2,23 +2,123 @@ import Foundation
 import Darwin
 import os.log
 
+private final class TelemetryRedirectBlocker: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 /// Shared disk transactions coordinate host and sandboxed extension processes.
 final class UsageTelemetry {
+    struct Snapshot: Equatable {
+        let enabled: Bool
+        let installationID: String
+        var disclosed: Bool
+    }
+
     static let shared = UsageTelemetry()
     static let settingsChanged = Notification.Name("FluxMarkdown.UsageStatisticsChanged")
     private let queue = DispatchQueue(label: "com.xykong.Markdown.telemetry", qos: .utility)
     private let directory: URL
     private let session: URLSession
+    private let redirectBlocker = TelemetryRedirectBlocker()
     private var task: URLSessionDataTask?
     private var nextBrokerWake = Date.distantPast
     private var brokerPending = false
+
+    private let cacheLock = NSLock()
+    private var cachedSnapshot: Snapshot?
+    private var cachedFileMtimeSec: Int = 0
+    private var cachedFileMtimeNsec: Int = 0
+    private var cachedFileSize: Int64 = -1
+    private var cachedFileInode: UInt64 = 0
+    /// Diagnostic counter incremented whenever a disk JSON decode happens in `readSnapshot()`.
+    private(set) var diskReadCount = 0
+
     init(directory: URL = SharedPreferenceStore.applicationSupportDirectory().appendingPathComponent("Telemetry"), configuration: URLSessionConfiguration? = nil) {
         self.directory = directory
         let config = configuration ?? URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 10; config.timeoutIntervalForResource = 15
         config.httpCookieStorage = nil; config.urlCache = nil
-        session = URLSession(configuration: config)
+        session = URLSession(configuration: config, delegate: redirectBlocker, delegateQueue: nil)
     }
+
+    private func fileStat(_ file: URL) -> (exists: Bool, sec: Int, nsec: Int, size: Int64, inode: UInt64) {
+        var st = stat()
+        let ok = file.withUnsafeFileSystemRepresentation { path -> Bool in
+            guard let path else { return false }
+            return stat(path, &st) == 0
+        }
+        guard ok else { return (false, 0, 0, -1, 0) }
+        return (true, st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec, Int64(st.st_size), UInt64(st.st_ino))
+    }
+
+    private func updateCache(from state: UsageTelemetryState, file: URL) {
+        let meta = fileStat(file)
+        cacheLock.lock()
+        cachedSnapshot = Snapshot(enabled: state.enabled, installationID: state.installationID, disclosed: state.disclosed)
+        cachedFileMtimeSec = meta.sec
+        cachedFileMtimeNsec = meta.nsec
+        cachedFileSize = meta.size
+        cachedFileInode = meta.inode
+        cacheLock.unlock()
+    }
+
+    /// Lightweight read-only snapshot used by the 1 Hz session timer:
+    /// checks file stat metadata without flock or JSONEncoder double-encoding.
+    func readSnapshot() -> Snapshot? {
+        let file = directory.appendingPathComponent("counters.json")
+        let meta = fileStat(file)
+        cacheLock.lock()
+        if let cached = cachedSnapshot,
+           meta.size == cachedFileSize,
+           meta.inode == cachedFileInode,
+           meta.sec == cachedFileMtimeSec,
+           meta.nsec == cachedFileMtimeNsec {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        if !meta.exists {
+            // Initialize persisted state once so both processes share the same installationID.
+            return transaction(wait: false) { Snapshot(enabled: $0.enabled, installationID: $0.installationID, disclosed: $0.disclosed) }
+        }
+        do {
+            let data = try BoundedFileReader.read(file, maxBytes: 1024 * 1024)
+            let state = try JSONDecoder().decode(UsageTelemetryState.self, from: data)
+            cacheLock.lock()
+            diskReadCount += 1
+            let snap = Snapshot(enabled: state.enabled, installationID: state.installationID, disclosed: state.disclosed)
+            cachedSnapshot = snap
+            cachedFileMtimeSec = meta.sec
+            cachedFileMtimeNsec = meta.nsec
+            cachedFileSize = meta.size
+            cachedFileInode = meta.inode
+            cacheLock.unlock()
+            return snap
+        } catch {
+            cacheLock.lock()
+            cachedSnapshot = nil
+            cacheLock.unlock()
+            os_log("Usage statistics snapshot unreadable; collection skipped", type: .debug)
+            return nil
+        }
+    }
+
+    /// Marks disclosure immediately in memory and persists asynchronously off the main thread.
+    func markDisclosed() {
+        cacheLock.lock()
+        cachedSnapshot?.disclosed = true
+        cacheLock.unlock()
+        queue.async {
+            self.transaction { $0.disclosed = true }
+        }
+    }
+
     @discardableResult
     func transaction<T>(wait: Bool = true, _ action: (inout UsageTelemetryState) -> T) -> T? {
         do {
@@ -31,7 +131,8 @@ final class UsageTelemetry {
             defer { flock(descriptor, LOCK_UN) }
             let file = directory.appendingPathComponent("counters.json")
             var state: UsageTelemetryState
-            if FileManager.default.fileExists(atPath: file.path) {
+            let existed = FileManager.default.fileExists(atPath: file.path)
+            if existed {
                 let data = try BoundedFileReader.read(file, maxBytes: 1024 * 1024)
                 state = try JSONDecoder().decode(UsageTelemetryState.self, from: data)
             } else { state = UsageTelemetryState() }
@@ -39,17 +140,20 @@ final class UsageTelemetry {
             let before = try encoder.encode(state)
             let result = action(&state)
             let after = try encoder.encode(state)
-            if before != after || !FileManager.default.fileExists(atPath: file.path) {
-                try after.write(to: file, options: .atomic)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            if before != after || !existed {
+                try PrivateFileWriter.writeAtomic(after, to: file)
             }
+            updateCache(from: state, file: file)
             return result
         } catch {
+            cacheLock.lock()
+            cachedSnapshot = nil
+            cacheLock.unlock()
             os_log("Usage statistics unavailable; collection skipped", type: .debug)
             return nil
         }
     }
-    var enabled: Bool { transaction { $0.enabled } ?? false }
+    var enabled: Bool { readSnapshot()?.enabled ?? false }
     @discardableResult
     func setEnabled(_ enabled: Bool) -> Bool {
         // Synchronous persisted opt-out prevents the other process from creating further snapshots.

@@ -28,28 +28,22 @@ struct MarkdownWebView: NSViewRepresentable {
     var contentsSide: ContentsSidebarSide = .right
     var starReminder: StarReminderSession? = nil
     
-    private let localSchemeHandler = LocalSchemeHandler()
-    
     func makeCoordinator() -> Coordinator {
         Coordinator()
     }
-    
-    
+
+    static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.teardown(webView: webView)
+    }
 
     func makeNSView(context: Context) -> WKWebView {
         let coordinator = context.coordinator
-        
+
         let webConfiguration = WKWebViewConfiguration()
-        webConfiguration.processPool = WKProcessPool()
+        webConfiguration.processPool = WebRendererHost.sharedProcessPool
         webConfiguration.websiteDataStore = .default()
         let userContentController = WKUserContentController()
-        userContentController.add(coordinator, name: "logger")
-        userContentController.add(coordinator, name: "linkClicked")
-        userContentController.add(coordinator, name: "readingToolsLayout")
-        userContentController.add(coordinator, name: "errorFeedback")
-        userContentController.add(coordinator, name: "blockCopy")
-        userContentController.add(coordinator, name: "readingJourney")
-        userContentController.add(coordinator, name: "diagramAction")
+        WebRendererHost.registerMessageHandlers(coordinator, on: userContentController, names: WebRendererHost.appMessageHandlers)
         
         let debugSource = """
         window.onerror = function(msg, url, line, col, error) {
@@ -72,7 +66,7 @@ struct MarkdownWebView: NSViewRepresentable {
         
         webConfiguration.userContentController = userContentController
 
-        webConfiguration.setURLSchemeHandler(localSchemeHandler, forURLScheme: "local-md")
+        webConfiguration.setURLSchemeHandler(LocalSchemeHandler(), forURLScheme: "local-md")
 
         if let rendererHandler = RendererBundleSchemeHandler(bundle: .main) {
             webConfiguration.setURLSchemeHandler(rendererHandler, forURLScheme: RendererBundleSchemeHandler.scheme)
@@ -119,7 +113,6 @@ struct MarkdownWebView: NSViewRepresentable {
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
-        print("🔵 updateNSView called with viewMode=\(viewMode)")
         if let appearance = appearanceMode.nsAppearance {
             webView.appearance = appearance
         } else {
@@ -451,7 +444,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         guard response == .OK, let url = panel.url else { return }
                         do {
                             try htmlString.write(to: url, atomically: true, encoding: .utf8)
-                            os_log("Exported HTML to: %{public}@", log: self?.logger ?? .default, type: .default, url.path)
+                            os_log("Exported HTML to: %{private}@", log: self?.logger ?? .default, type: .default, url.path)
                         } catch {
                             os_log("Failed to write HTML: %{public}@", log: self?.logger ?? .default, type: .error, error.localizedDescription)
                         self?.showFailure(.exportHTML, error: error, recoveryTitle: "Choose Another Folder", recovery: { [weak self] in self?.handleExportHTML() })
@@ -508,8 +501,18 @@ struct MarkdownWebView: NSViewRepresentable {
             webView.evaluateJavaScript("window.setDefaultCopyFormat && window.setDefaultCopyFormat('\(format.rawValue)');", completionHandler: nil)
         }
 
+        func teardown(webView: WKWebView) {
+            stopFileMonitoring()
+            usage.stop()
+            rendererTimeout?.cancel()
+            rendererTimeout = nil
+            webView.navigationDelegate = nil
+            WebRendererHost.removeMessageHandlers(from: webView.configuration.userContentController, names: WebRendererHost.appMessageHandlers)
+            NotificationCenter.default.removeObserver(self)
+            currentWebView = nil
+        }
+
         func render(webView: WKWebView, content: String, fileURL: URL?, viewMode: ViewMode, appearanceMode: AppearanceMode, baseFontSize: Double, enableMermaid: Bool, enableKatex: Bool, enableEmoji: Bool, enableTypst: Bool, codeHighlightTheme: String, collapseBlockquotesByDefault: Bool, showLineNumbers: Bool = false, showCopyButtons: Bool = true) {
-            print("🟢 Coordinator.render called with viewMode=\(viewMode)")
             let content = contentState.resolve(modelText: content, fileURL: fileURL)
             lastAppearanceMode = appearanceMode
             lastBaseFontSize = baseFontSize
@@ -572,7 +575,8 @@ struct MarkdownWebView: NSViewRepresentable {
             lastShowLineNumbers = showLineNumbers
             lastShowCopyButtons = showCopyButtons
 
-            guard let contentData = try? JSONSerialization.data(withJSONObject: [content], options: []),
+            let preparedContent = WebRendererHost.prepareRenderContent(content, for: fileURL, isSourceView: viewMode == .source)
+            guard let contentData = try? JSONSerialization.data(withJSONObject: [preparedContent], options: []),
                   let contentJsonArray = String(data: contentData, encoding: .utf8) else {
                 os_log("Failed to encode content", log: logger, type: .error)
                 return
@@ -609,13 +613,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 }
             }
 
-            let appearanceName = webView.effectiveAppearance.name
-            var theme = "system"
-            if appearanceName == .darkAqua || appearanceName == .vibrantDark || appearanceName == .accessibilityHighContrastDarkAqua || appearanceName == .accessibilityHighContrastVibrantDark {
-                theme = "dark"
-            } else if appearanceName == .aqua || appearanceName == .vibrantLight || appearanceName == .accessibilityHighContrastAqua || appearanceName == .accessibilityHighContrastVibrantLight {
-                theme = "light"
-            }
+            let theme = WebRendererHost.resolvedTheme(for: webView)
             options["theme"] = theme
 
             options["fontSize"] = baseFontSize
@@ -648,12 +646,7 @@ struct MarkdownWebView: NSViewRepresentable {
             
             let js: String
             if viewMode == .source {
-                var themeStr = "light"
-                if let appearance = appearanceMode.nsAppearance?.name {
-                    if appearance == .darkAqua {
-                        themeStr = "dark"
-                    }
-                }
+                let themeStr = theme == "dark" ? "dark" : "light"
                 if !previousContent.isEmpty && previousContent != content,
                    let prevData = try? JSONSerialization.data(withJSONObject: [previousContent]),
                    let prevJson = String(data: prevData, encoding: .utf8) {
@@ -882,17 +875,14 @@ struct MarkdownWebView: NSViewRepresentable {
             printOperation.showsProgressPanel = false
             printOperation.view?.frame = NSRect(origin: .zero, size: a4PaperSize)
 
-            let log = self.logger
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let success = printOperation.run()
-                DispatchQueue.main.async {
-                    if success {
-                        os_log("Exported PDF to: %{public}@", log: log, type: .default, destinationURL.path)
-                    } else {
-                        os_log("exportPDF: NSPrintOperation.run() failed", log: log, type: .error)
-                        self?.showFailure(.exportPDF, recoveryTitle: "Choose Another Folder", recovery: { [weak self] in self?.handleExportPDF() })
-                    }
-                }
+            // NSPrintOperation is an AppKit UI object and must execute on the main thread.
+            dispatchPrecondition(condition: .onQueue(.main))
+            let success = printOperation.run()
+            if success {
+                os_log("Exported PDF to: %{private}@", log: logger, type: .default, destinationURL.path)
+            } else {
+                os_log("exportPDF: NSPrintOperation.run() failed", log: logger, type: .error)
+                showFailure(.exportPDF, recoveryTitle: "Choose Another Folder", recovery: { [weak self] in self?.handleExportPDF() })
             }
         }
 
@@ -901,9 +891,16 @@ struct MarkdownWebView: NSViewRepresentable {
 
             guard let url = currentFileURL else { return }
 
+            // Seed known file metadata before starting polling so opening a document
+            // does not trigger a spurious reload 2 seconds later.
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) {
+                lastKnownFileSize = attrs[.size] as? UInt64 ?? 0
+                lastKnownFileModificationDate = attrs[.modificationDate] as? Date
+            }
+
             let fd = open(url.path, O_EVTONLY)
             guard fd >= 0 else {
-                os_log("🔴 Cannot open file for monitoring, using polling only: %{public}@", log: logger, type: .error, url.path)
+                os_log("🔴 Cannot open file for monitoring, using polling only: %{private}@", log: logger, type: .error, url.path)
                 startPollingTimer()
                 return
             }
@@ -919,7 +916,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 guard let self else { return }
                 let flags = source.data
                 if flags.contains(.delete) || flags.contains(.rename) {
-                    os_log("🟡 File replaced/renamed — restarting monitor: %{public}@",
+                    os_log("🟡 File replaced/renamed — restarting monitor: %{private}@",
                            log: self.logger, type: .debug, url.path)
                     self.stopDispatchMonitor()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
@@ -940,7 +937,7 @@ struct MarkdownWebView: NSViewRepresentable {
 
             source.resume()
             fileMonitor = source
-            os_log("🟢 File monitoring started: %{public}@", log: logger, type: .default, url.path)
+            os_log("🟢 File monitoring started: %{private}@", log: logger, type: .default, url.path)
 
             startPollingTimer()
         }
@@ -981,7 +978,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 newSize: newSize, newMtime: newMtime,
                 knownSize: lastKnownFileSize, knownMtime: lastKnownFileModificationDate
             ) else { return }
-            os_log("🟢 [poll] File changed, re-rendering: %{public}@", log: logger, type: .default, url.path)
+            os_log("🟢 [poll] File changed, re-rendering: %{private}@", log: logger, type: .default, url.path)
             reloadFromDisk(url: url)
         }
 
@@ -1069,7 +1066,7 @@ struct MarkdownWebView: NSViewRepresentable {
             let targetURL = link.url
             let fragment = link.fragment
             
-            os_log("🔵 Opening local file: %{public}@ anchor: %{public}@ line: %{public}@ (href: %{public}@)",
+            os_log("🔵 Opening local file: %{private}@ anchor: %{private}@ line: %{public}@ (href: %{private}@)",
                    log: logger, type: .default, targetURL.path, fragment ?? "(none)",
                    link.line.map(String.init) ?? "(none)", href)
             
@@ -1092,20 +1089,25 @@ struct MarkdownWebView: NSViewRepresentable {
         }
         
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            guard navigationAction.navigationType == .linkActivated,
-                  let url = navigationAction.request.url else {
-                decisionHandler(.allow)
+            guard navigationAction.navigationType == .linkActivated else {
+                let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+                let allow = WebRendererHost.allowsNonLinkNavigation(url: navigationAction.request.url, isMainFrame: isMainFrame)
+                decisionHandler(allow ? .allow : .cancel)
                 return
             }
-            
+            guard let url = navigationAction.request.url else {
+                decisionHandler(.cancel)
+                return
+            }
+
             if url.scheme == "http" || url.scheme == "https" {
                 if !NSWorkspace.shared.open(url) { showDestinationFailure(url) }
                 decisionHandler(.cancel)
             } else if url.isFileURL && (url.pathExtension.lowercased() == "md" || url.pathExtension.lowercased() == "tsv") {
-                 if !NSWorkspace.shared.open(url) { showDestinationFailure(url) }
-                 decisionHandler(.cancel)
+                if !NSWorkspace.shared.open(url) { showDestinationFailure(url) }
+                decisionHandler(.cancel)
             } else {
-                decisionHandler(.allow)
+                decisionHandler(.cancel)
             }
         }
     }

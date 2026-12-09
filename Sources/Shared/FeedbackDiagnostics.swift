@@ -273,10 +273,7 @@ final class SettingsHistoryStore {
                 } else if !state.events.isEmpty { state.events.removeFirst() } else { state.startups.removeFirst() }
                 data = try encoder.encode(state)
             }
-            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            // Atomic replacement preserves a private mode on the replacement file.
-            try data.write(to: fileURL, options: [.atomic])
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+            try PrivateFileWriter.writeAtomic(data, to: fileURL)
         } catch {
             state.warning = "history-unavailable-or-incomplete"
         }

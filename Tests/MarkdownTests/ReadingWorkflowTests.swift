@@ -94,9 +94,23 @@ import WebKit
     }
 }
 
-@MainActor private final class JourneyProbeController:NSDocumentController {
-    override func documentClass(forType typeName:String)->AnyClass? {JourneyProbeDocument.self}
-    override func typeForContents(of url:URL)throws->String {"public.plain-text"}
+@MainActor private final class JourneyProbeController: DocumentOpening {
+    private var openedDocs: [JourneyProbeDocument] = []
+    var documents: [NSDocument] { openedDocs }
+    func openDocument(_ sender: Any?) {}
+    func openDocument(withContentsOf url: URL, display displayDocument: Bool, completionHandler: @escaping (NSDocument?, Bool, (any Error)?) -> Void) {
+        if let existing = openedDocs.first(where: { $0.fileURL?.standardizedFileURL == url.standardizedFileURL }) {
+            completionHandler(existing, true, nil)
+            return
+        }
+        do {
+            let doc = try JourneyProbeDocument(contentsOf: url, ofType: "public.plain-text")
+            openedDocs.append(doc)
+            completionHandler(doc, false, nil)
+        } catch {
+            completionHandler(nil, false, error)
+        }
+    }
 }
 
 extension ReadingWorkflowTests {

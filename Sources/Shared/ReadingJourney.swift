@@ -22,6 +22,13 @@ struct ReadingSnapshot: Codable, Equatable {
     var object: [String:Any] { ["id":id,"hash":hash,"index":index,"top":top,"scrollY":scrollY,"zoom":zoom] }
 }
 
+protocol DocumentOpening: AnyObject {
+    func openDocument(withContentsOf url: URL, display displayDocument: Bool, completionHandler: @escaping (NSDocument?, Bool, (any Error)?) -> Void)
+    func openDocument(_ sender: Any?)
+}
+
+extension NSDocumentController: DocumentOpening {}
+
 final class ReadingJourneyStore:ObservableObject {
     struct Entry: Codable { let path: String; var state: ReadingSnapshot; var url: URL { URL(fileURLWithPath:path) } }
     static let shared=ReadingJourneyStore()
@@ -79,7 +86,7 @@ final class ReadingJourneyStore:ObservableObject {
         return entry
     }
     func consumeRestore(for url:URL)->ReadingSnapshot? {pending.removeValue(forKey:Self.path(url))}
-    func navigate(_ direction:Int,from url:URL,state:ReadingSnapshot,controller:NSDocumentController = .shared) {
+    func navigate(_ direction:Int,from url:URL,state:ReadingSnapshot,controller:DocumentOpening = NSDocumentController.shared) {
         let oldCursor=cursor
         guard let entry=step(direction,from:url,state:state) else{return}
         controller.openDocument(withContentsOf:entry.url,display:true){_,_,error in

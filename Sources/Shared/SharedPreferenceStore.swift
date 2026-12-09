@@ -1,4 +1,6 @@
 import Foundation
+import Darwin
+import os.log
 
 /// A file-based preference store for sharing settings between the main app
 /// and the sandboxed QuickLook extension without requiring App Group entitlements.
@@ -33,14 +35,25 @@ public class SharedPreferenceStore {
     static let legacyAppGroupIdentifier = "group.com.xykong.Markdown"
     private static let migrationDoneKey = "_didMigrateFromAppGroup"
 
+    private struct FileFingerprint: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+    }
+
+    private let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "SharedPreferenceStore")
     private var cache: [String: Any]
     private let fileURL: URL
     private let canWrite: Bool
-    private var lastModificationDate: Date?
+    private var lastFingerprint: FileFingerprint?
     private let queue = DispatchQueue(label: "com.xykong.Markdown.SharedPreferenceStore")
 
-    /// If true, always re-reads from disk on every read (for the extension).
-    /// If false, uses modification-date caching (for the main app).
+    /// Retained for source compatibility; both host and extension now use fast
+    /// stat-fingerprint (inode + nanosecond mtime/ctime + size) invalidation.
     private let alwaysReload: Bool
 
     /// Creates a store backed by the default shared plist location.
@@ -69,10 +82,10 @@ public class SharedPreferenceStore {
         // Load existing preferences from file
         if let dict = NSDictionary(contentsOf: fileURL) as? [String: Any] {
             self.cache = dict
-            self.lastModificationDate = Self.modificationDate(of: fileURL)
+            self.lastFingerprint = Self.fileFingerprint(of: fileURL)
         } else {
             self.cache = [:]
-            self.lastModificationDate = nil
+            self.lastFingerprint = nil
         }
     }
 
@@ -115,7 +128,7 @@ public class SharedPreferenceStore {
 
             cache[Self.migrationDoneKey] = true
             if _synchronizeUnsafe() && migrated > 0 {
-                NSLog("[SharedPreferenceStore] Migrated %d preference(s) from App Group UserDefaults", migrated)
+                os_log("Migrated %{public}d preference(s) from App Group UserDefaults", log: logger, type: .info, migrated)
             }
         }
     }
@@ -212,9 +225,7 @@ public class SharedPreferenceStore {
         // getpwuid failed — this is unexpected on macOS. Log a warning because
         // the fallback will return the container path for sandboxed processes,
         // silently breaking cross-process preference sharing.
-        NSLog("[SharedPreferenceStore] WARNING: getpwuid(getuid()) failed — " +
-              "falling back to homeDirectoryForCurrentUser. " +
-              "Preference sharing between main app and extension may not work.")
+        os_log("WARNING: getpwuid(getuid()) failed — falling back to homeDirectoryForCurrentUser.", log: OSLog(subsystem: "com.markdownquicklook.app", category: "SharedPreferenceStore"), type: .error)
         return FileManager.default.homeDirectoryForCurrentUser
     }
 
@@ -235,33 +246,29 @@ public class SharedPreferenceStore {
         guard PropertyListSerialization.propertyList(
             cache, isValidFor: .xml
         ) else {
-            NSLog("[SharedPreferenceStore] Cache contains non-plist-serializable values — write skipped. " +
-                  "Keys: %@", Array(cache.keys).joined(separator: ", "))
+            os_log("Cache contains non-plist-serializable values — write skipped. Keys: %{public}@",
+                   log: logger, type: .error, Array(cache.keys).joined(separator: ", "))
             return false
         }
 
         let success = (cache as NSDictionary).write(to: fileURL, atomically: true)
         if success {
-            lastModificationDate = Self.modificationDate(of: fileURL)
+            lastFingerprint = Self.fileFingerprint(of: fileURL)
         } else {
-            NSLog("[SharedPreferenceStore] Failed to write preferences to %@", fileURL.path)
+            os_log("Failed to write preferences to %{private}@", log: logger, type: .error, fileURL.path)
         }
         return success
     }
 
     /// Must be called within `queue.sync`.
-    /// Extension mode (alwaysReload=true): re-reads from disk every time.
-    /// Main app mode (alwaysReload=false): only re-reads if modification date changed.
+    /// Uses nanosecond stat fingerprint (device, inode, size, mtime, ctime) so both
+    /// host and extension catch atomic/same-second updates immediately while avoiding
+    /// redundant plist re-parses when the file has not changed.
     private func reloadIfNeeded() {
-        if alwaysReload {
-            reloadFromDisk()
-            return
-        }
-
-        let currentMod = Self.modificationDate(of: fileURL)
-        guard currentMod != lastModificationDate else { return }
+        let current = Self.fileFingerprint(of: fileURL)
+        guard current != lastFingerprint else { return }
         reloadFromDisk()
-        lastModificationDate = currentMod
+        lastFingerprint = current
     }
 
     /// Must be called within `queue.sync`.
@@ -269,13 +276,26 @@ public class SharedPreferenceStore {
         if let dict = NSDictionary(contentsOf: fileURL) as? [String: Any] {
             cache = dict
         } else if FileManager.default.fileExists(atPath: fileURL.path) {
-            // File exists but could not be parsed — likely corrupted
-            NSLog("[SharedPreferenceStore] WARNING: plist at %@ exists but failed to parse — " +
-                  "keeping cached values", fileURL.path)
+            os_log("WARNING: plist at %{private}@ exists but failed to parse — keeping cached values",
+                   log: logger, type: .error, fileURL.path)
         }
     }
 
-    private static func modificationDate(of url: URL) -> Date? {
-        try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date
+    private static func fileFingerprint(of url: URL) -> FileFingerprint? {
+        var st = stat()
+        let ok = url.withUnsafeFileSystemRepresentation { path -> Bool in
+            guard let path else { return false }
+            return stat(path, &st) == 0
+        }
+        guard ok else { return nil }
+        return FileFingerprint(
+            device: st.st_dev,
+            inode: st.st_ino,
+            size: st.st_size,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            ctimeSec: st.st_ctimespec.tv_sec,
+            ctimeNsec: st.st_ctimespec.tv_nsec
+        )
     }
 }

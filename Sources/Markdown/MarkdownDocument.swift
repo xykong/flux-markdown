@@ -22,8 +22,21 @@ struct MarkdownDocument: FileDocument {
     }
 
     init(configuration: ReadConfiguration) throws {
-        guard let data = configuration.file.regularFileContents else { throw DocumentReadFailure(kind: .fileRead, error: CocoaError(.fileReadCorruptFile)) }
-        if configuration.contentType.conforms(to: .tabSeparatedText) || (configuration.file.preferredFilename as NSString?)?.pathExtension.lowercased() == "tsv" {
+        let isTSV = configuration.contentType.conforms(to: .tabSeparatedText)
+            || (configuration.file.preferredFilename as NSString?)?.pathExtension.lowercased() == "tsv"
+
+        // Reject oversized non-TSV files via fileAttributes BEFORE accessing regularFileContents
+        // so opening a multi-gigabyte file never loads gigabytes into RAM before failing.
+        if !isTSV,
+           let sizeNumber = configuration.file.fileAttributes[FileAttributeKey.size.rawValue] as? NSNumber,
+           sizeNumber.int64Value > Int64(BoundedFileReader.documentLimit) {
+            throw DocumentReadFailure(kind: .fileTooLarge, error: CocoaError(.fileReadTooLarge))
+        }
+
+        guard let data = configuration.file.regularFileContents else {
+            throw DocumentReadFailure(kind: .fileRead, error: CocoaError(.fileReadCorruptFile))
+        }
+        if isTSV {
             do {
                 let preview = try PreviewFileReader.decode(data)
                 text = preview.content
@@ -32,17 +45,17 @@ struct MarkdownDocument: FileDocument {
                 return
             } catch { throw DocumentReadFailure(kind: .fileRead, error: error) }
         }
-        guard data.count <= BoundedFileReader.documentLimit else { throw DocumentReadFailure(kind: .fileTooLarge, error: CocoaError(.fileReadTooLarge)) }
-        guard
-              let string = String(data: data, encoding: .utf8)
-        else {
+        guard data.count <= BoundedFileReader.documentLimit else {
+            throw DocumentReadFailure(kind: .fileTooLarge, error: CocoaError(.fileReadTooLarge))
+        }
+        guard let string = String(data: data, encoding: .utf8) else {
             throw DocumentReadFailure(kind: .fileRead, error: CocoaError(.fileReadCorruptFile))
         }
         text = string
     }
-    
+
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        let data = originalTSV ?? text.data(using: .utf8)!
+        let data = originalTSV ?? Data(text.utf8)
         return FileWrapper(regularFileWithContents: data)
     }
 }

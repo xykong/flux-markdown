@@ -18,9 +18,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             return Set(allowedFilePaths.map { URL(fileURLWithPath: $0) })
         }
         set {
+            allowedFilesLock.lock()
             resourceGeneration += 1
             loadedBytes.removeAll()
-            allowedFilesLock.lock()
             allowedFilePaths = Set(newValue.map { $0.standardizedFileURL.path })
             allowedFilesLock.unlock()
         }
@@ -37,7 +37,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
 
         let filePath = resolveFilePath(from: url)
 
-        os_log("🔵 Start loading resource: %{public}@", log: logger, type: .debug, filePath)
+        os_log("🔵 Start loading resource: %{private}@", log: logger, type: .debug, filePath)
 
         guard let fileUrl = resolveContainedFileURL(from: url) else {
             os_log("Local image unavailable or not in the document allowlist", log: logger, type: .error)
@@ -48,29 +48,36 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         
         let key = ObjectIdentifier(urlSchemeTask)
         let token = UUID()
+        allowedFilesLock.lock()
         let generation = resourceGeneration
+        allowedFilesLock.unlock()
         activeTasks[key] = token
         resourceQueue.async {
-            let granted = baseDir.startAccessingSecurityScopedResource()
-            defer { if granted { baseDir.stopAccessingSecurityScopedResource() } }
             let result = Result { try BoundedFileReader.read(fileUrl, maxBytes: Int(MarkdownImageDataCollector.Limits.default.maxImageBytes)) }
             DispatchQueue.main.async {
                 guard self.activeTasks[key] == token else { return }
                 self.activeTasks.removeValue(forKey: key)
-                guard self.resourceGeneration == generation else {
+                self.allowedFilesLock.lock()
+                let currentGeneration = self.resourceGeneration
+                var budget = self.loadedBytes
+                self.allowedFilesLock.unlock()
+                guard currentGeneration == generation else {
                     urlSchemeTask.didFailWithError(CocoaError(.userCancelled))
                     return
                 }
                 do {
                     let data = try result.get()
-                    var budget = self.loadedBytes
                     budget[fileUrl.standardizedFileURL.path] = data.count
                     let limits = MarkdownImageDataCollector.Limits.default
                     guard budget.count <= limits.maxImageCount,
                           budget.values.reduce(0, +) <= Int(limits.maxTotalBytes) else {
                         throw CocoaError(.fileReadTooLarge)
                     }
-                    self.loadedBytes = budget
+                    self.allowedFilesLock.lock()
+                    if self.resourceGeneration == generation {
+                        self.loadedBytes = budget
+                    }
+                    self.allowedFilesLock.unlock()
                     urlSchemeTask.didReceive(self.buildResponse(for: url, data: data))
                     urlSchemeTask.didReceive(data)
                     urlSchemeTask.didFinish()
@@ -142,13 +149,6 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         case "webp": return "image/webp"
         default: return "application/octet-stream"
         }
-    }
-
-    private func isContained(_ url: URL, in baseDirectory: URL) -> Bool {
-        let basePath = baseDirectory.resolvingSymlinksInPath().standardizedFileURL.path
-        let filePath = url.resolvingSymlinksInPath().standardizedFileURL.path
-        if filePath == basePath { return true }
-        return filePath.hasPrefix(basePath.hasSuffix("/") ? basePath : "\(basePath)/")
     }
 
     private func isExplicitlyAllowed(_ url: URL) -> Bool {

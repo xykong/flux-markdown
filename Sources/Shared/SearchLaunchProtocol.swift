@@ -19,7 +19,15 @@ enum SearchLaunchPolicy {
         return extensions.contains(request.fileURL.pathExtension.lowercased()) ? request : nil
     }
     static func acceptsPeer(sameUser: Bool, validSignature: Bool, identifier: String,
-                            expectedExecutable: Bool) -> Bool {
-        sameUser && validSignature && identifier == "com.xykong.Markdown.QuickLook" && expectedExecutable
+                            expectedExecutable: Bool,
+                            expectedTeamIdentifier: String? = nil,
+                            peerTeamIdentifier: String? = nil) -> Bool {
+        guard sameUser && validSignature && identifier == "com.xykong.Markdown.QuickLook" && expectedExecutable else {
+            return false
+        }
+        if let expectedTeam = expectedTeamIdentifier, !expectedTeam.isEmpty {
+            return peerTeamIdentifier == expectedTeam
+        }
+        return true
     }
 }
