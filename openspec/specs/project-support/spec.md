@@ -1,7 +1,7 @@
 # project-support Specification
 
 ## Purpose
-TBD - created by archiving change add-github-star-entry. Update Purpose after archive.
+Define FluxMarkdown's non-intrusive GitHub Star support entries, honest browser handoff, and usage-aware reminder lifecycle across the host app and Quick Look extension.
 ## Requirements
 ### Requirement: Discoverable project support
 The application SHALL provide an explicitly labelled GitHub Star entry without interrupting document reading.

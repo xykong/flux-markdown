@@ -2,7 +2,7 @@
 
 <p align="center">
   <em>Beautiful Markdown previews in macOS Finder QuickLook</em><br>
-  Mermaid • KaTeX • GFM • TOC • Charts • Export
+  Mermaid • MathJax &amp; Typst • GFM • TOC • Charts • TSV • Export
 </p>
 
 <p align="center">
@@ -78,18 +78,17 @@ See [Tap Trust](https://docs.brew.sh/Tap-Trust) for Homebrew's security model.
 
 | Feature | Description |
 |---------|-------------|
-| 📊 **Mermaid Diagrams** | Architecture diagrams, flowcharts, sequence diagrams |
-| 🧮 **KaTeX Math** | Inline and block mathematical expressions |
-| 📝 **GFM Support** | Tables, task lists, strikethrough, and GitHub Alerts |
-| 🎨 **Code Highlighting** | Syntax highlighting for 40+ languages |
+| 📊 **Mermaid Diagrams** | Architecture diagrams, flowcharts, sequence diagrams, with per-diagram zoom and PNG/SVG export |
+| 🧮 **MathJax 4 & Typst Math** | Inline/block LaTeX, MathML, equation numbering/refs, and Typst math blocks |
+| 📝 **GFM Support** | Tables, task lists, strikethrough, footnotes, and GitHub Alerts |
+| 🎨 **Code Highlighting** | Syntax highlighting for 40+ languages with optional line numbers and one-click copy |
 | 📊 **Charts & Graphs** | Vega, Vega-Lite, and Graphviz (DOT) support |
-| 📑 **TOC Panel** | Interactive table of contents with section tracking |
+| 📑 **TOC & Reading Journey** | Interactive table of contents, back/forward history, and semantic position restoration |
 | 📄 **YAML Metadata** | Auto-parses frontmatter into a clean table |
-| 📤 **Export** | PDF (Cmd+Shift+P) / HTML (Cmd+Shift+E) — V2EX 用户求的功能！ |
-| 🔍 **Zoom & Pan** | Cmd +/-/0, Cmd+scroll, pinch gestures |
-| 💾 **Position Memory** | Remembers scroll position and last-viewed file |
-| 🌓 **Themes** | Light, Dark, and System-synchronized modes |
-| 📂 **File Formats** | Supports .md, .mdx, .rmd, .qmd, .mdoc, .mdc, .mmd, .livemd, .mkd, .mkdn, .mkdown, .mdwn, .mdown, .markdown, and read-only .tsv table previews |
+| 📤 **Export** | Multi-page PDF (`Cmd+Shift+P`), standalone HTML (`Cmd+Shift+E`), and CLI `--export-pdf` |
+| 🔍 **Zoom, Follow & Copy** | `Cmd +/-/0`, `Cmd+scroll`, pinch zoom, Follow Changes tail streaming in QuickLook, and Markdown/Plain/Rich selection copy |
+| 🌓 **Themes & Languages** | Light, Dark, and System themes across 6 UI languages (EN, DE, FR, ES, 中文, العربية with RTL) |
+| 📂 **File Formats** | Supports `.md`, `.mdx`, `.rmd`, `.qmd`, `.mdoc`, `.mdc`, `.mmd`, `.livemd`, `.mkd`, `.mkdn`, `.mkdown`, `.mdwn`, `.mdown`, `.markdown`, and read-only `.tsv` table previews |
 
 ---
 
@@ -97,9 +96,10 @@ See [Tap Trust](https://docs.brew.sh/Tap-Trust) for Homebrew's security model.
 
 FluxMarkdown includes a dedicated Settings window to customize your experience:
 
-- **Appearance**: Switch between Light, Dark, or System themes.
-- **Rendering**: Toggle Mermaid, KaTeX, or Emoji support.
-- **Editor**: Adjust base font size and choose code highlighting themes (GitHub, Monokai, Atom One Dark, etc.).
+- **General**: Control whether previously open documents automatically reopen on launch.
+- **Appearance**: Switch between Light, Dark, or System themes, TOC sidebar side (Left/Right), interface language (6 languages), usage telemetry opt-out, and star reminders.
+- **Rendering**: Toggle Mermaid, Mathematical Formulas, Emoji, Typst Math, default blockquote collapse, line numbers, block copy buttons, and default copy format (Rich Text / Markdown Source / Plain Text).
+- **Editor**: Adjust host app and Finder preview pane font sizes, and choose code highlighting themes (Default, GitHub, Monokai, Atom One Dark).
 
 ---
 
@@ -108,7 +108,12 @@ FluxMarkdown includes a dedicated Settings window to customize your experience:
 | Shortcut | Action |
 |----------|--------|
 | `Space` | Open QuickLook preview (Finder) |
+| `Cmd` + `F` | Find in document (app; use toolbar search button in QuickLook) |
+| `Cmd` + `Shift` + `M` | Toggle Preview / Source View (per window) |
+| `Cmd` + `R` | Reload file from disk |
+| `Cmd` + `[` / `]` | Navigate Back / Forward in reading history |
 | `Cmd` + `+` / `-` / `0` | Zoom in / out / reset |
+| `Cmd` + `Opt` + `C` | Copy current file path |
 | `Cmd` + `Shift` + `E` | Export as HTML |
 | `Cmd` + `Shift` + `P` | Export as PDF |
 | `Cmd` + `,` | Open Settings |

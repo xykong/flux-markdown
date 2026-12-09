@@ -59,7 +59,7 @@ def main():
         executable = directory / "probe"
         subprocess.run(["swiftc", ROOT / "Tests/Support/TestWindowPolicy.swift",
                         ROOT / "Sources/Shared/RendererBundleSchemeHandler.swift",
-                        ROOT / "scripts/research/issue64-math/main.swift", "-o", executable], check=True)
+                        ROOT / "benchmark/support/webkit-probe/main.swift", "-o", executable], check=True)
         script = directory / "measure.js"
         script.write_text(f"const mode = {json.dumps(args.mode)};\n" +
                           Path(__file__).with_name("measure.js").read_text())

@@ -1,66 +1,73 @@
 # Development Guide
 
 ## Principles
-(See `.clinerules` for strict rules applied by AI Agent)
 
-1. **TDD (Test-Driven Development)**: 
-   - Always write verifiable test cases before implementation.
-   - For `web-renderer`, use `npm test` (Jest).
-   - For Swift code, define clear acceptance criteria.
+See [`AGENTS.md`](../../AGENTS.md) and [`.clinerules`](../../.clinerules) for project-wide rules:
 
-2. **Ecosystem & Dependencies**: 
-   - Prioritize established npm packages (`markdown-it`, `mermaid`, etc.) over custom wheels.
-   - Strictly manage versions in `package.json`.
+1. **TDD (Test-Driven Development)**: Write a failing test or acceptance metric before implementing fixes or features.
+2. **Ecosystem & Dependencies**: Prefer vetted packages over custom parsers; keep `web-renderer/package-lock.json` locked (`npm ci`).
+3. **Documentation (Doc-First)**: Record architecture and hard-problem investigations under `docs/debug/DEBUG_*.md`.
+4. **Error UX**: Route every user-facing error through `ErrorIncident` / `ErrorFeedback` and record coverage in `docs/debug/DEBUG_ERROR_FEEDBACK.md`.
 
-3. **Documentation (Doc-First)**: 
-   - All design decisions and changes must be recorded in `docs/`.
+## Prerequisites
 
-## Web Renderer
-The web renderer is a TypeScript project that bundles the rendering logic.
+- macOS with Xcode (Release builds target macOS 11.0 with Xcode 16.4; on newer local Xcodes such as Xcode 27 that drop SDK deployment target 11.0, pass `LOCAL_DEPLOYMENT_TARGET=12.0` / `MACOSX_DEPLOYMENT_TARGET=12.0` temporarily on CLI without changing `project.yml`).
+- `xcodegen` (`brew install xcodegen`)
+- Node.js 20+ and Python 3
 
-### Setup
+## Web Renderer (`web-renderer/`)
+
+The renderer is a strict TypeScript + Vite 7 project (`web-renderer/src/`) compiled into code-split ES modules, CSS, fonts, and WASM assets under `web-renderer/dist/` (served at runtime via `flux-renderer://bundle/index.html`).
+
 ```bash
 cd web-renderer
-npm install
+npm ci                  # Install locked dependencies
+npm run typecheck       # Strict TypeScript check (tsc --noEmit)
+npm test                # Jest unit test suite
+npm run build           # Typecheck + production Vite build -> dist/
 ```
 
-### Testing
+Verify bundle asset closure and real macOS WebKit rendering from the repository root:
+
 ```bash
-cd web-renderer
-npm test
+python3 scripts/issue64/asset-closure.py
+FLUX_TEST_WINDOW_POLICY=ci-foreground ./scripts/test-renderer-webkit.sh
 ```
 
-### Building
+## Native macOS App & Quick Look Extension
+
+`FluxMarkdown.xcodeproj` is generated from `project.yml` and is gitignored.
+
 ```bash
-cd web-renderer
-npm run build
+make generate                                         # Build web-renderer + run xcodegen
+make app                                              # Build Release app for current host arch
+LOCAL_DEPLOYMENT_TARGET=12.0 make app                 # Local override on Xcode 27+
+LOCAL_DEPLOYMENT_TARGET=12.0 make test                # Run Jest + XCTest (excluding benchmarks)
+make clean                                            # Clean Xcode build products safely
 ```
-This generates `dist/index.html` (Single file with inlined assets).
 
-## Swift Extension
-The Xcode project is generated using **XcodeGen** (Configuration as Code).
+### Standalone & CI Verification Scripts
 
-### CI Checks
-
-- Docs internal links: `bash scripts/check-links.sh`
-- Renderer unit tests: `cd web-renderer && npm test`
-
-### Prerequisites
-- XcodeGen (`brew install xcodegen`)
-
-### Generating the Project
-Run:
 ```bash
-make generate
+bash scripts/check-links.sh                           # Internal Markdown link check
+node --test scripts/tests/feishu-notify.test.cjs scripts/tests/feishu-upstream-watch.test.cjs scripts/tests/workflow-security.test.cjs
+node go/check.cjs
+python3 scripts/tests/appcast-generation.test.py
+python3 scripts/tests/release-publication.test.py
+python3 scripts/tests/macports-export.test.py
+python3 scripts/tests/quicklook-session.test.py
+python3 scripts/tests/update-diagnostics.test.py
+python3 Tests/scripts/test-vendor-installer.py
+bash scripts/test-install-signing.sh
+bash scripts/test-feedback-follow-up.sh
+bash scripts/test-recent-document-history.sh
 ```
-This command will:
-1. Build the web renderer (npm install & build)
-2. Generate `FluxMarkdown.xcodeproj` from `project.yml`
 
-### Building the App
-```bash
-make app
-```
-Or open `FluxMarkdown.xcodeproj` in Xcode.
+## Benchmarks
 
-**Note**: Do not commit `FluxMarkdown.xcodeproj` to git. Commit `project.yml` instead.
+See [`docs/performance/PERFORMANCE.md`](../performance/PERFORMANCE.md) and `benchmark/`:
+
+- Layer 1 (Playwright over local HTTP server): `node benchmark/js-bench/bench.mjs`
+- Layer 2 (Real `WKWebView` via XCTest): `xcodebuild test ... -only-testing:MarkdownTests/RenderBenchmarkTests`
+- Layer 3 (Quick Look thumbnail wall-clock): `bash benchmark/ql-bench/ql-bench.sh`
+- Real WebKit 2 MiB progressive-load comparison: `python3 benchmark/quicklook-load/compare.py --renderer current web-renderer/dist`

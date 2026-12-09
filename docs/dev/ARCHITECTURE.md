@@ -1,87 +1,79 @@
-# Architecture & Design Documentation
+# FluxMarkdown Architecture & Design
 
-## 1. Project Goal
-To create a high-fidelity **macOS Quick Look (QuickView) Extension** for Markdown files that replicates the rendering experience of the "Markdown Preview Enhanced" (MPE) VS Code plugin.
+## 1. Overview
 
-Note: This macOS app is named **FluxMarkdown**. The mention of "Markdown Preview Enhanced (MPE)" refers to the VS Code plugin this project was inspired by.
+**FluxMarkdown** is a macOS native Markdown viewer and Finder Quick Look extension built on a hybrid **Swift (AppKit + SwiftUI) + TypeScript (`WKWebView`)** architecture. It runs offline with bundled renderer assets across macOS 11+ (`arm64` + `x86_64` Universal binaries).
 
-## 2. Design Decisions & Trade-offs
+## 2. Process & Target Topology
 
-### 2.1 The "Hybrid" Architecture
-**Decision**: We use a **Native Swift Container** hosting a **Web-based Renderer** (WKWebView).
-
-*   **Why?**: Markdown rendering is complex. Re-implementing GFM, Mermaid, KaTeX, and syntax highlighting in pure Swift is impractical and would deviate from the MPE look-and-feel.
-*   **Benefit**: We can reuse the vast JavaScript ecosystem (`markdown-it`, `mermaid`, `katex`) that MPE is built on.
-*   **Trade-off**: Slightly higher memory usage than a native text view, but significantly richer feature set.
-
-### 2.2 Rendering Engine Selection
-**Decision**: Reconstruct the rendering stack using **Client-Side Libraries** (`markdown-it` + plugins) instead of porting the MPE core (`mume`).
-
-*   **Reason**: The original `@shd101wyy/mume` engine is heavily dependent on **Node.js** APIs (`fs`, `path`, `child_process`). macOS Quick Look extensions run in a strict **App Sandbox** without a Node.js runtime.
-*   **Impact**:
-    *   ✅ **Preserved**: Markdown syntax, Math (KaTeX), Diagrams (Mermaid), Syntax Highlighting.
-    *   ❌ **Dropped**: Code Chunk execution (security/runtime limit), Local File Imports (sandbox limit), PDF Export (viewer only).
-
-### 2.3 Styling Strategy
-**Decision**: Use `github-markdown-css` as the base, supplemented by `highlight.js` themes.
-
-*   **Reason**: Copying Atom/Less styles from the original project introduces dependency on Atom-specific DOM structures. Standardizing on GitHub's CSS ensures reliability and easier maintenance while maintaining a familiar look.
-
-## 3. System Architecture
+| Target | Bundle / Product | Sandbox | Responsibility |
+|--------|------------------|---------|----------------|
+| **Markdown** | `FluxMarkdown.app` | Unsandboxed host app | Document viewer (`DocumentGroup`), Welcome window, Settings, Sparkle auto-updater (`2.9.3`), HTML/PDF export, CLI `--export-pdf`, native Typst WASM rendering, feedback & attachment upload UI |
+| **MarkdownPreview** | `MarkdownPreview.appex` | App Sandbox (`user-selected.read-only`, home-relative read for local images, Telemetry dir read-write) | Finder Spacebar & Column-View Quick Look preview (`QLPreviewingController`), Follow Changes tail streaming, Selection Copy, compact/expanded adaptive chrome |
+| **SearchLauncher** | `FluxMarkdownSearchLauncher.xpc` | App Sandbox + restricted entitlements | Audit-token (`kSecGuestAttributeAudit` + Team ID) authenticated XPC broker for Quick Look → Host App handoffs (Cmd+F search, Open in FluxMarkdown, feedback transfer, GitHub star handoff, telemetry flush) |
 
 ```mermaid
 graph TD
-    A[macOS Finder / Spotlight] -->|User selects file| B(Quick Look Extension)
-    B -->|Swift: Prepare Preview| C{PreviewViewController}
-    C -->|Read File Content| D[String Buffer]
-    C -->|Load WebView| E[WKWebView]
-    E -->|Load| F[Local HTML/JS Bundle]
-    D -->|Inject JSON via JS| F
-    F -->|Render| G[DOM Output]
-    
-    subgraph "Web Renderer (Sandbox)"
-    F --> H[markdown-it]
-    H --> I[Plugins: Katex, Emoji, etc.]
-    F --> J[Mermaid.js]
-    F --> K[Highlight.js]
+    Finder[macOS Finder / Quick Look] --> QL[MarkdownPreview.appex]
+    QL -->|XPC auditToken| XPC[FluxMarkdownSearchLauncher.xpc]
+    XPC -->|URL scheme / NSWorkspace| App[FluxMarkdown.app]
+
+    subgraph "Shared Native Core (Sources/Shared)"
+      WRH[WebRendererHost]
+      RBS[RendererBundleSchemeHandler flux-renderer://]
+      LSH[LocalSchemeHandler local-md://]
+      BFR[BoundedFileReader & PrivateFileWriter]
+      SPS[SharedPreferenceStore]
+      EF[ErrorFeedback / ErrorIncident]
     end
+
+    App --> WRH
+    QL --> WRH
+    App --> WK1[WKWebView - Host App]
+    QL --> WK2[WKWebView - Quick Look]
+
+    subgraph "Web Renderer (web-renderer/src -> dist/)"
+      Core[index.ts + markdown-it + highlight.js]
+      Math[math-engine.ts - MathJax 4 SVG]
+      Mermaid[diagram-engines.ts - Lazy Mermaid + KaTeX woff2]
+      Vega[diagram-engines.ts - Lazy Vega / Vega-Lite / Graphviz]
+      Typst[typst-renderer.ts -> typst-native.ts WASM in App / MathJax transpile in QL]
+    end
+
+    WK1 -->|flux-renderer://| Core
+    WK2 -->|flux-renderer://| Core
+    Core -.dynamic import.-> Math
+    Core -.dynamic import.-> Mermaid
+    Core -.dynamic import.-> Vega
+    Core -.dynamic import.-> Typst
 ```
 
-## 4. Implementation Roadmap
+## 3. Core Architectural Invariants
 
-### Phase 1: Foundation (Current Status)
-- [x] Establish isolated project structure.
-- [x] Create `web-renderer` build pipeline (Webpack + TypeScript).
-- [x] Implement core rendering logic (Markdown -> HTML -> Diagrams).
-- [x] Generate Swift integration code (`PreviewViewController`).
+1. **Custom Scheme Asset Isolation**:
+   - Bundled renderer HTML/JS/CSS/WASM/fonts are served via `RendererBundleSchemeHandler` (`flux-renderer://bundle/index.html`) with strict path containment.
+   - Local document images are served via `LocalSchemeHandler` (`local-md://`) using an explicit per-document allowlist (`MarkdownImageDataCollector.referencedLocalImageURLs`), rejecting symlinks and enforcing byte budgets (`64 MiB` total / `10 MiB` per file).
+   - Non-link main-frame navigations are restricted via `WebRendererHost.allowsNonLinkNavigation` to `flux-renderer://` and `about:blank`.
 
-### Phase 2: Integration (Next Steps)
-- [ ] Create the actual Xcode Project (`.xcodeproj`).
-- [ ] Integrate the `dist/` bundle into the App Bundle Resources.
-- [ ] Configure `Info.plist` for UTI support (`net.daringfireball.markdown`).
-- [ ] Verify App Sandbox entitlements.
+2. **Code-Split Lazy Web Renderer (`web-renderer/`)**:
+   - Strict TypeScript (`"strict": true`) built with Vite 7 into ES module chunks.
+   - Eager startup payload contains only `index.html`, `main.js`, `main.css`, and a dependency-free `renderer-compat` helper (~656 KiB total).
+   - Heavy engines load strictly on demand: **MathJax 4** (TeX & MathML → SVG), **Mermaid 11** (plus `.woff2`-only KaTeX CSS only when a diagram contains `$$`), **Vega** / **Vega-Lite** (loaded separately), **Graphviz** (`@viz-js/viz`), and **Typst** (`typst-native.ts` WASM in Host App; MathJax 4 SVG transpilation in Quick Look).
+   - A `MarkdownPreview` post-build script strips the ~30 MiB host-only Typst WASM binaries and `NewCM*.otf` fonts from `MarkdownPreview.appex`, keeping the full Typst toolchain in `FluxMarkdown.app`.
 
-### Phase 3: Refinement
-- [ ] **Performance**: Optimize `bundle.js` size; implement lazy loading for heavy libraries if needed.
-- [ ] **Styling**: Fine-tune CSS to match macOS System Appearance (Light/Dark mode auto-switching).
-- [ ] **Error Handling**: Graceful fallback for malformed Markdown or JS errors.
+3. **Cross-Host Parity (`WebRendererHost`)**:
+   - `Sources/Shared/WebRendererHost.swift` centralizes `WKProcessPool` sharing, script message handler registration/teardown (`appMessageHandlers` / `quickLookMessageHandlers`), rendering preference serialization, `.mmd` wrapping, appearance resolution, and navigation policy across Host App, Quick Look Extension, and CLI PDF Exporter.
 
-### Phase 4: Advanced Features (Optional)
-- [ ] **Network Access**: Enable Client-Side Network entitlement to support external images (Note: Privacy implications).
-- [ ] **Search**: Implement `QLSupportsSearchableItems` to allow Spotlight to index rendered content (text extraction).
+4. **Bounded I/O, Incremental Follow, and Atomic Private Writes**:
+   - `BoundedFileReader` and `PreviewFileReader` cap reads (`32 MiB` app / `2 MiB` Quick Look Markdown / `512 KiB` Quick Look TSV) and support `O(delta)` incremental tail checkpointing (`TailScanCheckpoint`) during Quick Look Follow Changes polling.
+   - `SharedPreferenceStore` uses nanosecond `stat()` fingerprinting (`dev`, `ino`, `size`, `mtime`, `ctime`) instead of unconditional plist reparsing.
+   - `PrivateFileWriter.writeAtomic` writes telemetry, diagnostics, incident history, and attachment jobs atomically with `O_NOFOLLOW` and `0o600` permissions inside `0o700` directories.
 
-### Phase 5: Host App Browser
-- [ ] Transform the Host App into a full-featured Markdown Viewer.
-- [ ] Support local file browsing, image rendering, and navigation.
-- [ ] See [DESIGN_HOST_APP_BROWSER.md](../design/DESIGN_HOST_APP_BROWSER.md) for detailed architecture.
+5. **Contextual Error Guidance & Privacy**:
+   - All app-owned errors route through `ErrorIncident` / `ErrorFeedback` (`Sources/Shared/ErrorFeedback.swift`, `IncidentNoticeView.swift`, `IncidentReportWindow.swift`) and the renderer's validated `errorFeedback` bridge.
+   - Privacy disclosures — including pseudonymous usage telemetry, private-by-default feedback attachments, and document-initiated HTTPS requests for external images and Vega sample datasets — live in [`docs/PRIVACY.md`](../PRIVACY.md).
 
-## 5. Development Workflow
+## 4. Build & Distribution
 
-1.  **Modify Renderer**:
-    *   Edit `web-renderer/src/index.ts` or CSS.
-    *   Run `npm run build`.
-2.  **Update Xcode**:
-    *   Xcode should automatically pick up changes in the linked `dist/` folder.
-    *   Re-run the macOS Scheme.
-3.  **Debug**:
-    *   Use Safari Web Inspector to debug the `WKWebView` inside the Quick Look simulator.
+- **Xcode Project**: Generated ephemerally from `project.yml` via `xcodegen` (`make generate`). Never edit or commit `FluxMarkdown.xcodeproj`.
+- **Distribution Tracks**: Signed/notarized DMG + Sparkle (`appcast.xml`, retaining the latest 15 releases), Homebrew tap cask (`xykong/tap/flux-markdown`), official Homebrew cask draft, and Sparkle-free MacPorts source tarballs (`.gitattributes` excludes research/debug/media/CI assets from `git archive`).

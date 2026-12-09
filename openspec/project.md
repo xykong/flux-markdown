@@ -2,66 +2,65 @@
 
 ## Purpose
 
-FluxMarkdown 是一个 macOS QuickLook 扩展，让用户在 Finder 中按 Space 即可即时预览 Markdown 文件。支持 Mermaid 图表、KaTeX 数学公式、GFM、代码高亮、TOC、缩放、滚动记忆和主题切换。
+FluxMarkdown 是一款原生的 macOS Markdown 阅读器与 Finder Quick Look 扩展，支持在 Finder 中按空格即时预览，也支持在独立宿主应用中阅读、搜索、导出 HTML/PDF 和处理大文档。支持 GFM、MathJax 4 数学公式、Typst、Mermaid、Vega/Vega-Lite、Graphviz、只读 TSV 表格、代码高亮、目录侧栏、阅读进度与历史导航、Follow Changes、选区复制与多主题/多语言界面。
 
 ## Tech Stack
 
-- **Swift / AppKit**: QuickLook Extension (`MarkdownPreview`) + Host App (`Markdown`)
-- **WKWebView**: 嵌入在 Extension 中的 WebView，负责展示渲染结果
-- **TypeScript / Vite**: Web 渲染引擎 (`web-renderer/`)，编译为本地 HTML、JS/CSS、字体与 WASM 资源
-- **markdown-it**: Markdown 解析器，配合多个插件（KaTeX、emoji、footnote 等）
-- **highlight.js**: 代码语法高亮（core + 显式语言注册）
-- **mermaid**: 图表渲染（按需动态 import，仅主题变化时 initialize）
-- **KaTeX**: 数学公式渲染
+- **Swift / AppKit / SwiftUI**: Host App (`Markdown`) + Quick Look Extension (`MarkdownPreview`) + Authenticated XPC Broker (`SearchLauncher`) + Shared Core (`Sources/Shared/`)
+- **WKWebView + Custom Schemes**: `flux-renderer://`（离线渲染资源）与 `local-md://`（受控本地图片）
+- **TypeScript (`strict: true`) / Vite 7**: 模块化 Web 渲染引擎 (`web-renderer/src/`)，按需代码分割至 `dist/`
+- **markdown-it**: Markdown 解析器与扩展（GFM、frontmatter、alerts、footnotes、task-lists、emoji、TSV）
+- **MathJax 4 (SVG)**: 主数学渲染引擎（TeX/LaTeX、MathML 及 Quick Look 下 Typst 转译）；KaTeX 仅在 Mermaid 图表含 `$$` 时按需加载 `.woff2` CSS
+- **Typst WASM**: 宿主应用离线原生 Typst 编译渲染；Quick Look `.appex` 构建后剥离 host-only WASM/OTF 资源（减少 ~30 MiB）
+- **Mermaid 11 / Vega / Vega-Lite / Graphviz / highlight.js**: 全部按需懒加载或显式语言注册
 - **XcodeGen**: 从 `project.yml` 生成 `.xcodeproj`（`.xcodeproj` 不提交）
 
 ## Project Conventions
 
 ### Code Style
-- Swift: 遵循 Swift API Design Guidelines，使用 `os_log` 记录日志（不用 `print`）
-- TypeScript: noImplicitAny + 独立 typecheck 门禁，使用 `logToSwift()` 而非 `console.log` 记录调试信息
-- 不允许 `@ts-ignore`、`as any`、空 catch 块
+- Swift: 遵循 Swift API Design Guidelines，使用 `os_log`（敏感路径标记 `%{private}@`，禁用 `print`/`NSLog`）
+- TypeScript: `"strict": true` + 独立 `npm run typecheck` 门禁，使用 `logToSwift()` 而非裸 `console.log`，禁止 `@ts-ignore` 与静默空 `catch`
+- 跨宿主共享能力统一放在 `Sources/Shared/WebRendererHost.swift` 与 `Sources/Shared/`
 
 ### Architecture Patterns
-- **JS Bridge**: Swift 通过 `evaluateJavaScript` 调用 `window.renderMarkdown(text, options)`；JS 通过 `window.webkit.messageHandlers.logger.postMessage()` 回传日志
-- **握手协议**: JS 加载完成后发送 `"rendererReady"` 消息，Swift 收到后才调用 `renderMarkdown`
-- **共享进程池**: `WKProcessPool` 单例，避免多 WebView 实例时进程爆炸
+- **JS Bridge**: Swift 通过 `callAsyncJavaScript` / `evaluateJavaScript` 调用 `window.renderMarkdown(text, options)`；JS 通过受 `RendererBridgePolicy` 校验的 `window.webkit.messageHandlers` 通信
+- **握手协议**: JS 加载完成后发送 `"rendererReady"` 消息，Swift 收到后才调用 `renderMarkdown`（避免 `didFinish` 覆盖已完成握手）
+- **共享进程池**: `WebRendererHost.sharedProcessPool` 单例，跨 WebView 复用 WebContent 进程
+- **有界读取与原子写入**: `BoundedFileReader` / `PreviewFileReader`（含 Follow 增量 tail checkpoint）与 `PrivateFileWriter.writeAtomic`（`0o600` + `O_NOFOLLOW`）
+- **错误引导与反馈**: 统一复用 `ErrorIncident` / `ErrorFeedback` 与 `errorFeedback` bridge
 
 ### Testing Strategy
-- Swift 单元测试: `Tests/MarkdownTests/`（XCTest，直接包含源码，不 import 模块）
-- JS 测试: `web-renderer/test/`（Jest）
-- 性能基线: `benchmark/` 三层测试框架（Playwright / XCTest / qlmanage）
-- 新功能必须有对应测试；性能优化必须跑 benchmark 对比
+- Swift 单元测试: `Tests/MarkdownTests/`（XCTest，运行于 CI 与 `make test`）
+- JS 单元测试: `web-renderer/test/`（Jest）+ `scripts/issue64/asset-closure.py`
+- 真实 WebKit 集成测试: `FLUX_TEST_WINDOW_POLICY=ci-foreground ./scripts/test-renderer-webkit.sh`
+- 脚本与打包安全测试: `scripts/tests/*`、`Tests/scripts/test-vendor-installer.py`、`go/check.cjs`、`scripts/test-*.sh`（全部接入 `.github/workflows/ci.yml`）
+- 性能基线: `benchmark/`（Playwright 本地 HTTP / XCTest WKWebView / qlmanage / `quicklook-load/compare.py`）
 
 ### Git Workflow
-- 自有开发（包括 Agent 实现的修复/功能）: feature 分支 → 验证 → 本地直接合并 master → push；除非用户明确要求，否则不创建 PR。PR 流程仅用于外部贡献或明确要求的 PR。
-- Commit 规范: Conventional Commits（`feat:`, `fix:`, `perf:`, `docs:`, `chore:` 等）
-- `.xcodeproj` 不提交（XcodeGen 生成）；`dist/` 不提交（Vite 构建产物）
-- 发布、恢复和已发布文案纠错统一遵循 `docs/release/RELEASE_PROCESS.md` 与
-  `docs/release/RELEASE_RUNBOOK.md`，包括默认 minor、条目内署名、三处同步和实际验收。
-  自有文档及 OpenSpec 归档同样直接提交，不另建 PR；历史记录不覆盖当前发布规则。
+- 自有开发（包括 Agent 实现的修复/功能）: 本地验证后直接提交并合并到 `master` 推送，不另建 PR（除非用户明确要求）。PR 流程仅用于外部贡献或明确要求的 PR。
+- Commit 规范: Conventional Commits（`feat:`, `fix:`, `perf:`, `docs:`, `chore:` 等），完成并验证独立工作项后自动提交。
+- `.xcodeproj` 不提交（XcodeGen 生成）；`dist/` 与 `output/` 不提交。
+- 发布、恢复和已发布文案纠错统一遵循 `docs/release/RELEASE_PROCESS.md` 与 `docs/release/RELEASE_RUNBOOK.md`。
 
 ## Domain Context
 
-- **沙箱限制**: QuickLook Extension 必须在 App Sandbox 下运行，只有 `user-selected.read-only` 权限
-- **进程复用**: QuickLook framework 会复用 extension 进程，`viewWillDisappear` + `viewDidLoad` 会多次调用
-- **共享 ProcessPool**: 使用 `PreviewViewController.sharedProcessPool` 让所有 WebView 实例共用 Web Content 进程
-- **文件监控**: `DispatchSourceFileSystemObject` 监控文件变化，自动重新渲染
-- **图片处理**: 本地图片通过 `collectImageData()` 读取并 base64 编码后传给 JS；`LocalSchemeHandler.swift` 已注册，仅允许预算内明确引用的图片
+- **沙箱限制**: Quick Look Extension 与 SearchLauncher XPC 运行在 App Sandbox 下；XPC 使用 `kSecGuestAttributeAudit` + Team ID（兼容本地 ad-hoc 构建）认证调用方。
+- **进程复用**: Quick Look framework 复用 extension 进程，`preparePreviewOfFile` 会重新应用语言设置并重置渲染/窗口状态。
+- **图片处理**: 仅允许文档显式引用的本地图片（拒绝符号链接，限制字节预算）；外部 HTTPS 图片及 Vega 样例数据集请求详见 `docs/PRIVACY.md`。
+- **隐私与遥测**: 假名化统计默认开启但可在设置关闭，上传客户端禁用 HTTP 重定向，状态文件采用 `0o600` 原子写入与 stat 指纹缓存。
 
 ## Important Constraints
 
-- macOS 部署目标: **11.0+**
-- QuickLook Extension 必须 `SKIP_INSTALL: YES`，通过 Host App 嵌入分发
-- 版本号由 `.version` 文件管理，build 命令为 `make`，不手动修改 `MARKETING_VERSION`
-- 性能目标: Layer 3 冷启动 p50 ≤ 100 ms（当前基线 ~205 ms）
+- macOS 部署目标: **11.0+**（发布构建使用 Xcode 16.4；本地 Xcode 27 仅在命令行临时传 `LOCAL_DEPLOYMENT_TARGET=12.0`）
+- Quick Look Extension 必须 `SKIP_INSTALL: YES`，通过 Host App 嵌入分发
+- 版本号由 `.version` 文件与发布脚本管理，不手动编辑 `MARKETING_VERSION`
 
 ## External Dependencies
 
-- **Sparkle**: 自动更新框架（`exactVersion: 2.8.1`）
+- **Sparkle**: 自动更新框架（`exactVersion: 2.9.3`，`appcast.xml` 默认保留最近 15 个版本）
 - **XcodeGen**: 从 `project.yml` 生成项目文件（`make generate`）
-- **Vite**: 资源分包，通过 flux-renderer scheme 加载；Typst WASM 与字体离线打包。
+- **Vite 7**: 代码分割与资源哈希构建，通过 `flux-renderer://` 加载
 
 ## Build compatibility and audit remediation
 
-See `docs/dev/BUILD_COMPATIBILITY.md` and `docs/debug/DEBUG_AUDIT_FIXES_2026-10-10.md`. Release deployment remains macOS 11 with Xcode 16.4; local Xcode 27 diagnostics explicitly override the target without changing product configuration.
+See `docs/dev/BUILD_COMPATIBILITY.md`, `docs/debug/DEBUG_AUDIT_FIXES_2026-10-10.md`, and `docs/debug/DEBUG_ARCHITECTURE_AUDIT_2026-12-09.md`.

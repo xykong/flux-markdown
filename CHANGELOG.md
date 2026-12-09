@@ -1,5 +1,13 @@
 ## [Unreleased]
+### Changed
+- **Faster startup and smaller app bundle**: Reduced the renderer's eager startup JS+CSS payload by 55% (`1,470 KiB` → `656 KiB`) by making Mermaid and its `.woff2`-only KaTeX CSS strictly lazy-loaded, migrating Quick Look Typst transpilation to MathJax 4 SVG, and stripping ~30 MiB of host-only Typst WASM/OTF assets from `MarkdownPreview.appex` (shrinking `FluxMarkdown.app` from `112 MiB` to `83 MiB`).
+- **Modular TypeScript & Swift architecture**: Enabled strict TypeScript (`"strict": true`) with zero `@ts-ignore`, decomposed `web-renderer/src/index.ts`, `PreviewViewController.swift`, and `ErrorFeedback.swift`, and unified cross-host WebView setup/preferences/navigation in `WebRendererHost`.
+- **Packaging, Sparkle feed & privacy transparency**: Retained the latest 15 releases in `appcast.xml` (`184 KB` → `32.5 KB`), reduced `git archive` source tarballs by 80% via `.gitattributes`, documented external images and Vega sample dataset requests in `docs/PRIVACY.md`, and lowered standard Markdown `LSHandlerRank` to `Alternate`.
+
 ### Fixed
+- **Quick Look & host parity**: Forwarded Mermaid/Math/Emoji/Typst/code-theme settings to Quick Look previews, fixed `.mmd` wrapping and System Dark Mode in host Source View, scoped Source/Preview mode per document window, fixed Spanish selection and the Mermaid icon in Settings, and synchronized 9 missing localized keys and error strings across all 6 languages.
+- **Stability, security & I/O**: Fixed `NSPrintOperation` main-thread execution during PDF export, upgraded XPC peer authentication to `kSecGuestAttributeAudit` + Team ID, blocked HTTP redirects on usage telemetry, switched private local state files to atomic `0o600` writes, eliminated `PreviewViewController` and `WindowAccessor` retain cycles, fixed escaped image-path regex, added `O(delta)` incremental tail scanning for Quick Look Follow Changes, and routed Welcome/URL/Help failures through `ErrorFeedback`.
+- **Renderer correctness & Safari 14 compatibility**: Preserved Mermaid zoom controls on Follow incremental append, fixed Source View diff highlighting, preserved RTL/theme attributes in HTML export, fixed `currentContext` reset across reused WebViews, and replaced `:has()` in Source View CSS for Safari 14 / macOS 11 compatibility.
 - **Bold symbols in LaTeX math**: Render `\boldsymbol{…}` in inline and display formulas, including bold Greek letters under accents, in the app and Finder Quick Look.
 
 ## [1.64.942] - 2026-12-04
@@ -500,6 +508,15 @@
   - 使用 `UTExportedTypeDeclarations` 导出 UTI，解决 macOS 26 上 `.markdown` 等扩展名不被识别的问题
 
 ### Fixed
+- **Mermaid 无引号节点标签 `\n` 换行支持**: 修复 `\n` 在无引号节点标签（如 `A[text\nline2]`、`G{decision\nmore}`）中不换行的问题
+  - Mermaid v11 只对双引号标签 `A["text\nline2"]` 转换 `\n` → `<br>`，无引号标签的 `\n` 会原样显示
+  - 扩展 `preprocessMermaidNewlines` 函数，增加对 `[...]`、`{...}`、`(...)` 三种无引号括号的预处理
+  - 使用字符类排除模式避免重复处理已由双引号 pass 处理的内容
+  - 更新 JSDoc 文档记录 Mermaid 内部行为差异，避免后人重走弯路
+- **主应用 Cmd+scroll 缩放支持**: 在主应用中按住 Cmd 键滚动鼠标现在可以缩放内容，与 macOS 预览.app 行为一致
+  - 在 `ResizableWKWebView` 中添加 `scrollWheel(with:)` 方法拦截 Cmd+scroll 事件
+  - 缩放范围限制在 0.5x–3.0x，与 QuickLook 扩展保持一致
+  - 缩放级别自动持久化到用户偏好设置
 - **Swift 6 严格并发检查**: 修复编译警告
   - `PreviewViewController.swift`: 在 `Task.detached` 外捕获 `uiLanguage`
   - `WindowAccessor.swift`: 使用 `MainActor.assumeIsolated` 处理通知回调
@@ -551,19 +568,6 @@
 
 ### Changed
 - **Troubleshooting 文档优化**: 在 `docs/user/TROUBLESHOOTING.md` 顶部添加提示，引导普通用户先看 HELP.md
-
-## [1.20.261] - 2026-04-01
-
-### Fixed
-- **Mermaid 无引号节点标签 `\n` 换行支持**: 修复 `\n` 在无引号节点标签（如 `A[text\nline2]`、`G{decision\nmore}`）中不换行的问题
-  - Mermaid v11 只对双引号标签 `A["text\nline2"]` 转换 `\n` → `<br>`，无引号标签的 `\n` 会原样显示
-  - 扩展 `preprocessMermaidNewlines` 函数，增加对 `[...]`、`{...}`、`(...)` 三种无引号括号的预处理
-  - 使用字符类排除模式避免重复处理已由双引号 pass 处理的内容
-  - 更新 JSDoc 文档记录 Mermaid 内部行为差异，避免后人重走弯路
-- **主应用 Cmd+scroll 缩放支持**: 在主应用中按住 Cmd 键滚动鼠标现在可以缩放内容，与 macOS 预览.app 行为一致
-  - 在 `ResizableWKWebView` 中添加 `scrollWheel(with:)` 方法拦截 Cmd+scroll 事件
-  - 缩放范围限制在 0.5x–3.0x，与 QuickLook 扩展保持一致
-  - 缩放级别自动持久化到用户偏好设置
 
 ## [1.19.256] - 2026-03-26
 

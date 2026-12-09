@@ -1,0 +1,11 @@
+id	service	region	p50_ms	p95_ms	p99_ms	status
+1	renderer-core	us-west	4.2	9.8	14.1	ok
+2	mathjax-svg	us-west	18.4	31.2	42.0	ok
+3	mermaid-lazy	us-east	45.1	78.9	112.4	ok
+4	typst-transpile	eu-west	11.0	19.6	28.3	ok
+5	local-scheme	ap-east	0.8	1.9	3.1	ok
+6	follow-tail	us-west	1.5	3.4	5.2	ok
+7	tsv-preview	eu-central	2.1	4.7	7.8	ok
+8	pdf-export	us-east	142.0	210.5	295.0	ok
+9	html-export	us-west	6.3	12.4	18.9	ok
+10	search-index	ap-south	3.9	8.2	13.4	ok

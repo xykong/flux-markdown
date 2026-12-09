@@ -2,7 +2,7 @@
 
 <p align="center">
   <em>Hermosas previsualizaciones de Markdown en QuickLook de macOS Finder</em><br>
-  Mermaid • KaTeX • GFM • TOC • Gráficos • Exportar
+  Mermaid • MathJax y Typst • GFM • TOC • Gráficos • TSV • Exportar
 </p>
 
 <p align="center">
@@ -78,18 +78,17 @@ Consulta [Tap Trust](https://docs.brew.sh/Tap-Trust) para el modelo de seguridad
 
 | Característica | Descripción |
 |---------|-------------|
-| 📊 **Diagramas Mermaid** | Diagramas de arquitectura, diagramas de flujo, diagramas de secuencia |
-| 🧮 **Matemáticas KaTeX** | Expresiones matemáticas en línea y en bloque |
-| 📝 **Soporte GFM** | Tablas, listas de tareas, tachado y alertas de GitHub |
-| 🎨 **Resaltado de código** | Resaltado de sintaxis para más de 40 lenguajes |
-| 📊 **Gráficos y tablas** | Soporte para Vega, Vega-Lite y Graphviz (DOT) |
-| 📑 **Panel TOC** | Tabla de contenidos interactiva con seguimiento de secciones |
+| 📊 **Diagramas Mermaid** | Diagramas de arquitectura, flujo y secuencia con zoom por diagrama y exportación PNG/SVG |
+| 🧮 **MathJax 4 y Typst** | Expresiones LaTeX en línea y en bloque, MathML, referencias de ecuaciones y bloques Typst |
+| 📝 **Soporte GFM** | Tablas, listas de tareas, tachado, notas al pie y alertas de GitHub |
+| 🎨 **Resaltado de código** | Resaltado de sintaxis para más de 40 lenguajes con números de línea y copia rápida |
+| 📊 **Gráficos y diagramas** | Soporte para Vega, Vega-Lite y Graphviz (DOT) |
+| 📑 **TOC y navegación** | Tabla de contenidos interactiva, historial atrás/adelante y restauración semántica |
 | 📄 **Metadatos YAML** | Analiza automáticamente el frontmatter en una tabla limpia |
-| 📤 **Exportar** | PDF (Cmd+Shift+P) / HTML (Cmd+Shift+E) — ¡Funcionalidad solicitada por usuarios de V2EX! |
-| 🔍 **Zoom y paneo** | Cmd +/-/0, Cmd+scroll, gestos de pellizco |
-| 💾 **Memoria de posición** | Recuerda la posición de desplazamiento y el último archivo visto |
-| 🌓 **Temas** | Modos claro, oscuro y sincronizado con el sistema |
-| 📂 **Formatos de archivo** | Soporta .md, .mdx, .rmd, .qmd, .mdoc, .mdc, .mmd, .livemd, .mkd, .mkdn, .mkdown, .mdwn, .mdown, .markdown |
+| 📤 **Exportar** | PDF multipágina (`Cmd+Shift+P`), HTML independiente (`Cmd+Shift+E`) y CLI `--export-pdf` |
+| 🔍 **Zoom, Follow y copia** | `Cmd +/-/0`, `Cmd+scroll`, gestos de pellizco, Follow Changes en QuickLook y copia en Markdown/texto plano/enriquecido |
+| 🌓 **Temas e idiomas** | Modos claro, oscuro y del sistema en 6 idiomas (EN, DE, FR, ES, 中文, العربية con RTL) |
+| 📂 **Formatos de archivo** | Soporta `.md`, `.mdx`, `.rmd`, `.qmd`, `.mdoc`, `.mdc`, `.mmd`, `.livemd`, `.mkd`, `.mkdn`, `.mkdown`, `.mdwn`, `.mdown`, `.markdown` y previsualización de tablas `.tsv` de solo lectura |
 
 ---
 
@@ -97,9 +96,10 @@ Consulta [Tap Trust](https://docs.brew.sh/Tap-Trust) para el modelo de seguridad
 
 FluxMarkdown incluye una ventana de Configuración dedicada para personalizar tu experiencia:
 
-- **Apariencia**: Cambia entre los temas Claro, Oscuro o del Sistema.
-- **Renderizado**: Alterna el soporte para Mermaid, KaTeX o Emojis.
-- **Editor**: Ajusta el tamaño de fuente base y elige temas de resaltado de código (GitHub, Monokai, Atom One Dark, etc.).
+- **General**: Controla si los documentos abiertos anteriormente se vuelven a abrir al iniciar.
+- **Apariencia**: Cambia entre los temas Claro, Oscuro o del Sistema, posición del panel TOC (izquierda/derecha), idioma de interfaz (6 idiomas), estadísticas de uso y recordatorios.
+- **Renderizado**: Activa o desactiva Mermaid, fórmulas matemáticas, Emojis, Typst, colapso de citas, números de línea, botones de copia y formato de copia predeterminado (Texto enriquecido / Código Markdown / Texto sin formato).
+- **Editor**: Ajusta el tamaño de fuente en la app y en el panel de Finder, y elige el tema de resaltado de código (Predeterminado, GitHub, Monokai, Atom One Dark).
 
 ---
 
@@ -108,7 +108,12 @@ FluxMarkdown incluye una ventana de Configuración dedicada para personalizar tu
 | Atajo | Acción |
 |----------|--------|
 | `Space` | Abrir previsualización QuickLook (Finder) |
+| `Cmd` + `F` | Buscar en el documento (app; botón de búsqueda en QuickLook) |
+| `Cmd` + `Shift` + `M` | Alternar Vista Previa / Código Fuente (por ventana) |
+| `Cmd` + `R` | Recargar archivo desde disco |
+| `Cmd` + `[` / `]` | Navegar Atrás / Adelante en el historial de lectura |
 | `Cmd` + `+` / `-` / `0` | Zoom in / out / reset |
+| `Cmd` + `Opt` + `C` | Copiar ruta del documento |
 | `Cmd` + `Shift` + `E` | Exportar como HTML |
 | `Cmd` + `Shift` + `P` | Exportar como PDF |
 | `Cmd` + `,` | Abrir Configuración |

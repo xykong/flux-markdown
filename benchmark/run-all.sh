@@ -13,7 +13,7 @@ echo ""
 
 build_renderer() {
     echo "── Building web renderer..."
-    (cd "$SCRIPT_DIR/../web-renderer" && npm install --silent && npm run build --silent)
+    (cd "$SCRIPT_DIR/../web-renderer" && npm ci --no-audit --no-fund --silent && npm run build --silent)
     echo "   ✅ Renderer built"
 }
 
@@ -22,8 +22,25 @@ run_js_bench() {
     echo "── Layer 1: JS rendering benchmark"
     local bench_dir="$SCRIPT_DIR/js-bench"
     (cd "$bench_dir" && \
-        npm install --silent 2>/dev/null && \
-        node bench.mjs --warmup "$WARMUP" --iterations "$ITERATIONS")
+        npm ci --no-audit --no-fund --silent 2>/dev/null || npm install --no-audit --no-fund --silent 2>/dev/null)
+    (cd "$bench_dir" && node bench.mjs --warmup "$WARMUP" --iterations "$ITERATIONS")
+}
+
+run_swift_bench() {
+    echo ""
+    echo "── Layer 2: Swift / WKWebView rendering benchmark"
+    local arch
+    arch="$(uname -m)"
+    local extra_args=()
+    if [ -n "${LOCAL_DEPLOYMENT_TARGET:-}" ]; then
+        extra_args+=("MACOSX_DEPLOYMENT_TARGET=${LOCAL_DEPLOYMENT_TARGET}")
+    fi
+    (cd "$SCRIPT_DIR/.." && \
+        make generate >/dev/null && \
+        xcodebuild test -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Debug \
+            -destination "platform=macOS,arch=${arch}" \
+            "${extra_args[@]}" \
+            -only-testing:MarkdownTests/RenderBenchmarkTests)
 }
 
 run_ql_bench() {
@@ -46,5 +63,6 @@ print_summary() {
 
 build_renderer
 run_js_bench
+run_swift_bench
 run_ql_bench
 print_summary

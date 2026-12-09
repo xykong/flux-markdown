@@ -18,15 +18,53 @@
  */
 
 import { chromium } from 'playwright';
-import { readFileSync, readdirSync, writeFileSync, mkdirSync } from 'fs';
-import { resolve, dirname, basename } from 'path';
+import { createServer } from 'http';
+import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync } from 'fs';
+import { resolve, dirname, extname } from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '../..');
 const FIXTURES_DIR = resolve(__dirname, '../fixtures');
 const RESULTS_DIR = resolve(__dirname, '../results');
-const INDEX_HTML = resolve(ROOT, 'web-renderer/dist/index.html');
+const DIST_DIR = resolve(ROOT, 'web-renderer/dist');
+const INDEX_HTML = resolve(DIST_DIR, 'index.html');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.woff2': 'font/woff2',
+  '.otf': 'font/otf',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+};
+
+function startDistServer(rootDir) {
+  return new Promise((resolveServer, rejectServer) => {
+    const server = createServer((req, res) => {
+      const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+      const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+      const fullPath = resolve(rootDir, rel);
+      if (!fullPath.startsWith(rootDir) || !existsSync(fullPath)) {
+        res.writeHead(404);
+        res.end('Not Found');
+        return;
+      }
+      const mime = MIME_TYPES[extname(fullPath).toLowerCase()] || 'application/octet-stream';
+      res.writeHead(200, { 'Content-Type': mime });
+      res.end(readFileSync(fullPath));
+    });
+    server.on('error', rejectServer);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      resolveServer({ server, url: `http://127.0.0.1:${addr.port}/index.html` });
+    });
+  });
+}
 
 // ─── CLI args ────────────────────────────────────────────────────────────────
 const args = process.argv.slice(2);
@@ -142,14 +180,16 @@ const INSTRUMENT_SCRIPT = `
 `;
 
 // ─── Run one fixture on an existing page ─────────────────────────────────────
-async function measureOnPage(page, fixtureContent) {
+async function measureOnPage(page, fixtureContent, fixtureName) {
   // Inject instrumentation if not done
   const instrumented = await page.evaluate(() => window.__benchmarkInstrumented === true);
   if (!instrumented) {
     await page.evaluate(INSTRUMENT_SCRIPT);
   }
 
-  const options = { theme: 'light' };
+  const options = fixtureName.endsWith('.tsv')
+    ? { theme: 'light', context: 'quicklook', format: 'tsv' }
+    : { theme: 'light', context: 'quicklook' };
 
   const result = await page.evaluate(
     async ({ text, opts }) => {
@@ -172,7 +212,7 @@ async function waitForRenderer(page) {
 }
 
 // ─── Benchmark a single fixture ──────────────────────────────────────────────
-async function benchmarkFixture(browser, fixturePath, fixtureName) {
+async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureName) {
   const content = readFileSync(fixturePath, 'utf8');
   const contentLengthKB = (Buffer.byteLength(content, 'utf8') / 1024).toFixed(1);
 
@@ -187,11 +227,11 @@ async function benchmarkFixture(browser, fixturePath, fixtureName) {
   const coldTotal = WARMUP_RUNS + 3; // 3 extra browser-level warmup
   for (let i = 0; i < coldTotal; i++) {
     const page = await browser.newPage();
-    await page.goto(`file://${INDEX_HTML}`);
+    await page.goto(baseUrl);
     await waitForRenderer(page);
     await page.evaluate(INSTRUMENT_SCRIPT);
 
-    const result = await measureOnPage(page, content);
+    const result = await measureOnPage(page, content, fixtureName);
     await page.close();
 
     if (i >= 3) { // discard first 3 (browser-level warmup, not WKWebView cold)
@@ -206,19 +246,19 @@ async function benchmarkFixture(browser, fixturePath, fixtureName) {
   // ── WARM runs (same page, multiple renders) ──────────────────────────────
   console.log(`     Warm runs (${WARMUP_RUNS} warmup + ${BENCH_RUNS} measured)...`);
   const warmPage = await browser.newPage();
-  await warmPage.goto(`file://${INDEX_HTML}`);
+  await warmPage.goto(baseUrl);
   await waitForRenderer(warmPage);
   await warmPage.evaluate(INSTRUMENT_SCRIPT);
 
   // Warmup on the warm page
   for (let i = 0; i < WARMUP_RUNS; i++) {
-    const result = await measureOnPage(warmPage, content);
+    const result = await measureOnPage(warmPage, content, fixtureName);
     process.stdout.write(`     [warmup-${i}] ${result.t_js_total_ms.toFixed(1)}ms\n`);
   }
 
   // Measured warm runs
   for (let i = 0; i < BENCH_RUNS; i++) {
-    const result = await measureOnPage(warmPage, content);
+    const result = await measureOnPage(warmPage, content, fixtureName);
     warmSamples.push(result.t_js_total_ms);
     allRuns.push({ run_type: 'warm', iteration: i, ...result });
     process.stdout.write(`     [warm-${i}] ${result.t_js_total_ms.toFixed(1)}ms\n`);
@@ -262,7 +302,7 @@ async function main() {
 
   // Collect fixtures
   let fixtures = readdirSync(FIXTURES_DIR)
-    .filter(f => f.endsWith('.md'))
+    .filter(f => f.endsWith('.md') || f.endsWith('.tsv'))
     .sort()
     .map(f => ({ name: f, path: resolve(FIXTURES_DIR, f) }));
 
@@ -276,19 +316,18 @@ async function main() {
 
   console.log(`  Fixtures to run: ${fixtures.map(f => f.name).join(', ')}`);
 
-  const browser = await chromium.launch({
-    headless: true,
-    args: ['--allow-file-access-from-files', '--disable-web-security'],
-  });
+  const { server, url: baseUrl } = await startDistServer(DIST_DIR);
+  const browser = await chromium.launch({ headless: true });
   const results = [];
 
   try {
     for (const fixture of fixtures) {
-      const result = await benchmarkFixture(browser, fixture.path, fixture.name);
+      const result = await benchmarkFixture(browser, baseUrl, fixture.path, fixture.name);
       results.push(result);
     }
   } finally {
     await browser.close();
+    server.close();
   }
 
   // ── Summary table ──────────────────────────────────────────────────────

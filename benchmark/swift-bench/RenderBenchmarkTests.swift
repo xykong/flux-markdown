@@ -57,8 +57,6 @@ private func stats(_ samples: [Double]) -> [String: Double] {
 @MainActor
 class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
 
-    private static let sharedProcessPool = WKProcessPool()
-
     private(set) var webView: WKWebView!
     private var rendererReadyContinuation: CheckedContinuation<Void, Error>?
     private var renderContinuation: CheckedContinuation<(Double, Int), Error>?
@@ -68,7 +66,7 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
     override init() {
         super.init()
         let config = WKWebViewConfiguration()
-        config.processPool = Self.sharedProcessPool
+        config.processPool = WebRendererHost.sharedProcessPool
         let ucc = WKUserContentController()
         ucc.add(self, name: "logger")
         ucc.add(self, name: "benchResult")
@@ -250,7 +248,7 @@ final class RenderBenchmarkTests: XCTestCase {
         }
 
         let fixtures = try fm.contentsOfDirectory(at: fixturesDir, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "md" }
+            .filter { $0.pathExtension == "md" || $0.pathExtension == "tsv" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
 
         XCTAssertFalse(fixtures.isEmpty, "No fixture files found in \(fixturesDir.path)")
@@ -286,6 +284,10 @@ final class RenderBenchmarkTests: XCTestCase {
         coldCollectSamples.append(contentsOf: Array(repeating: t5_ms, count: coldRuns))
         warmCollectSamples.append(contentsOf: Array(repeating: t5_ms, count: benchRuns))
 
+        let renderOpts: [String: Any] = fixturePath.pathExtension.lowercased() == "tsv"
+            ? ["format": "tsv", "context": "quicklook"]
+            : ["context": "quicklook"]
+
         // ── COLD: new WKWebView per run ────────────────────────────────────
         print("     Cold runs (\(coldRuns))...")
         for i in 0..<coldRuns {
@@ -293,7 +295,7 @@ final class RenderBenchmarkTests: XCTestCase {
             defer { harness.dispose() }
             try await harness.loadAndWaitForReady()
 
-            let (duration, _) = try await harness.renderMarkdown(content)
+            let (duration, _) = try await harness.renderMarkdown(content, options: renderOpts)
             coldRoundtripSamples.append(duration)
             print("     [cold-\(i)] T2=\(String(format: "%.1f", duration))ms")
         }
@@ -305,12 +307,12 @@ final class RenderBenchmarkTests: XCTestCase {
         try await warmHarness.loadAndWaitForReady()
 
         for i in 0..<warmupRuns {
-            let (dur, _) = try await warmHarness.renderMarkdown(content)
+            let (dur, _) = try await warmHarness.renderMarkdown(content, options: renderOpts)
             print("     [warmup-\(i)] T2=\(String(format: "%.1f", dur))ms")
         }
 
         for i in 0..<benchRuns {
-            let (duration, htmlLen) = try await warmHarness.renderMarkdown(content)
+            let (duration, htmlLen) = try await warmHarness.renderMarkdown(content, options: renderOpts)
             warmRoundtripSamples.append(duration)
             print("     [warm-\(i)] T2=\(String(format: "%.1f", duration))ms html=\(htmlLen/1024)KB")
         }
@@ -329,49 +331,39 @@ final class RenderBenchmarkTests: XCTestCase {
         ]
     }
 
-    // MARK: - T5: collectImageData measurement
+    // MARK: - T5: collectImageData measurement (calls production collector)
 
     private func measureCollectImageData(content: String, fileURL: URL) -> Double {
-        // Replicate the real collectImageData logic to measure its cost
-        let regex = try? NSRegularExpression(pattern: #"!\[[^\]]*\]\(([^)"]+(?:\s+"[^"]*")?)\)"#)
-        let baseDir = fileURL.deletingLastPathComponent()
-
         let start = CFAbsoluteTimeGetCurrent()
-
-        let nsContent = content as NSString
-        let matches = regex?.matches(in: content, range: NSRange(location: 0, length: nsContent.length)) ?? []
-
-        for match in matches {
-            guard match.numberOfRanges >= 2 else { continue }
-            var imagePath = nsContent.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
-
-            if imagePath.starts(with: "http://") || imagePath.starts(with: "https://") || imagePath.starts(with: "data:") {
-                continue
-            }
-
-            if let spaceIdx = imagePath.firstIndex(of: " "), imagePath[spaceIdx...].contains("\"") {
-                imagePath = String(imagePath[..<spaceIdx])
-            }
-
-            var imageURL: URL
-            if imagePath.starts(with: "/") {
-                imageURL = URL(fileURLWithPath: imagePath)
-            } else {
-                if imagePath.starts(with: "./") { imagePath = String(imagePath.dropFirst(2)) }
-                imageURL = baseDir
-                for component in imagePath.split(separator: "/") {
-                    if component == ".." { imageURL.deleteLastPathComponent() }
-                    else { imageURL.appendPathComponent(String(component)) }
-                }
-            }
-
-            if let data = try? Data(contentsOf: imageURL) {
-                _ = data.base64EncodedString()
-            }
-        }
-
+        _ = MarkdownImageDataCollector.collectImageData(from: fileURL, content: content)
         let end = CFAbsoluteTimeGetCurrent()
         return (end - start) * 1000.0
+    }
+
+    func testBenchmarkLocalImageCollection() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bench-imgs-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let svg = Data("<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'><rect width='64' height='64' fill='#0969da'/></svg>".utf8)
+        var md = "# Image Collection Benchmark\n\n"
+        for i in 0..<5 {
+            let name = "diagram-\(i).svg"
+            try svg.write(to: dir.appendingPathComponent(name))
+            md += "![diagram \(i)](\(name))\n\n"
+        }
+        let docURL = dir.appendingPathComponent("images.md")
+        var samples: [Double] = []
+        for _ in 0..<benchRuns {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let collected = MarkdownImageDataCollector.collectImageData(from: docURL, content: md)
+            let dt = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            XCTAssertGreaterThanOrEqual(collected.count, 5)
+            XCTAssertNotNil(collected["diagram-0.svg"])
+            samples.append(dt)
+        }
+        let s = stats(samples)
+        print(String(format: "  local-images (5 SVGs) T5 median=%.3fms p95=%.3fms", s["median"] ?? 0, s["p95"] ?? 0))
     }
 
     // MARK: - Output helpers

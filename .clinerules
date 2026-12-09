@@ -3,7 +3,7 @@
 ## 1. Development Process
 - **TDD (Test-Driven Development)**: Always write a verifiable test case or define a strict acceptance metric BEFORE writing implementation code.
 - **Red-Green-Refactor**: Ensure tests fail before fixing them.
-- **Commit Early & Often**: Proactively commit code or ask to commit after completing a significant step or task. Always ask to commit code after finishing a work item.
+- **Automatic Conventional Commits**: After completing and verifying each important, self-contained work item, automatically create a Conventional Commit (matching `AGENTS.md`) unless the user explicitly asks not to commit. Stage only files belonging to the work item.
 
 ## 2. Ecosystem & Dependencies
 - **No Reinventing Wheels**: Prioritize established npm packages or Swift libraries over custom implementations.

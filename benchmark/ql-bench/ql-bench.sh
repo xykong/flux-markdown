@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Layer 3: QuickLook System-Level Benchmark
+# Layer 3: QuickLook System-Level Thumbnail Benchmark
 #
-# Measures end-to-end QuickLook thumbnail generation time using qlmanage.
-# This captures the full native stack: process spawn, extension load, WKWebView
-# init, rendering, and thumbnail output — all in one wall-clock measurement.
+# Measures end-to-end QuickLook thumbnail generation time using `qlmanage -t`.
+# Note: `qlmanage -t` exercises macOS QuickLook thumbnailing rather than full
+# interactive QLPreviewingController rendering; for real WKWebView preview
+# rendering latency, use Layer 2 (RenderBenchmarkTests) or
+# `benchmark/quicklook-load/compare.py`.
 #
 # Higher variance than JS/Swift layers due to system scheduling; run on idle machine.
 #
@@ -52,29 +54,23 @@ reset_ql_cache() {
     sleep 0.5
 }
 
-# ─── Measure qlmanage -t for one file, return ms ──────────────────────────────
+# ─── Measure qlmanage -t for one file, return ms (sub-ms monotonic clock) ────
 measure_one() {
     local filepath="$1"
     local out_dir="$2"
-    
-    local start_ns end_ns
-
-    if command -v gdate &>/dev/null; then
-        start_ns=$(gdate +%s%N)
-    else
-        start_ns=$(($(date +%s) * 1000000000))
-    fi
-
-    qlmanage -t -s "$THUMBNAIL_SIZE" -o "$out_dir" "$filepath" &>/dev/null
-
-    if command -v gdate &>/dev/null; then
-        end_ns=$(gdate +%s%N)
-    else
-        end_ns=$(($(date +%s) * 1000000000))
-    fi
-
-    local elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
-    echo "$elapsed_ms"
+    python3 - "$THUMBNAIL_SIZE" "$out_dir" "$filepath" <<'PYEOF'
+import subprocess, sys, time
+size, out_dir, filepath = sys.argv[1], sys.argv[2], sys.argv[3]
+t0 = time.monotonic_ns()
+subprocess.run(
+    ["qlmanage", "-t", "-s", size, "-o", out_dir, filepath],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    check=False,
+)
+elapsed_ms = (time.monotonic_ns() - t0) / 1_000_000.0
+print(f"{elapsed_ms:.3f}")
+PYEOF
 }
 
 # ─── Python stats (portable, no jq needed) ────────────────────────────────────
@@ -192,10 +188,15 @@ echo "  Bench runs: $BENCH_RUNS runs"
 echo "  QL reset:   qlmanage -r (before each cold run)"
 echo ""
 
+FIXTURE_FILES=()
 if [[ -z "${FIXTURE_FILTER}" ]]; then
-    mapfile -t FIXTURE_FILES < <(find "$FIXTURES_DIR" -name "*.md" | sort)
+    while IFS= read -r f; do
+        [[ -n "$f" ]] && FIXTURE_FILES+=("$f")
+    done < <(find "$FIXTURES_DIR" \( -name "*.md" -o -name "*.tsv" \) | sort)
 else
-    mapfile -t FIXTURE_FILES < <(find "$FIXTURES_DIR" -name "*${FIXTURE_FILTER}*" | sort)
+    while IFS= read -r f; do
+        [[ -n "$f" ]] && FIXTURE_FILES+=("$f")
+    done < <(find "$FIXTURES_DIR" -name "*${FIXTURE_FILTER}*" | sort)
 fi
 
 if [[ ${#FIXTURE_FILES[@]} -eq 0 ]]; then

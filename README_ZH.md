@@ -2,7 +2,7 @@
 
 <p align="center">
   <em>在 macOS Finder 中按空格即可预览精美的 Markdown</em><br>
-  Mermaid • KaTeX • GFM • 目录 • 图表 • 导出
+  Mermaid • MathJax &amp; Typst • GFM • 目录 • 图表 • TSV • 导出
 </p>
 
 <p align="center">
@@ -78,18 +78,17 @@ brew install --cask xykong/tap/flux-markdown
 
 | 功能 | 说明 |
 |------|------|
-| 📊 **Mermaid 图表** | 架构图、流程图、时序图等 |
-| 🧮 **KaTeX 数学公式** | 行内和块级数学表达式 |
-| 📝 **GFM 支持** | 表格、任务列表、删除线及 GitHub 警示 |
-| 🎨 **Code 高亮** | 支持 40 多种语言的语法高亮 |
-| 📊 **图表与图形** | 支持 Vega, Vega-Lite 和 Graphviz (DOT) |
-| 📑 **目录面板** | 交互式目录，自动跟踪当前章节 |
+| 📊 **Mermaid 图表** | 架构图、流程图、时序图等，支持独立缩放与 PNG/SVG 导出 |
+| 🧮 **MathJax 4 与 Typst 公式** | 行内/块级 LaTeX、MathML、公式编号引用以及 Typst 数学块 |
+| 📝 **GFM 支持** | 表格、任务列表、删除线、脚注及 GitHub 警示 |
+| 🎨 **代码高亮** | 支持 40 多种语言语法高亮、可选行号与一键复制 |
+| 📊 **图表与图形** | 支持 Vega、Vega-Lite 和 Graphviz (DOT) |
+| 📑 **目录与阅读旅程** | 交互式目录、前进/后退历史导航与语义位置记忆 |
 | 📄 **YAML 元数据** | 自动解析 Frontmatter 并以表格展示 |
-| 📤 **导出选项** | 支持导出为 PDF (Cmd+Shift+P) 或 HTML (Cmd+Shift+E) |
-| 🔍 **缩放与平移** | Cmd +/-/0、Cmd+滚轮、触控板捏合 |
-| 💾 **位置记忆** | 记忆每个文件的滚动位置及最后查看的文件 |
-| 🌓 **主题** | 亮色、暗色、跟随系统 |
-| 📂 **文件格式** | 支持 .md, .mdx, .rmd, .qmd, .mdoc, .mdc, .mmd, .livemd, .mkd, .mkdn, .mkdown, .mdwn, .mdown, .markdown |
+| 📤 **导出选项** | 支持多页 PDF (`Cmd+Shift+P`)、独立 HTML (`Cmd+Shift+E`) 与命令行 `--export-pdf` |
+| 🔍 **缩放、跟随与复制** | `Cmd +/-/0`、`Cmd+滚轮`、双指捏合、QuickLook 实时跟随（Follow Changes）以及选区 Markdown/纯文本/富文本复制 |
+| 🌓 **主题与多语言** | 亮色、暗色与跟随系统，支持 6 种界面语言（英/德/法/西/中/阿含 RTL） |
+| 📂 **文件格式** | 支持 `.md`、`.mdx`、`.rmd`、`.qmd`、`.mdoc`、`.mdc`、`.mmd`、`.livemd`、`.mkd`、`.mkdn`、`.mkdown`、`.mdwn`、`.mdown`、`.markdown` 以及只读 `.tsv` 表格预览 |
 
 ---
 
@@ -97,9 +96,10 @@ brew install --cask xykong/tap/flux-markdown
 
 FluxMarkdown 提供专用的设置窗口，方便你自定义预览体验：
 
-- **外观**: 在亮色、暗色或跟随系统主题之间切换。
-- **渲染**: 开启或关闭 Mermaid、KaTeX 或 Emoji 支持。
-- **编辑器**: 调节基础字体大小，并选择不同的代码高亮主题（GitHub, Monokai, Atom One Dark 等）。
+- **通用**: 控制是否在启动时自动重新打开上次的文档。
+- **外观**: 在亮色、暗色或跟随系统主题之间切换，设置目录侧边栏位置（左/右）、界面语言（6 种语言）、使用统计开关与加星提醒。
+- **渲染**: 开启或关闭 Mermaid、数学公式、Emoji、Typst 数学、默认折叠引用块、行号显示、代码块复制按钮，以及默认复制格式（富文本 / Markdown 源码 / 纯文本）。
+- **编辑器**: 调节主应用和 Finder 预览窗格字体大小，并选择代码高亮主题（默认、GitHub、Monokai、Atom One Dark）。
 
 ---
 
@@ -108,7 +108,12 @@ FluxMarkdown 提供专用的设置窗口，方便你自定义预览体验：
 | 快捷键 | 动作 |
 |--------|------|
 | `Space` | 在 Finder 中打开 QuickLook 预览 |
+| `Cmd` + `F` | 页内搜索（主应用；QuickLook 可点击右上角搜索按钮） |
+| `Cmd` + `Shift` + `M` | 切换预览 / 源码视图（按窗口独立） |
+| `Cmd` + `R` | 从磁盘重新加载文件 |
+| `Cmd` + `[` / `]` | 阅读历史后退 / 前进 |
 | `Cmd` + `+` / `-` / `0` | 放大 / 缩小 / 重置缩放 |
+| `Cmd` + `Opt` + `C` | 复制当前文档路径 |
 | `Cmd` + `Shift` + `E` | 导出为 HTML |
 | `Cmd` + `Shift` + `P` | 导出为 PDF |
 | `Cmd` + `,` | 打开设置 |

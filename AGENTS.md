@@ -31,10 +31,12 @@ macOS QuickLook extension for Markdown files. Hybrid architecture: Native Swift 
 ├── Makefile            # Main build orchestrator (npm + xcodegen + xcodebuild)
 ├── project.yml         # XcodeGen config (Generates .xcodeproj - DO NOT EDIT PROJECT DIRECTLY)
 ├── Sources/
-│   ├── Markdown/       # Host App (SwiftUI) - Container for extension
-│   └── MarkdownPreview/# Extension (AppKit) - WKWebView, QLPreviewingController
-├── web-renderer/       # Rendering Engine (TypeScript/Vite) -> See web-renderer/AGENTS.md
-└── scripts/            # Versioning and packaging scripts
+│   ├── Markdown/       # Host App (SwiftUI + AppKit) - Document viewer, CLI PDF, Settings, Sparkle
+│   ├── MarkdownPreview/# QuickLook Extension (AppKit) - WKWebView, QLPreviewingController
+│   ├── SearchLauncher/ # Sandboxed XPC Broker - auditToken-authenticated QuickLook handoffs
+│   └── Shared/         # Shared Core - WebRendererHost, scheme handlers, ErrorFeedback, BoundedFileReader
+├── web-renderer/       # Strict TS + Vite 7 Rendering Engine -> See web-renderer/AGENTS.md
+└── scripts/            # Versioning, verification, and packaging scripts
 ```
 
 ## WHERE TO LOOK
@@ -42,9 +44,11 @@ macOS QuickLook extension for Markdown files. Hybrid architecture: Native Swift 
 |------|----------|-------|
 | **Project Config** | `project.yml` | Add files/targets here. Run `make generate` to apply. |
 | **Build Logic** | `Makefile` | `make all` builds everything. |
-| **Extension Logic** | `Sources/MarkdownPreview/PreviewViewController.swift` | Lifecycle, File I/O, JS Bridge. |
-| **Host UI** | `Sources/Markdown/MarkdownApp.swift` | Minimal SwiftUI container. |
-| **Rendering** | `web-renderer/src/index.ts` | Markdown parsing (see subdir AGENTS.md). |
+| **Shared Host Core** | `Sources/Shared/WebRendererHost.swift` | Process pool, handler teardown, prefs, `.mmd` wrapping, navigation policy. |
+| **Extension Logic** | `Sources/MarkdownPreview/PreviewViewController.swift` | Lifecycle, Follow tail streaming, JS Bridge. |
+| **Host UI** | `Sources/Markdown/MarkdownApp.swift` | SwiftUI DocumentGroup, Welcome & per-window view mode. |
+| **Rendering** | `web-renderer/src/index.ts` | Modular renderer entry (see `web-renderer/AGENTS.md`). |
+| **Privacy Policy** | `docs/PRIVACY.md` | Telemetry, private attachments, external images & Vega datasets. |
 | **Rules** | `.clinerules` | TDD & Doc-first requirements. |
 | **Release Policy** | `docs/release/RELEASE_PROCESS.md` | Authoritative release, attribution and acceptance rules. |
 | **Release Runbook** | `docs/release/RELEASE_RUNBOOK.md` | Preparation, publication, correction and recovery commands. |
@@ -199,10 +203,11 @@ brew update && brew upgrade --cask flux-markdown
 ## COMMANDS
 ```bash
 make generate                    # Generate Xcode project from project.yml
-make build_renderer              # Build TypeScript engine (npm install && build)
-make app                         # Build macOS app
+make build_renderer              # Build TypeScript engine (npm ci && build)
+make app                         # Build macOS app for current host arch
+make test                        # Run web-renderer tests + MarkdownTests XCTest suite
 make release [major|minor|patch] # Release new version
-./install.sh                     # Build & install locally (clears QL cache)
+./scripts/install.sh             # Build & install locally (clears QL cache)
 log stream --predicate 'subsystem == "com.markdownquicklook.app"' --level debug
 ./scripts/analyze-pr.sh <PR_NUM> # Analyze PR and generate CHANGELOG entry
 ./scripts/update-homebrew-cask.sh # Update both tap and official Homebrew Cask

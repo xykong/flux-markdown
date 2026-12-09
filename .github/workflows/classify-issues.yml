@@ -16,6 +16,8 @@ jobs:
         uses: actions/github-script@v7
         env:
           AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
+          AZURE_OPENAI_ENDPOINT: ${{ vars.AZURE_OPENAI_ENDPOINT }}
+          AZURE_OPENAI_MODEL: ${{ vars.AZURE_OPENAI_MODEL }}
           ISSUE_TITLE: ${{ github.event.issue.title }}
           ISSUE_BODY: ${{ github.event.issue.body }}
         with:
@@ -55,7 +57,11 @@ jobs:
             let labelsToAdd = [];
 
             try {
-              const endpoint = 'https://animal-east-us2-resource.services.ai.azure.com/api/projects/animal-east-us2/openai/v1/responses';
+              const endpoint = process.env.AZURE_OPENAI_ENDPOINT;
+              if (!endpoint || !process.env.AZURE_OPENAI_API_KEY) {
+                console.log('AI classification skipped: AZURE_OPENAI_ENDPOINT or AZURE_OPENAI_API_KEY not configured.');
+                return;
+              }
               const response = await fetch(endpoint, {
                 method: 'POST',
                 headers: {
@@ -63,7 +69,7 @@ jobs:
                   'api-key': process.env.AZURE_OPENAI_API_KEY
                 },
                 body: JSON.stringify({
-                  model: 'gpt-5.4-nano',
+                  model: process.env.AZURE_OPENAI_MODEL || 'gpt-5.4-nano',
                   instructions: systemPrompt,
                   input: userPrompt,
                   temperature: 0,

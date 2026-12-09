@@ -1,4 +1,4 @@
-name: Mark Linked Issues Done
+name: Mark Linked Issues Pending Release
 
 on:
   pull_request_target:
@@ -9,15 +9,19 @@ permissions:
   pull-requests: read
 
 jobs:
-  mark-done-on-merge:
-    name: Mark linked issues as done
+  mark-pending-release-on-merge:
+    name: Mark linked issues as pending-release
     runs-on: ubuntu-latest
     if: github.event.pull_request.merged == true
     steps:
-      - name: Add done label to linked issues
+      - name: Add pending-release label to linked issues
         uses: actions/github-script@v7
         with:
           script: |
+            // Per AGENTS.md, the `done` label is applied only after a fix is
+            // confirmed released. Merging a PR marks linked issues as
+            // `pending-release` so release close-out can verify and notify them.
+            const targetLabel = 'pending-release';
             const prBody = context.payload.pull_request.body || '';
             const prNumber = context.payload.pull_request.number;
 
@@ -31,7 +35,7 @@ jobs:
 
             for (const match of matches) {
               const issueNumber = parseInt(match[1], 10);
-              console.log(`Marking issue #${issueNumber} as done`);
+              console.log(`Marking issue #${issueNumber} as ${targetLabel}`);
 
               try {
                 const { data: issue } = await github.rest.issues.get({
@@ -40,8 +44,8 @@ jobs:
                   issue_number: issueNumber
                 });
 
-                if (issue.labels.some(l => l.name === 'done')) {
-                  console.log(`Issue #${issueNumber} already has 'done' label.`);
+                if (issue.labels.some(l => l.name === targetLabel || l.name === 'done')) {
+                  console.log(`Issue #${issueNumber} already labeled.`);
                   continue;
                 }
 
@@ -49,10 +53,10 @@ jobs:
                   owner: context.repo.owner,
                   repo: context.repo.repo,
                   issue_number: issueNumber,
-                  labels: ['done']
+                  labels: [targetLabel]
                 });
 
-                console.log(`Added 'done' to issue #${issueNumber}`);
+                console.log(`Added '${targetLabel}' to issue #${issueNumber}`);
               } catch (err) {
                 console.error(`Failed to label issue #${issueNumber}:`, err.message);
               }

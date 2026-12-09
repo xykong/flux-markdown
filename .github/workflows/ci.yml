@@ -29,8 +29,11 @@ jobs:
       - name: Check internal Markdown links
         run: bash scripts/check-links.sh
 
-      - name: Test Feishu notification payloads
-        run: node --test scripts/tests/feishu-notify.test.cjs scripts/tests/workflow-security.test.cjs
+      - name: Test workflow security and Feishu notification payloads
+        run: node --test scripts/tests/feishu-notify.test.cjs scripts/tests/feishu-upstream-watch.test.cjs scripts/tests/workflow-security.test.cjs
+
+      - name: Verify redirect registry integrity
+        run: node go/check.cjs
 
       - name: Test release failure and retry behavior
         run: python3 scripts/tests/release-publication.test.py
@@ -45,6 +48,9 @@ jobs:
           npm run typecheck
           npm test
           npm run build
+
+      - name: Verify production renderer asset closure
+        run: python3 scripts/issue64/asset-closure.py
 
       - name: Test appcast generation and reporter credits
         run: python3 scripts/tests/appcast-generation.test.py
@@ -98,3 +104,13 @@ jobs:
             -destination 'platform=macOS' \
             -skip-testing:MarkdownTests/RenderBenchmarkTests \
             CODE_SIGNING_ALLOWED=NO
+
+      - name: Run standalone macOS packaging, signing and integration tests
+        run: |
+          python3 scripts/tests/macports-export.test.py
+          python3 scripts/tests/quicklook-session.test.py
+          python3 scripts/tests/update-diagnostics.test.py
+          python3 Tests/scripts/test-vendor-installer.py
+          bash scripts/test-install-signing.sh
+          bash scripts/test-feedback-follow-up.sh
+          bash scripts/test-recent-document-history.sh
