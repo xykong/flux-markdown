@@ -143,3 +143,17 @@ from server transfer staging after use (or after one hour if interrupted). Local
 maintainer copies must be handled as private support materials. Removing your local
 recovery record loses its deletion capability; contact the maintainer using the
 attachment reference if needed.
+
+## Document-initiated network requests (external images and Vega datasets)
+
+Markdown syntax, math formulas, Mermaid, Graphviz, and Typst rendering use bundled offline
+assets. However, if a Markdown document explicitly references external `https://` or `http://`
+resources — such as remote images (`![](https://...)`) or Vega / Vega-Lite data sources
+(`"data": {"url": "https://..."}`, commonly used in Vega sample specifications) — the embedded
+WebView may fetch those URLs directly from the referenced servers while previewing the document.
+
+FluxMarkdown does not proxy, log, or attach installation identifiers to these document-initiated
+requests, and active HTML scripts, frames, and forms are stripped before rendering. Remote
+servers receive standard network metadata (such as your connection IP address and User-Agent)
+under their own privacy policies. If you preview untrusted documents and want no external
+dataset or image fetches, disconnect from the network or avoid documents referencing remote URLs.
