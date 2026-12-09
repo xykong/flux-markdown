@@ -101,7 +101,7 @@
     word-break: break-word !important;
   }
 
-  .mermaid, .vega-embed, .graphviz {
+  .mermaid, .vega-diagram, .graphviz-diagram {
     page-break-inside: avoid;
     max-width: 100% !important;
   }
@@ -113,10 +113,9 @@
   #reading-controls,
   #toc-container,
   #search-container,
-  #outline-panel,
-  .toc-toggle-btn,
-  .search-toggle-btn,
-  .md-sidebar-toc {
+  #help-overlay,
+  .help-toast,
+  #link-status-bar {
     display: none !important;
   }
 

@@ -1,4 +1,5 @@
 import { LineDiff, computeCharDiff } from './diff-engine';
+import { rendererLabels } from './renderer-strings';
 
 function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -60,7 +61,7 @@ export class DiffAnimator {
 
         case 'modified':
           gutterClass += ' diff-modified diff-entering';
-          contentClass += ' diff-entering';
+          contentClass += ' diff-modified diff-entering';
           badge = `<span class="diff-gutter-badge">~</span>`;
           lineContent = renderCharDiffHtml(diff.oldContent, diff.newContent);
           staggerStyle = `style="animation-delay:${staggerIdx * 25}ms"`;
@@ -150,6 +151,7 @@ export class DiffAnimator {
       if (hasDeletedAbove) {
         const marker = document.createElement('div');
         marker.className = 'render-diff-deleted-marker';
+        marker.setAttribute('data-deleted-label', rendererLabels().diffDeleted);
         el.parentNode?.insertBefore(marker, el);
       }
 

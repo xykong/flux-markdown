@@ -123,7 +123,7 @@ test('a superseded session stops before constructing mathematical output',async(
 test('supersession during compilation prevents typesetting and removes the stage',async()=>{
     let active=true;
     const original=SVG.prototype.getMetrics;
-    const metrics=jest.spyOn(SVG.prototype,'getMetrics').mockImplementation(function(doc){active=false;return original.call(this,doc);});
+    const metrics=jest.spyOn(SVG.prototype,'getMetrics').mockImplementation(function(this: unknown, doc){active=false;return original.call(this,doc);});
     const spy=jest.spyOn(SVG.prototype,'typeset');
     try {
         await expect(renderMathSources([source('x','x=1')],'cancelled-later',undefined,()=>active)).rejects.toThrow('superseded');
@@ -149,7 +149,7 @@ test('returns owned CSS without leaving a second engine stylesheet in the page',
 test('disconnects temporary output descendants after returning independent sanitized HTML',async()=>{
     const original=SVG.prototype.typeset;
     const temporary: HTMLElement[]=[];
-    const spy=jest.spyOn(SVG.prototype,'typeset').mockImplementation(function(math,doc){
+    const spy=jest.spyOn(SVG.prototype,'typeset').mockImplementation(function(this: unknown, math,doc){
         const node=original.call(this,math,doc) as HTMLElement;temporary.push(node);return node;
     });
     try {

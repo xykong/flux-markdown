@@ -9,6 +9,13 @@
     --source-fg: #e6edf3;
 }
 
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="default"]) {
+        --source-bg: #161b22;
+        --source-fg: #e6edf3;
+    }
+}
+
 .source-view {
     width: 100%;
     height: 100%;
@@ -63,7 +70,8 @@
     overflow: visible;
 }
 
-body:has(#markdown-preview.source-mode) {
+html[data-view-mode="source"] body,
+body.source-mode-active {
   padding: 0;
 }
 

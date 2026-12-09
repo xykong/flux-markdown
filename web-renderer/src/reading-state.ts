@@ -48,9 +48,12 @@ export function restoreReadingState(state: ReadingState): boolean {
     setReadingZoom(state.zoom);
     const root=document.getElementById('markdown-preview'), list=blocks();
     const byID=state.id?document.getElementById(state.id):null;
-    const matches=list.filter(el=>fingerprint(el)===state.hash);
-    matches.sort((a,b)=>Math.abs(list.indexOf(a)-state.index)-Math.abs(list.indexOf(b)-state.index));
-    const target=byID && root?.contains(byID)?byID:matches[0] || list[Math.max(0,Math.min(list.length-1,state.index))];
+    let target: HTMLElement | undefined = byID && root?.contains(byID) ? byID : undefined;
+    if(!target) {
+        const matches=list.filter(el=>fingerprint(el)===state.hash);
+        matches.sort((a,b)=>Math.abs(list.indexOf(a)-state.index)-Math.abs(list.indexOf(b)-state.index));
+        target=matches[0] || list[Math.max(0,Math.min(list.length-1,state.index))];
+    }
     if(target)window.scrollBy({top:readingRect(target).top-state.top,left:0,behavior:'instant' as ScrollBehavior});
     else window.scrollTo({top:state.scrollY || 0,left:0,behavior:'instant' as ScrollBehavior});
     restoring=false;
@@ -80,9 +83,13 @@ export function beginReadingRender(nextId?: string): ReadingState | undefined {
     rendering=true;
     return renderAnchor;
 }
+export function abortReadingRender(): void {
+    rendering=false;
+}
 export function finishReadingRender(saved?: ReadingState, preserved?: ReadingState): void {
     rendering=false;renderAnchor=undefined;
-    if(preserved || saved)restoreReadingState(preserved || saved);
+    const nextState=preserved || saved;
+    if(nextState)restoreReadingState(nextState);
     installNavigation();saveReadingState();
 }
 function same(a: ReadingState,b: ReadingState): boolean {return a.id===b.id && a.hash===b.hash && a.zoom===b.zoom && Math.abs(a.top-b.top)<3;}

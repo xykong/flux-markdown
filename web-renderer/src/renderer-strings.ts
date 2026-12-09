@@ -1,4 +1,11 @@
-declare global { interface Window { __fluxLang?: string; } }
+export type SupportedLanguage = 'en' | 'zh' | 'de' | 'fr' | 'es' | 'ar';
+
+const SUPPORTED_LANGUAGES = new Set<SupportedLanguage>(['en', 'zh', 'de', 'fr', 'es', 'ar']);
+
+export function currentRendererLanguage(override?: string): SupportedLanguage {
+    const raw = (override || window.__fluxLang || navigator.language || 'en').split('-')[0].toLowerCase();
+    return SUPPORTED_LANGUAGES.has(raw as SupportedLanguage) ? (raw as SupportedLanguage) : 'en';
+}
 
 export type RendererLabels = {
     typstLoading: string;
@@ -13,18 +20,109 @@ export type RendererLabels = {
     tsvRecordTooLarge: string;
     tsvEmpty: string;
     tsvPreviewLimited: string;
+    imageNotFound: string;
+    diffDeleted: string;
 };
 
-const labels: Record<string, RendererLabels> = {
-    en: { tsvColumn: 'Column', tsvRecordTooLarge: 'The first record exceeds the preview limit.', typstLoading: 'Rendering Typst…', typstRenderError: '⚠️ Typst Render Error', mermaidSyntaxError: '⚠️ Mermaid Syntax Error', showSourceCode: 'Show source code', graphvizError: 'GraphViz error', emptyGraphvizSource: 'empty diagram source', renderingError: 'Rendering Error', sourceRenderingError: 'Source Rendering Error', tsvEmpty: 'Empty TSV file', tsvPreviewLimited: 'Preview limited to the readable TSV range.' },
-    zh: { tsvColumn: '列', tsvRecordTooLarge: '首条记录超过预览限制。', typstLoading: '正在渲染 Typst…', typstRenderError: '⚠️ Typst 渲染错误', mermaidSyntaxError: '⚠️ Mermaid 语法错误', showSourceCode: '显示源代码', graphvizError: 'GraphViz 错误', emptyGraphvizSource: '图表源为空', renderingError: '渲染错误', sourceRenderingError: '源码渲染错误', tsvEmpty: 'TSV 文件为空', tsvPreviewLimited: '预览仅显示可读取的 TSV 范围。' },
-    de: { tsvColumn: 'Spalte', tsvRecordTooLarge: 'Der erste Datensatz überschreitet das Vorschaulimit.', typstLoading: 'Typst wird gerendert…', typstRenderError: '⚠️ Typst-Renderfehler', mermaidSyntaxError: '⚠️ Mermaid-Syntaxfehler', showSourceCode: 'Quellcode anzeigen', graphvizError: 'GraphViz-Fehler', emptyGraphvizSource: 'leere Diagrammquelle', renderingError: 'Renderfehler', sourceRenderingError: 'Quellcode-Renderfehler', tsvEmpty: 'Leere TSV-Datei', tsvPreviewLimited: 'Vorschau auf den lesbaren TSV-Bereich begrenzt.' },
-    fr: { tsvColumn: 'Colonne', tsvRecordTooLarge: 'Le premier enregistrement dépasse la limite de prévisualisation.', typstLoading: 'Rendu Typst…', typstRenderError: '⚠️ Erreur de rendu Typst', mermaidSyntaxError: '⚠️ Erreur de syntaxe Mermaid', showSourceCode: 'Afficher le code source', graphvizError: 'Erreur GraphViz', emptyGraphvizSource: 'source de diagramme vide', renderingError: 'Erreur de rendu', sourceRenderingError: 'Erreur de rendu du code source', tsvEmpty: 'Fichier TSV vide', tsvPreviewLimited: 'Aperçu limité à la plage TSV lisible.' },
-    es: { tsvColumn: 'Columna', tsvRecordTooLarge: 'El primer registro supera el límite de vista previa.', typstLoading: 'Renderizando Typst…', typstRenderError: '⚠️ Error de renderizado de Typst', mermaidSyntaxError: '⚠️ Error de sintaxis de Mermaid', showSourceCode: 'Mostrar código fuente', graphvizError: 'Error de GraphViz', emptyGraphvizSource: 'fuente de diagrama vacía', renderingError: 'Error de renderizado', sourceRenderingError: 'Error de renderizado del código fuente', tsvEmpty: 'Archivo TSV vacío', tsvPreviewLimited: 'La vista previa está limitada al rango TSV legible.' },
-    ar: { tsvColumn: 'عمود', tsvRecordTooLarge: 'يتجاوز السجل الأول حد المعاينة.', typstLoading: 'جارٍ عرض Typst…', typstRenderError: '⚠️ خطأ في عرض Typst', mermaidSyntaxError: '⚠️ خطأ في صياغة Mermaid', showSourceCode: 'عرض الشيفرة المصدرية', graphvizError: 'خطأ GraphViz', emptyGraphvizSource: 'مصدر المخطط فارغ', renderingError: 'خطأ في العرض', sourceRenderingError: 'خطأ في عرض الشيفرة المصدرية', tsvEmpty: 'ملف TSV فارغ', tsvPreviewLimited: 'المعاينة محدودة بنطاق TSV القابل للقراءة.' },
+const labels: Record<SupportedLanguage, RendererLabels> = {
+    en: {
+        tsvColumn: 'Column',
+        tsvRecordTooLarge: 'The first record exceeds the preview limit.',
+        typstLoading: 'Rendering Typst…',
+        typstRenderError: '⚠️ Typst Render Error',
+        mermaidSyntaxError: '⚠️ Mermaid Syntax Error',
+        showSourceCode: 'Show source code',
+        graphvizError: 'GraphViz error',
+        emptyGraphvizSource: 'empty diagram source',
+        renderingError: 'Rendering Error',
+        sourceRenderingError: 'Source Rendering Error',
+        tsvEmpty: 'Empty TSV file',
+        tsvPreviewLimited: 'Preview limited to the readable TSV range.',
+        imageNotFound: '⚠️ Image not found',
+        diffDeleted: 'deleted',
+    },
+    zh: {
+        tsvColumn: '列',
+        tsvRecordTooLarge: '首条记录超过预览限制。',
+        typstLoading: '正在渲染 Typst…',
+        typstRenderError: '⚠️ Typst 渲染错误',
+        mermaidSyntaxError: '⚠️ Mermaid 语法错误',
+        showSourceCode: '显示源代码',
+        graphvizError: 'GraphViz 错误',
+        emptyGraphvizSource: '图表源为空',
+        renderingError: '渲染错误',
+        sourceRenderingError: '源码渲染错误',
+        tsvEmpty: 'TSV 文件为空',
+        tsvPreviewLimited: '预览仅显示可读取的 TSV 范围。',
+        imageNotFound: '⚠️ 图片未找到',
+        diffDeleted: '已删除',
+    },
+    de: {
+        tsvColumn: 'Spalte',
+        tsvRecordTooLarge: 'Der erste Datensatz überschreitet das Vorschaulimit.',
+        typstLoading: 'Typst wird gerendert…',
+        typstRenderError: '⚠️ Typst-Renderfehler',
+        mermaidSyntaxError: '⚠️ Mermaid-Syntaxfehler',
+        showSourceCode: 'Quellcode anzeigen',
+        graphvizError: 'GraphViz-Fehler',
+        emptyGraphvizSource: 'leere Diagrammquelle',
+        renderingError: 'Renderfehler',
+        sourceRenderingError: 'Quellcode-Renderfehler',
+        tsvEmpty: 'Leere TSV-Datei',
+        tsvPreviewLimited: 'Vorschau auf den lesbaren TSV-Bereich begrenzt.',
+        imageNotFound: '⚠️ Bild nicht gefunden',
+        diffDeleted: 'gelöscht',
+    },
+    fr: {
+        tsvColumn: 'Colonne',
+        tsvRecordTooLarge: 'Le premier enregistrement dépasse la limite de prévisualisation.',
+        typstLoading: 'Rendu Typst…',
+        typstRenderError: '⚠️ Erreur de rendu Typst',
+        mermaidSyntaxError: '⚠️ Erreur de syntaxe Mermaid',
+        showSourceCode: 'Afficher le code source',
+        graphvizError: 'Erreur GraphViz',
+        emptyGraphvizSource: 'source de diagramme vide',
+        renderingError: 'Erreur de rendu',
+        sourceRenderingError: 'Erreur de rendu du code source',
+        tsvEmpty: 'Fichier TSV vide',
+        tsvPreviewLimited: 'Aperçu limité à la plage TSV lisible.',
+        imageNotFound: '⚠️ Image introuvable',
+        diffDeleted: 'supprimé',
+    },
+    es: {
+        tsvColumn: 'Columna',
+        tsvRecordTooLarge: 'El primer registro supera el límite de vista previa.',
+        typstLoading: 'Renderizando Typst…',
+        typstRenderError: '⚠️ Error de renderizado de Typst',
+        mermaidSyntaxError: '⚠️ Error de sintaxis de Mermaid',
+        showSourceCode: 'Mostrar código fuente',
+        graphvizError: 'Error de GraphViz',
+        emptyGraphvizSource: 'fuente de diagrama vacía',
+        renderingError: 'Error de renderizado',
+        sourceRenderingError: 'Error de renderizado del código fuente',
+        tsvEmpty: 'Archivo TSV vacío',
+        tsvPreviewLimited: 'La vista previa está limitada al rango TSV legible.',
+        imageNotFound: '⚠️ Imagen no encontrada',
+        diffDeleted: 'eliminado',
+    },
+    ar: {
+        tsvColumn: 'عمود',
+        tsvRecordTooLarge: 'يتجاوز السجل الأول حد المعاينة.',
+        typstLoading: 'جارٍ عرض Typst…',
+        typstRenderError: '⚠️ خطأ في عرض Typst',
+        mermaidSyntaxError: '⚠️ خطأ في صياغة Mermaid',
+        showSourceCode: 'عرض الشيفرة المصدرية',
+        graphvizError: 'خطأ GraphViz',
+        emptyGraphvizSource: 'مصدر المخطط فارغ',
+        renderingError: 'خطأ في العرض',
+        sourceRenderingError: 'خطأ في عرض الشيفرة المصدرية',
+        tsvEmpty: 'ملف TSV فارغ',
+        tsvPreviewLimited: 'المعاينة محدودة بنطاق TSV القابل للقراءة.',
+        imageNotFound: '⚠️ الصورة غير موجودة',
+        diffDeleted: 'محذوف',
+    },
 };
 
 export function rendererLabels(): RendererLabels {
-    const language = (window.__fluxLang || navigator.language || 'en').split('-')[0];
-    return labels[language] || labels.en;
+    return labels[currentRendererLanguage()];
 }

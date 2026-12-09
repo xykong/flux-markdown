@@ -14,8 +14,12 @@
         }
         
         /* Dark mode support */
+        [data-theme="dark"] body {
+            background-color: #0d1117;
+            color: #c9d1d9;
+        }
         @media (prefers-color-scheme: dark) {
-            body {
+            :root:not([data-theme="default"]) body {
                 background-color: #0d1117;
                 color: #c9d1d9;
             }
@@ -45,8 +49,11 @@
             text-align: center;
         }
         
+        [data-theme="dark"] #loading-status {
+            color: #8b949e;
+        }
         @media (prefers-color-scheme: dark) {
-            #loading-status {
+            :root:not([data-theme="default"]) #loading-status {
                 color: #8b949e;
             }
         }
@@ -88,8 +95,14 @@
             opacity: 0.7;
         }
 
+        [data-theme="dark"] #link-status-bar {
+            background: rgba(22, 27, 34, 0.93);
+            color: #c9d1d9;
+            border-top-color: rgba(255, 255, 255, 0.1);
+            border-right-color: rgba(255, 255, 255, 0.1);
+        }
         @media (prefers-color-scheme: dark) {
-            #link-status-bar {
+            :root:not([data-theme="default"]) #link-status-bar {
                 background: rgba(22, 27, 34, 0.93);
                 color: #c9d1d9;
                 border-top-color: rgba(255, 255, 255, 0.1);

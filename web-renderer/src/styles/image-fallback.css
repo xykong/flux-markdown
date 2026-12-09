@@ -1,4 +1,4 @@
-/* 图片基础样式 */
+/* Base image styling */
 img {
   max-width: 100%;
   height: auto;
@@ -21,7 +21,7 @@ img.image-load-failed {
 }
 
 img.image-load-failed::before {
-  content: "⚠️ 图片未找到";
+  content: attr(data-missing-label);
   display: block;
   font-weight: 600;
   margin-bottom: 8px;
@@ -35,8 +35,14 @@ img.image-load-failed::after {
 }
 
 /* Dark mode support */
+[data-theme="dark"] img.image-load-failed {
+  background: #2d2020;
+  border-color: #856404;
+  color: #ffc107;
+}
+
 @media (prefers-color-scheme: dark) {
-  img.image-load-failed {
+  :root:not([data-theme="default"]) img.image-load-failed {
     background: #2d2020;
     border-color: #856404;
     color: #ffc107;
@@ -46,5 +52,7 @@ img.image-load-failed::after {
 /* Center only image-only SVG paragraphs; inline icons keep their text flow. */
 img.svg-standalone {
   display: block;
+  margin-left: auto;
+  margin-right: auto;
   margin-inline: auto;
 }

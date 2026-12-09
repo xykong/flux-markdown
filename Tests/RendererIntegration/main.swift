@@ -1178,6 +1178,14 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         ("theme font zoom and RTL", "await window.renderMarkdown('# مرحبا بالعالم\\n\\nهذا نص عربي لاختبار اتجاه القراءة',{context:'app',theme:'dark'});window.setFontSize(18);window.setZoomLevel(1.25);const root=document.getElementById('markdown-preview');const ok=root.getAttribute('dir')==='rtl'&&document.documentElement.dataset.theme==='dark'&&root.style.fontSize==='18px';window.setZoomLevel(1);return ok;"),
         ("help controls", "window.showHelp();const open=!!document.querySelector('#help-overlay');window.hideHelp();return open;"),
         ("QuickLook Typst path", "await window.renderMarkdown('```typst\\na/b\\n```',{context:'quicklook'});return !!document.querySelector('.typst-transpiled mjx-container svg');"),
+        ("Mermaid math label lazy KaTeX and RTL HTML export", """
+        await window.renderMarkdown('```mermaid\\nflowchart LR\\nA[\"$$E=mc^2$$\"]-->B\\n```',{context:'app'});
+        const mermaidOk = !!document.querySelector('.mermaid svg');
+        await window.renderMarkdown('# مرحبا بالعالم\\n\\nهذا نص عربي للاختبار الكامل.',{context:'app',theme:'dark',uiLanguage:'ar'});
+        const exported = window.exportHTML();
+        const exportOk = exported.includes('id=\"markdown-preview\"') && exported.includes('dir=\"rtl\"') && exported.includes('data-theme=\"dark\"');
+        return mermaidOk && exportOk;
+        """),
         ("export excludes application controls", "await window.renderMarkdown('# Export\\n\\n**Bold**',{context:'app',theme:'light'});const html=window.exportHTML();return html.includes('<strong>Bold</strong>')&&!html.includes('id=\"reading-controls\"')&&!html.includes('id=\"toc-container\"');"),
         ("wide reading layout", """
         for (const context of ['app','quicklook']) {

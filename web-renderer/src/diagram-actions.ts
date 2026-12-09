@@ -38,11 +38,19 @@ export function diagramSVG(host: Element): string {
     if(new TextEncoder().encode(result).length>8*1024*1024)throw new Error('diagram export budget exceeded');
     return result;
 }
+export function pruneDiagramActions(activeGeneration?: string): void {
+    for (const [id, entry] of pending) {
+        if (!entry.host.isConnected || (activeGeneration !== undefined && entry.generation !== activeGeneration)) {
+            pending.delete(id);
+        }
+    }
+}
 export function requestDiagramAction(host: Element,action: string): void {
     if(!['copy','png','svg'].includes(action))return;
     const bridge=window.webkit?.messageHandlers.diagramAction;
     if(!bridge)return;
     const id=String(++nextID), generation=feedbackGeneration();
+    pruneDiagramActions(generation);
     if(Array.from(pending.values()).some(value=>value.host===host))return;
     pending.set(id,{host,action,generation});showWorkflowStatus(workflowLabels().preparing);
     try {bridge.postMessage({id,generation,action,svg:diagramSVG(host)});}
@@ -52,7 +60,7 @@ export function diagramActionResult(id: string,generation:string,status:string):
     const request=pending.get(id);
     if((!request && completed.get(id)!==generation) || (request && request.generation!==generation))return;
     pending.delete(id);completed.set(id,generation);
-    while(completed.size>100)completed.delete(completed.keys().next().value);
+    while(completed.size>100){const oldest=completed.keys().next().value;if(oldest===undefined)break;completed.delete(oldest);}
     if(generation!==feedbackGeneration())return;
     const s=workflowLabels();
     if(status==='copied')showWorkflowStatus(s.copied);

@@ -1,12 +1,10 @@
 {
   "compilerOptions": {
     "outDir": "./dist/",
-    "sourceMap": true,
-    "noImplicitAny": true,
+    "strict": true,
+    "skipLibCheck": true,
     "module": "esnext",
     "target": "es2020",
-    "jsx": "react",
-    "allowJs": true,
     "moduleResolution": "bundler",
     "esModuleInterop": true
   },

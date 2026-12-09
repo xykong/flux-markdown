@@ -67,6 +67,19 @@
   --diff-mod-bg-bright:    rgba(210, 153, 34, 0.30);
 }
 
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="default"]) {
+    --diff-add-bg:           rgba(46, 160, 67, 0.15);
+    --diff-add-bg-bright:    rgba(46, 160, 67, 0.32);
+    --diff-add-char-bg:      rgba(74, 222, 128, 0.30);
+    --diff-del-bg:           rgba(248, 81, 73, 0.15);
+    --diff-del-bg-bright:    rgba(248, 81, 73, 0.32);
+    --diff-del-char-bg:      rgba(248, 81, 73, 0.38);
+    --diff-mod-bg:           rgba(210, 153, 34, 0.13);
+    --diff-mod-bg-bright:    rgba(210, 153, 34, 0.30);
+  }
+}
+
 /* ══════════════════════════════════════
    Source View — line wrappers
    ══════════════════════════════════════ */
@@ -139,6 +152,11 @@
     diff-line-enter 280ms ease-out forwards,
     diff-add-pulse  2.8s  280ms ease-out forwards;
 }
+.source-diff-line.diff-entering.diff-modified {
+  animation:
+    diff-line-enter 280ms ease-out forwards,
+    diff-mod-pulse  2.8s  280ms ease-out forwards;
+}
 .source-diff-line-num.diff-entering {
   animation: diff-line-enter 280ms ease-out forwards;
 }
@@ -180,7 +198,7 @@
 }
 
 .render-diff-deleted-marker::after {
-  content: 'deleted';
+  content: attr(data-deleted-label);
   opacity: 0.7;
 }
 

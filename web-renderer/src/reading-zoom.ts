@@ -98,15 +98,16 @@ interface PinchSession {
 let pinch: PinchSession | undefined;
 
 function preparePinch(base: number, delta: number, point: ZoomPoint): { level: number | null; apply: () => void } {
-    if (!pinch || pinch.id !== point.gesture || (pinch.diagram && !pinch.diagram.host.isConnected)) {
+    const gestureId = point.gesture ?? -1;
+    if (!pinch || pinch.id !== gestureId || (pinch.diagram && !pinch.diagram.host.isConnected)) {
         const diagram = diagramZoomAt(point);
         const rect = diagram && readingRect(diagram.drawing);
-        pinch = { id: point.gesture, diagram, base, factor: diagram?.controls.factor ?? 1,
+        pinch = { id: gestureId, diagram, base, factor: diagram?.controls.factor ?? 1,
             x: point.x, y: point.y,
             fractionX: rect ? (point.x - rect.left) / rect.width : 0,
             fractionY: rect ? (point.y - rect.top) / rect.height : 0 };
     }
-    const session = pinch;
+    const session: PinchSession = pinch;
     if (point.finished) pinch = undefined;
     const ratio = Math.max(0.01, 1 + delta);
     const level = session.diagram ? null : Math.max(0.5, Math.min(3, session.base * ratio));

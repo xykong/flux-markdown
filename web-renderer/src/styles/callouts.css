@@ -130,21 +130,51 @@
     margin: 8px 0;
 }
 
+.mermaid-error,
+.render-error,
+.source-render-error {
+    background-color: #fff5f5;
+    border: 1px solid #feb2b2;
+    border-radius: 6px;
+    padding: 16px;
+    color: #c53030;
+    margin: 8px 0;
+}
+.mermaid-error-title { color: #c53030; font-weight: 600; margin-bottom: 8px; }
+.mermaid-error-message { background-color: #fed7d7; color: #742a2a; padding: 12px; border-radius: 4px; overflow-x: auto; font-size: 13px; margin: 0 0 12px 0; white-space: pre-wrap; }
+.mermaid-error-details summary { cursor: pointer; color: #718096; font-size: 12px; }
+.mermaid-error-source { background-color: #f7fafc; color: #2d3748; padding: 12px; border-radius: 4px; margin-top: 8px; overflow-x: auto; font-size: 12px; white-space: pre-wrap; }
+
+[data-theme="dark"] .vega-error,
+[data-theme="dark"] .graphviz-error,
+[data-theme="dark"] .mermaid-error,
+[data-theme="dark"] .render-error,
+[data-theme="dark"] .source-render-error {
+    background-color: #2d2020;
+    border-color: #742a2a;
+    color: #feb2b2;
+}
+[data-theme="dark"] .mermaid-error-title { color: #feb2b2; }
+[data-theme="dark"] .mermaid-error-message { background-color: #3b1a1a; color: #feb2b2; }
+[data-theme="dark"] .mermaid-error-source { background-color: #161b22; color: #c9d1d9; }
+
 @media (prefers-color-scheme: dark) {
-    .vega-error,
-    .graphviz-error {
+    :root:not([data-theme="default"]) .vega-error,
+    :root:not([data-theme="default"]) .graphviz-error,
+    :root:not([data-theme="default"]) .mermaid-error,
+    :root:not([data-theme="default"]) .render-error,
+    :root:not([data-theme="default"]) .source-render-error {
         background-color: #2d2020;
         border-color: #742a2a;
         color: #feb2b2;
     }
+    :root:not([data-theme="default"]) .mermaid-error-title { color: #feb2b2; }
+    :root:not([data-theme="default"]) .mermaid-error-message { background-color: #3b1a1a; color: #feb2b2; }
+    :root:not([data-theme="default"]) .mermaid-error-source { background-color: #161b22; color: #c9d1d9; }
 }
 
 @media print {
-    #outline-panel,
     #search-container,
-    .toc-toggle-btn,
-    .source-toggle-btn,
-    .theme-toggle-btn,
     [class*="toggle-btn"],
     [class*="control-btn"] {
         display: none !important;
@@ -155,11 +185,5 @@
         margin: 0 !important;
         padding: 0 !important;
         transform: none !important;
-    }
-
-    pre,
-    code {
-        break-inside: avoid;
-        page-break-inside: avoid;
     }
 }

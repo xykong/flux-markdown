@@ -1,16 +1,10 @@
 import { workflowLabels } from './reading-workflow-ui';
+import { currentRendererLanguage, type SupportedLanguage } from './renderer-strings';
 const FIRST_RUN_KEY = 'fluxmd-help-shown-v1';
 const CMD_HOLD_DELAY_MS = 2000;
 const CMD_HOLD_ENABLED_KEY = 'fluxmd-cmd-hold-enabled';
 
-declare global {
-    interface Window {
-        __fluxContext?: string;
-        __fluxLang?: string;
-    }
-}
-
-type Lang = 'zh' | 'en' | 'de' | 'fr' | 'ar';
+type Lang = SupportedLanguage;
 
 interface I18n {
     title: string;
@@ -179,6 +173,42 @@ const STRINGS: Record<Lang, I18n> = {
             },
         },
     },
+    es: {
+        starLabel: 'Dar estrella en GitHub',
+        starHint: 'Abre GitHub y haz clic en Star para apoyar a FluxMarkdown.',
+        title: '⌨️ Guía de funciones de FluxMarkdown',
+        contextBadgeQL: 'Vista rápida',
+        contextBadgeApp: 'App FluxMarkdown',
+        badgeApp: 'App',
+        qlBannerText: 'Vista rápida intercepta los eventos de teclado. Solo funcionan <strong>Cmd+rueda</strong> y el <strong>gesto de pellizco</strong>; usa los botones de la barra o haz doble clic para abrir en la app.',
+        footerQL: 'Haz clic en el fondo o en <kbd>✕</kbd> para cerrar',
+        footerApp: 'Pulsa <kbd>?</kbd> o <kbd>Esc</kbd> para cerrar · Mantén <kbd>⌘</kbd> 2 s para reabrir',
+        toastText: '💡 Pulsa <kbd>?</kbd> o haz clic en <strong>?</strong> en la barra para ver todos los atajos',
+        closeLabel: 'Cerrar',
+        cmdHoldCheckboxLabel: 'Abrir automáticamente este panel al mantener ⌘ durante 2 s',
+        groups: {
+            searchNav: {
+                title: 'Búsqueda y navegación',
+                items: ['Abrir / cerrar búsqueda', 'Siguiente coincidencia', 'Coincidencia anterior', 'Cerrar búsqueda', 'Botón de índice (barra superior)'],
+            },
+            zoom: {
+                title: 'Zoom',
+                items: ['Acercar', 'Alejar', 'Restablecer zoom', 'Zoom con rueda', 'Zoom con pellizco'],
+            },
+            view: {
+                title: 'Vista',
+                items: ['Alternar vista previa / código fuente', 'Botón de código fuente (</>)', 'Cambiar tema (☀/🌙)'],
+            },
+            export: {
+                title: 'Exportar',
+                items: ['Exportar como HTML', 'Exportar como PDF'],
+            },
+            settings: {
+                title: 'Ajustes',
+                items: ['Abrir preferencias', 'Buscar actualizaciones', 'Botón de ayuda (?)', 'Mostrar este panel de ayuda'],
+            },
+        },
+    },
     ar: {
         starLabel: "أضف نجمة على GitHub",
         starHint: "افتح GitHub وانقر Star لدعم FluxMarkdown.",
@@ -276,14 +306,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
 ];
 
 function detectLang(): Lang {
-    const stored = window.__fluxLang;
-    if (stored === 'zh' || stored === 'en' || stored === 'de' || stored === 'fr' || stored === 'ar') return stored;
-    const sys = (navigator.language || '').toLowerCase();
-    if (sys.startsWith('zh')) return 'zh';
-    if (sys.startsWith('de')) return 'de';
-    if (sys.startsWith('fr')) return 'fr';
-    if (sys.startsWith('ar')) return 'ar';
-    return 'en';
+    return currentRendererLanguage();
 }
 
 export class HelpOverlay {
@@ -293,6 +316,10 @@ export class HelpOverlay {
 
     private cmdHoldTimer: ReturnType<typeof setTimeout> | null = null;
     private cmdHoldActive = false;
+    private toastTimers: Array<ReturnType<typeof setTimeout>> = [];
+    private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
+    private keyupHandler: ((e: KeyboardEvent) => void) | null = null;
+    private blurHandler: (() => void) | null = null;
 
     private isCmdHoldEnabled(): boolean {
         try {
@@ -412,13 +439,18 @@ export class HelpOverlay {
         `;
     }
 
+    private cancelCmdHold(): void {
+        if (this.cmdHoldTimer) {
+            clearTimeout(this.cmdHoldTimer);
+            this.cmdHoldTimer = null;
+        }
+        this.cmdHoldActive = false;
+    }
+
     private registerKeyListeners(): void {
-        // Modifier-only keys that should NOT cancel the Cmd-hold timer.
-        // Any other key pressed while Cmd is held means the user is using a shortcut,
-        // so we cancel the timer to avoid false positives (Cmd+Tab, Cmd+Ctrl+X, boss keys, etc.).
         const MODIFIER_KEYS = new Set(['Meta', 'Control', 'Alt', 'Shift', 'CapsLock', 'Fn', 'FnLock', 'Hyper', 'Super', 'Symbol', 'SymbolLock']);
 
-        document.addEventListener('keydown', (e: KeyboardEvent) => {
+        this.keydownHandler = (e: KeyboardEvent) => {
             if (
                 e.key === '?' &&
                 !(e.target instanceof HTMLInputElement) &&
@@ -436,9 +468,6 @@ export class HelpOverlay {
                 return;
             }
 
-            // If a non-modifier key is pressed while the Cmd-hold timer is running,
-            // the user is using a keyboard shortcut (e.g. Cmd+Tab, Cmd+Space, boss key).
-            // Cancel the timer immediately so the help overlay does NOT appear.
             if (!MODIFIER_KEYS.has(e.key) && this.cmdHoldTimer) {
                 clearTimeout(this.cmdHoldTimer);
                 this.cmdHoldTimer = null;
@@ -451,17 +480,19 @@ export class HelpOverlay {
                     this.show();
                 }, CMD_HOLD_DELAY_MS);
             }
-        });
+        };
 
-        document.addEventListener('keyup', (e: KeyboardEvent) => {
+        this.keyupHandler = (e: KeyboardEvent) => {
             if (e.key === 'Meta' || e.key === 'Control') {
-                if (this.cmdHoldTimer) {
-                    clearTimeout(this.cmdHoldTimer);
-                    this.cmdHoldTimer = null;
-                }
-                this.cmdHoldActive = false;
+                this.cancelCmdHold();
             }
-        });
+        };
+
+        this.blurHandler = () => this.cancelCmdHold();
+
+        document.addEventListener('keydown', this.keydownHandler);
+        document.addEventListener('keyup', this.keyupHandler);
+        window.addEventListener('blur', this.blurHandler);
     }
 
     private showFirstRunToast(): void {
@@ -471,7 +502,7 @@ export class HelpOverlay {
         } catch {
             return;
         }
-        setTimeout(() => this.mountToast(), 1500);
+        this.toastTimers.push(setTimeout(() => this.mountToast(), 1500));
     }
 
     private mountToast(): void {
@@ -493,16 +524,33 @@ export class HelpOverlay {
             requestAnimationFrame(() => toast.classList.add('help-toast-visible'));
         });
 
-        setTimeout(() => this.dismissToast(), 6000);
+        this.toastTimers.push(setTimeout(() => this.dismissToast(), 6000));
     }
 
     private dismissToast(): void {
         if (!this.toastEl) return;
         this.toastEl.classList.remove('help-toast-visible');
-        setTimeout(() => {
+        this.toastTimers.push(setTimeout(() => {
             this.toastEl?.remove();
             this.toastEl = null;
-        }, 400);
+        }, 400));
+    }
+
+    public dispose(): void {
+        this.cancelCmdHold();
+        for (const timer of this.toastTimers) clearTimeout(timer);
+        this.toastTimers = [];
+        if (this.keydownHandler) document.removeEventListener('keydown', this.keydownHandler);
+        if (this.keyupHandler) document.removeEventListener('keyup', this.keyupHandler);
+        if (this.blurHandler) window.removeEventListener('blur', this.blurHandler);
+        this.keydownHandler = null;
+        this.keyupHandler = null;
+        this.blurHandler = null;
+        this.overlayEl?.remove();
+        this.overlayEl = null;
+        this.toastEl?.remove();
+        this.toastEl = null;
+        this.isVisible = false;
     }
 
     public show(): void {

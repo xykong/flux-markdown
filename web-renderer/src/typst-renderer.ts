@@ -82,7 +82,7 @@ export async function renderTypstBlock(
             return await renderTypstViaNative(typstCode);
         } catch (err) {
             // Fallback to transpilation if WASM fails to load
-            window.webkit?.messageHandlers.logger.postMessage('Typst native fallback: ' + String(err));
+            window.webkit?.messageHandlers.logger?.postMessage('Typst native fallback: ' + String(err));
         }
     }
     try {

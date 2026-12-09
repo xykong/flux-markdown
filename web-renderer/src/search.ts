@@ -99,16 +99,18 @@ export class SearchEngine {
      */
     public clear(): void {
         document.querySelectorAll('.math-search-highlight').forEach(element => element.classList.remove('math-search-highlight', this.activeHighlightClassName));
-        // Remove all highlight elements
+        // Remove all highlight elements and normalize each parent once
         const highlights = document.querySelectorAll(`.${this.highlightClassName}`);
+        const dirtyParents = new Set<Node>();
         highlights.forEach(highlight => {
             const parent = highlight.parentNode;
             if (parent) {
                 const textNode = document.createTextNode(highlight.textContent || '');
                 parent.replaceChild(textNode, highlight);
-                parent.normalize(); // Merge adjacent text nodes
+                dirtyParents.add(parent);
             }
         });
+        dirtyParents.forEach(parent => parent.normalize());
 
         this.matches = [];
         this.currentIndex = -1;

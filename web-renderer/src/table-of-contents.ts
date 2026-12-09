@@ -2,39 +2,7 @@ import { readingRect } from './reading-geometry';
 import { jumpToReadingTarget } from './reading-state';
 import type { HeadingNode } from './outline';
 import { readingLabels, updateReadingControlsLayout, captureReadingAnchor, restoreReadingAnchor, ReadingAnchor } from './reading-controls';
-
-function compressMultipleHyphens(text: string): string {
-    return text.replace(/-+/g, '-');
-}
-
-function unifyUnderscoreAndHyphen(text: string): string {
-    return text.replace(/[_-]/g, '~');
-}
-
-function findElementByAnchor(anchorId: string): HTMLElement | null {
-    const allElementsWithId = document.querySelectorAll('[id]');
-    
-    const exactMatch = document.getElementById(anchorId);
-    if (exactMatch) return exactMatch;
-    
-    const level2NormalizedTarget = compressMultipleHyphens(anchorId);
-    for (const element of allElementsWithId) {
-        const elementId = element.getAttribute('id');
-        if (elementId && compressMultipleHyphens(elementId) === level2NormalizedTarget) {
-            return element as HTMLElement;
-        }
-    }
-    
-    const level3NormalizedTarget = unifyUnderscoreAndHyphen(compressMultipleHyphens(anchorId));
-    for (const element of allElementsWithId) {
-        const elementId = element.getAttribute('id');
-        if (elementId && unifyUnderscoreAndHyphen(compressMultipleHyphens(elementId)) === level3NormalizedTarget) {
-            return element as HTMLElement;
-        }
-    }
-    
-    return null;
-}
+import { findElementByAnchor } from './anchor-navigation';
 
 export class TableOfContents {
     private container: HTMLElement;
