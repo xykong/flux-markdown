@@ -37,4 +37,4 @@
 - [x] 7.3 Archive completed/withdrawn OpenSpec changes and synchronize `README*.md`, `AGENTS.md`, `openspec/project.md`, `docs/dev/*`, `docs/user/HELP.md`, and `CHANGELOG.md`
 
 ## 8. Independent End-to-End Verification
-- [ ] 8.1 Verify Jest, strict `tsc`, real WebKit integration, `MarkdownTests`, real CLI multi-page PDF export, entitlements, asset closure, MacPorts export, script tests, and `openspec validate --strict`
+- [x] 8.1 Verify Jest, strict `tsc`, real WebKit integration, `MarkdownTests`, real CLI multi-page PDF export, entitlements, asset closure, MacPorts export, script tests, and `openspec validate --strict`

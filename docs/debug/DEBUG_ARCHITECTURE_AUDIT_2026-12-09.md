@@ -1,36 +1,85 @@
 # Architecture, Performance & Reliability Audit Remediation (2026-12-09)
 
-Baseline commit: `9d1e903` (`v1.64.942` + boldsymbol math fix).
+Baseline commit: `9d1e903` (`v1.64.942` + boldsymbol math fix).  
+Remediation head: `0e222e2` (8 focused commits on `master`).
 
-## 1. Initial Quantitative Baselines (Before)
+## 1. Quantitative Comparison (Before vs. After)
 
-| Metric | Before (`9d1e903`) | Target / Notes |
-|---|---:|---|
-| `web-renderer/dist` total | 173 files / 49,328,568 B (**47.04 MiB**) | Reduce redundant fonts & strip unused Typst WASM from QuickLook `.appex` |
-| Eager startup payload (`dist/index.html`) | 1,505,591 B (**1,470.3 KiB**) | Remove accidental `mermaid` (`816.5 KiB`) modulepreload & eager `katex.min.css` (`24.2 KiB`) |
-| `MarkdownPreview.appex` `WebRenderer` copy | Full 47.04 MiB copy (29.76 MiB unused Typst WASM/OTF) | Strip unused Typst WASM/OTF in QuickLook `.appex` (~30 MiB saved) |
-| Jest suite (`web-renderer`) | 80 suites / 785 tests passed | Maintain 100% pass + add failing-first regression tests |
-| TypeScript strictness (`tsconfig.json`) | `noImplicitAny: true` only; 10 `@ts-ignore` | Enable `strict: true` + `skipLibCheck: true`, zero `@ts-ignore` |
-| `appcast.xml` | 184,330 B / 81 items | Retain latest 15 versions (~80%+ reduction, preserve multi-version release notes) |
-| `git archive HEAD` (MacPorts source proxy) | 13,910,499 B (**13.27 MiB**) | Add `.gitattributes` `export-ignore` & untrack `output/` |
-| `openspec` governance | 30 active changes / 5 specs | Archive completed/withdrawn changes, consolidate `openspec/specs/` |
+| Metric | Before (`9d1e903`) | After (`0e222e2`) | Delta |
+|---|---:|---:|---:|
+| Eager startup payload (`dist/index.html`) | 1,505,591 B (**1,470.3 KiB**) | 676,419 B (**660.6 KiB**) | **-55.1%** (zero eager `mermaid` / `katex.min.css`) |
+| `web-renderer/dist` total | 173 files / 49,328,568 B (**47.04 MiB**) | 150 files / 48,514,371 B (**46.27 MiB**) | **-23 files** (0 legacy `.ttf`/`.woff` fonts) |
+| Release `MarkdownPreview.appex` total | **53 MiB** (47 MiB `dist/`) | **23 MiB** (17 MiB `dist/`) | **-56.6% (-30 MiB)** (0 host-only Typst WASM/OTF) |
+| Release `FluxMarkdown.app` total | **112 MiB** | **83 MiB** | **-25.9% (-29 MiB)** (retains all 4 host Typst WASM/OTF) |
+| `appcast.xml` | 184,330 B / 81 items | 32,543 B / 15 items | **-82.3%** (`1.64.942`..`1.44.761`) |
+| `git archive HEAD \| gzip -9` (MacPorts proxy) | 13,910,499 B (**13.27 MiB**) | 2,821,398 B (**2.69 MiB**) | **-79.7%** |
+| TypeScript strictness (`web-renderer`) | `noImplicitAny` only; 10 `@ts-ignore` | `strict: true` + `skipLibCheck: true`; **0** `@ts-ignore` (`src/` + `test/`) | Strict TS clean (`tsc --noEmit`: 0 errors) |
+| `web-renderer/src/index.ts` size | 1,939 LOC | 1,185 LOC (8 extracted modules) | **-38.9%** |
+| Jest suite (`web-renderer`) | 80 suites / 785 tests | **82 suites / 794 tests** | +9 regression tests, 100% pass |
+| Real WebKit integration (`test-renderer-webkit.sh`) | 63 cases | **65 / 65 cases** | +2 real WebKit regressions (QuickLook Typst, Mermaid `$$` + RTL export) |
+| Native XCTest (`MarkdownTests`) | 513 tests | **534 tests** (4 skipped, 0 failures) | +21 native regressions (incl. weak-ref leaks, real multi-page PDF) |
+| OpenSpec governance | 30 active changes / 5 specs | **9 active changes / 25 specs** (35 archived) | **34 / 34** `openspec validate --all --strict` |
 
 ## 2. Explicit Scope Decisions & Non-Regression Guardrails
 
-- **Vega / Vega-Lite remote sample data**: Preserve external `https:` dataset loading (e.g., Vega sample URLs) and disclose honestly in `docs/PRIVACY.md`.
-- **Relative `../` local images**: Preserve explicit-reference parent-directory image resolution with symlink-escape rejection (per `DEBUG_HTML_PARENT_IMAGE_PATHS.md`), while fixing the broken unescape regex (`#"\\([() ])"#`) and removing dead `LocalSchemeHandler.isContained`.
-- **PDF export**: Retain `NSPrintOperation` multi-page A4 `@media print` pagination (do NOT regress to single-page `WKWebView.createPDF`), executing `NSPrintOperation` safely on the main thread.
-- **KaTeX & Mermaid math labels**: Remove dead `@iktakahiro/markdown-it-katex`, migrate QuickLook Typst transpilation to MathJax 4, lazy-load `.woff2`-only KaTeX CSS only when KaTeX is invoked, and keep `katex` available for Mermaid's internal math label support.
-- **XPC `auditToken` verification**: Upgrade `SearchLauncher` from `kSecGuestAttributePid` to `kSecGuestAttributeAudit` while remaining compatible with both Developer ID signed builds and ad-hoc (`-`) local/CI builds.
-- **macOS 11 minimum deployment target**: Preserved in `project.yml` (`macOS: "11.0"`); local Xcode 27 diagnostics use explicit temporary `MACOSX_DEPLOYMENT_TARGET=12.0` override without modifying product configuration.
+- **Vega / Vega-Lite remote sample data**: Preserved external `https:` dataset loading (e.g., Vega sample URLs) and disclosed honestly in [`docs/PRIVACY.md`](../PRIVACY.md).
+- **Relative `../` local images**: Preserved explicit-reference parent-directory image resolution with symlink-escape rejection (per `DEBUG_HTML_PARENT_IMAGE_PATHS.md`), fixed the broken unescape regex (`#"\\([() ])"#`), and removed dead `LocalSchemeHandler.isContained`.
+- **PDF export**: Retained `NSPrintOperation` multi-page A4 `@media print` pagination (did NOT regress to single-page `WKWebView.createPDF`), executed safely on the main queue via `NSPrintOperation.runModal(for:delegate:didRun:contextInfo:)` in shared `WebRendererHost.exportPDF`.
+- **KaTeX & Mermaid math labels**: Removed dead `@iktakahiro/markdown-it-katex`, routed QuickLook Typst transpilation through MathJax 4, lazy-loaded `.woff2`-only KaTeX CSS only when Mermaid renders `$$`, and kept `katex` available for Mermaid's internal math label support.
+- **XPC `auditToken` verification**: Upgraded `SearchLauncher` from `kSecGuestAttributePid` to `kSecGuestAttributeAudit` + optional Team ID match while staying compatible with both Developer ID signed builds and ad-hoc (`-`) local/CI builds.
+- **macOS 11 minimum deployment target**: Preserved in `project.yml` (`macOS: "11.0"`). Local verification on Xcode 27.2 used explicit temporary `MACOSX_DEPLOYMENT_TARGET=12.0` / `LOCAL_DEPLOYMENT_TARGET=12.0` command-line overrides without modifying `project.yml`.
 
-## 3. Workstream Progress & Independent Verification Evidence
+## 3. Completed Workstreams & Commit History
 
-- [ ] Epic 1: Baselines, Privacy disclosure & OpenSpec proposal (`optimize-architecture-and-reliability`)
-- [ ] Epic 2: Web renderer bundle chunking, lazy Mermaid, MathJax QuickLook Typst & lazy `.woff2`-only KaTeX CSS
-- [ ] Epic 3: Web renderer bug fixes, `strict: true` TS, centralized i18n, Safari 14 CSS & `index.ts` modularization
-- [ ] Epic 4: Native P0/P1 fixes (main-thread PDF export, off-main-thread telemetry, pre-read size guard, Follow incremental scanner, image regex, XPC `auditToken`, `%{private}@` logging, ErrorFeedback coverage)
-- [ ] Epic 5: Shared `WebRendererHost`, cross-host parity (`.mmd`, render settings, dark Source View), leak/crash fixes, Settings/i18n parity & Swift modularization
-- [ ] Epic 6: QuickLook `.appex` Typst asset stripping, `Info.plist`/`Makefile`/`Package.swift` fixes, `appcast.xml` retention, `.gitattributes` & repo hygiene
-- [ ] Epic 7: CI expansion, `benchmark/` modernization & fresh run, OpenSpec archival & documentation sync
-- [ ] Epic 8: Final independent end-to-end verification (Jest, real WebKit, XCTest, real CLI PDF, entitlements, asset closure, script suites, `openspec validate --strict`)
+- [x] **Epic 1** (`7d15251`): Quantitative BEFORE baselines, honest Vega/external image disclosure in `docs/PRIVACY.md`, and OpenSpec proposal (`openspec/changes/optimize-architecture-and-reliability/`).
+- [x] **Epic 2** (`17aaa75`): Fixed `vite.config.ts` `manualChunks` to stop eager `mermaid` preload, stripped legacy `.ttf`/`.woff` KaTeX fonts, lazy-loaded `.woff2`-only KaTeX CSS, migrated QuickLook Typst to MathJax 4, and decoupled `vega-lite` from pure `vega`.
+- [x] **Epic 3** (`0518a5f`): Fixed Follow-file Mermaid controls, Source View diff pulse, RTL/theme/O(R) HTML export, Typst escaping, stale `#flux-math-styles`, sticky `currentContext`, Safari 14 `:has()` CSS, Spanish/zh-Hans i18n, hot-path progressive commit perf, enabled `strict: true` TS, and extracted 8 modules from `index.ts`.
+- [x] **Epic 4** (`f4d0c35`): Added `WebRendererHost`, `PrivateFileWriter.writeAtomic` (`O_NOFOLLOW`, `0o600`/`0o700`), incremental `PreviewFileReader.readTail(..., previous:)`, `TelemetryRedirectBlocker` + stat-fingerprinted `UsageTelemetry`, `SharedPreferenceStore` nanosecond `stat()` cache, `SearchLauncher` `auditToken` + Team ID check, `MarkdownDocument` pre-read size guard, `MarkdownImageDataCollector` escape regex, `LocalSchemeHandler` lock & `%{private}@` logs, and `ErrorFeedback` routing for `WelcomeView`/`AppDelegate`.
+- [x] **Epic 5** (`3d07af2`): Unified `PreviewViewController` on `WebRendererHost`, fixed `WindowAccessor` & `PreviewViewController` leaks/races/IUO crash, fixed per-window `viewMode` & duplicate toolbar toasts, fixed `SettingsView` Spanish/SF Symbol/accessibility/relaunch, fixed `AppUpdaterController` KVO & `LocalizationManager` thread safety, synced all 12 `Localizable.strings`, and modularized oversized Swift files.
+- [x] **Epic 6** (`6487d36`): Stripped host-only Typst WASM/OTF from `MarkdownPreview.appex` (-30 MiB), fixed `Info.plist`/`Makefile`, deleted broken `Package.swift`, pruned `appcast.xml` to 15 items with `--max-items`, guarded `generate-appcast.sh`, fixed `update-homebrew-cask.sh` `--cask`, added `.gitattributes` `export-ignore`, and untracked `output/`.
+- [x] **Epic 7** (`1cab34b`): Expanded `.github/workflows/ci.yml` with all 9 previously unexecuted fast test scripts + `asset-closure.py`, fixed `label-merged-pr.yml` (`pending-release`) and `classify-issues.yml` (externalized Azure endpoint), modernized `benchmark/` and captured fresh Layer 2 WKWebView benchmarks, archived 22 completed/withdrawn OpenSpec changes, and synchronized all project/user docs and `CHANGELOG.md`.
+- [x] **Epic 8** (`0e222e2` + this record): Independent end-to-end verification caught and fixed the `WKPrintingView` synchronous `NSPrintOperation.run()` main-thread spin bug (switched to shared `WebRendererHost.exportPDF` using `runModal(for:delegate:didRun:contextInfo:)` + non-empty file verification + real `PDFKit` regression test) and removed the last stale `// @ts-ignore` in `web-renderer/test/outline.test.ts`.
+
+## 4. Real Defects Caught by Independent Verification (That Unit Tests Alone Missed)
+
+1. **`WKPrintingView` main-thread `NSPrintOperation.run()` infinite spin (7.7 GB RAM)**: Calling synchronous `printOperation.run()` on the main thread compiled and passed unit tests, but the independent real Release CLI `--export-pdf` run hung and ballooned to 7.7 GB RAM (confirmed via `/usr/bin/sample`). Switching to `NSPrintOperation.runModal(for:delegate:didRun:contextInfo:)` reduced export time to < 2s (18 A4 pages, 69 KB, 16,995 vector chars) while also catching `NSPrintOperation`'s quirk of reporting `success=true` on unwritable target directories.
+2. **XcodeGen folder copy path (`dist/assets` vs `WebRenderer/assets`)**: Checking the actual built Release `.appex` revealed XcodeGen copies `path: web-renderer/dist, name: WebRenderer, type: folder` to `Contents/Resources/dist/`, not `WebRenderer/`. Adding a fail-loud guard in `project.yml` confirmed the real 30 MiB `.appex` reduction.
+3. **Real WebKit `Progressive commit` & `compact feedback hover collision`**: Real WebKit probes caught both a 201ms (>200ms) progressive commit regression (fixed by offset=0 short-circuit + deferred `buildHeadingTree`) and a sticky `currentContext = 'finder'` leak across renders.
+4. **Objective-C `NSDocumentController` singleton substitution**: Full-suite ordering exposed `-[NSDocumentController init]` returning `.shared` after `FeedbackFollowUpTests`; decoupled cleanly via `DocumentOpening` in `Sources/Shared/ReadingJourney.swift`.
+5. **MacPorts `git archive` + `xcodegen` coupling**: Testing `xcodegen generate` on a real `git archive HEAD` extract proved `Tests/MarkdownTests/` and `benchmark/swift-bench/` must remain in the source archive while docs/artwork/fixtures are excluded via `.gitattributes`.
+6. **Stale `// @ts-ignore` in `web-renderer/test/outline.test.ts`**: An independent regex scan across `src/` and `test/` caught 1 remaining directive in tests; removing it verified zero `@ts-ignore` across the entire TypeScript codebase.
+
+## 5. Independent End-to-End Verification Log (2026-12-09)
+
+All checks executed on final code (`0e222e2`):
+
+- **TypeScript strict typecheck + Jest + Vite build + asset closure**:
+  - `cd web-renderer && npm run typecheck && npm test -- --runInBand && npm run build && cd .. && python3 scripts/issue64/asset-closure.py`
+  - Result: `tsc --noEmit` 0 errors, `82/82` suites (`794/794` tests), `0` `@ts-ignore`, `143` manifest entries verified, `0` legacy `.ttf`/`.woff` fonts.
+- **Real WebKit integration**:
+  - `FLUX_TEST_WINDOW_POLICY=ci-foreground ./scripts/test-renderer-webkit.sh`
+  - Result: **PASS all 65 real WebKit cases** (including QuickLook Typst path, Mermaid `$$` lazy KaTeX + RTL HTML export, TSV 20,000 cells in 170ms, Follow 2 MiB streaming, zoom geometry).
+- **Native XCTest suite**:
+  - `xcodebuild test -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Debug MACOSX_DEPLOYMENT_TARGET=12.0 -skip-testing:MarkdownTests/RenderBenchmarkTests`
+  - Result: **534 executed, 4 skipped, 0 failures** (`** TEST SUCCEEDED **`), including `testWebRendererHostExportPDFProducesMultiPagePDFAndDetectsUnwritablePath` (0.85s) and weak-ref deallocation tests for `WindowAccessor` & `PreviewViewController`.
+- **Real Release build, bundle inspection, signing & entitlements**:
+  - `LOCAL_DEPLOYMENT_TARGET=12.0 make app CONFIGURATION=Release`
+  - `du -sh`: `FluxMarkdown.app` `83M` (`dist/` `47M`, 4 host Typst WASM/OTF retained), `MarkdownPreview.appex` `23M` (`dist/` `17M`, 0 host-only Typst assets).
+  - `codesign --verify --strict --deep "$APP_PATH"`: valid on disk, satisfies Designated Requirement.
+  - `./scripts/verify-release-entitlements.sh "$APP_PATH"`: PASSED (sandbox & restricted entitlements preserved).
+- **Independent real CLI multi-page PDF export (`PDFKit`)**:
+  - `"$APP_PATH/Contents/MacOS/FluxMarkdown" --export-pdf "$TMP/input.md" "$TMP/output.pdf"` (LaTeX `$\boldsymbol{\alpha}$`, display integral, Mermaid flowchart, 69 sections)
+  - Result: exit `0`, `69K`, **18 A4 pages** (`594x842`), `16,995` extracted vector text characters, title + Section 69 + Mermaid SVG text verified via `PDFKit.PDFDocument`.
+- **All CI / standalone script suites, lint, MacPorts dry-run & OpenSpec**:
+  - `bash scripts/check-links.sh`: OK
+  - `node --test scripts/tests/*.test.cjs`: 15/15 passed
+  - `node go/check.cjs`: PASS
+  - Python test suites (`appcast-generation`, `release-publication`, `macports-export`, `quicklook-session`, `update-diagnostics`, `test-vendor-installer`): 39/39 passed
+  - Bash test suites (`test-install-signing.sh`, `test-feedback-follow-up.sh`, `test-recent-document-history.sh`): all passed
+  - `plutil -lint` on 2 `Info.plist` + 12 `Localizable.strings`: 14/14 OK
+  - `git archive HEAD` + `mkdir -p web-renderer/dist` + `xcodegen generate`: OK
+  - `openspec validate --all --strict --no-interactive`: **34 passed, 0 failed**
+- **Fresh Layer 2 WKWebView benchmarks (`benchmark/results/swift-bench-latest.json`)**:
+  - Warm `T2` medians: `01-tiny.md` `2ms`, `02-small-gfm.md` `4ms`, `03-medium-code.md` `25ms`, `06-katex.md` `62ms`, `07-mixed.md` `102ms`, `08-typst-math.md` `25ms`, `09-table.tsv` `1ms`.
+- **Environment caveat (documented honestly)**:
+  - Verified on macOS arm64 with Xcode 27.2 (`MACOSX_DEPLOYMENT_TARGET=12.0` override); `project.yml` remains untouched at `deploymentTarget.macOS: "11.0"` for Xcode 16.4 universal release builds, and Intel (`x86_64`) runtime verification remains to be executed on the Intel device per the repository architecture verification policy.
