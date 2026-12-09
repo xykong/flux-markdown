@@ -10,7 +10,6 @@ docs/design/ export-ignore
 docs/history/ export-ignore
 docs/release/ export-ignore
 assets/dmg/ export-ignore
-openspec/ export-ignore
 web-renderer/test/ export-ignore
 scripts/research/ export-ignore
 Tests/fixtures/ export-ignore
