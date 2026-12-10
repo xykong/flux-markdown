@@ -385,6 +385,10 @@
 "General" = "Allgemein";
 "Reopen previous documents on launch" = "Vorherige Dokumente beim Start erneut öffnen";
 "Turn this off to start without reopening documents, including after an update. Recent files and reading positions are kept." = "Wenn diese Option aus ist, werden beim Start keine Dokumente erneut geöffnet, auch nicht nach einem Update. Zuletzt verwendete Dateien und Lesepositionen bleiben erhalten.";
+"Switch tabs in recently used order with Control-Tab" = "Tabs mit Control-Tab in zuletzt verwendeter Reihenfolge wechseln";
+"Hold Control and press Tab or Shift-Tab to move through tabs by recency. Show Previous/Next Tab continues to follow tab bar order." = "Control gedrückt halten und Tab oder Umschalt-Tab drücken, um nach letzter Nutzung zu wechseln. „Vorherigen/Nächsten Tab anzeigen“ folgt weiterhin der Tab-Leiste.";
+"Show Next Recent Tab" = "Nächsten zuletzt verwendeten Tab anzeigen";
+"Show Previous Recent Tab" = "Vorherigen zuletzt verwendeten Tab anzeigen";
 
 /* Update recovery panel */
 "Installation and Feedback Options" = "Installation und Feedback-Optionen";

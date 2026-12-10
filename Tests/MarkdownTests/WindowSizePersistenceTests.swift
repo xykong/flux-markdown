@@ -615,4 +615,45 @@ extension WindowSizePersistenceTests {
             currentFrame: CGRect(x: 200, y: 100, width: 900, height: 700), frameBeforeMove: before,
             previousScreenID: 1, currentScreenID: 2, isLiveResize: false, isFullScreen: true))
     }
+
+    func testMultiTabGroupDetectionAndDelayedFrameReapplyCancellation() {
+        XCTAssertFalse(WindowAccessor.isInMultiTabGroup(tabbedWindowCount: 0))
+        XCTAssertFalse(WindowAccessor.isInMultiTabGroup(tabbedWindowCount: 1))
+        XCTAssertTrue(WindowAccessor.isInMultiTabGroup(tabbedWindowCount: 2))
+        XCTAssertTrue(WindowAccessor.isInMultiTabGroup(tabbedWindowCount: 5))
+
+        let visibleFrame = CGRect(x: 0, y: 0, width: 1_512, height: 949)
+        let restoredFrame = CGRect(x: 256, y: 120, width: 1_000, height: 720)
+        let userTabGroupFrame = CGRect(x: 120, y: 80, width: 1_240, height: 820)
+        let window = NSWindow(
+            contentRect: CGRect(x: 300, y: 180, width: 900, height: 600),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        var joinedMultiTabGroup = false
+
+        WindowAccessor.applyFrameApplications(
+            to: window,
+            targetFrame: restoredFrame,
+            visibleFrames: [visibleFrame],
+            fullScreenContextProvider: { _ in false },
+            multiTabContextProvider: { _ in joinedMultiTabGroup }
+        )
+        XCTAssertEqual(window.frame, restoredFrame)
+
+        joinedMultiTabGroup = true
+        window.setFrame(userTabGroupFrame, display: false)
+
+        let settled = expectation(description: "Delayed startup frame reapplies respect multi-tab group")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.95) {
+            XCTAssertEqual(
+                window.frame,
+                userTabGroupFrame,
+                "A delayed frame restore must not yank an existing multi-tab window back to an older frame"
+            )
+            settled.fulfill()
+        }
+        wait(for: [settled], timeout: 1.5)
+    }
 }

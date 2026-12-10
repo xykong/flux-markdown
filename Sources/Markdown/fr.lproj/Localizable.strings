@@ -385,6 +385,10 @@
 "General" = "Général";
 "Reopen previous documents on launch" = "Rouvrir les documents précédents au lancement";
 "Turn this off to start without reopening documents, including after an update. Recent files and reading positions are kept." = "Désactivez cette option pour ne pas rouvrir de documents au lancement, même après une mise à jour. Les fichiers récents et les positions de lecture sont conservés.";
+"Switch tabs in recently used order with Control-Tab" = "Changer d’onglet par ordre d’utilisation récente avec Contrôle-Tab";
+"Hold Control and press Tab or Shift-Tab to move through tabs by recency. Show Previous/Next Tab continues to follow tab bar order." = "Maintenez Contrôle et appuyez sur Tab ou Maj-Tab pour parcourir les onglets les plus récemment consultés. Afficher l’onglet précédent/suivant conserve l’ordre de la barre d’onglets.";
+"Show Next Recent Tab" = "Afficher l’onglet récent suivant";
+"Show Previous Recent Tab" = "Afficher l’onglet récent précédent";
 
 /* Update recovery panel */
 "Installation and Feedback Options" = "Installation et options de signalement";

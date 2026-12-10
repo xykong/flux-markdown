@@ -138,4 +138,21 @@ extension NativeMagnificationTests {
         XCTAssertEqual(view.readingZoom,1)
         XCTAssertEqual(view.scripts.count,2)
     }
+
+    func testZoomKeyEquivalentClassificationEnforcesExclusiveModifiersAndCapsLock() {
+        XCTAssertEqual(NativeMagnifyingWebView.zoomKeyAction(for: [.command], charactersIgnoringModifiers: "="), .zoomIn)
+        XCTAssertEqual(NativeMagnifyingWebView.zoomKeyAction(for: [.command, .shift], charactersIgnoringModifiers: "+"), .zoomIn)
+        XCTAssertEqual(NativeMagnifyingWebView.zoomKeyAction(for: [.command, .capsLock], charactersIgnoringModifiers: "-"), .zoomOut)
+        XCTAssertEqual(NativeMagnifyingWebView.zoomKeyAction(for: [.command, .capsLock], charactersIgnoringModifiers: "0"), .reset)
+        XCTAssertEqual(NativeMagnifyingWebView.zoomKeyAction(for: [.control], charactersIgnoringModifiers: "="), .zoomIn)
+        XCTAssertEqual(NativeMagnifyingWebView.zoomKeyAction(for: [.control], charactersIgnoringModifiers: "0"), .reset)
+
+        // Must reject simultaneous Cmd+Ctrl, Option combos, Shift+0, and unrelated keys
+        XCTAssertNil(NativeMagnifyingWebView.zoomKeyAction(for: [.command, .control], charactersIgnoringModifiers: "="))
+        XCTAssertNil(NativeMagnifyingWebView.zoomKeyAction(for: [.command, .option], charactersIgnoringModifiers: "="))
+        XCTAssertNil(NativeMagnifyingWebView.zoomKeyAction(for: [.command, .shift], charactersIgnoringModifiers: "0"))
+        XCTAssertNil(NativeMagnifyingWebView.zoomKeyAction(for: [.control, .shift], charactersIgnoringModifiers: "0"))
+        XCTAssertNil(NativeMagnifyingWebView.zoomKeyAction(for: [], charactersIgnoringModifiers: "="))
+        XCTAssertNil(NativeMagnifyingWebView.zoomKeyAction(for: [.control], charactersIgnoringModifiers: "\t"))
+    }
 }

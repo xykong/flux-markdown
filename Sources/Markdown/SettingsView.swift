@@ -155,15 +155,33 @@ struct SettingsView: View {
 private struct GeneralSettingsView: View {
     @AppStorage(LaunchDocumentRestoration.preferenceKey)
     private var reopensDocuments = LaunchDocumentRestoration.defaultEnabled
+    @AppStorage(TabMRUSwitching.preferenceKey)
+    private var switchTabsInRecentlyUsedOrder = TabMRUSwitching.defaultEnabled
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Toggle(NSLocalizedString("Reopen previous documents on launch", comment: "Document restoration toggle"),
-                   isOn: $reopensDocuments)
-            Text(NSLocalizedString("Turn this off to start without reopening documents, including after an update. Recent files and reading positions are kept.",
-                                     comment: "Document restoration setting description"))
-                .font(.caption)
-                .foregroundColor(.secondary)
+        VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle(NSLocalizedString("Reopen previous documents on launch", comment: "Document restoration toggle"),
+                       isOn: $reopensDocuments)
+                Text(NSLocalizedString("Turn this off to start without reopening documents, including after an update. Recent files and reading positions are kept.",
+                                         comment: "Document restoration setting description"))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle(NSLocalizedString("Switch tabs in recently used order with Control-Tab", comment: "Tab MRU switching toggle"),
+                       isOn: $switchTabsInRecentlyUsedOrder)
+                Text(NSLocalizedString("Hold Control and press Tab or Shift-Tab to move through tabs by recency. Show Previous/Next Tab continues to follow tab bar order.",
+                                         comment: "Tab MRU switching setting description"))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            .onChange(of: switchTabsInRecentlyUsedOrder) { _ in
+                NotificationCenter.default.post(name: TabMRUSwitching.preferenceChangedNotification, object: nil)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

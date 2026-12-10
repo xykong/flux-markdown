@@ -1,4 +1,7 @@
 ## [Unreleased]
+### Added
+- **Most-recently-used tab switching**: Press **Control-Tab** / **Control-Shift-Tab** to cycle through tabs in a window by most recently viewed order—keep holding Control to step forward or back through your history, release Control to commit, or press **Escape** to return to the starting tab. Positional **Show Previous/Next Tab** stays independent (defaulting to **⇧⌘[ / ⇧⌘]** while preserving any custom macOS App Shortcuts), and the behavior can be toggled in **Settings → General**. Thanks to [@maprihoda](https://github.com/maprihoda) for requesting this in [#83](https://github.com/xykong/flux-markdown/issues/83).
+
 ### Changed
 - **Faster startup and smaller app bundle**: Reduced the renderer's eager startup JS+CSS payload by 55% (`1,470 KiB` → `656 KiB`) by making Mermaid and its `.woff2`-only KaTeX CSS strictly lazy-loaded, migrating Quick Look Typst transpilation to MathJax 4 SVG, and stripping ~30 MiB of host-only Typst WASM/OTF assets from `MarkdownPreview.appex` (shrinking `FluxMarkdown.app` from `112 MiB` to `83 MiB`).
 - **Modular TypeScript & Swift architecture**: Enabled strict TypeScript (`"strict": true`) with zero `@ts-ignore`, decomposed `web-renderer/src/index.ts`, `PreviewViewController.swift`, and `ErrorFeedback.swift`, and unified cross-host WebView setup/preferences/navigation in `WebRendererHost`.
@@ -9,6 +12,7 @@
 - **Stability, security & I/O**: Fixed `NSPrintOperation` main-thread execution during PDF export, upgraded XPC peer authentication to `kSecGuestAttributeAudit` + Team ID, blocked HTTP redirects on usage telemetry, switched private local state files to atomic `0o600` writes, eliminated `PreviewViewController` and `WindowAccessor` retain cycles, fixed escaped image-path regex, added `O(delta)` incremental tail scanning for Quick Look Follow Changes, and routed Welcome/URL/Help failures through `ErrorFeedback`.
 - **Renderer correctness & Safari 14 compatibility**: Preserved Mermaid zoom controls on Follow incremental append, fixed Source View diff highlighting, preserved RTL/theme attributes in HTML export, fixed `currentContext` reset across reused WebViews, and replaced `:has()` in Source View CSS for Safari 14 / macOS 11 compatibility.
 - **Bold symbols in LaTeX math**: Render `\boldsymbol{…}` in inline and display formulas, including bold Greek letters under accents, in the app and Finder Quick Look.
+- **Shortcut modifier hygiene & multi-tab window sizing**: Enforced exact modifier matching across renderer keyboard handlers (`reading-state`, `diagram-focus`, `follow-file`, `selection-copy`, zoom/find) and native zoom/Quick Look handlers (ignoring Caps Lock and preventing `Cmd+Option+C`, `Cmd+Shift+[`, or `Ctrl+Tab` cross-fire), and skipped startup frame restoration when opening a document into an existing multi-tab window group.
 
 ## [1.64.942] - 2026-12-04
 ### Added

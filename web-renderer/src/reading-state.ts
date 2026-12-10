@@ -2,6 +2,7 @@ import { readingRect } from './reading-geometry';
 import { setReadingZoom } from './reading-zoom';
 import { feedbackGeneration } from './error-feedback';
 import { workflowButton, workflowLabels } from './reading-workflow-ui';
+import { isCommandOnly } from './keyboard-shortcuts';
 
 export interface ReadingState { id: string; hash: string; index: number; top: number; scrollY: number; zoom: number }
 let documentId='';
@@ -131,7 +132,7 @@ function installNavigation(): void {
     if(!nativeHistory)updateNavigation();post('availability');
 }
 document.addEventListener('keydown',event=>{
-    if(document.documentElement.dataset.context==='app' && event.metaKey && !event.altKey && ['[',']'].includes(event.key)){
+    if(document.documentElement.dataset.context==='app' && isCommandOnly(event) && ['[',']'].includes(event.key)){
         event.preventDefault();navigateReadingHistory(event.key==='['?-1:1);
     }
 });

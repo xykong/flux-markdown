@@ -385,6 +385,10 @@
 "General" = "General";
 "Reopen previous documents on launch" = "Volver a abrir los documentos anteriores al iniciar";
 "Turn this off to start without reopening documents, including after an update. Recent files and reading positions are kept." = "Desactiva esta opción para que no se vuelvan a abrir documentos al iniciar, incluso después de una actualización. Se conservan los archivos recientes y las posiciones de lectura.";
+"Switch tabs in recently used order with Control-Tab" = "Cambiar de pestaña en orden de uso reciente con Control-Tab";
+"Hold Control and press Tab or Shift-Tab to move through tabs by recency. Show Previous/Next Tab continues to follow tab bar order." = "Mantén pulsado Control y pulsa Tab o Mayús-Tab para recorrer las pestañas por uso reciente. Mostrar pestaña anterior/siguiente mantiene el orden de la barra de pestañas.";
+"Show Next Recent Tab" = "Mostrar siguiente pestaña reciente";
+"Show Previous Recent Tab" = "Mostrar pestaña reciente anterior";
 
 /* Update recovery panel */
 "Installation and Feedback Options" = "Instalación y opciones de comentarios";

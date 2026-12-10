@@ -1369,7 +1369,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             requestSearch()
             return nil
         }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags
+            .intersection(.deviceIndependentFlagsMask)
+            .subtracting([.capsLock, .numericPad, .function])
         
         if flags == .command {
             switch event.charactersIgnoringModifiers {
@@ -1394,6 +1396,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }
         } else if flags == [.command, .shift] {
             switch event.charactersIgnoringModifiers {
+            case "+", "=":
+                os_log("🔵 Zoom In triggered", log: logger, type: .default)
+                zoomIn()
+                return nil
+            case "-", "_":
+                os_log("🔵 Zoom Out triggered", log: logger, type: .default)
+                zoomOut()
+                return nil
             case "M", "m":
                 os_log("🔵 Toggle View Mode triggered", log: logger, type: .default)
                 toggleViewMode()

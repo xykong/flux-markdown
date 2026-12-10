@@ -1,4 +1,5 @@
 /** Quick Look session-only follow state. No document contents enter diagnostics. */
+import { isCommandOrControlOnly, isUnmodifiedKey } from './keyboard-shortcuts';
 
 /**
  * What a followed render keeps so the next append parses only its tail.
@@ -85,8 +86,8 @@ export class FollowFile {
     private anchor?: {node: Element; line: string | null; tag: string; text: string; top: number; scroll: number};
     private pause = () => { if (this.active) { this.paused = true; this.captureAnchor(); } };
     private key = (event: KeyboardEvent) => {
-        if (['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' ','Tab'].includes(event.key) ||
-            ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f')) this.pause();
+        if (isUnmodifiedKey(event, ['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' ','Tab']) ||
+            (isCommandOrControlOnly(event) && event.key.toLowerCase() === 'f')) this.pause();
     };
     private pointer = (event: Event) => {
         const target = event.target;

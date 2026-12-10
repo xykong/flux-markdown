@@ -1,5 +1,6 @@
 import { selectedContent, CopyFormat } from './selection-content';
 import { cancelNativeCopy, nativeCopy, nextCopyID } from './block-copy';
+import { isAltOnly } from './keyboard-shortcuts';
 
 const labels: Record<string, string[]> = {
     en: ['Copy as Plain Text', 'Copy as Markdown', 'Copied', 'Copy was not confirmed. Press Command-C to copy the selected text.', 'Retry'],
@@ -222,7 +223,7 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
             const next = key.key === 'Home' ? 0 : key.key === 'End' ? buttons.length - 1 : (current + (key.key === 'ArrowLeft' ? buttons.length - 1 : 1)) % buttons.length;
             buttons[next]?.focus(); key.preventDefault();
         }
-        if (key.altKey && key.key.toLowerCase() === 'c' && snapshot && !editable(document.activeElement)) {
+        if (isAltOnly(key) && key.key.toLowerCase() === 'c' && snapshot && !editable(document.activeElement)) {
             tools.hidden = false; position(); tools.querySelector('button')?.focus(); key.preventDefault();
         }
     });

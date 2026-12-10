@@ -1,6 +1,7 @@
 import { diagramForHost } from './diagram-zoom-controls';
 import { workflowButton, workflowLabels } from './reading-workflow-ui';
 import { captureReadingState, restoreReadingState, saveReadingState } from './reading-state';
+import { isPlainTab } from './keyboard-shortcuts';
 let closeCurrent: (()=>void) | undefined;
 export function stepFocusedDiagram(delta: number | null): boolean {
     const host=document.querySelector('#diagram-focus .mermaid,#diagram-focus .svg-image-diagram');
@@ -40,7 +41,7 @@ export function openDiagramFocus(host: HTMLElement): boolean {
     const overflow=document.body.style.overflow;document.body.style.overflow='hidden';
     const key=(event:KeyboardEvent)=>{
         if(event.key==='Escape' && document.documentElement.dataset.context==='app'){event.preventDefault();event.stopImmediatePropagation();closeCurrent?.();}
-        if(event.key==='Tab'){
+        if(isPlainTab(event)){
             const buttons=Array.from(dialog.querySelectorAll<HTMLElement>('button,summary,[tabindex="0"]')).filter(el=>el.getClientRects().length>0);
             const first=buttons[0],last=buttons[buttons.length-1];
             if(event.shiftKey && document.activeElement===first){event.preventDefault();last?.focus();}

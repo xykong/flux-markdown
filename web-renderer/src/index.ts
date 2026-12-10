@@ -1,4 +1,5 @@
 import { FollowFile, type FollowSnapshot, blockElement, lastBlockLine, lineStart, queryRoots, uniqueHeadingSlug, waitForSafeCommit } from './follow-file';
+import { isCommandOrControlOnly } from './keyboard-shortcuts';
 import { installSelectionCopy } from './selection-copy';
 import { copySelectionWithFormat, type DefaultCopyFormat, rememberRenderedSource } from './selection-content';
 import { relativeImageSource } from './image-source';
@@ -1093,12 +1094,10 @@ function applyZoomLevel(level: number): void {
 }
 
 document.addEventListener('keydown', (e: KeyboardEvent) => {
-    if (e.metaKey || e.ctrlKey) {
-        if (e.key.toLowerCase() === 'f' && !e.shiftKey && !e.altKey) { e.preventDefault(); window.showSearch(); }
-        else if (e.key === '+' || e.key === '=') { e.preventDefault(); applyZoomLevel(currentZoomLevel + 0.1); }
-        else if (e.key === '-' || e.key === '_') { e.preventDefault(); applyZoomLevel(currentZoomLevel - 0.1); }
-        else if (e.key === '0') { e.preventDefault(); applyZoomLevel(1.0); }
-    }
+    if (isCommandOrControlOnly(e) && e.key.toLowerCase() === 'f') { e.preventDefault(); window.showSearch(); }
+    else if (isCommandOrControlOnly(e) && e.key === '0') { e.preventDefault(); applyZoomLevel(1.0); }
+    else if (isCommandOrControlOnly(e, { allowShift: true }) && (e.key === '+' || e.key === '=')) { e.preventDefault(); applyZoomLevel(currentZoomLevel + 0.1); }
+    else if (isCommandOrControlOnly(e, { allowShift: true }) && (e.key === '-' || e.key === '_')) { e.preventDefault(); applyZoomLevel(currentZoomLevel - 0.1); }
 });
 
 let currentDefaultCopyFormat: DefaultCopyFormat = 'rich-text';

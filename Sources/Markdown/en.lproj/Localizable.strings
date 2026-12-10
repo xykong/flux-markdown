@@ -385,6 +385,10 @@
 "General" = "General";
 "Reopen previous documents on launch" = "Reopen previous documents on launch";
 "Turn this off to start without reopening documents, including after an update. Recent files and reading positions are kept." = "Turn this off to start without reopening documents, including after an update. Recent files and reading positions are kept.";
+"Switch tabs in recently used order with Control-Tab" = "Switch tabs in recently used order with Control-Tab";
+"Hold Control and press Tab or Shift-Tab to move through tabs by recency. Show Previous/Next Tab continues to follow tab bar order." = "Hold Control and press Tab or Shift-Tab to move through tabs by recency. Show Previous/Next Tab continues to follow tab bar order.";
+"Show Next Recent Tab" = "Show Next Recent Tab";
+"Show Previous Recent Tab" = "Show Previous Recent Tab";
 
 /* Update recovery panel */
 "Installation and Feedback Options" = "Installation and Feedback Options";

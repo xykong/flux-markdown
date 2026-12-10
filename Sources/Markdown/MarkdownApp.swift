@@ -30,6 +30,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        TabMRUController.shared.start()
         DocumentMenuPolicy.startObserving()
         ErrorFeedback.supplementProvider = { incident, completion in
             DispatchQueue.global(qos: .utility).async {

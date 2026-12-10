@@ -385,6 +385,10 @@
 "General" = "通用";
 "Reopen previous documents on launch" = "启动时重新打开上次的文档";
 "Turn this off to start without reopening documents, including after an update. Recent files and reading positions are kept." = "关闭后，启动时不再自动打开文档，更新后重启也一样。最近打开的文件和阅读位置仍会保留。";
+"Switch tabs in recently used order with Control-Tab" = "使用 Control-Tab 按最近访问顺序切换标签页";
+"Hold Control and press Tab or Shift-Tab to move through tabs by recency. Show Previous/Next Tab continues to follow tab bar order." = "按住 Control 并按 Tab 或 Shift-Tab 按最近浏览顺序切换标签页；“显示上一个/下一个标签页”仍按标签栏位置顺序切换。";
+"Show Next Recent Tab" = "显示下一个最近标签页";
+"Show Previous Recent Tab" = "显示上一个最近标签页";
 
 /* Update recovery panel */
 "Installation and Feedback Options" = "安装说明与反馈选项";

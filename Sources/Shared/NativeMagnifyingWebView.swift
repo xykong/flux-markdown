@@ -85,14 +85,43 @@ class NativeMagnifyingWebView: WKWebView {
         super.scrollWheel(with: event)
     }
 
+    enum ZoomKeyAction: Equatable {
+        case zoomIn
+        case zoomOut
+        case reset
+    }
+
+    static func zoomKeyAction(
+        for modifierFlags: NSEvent.ModifierFlags,
+        charactersIgnoringModifiers: String?
+    ) -> ZoomKeyAction? {
+        let normalized = modifierFlags
+            .intersection(.deviceIndependentFlagsMask)
+            .subtracting([.capsLock, .numericPad, .function])
+        let hasCommand = normalized.contains(.command)
+        let hasControl = normalized.contains(.control)
+        guard hasCommand != hasControl, !normalized.contains(.option) else { return nil }
+        switch charactersIgnoringModifiers {
+        case "+", "=":
+            return .zoomIn
+        case "-", "_":
+            return .zoomOut
+        case "0":
+            return normalized.contains(.shift) ? nil : .reset
+        default:
+            return nil
+        }
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let flags = event.modifierFlags
-        if (flags.contains(.command) || flags.contains(.control)), !flags.contains(.option) {
-            switch event.charactersIgnoringModifiers {
-            case "+", "=": stepReadingZoom(0.1)
-            case "-", "_": stepReadingZoom(-0.1)
-            case "0": stepReadingZoom()
-            default: return super.performKeyEquivalent(with: event)
+        if let action = Self.zoomKeyAction(
+            for: event.modifierFlags,
+            charactersIgnoringModifiers: event.charactersIgnoringModifiers
+        ) {
+            switch action {
+            case .zoomIn: stepReadingZoom(0.1)
+            case .zoomOut: stepReadingZoom(-0.1)
+            case .reset: stepReadingZoom()
             }
             return true
         }

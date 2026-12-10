@@ -380,6 +380,10 @@
 "General" = "عام";
 "Reopen previous documents on launch" = "إعادة فتح المستندات السابقة عند بدء التشغيل";
 "Turn this off to start without reopening documents, including after an update. Recent files and reading positions are kept." = "أوقف هذا الخيار ليبدأ التطبيق دون إعادة فتح المستندات، حتى بعد التحديث. تبقى الملفات الأخيرة ومواضع القراءة محفوظة.";
+"Switch tabs in recently used order with Control-Tab" = "التبديل بين علامات التبويب بترتيب الاستخدام الأخير باستخدام Control-Tab";
+"Hold Control and press Tab or Shift-Tab to move through tabs by recency. Show Previous/Next Tab continues to follow tab bar order." = "استمر في الضغط على Control واضغط Tab أو Shift-Tab للتنقل بين علامات التبويب حسب أحدث استخدام. يظل «إظهار علامة التبويب السابقة/التالية» يتبع ترتيب شريط علامات التبويب.";
+"Show Next Recent Tab" = "إظهار علامة التبويب الأخيرة التالية";
+"Show Previous Recent Tab" = "إظهار علامة التبويب الأخيرة السابقة";
 
 /* Update recovery panel */
 "Installation and Feedback Options" = "التثبيت وخيارات الملاحظات";

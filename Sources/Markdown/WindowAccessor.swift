@@ -89,6 +89,16 @@ struct WindowAccessor: NSViewRepresentable {
         )
     }
 
+    static func isInMultiTabGroup(tabbedWindowCount: Int) -> Bool {
+        tabbedWindowCount > 1
+    }
+
+    private static func isInMultiTabGroup(_ window: NSWindow) -> Bool {
+        isInMultiTabGroup(
+            tabbedWindowCount: max(window.tabGroup?.windows.count ?? 0, window.tabbedWindows?.count ?? 0)
+        )
+    }
+
     private static func frameApplications(currentFrame: CGRect, targetFrame: CGRect, visibleFrames: [CGRect]) -> [FrameApplication] {
         guard isFrameRestorable(targetFrame, visibleFrames: visibleFrames) else { return [] }
 
@@ -119,6 +129,9 @@ struct WindowAccessor: NSViewRepresentable {
             } else if Self.isInFullScreenContext(window) {
                 startupPhase = .applyingDefault
                 os_log("Skipping startup frame restore in full-screen context", log: Self.logger, type: .debug)
+            } else if Self.isInMultiTabGroup(window) {
+                startupPhase = .applyingDefault
+                os_log("Skipping startup frame restore for window joining an existing tab group", log: Self.logger, type: .debug)
             } else if let savedFrame = AppearancePreference.shared.hostWindowFrame {
                 let visibleFrames = Self.currentVisibleFrames()
                 if Self.isFrameRestorable(savedFrame, visibleFrames: visibleFrames) {
@@ -187,10 +200,12 @@ struct WindowAccessor: NSViewRepresentable {
         to window: NSWindow,
         targetFrame: CGRect,
         visibleFrames: [CGRect],
-        fullScreenContextProvider: ((NSWindow) -> Bool)? = nil
+        fullScreenContextProvider: ((NSWindow) -> Bool)? = nil,
+        multiTabContextProvider: ((NSWindow) -> Bool)? = nil
     ) {
         let isFullScreen = fullScreenContextProvider ?? isInFullScreenContext
-        guard !isFullScreen(window) else { return }
+        let isMultiTab = multiTabContextProvider ?? isInMultiTabGroup
+        guard !isFullScreen(window), !isMultiTab(window) else { return }
 
         let applications = frameApplications(
             currentFrame: window.frame,
@@ -210,6 +225,10 @@ struct WindowAccessor: NSViewRepresentable {
                     guard !window.inLiveResize else { return }
                     guard !isFullScreen(window) else {
                         os_log("Cancelled delayed frame restore after window entered full-screen context", log: logger, type: .debug)
+                        return
+                    }
+                    guard !isMultiTab(window) else {
+                        os_log("Cancelled delayed frame restore after window joined a multi-tab group", log: logger, type: .debug)
                         return
                     }
                     guard !framesApproximatelyEqual(window.frame, application.frame) else { return }
