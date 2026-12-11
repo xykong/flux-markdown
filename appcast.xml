@@ -7,6 +7,42 @@
         <language>zh-CN</language>
 
         <item>
+            <title>Version 1.65.962</title>
+            <link>https://github.com/xykong/flux-markdown/releases/tag/v1.65.962</link>
+            <sparkle:version>962</sparkle:version>
+            <sparkle:shortVersionString>1.65.962</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
+            <pubDate>Fri, 11 Dec 2026 04:02:50 +0000</pubDate>
+            <enclosure
+                url="https://github.com/xykong/flux-markdown/releases/download/v1.65.962/FluxMarkdown.dmg"
+                sparkle:edSignature="DxaW7O6u5ElTus+R1E1mT75YuCbSL1lAw3CjHkI3xWdQN8LYWycSdPmQQKmnGVDL1y7xJVc2upAwoWenKxWlAQ=="
+                length="33244314"
+                type="application/octet-stream" />
+            <description><![CDATA[
+                <h2>更新内容</h2>
+<h3>Added</h3>
+<ul>
+<li><strong>Most-recently-used tab switching</strong>: Press <strong>Control-Tab</strong> / <strong>Control-Shift-Tab</strong> to cycle through tabs in a window in most recently viewed order—keep holding Control to step forward or back through your tab history, release Control to commit, or press <strong>Escape</strong> to return to the starting tab. Positional <strong>Show Previous/Next Tab</strong> remains independent (using <strong>⇧⌘[ / ⇧⌘]</strong> by default while preserving any custom macOS App Shortcuts), and the behavior can be toggled in <strong>Settings → General</strong>. Thanks to <a href="https://github.com/maprihoda">@maprihoda</a> for requesting this in <a href="https://github.com/xykong/flux-markdown/issues/83">#83</a>.</li>
+</ul>
+<h3>Changed</h3>
+<ul>
+<li><strong>Faster startup and smaller app bundle</strong>: Reduced the renderer's eager startup JS+CSS payload by 55% (<code>1,470 KiB</code> → <code>656 KiB</code>) by lazy-loading Mermaid and its <code>.woff2</code>-only KaTeX styles, moving Quick Look Typst transpilation to MathJax 4 SVG, and stripping host-only Typst WASM/font assets from the Quick Look extension (<code>53 MiB</code> → <code>23 MiB</code>, shrinking the universal app bundle from <code>112 MiB</code> to <code>84 MiB</code>).</li>
+<li><strong>Privacy &amp; file-association defaults</strong>: Documented external image loading and optional Vega sample dataset requests in <code>docs/PRIVACY.md</code>, and set standard Markdown file associations to <code>Alternate</code> rank so FluxMarkdown complements existing Markdown editors cleanly.</li>
+</ul>
+<h3>Fixed</h3>
+<ul>
+<li><strong>Reliable PDF export (including Macs without printers)</strong>: Moved WebView PDF printing to a non-blocking modal flow with atomic temporary staging and attached an in-memory CorePrinting generic printer so PDF export works reliably even on Macs with no printer configured.</li>
+<li><strong>Quick Look &amp; host parity</strong>: Forwarded Mermaid, math, emoji, Typst, and code-highlight theme preferences to Finder Quick Look; fixed <code>.mmd</code> wrapping and System Dark Mode in host Source View; scoped Source/Preview mode per document window; fixed Spanish selection and the Mermaid icon in Settings; preserved Quick Look scroll-position saving on dismiss; and synchronized missing localized strings across all 6 languages.</li>
+<li><strong>Math &amp; renderer fidelity</strong>: Rendered <code>\boldsymbol{…}</code> (including bold Greek letters under accents) and <code>\cancel</code>, <code>\coloneq</code>, and <code>\eqcolon</code> in LaTeX math; preserved Mermaid zoom controls during Follow Changes appends; fixed Source View diff highlighting; preserved RTL and dark-mode styling in HTML exports and print output; and fixed Safari 14 / macOS 11 CSS compatibility.</li>
+<li><strong>Shortcuts, multi-tab sizing &amp; hardening</strong>: Enforced strict modifier matching across renderer and Quick Look keyboard handlers (handling Caps Lock and preventing <code>Cmd+Option+C</code>, <code>Cmd+Shift+[</code>, or <code>Ctrl+Tab</code> cross-fire), prevented startup frame restoration from resizing existing multi-tab windows, fixed a Welcome window startup race, upgraded Quick Look-to-app handoff authentication, hardened private local state writes, and routed Welcome/URL/Help failures through contextual Error Feedback.</li>
+</ul>
+<p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.65.962">查看完整更新日志</a></p>
+            ]]></description>
+        </item>
+        
+
+
+        <item>
             <title>Version 1.64.942</title>
             <link>https://github.com/xykong/flux-markdown/releases/tag/v1.64.942</link>
             <sparkle:version>942</sparkle:version>
@@ -371,23 +407,6 @@
                 type="application/octet-stream" />
             <description><![CDATA[
                 <h2>更新内容</h2><h3>Added</h3><ul><li><strong>Lightweight Markdown extensions</strong> (#64): Render definition lists, document-scoped abbreviation titles and <code>++inserted text++</code>, preserving code literals and semantic HTML/PDF output. This addresses the first non-math compatibility batch, not all dialects in the supplied corpus. Thanks to <a href="https://github.com/MxJ24">@MxJ24</a> for the feedback in <a href="https://github.com/xykong/flux-markdown/issues/64">#64</a>.</li><li><strong>Quick Look diagnostic session</strong>: Collect one bounded self-test/Finder comparison into a local, allowlisted ZIP without repairs or uploads. Trace dedicated test fixtures by extension identity, request and preview mode; keep missing evidence and user-observed outcomes separate. Supports investigation of #58 and the historical #49 report without claiming either root cause is fixed. Thanks to <a href="https://github.com/ajeantt12">@ajeantt12</a> for the feedback in <a href="https://github.com/xykong/flux-markdown/issues/49">#49</a>. Thanks to <a href="https://github.com/DevJayHay">@DevJayHay</a> for the feedback in <a href="https://github.com/xykong/flux-markdown/issues/58">#58</a>.</li></ul><h3>Fixed</h3><ul><li><strong>Runtime dependency security</strong>: Update DOMPurify to 3.4.17 and markdown-it to the compatible 14.3.3 patch; runtime npm audit reports no findings at verification.</li><li><strong>RTL contents</strong>: Follow each heading’s own text direction for contents alignment, indentation and the active marker, independently of interface language. Give Arabic/Hebrew-only headings nonempty, unique navigation targets while preserving existing nonempty anchors.</li><li><strong>Quick Look self-test accuracy</strong>: Require the expected extension executable, version and build, plus a completed current render with visible test content. Other app copies, missing/error output, hidden content and stale/source-mode renders no longer qualify as a verified preview. This improves diagnostics; it does not establish a fix for the unresolved Finder fallback reports #49/#58.</li></ul><p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.45.774">查看完整更新日志</a></p>
-]]></description>
-        </item>
-        
-        <item>
-            <title>Version 1.44.761</title>
-            <link>https://github.com/xykong/flux-markdown/releases/tag/v1.44.761</link>
-            <sparkle:version>761</sparkle:version>
-            <sparkle:shortVersionString>1.44.761</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
-            <pubDate>Fri, 06 Nov 2026 01:10:41 +0000</pubDate>
-            <enclosure
-                url="https://github.com/xykong/flux-markdown/releases/download/v1.44.761/FluxMarkdown.dmg"
-                sparkle:edSignature="3tGRVAa5nS0JazYa4M22YA8jaWu/Ol6+2bKL8rGHYEm9lIrbryBP3pMzmkGPcRmsDRccSTkzYrQKbRsNIO8CCg=="
-                length="45213700"
-                type="application/octet-stream" />
-            <description><![CDATA[
-                <h2>更新内容</h2><h3>Fixed</h3><ul><li><strong>Automatic update startup</strong>: Upgrade Sparkle to 2.9.3 so an on-demand progress helper is actively woken after submission, preventing the reproduced <code>4005 → 10</code> agent-connection timeout tracked in [#61](https://github.com/xykong/flux-markdown/issues/61). Existing installations whose old updater already fails need a manual DMG or Homebrew upgrade first. Thanks to <a href="https://github.com/aFakeRobot">@aFakeRobot</a> for the feedback in <a href="https://github.com/xykong/flux-markdown/issues/61">#61</a>.</li></ul><p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.44.761">查看完整更新日志</a></p>
 ]]></description>
         </item>
     </channel>
