@@ -1,4 +1,7 @@
 ## [Unreleased]
+_无待发布的变更_
+
+## [1.65.962] - 2026-12-11
 ### Added
 - **Most-recently-used tab switching**: Press **Control-Tab** / **Control-Shift-Tab** to cycle through tabs in a window in most recently viewed order—keep holding Control to step forward or back through your tab history, release Control to commit, or press **Escape** to return to the starting tab. Positional **Show Previous/Next Tab** remains independent (using **⇧⌘[ / ⇧⌘]** by default while preserving any custom macOS App Shortcuts), and the behavior can be toggled in **Settings → General**. Thanks to [@maprihoda](https://github.com/maprihoda) for requesting this in [#83](https://github.com/xykong/flux-markdown/issues/83).
 
