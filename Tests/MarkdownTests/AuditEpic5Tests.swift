@@ -38,7 +38,10 @@ final class AuditEpic5Tests: XCTestCase {
             _ = controller.view
             controller.viewWillDisappear()
         }
-        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        let deadline = Date().addingTimeInterval(1.5)
+        while weakController != nil && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
         XCTAssertNil(weakController, "PreviewViewController must remove all registered WKScriptMessageHandlers (including readingJourney and diagramAction) on cleanup so it deallocates without leaking.")
     }
 

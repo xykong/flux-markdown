@@ -112,6 +112,8 @@ FluxMarkdown includes a dedicated Settings window to customize your experience:
 | `Cmd` + `Shift` + `M` | Toggle Preview / Source View (per window) |
 | `Cmd` + `R` | Reload file from disk |
 | `Cmd` + `[` / `]` | Navigate Back / Forward in reading history |
+| `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` | Cycle open tabs in most recently used order (`Esc` cancels; toggle in Settings → General) |
+| `Cmd` + `Shift` + `[` / `]` | Show Previous / Next Tab in tab-bar order (preserves custom macOS App Shortcuts) |
 | `Cmd` + `+` / `-` / `0` | Zoom in / out / reset |
 | `Cmd` + `Opt` + `C` | Copy current file path |
 | `Cmd` + `Shift` + `E` | Export as HTML |
