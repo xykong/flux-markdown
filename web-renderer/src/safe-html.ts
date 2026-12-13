@@ -12,7 +12,7 @@ export function sanitizeMathOutput(html: string): { html: string; ids: string[];
         FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'textarea', 'select', 'base', 'link', 'meta', 'foreignObject', 'img', 'image', 'mglyph', 'audio', 'video', 'source'],
         FORBID_ATTR: ['srcdoc', 'name', 'autofocus'],
         RETURN_DOM_FRAGMENT: true,
-    });
+    }) ?? document.createDocumentFragment();
     // FORBID_TAGS enforces the boundary. Removal metadata only tells callers
     // that a formula lost visible resource content and must not appear complete.
     const blockedResources = DOMPurify.removed.some(item => 'element' in item && item.element instanceof Element && /^(?:.*:)?(?:image|mglyph|img)$/i.test(item.element.localName));
@@ -66,7 +66,7 @@ export function sanitizeDocumentHTML(html: string): string {
 
 /** Keep nodes inert until mathematical inputs have been extracted. */
 export function sanitizeDocumentFragment(html: string): DocumentFragment {
-    return DOMPurify.sanitize(html, { ...documentPolicy, RETURN_DOM_FRAGMENT: true });
+    return DOMPurify.sanitize(html, { ...documentPolicy, RETURN_DOM_FRAGMENT: true }) ?? document.createDocumentFragment();
 }
 
 /** Diagram engines also embed user-provided links; sanitize their SVG output. */
@@ -78,7 +78,7 @@ export function sanitizeDiagramHTML(html: string): string {
         FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'base', 'link', 'meta'],
         FORBID_ATTR: ['srcdoc', 'autofocus'],
         RETURN_DOM_FRAGMENT: true,
-    });
+    }) ?? document.createDocumentFragment();
     // Typst represents glyphs with local SVG use references. Never permit use
     // to load external SVG content even when other diagram links use https.
     fragment.querySelectorAll('use').forEach(node => {
