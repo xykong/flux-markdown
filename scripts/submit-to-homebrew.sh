@@ -1,30 +1,156 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 OFFICIAL_CASK_FILE="../homebrew-tap/Drafts/flux-markdown-official.rb"
 VERSION_FILE=".version"
+LOCAL_DMG_PATH="build/artifacts/FluxMarkdown.dmg"
+CHECK_ONLY=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --check-only)
+            CHECK_ONLY=1
+            shift
+            ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: ./scripts/submit-to-homebrew.sh [--check-only]
+
+Submits ../homebrew-tap/Drafts/flux-markdown-official.rb to Homebrew/homebrew-cask.
+Refuses to submit unless the referenced release DMG is signed with Apple Developer ID
+and passes macOS Gatekeeper + notarization validation.
+
+Options:
+  --check-only   Run cask style, SHA256, signing, and notarization preflight checks without
+                 forking, cloning, or opening a GitHub PR.
+EOF
+            exit 0
+            ;;
+        *)
+            echo "❌ Unknown option: $1" >&2
+            exit 1
+            ;;
+    esac
+done
 
 if [ ! -f "$VERSION_FILE" ]; then
-    echo "❌ Error: Version file not found. Run from project root."
+    echo "❌ Error: Version file not found. Run from project root." >&2
     exit 1
 fi
 
 if [ ! -f "$OFFICIAL_CASK_FILE" ]; then
-    echo "❌ Error: Official cask not found at $OFFICIAL_CASK_FILE"
-    echo "Run ./scripts/update-homebrew-cask.sh first."
+    echo "❌ Error: Official cask not found at $OFFICIAL_CASK_FILE" >&2
+    echo "Run ./scripts/update-homebrew-cask.sh first." >&2
     exit 1
 fi
 
 VERSION=$(cat "$VERSION_FILE")
-WORK_DIR=$(mktemp -d)
-GITHUB_USER=$(gh api user --jq '.login' 2>/dev/null || echo "")
+CASK_VERSION=$(sed -n 's/^[[:space:]]*version "\([^"]*\)"/\1/p' "$OFFICIAL_CASK_FILE" | head -n 1)
+CASK_SHA256=$(sed -n 's/^[[:space:]]*sha256 "\([^"]*\)"/\1/p' "$OFFICIAL_CASK_FILE" | head -n 1)
+CASK_URL=$(sed -n 's/^[[:space:]]*url "\([^"]*\)"/\1/p' "$OFFICIAL_CASK_FILE" | head -n 1)
+CASK_URL="${CASK_URL//\#\{version\}/$CASK_VERSION}"
 
-if [ -z "$GITHUB_USER" ]; then
-    echo "❌ Error: gh CLI not authenticated. Run: gh auth login"
+if [ -z "$CASK_VERSION" ] || [ -z "$CASK_SHA256" ] || [ -z "$CASK_URL" ]; then
+    echo "❌ Error: Failed to parse version, sha256, or url from $OFFICIAL_CASK_FILE" >&2
     exit 1
 fi
 
-echo "🍺 Preparing to submit flux-markdown v$VERSION to homebrew/homebrew-cask"
+if [ "$CASK_VERSION" != "$VERSION" ]; then
+    echo "❌ Error: Official cask draft version ($CASK_VERSION) does not match .version ($VERSION)." >&2
+    echo "Run ./scripts/update-homebrew-cask.sh first." >&2
+    exit 1
+fi
+
+WORK_DIR=$(mktemp -d)
+MOUNT_DIR=""
+cleanup() {
+    if [ -n "$MOUNT_DIR" ] && [ -d "$MOUNT_DIR" ]; then
+        hdiutil detach "$MOUNT_DIR" -quiet >/dev/null 2>&1 || true
+        rmdir "$MOUNT_DIR" >/dev/null 2>&1 || true
+    fi
+    if [ "$CHECK_ONLY" -eq 1 ] && [ -d "$WORK_DIR" ]; then
+        rm -rf "$WORK_DIR"
+    fi
+}
+trap cleanup EXIT
+
+echo "🔍 Checking official cask style..."
+mkdir -p "$WORK_DIR/style-check/Casks/f"
+cp "$OFFICIAL_CASK_FILE" "$WORK_DIR/style-check/Casks/f/flux-markdown.rb"
+brew style "$WORK_DIR/style-check/Casks/f/flux-markdown.rb"
+echo "✅ Cask style check passed"
+
+echo ""
+echo "🔐 Verifying Apple Developer ID signing and notarization for v$CASK_VERSION..."
+DMG_FILE=""
+if [ -f "$LOCAL_DMG_PATH" ]; then
+    LOCAL_SHA=$(shasum -a 256 "$LOCAL_DMG_PATH" | awk '{print $1}')
+    if [ "$LOCAL_SHA" = "$CASK_SHA256" ]; then
+        DMG_FILE="$LOCAL_DMG_PATH"
+        echo "   Using verified local DMG: $DMG_FILE"
+    fi
+fi
+
+if [ -z "$DMG_FILE" ]; then
+    DMG_FILE="$WORK_DIR/FluxMarkdown.dmg"
+    echo "   Downloading release DMG: $CASK_URL"
+    curl -fsSL "$CASK_URL" -o "$DMG_FILE"
+    DOWNLOADED_SHA=$(shasum -a 256 "$DMG_FILE" | awk '{print $1}')
+    if [ "$DOWNLOADED_SHA" != "$CASK_SHA256" ]; then
+        echo "❌ Error: Downloaded DMG SHA256 ($DOWNLOADED_SHA) does not match cask ($CASK_SHA256)." >&2
+        exit 1
+    fi
+fi
+
+MOUNT_DIR=$(mktemp -d)
+hdiutil attach "$DMG_FILE" -mountpoint "$MOUNT_DIR" -nobrowse -readonly -quiet
+APP_PATH="$MOUNT_DIR/FluxMarkdown.app"
+if [ ! -d "$APP_PATH" ]; then
+    echo "❌ Error: FluxMarkdown.app not found inside $DMG_FILE" >&2
+    exit 1
+fi
+
+CODESIGN_INFO=$(codesign -dvv "$APP_PATH" 2>&1 || true)
+if echo "$CODESIGN_INFO" | grep -q "Signature=adhoc" || ! echo "$CODESIGN_INFO" | grep -q "Authority=Developer ID Application:"; then
+    echo "❌ Error: FluxMarkdown v$CASK_VERSION is NOT signed with an Apple Developer ID Application certificate." >&2
+    echo "   Official Homebrew/homebrew-cask CI rejects unsigned/ad-hoc signed apps (see Homebrew/homebrew-cask#259976)." >&2
+    echo "   See docs/release/HOMEBREW_SUBMISSION.md; use the personal tap until releases are Developer ID signed and notarized:" >&2
+    echo "     brew install --cask xykong/tap/flux-markdown" >&2
+    exit 1
+fi
+
+if ! spctl -a -vvv -t exec "$APP_PATH" >/dev/null 2>&1; then
+    echo "❌ Error: FluxMarkdown.app failed macOS Gatekeeper (spctl) assessment." >&2
+    echo "   Ensure the release is Developer ID signed and notarized before submitting to Homebrew/homebrew-cask." >&2
+    exit 1
+fi
+
+if ! xcrun stapler validate "$APP_PATH" >/dev/null 2>&1 && ! xcrun stapler validate "$DMG_FILE" >/dev/null 2>&1; then
+    echo "❌ Error: Neither FluxMarkdown.app nor FluxMarkdown.dmg has a valid stapled notarization ticket." >&2
+    echo "   Notarize and staple the release before submitting to Homebrew/homebrew-cask." >&2
+    exit 1
+fi
+
+hdiutil detach "$MOUNT_DIR" -quiet
+rmdir "$MOUNT_DIR"
+MOUNT_DIR=""
+echo "✅ Developer ID signature, Gatekeeper, and notarization ticket verified"
+
+if [ "$CHECK_ONLY" -eq 1 ]; then
+    echo ""
+    echo "✅ Preflight checks passed for flux-markdown v$CASK_VERSION (--check-only)."
+    exit 0
+fi
+
+GITHUB_USER=$(gh api user --jq '.login' 2>/dev/null || echo "")
+
+if [ -z "$GITHUB_USER" ]; then
+    echo "❌ Error: gh CLI not authenticated. Run: gh auth login" >&2
+    exit 1
+fi
+
+echo ""
+echo "🍺 Preparing to submit flux-markdown v$VERSION to Homebrew/homebrew-cask"
 echo "   GitHub user: $GITHUB_USER"
 echo ""
 
@@ -76,24 +202,17 @@ PR_URL=$(gh pr create \
 - **Name:** FluxMarkdown
 - **Homepage:** https://github.com/xykong/flux-markdown
 - **Desc:** Markdown previews in Finder QuickLook with diagrams and math
-- **Stars:** 600+
 - **License:** GPL-3.0
 
 **Checklist:**
 - [x] I have read the [contribution guidelines](https://github.com/Homebrew/homebrew-cask/blob/master/CONTRIBUTING.md)
-- [x] \`brew style --cask flux-markdown\` passes
-- [x] \`brew audit --cask --online flux-markdown\` passes (run locally before submitting)
-- [x] Verified install works: \`brew install --cask ./Casks/f/flux-markdown.rb\`
+- [x] Release bundle is signed with Apple Developer ID and notarized (\`codesign\`, \`spctl\`, and \`xcrun stapler validate\` verified)
+- [x] \`brew style Casks/f/flux-markdown.rb\` passes
+- [x] \`brew audit --cask --new --online flux-markdown\` passes (run locally before submitting)
+- [x] Verified install works cleanly on macOS
 
 **About:**
-FluxMarkdown is a macOS QuickLook extension for Markdown files.
-Supports Mermaid diagrams, KaTeX math, GitHub Flavored Markdown, syntax highlighting, TOC, and PDF/HTML export.
-
-**postflight explanation:**
-- \`xattr -cr\`: removes quarantine attribute so the app opens without Gatekeeper warning
-- \`lsregister -f\`: registers the app with Launch Services for file association
-- \`qlmanage -r\`: refreshes QuickLook cache so the extension activates immediately
-- \`pluginkit -a\`: registers the embedded QuickLook extension in headless/non-GUI installs")
+FluxMarkdown is a native macOS Markdown Quick Look extension and standalone document viewer supporting GitHub Flavored Markdown, Mermaid, Graphviz, Vega-Lite, Typst, MathJax/KaTeX math, syntax highlighting, table of contents, and PDF/HTML export.")
 
 echo ""
 echo "🎉 PR created: $PR_URL"
