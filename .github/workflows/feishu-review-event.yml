@@ -15,7 +15,7 @@ jobs:
     steps:
       # No checkout, secrets, or execution of pull request code.
       - name: Record event as data
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const p = context.payload;
@@ -32,7 +32,7 @@ jobs:
             };
             require('node:fs').writeFileSync('event.json', JSON.stringify(event));
       - name: Upload event
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: feishu-review-event
           path: event.json

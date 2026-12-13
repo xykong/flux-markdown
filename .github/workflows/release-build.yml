@@ -11,10 +11,10 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: web-renderer/package-lock.json
       - run: brew install xcodegen
@@ -49,12 +49,12 @@ jobs:
           git rev-parse HEAD > build/artifacts/commit.txt
           cp .version build/artifacts/version.txt
           shasum -a 256 build/artifacts/FluxMarkdown.app.zip > build/artifacts/SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-app
           path: build/artifacts/
           retention-days: 14
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: native-test-results

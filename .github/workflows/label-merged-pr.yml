@@ -15,7 +15,7 @@ jobs:
     if: github.event.pull_request.merged == true
     steps:
       - name: Add pending-release label to linked issues
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             // Per AGENTS.md, the `done` label is applied only after a fix is
