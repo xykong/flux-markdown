@@ -136,7 +136,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 if let url = self?.currentURL { NSWorkspace.shared.activateFileViewerSelecting([url]) }
             }
         case .openInApp:
-            let guidance = kind == .previewLimit && !followEligible ? PreviewLimitNotice.openInAppGuidance : nil
+            let guidance = kind == .images ? unreadableImageGuidance()
+                : kind == .previewLimit && !followEligible ? PreviewLimitNotice.openInAppGuidance : nil
             IncidentNotice.attach(to: view, incident: incident, guidance: guidance, recoveryTitle: "Open in FluxMarkdown") { [weak self] in
                 guard let self, let url = self.currentURL else { return }
                 SearchLaunchClient.openForReading(url) { success in
@@ -147,6 +148,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     }
     private var previewIsTruncated = false
     private var previewHasUnreadableImages = false
+    /// The document whose image references the last render allowed, to say why an image was left out.
+    private var imageReferenceSource: (url: URL, content: String)?
+
+    /// Guidance naming why images are missing when it is known (outside the home folder, an
+    /// absolute path, a missing file); otherwise the default image guidance.
+    private func unreadableImageGuidance() -> String? {
+        guard let source = imageReferenceSource else { return nil }
+        return MarkdownImageDataCollector.unreadableImageCause(from: source.url, content: source.content,
+                                                               readableRoots: MarkdownImageDataCollector.quickLookReadableRoots)?.guidance
+    }
     /// Follow keeps a clean view of the end: the missing-image warning waits until Follow is off.
     private var showsImageWarning: Bool { previewHasUnreadableImages && !followState.enabled }
     /// The limit applied to the current read, named by the incomplete-preview notice.
@@ -1567,12 +1578,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let capturedURL = self.currentURL
         
         if let url = capturedURL {
+            imageReferenceSource = (url, content)
             localSchemeHandler?.baseDirectory = url.deletingLastPathComponent()
             localSchemeHandler?.allowedFileURLs = url.pathExtension.lowercased() == "tsv" ? [] : MarkdownImageDataCollector.referencedLocalImageURLs(
                 from: url,
                 content: content
             )
         } else {
+            imageReferenceSource = nil
             localSchemeHandler?.allowedFileURLs = []
         }
 

@@ -1,6 +1,22 @@
 import Foundation
 import os.log
 
+/// Why Quick Look could not show a local image, in priority order, with the notice's guidance.
+enum UnreadableImageCause: CaseIterable {
+    case outsideReadableFolders, absolutePath, notFound
+
+    var guidance: String {
+        switch self {
+        case .outsideReadableFolders:
+            return "Quick Look can only read images inside your home folder. Open the document in FluxMarkdown to see them."
+        case .absolutePath:
+            return "Quick Look only shows images whose path is relative to the document. Open the document in FluxMarkdown to see the others."
+        case .notFound:
+            return "An image file was not found. Open the document in FluxMarkdown to see which one, then correct its path in your editor."
+        }
+    }
+}
+
 enum MarkdownImageDataCollector {
     struct Limits {
         let maxImageCount: Int
@@ -83,7 +99,8 @@ enum MarkdownImageDataCollector {
         let url: URL
     }
 
-    private static func localImageReferences(from markdownURL: URL, content: String, absoluteImageFolders: [URL]) -> [LocalImageReference] {
+    /// Every image reference in the document, Markdown, reference-style and HTML, with its position.
+    private static func imagePathMatches(in content: String) -> [(location: Int, path: String)] {
         let nsContent = content as NSString
         let fullRange = NSRange(location: 0, length: nsContent.length)
         var pathMatches: [(location: Int, path: String)] = []
@@ -130,6 +147,11 @@ enum MarkdownImageDataCollector {
             }
         }
 
+        return pathMatches
+    }
+
+    private static func localImageReferences(from markdownURL: URL, content: String, absoluteImageFolders: [URL]) -> [LocalImageReference] {
+        let pathMatches = imagePathMatches(in: content)
         let resolvedBaseDirectory = markdownURL.deletingLastPathComponent()
             .resolvingSymlinksInPath()
             .standardizedFileURL
@@ -158,6 +180,40 @@ enum MarkdownImageDataCollector {
 
                 return LocalImageReference(location: match.location, path: match.path, url: imageURL)
             }
+    }
+
+    /// Why Quick Look leaves a local image of this document out, when the reason is known:
+    /// the image is outside the folders the extension can read, it is named by an absolute
+    /// path (Quick Look shows document-relative images only), or the file does not exist.
+    /// Returns the most useful one when several apply, or nil when none does.
+    static func unreadableImageCause(from markdownURL: URL, content: String, readableRoots: [URL]) -> UnreadableImageCause? {
+        let base = markdownURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        let roots = readableRoots.map { $0.resolvingSymlinksInPath().standardizedFileURL.pathComponents }
+        var causes = Set<UnreadableImageCause>()
+        for match in imagePathMatches(in: content) {
+            let lowercased = match.path.lowercased()
+            if match.path.isEmpty || match.path.hasPrefix("//")
+                || ["http://", "https://", "data:", "file://"].contains(where: { lowercased.hasPrefix($0) }) { continue }
+            if match.path.hasPrefix("/") {
+                if mimeType(for: URL(fileURLWithPath: match.path)) != nil { causes.insert(.absolutePath) }
+                continue
+            }
+            let imageURL = resolveImageURL(match.path, relativeTo: base).standardizedFileURL
+            guard mimeType(for: imageURL) != nil else { continue }
+            if !roots.contains(where: { imageURL.pathComponents.starts(with: $0) }) {
+                causes.insert(.outsideReadableFolders)
+            } else if !FileManager.default.fileExists(atPath: imageURL.path) {
+                causes.insert(.notFound)
+            }
+        }
+        return UnreadableImageCause.allCases.first(where: causes.contains)
+    }
+
+    /// The folders the sandboxed Quick Look extension may read: the user's home folder.
+    /// (In the sandbox, NSHomeDirectory() is the extension's container, not the home folder.)
+    static var quickLookReadableRoots: [URL] {
+        guard let entry = getpwuid(getuid()), let home = entry.pointee.pw_dir else { return [] }
+        return [URL(fileURLWithPath: String(cString: home), isDirectory: true)]
     }
 
     private static func stripMarkdownImageTitle(from reference: String) -> String {

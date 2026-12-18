@@ -49,6 +49,9 @@
 "Check the search expression, or open the document in FluxMarkdown and press Command-F." = "请检查搜索表达式，或用 FluxMarkdown 打开文档并按 Command-F 搜索。";
 "Open the document in FluxMarkdown. You can also run Repair Quick Look from the Help menu." = "请用 FluxMarkdown 打开文档，也可以从帮助菜单运行“修复快速查看”。";
 "Open the document in FluxMarkdown to read beyond the preview limits." = "请用 FluxMarkdown 打开文档，阅读超出预览限制的内容。";
+"Quick Look can only read images inside your home folder. Open the document in FluxMarkdown to see them." = "快速查看只能读取个人文件夹中的图片。请用 FluxMarkdown 打开文档查看这些图片。";
+"Quick Look only shows images whose path is relative to the document. Open the document in FluxMarkdown to see the others." = "快速查看只显示路径相对于文档的图片。请用 FluxMarkdown 打开文档查看其他图片。";
+"An image file was not found. Open the document in FluxMarkdown to see which one, then correct its path in your editor." = "找不到某个图片文件。请用 FluxMarkdown 打开文档查看是哪一个，然后在编辑器中更正其路径。";
 "Only the first 2 MB is shown. Click Follow Changes to see the end, or open the document in FluxMarkdown to read all of it." = "仅显示前 2 MB。点击“跟随更改”查看结尾，或在 FluxMarkdown 中打开文档阅读全文。";
 "Only the first 2 MB is shown. Click Follow Changes to see the end. The file is too large to open in FluxMarkdown." = "仅显示前 2 MB。点击“跟随更改”查看结尾。该文件太大，无法在 FluxMarkdown 中打开。";
 "Open the destination in your browser or editor. You can copy a report if this keeps happening." = "可以在浏览器或编辑器中打开目标。如果问题持续出现，可复制报告进行反馈。";

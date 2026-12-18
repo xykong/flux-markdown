@@ -1,5 +1,6 @@
 ## [Unreleased]
-_无待发布的变更_
+### Fixed
+- **Quick Look says why local images are missing**: When Quick Look leaves out a local image, the notice now names the reason it can show: the image is outside your home folder (the only place Quick Look can read), it is given by an absolute path (Quick Look shows document-relative images only), or the file was not found. It previously always pointed to the preview's size limits. **Open in FluxMarkdown** stays the recovery; other cases keep the previous guidance.
 
 ## [1.65.962] - 2026-12-11
 ### Added

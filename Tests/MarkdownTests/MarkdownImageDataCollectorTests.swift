@@ -381,6 +381,46 @@ extension MarkdownImageDataCollectorTests {
     }
 }
 
+extension MarkdownImageDataCollectorTests {
+    /// Quick Look can read only inside the user's home folder; a notice must name the real reason.
+    func testUnreadableImageCauseNamesLocationAbsolutePathAndMissingFile() throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home")
+        let elsewhere = root.appendingPathComponent("tmp")
+        for folder in [home.appendingPathComponent("notes"), elsewhere] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        try Data([1]).write(to: home.appendingPathComponent("notes/shown.png"))
+        try Data([1]).write(to: elsewhere.appendingPathComponent("beside.png"))
+        let inside = home.appendingPathComponent("notes/note.md")
+        let outside = elsewhere.appendingPathComponent("note.md")
+        func cause(_ document: URL, _ markdown: String) -> UnreadableImageCause? {
+            MarkdownImageDataCollector.unreadableImageCause(from: document, content: markdown, readableRoots: [home])
+        }
+
+        XCTAssertNil(cause(inside, "![ok](shown.png)\n![web](https://example.com/a.png)\n![data](data:image/png;base64,AA==)"))
+        XCTAssertEqual(cause(outside, "![beside](beside.png)"), .outsideReadableFolders, "An image next to a document outside the home folder")
+        XCTAssertEqual(cause(inside, "![up](../../tmp/beside.png)"), .outsideReadableFolders, "A relative path that leaves the home folder")
+        XCTAssertEqual(cause(inside, "![abs](\(home.appendingPathComponent("notes/shown.png").path))"), .absolutePath)
+        XCTAssertEqual(cause(inside, "![gone](missing.png)"), .notFound)
+        XCTAssertNil(cause(inside, "![not an image](notes.txt)"), "Only image references are classified")
+        XCTAssertEqual(cause(inside, "![gone](missing.png)\n![abs](/x/y.png)\n![up](../../tmp/beside.png)"), .outsideReadableFolders,
+                       "Location outranks an absolute path, which outranks a missing file")
+        XCTAssertEqual(cause(inside, "![gone](missing.png)\n![abs](/x/y.png)"), .absolutePath)
+    }
+
+    func testUnreadableImageGuidanceNamesTheCauseAndTheApp() {
+        XCTAssertTrue(UnreadableImageCause.outsideReadableFolders.guidance.contains("home folder"))
+        XCTAssertTrue(UnreadableImageCause.absolutePath.guidance.contains("relative to the document"))
+        XCTAssertTrue(UnreadableImageCause.notFound.guidance.contains("not found"))
+        for cause in UnreadableImageCause.allCases {
+            XCTAssertTrue(cause.guidance.contains("Open the document in FluxMarkdown"), "\(cause)")
+            XCTAssertFalse(cause.guidance.contains("preview limits"), "\(cause): a location or a missing file is not a size limit")
+        }
+    }
+}
+
 final class LocalResourceDiagnosticsTests: XCTestCase {
     func testReadFailuresAreClassifiedWithoutPaths() {
         XCTAssertEqual(LocalResourceDiagnostics.category(CocoaError(.fileReadNoPermission)), "permission-denied")

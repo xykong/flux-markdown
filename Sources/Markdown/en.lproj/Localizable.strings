@@ -193,6 +193,9 @@
 "Check the search expression, or open the document in FluxMarkdown and press Command-F." = "Check the search expression, or open the document in FluxMarkdown and press Command-F.";
 "Open the document in FluxMarkdown. You can also run Repair Quick Look from the Help menu." = "Open the document in FluxMarkdown. You can also run Repair Quick Look from the Help menu.";
 "Open the document in FluxMarkdown to read beyond the preview limits." = "Open the document in FluxMarkdown to read beyond the preview limits.";
+"Quick Look can only read images inside your home folder. Open the document in FluxMarkdown to see them." = "Quick Look can only read images inside your home folder. Open the document in FluxMarkdown to see them.";
+"Quick Look only shows images whose path is relative to the document. Open the document in FluxMarkdown to see the others." = "Quick Look only shows images whose path is relative to the document. Open the document in FluxMarkdown to see the others.";
+"An image file was not found. Open the document in FluxMarkdown to see which one, then correct its path in your editor." = "An image file was not found. Open the document in FluxMarkdown to see which one, then correct its path in your editor.";
 "Only the first 2 MB is shown. Click Follow Changes to see the end, or open the document in FluxMarkdown to read all of it." = "Only the first 2 MB is shown. Click Follow Changes to see the end, or open the document in FluxMarkdown to read all of it.";
 "Only the first 2 MB is shown. Click Follow Changes to see the end. The file is too large to open in FluxMarkdown." = "Only the first 2 MB is shown. Click Follow Changes to see the end. The file is too large to open in FluxMarkdown.";
 "Open the destination in your browser or editor. You can copy a report if this keeps happening." = "Open the destination in your browser or editor. You can copy a report if this keeps happening.";
