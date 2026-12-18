@@ -26,13 +26,21 @@ struct RecentDocumentCommands: Commands {
     }
 
     private func open(_ url: URL) {
-        NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, error in
-            if let error {
-                let incident = ErrorFeedback.capture(.fileRead, error: error)
-                ErrorFeedback.present(incident, recoveryTitle: "Choose Another File", recovery: {
-                    NSDocumentController.shared.openDocument(nil)
-                })
-            } else { history.record(url) }
+        switch DocumentOpenSupport.resolveForOpening(url) {
+        case .failure(let error):
+            let incident = DocumentOpenSupport.captureOpenFailure(error, for: url)
+            ErrorFeedback.present(incident, recoveryTitle: "Choose Another File", recovery: {
+                NSDocumentController.shared.openDocument(nil)
+            })
+        case .success(let resolvedURL):
+            NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
+                if let error {
+                    let incident = DocumentOpenSupport.captureOpenFailure(error, for: resolvedURL)
+                    ErrorFeedback.present(incident, recoveryTitle: "Choose Another File", recovery: {
+                        NSDocumentController.shared.openDocument(nil)
+                    })
+                } else { history.record(resolvedURL) }
+            }
         }
     }
 }

@@ -11,14 +11,7 @@ struct MarkdownDocument: FileDocument {
     }
 
     static var readableContentTypes: [UTType] {
-        var types: [UTType] = [.plainText]
-        if let md = UTType(filenameExtension: "md") {
-            types.insert(md, at: 0)
-        }
-        if let tsv = UTType(filenameExtension: "tsv") {
-            types.append(tsv)
-        }
-        return types
+        DocumentContentTypes.readableContentTypes
     }
 
     init(configuration: ReadConfiguration) throws {
@@ -30,11 +23,11 @@ struct MarkdownDocument: FileDocument {
         if !isTSV,
            let sizeNumber = configuration.file.fileAttributes[FileAttributeKey.size.rawValue] as? NSNumber,
            sizeNumber.int64Value > Int64(BoundedFileReader.documentLimit) {
-            throw DocumentReadFailure(kind: .fileTooLarge, error: CocoaError(.fileReadTooLarge))
+            throw DocumentReadFailure(kind: .fileTooLarge, error: CocoaError(.fileReadTooLarge), reason: .invalidInput)
         }
 
         guard let data = configuration.file.regularFileContents else {
-            throw DocumentReadFailure(kind: .fileRead, error: CocoaError(.fileReadCorruptFile))
+            throw DocumentReadFailure(kind: .fileRead, error: CocoaError(.fileReadCorruptFile), reason: .invalidInput)
         }
         if isTSV {
             do {
@@ -43,13 +36,13 @@ struct MarkdownDocument: FileDocument {
                 isTruncated = preview.isTruncated
                 originalTSV = data // Never save a bounded preview over the user's complete file.
                 return
-            } catch { throw DocumentReadFailure(kind: .fileRead, error: error) }
+            } catch { throw DocumentReadFailure(kind: .fileRead, error: error, reason: .invalidInput) }
         }
         guard data.count <= BoundedFileReader.documentLimit else {
-            throw DocumentReadFailure(kind: .fileTooLarge, error: CocoaError(.fileReadTooLarge))
+            throw DocumentReadFailure(kind: .fileTooLarge, error: CocoaError(.fileReadTooLarge), reason: .invalidInput)
         }
         guard let string = String(data: data, encoding: .utf8) else {
-            throw DocumentReadFailure(kind: .fileRead, error: CocoaError(.fileReadCorruptFile))
+            throw DocumentReadFailure(kind: .fileRead, error: CocoaError(.fileReadInapplicableStringEncoding), reason: .invalidInput)
         }
         text = string
     }

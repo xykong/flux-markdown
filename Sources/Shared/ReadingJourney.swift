@@ -89,12 +89,19 @@ final class ReadingJourneyStore:ObservableObject {
     func navigate(_ direction:Int,from url:URL,state:ReadingSnapshot,controller:DocumentOpening = NSDocumentController.shared) {
         let oldCursor=cursor
         guard let entry=step(direction,from:url,state:state) else{return}
-        controller.openDocument(withContentsOf:entry.url,display:true){_,_,error in
-            if let error {
-                self.cursor=oldCursor;self.pending.removeValue(forKey:entry.path)
-                self.changed()
-                ErrorFeedback.present(ErrorFeedback.capture(.fileRead,error:error),recoveryTitle:"Choose Another File",recovery:{controller.openDocument(nil)})
-            } else {NotificationCenter.default.post(name:Self.restore,object:entry.url)}
+        switch DocumentOpenSupport.resolveForOpening(entry.url) {
+        case .failure(let error):
+            self.cursor=oldCursor;self.pending.removeValue(forKey:entry.path)
+            self.changed()
+            ErrorFeedback.present(DocumentOpenSupport.captureOpenFailure(error,for:entry.url),recoveryTitle:"Choose Another File",recovery:{controller.openDocument(nil)})
+        case .success(let resolvedURL):
+            controller.openDocument(withContentsOf:resolvedURL,display:true){_,_,error in
+                if let error {
+                    self.cursor=oldCursor;self.pending.removeValue(forKey:entry.path)
+                    self.changed()
+                    ErrorFeedback.present(DocumentOpenSupport.captureOpenFailure(error,for:resolvedURL),recoveryTitle:"Choose Another File",recovery:{controller.openDocument(nil)})
+                } else {NotificationCenter.default.post(name:Self.restore,object:resolvedURL)}
+            }
         }
     }
 }

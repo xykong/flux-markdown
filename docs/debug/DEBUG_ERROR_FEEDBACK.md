@@ -232,3 +232,17 @@ of trapping on `precondition(Thread.isMainThread)`.
 If automatic relaunch fails, it captures `FailureKind.relaunch` (distinct from `.renderer`)
 and presents shared `ErrorFeedback` with an executable **Quit FluxMarkdown** primary action
 and contextual reporting across all 6 languages (`testAllIncidentGuidanceHasTranslationsForBothBundles`).
+
+### App-side document open recovery and classification (Issue #84, 2026-12-18)
+
+`DocumentContentTypes` and `DocumentOpenSupport` align `MarkdownDocument.readableContentTypes`
+and `WelcomeView.allowedContentTypes` with `Info.plist` (`public.markdown`, `net.ia.markdown`,
+all `com.fluxmarkdown.*` UTIs, and third-party UTIs mapped to supported extensions), resolve
+POSIX symlinks and Finder aliases before calling `NSDocumentController.openDocument(withContentsOf:)`,
+preserve underlying `DocumentReadFailure` incidents (preventing `.fileTooLarge` downgrade and
+duplicate capture), and record allowlisted `IncidentReason` values (`invalidInput`,
+`resourceUnavailable`, `operationFailed`) without exporting file paths, filenames, or raw UTIs.
+In-document local Markdown link failures (`MarkdownWebView.handleLinkClick`) now offer
+**Choose Another File** instead of reloading the origin document. Verified with unit tests
+(`DocumentOpenSupportTests`) and a real SwiftUI `DocumentGroup` probe; see
+[DEBUG_ISSUE_84_FILE_READ.md](DEBUG_ISSUE_84_FILE_READ.md).

@@ -291,11 +291,11 @@ final class RendererErrorRegistry {
     var sourceContext: (() -> (String, URL?)?)?
     private var contexts: [String: FeedbackMaterialContext] = [:]
     func beginDocument() -> String { scope = UUID(); incidents.removeAll(); contexts.removeAll(); sourceContext = nil; return scope.uuidString }
-    func nativeFailure(_ kind: FailureKind, error: Error? = nil, renderingBlocker: FailureKind? = nil) -> ErrorIncident {
-        let key = "native:" + kind.rawValue + ":" + (renderingBlocker?.rawValue ?? "none")
+    func nativeFailure(_ kind: FailureKind, error: Error? = nil, reason: IncidentReason? = nil, renderingBlocker: FailureKind? = nil) -> ErrorIncident {
+        let key = "native:" + kind.rawValue + ":" + (reason?.rawValue ?? "none") + ":" + (renderingBlocker?.rawValue ?? "none")
         let codes = ErrorIncident(kind: kind, source: .app, error: error).codes
         if let existing = incidents[key], existing.codes == codes { return existing }
-        let incident = ErrorFeedback.capture(kind, error: error, scope: scope, renderingBlocker: renderingBlocker)
+        let incident = ErrorFeedback.capture(kind, error: error, scope: scope, reason: reason, renderingBlocker: renderingBlocker)
         incidents[key] = incident
         return incident
     }
@@ -359,7 +359,9 @@ final class ErrorActionButton: NSButton {
 /// Foundation recovery options integrate with system-presented document errors.
 struct DocumentReadFailure: LocalizedError, RecoverableError, CustomNSError {
     let incident: ErrorIncident
-    init(kind: FailureKind, error: Error) { incident = ErrorFeedback.capture(kind, error: error) }
+    init(kind: FailureKind, error: Error, reason: IncidentReason? = nil) {
+        incident = ErrorFeedback.capture(kind, error: error, reason: reason)
+    }
     var errorDescription: String? { ErrorFeedback.text(incident.kind.title) }
     var recoverySuggestion: String? { ErrorFeedback.text(incident.guidance) + "\n\n" + ErrorFeedback.disclosure }
     var recoveryOptions: [String] { ["Choose Another File", "Report This Problem", "Review Feedback…", "Close"].map(ErrorFeedback.text) }

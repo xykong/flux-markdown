@@ -137,11 +137,24 @@ struct MarkdownWebView: NSViewRepresentable {
         private let blockCopyBridge = BlockCopyBridge()
         private let diagramExportBridge = DiagramExportBridge()
         let usage = UsageTelemetrySession(source: "app")
-        func showFailure(_ kind: FailureKind, error: Error? = nil, renderingBlocker: FailureKind? = nil, recoveryTitle: String = "Reload", recovery: (() -> Void)? = nil) {
+        func showFailure(_ kind: FailureKind, error: Error? = nil, reason: IncidentReason? = nil, renderingBlocker: FailureKind? = nil, recoveryTitle: String = "Reload", recovery: (() -> Void)? = nil) {
             guard let view = currentWebView else { return }
-            let incident = errorRegistry.nativeFailure(kind, error: error, renderingBlocker: renderingBlocker)
+            let incident = errorRegistry.nativeFailure(kind, error: error, reason: reason, renderingBlocker: renderingBlocker)
             IncidentNotice.attach(to: view, incident: incident, recoveryTitle: recoveryTitle,
                                   recovery: recovery ?? { [weak self] in self?.retryPreview() })
+        }
+        private func showOpenFailure(_ error: Error, for url: URL) {
+            guard let view = currentWebView else { return }
+            let incident: ErrorIncident
+            if let failure = DocumentOpenSupport.extractDocumentReadFailure(from: error) {
+                incident = failure.incident
+            } else {
+                let reason = DocumentOpenSupport.failureReason(for: error, url: url)
+                incident = errorRegistry.nativeFailure(.fileRead, error: error, reason: reason)
+            }
+            IncidentNotice.attach(to: view, incident: incident, recoveryTitle: "Choose Another File", recovery: {
+                NSDocumentController.shared.openDocument(nil)
+            })
         }
         private func showMathematicalExportFailure(_ kind: FailureKind, scope: UUID) {
             guard errorRegistry.scope == scope else { return }
@@ -1070,15 +1083,20 @@ struct MarkdownWebView: NSViewRepresentable {
             
             switch LinkNavigation.action(for: link) {
             case .openFluxMarkdown(let position):
-                let id = position.map { DocumentPositionStore.shared.set($0, for: targetURL) }
                 let originState=ReadingJourneyStore.shared.state(for:fileURL) ?? .initial
-                NSDocumentController.shared.openDocument(withContentsOf: targetURL, display: true) { _, _, error in
-                    if error != nil {
-                        if let id { DocumentPositionStore.shared.discard(for: targetURL, id: id) }
-                        self.showFailure(.fileRead, error: error)
-                    } else {
-                        ReadingJourneyStore.shared.followedLink(from:fileURL,state:originState,to:targetURL)
-                        NotificationCenter.default.post(name: DocumentPositionStore.notification, object: targetURL)
+                switch DocumentOpenSupport.resolveForOpening(targetURL) {
+                case .failure(let error):
+                    self.showOpenFailure(error, for: targetURL)
+                case .success(let resolvedURL):
+                    let id = position.map { DocumentPositionStore.shared.set($0, for: resolvedURL) }
+                    NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
+                        if let error {
+                            if let id { DocumentPositionStore.shared.discard(for: resolvedURL, id: id) }
+                            self.showOpenFailure(error, for: resolvedURL)
+                        } else {
+                            ReadingJourneyStore.shared.followedLink(from:fileURL,state:originState,to:resolvedURL)
+                            NotificationCenter.default.post(name: DocumentPositionStore.notification, object: resolvedURL)
+                        }
                     }
                 }
             case .openExternally:

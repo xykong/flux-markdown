@@ -10,17 +10,9 @@ struct WelcomeView: View {
 
     private let settingsWindowManager = SettingsWindowManager.shared
 
-    private let allowedContentTypes: [UTType] = {
-        var types: [UTType] = []
-        if let md = UTType(filenameExtension: "md") {
-            types.append(md)
-        }
-        if let tsv = UTType(filenameExtension: "tsv") {
-            types.append(tsv)
-        }
-        types.append(.plainText)
-        return types
-    }()
+    private var allowedContentTypes: [UTType] {
+        DocumentContentTypes.readableContentTypes
+    }
 
     var body: some View {
         ZStack {
@@ -214,8 +206,8 @@ struct WelcomeView: View {
         }
     }
 
-    private func reportOpenFailure(_ error: Error) {
-        let incident = ErrorFeedback.capture(.fileRead, error: error)
+    private func reportOpenFailure(_ error: Error, for url: URL? = nil) {
+        let incident = DocumentOpenSupport.captureOpenFailure(error, for: url)
         ErrorFeedback.present(incident, recoveryTitle: "Choose Another File", recovery: {
             openFilePicker()
         })
@@ -277,16 +269,31 @@ struct WelcomeView: View {
         var remaining = urls.count
         var reportedFailure = false
         for url in urls {
-            NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, error in
+            switch DocumentOpenSupport.resolveForOpening(url) {
+            case .failure(let error):
                 DispatchQueue.main.async {
                     remaining -= 1
                     if remaining <= 0 {
                         isOpening = false
                         closeIfAnyDocumentIsOpen()
                     }
-                    if let error, !reportedFailure {
+                    if !reportedFailure {
                         reportedFailure = true
-                        reportOpenFailure(error)
+                        reportOpenFailure(error, for: url)
+                    }
+                }
+            case .success(let resolvedURL):
+                NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
+                    DispatchQueue.main.async {
+                        remaining -= 1
+                        if remaining <= 0 {
+                            isOpening = false
+                            closeIfAnyDocumentIsOpen()
+                        }
+                        if let error, !reportedFailure {
+                            reportedFailure = true
+                            reportOpenFailure(error, for: resolvedURL)
+                        }
                     }
                 }
             }
