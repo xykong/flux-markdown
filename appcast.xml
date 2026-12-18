@@ -7,6 +7,35 @@
         <language>zh-CN</language>
 
         <item>
+            <title>Version 1.66.973</title>
+            <link>https://github.com/xykong/flux-markdown/releases/tag/v1.66.973</link>
+            <sparkle:version>973</sparkle:version>
+            <sparkle:shortVersionString>1.66.973</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
+            <pubDate>Fri, 18 Dec 2026 07:48:01 +0000</pubDate>
+            <enclosure
+                url="https://github.com/xykong/flux-markdown/releases/download/v1.66.973/FluxMarkdown.dmg"
+                sparkle:edSignature="73PZWJGxhnPnqr072/bn0VH3Ti6/eQ8fDANLhb/9TDmvu+MifQ6nfLV3h+c1FI9cofhZXe2psRtzIENfBaHTCg=="
+                length="33402457"
+                type="application/octet-stream" />
+            <description><![CDATA[
+                <h2>更新内容</h2>
+<h3>Fixed</h3>
+<ul>
+<li><strong>Opening Markdown files with third-party UTIs (<code>NSCocoaErrorDomain:256</code>)</strong>: Added <code>public.markdown</code>, <code>net.ia.markdown</code>, and all declared/regular-file Markdown extension UTIs to <code>MarkdownDocument.readableContentTypes</code>, <code>WelcomeView</code>'s open panel, and <code>UTImportedTypeDeclarations</code>, while filtering out package/directory/non-document types, guarding <code>FileWrapper.isRegularFile</code> before reading, and keeping <code>writableContentTypes</code> narrow. This fixes cases where apps such as Microsoft Word register <code>public.markdown</code> without <code>public.plain-text</code> conformance—especially on macOS 14—allowing Quick Look to preview a file while the host app previously rejected it with <code>NSCocoaErrorDomain:256 → NSCocoaErrorDomain:256</code>. Thanks to <a href="https://github.com/hy200104">@hy200104</a> for reporting <a href="https://github.com/xykong/flux-markdown/issues/84">#84</a> (confirmation on the reporter's specific file is still pending).</li>
+<li><strong>Opening symbolic links and Finder aliases</strong>: Resolved POSIX symlinks using kernel <code>realpath</code> semantics (including relative paths through symlinked directories with <code>..</code>) and Finder aliases in a bounded, cycle-checked off-main-thread loop across Quick Look handoff, Welcome drag-and-drop/picker, <strong>File → Open Recent</strong> (deduplicating reopened alias entries), Reading Journey back/forward navigation, in-document local links, post-update restoration, and CLI <code>--export-pdf</code> (while preserving the requested default PDF output location). Also guarded stale navigation/link callbacks, preserved <code>.fileTooLarge</code> incidents with <strong>Open in External Editor</strong> recovery, classified document open failures into privacy-safe categories (<code>invalidInput</code> / <code>resourceUnavailable</code>), and redacted private paths from native debug logs. Thanks to <a href="https://github.com/hy200104">@hy200104</a> for reporting <a href="https://github.com/xykong/flux-markdown/issues/84">#84</a>.</li>
+</ul>
+<h3>Security</h3>
+<ul>
+<li><strong>DOMPurify &amp; dependency updates</strong>: Upgraded <code>dompurify</code> to <code>3.5.1</code> and patched transitive renderer dependency audit issues.</li>
+</ul>
+<p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.66.973">查看完整更新日志</a></p>
+            ]]></description>
+        </item>
+        
+
+
+        <item>
             <title>Version 1.65.962</title>
             <link>https://github.com/xykong/flux-markdown/releases/tag/v1.65.962</link>
             <sparkle:version>962</sparkle:version>
@@ -391,23 +420,6 @@
             <description><![CDATA[
                 <h2>更新内容</h2><h3>Fixed</h3><ul><li><strong>Letter sequence typography</strong> (#68): Preserve <code>(c)</code> / <code>(C)</code> after matching <code>(b)</code> / <code>(B)</code> sequence markers, including across paragraphs, list items and inline formatting. Independent copyright abbreviations and other smart typography retain their existing behavior. Thanks to <a href="https://github.com/lgsoltek">@lgsoltek</a> for reporting <a href="https://github.com/xykong/flux-markdown/issues/68">#68</a> and suggesting automatic sequence detection.</li></ul><p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.46.779">查看完整更新日志</a></p>
             ]]></description>
-        </item>
-        
-        <item>
-            <title>Version 1.45.774</title>
-            <link>https://github.com/xykong/flux-markdown/releases/tag/v1.45.774</link>
-            <sparkle:version>774</sparkle:version>
-            <sparkle:shortVersionString>1.45.774</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
-            <pubDate>Sat, 07 Nov 2026 08:14:06 +0000</pubDate>
-            <enclosure
-                url="https://github.com/xykong/flux-markdown/releases/download/v1.45.774/FluxMarkdown.dmg"
-                sparkle:edSignature="6lDKqLpqdOJVYaxDnrXlxhS44aTOhTZyhSm/nwD2yqg2SMquaQSkHDQkEb0nqM3z2z77Zqs1QBADOElBc1qCAg=="
-                length="45277706"
-                type="application/octet-stream" />
-            <description><![CDATA[
-                <h2>更新内容</h2><h3>Added</h3><ul><li><strong>Lightweight Markdown extensions</strong> (#64): Render definition lists, document-scoped abbreviation titles and <code>++inserted text++</code>, preserving code literals and semantic HTML/PDF output. This addresses the first non-math compatibility batch, not all dialects in the supplied corpus. Thanks to <a href="https://github.com/MxJ24">@MxJ24</a> for the feedback in <a href="https://github.com/xykong/flux-markdown/issues/64">#64</a>.</li><li><strong>Quick Look diagnostic session</strong>: Collect one bounded self-test/Finder comparison into a local, allowlisted ZIP without repairs or uploads. Trace dedicated test fixtures by extension identity, request and preview mode; keep missing evidence and user-observed outcomes separate. Supports investigation of #58 and the historical #49 report without claiming either root cause is fixed. Thanks to <a href="https://github.com/ajeantt12">@ajeantt12</a> for the feedback in <a href="https://github.com/xykong/flux-markdown/issues/49">#49</a>. Thanks to <a href="https://github.com/DevJayHay">@DevJayHay</a> for the feedback in <a href="https://github.com/xykong/flux-markdown/issues/58">#58</a>.</li></ul><h3>Fixed</h3><ul><li><strong>Runtime dependency security</strong>: Update DOMPurify to 3.4.17 and markdown-it to the compatible 14.3.3 patch; runtime npm audit reports no findings at verification.</li><li><strong>RTL contents</strong>: Follow each heading’s own text direction for contents alignment, indentation and the active marker, independently of interface language. Give Arabic/Hebrew-only headings nonempty, unique navigation targets while preserving existing nonempty anchors.</li><li><strong>Quick Look self-test accuracy</strong>: Require the expected extension executable, version and build, plus a completed current render with visible test content. Other app copies, missing/error output, hidden content and stale/source-mode renders no longer qualify as a verified preview. This improves diagnostics; it does not establish a fix for the unresolved Finder fallback reports #49/#58.</li></ul><p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.45.774">查看完整更新日志</a></p>
-]]></description>
         </item>
     </channel>
 </rss>
