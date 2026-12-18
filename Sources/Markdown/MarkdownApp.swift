@@ -108,35 +108,40 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard let request = DocumentOpenRequest(url: url) else { return }
         os_log("Document URL request received; position=%{public}@ placement=%{public}d", type: .info,
                request.position == nil ? "none" : "explicit", request.windowPlacement == nil ? 0 : 1)
-        let resolvedURL: URL
-        switch DocumentOpenSupport.resolveForOpening(request.fileURL) {
-        case .success(let url):
-            resolvedURL = url
-        case .failure(let error):
-            let incident = DocumentOpenSupport.captureOpenFailure(error, for: request.fileURL)
-            ErrorFeedback.present(incident, recoveryTitle: "Choose Another File", recovery: {
-                NSDocumentController.shared.openDocument(nil)
-            })
-            return
-        }
-        let id = request.position.map { DocumentPositionStore.shared.set($0, for: resolvedURL) }
-        let searchID = request.wantsSearch ? DocumentPositionStore.searchRequests.set(.search, for: resolvedURL) : nil
-        let placementID = request.windowPlacement.map { DocumentWindowPlacementStore.shared.set($0, for: resolvedURL) }
-        NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { document, alreadyOpen, error in
-            if let error {
-                if let id { DocumentPositionStore.shared.discard(for: resolvedURL, id: id) }
-                if let searchID { DocumentPositionStore.searchRequests.discard(for: resolvedURL, id: searchID) }
-                if let placementID { DocumentWindowPlacementStore.shared.discard(for: resolvedURL, id: placementID) }
-                let incident = DocumentOpenSupport.captureOpenFailure(error, for: resolvedURL)
-                ErrorFeedback.present(incident, recoveryTitle: "Choose Another File", recovery: {
-                    NSDocumentController.shared.openDocument(nil)
-                })
-                return
+        DocumentOpenSupport.resolveForOpeningAsync(request.fileURL) { result in
+            switch result {
+            case .failure(let error):
+                DocumentOpenSupport.captureOpenFailureAsync(error, for: request.fileURL) { incident in
+                    let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: request.fileURL) {
+                        NSDocumentController.shared.openDocument(nil)
+                    }
+                    ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                }
+            case .success(let resolvedURL):
+                let id = request.position.map { DocumentPositionStore.shared.set($0, for: resolvedURL) }
+                let searchID = request.wantsSearch ? DocumentPositionStore.searchRequests.set(.search, for: resolvedURL) : nil
+                let placementID = request.windowPlacement.map { DocumentWindowPlacementStore.shared.set($0, for: resolvedURL) }
+                NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { document, alreadyOpen, error in
+                    DispatchQueue.main.async {
+                        if let error {
+                            if let id { DocumentPositionStore.shared.discard(for: resolvedURL, id: id) }
+                            if let searchID { DocumentPositionStore.searchRequests.discard(for: resolvedURL, id: searchID) }
+                            if let placementID { DocumentWindowPlacementStore.shared.discard(for: resolvedURL, id: placementID) }
+                            DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { incident in
+                                let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: resolvedURL) {
+                                    NSDocumentController.shared.openDocument(nil)
+                                }
+                                ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                            }
+                            return
+                        }
+                        if alreadyOpen, let window = document?.windowControllers.first?.window {
+                            WindowAccessor.applyPendingSearchPlacement(to: window, for: resolvedURL)
+                        }
+                        NotificationCenter.default.post(name: DocumentPositionStore.notification, object: resolvedURL)
+                    }
+                }
             }
-            if alreadyOpen, let window = document?.windowControllers.first?.window {
-                WindowAccessor.applyPendingSearchPlacement(to: window, for: resolvedURL)
-            }
-            NotificationCenter.default.post(name: DocumentPositionStore.notification, object: resolvedURL)
         }
     }
 

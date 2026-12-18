@@ -40,7 +40,8 @@ final class ReadingJourneyStore:ObservableObject {
     private var records: [Entry]=[]
     private(set) var history: [Entry]=[]
     private(set) var cursor = -1
-    private var pending: [String:ReadingSnapshot]=[:]
+    private var pending: [String: (token: UInt64, state: ReadingSnapshot)]=[:]
+    private var navigationToken: UInt64 = 0
     init(defaults:UserDefaults = .standard) {
         self.defaults=defaults
         if let data=defaults.data(forKey:key), data.count<=1024*1024,
@@ -80,27 +81,60 @@ final class ReadingJourneyStore:ObservableObject {
         save(state,for:url)
         let next=cursor+(direction<0 ? -1:1)
         guard history.indices.contains(next) else{return nil}
-        cursor=next;let entry=history[next];pending[entry.path]=entry.state
+        cursor=next;let entry=history[next];pending[entry.path]=(navigationToken, entry.state)
         save(entry.state,for:entry.url)
         changed()
         return entry
     }
-    func consumeRestore(for url:URL)->ReadingSnapshot? {pending.removeValue(forKey:Self.path(url))}
+    func consumeRestore(for url:URL)->ReadingSnapshot? {pending.removeValue(forKey:Self.path(url))?.state}
     func navigate(_ direction:Int,from url:URL,state:ReadingSnapshot,controller:DocumentOpening = NSDocumentController.shared) {
+        save(state,for:url)
+        let next=cursor+(direction<0 ? -1:1)
+        guard history.indices.contains(next) else{return}
         let oldCursor=cursor
-        guard let entry=step(direction,from:url,state:state) else{return}
-        switch DocumentOpenSupport.resolveForOpening(entry.url) {
-        case .failure(let error):
-            self.cursor=oldCursor;self.pending.removeValue(forKey:entry.path)
-            self.changed()
-            ErrorFeedback.present(DocumentOpenSupport.captureOpenFailure(error,for:entry.url),recoveryTitle:"Choose Another File",recovery:{controller.openDocument(nil)})
-        case .success(let resolvedURL):
-            controller.openDocument(withContentsOf:resolvedURL,display:true){_,_,error in
-                if let error {
-                    self.cursor=oldCursor;self.pending.removeValue(forKey:entry.path)
-                    self.changed()
-                    ErrorFeedback.present(DocumentOpenSupport.captureOpenFailure(error,for:resolvedURL),recoveryTitle:"Choose Another File",recovery:{controller.openDocument(nil)})
-                } else {NotificationCenter.default.post(name:Self.restore,object:resolvedURL)}
+        let entry=history[next]
+        navigationToken &+= 1
+        let token=navigationToken
+        cursor=next
+        changed()
+        DocumentOpenSupport.resolveForOpeningAsync(entry.url) { result in
+            guard self.navigationToken == token else { return }
+            switch result {
+            case .failure(let error):
+                self.cursor=oldCursor
+                self.changed()
+                DocumentOpenSupport.captureOpenFailureAsync(error, for: entry.url) { incident in
+                    let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: entry.url) { controller.openDocument(nil) }
+                    ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                }
+            case .success(let resolvedURL):
+                let resolvedKey = Self.path(resolvedURL)
+                self.pending[resolvedKey] = (token, entry.state)
+                self.save(entry.state, for: resolvedURL)
+                controller.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
+                    DispatchQueue.main.async {
+                        if let error {
+                            if self.pending[resolvedKey]?.token == token {
+                                self.pending.removeValue(forKey: resolvedKey)
+                            }
+                            guard self.navigationToken == token else { return }
+                            self.cursor = oldCursor
+                            self.changed()
+                            DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { incident in
+                                let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: resolvedURL) { controller.openDocument(nil) }
+                                ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                            }
+                        } else {
+                            guard self.navigationToken == token else {
+                                if self.pending[resolvedKey]?.token == token {
+                                    self.pending.removeValue(forKey: resolvedKey)
+                                }
+                                return
+                            }
+                            NotificationCenter.default.post(name: Self.restore, object: resolvedURL)
+                        }
+                    }
+                }
             }
         }
     }

@@ -73,13 +73,21 @@ public class UpdateRestorationManager {
         // Schedule the file opening with a slight delay to ensure the app is fully launched.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self, LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
-            let resolvedURL = DocumentOpenSupport.resolve(fileURL)
-            NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
-                if error != nil {
-                    os_log("Could not reopen the previous document after the update", log: Self.logger, type: .error)
+            DocumentOpenSupport.resolveForOpeningAsync(fileURL) { [weak self] result in
+                guard let self, LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
+                switch result {
+                case .failure:
+                    os_log("Could not resolve the previous document after the update", log: Self.logger, type: .error)
                     self.clearLastOpenedFile()
-                } else {
-                    os_log("Reopened the previous document after the update", log: Self.logger, type: .info)
+                case .success(let resolvedURL):
+                    NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
+                        if error != nil {
+                            os_log("Could not reopen the previous document after the update", log: Self.logger, type: .error)
+                            self.clearLastOpenedFile()
+                        } else {
+                            os_log("Reopened the previous document after the update", log: Self.logger, type: .info)
+                        }
+                    }
                 }
             }
         }

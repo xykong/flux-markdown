@@ -42,7 +42,10 @@ enum BoundedFileReader {
         var metadataURL = url
         metadataURL.removeAllCachedResourceValues()
         let values = try metadataURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        guard values.isRegularFile == true, (values.fileSize ?? 0) <= maxBytes else {
+        guard values.isRegularFile == true else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        guard (values.fileSize ?? 0) <= maxBytes else {
             throw CocoaError(.fileReadTooLarge)
         }
         let file = try FileHandle(forReadingFrom: url)

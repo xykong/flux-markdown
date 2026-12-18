@@ -26,20 +26,30 @@ struct RecentDocumentCommands: Commands {
     }
 
     private func open(_ url: URL) {
-        switch DocumentOpenSupport.resolveForOpening(url) {
-        case .failure(let error):
-            let incident = DocumentOpenSupport.captureOpenFailure(error, for: url)
-            ErrorFeedback.present(incident, recoveryTitle: "Choose Another File", recovery: {
-                NSDocumentController.shared.openDocument(nil)
-            })
-        case .success(let resolvedURL):
-            NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
-                if let error {
-                    let incident = DocumentOpenSupport.captureOpenFailure(error, for: resolvedURL)
-                    ErrorFeedback.present(incident, recoveryTitle: "Choose Another File", recovery: {
+        DocumentOpenSupport.resolveForOpeningAsync(url) { result in
+            switch result {
+            case .failure(let error):
+                DocumentOpenSupport.captureOpenFailureAsync(error, for: url) { incident in
+                    let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: url) {
                         NSDocumentController.shared.openDocument(nil)
-                    })
-                } else { history.record(resolvedURL) }
+                    }
+                    ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                }
+            case .success(let resolvedURL):
+                NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
+                    DispatchQueue.main.async {
+                        if let error {
+                            DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { incident in
+                                let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: resolvedURL) {
+                                    NSDocumentController.shared.openDocument(nil)
+                                }
+                                ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                            }
+                        } else {
+                            history.record(resolvedURL, replacing: resolvedURL != url ? url : nil)
+                        }
+                    }
+                }
             }
         }
     }

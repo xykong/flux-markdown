@@ -23,9 +23,16 @@ final class RecentDocumentHistory: ObservableObject {
         save(systemURLs)
     }
 
-    func record(_ url: URL) {
+    func record(_ url: URL, replacing previousURL: URL? = nil) {
         guard url.isFileURL else { return }
-        save([url] + urls)
+        let existing: [URL]
+        if let previousURL, previousURL.isFileURL {
+            let previousPath = previousURL.standardizedFileURL.path
+            existing = urls.filter { $0.standardizedFileURL.path != previousPath }
+        } else {
+            existing = urls
+        }
+        save([url] + existing)
     }
 
     func clear() { objectWillChange.send(); defaults.set([String](), forKey: key) }

@@ -237,12 +237,14 @@ and contextual reporting across all 6 languages (`testAllIncidentGuidanceHasTran
 
 `DocumentContentTypes` and `DocumentOpenSupport` align `MarkdownDocument.readableContentTypes`
 and `WelcomeView.allowedContentTypes` with `Info.plist` (`public.markdown`, `net.ia.markdown`,
-all `com.fluxmarkdown.*` UTIs, and third-party UTIs mapped to supported extensions), resolve
-POSIX symlinks and Finder aliases before calling `NSDocumentController.openDocument(withContentsOf:)`,
-preserve underlying `DocumentReadFailure` incidents (preventing `.fileTooLarge` downgrade and
-duplicate capture), and record allowlisted `IncidentReason` values (`invalidInput`,
-`resourceUnavailable`, `operationFailed`) without exporting file paths, filenames, or raw UTIs.
-In-document local Markdown link failures (`MarkdownWebView.handleLinkClick`) now offer
-**Choose Another File** instead of reloading the origin document. Verified with unit tests
-(`DocumentOpenSupportTests`) and a real SwiftUI `DocumentGroup` probe; see
+all `com.fluxmarkdown.*` UTIs, and regular-file third-party UTIs mapped to supported extensions),
+filter package/directory/link/media UTIs and keep `MarkdownDocument.writableContentTypes` narrow,
+guard `FileWrapper.isRegularFile` before accessing `regularFileContents`, resolve POSIX symlinks
+(`lstat` + `realpath`) and Finder aliases off the main thread in a bounded cycle-checked loop,
+preserve wrapped or stripped `DocumentReadFailure` incidents (preventing `.fileTooLarge` downgrade
+and offering **Open in External Editor** on the failed target), guard stale callbacks in
+`ReadingJourneyStore` and `MarkdownWebView`, and record allowlisted `IncidentReason` values
+(`invalidInput`, `resourceUnavailable`, `operationFailed`) without exporting file paths,
+filenames, or raw UTIs. Verified with unit tests (`DocumentOpenSupportTests`), a real SwiftUI
+`DocumentGroup` probe, and Release CLI symlink PDF export; see
 [DEBUG_ISSUE_84_FILE_READ.md](DEBUG_ISSUE_84_FILE_READ.md).

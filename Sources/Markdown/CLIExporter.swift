@@ -14,18 +14,28 @@ final class CLIAppDelegate: NSObject, NSApplicationDelegate {
 
         let inputPath  = args[idx + 1]
         let outputPath = args.count > idx + 2 ? args[idx + 2] : nil
-        let inputURL   = URL(fileURLWithPath: inputPath).standardizedFileURL
+        let rawInputURL = URL(fileURLWithPath: inputPath)
 
-        guard FileManager.default.fileExists(atPath: inputURL.path) else {
-            fputs("Error: file not found: \(inputURL.path)\n", stderr)
-            CLIErrorGuidance.printReport(); exit(1)
-        }
-
+        // Derive the default output path from the requested input location before following symlinks/aliases.
         let outputURL: URL
         if let op = outputPath {
             outputURL = URL(fileURLWithPath: op).standardizedFileURL
         } else {
-            outputURL = inputURL.deletingPathExtension().appendingPathExtension("pdf")
+            outputURL = rawInputURL.standardizedFileURL.deletingPathExtension().appendingPathExtension("pdf")
+        }
+
+        let inputURL: URL
+        switch DocumentOpenSupport.resolveForOpening(rawInputURL) {
+        case .success(let resolved):
+            inputURL = resolved
+        case .failure:
+            fputs("Error: file not found: \(rawInputURL.path)\n", stderr)
+            CLIErrorGuidance.printReport(); exit(1)
+        }
+
+        guard FileManager.default.fileExists(atPath: inputURL.path) else {
+            fputs("Error: file not found: \(rawInputURL.path)\n", stderr)
+            CLIErrorGuidance.printReport(); exit(1)
         }
 
         exporter = CLIExporter(input: inputURL, output: outputURL)

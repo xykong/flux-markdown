@@ -143,18 +143,28 @@ struct MarkdownWebView: NSViewRepresentable {
             IncidentNotice.attach(to: view, incident: incident, recoveryTitle: recoveryTitle,
                                   recovery: recovery ?? { [weak self] in self?.retryPreview() })
         }
-        private func showOpenFailure(_ error: Error, for url: URL) {
-            guard let view = currentWebView else { return }
-            let incident: ErrorIncident
-            if let failure = DocumentOpenSupport.extractDocumentReadFailure(from: error) {
-                incident = failure.incident
-            } else {
-                let reason = DocumentOpenSupport.failureReason(for: error, url: url)
-                incident = errorRegistry.nativeFailure(.fileRead, error: error, reason: reason)
+        private func showOpenFailure(_ error: Error, for url: URL, expectedScope: UUID, expectedOrigin: URL) {
+            let present: (ErrorIncident) -> Void = { [weak self] incident in
+                guard let self,
+                      self.errorRegistry.scope == expectedScope,
+                      self.currentFileURL == expectedOrigin,
+                      let view = self.currentWebView else { return }
+                let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: url) {
+                    NSDocumentController.shared.openDocument(nil)
+                }
+                IncidentNotice.attach(to: view, incident: incident, recoveryTitle: recovery.title, recovery: recovery.action)
             }
-            IncidentNotice.attach(to: view, incident: incident, recoveryTitle: "Choose Another File", recovery: {
-                NSDocumentController.shared.openDocument(nil)
-            })
+            if let failure = DocumentOpenSupport.extractDocumentReadFailure(from: error) {
+                present(failure.incident)
+                return
+            }
+            DocumentOpenSupport.classifyOpenFailureAsync(error, for: url) { [weak self] kind, reason in
+                guard let self,
+                      self.errorRegistry.scope == expectedScope,
+                      self.currentFileURL == expectedOrigin else { return }
+                let incident = self.errorRegistry.nativeFailure(kind, error: error, reason: reason)
+                present(incident)
+            }
         }
         private func showMathematicalExportFailure(_ kind: FailureKind, scope: UUID) {
             guard errorRegistry.scope == scope else { return }
@@ -403,7 +413,7 @@ struct MarkdownWebView: NSViewRepresentable {
                   let window = webView.window,
                   window.isKeyWindow || window.windowController?.document === NSDocumentController.shared.currentDocument,
                   let url = currentFileURL else { return }
-            os_log("🔄 Manual reload triggered: %{public}@", log: logger, type: .default, url.lastPathComponent)
+            os_log("🔄 Manual reload triggered: %{private}@", log: logger, type: .default, url.lastPathComponent)
             webView.evaluateJavaScript("window.clearDiffMarks && window.clearDiffMarks();", completionHandler: nil)
             reloadFromDisk(url: url, force: true) { success in
                 NotificationCenter.default.post(name: success ? .reloadFileSucceeded : .reloadFileFailed, object: window)
@@ -763,7 +773,7 @@ struct MarkdownWebView: NSViewRepresentable {
             if message.name == "blockCopy" { blockCopyBridge.handle(message, generation: errorRegistry.scope.uuidString, enabled: AppearancePreference.shared.showCopyButtons); return }
             if message.name == "errorFeedback" { errorRegistry.handle(message.body); return }
             if message.name == "logger", let body = message.body as? String {
-                os_log("JS Log: %{public}@", log: logger, type: .debug, body)
+                os_log("JS Log: %{private}@", log: logger, type: .debug, body)
                 
                 if body == "rendererReady" {
                     rendererTimeout?.cancel()
@@ -785,7 +795,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 let inset = ReadingToolbarLayout.trailingInset(body: message.body, zoom: 1)
                 NotificationCenter.default.post(name: ReadingToolbarLayout.notification, object: currentFileURL, userInfo: ["inset": inset])
             } else if message.name == "linkClicked", let href = message.body as? String {
-                os_log("🔵 Link clicked from JS: %{public}@", log: logger, type: .default, href)
+                os_log("🔵 Link clicked from JS: %{private}@", log: logger, type: .default, href)
                 handleLinkClick(href: href)
             }
         }
@@ -1060,7 +1070,7 @@ struct MarkdownWebView: NSViewRepresentable {
             }
             if href.starts(with: "http://") || href.starts(with: "https://") {
                 if let url = URL(string: href) {
-                    os_log("🔵 Opening external URL: %{public}@", log: logger, type: .default, href)
+                    os_log("🔵 Opening external URL: %{private}@", log: logger, type: .default, href)
                     if !NSWorkspace.shared.open(url) { showDestinationFailure(url) }
                 }
                 return
@@ -1083,19 +1093,32 @@ struct MarkdownWebView: NSViewRepresentable {
             
             switch LinkNavigation.action(for: link) {
             case .openFluxMarkdown(let position):
-                let originState=ReadingJourneyStore.shared.state(for:fileURL) ?? .initial
-                switch DocumentOpenSupport.resolveForOpening(targetURL) {
-                case .failure(let error):
-                    self.showOpenFailure(error, for: targetURL)
-                case .success(let resolvedURL):
-                    let id = position.map { DocumentPositionStore.shared.set($0, for: resolvedURL) }
-                    NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
-                        if let error {
-                            if let id { DocumentPositionStore.shared.discard(for: resolvedURL, id: id) }
-                            self.showOpenFailure(error, for: resolvedURL)
-                        } else {
-                            ReadingJourneyStore.shared.followedLink(from:fileURL,state:originState,to:resolvedURL)
-                            NotificationCenter.default.post(name: DocumentPositionStore.notification, object: resolvedURL)
+                let originState = ReadingJourneyStore.shared.state(for: fileURL) ?? .initial
+                let expectedScope = errorRegistry.scope
+                let expectedOrigin = fileURL
+                DocumentOpenSupport.resolveForOpeningAsync(targetURL) { [weak self] result in
+                    guard let self,
+                          self.errorRegistry.scope == expectedScope,
+                          self.currentFileURL == expectedOrigin else { return }
+                    switch result {
+                    case .failure(let error):
+                        self.showOpenFailure(error, for: targetURL, expectedScope: expectedScope, expectedOrigin: expectedOrigin)
+                    case .success(let resolvedURL):
+                        let id = position.map { DocumentPositionStore.shared.set($0, for: resolvedURL) }
+                        NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { [weak self] _, _, error in
+                            DispatchQueue.main.async {
+                                if let error {
+                                    if let id { DocumentPositionStore.shared.discard(for: resolvedURL, id: id) }
+                                    self?.showOpenFailure(error, for: resolvedURL, expectedScope: expectedScope, expectedOrigin: expectedOrigin)
+                                } else {
+                                    if let self,
+                                       self.errorRegistry.scope == expectedScope,
+                                       self.currentFileURL == expectedOrigin {
+                                        ReadingJourneyStore.shared.followedLink(from: expectedOrigin, state: originState, to: resolvedURL)
+                                    }
+                                    NotificationCenter.default.post(name: DocumentPositionStore.notification, object: resolvedURL)
+                                }
+                            }
                         }
                     }
                 }

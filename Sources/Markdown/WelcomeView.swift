@@ -207,10 +207,12 @@ struct WelcomeView: View {
     }
 
     private func reportOpenFailure(_ error: Error, for url: URL? = nil) {
-        let incident = DocumentOpenSupport.captureOpenFailure(error, for: url)
-        ErrorFeedback.present(incident, recoveryTitle: "Choose Another File", recovery: {
-            openFilePicker()
-        })
+        DocumentOpenSupport.captureOpenFailureAsync(error, for: url) { incident in
+            let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: url) {
+                openFilePicker()
+            }
+            ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+        }
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
@@ -249,7 +251,7 @@ struct WelcomeView: View {
 
         group.notify(queue: .main) {
             if !urls.isEmpty {
-                open(urls: urls)
+                open(urls: urls, initialFailure: firstError)
             } else {
                 isOpening = false
                 if let firstError {
@@ -260,39 +262,39 @@ struct WelcomeView: View {
         return true
     }
 
-    private func open(urls: [URL]) {
+    private func open(urls: [URL], initialFailure: Error? = nil) {
         guard !urls.isEmpty else {
             isOpening = false
+            if let initialFailure {
+                reportOpenFailure(initialFailure)
+            }
             return
         }
 
         var remaining = urls.count
-        var reportedFailure = false
+        var firstFailure: (error: Error, url: URL?)? = initialFailure.map { ($0, nil) }
+        func finishOne(error: Error?, url: URL?) {
+            if let error, firstFailure == nil {
+                firstFailure = (error, url)
+            }
+            remaining -= 1
+            guard remaining <= 0 else { return }
+            isOpening = false
+            closeIfAnyDocumentIsOpen()
+            if let failure = firstFailure {
+                reportOpenFailure(failure.error, for: failure.url)
+            }
+        }
+
         for url in urls {
-            switch DocumentOpenSupport.resolveForOpening(url) {
-            case .failure(let error):
-                DispatchQueue.main.async {
-                    remaining -= 1
-                    if remaining <= 0 {
-                        isOpening = false
-                        closeIfAnyDocumentIsOpen()
-                    }
-                    if !reportedFailure {
-                        reportedFailure = true
-                        reportOpenFailure(error, for: url)
-                    }
-                }
-            case .success(let resolvedURL):
-                NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
-                    DispatchQueue.main.async {
-                        remaining -= 1
-                        if remaining <= 0 {
-                            isOpening = false
-                            closeIfAnyDocumentIsOpen()
-                        }
-                        if let error, !reportedFailure {
-                            reportedFailure = true
-                            reportOpenFailure(error, for: resolvedURL)
+            DocumentOpenSupport.resolveForOpeningAsync(url) { result in
+                switch result {
+                case .failure(let error):
+                    finishOne(error: error, url: url)
+                case .success(let resolvedURL):
+                    NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
+                        DispatchQueue.main.async {
+                            finishOne(error: error, url: resolvedURL)
                         }
                     }
                 }

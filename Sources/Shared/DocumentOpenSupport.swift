@@ -1,9 +1,10 @@
 import AppKit
+import Darwin
 import Foundation
 import UniformTypeIdentifiers
 
-/// Single source of truth for readable Markdown/TSV content types shared by
-/// `MarkdownDocument` (`DocumentGroup`) and `WelcomeView`'s open panel.
+/// Single source of truth for readable and writable Markdown/TSV content types
+/// shared by `MarkdownDocument` (`DocumentGroup`) and `WelcomeView`'s open panel.
 enum DocumentContentTypes {
     /// Every UTI declared in `Sources/Markdown/Info.plist` `CFBundleDocumentTypes`,
     /// ordered with canonical Markdown first so new documents default to `.md`.
@@ -27,21 +28,46 @@ enum DocumentContentTypes {
         "public.tab-separated-values-text",
     ]
 
+    private static let declaredIdentifierSet = Set(declaredIdentifiers)
+
     /// Supported filename extensions (matches `LinkNavigation.documentExtensions`).
     static let supportedExtensions: [String] = [
         "md", "markdown", "mdown", "mkd", "mkdn", "mkdown", "mdwn",
         "mdx", "rmd", "qmd", "mdoc", "mdc", "mmd", "livemd", "tsv",
     ]
 
+    /// Rejects non-regular-file types (packages, directories, symlinks, aliases) and
+    /// unrelated binary media/archive/executable types so third-party extension collisions
+    /// can never route a package `FileWrapper` into `MarkdownDocument`.
+    static func isReadableCandidate(_ type: UTType) -> Bool {
+        if type.conforms(to: .directory)
+            || type.conforms(to: .package)
+            || type.conforms(to: .symbolicLink)
+            || type.conforms(to: .aliasFile) {
+            return false
+        }
+        if declaredIdentifierSet.contains(type.identifier) {
+            return true
+        }
+        if type.conforms(to: .image)
+            || type.conforms(to: .audiovisualContent)
+            || type.conforms(to: .archive)
+            || type.conforms(to: .pdf)
+            || type.conforms(to: .executable) {
+            return false
+        }
+        return true
+    }
+
     /// Content types accepted by SwiftUI's `PlatformDocumentController` and `NSOpenPanel`.
-    /// Includes all declared UTIs plus every LaunchServices/dynamic UTI mapped to a
-    /// supported extension — even when a third-party app (e.g., Microsoft Word's
+    /// Includes all declared UTIs plus every regular-file LaunchServices/dynamic UTI mapped
+    /// to a supported extension — even when a third-party app (e.g., Microsoft Word's
     /// `public.markdown`) omits `public.plain-text` conformance — plus `.plainText`.
     static var readableContentTypes: [UTType] {
         var result: [UTType] = []
         var seen = Set<String>()
         func append(_ type: UTType?) {
-            guard let type, seen.insert(type.identifier).inserted else { return }
+            guard let type, isReadableCandidate(type), seen.insert(type.identifier).inserted else { return }
             result.append(type)
         }
 
@@ -61,35 +87,121 @@ enum DocumentContentTypes {
         return result
     }
 
+    /// Narrow deterministic writable types for `MarkdownDocument` so SwiftUI never
+    /// advertises third-party or dynamic UTIs as save formats.
+    static var writableContentTypes: [UTType] {
+        var result: [UTType] = []
+        var seen = Set<String>()
+        func append(_ type: UTType?) {
+            guard let type, !type.isDynamic, isReadableCandidate(type), seen.insert(type.identifier).inserted else { return }
+            result.append(type)
+        }
+        append(UTType("net.daringfireball.markdown"))
+        append(.plainText)
+        append(.tabSeparatedText)
+        return result
+    }
+
     static func accepts(_ contentType: UTType) -> Bool {
         readableContentTypes.contains { contentType.conforms(to: $0) }
     }
 }
 
-/// Shared URL normalization and failure classification for app-side document opens.
+/// Shared URL resolution, off-main-thread helpers, and privacy-safe failure
+/// classification for app-side and CLI document opens.
 enum DocumentOpenSupport {
     private static let iCloudFaultType = UTType("com.apple.icloud-file-fault")
+    private static let ioQueue = DispatchQueue(label: "com.xykong.Markdown.DocumentOpenSupport", qos: .userInitiated)
+    private static let maxResolutionHops = 16
 
-    /// Resolves POSIX symlinks (absolute, relative, chained) and Finder aliases so
-    /// `NSDocumentController.openDocument(withContentsOf:)` does not reject them as
-    /// `public.symlink` / `com.apple.alias-file` with `NSCocoaErrorDomain:256 → 256`.
-    /// Returns an explicit error for unresolvable broken aliases or symlink loops.
+    private struct FileIdentity: Hashable {
+        let dev: dev_t
+        let ino: ino_t
+    }
+
+    /// Resolves POSIX symlinks using kernel `realpath` semantics FIRST (preserving
+    /// directory-symlink + `..` traversal) and then resolves macOS Finder aliases in a
+    /// bounded cycle-checked loop. Prevents AppKit from rejecting symlinks/aliases as
+    /// `public.symlink` / `com.apple.alias-file` with `NSCocoaErrorDomain:256 → 256`,
+    /// while leaving ordinary regular files on their original path (e.g. preserving `/var`).
     static func resolveForOpening(_ url: URL) -> Result<URL, Error> {
         guard url.isFileURL else { return .success(url) }
-        let standardized = url.standardizedFileURL
-        do {
-            let resolved = try URL(resolvingAliasFileAt: standardized, options: [.withoutUI, .withoutMounting])
-            return .success(resolved.standardizedFileURL)
-        } catch {
-            return .failure(error)
+        var current = url
+        var visited = Set<FileIdentity>()
+
+        for hop in 0..<maxResolutionHops {
+            var st = stat()
+            let statResult = current.withUnsafeFileSystemRepresentation { path -> Int32 in
+                guard let path else { errno = EINVAL; return -1 }
+                return lstat(path, &st)
+            }
+            if statResult != 0 {
+                let err = errno
+                // Plain missing path on the initial hop: let NSDocumentController (or mock
+                // DocumentOpening) produce its standard file-not-found error without mutating
+                // non-existent mock paths.
+                if err == ENOENT && hop == 0 && !containsRelativeSegments(current) {
+                    return .success(current)
+                }
+                return .failure(cocoaError(forPOSIX: err))
+            }
+
+            let isSymlink = (st.st_mode & S_IFMT) == S_IFLNK
+            if isSymlink || containsRelativeSegments(current) {
+                switch realpathURL(for: current) {
+                case .failure(let error):
+                    return .failure(error)
+                case .success(let resolved):
+                    current = resolved
+                    // Refresh lstat for the POSIX-resolved target before checking Finder alias status.
+                    let postStat = current.withUnsafeFileSystemRepresentation { path -> Int32 in
+                        guard let path else { errno = EINVAL; return -1 }
+                        return lstat(path, &st)
+                    }
+                    if postStat != 0 {
+                        return .failure(cocoaError(forPOSIX: errno))
+                    }
+                }
+            }
+
+            // Only true Finder alias files (regular files flagged as alias, not symlinks)
+            // go through Foundation's bookmark/alias resolver.
+            var checkURL = current
+            checkURL.removeAllCachedResourceValues()
+            let values = try? checkURL.resourceValues(forKeys: [.isAliasFileKey, .isSymbolicLinkKey])
+            let isTrueFinderAlias = (values?.isAliasFile == true) && (values?.isSymbolicLink != true)
+            guard isTrueFinderAlias else {
+                return .success(current)
+            }
+
+            let identity = FileIdentity(dev: st.st_dev, ino: st.st_ino)
+            guard visited.insert(identity).inserted else {
+                return .failure(cocoaError(forPOSIX: ELOOP))
+            }
+
+            do {
+                current = try URL(resolvingAliasFileAt: current, options: [.withoutUI, .withoutMounting])
+            } catch {
+                return .failure(error)
+            }
+        }
+
+        return .failure(cocoaError(forPOSIX: ELOOP))
+    }
+
+    /// Runs `resolveForOpening` off the main thread and delivers the result on main.
+    static func resolveForOpeningAsync(_ url: URL, completion: @escaping (Result<URL, Error>) -> Void) {
+        ioQueue.async {
+            let result = resolveForOpening(url)
+            DispatchQueue.main.async { completion(result) }
         }
     }
 
-    /// Best-effort non-throwing variant for background/restoration callers.
+    /// Best-effort non-throwing synchronous variant.
     static func resolve(_ url: URL) -> URL {
         switch resolveForOpening(url) {
         case .success(let resolved): return resolved
-        case .failure: return url.isFileURL ? url.standardizedFileURL : url
+        case .failure: return url
         }
     }
 
@@ -110,6 +222,24 @@ enum DocumentOpenSupport {
         return nil
     }
 
+    /// Determines the failure kind when an NSError was copied/stripped of its recovery attempter.
+    static func failureKind(for error: Error) -> FailureKind {
+        if let failure = extractDocumentReadFailure(from: error) {
+            return failure.incident.kind
+        }
+        var current = error as NSError?
+        var depth = 0
+        while let item = current, depth < 8 {
+            if (item.domain == DocumentReadFailure.errorDomain || item.domain == NSCocoaErrorDomain),
+               item.code == CocoaError.fileReadTooLarge.rawValue {
+                return .fileTooLarge
+            }
+            current = item.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return .fileRead
+    }
+
     /// Maps an app-side document open failure to an allowlisted `IncidentReason`
     /// without storing file paths, filenames, or raw UTI strings in diagnostics.
     static func failureReason(for error: Error, url: URL?) -> IncidentReason {
@@ -117,7 +247,17 @@ enum DocumentOpenSupport {
         var sawUnknownReadError = false
         var depth = 0
         while let item = current, depth < 8 {
-            if item.domain == NSCocoaErrorDomain {
+            if item.domain == DocumentReadFailure.errorDomain {
+                switch item.code {
+                case CocoaError.fileReadTooLarge.rawValue,
+                     CocoaError.fileReadCorruptFile.rawValue,
+                     CocoaError.fileReadInapplicableStringEncoding.rawValue,
+                     CocoaError.fileReadUnsupportedScheme.rawValue:
+                    return .invalidInput
+                default:
+                    break
+                }
+            } else if item.domain == NSCocoaErrorDomain {
                 switch item.code {
                 case CocoaError.fileNoSuchFile.rawValue,
                      CocoaError.fileReadNoSuchFile.rawValue,
@@ -149,17 +289,25 @@ enum DocumentOpenSupport {
             return .operationFailed
         }
 
-        if isICloudStub(url) {
-            return .resourceUnavailable
-        }
-
         var valuesURL = url
         valuesURL.removeAllCachedResourceValues()
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .isAliasFileKey, .contentTypeKey]
+        let keys: Set<URLResourceKey> = [
+            .isRegularFileKey,
+            .isDirectoryKey,
+            .isSymbolicLinkKey,
+            .isAliasFileKey,
+            .contentTypeKey,
+            .isUbiquitousItemKey,
+            .ubiquitousItemDownloadingStatusKey,
+        ]
         guard let values = try? valuesURL.resourceValues(forKeys: keys) else {
             return FileManager.default.fileExists(atPath: url.path) ? .operationFailed : .resourceUnavailable
         }
 
+        if values.isUbiquitousItem == true,
+           values.ubiquitousItemDownloadingStatus == .notDownloaded {
+            return .resourceUnavailable
+        }
         if let contentType = values.contentType, let iCloudFaultType, contentType.conforms(to: iCloudFaultType) {
             return .resourceUnavailable
         }
@@ -173,18 +321,92 @@ enum DocumentOpenSupport {
     }
 
     /// Reuses an already-captured `DocumentReadFailure` incident when present (preserving
-    /// `.fileTooLarge` and avoiding duplicate incidents); otherwise captures a `.fileRead`
-    /// incident with a privacy-safe typed `IncidentReason`.
+    /// `.fileTooLarge` and avoiding duplicate incidents); otherwise captures `.fileTooLarge`
+    /// or `.fileRead` with a privacy-safe typed `IncidentReason`.
     static func captureOpenFailure(_ error: Error, for url: URL?, scope: UUID? = nil) -> ErrorIncident {
         if let failure = extractDocumentReadFailure(from: error) {
             return failure.incident
         }
+        let kind = failureKind(for: error)
         let reason = failureReason(for: error, url: url)
-        return ErrorFeedback.capture(.fileRead, error: error, scope: scope, reason: reason)
+        return ErrorFeedback.capture(kind, error: error, scope: scope, reason: reason)
     }
 
-    private static func isICloudStub(_ url: URL) -> Bool {
-        let name = url.lastPathComponent
-        return name.hasPrefix(".") && name.hasSuffix(".icloud")
+    /// Classifies failure kind and privacy-safe reason off the main thread.
+    static func classifyOpenFailureAsync(_ error: Error, for url: URL?, completion: @escaping (FailureKind, IncidentReason) -> Void) {
+        ioQueue.async {
+            let kind = failureKind(for: error)
+            let reason = failureReason(for: error, url: url)
+            DispatchQueue.main.async {
+                completion(kind, reason)
+            }
+        }
+    }
+
+    /// Classifies filesystem metadata off the main thread and captures/delivers the incident on main.
+    static func captureOpenFailureAsync(_ error: Error, for url: URL?, scope: UUID? = nil, completion: @escaping (ErrorIncident) -> Void) {
+        if let failure = extractDocumentReadFailure(from: error) {
+            if Thread.isMainThread { completion(failure.incident) }
+            else { DispatchQueue.main.async { completion(failure.incident) } }
+            return
+        }
+        classifyOpenFailureAsync(error, for: url) { kind, reason in
+            let incident = ErrorFeedback.capture(kind, error: error, scope: scope, reason: reason)
+            completion(incident)
+        }
+    }
+
+    /// Chooses an executable primary recovery action matching the incident's guidance:
+    /// oversized documents open the failed target in the user's external editor; other
+    /// read failures open the file picker.
+    static func recoveryAction(for incident: ErrorIncident, targetURL: URL?, chooseAnotherFile: @escaping () -> Void) -> (title: String, action: () -> Void) {
+        if incident.kind == .fileTooLarge, let targetURL, targetURL.isFileURL {
+            return ("Open in External Editor", { openInExternalEditor(targetURL) })
+        }
+        return ("Choose Another File", chooseAnotherFile)
+    }
+
+    static func openInExternalEditor(_ url: URL) {
+        let task = Process()
+        task.launchPath = "/usr/bin/open"
+        task.arguments = ["-t", url.path]
+        do {
+            try task.run()
+        } catch {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private static func containsRelativeSegments(_ url: URL) -> Bool {
+        url.pathComponents.contains("..") || url.pathComponents.contains(".")
+    }
+
+    private static func realpathURL(for url: URL) -> Result<URL, Error> {
+        var resolvedPtr: UnsafeMutablePointer<CChar>?
+        var err: Int32 = 0
+        url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { err = EINVAL; return }
+            resolvedPtr = Darwin.realpath(path, nil)
+            if resolvedPtr == nil { err = errno }
+        }
+        guard let ptr = resolvedPtr else {
+            return .failure(cocoaError(forPOSIX: err))
+        }
+        defer { free(ptr) }
+        return .success(URL(fileURLWithPath: String(cString: ptr)))
+    }
+
+    private static func cocoaError(forPOSIX code: Int32) -> NSError {
+        let underlying = NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+        switch code {
+        case ENOENT:
+            return NSError(domain: NSCocoaErrorDomain, code: CocoaError.fileReadNoSuchFile.rawValue,
+                           userInfo: [NSUnderlyingErrorKey: underlying])
+        case EACCES, EPERM:
+            return NSError(domain: NSCocoaErrorDomain, code: CocoaError.fileReadNoPermission.rawValue,
+                           userInfo: [NSUnderlyingErrorKey: underlying])
+        default:
+            return underlying
+        }
     }
 }
