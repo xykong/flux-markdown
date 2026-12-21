@@ -1,8 +1,9 @@
+import Darwin
 import Foundation
 import os.log
 
 /// Why Quick Look could not show a local image, in priority order, with the notice's guidance.
-enum UnreadableImageCause: CaseIterable {
+enum UnreadableImageCause: CaseIterable, Sendable {
     case outsideReadableFolders, absolutePath, notFound
 
     var guidance: String {
@@ -193,20 +194,39 @@ enum MarkdownImageDataCollector {
         for match in imagePathMatches(in: content) {
             let lowercased = match.path.lowercased()
             if match.path.isEmpty || match.path.hasPrefix("//")
-                || ["http://", "https://", "data:", "file://"].contains(where: { lowercased.hasPrefix($0) }) { continue }
+                || ["http://", "https://", "data:"].contains(where: { lowercased.hasPrefix($0) }) { continue }
+            if lowercased.hasPrefix("file://") {
+                if let fileURL = URL(string: match.path), fileURL.isFileURL, mimeType(for: fileURL) != nil {
+                    causes.insert(.absolutePath)
+                }
+                continue
+            }
             if match.path.hasPrefix("/") {
-                if mimeType(for: URL(fileURLWithPath: match.path)) != nil { causes.insert(.absolutePath) }
+                let decoded = match.path.removingPercentEncoding ?? match.path
+                if mimeType(for: URL(fileURLWithPath: decoded)) != nil { causes.insert(.absolutePath) }
                 continue
             }
             let imageURL = resolveImageURL(match.path, relativeTo: base).standardizedFileURL
             guard mimeType(for: imageURL) != nil else { continue }
-            if !roots.contains(where: { imageURL.pathComponents.starts(with: $0) }) {
+            let resolvedTarget = imageURL.resolvingSymlinksInPath().standardizedFileURL
+            if !roots.isEmpty && (!roots.contains(where: { imageURL.pathComponents.starts(with: $0) })
+                                  || !roots.contains(where: { resolvedTarget.pathComponents.starts(with: $0) })) {
                 causes.insert(.outsideReadableFolders)
-            } else if !FileManager.default.fileExists(atPath: imageURL.path) {
+            } else if isMissingFile(at: imageURL) {
                 causes.insert(.notFound)
             }
         }
         return UnreadableImageCause.allCases.first(where: causes.contains)
+    }
+
+    /// Distinguishes genuinely absent paths (ENOENT/ENOTDIR) from permission or sandbox errors (EACCES/EPERM).
+    private static func isMissingFile(at url: URL) -> Bool {
+        var st = stat()
+        let rc = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { errno = EINVAL; return -1 }
+            return stat(path, &st)
+        }
+        return rc != 0 && (errno == ENOENT || errno == ENOTDIR)
     }
 
     /// The folders the sandboxed Quick Look extension may read: the user's home folder.

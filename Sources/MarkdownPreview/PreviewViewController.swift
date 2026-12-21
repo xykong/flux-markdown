@@ -136,7 +136,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 if let url = self?.currentURL { NSWorkspace.shared.activateFileViewerSelecting([url]) }
             }
         case .openInApp:
-            let guidance = kind == .images ? unreadableImageGuidance()
+            let guidance = kind == .images ? unreadableImageCause?.guidance
                 : kind == .previewLimit && !followEligible ? PreviewLimitNotice.openInAppGuidance : nil
             IncidentNotice.attach(to: view, incident: incident, guidance: guidance, recoveryTitle: "Open in FluxMarkdown") { [weak self] in
                 guard let self, let url = self.currentURL else { return }
@@ -148,16 +148,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     }
     private var previewIsTruncated = false
     private var previewHasUnreadableImages = false
-    /// The document whose image references the last render allowed, to say why an image was left out.
-    private var imageReferenceSource: (url: URL, content: String)?
-
-    /// Guidance naming why images are missing when it is known (outside the home folder, an
-    /// absolute path, a missing file); otherwise the default image guidance.
-    private func unreadableImageGuidance() -> String? {
-        guard let source = imageReferenceSource else { return nil }
-        return MarkdownImageDataCollector.unreadableImageCause(from: source.url, content: source.content,
-                                                               readableRoots: MarkdownImageDataCollector.quickLookReadableRoots)?.guidance
-    }
+    /// Precomputed cause for the last render's missing local images (outside home, absolute path, or missing file).
+    private var unreadableImageCause: UnreadableImageCause?
     /// Follow keeps a clean view of the end: the missing-image warning waits until Follow is off.
     private var showsImageWarning: Bool { previewHasUnreadableImages && !followState.enabled }
     /// The limit applied to the current read, named by the incomplete-preview notice.
@@ -1467,6 +1459,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         fileReadInFlight = false
         pendingMarkdown = nil
         previewHasUnreadableImages = false
+        unreadableImageCause = nil
         updateTruncationNotice(false)
         self.currentURL = url
         updateFollowButton()
@@ -1578,14 +1571,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let capturedURL = self.currentURL
         
         if let url = capturedURL {
-            imageReferenceSource = (url, content)
             localSchemeHandler?.baseDirectory = url.deletingLastPathComponent()
             localSchemeHandler?.allowedFileURLs = url.pathExtension.lowercased() == "tsv" ? [] : MarkdownImageDataCollector.referencedLocalImageURLs(
                 from: url,
                 content: content
             )
         } else {
-            imageReferenceSource = nil
+            unreadableImageCause = nil
             localSchemeHandler?.allowedFileURLs = []
         }
 
@@ -1621,14 +1613,23 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 options["format"] = "tsv"
                 options["isTruncated"] = capturedTruncated
             }
+            let computedUnreadableImageCause: UnreadableImageCause?
             if let url = capturedURL {
                 options.merge(ReadingJourneyBridge.options(for:url)){_,new in new}
                 options["filename"] = url.lastPathComponent
                 options["baseUrl"] = url.deletingLastPathComponent().path
-                let imageData = url.pathExtension.lowercased() == "tsv" ? [:] : MarkdownImageDataCollector.collectImageData(from: url, content: content)
+                let isTSV = url.pathExtension.lowercased() == "tsv"
+                let imageData = isTSV ? [:] : MarkdownImageDataCollector.collectImageData(from: url, content: content)
+                computedUnreadableImageCause = isTSV ? nil : MarkdownImageDataCollector.unreadableImageCause(
+                    from: url,
+                    content: content,
+                    readableRoots: MarkdownImageDataCollector.quickLookReadableRoots
+                )
                 if !imageData.isEmpty {
                     options["imageData"] = imageData
                 }
+            } else {
+                computedUnreadableImageCause = nil
             }
             if appended == nil, let prev = capturedPrevMarkdown, !prev.isEmpty {
                 options["prevContent"] = prev
@@ -1652,6 +1653,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             
             await MainActor.run {
                 guard self.renderVersion.isCurrent(capturedRenderVersion), self.currentURL == capturedURL else { return }
+                self.unreadableImageCause = computedUnreadableImageCause
                 // One feedback generation per document, not per render: Follow updates of
                 // the same document keep their copy controls and incremental state.
                 let feedbackGeneration = self.errorRegistry.scope.uuidString

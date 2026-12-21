@@ -419,6 +419,55 @@ extension MarkdownImageDataCollectorTests {
             XCTAssertFalse(cause.guidance.contains("preview limits"), "\(cause): a location or a missing file is not a size limit")
         }
     }
+
+    func testUnreadableImageCauseHandlesEmptyRootsFileURLsSymlinksAndPermissionDenied() throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        let home = root.appendingPathComponent("home")
+        let notes = home.appendingPathComponent("notes")
+        let locked = notes.appendingPathComponent("locked")
+        let elsewhere = root.appendingPathComponent("tmp")
+        for folder in [locked, elsewhere] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let shown = notes.appendingPathComponent("shown.png")
+        let hidden = locked.appendingPathComponent("secret.png")
+        let outsideImg = elsewhere.appendingPathComponent("beside.png")
+        try Data([1]).write(to: shown)
+        try Data([1]).write(to: hidden)
+        try Data([1]).write(to: outsideImg)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+
+        let escapedLink = notes.appendingPathComponent("escaped.png")
+        try FileManager.default.createSymbolicLink(at: escapedLink, withDestinationURL: outsideImg)
+
+        let brokenLink = notes.appendingPathComponent("broken.png")
+        try FileManager.default.createSymbolicLink(atPath: brokenLink.path, withDestinationPath: "does-not-exist.png")
+
+        let doc = notes.appendingPathComponent("note.md")
+
+        // Empty readableRoots (e.g. getpwuid failure) must not falsely blame outsideReadableFolders.
+        XCTAssertNil(MarkdownImageDataCollector.unreadableImageCause(from: doc, content: "![ok](shown.png)", readableRoots: []))
+        XCTAssertEqual(MarkdownImageDataCollector.unreadableImageCause(from: doc, content: "![gone](missing.png)", readableRoots: []), .notFound)
+        XCTAssertEqual(MarkdownImageDataCollector.unreadableImageCause(from: doc, content: "![abs](/tmp/a.png)", readableRoots: []), .absolutePath)
+
+        // file:// URLs and percent-encoded absolute paths are absolute paths Quick Look cannot load.
+        XCTAssertEqual(MarkdownImageDataCollector.unreadableImageCause(from: doc, content: "![file](\(shown.absoluteString))", readableRoots: [home]), .absolutePath)
+        XCTAssertEqual(MarkdownImageDataCollector.unreadableImageCause(from: doc, content: "![enc](/Users/test/my%20folder/pic.png)", readableRoots: [home]), .absolutePath)
+
+        // Symlink inside home pointing outside home is outsideReadableFolders; broken symlink is notFound.
+        XCTAssertEqual(MarkdownImageDataCollector.unreadableImageCause(from: doc, content: "![esc](escaped.png)", readableRoots: [home]), .outsideReadableFolders)
+        XCTAssertEqual(MarkdownImageDataCollector.unreadableImageCause(from: doc, content: "![brk](broken.png)", readableRoots: [home]), .notFound)
+
+        // Permission-denied (EACCES) file inside home must not be misreported as notFound.
+        if geteuid() != 0 {
+            XCTAssertNil(MarkdownImageDataCollector.unreadableImageCause(from: doc, content: "![locked](locked/secret.png)", readableRoots: [home]))
+        }
+    }
 }
 
 final class LocalResourceDiagnosticsTests: XCTestCase {
