@@ -318,10 +318,9 @@ struct AppearanceSettingsView: View {
         // standard user defaults (where AppleLanguages lives) so the spawned
         // instance reads the current picker selection, not a stale value.
         guard AppearancePreference.shared.flushSharedPreferences() else {
-            let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed)
+            let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "preference-save")
             ErrorFeedback.present(
                 incident,
-                guidance: "Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions.",
                 recoveryTitle: "Try Again",
                 recovery: {
                     relaunchApp()
@@ -373,7 +372,7 @@ struct AppearanceSettingsView: View {
     }
 
     private func presentRelaunchFailure(error: Error?) {
-        let incident = ErrorFeedback.capture(.relaunch, error: error)
+        let incident = ErrorFeedback.capture(.relaunch, error: error, stage: "relaunch")
         ErrorFeedback.present(incident, recoveryTitle: "Quit FluxMarkdown", recovery: {
             NSApp.terminate(nil)
         })
@@ -738,9 +737,21 @@ struct UsageTelemetrySetting: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle(NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting"),
-                isOn: Binding(get: { enabled }, set: { if UsageTelemetry.shared.setEnabled($0) { enabled = $0 } else { UsageTelemetry.showPreferenceFailure() } }))
+                isOn: Binding(get: { enabled }, set: { newValue in
+                    if UsageTelemetry.shared.setEnabled(newValue) {
+                        enabled = newValue
+                    } else {
+                        UsageTelemetry.showPreferenceFailure(requestedEnabled: newValue, onSuccess: { persisted in
+                            enabled = persisted
+                        })
+                    }
+                }))
             Text(NSLocalizedString("Share system/app versions, system timezone, daily reading time and view counts. No document names or contents. Uploads occur at most hourly while in use.", comment: "Telemetry disclosure"))
                 .font(.caption).foregroundColor(.secondary)
-        }.onAppear { enabled = UsageTelemetry.shared.enabled }
+        }
+        .onAppear { enabled = UsageTelemetry.shared.enabled }
+        .onReceive(NotificationCenter.default.publisher(for: UsageTelemetry.settingsChanged)) { _ in
+            enabled = UsageTelemetry.shared.enabled
+        }
     }
 }

@@ -155,6 +155,7 @@ struct FeedbackView: View {
             HStack {
                 Button(feedbackText("Clear Settings History…")) { clearConfirmation = true }
                 Button(feedbackText("Discard Draft")) {
+                    followUp.untrack(draft.trackingIncident.id)
                     draft.reset()
                     refresh()
                 }
@@ -232,8 +233,8 @@ struct FeedbackView: View {
         let report = draft.includeDiagnostics ? draft.diagnostics : nil
         let link = FeedbackIssueLink.bug(version: DisplayVersion.text(in: .main) ?? "unknown", report: report,
                                          description: "Incident: \(draft.trackingIncident.id.uuidString)\n" + draft.notes)
-        followUp.register(draft.trackingIncident)
         if NSWorkspace.shared.open(link.url) {
+            followUp.register(draft.trackingIncident)
             draft.status = feedbackText(link.omitted
                 ? "GitHub opened with a shortened summary. Copy or save the full report if needed."
                 : "GitHub opened. Review the form and submit when ready.")

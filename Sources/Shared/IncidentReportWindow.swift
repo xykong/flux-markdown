@@ -40,9 +40,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private let chooseFileButton = NSButton(title: ErrorFeedback.text("Choose Another Document…"), target: nil, action: nil)
     private let includeDiagnosticsCheckbox = NSButton(checkboxWithTitle: ErrorFeedback.text("Include diagnostics"), target: nil, action: nil)
     private let shareFile = NSButton(checkboxWithTitle: ErrorFeedback.text("Share attachment download link publicly"), target: nil, action: nil)
-    private var preparingAttachment = false
-    private var verifyingReviewedResources = false
-    private var prepareGeneration = 0
+    private var activePrepareToken: UUID?
+    private var isPreparingAttachment: Bool { activePrepareToken != nil }
+    private var activeVerifyToken: UUID?
+    private var verifyingReviewedResources: Bool { activeVerifyToken != nil }
     private var uploadTask: Task<Void, Never>?
     private let submit = NSButton()
     private let deleteAttachment = NSButton()
@@ -52,6 +53,20 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private let status = NSTextField(wrappingLabelWithString: "")
     var onClose: (() -> Void)?
 
+    /// Exposed internally for unit testing async prepare-replacement and restored-state behavior.
+    var isPreparingForTesting: Bool { isPreparingAttachment }
+    var attachmentInfoTextForTesting: String { attachmentInfo.stringValue }
+    var isSubmitEnabledForTesting: Bool { submit.isEnabled }
+    var isRevealEnabledForTesting: Bool { revealFile.isEnabled }
+    var notesTextForTesting: String {
+        get { notes.string }
+        set {
+            notes.string = newValue
+            draft.notes = newValue
+            draft.textEditRevision &+= 1
+        }
+    }
+
     init(draft: IncidentDraft) {
         self.draft = draft
         draft.prepareDefaultContent()
@@ -60,7 +75,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         window.hidesOnDeactivate = false; window.isFloatingPanel = false
         window.title = ErrorFeedback.text("Report This Problem"); window.minSize = NSSize(width: 540, height: 700)
         let content = NSStackView(); content.orientation = .vertical; content.alignment = .leading; content.spacing = 12; content.translatesAutoresizingMaskIntoConstraints = false
-        let heading = NSTextField(wrappingLabelWithString: ErrorFeedback.text(draft.incident.kind.title)); heading.font = .boldSystemFont(ofSize: 16)
+        let heading = NSTextField(wrappingLabelWithString: ErrorFeedback.text(draft.incident.displayTitle)); heading.font = .boldSystemFont(ofSize: 16)
         content.addArrangedSubview(heading)
         let guidance = NSTextField(wrappingLabelWithString: ErrorFeedback.text(draft.incident.guidance)); guidance.textColor = .secondaryLabelColor
         content.addArrangedSubview(guidance)
@@ -137,9 +152,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         if invalidateConsent {
             pendingConsent = nil
             reviewedPackage = nil
-            preparingAttachment = false
-            verifyingReviewedResources = false
-            prepareGeneration += 1
+            activePrepareToken = nil
+            activeVerifyToken = nil
             revealFile.isEnabled = false
             prepareAttachment()
         }
@@ -208,6 +222,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         guard uploadTask == nil else { return }
         pendingConsent = nil
         draft.notes = notes.string
+        draft.textEditRevision &+= 1
         if draft.includeDiagnostics {
             reviewedPackage = nil
         }
@@ -225,16 +240,41 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         guard uploadTask == nil else { sender.state = draft.includeDiagnostics ? .on : .off; return }
         pendingConsent = nil
         reviewedPackage = nil
+        activePrepareToken = nil
+        activeVerifyToken = nil
         draft.includeDiagnostics = sender.state == .on
+        draft.textEditRevision &+= 1
+        draft.requiresDiagnosticsReview = false
         prepareAttachment()
     }
     @objc private func dismiss() { window?.close() }
 
+    private static func restoredStatusMessage(for job: FeedbackAttachmentJob) -> (text: String, blocksUpload: Bool) {
+        switch job.effectiveUploadState {
+        case .staged:
+            return (ErrorFeedback.text("ZIP ready locally; not uploaded."), false)
+        case .uploading:
+            return (ErrorFeedback.text("Uploading attachment…"), false)
+        case .uncertain:
+            if job.uncertainDeletionRequestedAt != nil {
+                return (ErrorFeedback.text("Deletion pending confirmation. Retry Delete shortly to confirm removal."), true)
+            }
+            return (ErrorFeedback.text("Upload status unconfirmed. Continue to verify receipt or Delete to cancel."), false)
+        case .uploaded:
+            return (ErrorFeedback.text("A previous upload is saved. Continue to verify its receipt."), false)
+        case .revoked:
+            return (ErrorFeedback.text("Uploaded attachment deleted."), true)
+        }
+    }
+
     private func prepareAttachment(consent: ConsentSnapshot? = nil) {
         guard uploadTask == nil else { return }
+        activeVerifyToken = nil
         submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
+        submit.isEnabled = true
         shareFile.isEnabled = draft.includeDocument
         guard draft.includeDocument else {
+            activePrepareToken = nil
             draft.uploadedAttachment = nil; draft.uploadedAttachmentReference = nil
             reviewedPackage = nil
             attachmentInfo.stringValue = ErrorFeedback.text("Document excluded."); revealFile.isEnabled = false
@@ -247,29 +287,40 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
            job.includeDiagnostics == draft.includeDiagnostics,
            (job.sharePublic ?? false) == draft.shareAttachment,
            (!draft.includeDiagnostics || job.notes == notes.string),
+           !draft.requiresDiagnosticsReview,
            let jobSHA = job.zipSHA256,
            FileManager.default.fileExists(atPath: job.zip.path) {
+            activePrepareToken = nil
             draft.attachmentURL = job.zip
             draft.attachmentFingerprint = job.fingerprint
             draft.attachmentZipSHA256 = jobSHA
             let live = currentConsentSnapshot(fingerprint: job.fingerprint, zipSHA256: jobSHA)
             reviewedPackage = ReviewedPackage(url: job.zip, fingerprint: job.fingerprint, zipSHA256: jobSHA, selection: live)
-            attachmentInfo.stringValue = draft.documentName + " · " + ErrorFeedback.text(job.receipt == nil ? "ZIP ready locally; not uploaded." : "A previous upload is saved. Continue to verify its receipt.")
+            let restoredStatus = Self.restoredStatusMessage(for: job)
+            attachmentInfo.stringValue = draft.documentName + " · " + restoredStatus.text
+            submit.isEnabled = !restoredStatus.blocksUpload
+            deleteAttachment.isHidden = false
             revealFile.isEnabled = true
-            if let consent, matchesSelection(consent, live) {
+            if let consent, !restoredStatus.blocksUpload, matchesSelection(consent, live) {
                 uploadAttachment(job.zip, expectedZipSHA256: jobSHA, consent: live)
             }
             return
         }
-        if preparingAttachment {
+        if draft.restoredUpload && draft.requiresDiagnosticsReview {
+            draft.requiresDiagnosticsReview = false
+            status.stringValue = ErrorFeedback.text("Legacy restored report: review diagnostic text before continuing.")
+            if consent != nil {
+                return
+            }
+        }
+        if isPreparingAttachment {
             if let consent { pendingConsent = consent }
             return
         }
-        preparingAttachment = true
+        let token = UUID()
+        activePrepareToken = token
         pendingConsent = consent
         reviewedPackage = nil
-        prepareGeneration += 1
-        let capturedGeneration = prepareGeneration
         revealFile.isEnabled = false
         attachmentInfo.stringValue = ErrorFeedback.text("Preparing current document…")
         draft.notes = notes.string
@@ -285,8 +336,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             let result = Result { try snapshot.prepareDocumentAttachment() }
             DispatchQueue.main.async {
                 guard let self, !self.isClosed else { return }
-                guard self.prepareGeneration == capturedGeneration else { return }
-                self.preparingAttachment = false
+                guard self.activePrepareToken == token else { return }
+                self.activePrepareToken = nil
                 let requestedConsent = self.pendingConsent
                 self.pendingConsent = nil
                 guard self.uploadTask == nil else { return }
@@ -344,9 +395,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     /// reviewed package and stops for renewed user confirmation with zero network requests.
     private func verifyReviewedPackageAndUpload(_ reviewed: ReviewedPackage, consent: ConsentSnapshot) {
         guard uploadTask == nil, !verifyingReviewedResources else { return }
-        verifyingReviewedResources = true
-        prepareGeneration += 1
-        let capturedGeneration = prepareGeneration
+        let verifyToken = UUID()
+        activeVerifyToken = verifyToken
 
         let snapshot = IncidentDraft(draft.incident)
         snapshot.notes = consent.notes
@@ -396,8 +446,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
             DispatchQueue.main.async {
                 guard let self, !self.isClosed else { return }
-                self.verifyingReviewedResources = false
-                guard self.prepareGeneration == capturedGeneration, self.uploadTask == nil else { return }
+                guard self.activeVerifyToken == verifyToken else { return }
+                self.activeVerifyToken = nil
+                guard self.uploadTask == nil else { return }
                 let live = self.currentConsentSnapshot(fingerprint: reviewed.fingerprint, zipSHA256: reviewed.zipSHA256)
                 guard self.matchesSelection(consent, live) else { return }
 
@@ -581,6 +632,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         guard uploadTask == nil else { sender.state = draft.includeDocument ? .on : .off; return }
         pendingConsent = nil
         reviewedPackage = nil
+        activePrepareToken = nil
+        activeVerifyToken = nil
         draft.includeDocument = sender.state == .on
         prepareAttachment()
     }
@@ -602,12 +655,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         guard uploadTask == nil else { return }
         pendingConsent = nil
         reviewedPackage = nil
-        prepareGeneration += 1
+        activePrepareToken = nil
+        activeVerifyToken = nil
         do {
             let snapshot = try FeedbackReproduction.document(url)
             draft.materialContext = .captured(document: snapshot.source, url: url, first: nil, last: nil)
             draft.includeDocument = true
             draft.restoredUpload = false
+            draft.requiresDiagnosticsReview = false
             draft.attachmentResources = []
             draft.attachmentURL = nil
             draft.attachmentFingerprint = nil
@@ -668,7 +723,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     func windowWillClose(_ notification: Notification) {
         isClosed = true
         pendingConsent = nil
-        prepareGeneration += 1
+        activePrepareToken = nil
+        activeVerifyToken = nil
         uploadTask?.cancel()
         draft.notes = notes.string
         onClose?()

@@ -11,6 +11,7 @@ struct RegistrationCommandResult {
 /// supporting `--` to terminate options so filenames matching flags cannot trigger repair modes.
 enum CLIArgumentMode: Equatable {
     case gui
+    case registerOnly
     case defaultMDState
     case repairQuickLook(editorStateJSON: String?)
     case quickLookDiagnostics
@@ -59,7 +60,7 @@ enum CLIArgumentRouter {
 
         guard let first = filtered.first else { return .gui }
         if first == "--register-only" {
-            return filtered.count == 1 ? .gui : .invalid(message: "Unexpected arguments after --register-only")
+            return filtered.count == 1 ? .registerOnly : .invalid(message: "Unexpected arguments after --register-only")
         }
 
         // If the first argument is NOT one of our CLI mode flags:
@@ -131,8 +132,52 @@ struct QuickLookRepairResult {
     var warnings: [String] = []
     var succeeded: Bool { errors.isEmpty }
 
+    private static func parsedError(_ entry: String) -> (step: String, code: Int?) {
+        let parts = entry.split(separator: ":", maxSplits: 1)
+        if parts.count == 2 {
+            return (String(parts[0]), Int(parts[1]))
+        }
+        return (entry, nil)
+    }
+
+    var isSignatureInconclusive: Bool {
+        errors.contains { entry in
+            let parsed = Self.parsedError(entry)
+            return parsed.step == "signature" && (parsed.code == -1 || parsed.code == -15)
+        }
+    }
+
     var isBundleInvalid: Bool {
-        errors.contains { $0 == "invalid-app-or-editor-state" || $0.hasPrefix("signature:") }
+        errors.contains { entry in
+            if entry == "invalid-app-or-editor-state" { return true }
+            let parsed = Self.parsedError(entry)
+            // Only a completed non-zero codesign verification proves an invalid bundle signature;
+            // command launch failure (-1) and verification timeout (-15) are inconclusive and retryable.
+            if parsed.step == "signature" {
+                guard let code = parsed.code else { return true }
+                return code != -1 && code != -15
+            }
+            return false
+        }
+    }
+
+    var failureStage: String? {
+        guard let first = errors.first else { return nil }
+        let parsed = Self.parsedError(first)
+        switch parsed.step {
+        case "signature":
+            if parsed.code == -1 { return "signature-launch" }
+            if parsed.code == -15 { return "signature-timeout" }
+            return "signature-invalid"
+        case "extension-add":
+            return "pluginkit-add"
+        case "extension-enable":
+            return "pluginkit-use"
+        case "cache-reset":
+            return "qlmanage-reset"
+        default:
+            return nil
+        }
     }
 
     var primaryErrorCode: Error? {
@@ -140,11 +185,13 @@ struct QuickLookRepairResult {
         if first == "invalid-app-or-editor-state" {
             return CocoaError(.fileReadNoSuchFile)
         }
-        if first.hasPrefix("signature:") {
+        let parsed = Self.parsedError(first)
+        if parsed.step == "signature" {
+            if parsed.code == -15 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)) }
+            if parsed.code == -1 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT)) }
             return CocoaError(.fileReadCorruptFile)
         }
-        let parts = first.split(separator: ":", maxSplits: 1)
-        if parts.count == 2, let code = Int(parts[1]) {
+        if let code = parsed.code {
             return NSError(domain: NSPOSIXErrorDomain, code: code)
         }
         return CocoaError(.fileReadUnknown)
@@ -482,7 +529,8 @@ final class QuickLookRepairController {
         let incident = ErrorFeedback.capture(
             .quickLook,
             error: result.primaryErrorCode,
-            reason: result.failureReason
+            reason: result.failureReason,
+            stage: result.failureStage
         )
         if result.isBundleInvalid {
             return FailurePresentation(

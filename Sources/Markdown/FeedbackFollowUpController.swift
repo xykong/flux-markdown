@@ -164,6 +164,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var window: NSWindow?
     private var jobsObserver: NSObjectProtocol?
     private var inFlightNotificationIDs = Set<String>()
+    @Published var failedCopyLinks: [String: URL] = [:]
 
     /// Test hooks for deterministic notification delivery/authorization testing.
     var notificationAdder: ((UNNotificationRequest, @escaping (Error?) -> Void) -> Void)?
@@ -379,15 +380,22 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
     }
 
-    func copyReplyLink(_ url: URL, writer: (String) -> Bool = { text in
+    func copyReplyLink(_ url: URL, forItemID itemID: String? = nil, writer: (String) -> Bool = { text in
         NSPasteboard.general.clearContents()
         return NSPasteboard.general.setString(text, forType: .string)
     }) -> Bool {
+        let key = itemID ?? url.absoluteString
         if writer(url.absoluteString) {
+            failedCopyLinks.removeValue(forKey: key)
             return true
         }
-        status = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.") + " " + url.absoluteString
+        failedCopyLinks[key] = url
+        status = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.")
         return false
+    }
+
+    func dismissFailedCopyLink(forItemID key: String) {
+        failedCopyLinks.removeValue(forKey: key)
     }
 
     func refresh(force: Bool = false) {
@@ -579,11 +587,25 @@ private struct FeedbackFollowUpView: View {
             Text(controller.status).font(.caption)
             List {
                 ForEach(controller.state.unread) { item in
-                    VStack(alignment: .leading) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Button("● #\(item.issue.number) · @\(item.reply.author)") { controller.open(item) }
                         Text(item.reply.body).lineLimit(3)
                         Button(ErrorFeedback.text("Copy Link")) {
-                            _ = controller.copyReplyLink(item.url)
+                            _ = controller.copyReplyLink(item.url, forItemID: item.id)
+                        }
+                        if let failedURL = controller.failedCopyLinks[item.id] {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(ErrorFeedback.text("Could not copy the link. Select it below to copy manually."))
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                HStack {
+                                    SelectableFollowUpLinkField(text: failedURL.absoluteString)
+                                        .frame(height: 20)
+                                    Button(ErrorFeedback.text("Dismiss")) {
+                                        controller.dismissFailedCopyLink(forItemID: item.id)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -622,5 +644,26 @@ private struct FeedbackFollowUpView: View {
             }
         }.padding(20).frame(minWidth: 580, minHeight: 440)
         .interfaceLayoutDirection(for: AppearancePreference.shared.uiLanguage)
+    }
+}
+
+/// AppKit-backed selectable read-only text field (works on macOS 11+ as well as macOS 12+)
+/// so failed reply-link copies stay keyboard-selectable next to their reply across refreshes.
+private struct SelectableFollowUpLinkField: NSViewRepresentable {
+    let text: String
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField(labelWithString: text)
+        field.isSelectable = true
+        field.isEditable = false
+        field.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        field.lineBreakMode = .byTruncatingMiddle
+        return field
+    }
+
+    func updateNSView(_ nsView: NSTextField, context: Context) {
+        if nsView.stringValue != text {
+            nsView.stringValue = text
+        }
     }
 }

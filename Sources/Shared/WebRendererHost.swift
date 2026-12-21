@@ -368,6 +368,7 @@ private final class PDFPrintOperationRunner: NSObject {
             let fileSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
             guard success && fileSize > 0 else {
                 if self.arbiter.tryCancelBeforeCommit() {
+                    try? fm.removeItem(at: staging)
                     callback(false)
                 }
                 return
@@ -379,6 +380,7 @@ private final class PDFPrintOperationRunner: NSObject {
                 protectedInputIdentity: protectedIdentity
             ) else {
                 if self.arbiter.tryCancelBeforeCommit() {
+                    try? fm.removeItem(at: staging)
                     callback(false)
                 }
                 return
@@ -386,9 +388,13 @@ private final class PDFPrintOperationRunner: NSObject {
 
             WebRendererHost.beforePDFDestinationCommitHook?()
             // Arbitrate destination commit atomically against external timeout/cancellation.
-            guard self.arbiter.tryBeginCommit() else { return }
+            guard self.arbiter.tryBeginCommit() else {
+                try? fm.removeItem(at: staging)
+                return
+            }
             if let beginCommit, !beginCommit() {
                 _ = self.arbiter.finishCommit(succeeded: false)
+                try? fm.removeItem(at: staging)
                 return
             }
 
@@ -402,6 +408,11 @@ private final class PDFPrintOperationRunner: NSObject {
                 committed = true
             } catch {
                 committed = false
+            }
+            // Remove staging BEFORE invoking callback because CLI exitHandler may terminate the process
+            // immediately before an enclosing `defer` can run.
+            if !committed {
+                try? fm.removeItem(at: staging)
             }
             _ = self.arbiter.finishCommit(succeeded: committed)
             callback(committed)

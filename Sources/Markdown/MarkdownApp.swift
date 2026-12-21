@@ -5,6 +5,7 @@ import os.log
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     private static let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "App")
+    static var isRegisterOnlyLaunch = false
     let updaterController = AppUpdaterController()
 
     private var launchWelcomeWindow: NSWindowController?
@@ -30,6 +31,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Dispatch explicit `--register-only` launches before restoring pending feedback windows or history.
+        if Self.isRegisterOnlyLaunch {
+            NSApplication.shared.terminate(nil)
+            return
+        }
+
         TabMRUController.shared.start()
         DocumentMenuPolicy.startObserving()
         ErrorFeedback.supplementProvider = { incident, completion in
@@ -63,11 +70,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             QuickLookSelfTest.shared.show()
         }
         os_log("Sparkle updater controller initialized", log: AppDelegate.logger, type: .info)
-
-        if CommandLine.arguments.contains("--register-only") {
-            NSApplication.shared.terminate(nil)
-            return
-        }
 
         RecentDocumentHistory.shared.migrate(NSDocumentController.shared.recentDocumentURLs)
         UpdateRestorationManager.shared.restoreLastOpenedFile()

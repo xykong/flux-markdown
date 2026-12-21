@@ -58,6 +58,12 @@ case .exportPDF(let inputPath, let outputPath):
         app.run()
     }
 
+case .registerOnly:
+    AppDelegate.isRegisterOnlyLaunch = true
+    LocalizationManager.bootstrap(initialPreference: AppearancePreference.shared.uiLanguage)
+    _ = LaunchRestorationApplication.shared
+    MarkdownApp.main()
+
 case .gui:
     let applicationLanguagesBeforeBootstrap = DiagnosticEnvironment.applicationLanguages()
 

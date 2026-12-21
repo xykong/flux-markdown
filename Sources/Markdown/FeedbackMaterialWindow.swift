@@ -30,11 +30,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private let mode = NSPopUpButton()
     private let include = NSButton(checkboxWithTitle: ErrorFeedback.text("Include diagnostics"), target: nil, action: nil)
     private let saveButton = NSButton(title: ErrorFeedback.text("Save Reproduction ZIP…"), target: nil, action: nil)
+    private let openPageButton = NSButton(title: ErrorFeedback.text("Open Feedback Page"), target: nil, action: nil)
+    private let restoreDocumentButton = NSButton(title: ErrorFeedback.text("Restore Previous Document"), target: nil, action: nil)
     private let status = NSTextField(wrappingLabelWithString: "")
     private let files = NSTextField(wrappingLabelWithString: "")
     private(set) var packageURL: URL?
     private var sampleSlot: MaterialSlot
     private var documentSlot: MaterialSlot?
+    private var previousDocumentSlot: MaterialSlot?
     private var activeModeIndex = 0
     private var zipCancelFlag: AtomicCancelFlag?
     private var zipOperationRevision: UInt64 = 0
@@ -42,13 +45,17 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private var handoffRevision: UInt64 = 0
     private var isClosed = false
 
-    private var activeSlot: MaterialSlot {
-        if activeModeIndex == 1, let doc = documentSlot { return doc }
+    private var activeSlot: MaterialSlot? {
+        if activeModeIndex == 1 { return documentSlot }
         return sampleSlot
     }
 
-    var currentResourcesForTesting: [URL] { activeSlot.resources }
+    var currentResourcesForTesting: [URL] { activeSlot?.resources ?? [] }
     var sampleTextForTesting: String { sampleSlot.text }
+    var statusTextForTesting: String { status.stringValue }
+    var isSaveEnabledForTesting: Bool { saveButton.isEnabled }
+    var isOpenPageEnabledForTesting: Bool { openPageButton.isEnabled }
+    var canRestorePreviousDocumentForTesting: Bool { !restoreDocumentButton.isHidden && previousDocumentSlot != nil }
 
     static func show(_ draft: IncidentDraft) {
         if let existing = retained[draft.incident.id] {
@@ -102,20 +109,28 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         mode.addItems(withTitles: [ErrorFeedback.text("Failed fragment"), ErrorFeedback.text("Complete document")]); mode.target = self; mode.action = #selector(changeMaterialMode)
         mode.selectItem(at: activeModeIndex)
         stack.addArrangedSubview(mode)
-        let choose = NSButton(title: ErrorFeedback.text("Choose Document…"), target: self, action: #selector(chooseDocument)); stack.addArrangedSubview(choose)
+        let chooseRow = NSStackView(views: [
+            NSButton(title: ErrorFeedback.text("Choose Document…"), target: self, action: #selector(chooseDocument)),
+            restoreDocumentButton
+        ])
+        restoreDocumentButton.target = self
+        restoreDocumentButton.action = #selector(restorePreviousDocument)
+        restoreDocumentButton.isHidden = true
+        stack.addArrangedSubview(chooseRow)
         let scroll = NSScrollView(); scroll.documentView = source; scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
         source.isRichText = false; source.isVerticallyResizable = true; source.autoresizingMask = [.width]; source.textContainer?.widthTracksTextView = true
         source.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         source.delegate = self
         source.setAccessibilityLabel(ErrorFeedback.text("Reproduction content"))
-        source.string = activeSlot.text
+        source.string = activeSlot?.text ?? ""
         stack.addArrangedSubview(scroll); scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 230).isActive = true; scroll.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         include.target = self; include.action = #selector(toggleIncludeDiagnostics)
         include.state = draft.includeDiagnostics ? .on : .off; stack.addArrangedSubview(include)
         let resourceActions = NSStackView(views: [NSButton(title: ErrorFeedback.text("Choose Referenced Resources…"), target: self, action: #selector(chooseResources)), NSButton(title: ErrorFeedback.text("Remove Resources"), target: self, action: #selector(removeResources))]); stack.addArrangedSubview(resourceActions)
         files.isSelectable = true; stack.addArrangedSubview(files); status.isSelectable = true; stack.addArrangedSubview(status)
         saveButton.target = self; saveButton.action = #selector(saveZIP)
-        let actions = NSStackView(views: [saveButton, NSButton(title: ErrorFeedback.text("Show ZIP in Finder"), target: self, action: #selector(showZIP)), NSButton(title: ErrorFeedback.text("Open Feedback Page"), target: self, action: #selector(openPage))]); actions.orientation = .vertical; actions.alignment = .leading; stack.addArrangedSubview(actions)
+        openPageButton.target = self; openPageButton.action = #selector(openPage)
+        let actions = NSStackView(views: [saveButton, NSButton(title: ErrorFeedback.text("Show ZIP in Finder"), target: self, action: #selector(showZIP)), openPageButton]); actions.orientation = .vertical; actions.alignment = .leading; stack.addArrangedSubview(actions)
         let instructions = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Click Open Feedback Page to review your document in the feedback dialog, then upload it to FluxMarkdown’s attachment service before continuing to GitHub."))
         stack.addArrangedSubview(instructions); instructions.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         window.contentView!.addSubview(stack)
@@ -124,12 +139,23 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
     required init?(coder: NSCoder) { nil }
 
-    private func invalidatePendingZIP() {
+    private func invalidatePendingZIP(clearStatusMessage: Bool = true) {
+        let hadActiveOrPreparedZIP = (zipCancelFlag != nil) || (packageURL != nil)
         zipOperationRevision &+= 1
         zipCancelFlag?.cancel()
         zipCancelFlag = nil
         packageURL = nil
-        saveButton.isEnabled = true
+        updateActionAvailability()
+        if clearStatusMessage && hadActiveOrPreparedZIP {
+            status.stringValue = ErrorFeedback.text("Selection changed. Save a new ZIP before attaching it on GitHub.")
+        }
+    }
+
+    private func updateActionAvailability() {
+        let hasSelection = activeSlot != nil
+        saveButton.isEnabled = hasSelection && zipCancelFlag == nil
+        openPageButton.isEnabled = hasSelection
+        restoreDocumentButton.isHidden = !(activeModeIndex == 1 && documentSlot == nil && previousDocumentSlot != nil)
     }
 
     func textDidChange(_ notification: Notification) {
@@ -185,6 +211,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             activeModeIndex = 0
             source.string = sampleSlot.text
         }
+        updateActionAvailability()
         updateFiles()
     }
 
@@ -194,14 +221,28 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         changeMaterialMode()
     }
 
+    @objc func restorePreviousDocument() {
+        guard let previous = previousDocumentSlot else { return }
+        documentSlot = previous
+        previousDocumentSlot = nil
+        activeModeIndex = 1
+        mode.selectItem(at: 1)
+        source.string = previous.text
+        invalidatePendingZIP(clearStatusMessage: false)
+        status.stringValue = ""
+        updateActionAvailability()
+        updateFiles()
+    }
+
     /// Exposed internally for unit testing complete replacement of document slot without NSOpenPanel.
     func applyChosenDocument(_ url: URL) {
         // Preserve any unsaved edits made in the currently visible sample/document slot BEFORE replacing the editor!
         commitCurrentEditorText()
         resourceSelectionRevision &+= 1
-        invalidatePendingZIP()
+        invalidatePendingZIP(clearStatusMessage: false)
         do {
             let snapshot = try FeedbackReproduction.document(url)
+            previousDocumentSlot = nil
             documentSlot = MaterialSlot(
                 text: snapshot.source,
                 originalURL: url,
@@ -213,9 +254,21 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             mode.selectItem(at: 1)
             source.string = snapshot.source
             status.stringValue = ErrorFeedback.text("This is the file selected now, not a verified snapshot from the failure.")
+            updateActionAvailability()
             updateFiles()
         } catch {
+            // Preserve the previous edited document for explicit restore, clear active selection
+            // so Save ZIP and Open Feedback Page cannot act on stale material after a failed replacement.
+            if let existing = documentSlot {
+                previousDocumentSlot = existing
+            }
+            documentSlot = nil
+            activeModeIndex = 1
+            mode.selectItem(at: 1)
+            source.string = ""
             status.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
+            updateActionAvailability()
+            updateFiles()
         }
     }
 
@@ -297,7 +350,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     private func updateFiles() {
-        let currentResources = activeSlot.resources
+        let currentResources = activeSlot?.resources ?? []
         files.stringValue = ErrorFeedback.text("Selected resources:") + " " + (currentResources.isEmpty ? "0" : currentResources.map(\.lastPathComponent).joined(separator: ", "))
     }
 
@@ -340,7 +393,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     @objc private func saveZIP() {
         commitCurrentEditorText()
-        let slot = activeSlot
+        guard let slot = activeSlot else {
+            status.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
+            return
+        }
         let modeName = activeModeIndex == 1 ? "document" : "sample"
         let includeDiag = include.state == .on
         draft.includeDiagnostics = includeDiag
@@ -411,7 +467,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     @objc func openPage() {
         commitCurrentEditorText()
-        let slot = activeSlot
+        guard let slot = activeSlot else {
+            status.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
+            return
+        }
         let modeName = activeModeIndex == 1 ? "document" : "sample"
         let includeDiag = include.state == .on
         handoffRevision &+= 1
@@ -419,6 +478,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         // draft in place behind an already-open IncidentReportWindow.
         let handoff = IncidentDraft(draft.incident)
         handoff.restoreNotes(draft.notes)
+        handoff.textEditRevision = draft.textEditRevision
         handoff.includeDiagnostics = includeDiag
         handoff.customDiagnostics = draft.customDiagnostics
         handoff.includeDocument = true

@@ -18,6 +18,18 @@ enum CLIExportStage: String {
     case prepareExport = "prepare-export"
     case printPDF = "print-pdf"
     case timeout = "timeout"
+
+    var incidentStage: String {
+        switch self {
+        case .validateArguments: return "validate-input"
+        case .resolveInput, .readInput: return "read-input"
+        case .loadRenderer: return "load-renderer"
+        case .renderDocument: return "render-markdown"
+        case .prepareExport: return "prepare-export"
+        case .printPDF: return "print-pdf"
+        case .timeout: return "timeout"
+        }
+    }
 }
 
 final class CLIAppDelegate: NSObject, NSApplicationDelegate {
@@ -434,6 +446,9 @@ final class CLIExporter: NSObject {
             "enableKatex": pref.enableKatex,
             "enableEmoji": pref.enableEmoji,
             "enableTypst": pref.enableTypst,
+            "collapseBlockquotes": pref.collapseBlockquotesByDefault,
+            "showLineNumbers": pref.showLineNumbers,
+            "showCopyButtons": false,
             "uiLanguage": pref.uiLanguage,
         ]
         if inputURL.pathExtension.lowercased() == "tsv" {
@@ -666,7 +681,13 @@ enum CLIErrorGuidance {
         reason: IncidentReason? = nil,
         renderingBlocker: FailureKind? = nil
     ) -> String {
-        var incident = ErrorIncident(kind: kind, source: .cli, error: error, environment: DiagnosticEnvironment.current())
+        var incident = ErrorIncident(
+            kind: kind,
+            source: .cli,
+            error: error,
+            environment: DiagnosticEnvironment.current(),
+            stage: stage.incidentStage
+        )
         if let reason {
             incident.reason = reason
         }

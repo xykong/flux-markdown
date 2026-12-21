@@ -61,7 +61,18 @@ final class UpdateErrorUserDriver: SPUStandardUserDriver {
                     retryAlert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
                     let retryResponse = presentAlert(retryAlert)
                     if retryResponse == .alertFirstButtonReturn {
-                        _ = copyToPasteboard(Self.downloadURL.absoluteString)
+                        if !copyToPasteboard(Self.downloadURL.absoluteString) {
+                            // Keep selectable download URL visible with explicit feedback on second clipboard rejection.
+                            let finalAlert = NSAlert()
+                            finalAlert.messageText = NSLocalizedString("Could Not Open Download Page", comment: "Browser launch failure")
+                            finalAlert.informativeText = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.")
+                            finalAlert.accessoryView = downloadAddress()
+                            finalAlert.addButton(withTitle: NSLocalizedString("Close", comment: "Close recovery window"))
+                            finalAlert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
+                            if presentAlert(finalAlert) == .alertSecondButtonReturn {
+                                shouldReportAfterAcknowledgement = true
+                            }
+                        }
                     } else if retryResponse == .alertThirdButtonReturn {
                         shouldReportAfterAcknowledgement = true
                     }

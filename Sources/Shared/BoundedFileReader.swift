@@ -923,6 +923,14 @@ enum BoundedFileReader {
         return FileRevisionSnapshot(st)
     }
 
+    /// Error wrapper preserving the descriptor's `FileRevisionSnapshot` captured before a read failure
+    /// (such as `fileReadTooLarge`), so file monitors can suppress repeated identical warnings without
+    /// pinning an unrelated later save.
+    struct ReadWithRevisionError: Error {
+        let underlying: Error
+        let capturedRevision: FileRevisionSnapshot
+    }
+
     /// Reads a regular file on a single open descriptor and captures matching pre/post `fstat`
     /// revision metadata so concurrent writes are detected rather than binding old bytes to new metadata.
     static func readWithRevision(
@@ -942,13 +950,18 @@ enum BoundedFileReader {
         var pre = stat()
         guard Darwin.fstat(fd, &pre) == 0 else { throw mapPOSIXError(errno) }
         let preRevision = FileRevisionSnapshot(pre)
-        let data = try read(
-            fromFileDescriptor: fd,
-            stat: pre,
-            maxBytes: maxBytes,
-            expectedIdentity: preRevision.identity,
-            shouldCancel: shouldCancel
-        )
+        let data: Data
+        do {
+            data = try read(
+                fromFileDescriptor: fd,
+                stat: pre,
+                maxBytes: maxBytes,
+                expectedIdentity: preRevision.identity,
+                shouldCancel: shouldCancel
+            )
+        } catch {
+            throw ReadWithRevisionError(underlying: error, capturedRevision: preRevision)
+        }
         var post = stat()
         let postOK = Darwin.fstat(fd, &post) == 0
         let postRevision = postOK ? FileRevisionSnapshot(post) : preRevision

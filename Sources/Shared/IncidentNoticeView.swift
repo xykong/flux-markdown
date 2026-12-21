@@ -46,6 +46,7 @@ final class IncidentFeedbackControls: NSStackView {
 final class IncidentNotice: NSView {
     var failureKind: FailureKind { draft.incident.kind }
     var incidentScope: UUID { draft.incident.scope }
+    var hasRenderingBlocker: Bool { draft.incident.renderingBlocker != nil }
     private let draft: IncidentDraft
     private let recovery: (() -> Void)?
     private let onDismiss: (() -> Void)?
@@ -73,9 +74,9 @@ final class IncidentNotice: NSView {
         super.init(frame: .zero)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
-        setAccessibilityLabel(ErrorFeedback.text(draft.incident.kind.title))
+        setAccessibilityLabel(ErrorFeedback.text(draft.incident.displayTitle))
         wantsLayer = true; layer?.cornerRadius = 8
-        let message = NSTextField(wrappingLabelWithString: ErrorFeedback.text(draft.incident.kind.title) + ". " + ErrorFeedback.text(guidance ?? draft.incident.guidance))
+        let message = NSTextField(wrappingLabelWithString: ErrorFeedback.text(draft.incident.displayTitle) + ". " + ErrorFeedback.text(guidance ?? draft.incident.guidance))
         let buttons = NSStackView(); buttons.orientation = .horizontal; buttons.spacing = 8
         buttonStack = buttons
         if let recoveryTitle, recovery != nil { buttons.addArrangedSubview(NSButton(title: ErrorFeedback.text(recoveryTitle), target: self, action: #selector(recover))) }
@@ -271,7 +272,18 @@ enum SafePasteboard {
         alert.addButton(withTitle: ErrorFeedback.text("Try Again"))
         alert.addButton(withTitle: ErrorFeedback.text("Close"))
         if presentAlert(alert) == .alertFirstButtonReturn {
-            return writer(text)
+            if writer(text) { return true }
+            // Keep the selectable URL visible with explicit feedback on a second clipboard failure.
+            let finalAlert = NSAlert()
+            finalAlert.messageText = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.")
+            let finalField = NSTextField(wrappingLabelWithString: text)
+            finalField.isSelectable = true
+            finalField.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+            finalField.frame = NSRect(x: 0, y: 0, width: 420, height: 42)
+            finalAlert.accessoryView = finalField
+            finalAlert.addButton(withTitle: ErrorFeedback.text("Close"))
+            _ = presentAlert(finalAlert)
+            return false
         }
         return false
     }

@@ -38,17 +38,21 @@ enum RenderExecutionPolicy {
             && presentationUnchanged
     }
 
-    /// True ONLY when the latest requested native render has cleanly committed and no render/scan is pending.
+    /// True ONLY when the latest requested native render has cleanly committed and no render/scan/reload read is pending.
     static func canExportCommittedRender(
         isWebViewLoaded: Bool,
         renderingPositionContent: Bool,
         hasPendingRenderRequest: Bool,
         requestedNativeGeneration: Int,
-        lastCommittedNativeGeneration: Int
+        lastCommittedNativeGeneration: Int,
+        isFileReadInFlight: Bool = false,
+        hasPendingReloadWhileReading: Bool = false
     ) -> Bool {
         isWebViewLoaded
             && !renderingPositionContent
             && !hasPendingRenderRequest
+            && !isFileReadInFlight
+            && !hasPendingReloadWhileReading
             && requestedNativeGeneration > 0
             && lastCommittedNativeGeneration == requestedNativeGeneration
     }
