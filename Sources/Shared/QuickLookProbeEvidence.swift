@@ -23,15 +23,40 @@ enum QuickLookProbeEvidence {
     static let heading = "FluxMarkdown Quick Look Test"
     static let boldText = "Rendered Markdown"
     static let fixture = "# \(heading)\n\n**\(boldText)** confirms the extension was selected.\n\nThis temporary document contains no personal data.\n"
+    static func fixture(nonce: String?) -> String {
+        guard let nonce, UUID(uuidString: nonce) != nil else { return fixture }
+        return fixture + "\n<!-- flux-probe-nonce:\(nonce) -->\n"
+    }
     static let prefix = "flux-quicklook-probe-"
-    static func token(for url: URL) -> String? {
+    static func filename(token: String, nonce: String? = nil) -> String {
+        if let nonce, UUID(uuidString: nonce) != nil {
+            return "\(prefix)\(token)--\(nonce).md"
+        }
+        return "\(prefix)\(token).md"
+    }
+    static func probeInfo(for url: URL) -> (token: String, nonce: String?)? {
         guard url.pathExtension == "md" else { return nil }
         let name = url.deletingPathExtension().lastPathComponent
-        guard name.hasPrefix(prefix), let id = UUID(uuidString: String(name.dropFirst(prefix.count))) else { return nil }
-        return id.uuidString
+        guard name.hasPrefix(prefix) else { return nil }
+        let rest = String(name.dropFirst(prefix.count))
+        if let range = rest.range(of: "--") {
+            let tokenStr = String(rest[..<range.lowerBound])
+            let nonceStr = String(rest[range.upperBound...])
+            guard let id = UUID(uuidString: tokenStr), let nonceID = UUID(uuidString: nonceStr) else { return nil }
+            return (id.uuidString, nonceID.uuidString)
+        }
+        guard let id = UUID(uuidString: rest) else { return nil }
+        return (id.uuidString, nil)
     }
-    static func marker(token: String, version: String, build: String, stage: String) -> String {
-        "FluxQuickLookProbe token=\(token) version=\(version) build=\(build) stage=\(stage)"
+    static func token(for url: URL) -> String? {
+        probeInfo(for: url)?.token
+    }
+    static func marker(token: String, version: String, build: String, stage: String, nonce: String? = nil) -> String {
+        let base = "FluxQuickLookProbe token=\(token) version=\(version) build=\(build) stage=\(stage)"
+        if let nonce, UUID(uuidString: nonce) != nil {
+            return base + " nonce=\(nonce)"
+        }
+        return base
     }
     private static func parseLogTimestamp(_ raw: String) -> Date? {
         let formatterWithFrac = DateFormatter()
@@ -48,12 +73,12 @@ enum QuickLookProbeEvidence {
         return ISO8601DateFormatter().date(from: raw)
     }
 
-    static func rendered(in json: String, token: String, version: String, build: String, executableURL: URL, notBefore: Date? = nil) -> Bool {
+    static func rendered(in json: String, token: String, version: String, build: String, executableURL: URL, notBefore: Date? = nil, nonce: String? = nil) -> Bool {
         guard executableURL.isFileURL, executableURL.path.hasPrefix("/"),
               !version.isEmpty, version != "unknown", !build.isEmpty, build != "unknown",
               let data = json.data(using: .utf8),
               let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return false }
-        let expected = marker(token: token, version: version, build: build, stage: "rendered")
+        let expected = marker(token: token, version: version, build: build, stage: "rendered", nonce: nonce)
         let expectedPath = executableURL.resolvingSymlinksInPath().standardizedFileURL.path
         return entries.contains { entry in
             guard let path = entry["processImagePath"] as? String, path.hasPrefix("/") else { return false }
@@ -65,8 +90,8 @@ enum QuickLookProbeEvidence {
             if let notBefore {
                 guard let tsRaw = entry["timestamp"] as? String,
                       let ts = parseLogTimestamp(tsRaw) else { return false }
-                // Allow tiny clock jitter while strictly rejecting entries from earlier runs.
-                guard ts.timeIntervalSince(notBefore) >= -1.0 else { return false }
+                // Strictly reject entries timestamped before this run started.
+                guard ts.timeIntervalSince(notBefore) >= 0 else { return false }
             }
             return true
         }

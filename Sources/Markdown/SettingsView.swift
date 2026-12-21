@@ -319,9 +319,14 @@ struct AppearanceSettingsView: View {
         // instance reads the current picker selection, not a stale value.
         guard AppearancePreference.shared.flushSharedPreferences() else {
             let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed)
-            ErrorFeedback.present(incident, recoveryTitle: "Try Again", recovery: {
-                relaunchApp()
-            })
+            ErrorFeedback.present(
+                incident,
+                guidance: "Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions.",
+                recoveryTitle: "Try Again",
+                recovery: {
+                    relaunchApp()
+                }
+            )
             return
         }
         UserDefaults.standard.synchronize()

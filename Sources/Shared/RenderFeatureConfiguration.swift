@@ -1,3 +1,6 @@
+import Darwin
+import Foundation
+
 /// The theme-only fast path is valid only when all parser/style inputs agree.
 struct RenderFeatureConfiguration: Equatable {
     var fontSize: Double
@@ -33,5 +36,216 @@ enum RenderExecutionPolicy {
             && isPreviewMode
             && wasPreviewMode
             && presentationUnchanged
+    }
+
+    /// True ONLY when the latest requested native render has cleanly committed and no render/scan is pending.
+    static func canExportCommittedRender(
+        isWebViewLoaded: Bool,
+        renderingPositionContent: Bool,
+        hasPendingRenderRequest: Bool,
+        requestedNativeGeneration: Int,
+        lastCommittedNativeGeneration: Int
+    ) -> Bool {
+        isWebViewLoaded
+            && !renderingPositionContent
+            && !hasPendingRenderRequest
+            && requestedNativeGeneration > 0
+            && lastCommittedNativeGeneration == requestedNativeGeneration
+    }
+
+    /// Notices retired upon a clean render commit. `.reload` notices are retired ONLY when the
+    /// committed render came from an actual successful disk read (never on view-mode or feature toggles).
+    static func retiredNoticeKindsOnRenderCommit(isDiskReload: Bool) -> Set<FailureKind> {
+        isDiskReload
+            ? [.renderer, .source, .reload, .images]
+            : [.renderer, .source, .images]
+    }
+}
+
+/// Production reload-retry and failure-revision decision policy shared with tests.
+enum HostReloadDecision: Equatable {
+    case commit
+    case retry(nextAttempt: Int)
+    case failBudgetExhausted
+}
+
+enum HostReloadPolicy {
+    static let maxInternalRetries = 3
+
+    static func afterSuccessfulRead(
+        readRevision: BoundedFileReader.FileRevisionSnapshot?,
+        changedDuringRead: Bool,
+        pendingReloadWhileReading: Bool,
+        lastObservedDiskRevision: BoundedFileReader.FileRevisionSnapshot?,
+        internalRetryCount: Int
+    ) -> HostReloadDecision {
+        let dirtyDifferentRevision = pendingReloadWhileReading && (
+            lastObservedDiskRevision == nil || readRevision == nil || lastObservedDiskRevision != readRevision
+        )
+        guard changedDuringRead || dirtyDifferentRevision else {
+            return .commit
+        }
+        if internalRetryCount < maxInternalRetries {
+            return .retry(nextAttempt: internalRetryCount + 1)
+        }
+        return .failBudgetExhausted
+    }
+
+    static func afterFailedRead(
+        capturedReadRevision: BoundedFileReader.FileRevisionSnapshot?,
+        postFailureRevision: BoundedFileReader.FileRevisionSnapshot?,
+        pendingReloadWhileReading: Bool,
+        internalRetryCount: Int
+    ) -> (pinnedFailedRevision: BoundedFileReader.FileRevisionSnapshot?, shouldRetry: Bool, nextAttempt: Int) {
+        let newerArrived = pendingReloadWhileReading || (
+            postFailureRevision != nil && capturedReadRevision != nil && postFailureRevision != capturedReadRevision
+        )
+        if newerArrived && internalRetryCount < maxInternalRetries {
+            return (capturedReadRevision, true, internalRetryCount + 1)
+        }
+        return (capturedReadRevision, false, internalRetryCount)
+    }
+}
+
+/// Off-main-thread file monitor with immutable descriptor cleanup and generation-scoped polling.
+final class HostFileMonitor {
+    private let ioQueue: DispatchQueue
+    private let revisionProvider: (URL) -> BoundedFileReader.FileRevisionSnapshot?
+    private let openDescriptor: (URL) -> Int32
+    private let closeDescriptor: (Int32) -> Void
+    private var monitorGeneration = 0
+    private var fileMonitor: DispatchSourceFileSystemObject?
+    private var pollingTimer: Timer?
+    private var pendingRenameWorkItem: DispatchWorkItem?
+    private(set) var isPollProbeInFlight = false
+    private(set) var lastKnownRevision: BoundedFileReader.FileRevisionSnapshot?
+    private(set) var lastObservedDiskRevision: BoundedFileReader.FileRevisionSnapshot?
+
+    init(
+        ioQueue: DispatchQueue = DispatchQueue(label: "com.xykong.Markdown.FileMonitorIO", qos: .utility),
+        revisionProvider: @escaping (URL) -> BoundedFileReader.FileRevisionSnapshot? = { BoundedFileReader.revision(at: $0) },
+        openDescriptor: @escaping (URL) -> Int32 = { Darwin.open($0.path, O_EVTONLY) },
+        closeDescriptor: @escaping (Int32) -> Void = { _ = Darwin.close($0) }
+    ) {
+        self.ioQueue = ioQueue
+        self.revisionProvider = revisionProvider
+        self.openDescriptor = openDescriptor
+        self.closeDescriptor = closeDescriptor
+    }
+
+    deinit {
+        stop()
+    }
+
+    func updateKnownRevision(_ rev: BoundedFileReader.FileRevisionSnapshot?) {
+        lastKnownRevision = rev
+        if let rev { lastObservedDiskRevision = rev }
+    }
+
+    func start(
+        url: URL,
+        pollingInterval: TimeInterval = 2.0,
+        isStillActive: @escaping () -> Bool,
+        onInitialRevision: @escaping (BoundedFileReader.FileRevisionSnapshot?) -> Void,
+        onPollRevision: @escaping (BoundedFileReader.FileRevisionSnapshot) -> Void,
+        onWriteEvent: @escaping () -> Void,
+        onRenameOrDelete: @escaping () -> Void
+    ) {
+        stop()
+        monitorGeneration += 1
+        let capturedGen = monitorGeneration
+        let revProvider = revisionProvider
+        let openFD = openDescriptor
+        let closeFD = closeDescriptor
+
+        ioQueue.async { [weak self] in
+            let initialRev = revProvider(url)
+            let fd = openFD(url)
+            DispatchQueue.main.async {
+                guard let self,
+                      self.monitorGeneration == capturedGen,
+                      isStillActive() else {
+                    if fd >= 0 { closeFD(fd) }
+                    return
+                }
+                self.lastKnownRevision = initialRev
+                self.lastObservedDiskRevision = initialRev
+                onInitialRevision(initialRev)
+
+                if fd >= 0 {
+                    let source = DispatchSource.makeFileSystemObjectSource(
+                        fileDescriptor: fd,
+                        eventMask: [.write, .delete, .rename],
+                        queue: .main
+                    )
+                    source.setEventHandler { [weak self] in
+                        guard let self, self.monitorGeneration == capturedGen, isStillActive() else { return }
+                        let flags = source.data
+                        if flags.contains(.delete) || flags.contains(.rename) {
+                            self.stopDispatchMonitor()
+                            let work = DispatchWorkItem { [weak self] in
+                                guard let self, self.monitorGeneration == capturedGen, isStillActive() else { return }
+                                self.pendingRenameWorkItem = nil
+                                onRenameOrDelete()
+                            }
+                            self.pendingRenameWorkItem?.cancel()
+                            self.pendingRenameWorkItem = work
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+                            return
+                        }
+                        onWriteEvent()
+                    }
+                    let capturedFD = fd
+                    source.setCancelHandler {
+                        closeFD(capturedFD)
+                    }
+                    source.resume()
+                    self.fileMonitor = source
+                }
+
+                self.pollingTimer = Timer.scheduledTimer(withTimeInterval: pollingInterval, repeats: true) { [weak self] _ in
+                    self?.pollOnce(url: url, expectedGeneration: capturedGen, isStillActive: isStillActive, onPollRevision: onPollRevision)
+                }
+            }
+        }
+    }
+
+    func pollOnce(
+        url: URL,
+        expectedGeneration: Int? = nil,
+        isStillActive: @escaping () -> Bool,
+        onPollRevision: @escaping (BoundedFileReader.FileRevisionSnapshot) -> Void
+    ) {
+        let targetGen = expectedGeneration ?? monitorGeneration
+        guard !isPollProbeInFlight, monitorGeneration == targetGen else { return }
+        isPollProbeInFlight = true
+        let revProvider = revisionProvider
+        ioQueue.async { [weak self] in
+            let rev = revProvider(url)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.monitorGeneration == targetGen {
+                    self.isPollProbeInFlight = false
+                }
+                guard self.monitorGeneration == targetGen, isStillActive(), let rev else { return }
+                self.lastObservedDiskRevision = rev
+                onPollRevision(rev)
+            }
+        }
+    }
+
+    private func stopDispatchMonitor() {
+        pendingRenameWorkItem?.cancel()
+        pendingRenameWorkItem = nil
+        fileMonitor?.cancel()
+        fileMonitor = nil
+    }
+
+    func stop() {
+        monitorGeneration += 1
+        isPollProbeInFlight = false
+        stopDispatchMonitor()
+        pollingTimer?.invalidate()
+        pollingTimer = nil
     }
 }

@@ -1960,7 +1960,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 return
             }
             
-            let probeToken = effectiveAppended == nil ? capturedURL.flatMap { QuickLookProbeEvidence.token(for: $0) } : nil
+            let probeInfo = effectiveAppended == nil ? capturedURL.flatMap { QuickLookProbeEvidence.probeInfo(for: $0) } : nil
+            let probeToken = probeInfo?.token
+            let probeNonce = probeInfo?.nonce
             let callJs = probeToken == nil
                 ? "const result = await window.renderMarkdown(\(safeContentArg), \(optionsJson)); const status = typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null; return { result, status };"
                 : "await window.renderMarkdown(\(safeContentArg), \(optionsJson)); const status = typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null; const verified = window.verifyQuickLookProbe(probeHeading, probeBoldText); return { verified, status };"
@@ -2071,7 +2073,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
                             let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
                             os_log("%{public}@", log: self.logger, type: .default,
-                                   QuickLookProbeEvidence.marker(token: token, version: version, build: build, stage: "rendered"))
+                                   QuickLookProbeEvidence.marker(token: token, version: version, build: build, stage: "rendered", nonce: probeNonce))
                         }
                         self.isSearchReady = true
                         completion?(.succeeded)

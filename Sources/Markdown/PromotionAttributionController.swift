@@ -82,7 +82,7 @@ final class PromotionAttributionController {
             if !NSWorkspace.shared.open(PromotionClaimClient.promotionPage) {
                 let failed=ErrorFeedback.capture(.browser)
                 ErrorFeedback.present(failed,recoveryTitle:"Copy Link",recovery:{
-                    NSPasteboard.general.clearContents();NSPasteboard.general.setString(PromotionClaimClient.promotionPage.absoluteString,forType:.string)
+                    SafePasteboard.copyLinkWithAlertFallback(PromotionClaimClient.promotionPage.absoluteString)
                 })
             }
         })

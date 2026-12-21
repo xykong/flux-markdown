@@ -194,4 +194,85 @@ final class IncidentNotice: NSView {
         notice.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(notice)
         NSLayoutConstraint.activate([notice.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12), notice.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12), notice.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)])
     }
+
+    /// Attaches an inline destination-failure notice whose "Copy Link" recovery checks pasteboard
+    /// success and reveals a selectable link/path without removing the notice if copying fails.
+    static func attachCopyLinkFailure(
+        to view: NSView,
+        incident: ErrorIncident,
+        text: String,
+        writer: @escaping (String) -> Bool = { SafePasteboard.write($0) }
+    ) {
+        weak var mountedNotice: IncidentNotice?
+        var selectableField: NSTextField?
+        var failureLabel: NSTextField?
+
+        let notice = IncidentNotice(draft: IncidentDraft(incident), recoveryTitle: "Copy Link", recovery: {
+            if writer(text) {
+                mountedNotice?.removeFromSuperview()
+                return
+            }
+            guard let stack = mountedNotice?.subviews.first as? NSStackView, selectableField == nil else { return }
+            let label = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Could not copy the link. Select it below to copy manually."))
+            label.font = .systemFont(ofSize: 11)
+            label.textColor = .secondaryLabelColor
+            let field = NSTextField(wrappingLabelWithString: text)
+            field.isSelectable = true
+            field.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+            stack.addArrangedSubview(label)
+            stack.addArrangedSubview(field)
+            label.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            field.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            failureLabel = label
+            selectableField = field
+            _ = failureLabel
+        }, dismissesOnRecovery: false)
+        mountedNotice = notice
+
+        for existing in view.subviews.compactMap({ $0 as? IncidentNotice }) { existing.removeFromSuperview() }
+        notice.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(notice)
+        NSLayoutConstraint.activate([
+            notice.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            notice.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            notice.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
+        ])
+    }
+}
+
+/// Checked pasteboard helper for destination-copy recovery actions; never drops a failed write silently.
+enum SafePasteboard {
+    /// Test override for deterministic pasteboard failure verification.
+    static var writerOverride: ((String) -> Bool)?
+
+    @discardableResult
+    static func write(_ text: String) -> Bool {
+        if let override = writerOverride {
+            return override(text)
+        }
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    @discardableResult
+    static func copyLinkWithAlertFallback(
+        _ text: String,
+        writer: (String) -> Bool = { SafePasteboard.write($0) },
+        presentAlert: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() }
+    ) -> Bool {
+        if writer(text) { return true }
+        let alert = NSAlert()
+        alert.messageText = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.")
+        let field = NSTextField(wrappingLabelWithString: text)
+        field.isSelectable = true
+        field.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        field.frame = NSRect(x: 0, y: 0, width: 420, height: 42)
+        alert.accessoryView = field
+        alert.addButton(withTitle: ErrorFeedback.text("Try Again"))
+        alert.addButton(withTitle: ErrorFeedback.text("Close"))
+        if presentAlert(alert) == .alertFirstButtonReturn {
+            return writer(text)
+        }
+        return false
+    }
 }

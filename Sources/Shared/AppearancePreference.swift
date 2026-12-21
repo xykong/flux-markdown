@@ -401,6 +401,7 @@ public class AppearancePreference: ObservableObject {
         let raw = sharedStore.string(forKey: key) ?? AppearanceMode.system.rawValue
         self._currentMode = AppearanceMode(rawValue: raw) ?? .system
         self.lastObservedSettings = diagnosticSettings.mapValues { String(describing: $0) }
+        self.lastObservedLanguage = Self.validatedUILanguage(sharedStore.string(forKey: uiLanguageKey))
     }
 
     /// Coalesces rapid preference changes into a single disk write.
@@ -435,6 +436,16 @@ public class AppearancePreference: ObservableObject {
     }
 
     private var lastObservedSettings: [String: String] = [:]
+    private var lastObservedLanguage: String?
+    /// Hook allowing tests to observe external language application without requiring app-bundle `.lproj` inside `xctest`.
+    var applyObservedLanguage: (String) -> Void = { LocalizationManager.apply(languageCode: $0) }
+
+    private static let allowedUILanguages: Set<String> = ["system", "en", "zh", "zh-Hans", "de", "fr", "es", "ar"]
+
+    private static func validatedUILanguage(_ raw: String?) -> String {
+        guard let raw, allowedUILanguages.contains(raw) else { return "system" }
+        return raw
+    }
 
     func observePreferenceChanges() {
         let currentSettings = diagnosticSettings
@@ -442,6 +453,15 @@ public class AppearancePreference: ObservableObject {
         let changed = !lastObservedSettings.isEmpty && normalized != lastObservedSettings
         lastObservedSettings = normalized
         history?.observe(settings: currentSettings)
+
+        // Apply validated externally changed uiLanguage to LocalizationManager before notifying views,
+        // without feeding it back into sharedStore.
+        let currentLanguage = Self.validatedUILanguage(sharedStore.string(forKey: uiLanguageKey))
+        if let previousLanguage = lastObservedLanguage, previousLanguage != currentLanguage {
+            applyObservedLanguage(currentLanguage)
+        }
+        lastObservedLanguage = currentLanguage
+
         // Keep the @Published theme and SwiftUI observers in sync with any external write.
         let mode = AppearanceMode(rawValue: sharedStore.string(forKey: key) ?? "system") ?? .system
         if mode != _currentMode {

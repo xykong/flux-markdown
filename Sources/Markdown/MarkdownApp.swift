@@ -368,8 +368,7 @@ struct MarkdownApp: App {
         if !NSWorkspace.shared.open(url) {
             let incident = ErrorFeedback.capture(.browser)
             ErrorFeedback.present(incident, recoveryTitle: "Copy Link", recovery: {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                SafePasteboard.copyLinkWithAlertFallback(url.absoluteString)
             })
         }
     }
@@ -618,8 +617,7 @@ private final class ToolbarFeedbackToastHostView: NSView {
         }
 
         guard currentToastID != toast.id else { return }
-        currentToastID = toast.id
-        showToast(message: toast.message)
+        showToast(message: toast.message, id: toast.id)
     }
 
     override func viewDidMoveToWindow() {
@@ -629,8 +627,9 @@ private final class ToolbarFeedbackToastHostView: NSView {
         }
     }
 
-    private func showToast(message: String) {
+    private func showToast(message: String, id: UUID) {
         removeToast()
+        currentToastID = id
 
         let toastContainer = ToolbarToastContainerView()
         toastContainer.setAccessibilityElement(true)

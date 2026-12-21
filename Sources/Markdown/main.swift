@@ -42,10 +42,13 @@ case .quickLookSelfTest(let probeToken):
 
 case .exportPDF(let inputPath, let outputPath):
     LocalizationManager.bootstrap(initialPreference: AppearancePreference.shared.uiLanguage)
-    let rawInputURL = URL(fileURLWithPath: inputPath)
-    let outputURL = outputPath.map { URL(fileURLWithPath: $0).standardizedFileURL }
+    // Construct file URLs with explicit `isDirectory: false` to avoid blocking stat I/O on slow volumes,
+    // and arm the wall-clock deadline before AppKit startup and async path resolution.
+    let rawInputURL = URL(fileURLWithPath: inputPath, isDirectory: false)
+    let outputURL = outputPath.map { URL(fileURLWithPath: $0, isDirectory: false).standardizedFileURL }
         ?? rawInputURL.standardizedFileURL.deletingPathExtension().appendingPathExtension("pdf")
     let exporter = CLIExporter(rawInputURL: rawInputURL, outputURL: outputURL)
+    exporter.armWallClockDeadline()
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     DispatchQueue.main.async {

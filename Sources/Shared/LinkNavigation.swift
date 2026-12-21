@@ -240,7 +240,8 @@ enum LinkNavigation {
 
     private static func isEditorLineOrColumnSuffix(_ remainder: Substring) -> Bool {
         let withoutFrag = remainder.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? remainder
-        let fields = withoutFrag.split(separator: ":", omittingEmptySubsequences: false)
+        let withoutQuery = withoutFrag.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first ?? withoutFrag
+        let fields = withoutQuery.split(separator: ":", omittingEmptySubsequences: false)
         guard fields.count == 1 || fields.count == 2 else { return false }
         return fields.allSatisfy { numericField($0) != nil }
     }

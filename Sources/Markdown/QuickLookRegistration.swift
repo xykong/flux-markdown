@@ -26,14 +26,22 @@ enum CLIArgumentRouter {
         "--quicklook-diagnostics",
         "--quicklook-self-test",
         "--export-pdf",
+        "--register-only",
+    ]
+
+    private static let valueTakingLaunchFlags: Set<String> = [
+        "-AppleLanguages",
+        "-NSDocumentRevisionsDebugMode",
+        "-NSConstraintBasedLayoutVisualizeMutuallyExclusiveConstraints",
     ]
 
     static func parse(_ arguments: [String]) -> CLIArgumentMode {
         let rawArgs = Array(arguments.dropFirst())
         if rawArgs.isEmpty { return .gui }
 
-        // Strip standard macOS LaunchServices/AppKit launch arguments (-psn_*, -AppleLanguages <val>, -NSDocumentRevisionsDebugMode <val>).
-        var filtered: [String] = []
+        // Strip standard macOS LaunchServices/AppKit launch arguments ONLY from the leading prefix
+        // before any mode flag, `--` terminator, or positional operand so filenames like `-psn_final.pdf`
+        // after `--` are passed through verbatim.
         var i = 0
         while i < rawArgs.count {
             let arg = rawArgs[i]
@@ -41,23 +49,31 @@ enum CLIArgumentRouter {
                 i += 1
                 continue
             }
-            if arg == "-AppleLanguages" || arg == "-NSDocumentRevisionsDebugMode" || arg == "-NSConstraintBasedLayoutVisualizeMutuallyExclusiveConstraints" {
+            if valueTakingLaunchFlags.contains(arg) {
                 i += (i + 1 < rawArgs.count) ? 2 : 1
                 continue
             }
-            filtered.append(arg)
-            i += 1
+            break
         }
+        let filtered = Array(rawArgs[i...])
 
         guard let first = filtered.first else { return .gui }
         if first == "--register-only" {
             return filtered.count == 1 ? .gui : .invalid(message: "Unexpected arguments after --register-only")
         }
 
-        // If the first argument is NOT one of our CLI mode flags, run GUI mode (unless it looks like an unknown `--` flag).
+        // If the first argument is NOT one of our CLI mode flags:
+        // - explicit `--` allows GUI file arguments starting with `-`
+        // - any other leading `--...` long option is rejected instead of silently launching GUI
         guard knownModes.contains(first) else {
+            if first == "--" {
+                return .gui
+            }
             if first == "--editor-state" || first == "--probe-token" {
                 return .invalid(message: "Option \(first) requires a mode flag")
+            }
+            if first.hasPrefix("--") {
+                return .invalid(message: "Unknown option: \(first)")
             }
             return .gui
         }
@@ -114,6 +130,29 @@ struct QuickLookRepairResult {
     var errors: [String] = []
     var warnings: [String] = []
     var succeeded: Bool { errors.isEmpty }
+
+    var isBundleInvalid: Bool {
+        errors.contains { $0 == "invalid-app-or-editor-state" || $0.hasPrefix("signature:") }
+    }
+
+    var primaryErrorCode: Error? {
+        guard let first = errors.first else { return nil }
+        if first == "invalid-app-or-editor-state" {
+            return CocoaError(.fileReadNoSuchFile)
+        }
+        if first.hasPrefix("signature:") {
+            return CocoaError(.fileReadCorruptFile)
+        }
+        let parts = first.split(separator: ":", maxSplits: 1)
+        if parts.count == 2, let code = Int(parts[1]) {
+            return NSError(domain: NSPOSIXErrorDomain, code: code)
+        }
+        return CocoaError(.fileReadUnknown)
+    }
+
+    var failureReason: IncidentReason {
+        isBundleInvalid ? .resourceUnavailable : .operationFailed
+    }
 }
 
 enum QuickLookRegistration {
@@ -197,44 +236,80 @@ enum QuickLookRegistration {
         let lock = NSLock()
         var buffer = Data()
         var timedOut = false
+        var readerFinished = false
         let readHandle = pipe.fileHandleForReading
+        let readFD = readHandle.fileDescriptor
         let exited = DispatchSemaphore(value: 0)
+        let eofSem = DispatchSemaphore(value: 0)
 
-        readHandle.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                return
+        // Make read end non-blocking and drive all reading through one DispatchSource bounded by
+        // the exact same wall-clock deadline as the process, so an inherited silent grandchild
+        // keeping stdout open can never block past `timeout`.
+        let flags = Darwin.fcntl(readFD, F_GETFL)
+        if flags >= 0 {
+            _ = Darwin.fcntl(readFD, F_SETFL, flags | O_NONBLOCK)
+        }
+        let readQueue = DispatchQueue(label: "com.xykong.Markdown.QuickLookRegistration.PipeReader", qos: .utility)
+        let readSource = DispatchSource.makeReadSource(fileDescriptor: readFD, queue: readQueue)
+
+        func finishReaderLocked() {
+            guard !readerFinished else { return }
+            readerFinished = true
+            eofSem.signal()
+        }
+
+        readSource.setEventHandler {
+            var temp = [UInt8](repeating: 0, count: 8192)
+            while true {
+                let n = Darwin.read(readFD, &temp, temp.count)
+                if n > 0 {
+                    var saturated = false
+                    lock.lock()
+                    let remaining = max(0, maxOutputBytes - buffer.count)
+                    if remaining > 0 {
+                        buffer.append(temp, count: min(n, remaining))
+                    }
+                    saturated = buffer.count >= maxOutputBytes
+                    lock.unlock()
+                    if saturated {
+                        readSource.cancel()
+                        return
+                    }
+                } else if n == 0 {
+                    readSource.cancel()
+                    return
+                } else {
+                    if errno == EAGAIN || errno == EWOULDBLOCK { return }
+                    if errno == EINTR { continue }
+                    readSource.cancel()
+                    return
+                }
             }
+        }
+        readSource.setCancelHandler {
+            try? readHandle.close()
             lock.lock()
-            let remaining = max(0, maxOutputBytes - buffer.count)
-            if remaining > 0 {
-                buffer.append(chunk.prefix(remaining))
-            }
-            let saturated = buffer.count >= maxOutputBytes
+            finishReaderLocked()
             lock.unlock()
-            if saturated {
-                handle.readabilityHandler = nil
-                try? handle.close()
-            }
         }
 
         process.terminationHandler = { _ in
             exited.signal()
         }
 
+        readSource.resume()
         do {
             try process.run()
             // Close parent's copy of the write end so EOF arrives promptly when the child exits.
             try? pipe.fileHandleForWriting.close()
         } catch {
-            readHandle.readabilityHandler = nil
-            try? readHandle.close()
+            readSource.cancel()
+            _ = eofSem.wait(timeout: .now() + 0.5)
             return RegistrationCommandResult(status: -1, output: "command-unavailable")
         }
 
-        let waitResult = exited.wait(timeout: .now() + timeout)
-        if waitResult == .timedOut {
+        let deadline = DispatchTime.now() + timeout
+        if exited.wait(timeout: deadline) == .timedOut {
             lock.lock()
             timedOut = true
             lock.unlock()
@@ -248,24 +323,19 @@ enum QuickLookRegistration {
                     _ = exited.wait(timeout: .now() + 0.5)
                 }
             }
-        }
-
-        readHandle.readabilityHandler = nil
-        if !timedOut {
-            // Drain any remaining buffered bytes up to the cap after normal exit.
-            lock.lock()
-            let remaining = max(0, maxOutputBytes - buffer.count)
-            lock.unlock()
-            if remaining > 0 {
-                let tail = (try? readHandle.read(upToCount: remaining)) ?? Data()
-                if !tail.isEmpty {
-                    lock.lock()
-                    buffer.append(tail)
-                    lock.unlock()
-                }
+            readSource.cancel()
+            _ = eofSem.wait(timeout: .now() + 0.5)
+        } else {
+            // Child exited normally: bound any remaining pipe drain (e.g. inherited background writer)
+            // by the remaining deadline instead of blocking forever.
+            if eofSem.wait(timeout: deadline) == .timedOut {
+                lock.lock()
+                timedOut = true
+                lock.unlock()
+                readSource.cancel()
+                _ = eofSem.wait(timeout: .now() + 0.5)
             }
         }
-        try? readHandle.close()
 
         lock.lock()
         let finalData = buffer
@@ -394,7 +464,48 @@ enum QuickLookRegistration {
 
 final class QuickLookRepairController {
     static let shared = QuickLookRepairController()
+    static let downloadURL = URL(string: "https://github.com/xykong/flux-markdown/releases/latest")!
     private var running = false
+
+    struct FailurePresentation {
+        let incident: ErrorIncident
+        let guidance: String?
+        let recoveryTitle: String
+        let recovery: () -> Void
+    }
+
+    static func failurePresentation(
+        for result: QuickLookRepairResult,
+        retry: @escaping () -> Void,
+        openDownload: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    ) -> FailurePresentation {
+        let incident = ErrorFeedback.capture(
+            .quickLook,
+            error: result.primaryErrorCode,
+            reason: result.failureReason
+        )
+        if result.isBundleInvalid {
+            return FailurePresentation(
+                incident: incident,
+                guidance: FailureKind.rendererResources.guidance,
+                recoveryTitle: "Download Latest Version",
+                recovery: {
+                    if !openDownload(downloadURL) {
+                        ErrorFeedback.present(ErrorFeedback.capture(.browser), recoveryTitle: "Copy Link", recovery: {
+                            SafePasteboard.copyLinkWithAlertFallback(downloadURL.absoluteString)
+                        })
+                    }
+                }
+            )
+        }
+        return FailurePresentation(
+            incident: incident,
+            guidance: nil,
+            recoveryTitle: "Try Again",
+            recovery: retry
+        )
+    }
+
     func show() {
         guard !running else { return }
         running = true
@@ -403,19 +514,21 @@ final class QuickLookRepairController {
             DispatchQueue.main.async {
                 self.running = false
                 if !result.succeeded {
-                    ErrorFeedback.present(ErrorFeedback.capture(.quickLook), recoveryTitle: "Try Again", recovery: { self.show() })
+                    let presentation = Self.failurePresentation(for: result, retry: { self.show() })
+                    ErrorFeedback.present(
+                        presentation.incident,
+                        guidance: presentation.guidance,
+                        recoveryTitle: presentation.recoveryTitle,
+                        recovery: presentation.recovery
+                    )
                     return
                 }
                 let alert = NSAlert()
-                alert.messageText = NSLocalizedString(result.succeeded ? "Quick Look registration repaired" : "Quick Look repair failed", comment: "QuickLook repair result")
-                alert.informativeText = result.succeeded
-                    ? NSLocalizedString("Try selecting the file in Finder and pressing Space. Your default editor was preserved.", comment: "QuickLook repair advice")
-                    : result.errors.joined(separator: "\n")
-                if result.succeeded {
-                    alert.addButton(withTitle: NSLocalizedString("Test Quick Look", comment: "QuickLook self-test"))
-                    alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel"))
-                }
-                if alert.runModal() == .alertFirstButtonReturn, result.succeeded {
+                alert.messageText = NSLocalizedString("Quick Look registration repaired", comment: "QuickLook repair result")
+                alert.informativeText = NSLocalizedString("Try selecting the file in Finder and pressing Space. Your default editor was preserved.", comment: "QuickLook repair advice")
+                alert.addButton(withTitle: NSLocalizedString("Test Quick Look", comment: "QuickLook self-test"))
+                alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel"))
+                if alert.runModal() == .alertFirstButtonReturn {
                     NotificationCenter.default.post(name: Notification.Name("FluxMarkdown.TestQuickLook"), object: nil)
                 }
             }

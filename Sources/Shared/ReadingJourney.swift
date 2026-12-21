@@ -55,14 +55,18 @@ final class ReadingJourneyStore:ObservableObject {
     static func documentID(_ url:URL)->String {SHA256.hash(data:Data(path(url).utf8)).map{String(format:"%02x",$0)}.joined()}
     var canBack:Bool {cursor>0}
     var canForward:Bool {cursor>=0 && cursor<history.count-1}
-    func state(for url:URL)->ReadingSnapshot? {records.first{$0.path==Self.path(url)}?.state}
+    func state(for url:URL)->ReadingSnapshot? {
+        let targetPath = Self.path(url)
+        return records.first { $0.path == targetPath }?.state
+    }
     func save(_ state:ReadingSnapshot,for url:URL) {
         guard url.isFileURL,state.valid else{return}
         let path=Self.path(url)
         records.removeAll{$0.path==path};records.insert(Entry(path:path,state:state),at:0)
         records=Array(records.prefix(100))
         if let data=try? JSONEncoder().encode(records){defaults.set(data,forKey:key)}
-        if history.indices.contains(cursor),history[cursor].path==path{history[cursor].state=state}
+        // Always update the displayed committed entry (never an uncommitted pendingTargetCursor).
+        if history.indices.contains(committedCursor),history[committedCursor].path==path{history[committedCursor].state=state}
     }
     private static let maxHistoryEntries = 100
 

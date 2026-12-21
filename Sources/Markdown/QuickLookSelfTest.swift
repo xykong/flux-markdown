@@ -29,8 +29,9 @@ final class QuickLookSelfTest {
                 .appendingPathComponent("FluxMarkdown-QuickLook-\(token)-\(runID.uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             self.directory = directory
-            let file = directory.appendingPathComponent("\(QuickLookProbeEvidence.prefix)\(token).md")
-            try QuickLookProbeEvidence.fixture.write(to: file, atomically: true, encoding: .utf8)
+            let nonce = runID.uuidString
+            let file = directory.appendingPathComponent(QuickLookProbeEvidence.filename(token: token, nonce: nonce))
+            try QuickLookProbeEvidence.fixture(nonce: nonce).write(to: file, atomically: true, encoding: .utf8)
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
                                   styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
             window.title = NSLocalizedString("Test Quick Look", comment: "QuickLook self-test")
@@ -49,7 +50,7 @@ final class QuickLookSelfTest {
     }
 
     private func poll() {
-        let generation = self.generation, token = self.token, startDate = self.runStartDate
+        let generation = self.generation, token = self.token, nonce = self.runID.uuidString, startDate = self.runStartDate
         let extensionURL = Bundle.main.bundleURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
         guard let bundle = Bundle(url: extensionURL), let executableURL = bundle.executableURL,
               let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
@@ -63,14 +64,15 @@ final class QuickLookSelfTest {
         let startArg = startFormatter.string(from: startDate.addingTimeInterval(-1))
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
             let result = QuickLookRegistration.run("/usr/bin/log", ["show", "--start", startArg, "--style", "json", "--predicate",
-                "subsystem == 'com.markdownquicklook.app' AND eventMessage CONTAINS '\(token)'"])
+                "subsystem == 'com.markdownquicklook.app' AND eventMessage CONTAINS '\(token)' AND eventMessage CONTAINS '\(nonce)'"])
             let success = result.status == 0 && QuickLookProbeEvidence.rendered(
                 in: result.output,
                 token: token,
                 version: version,
                 build: build,
                 executableURL: executableURL,
-                notBefore: startDate
+                notBefore: startDate,
+                nonce: nonce
             )
             DispatchQueue.main.async {
                 guard generation == self.generation, self.completion != nil else { return }

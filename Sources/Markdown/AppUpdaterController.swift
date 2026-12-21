@@ -9,16 +9,19 @@ final class UpdateErrorUserDriver: SPUStandardUserDriver {
     private let presentAlert: (NSAlert) -> NSApplication.ModalResponse
     private let openURL: (URL) -> Bool
     private let reportIncident: (IncidentDraft) -> Void
+    private let copyToPasteboard: (String) -> Bool
 
     init(hostBundle: Bundle = .main,
          presentRecovery: @escaping (UpdateRecoveryPanel) -> NSApplication.ModalResponse = { $0.runModal() },
          presentAlert: @escaping (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
          openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
-         reportIncident: @escaping (IncidentDraft) -> Void = { ErrorFeedback.report($0) }) {
+         reportIncident: @escaping (IncidentDraft) -> Void = { ErrorFeedback.report($0) },
+         copyToPasteboard: @escaping (String) -> Bool = { SafePasteboard.write($0) }) {
         self.presentRecovery = presentRecovery
         self.presentAlert = presentAlert
         self.openURL = openURL
         self.reportIncident = reportIncident
+        self.copyToPasteboard = copyToPasteboard
         super.init(hostBundle: hostBundle, delegate: nil)
     }
 
@@ -46,11 +49,20 @@ final class UpdateErrorUserDriver: SPUStandardUserDriver {
             fallback.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
             let fallbackResponse = presentAlert(fallback)
             if fallbackResponse == .alertFirstButtonReturn {
-                NSPasteboard.general.clearContents()
-                if !NSPasteboard.general.setString(Self.downloadURL.absoluteString, forType: .string) {
-                    // Clipboard write failed: re-present selectable URL so the user can copy manually or report.
-                    let retryResponse = presentAlert(fallback)
-                    if retryResponse == .alertThirdButtonReturn {
+                if !copyToPasteboard(Self.downloadURL.absoluteString) {
+                    // Clipboard write failed: present explicit failure guidance with selectable URL,
+                    // a working bounded retry, Close, and Report.
+                    let retryAlert = NSAlert()
+                    retryAlert.messageText = NSLocalizedString("Could Not Open Download Page", comment: "Browser launch failure")
+                    retryAlert.informativeText = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.")
+                    retryAlert.accessoryView = downloadAddress()
+                    retryAlert.addButton(withTitle: NSLocalizedString("Copy Download Link", comment: "Copy official download address"))
+                    retryAlert.addButton(withTitle: NSLocalizedString("Close", comment: "Close recovery window"))
+                    retryAlert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
+                    let retryResponse = presentAlert(retryAlert)
+                    if retryResponse == .alertFirstButtonReturn {
+                        _ = copyToPasteboard(Self.downloadURL.absoluteString)
+                    } else if retryResponse == .alertThirdButtonReturn {
                         shouldReportAfterAcknowledgement = true
                     }
                 }

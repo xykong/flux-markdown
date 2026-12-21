@@ -15,8 +15,7 @@ enum GitHubStar {
     static func showRepository() {
         guard !openRepository() else { return }
         ErrorFeedback.present(ErrorFeedback.capture(.browser), recoveryTitle: "Copy Link", recovery: {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(repository.absoluteString, forType: .string)
+            SafePasteboard.copyLinkWithAlertFallback(repository.absoluteString)
         })
         return
     }

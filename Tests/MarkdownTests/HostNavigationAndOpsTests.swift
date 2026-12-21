@@ -106,31 +106,49 @@ final class HostNavigationAndOpsTests: XCTestCase {
         final class DelayedController: DocumentOpening {
             var pendingCompletion: ((NSDocument?, Bool, (any Error)?) -> Void)?
             var openedURLs: [URL] = []
+            var onOpen: (() -> Void)?
             func openDocument(_ sender: Any?) {}
             func openDocument(withContentsOf url: URL, display displayDocument: Bool, completionHandler: @escaping (NSDocument?, Bool, (any Error)?) -> Void) {
                 openedURLs.append(url)
                 pendingCompletion = completionHandler
+                onOpen?()
             }
         }
 
+        // R2-52 Case 1: Pre-resolution cancellation — jump to C before async resolve returns.
+        let navStorePre = ReadingJourneyStore(defaults: defaults)
+        navStorePre.followedLink(from: fileA, state: .initial, to: fileB)
+        let preController = DelayedController()
+        navStorePre.navigate(-1, from: fileB, state: .initial, controller: preController)
+        navStorePre.followedLink(from: fileB, state: .initial, to: fileC)
+        let preCursor = navStorePre.cursor
+        let preDrained = expectation(description: "wait pre-resolution drain")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { preDrained.fulfill() }
+        wait(for: [preDrained], timeout: 2)
+        XCTAssertTrue(preController.openedURLs.isEmpty, "Pre-resolution jump must prevent stale openDocument invocation")
+        XCTAssertEqual(navStorePre.cursor, preCursor)
+
+        // R2-52 Case 2: Post-open cancellation — WAIT for openDocument to be captured, THEN jump to C,
+        // and deliver late failure & late success callbacks asserting cursor stays at C.
         let navStore = ReadingJourneyStore(defaults: defaults)
         navStore.followedLink(from: fileA, state: .initial, to: fileB)
         let cursorBeforeBack = navStore.committedCursor
         let controller = DelayedController()
+        let openCaptured = expectation(description: "openDocument captured before jump")
+        controller.onOpen = { openCaptured.fulfill() }
         navStore.navigate(-1, from: fileB, state: .initial, controller: controller)
-        // Committed cursor must NOT advance before openDocument succeeds.
         XCTAssertEqual(navStore.committedCursor, cursorBeforeBack)
+        wait(for: [openCaptured], timeout: 2)
+        let staleCompletion = try XCTUnwrap(controller.pendingCompletion)
 
-        // User jumps to C before slow navigate finishes.
+        // User jumps to C while openDocument for A is in flight.
         navStore.followedLink(from: fileB, state: .initial, to: fileC)
         let cursorAtC = navStore.cursor
 
-        let drained = expectation(description: "wait for async resolve")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { drained.fulfill() }
-        wait(for: [drained], timeout: 2)
-
-        // Even if openDocument had been invoked, completing it now must NOT overwrite cursorAtC.
-        controller.pendingCompletion?(nil, false, CocoaError(.fileReadNoSuchFile))
+        // Delivering late failure OR late success must NOT overwrite cursorAtC.
+        staleCompletion(nil, false, CocoaError(.fileReadNoSuchFile))
+        XCTAssertEqual(navStore.cursor, cursorAtC)
+        staleCompletion(nil, false, nil)
         XCTAssertEqual(navStore.cursor, cursorAtC)
     }
 
@@ -185,16 +203,72 @@ final class HostNavigationAndOpsTests: XCTestCase {
         window.setFrame(userChosen, display: false)
         NotificationCenter.default.post(name: NSWindow.didEndLiveResizeNotification, object: window)
 
-        let waited = expectation(description: "wait past delayed frame reapply")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { waited.fulfill() }
-        wait(for: [waited], timeout: 2)
+        // R2-52: Wait past BOTH delayed frame application deadlines (0.20s and 0.80s).
+        let waited = expectation(description: "wait past 0.80s delayed frame reapply")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.95) { waited.fulfill() }
+        wait(for: [waited], timeout: 3)
 
         XCTAssertEqual(window.frame.width, userChosen.width, accuracy: 1.0,
                        "Delayed frame restore must not overwrite a user-resized window")
         coordinator.stopMonitoring()
     }
 
-    // MARK: - S03 & S04: Dirty-key preference merge & finite font-size validation
+    // MARK: - S03, S04, S1-13 & R2-32: Simultaneous multi-writer preference merge & finite font-size validation
+
+    func testSharedPreferenceStoreMergesSimultaneousConcurrentWritersWithoutLosingKeys() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("prefs-r2-32-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let plist = dir.appendingPathComponent("shared.plist")
+        // Seed initial plist so both writers start from the same initial on-disk version.
+        let seed = SharedPreferenceStore(fileURL: plist, alwaysReload: false)
+        seed.set("en", forKey: "uiLanguage")
+        XCTAssertTrue(seed.synchronize())
+
+        let writerA = SharedPreferenceStore(fileURL: plist, alwaysReload: false)
+        let writerB = SharedPreferenceStore(fileURL: plist, alwaysReload: false)
+        writerA.set("dark", forKey: "preferredAppearanceMode")
+        writerB.set(22.0, forKey: "baseFontSize")
+
+        // Synchronize both writers concurrently right at the disk-read boundary.
+        let aEnteredLock = expectation(description: "writer A acquired file lock")
+        let releaseA = DispatchSemaphore(value: 0)
+        writerA.afterDiskReadBeforeWriteInSynchronize = {
+            aEnteredLock.fulfill()
+            _ = releaseA.wait(timeout: .now() + 2)
+        }
+
+        let doneA = expectation(description: "writer A done")
+        let doneB = expectation(description: "writer B done")
+        var okA = false
+        var okB = false
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            okA = writerA.synchronize()
+            doneA.fulfill()
+        }
+        wait(for: [aEnteredLock], timeout: 2)
+
+        // Start writer B while writer A holds the file lock between read and write.
+        DispatchQueue.global(qos: .userInitiated).async {
+            okB = writerB.synchronize()
+            doneB.fulfill()
+        }
+        // Let B queue behind the lock, then release A.
+        Thread.sleep(forTimeInterval: 0.05)
+        releaseA.signal()
+
+        wait(for: [doneA, doneB], timeout: 3)
+        XCTAssertTrue(okA)
+        XCTAssertTrue(okB)
+
+        // A third fresh store MUST observe BOTH writers' keys (neither clobbered!).
+        let verify = SharedPreferenceStore(fileURL: plist, alwaysReload: true)
+        XCTAssertEqual(verify.string(forKey: "preferredAppearanceMode"), "dark")
+        XCTAssertEqual(verify.double(forKey: "baseFontSize"), 22.0)
+        XCTAssertEqual(verify.string(forKey: "uiLanguage"), "en")
+    }
 
     func testSharedPreferenceStoreMergesInterleavedExternalEditsWithoutClobbering() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("prefs-s03-\(UUID().uuidString)")

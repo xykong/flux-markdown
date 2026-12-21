@@ -40,22 +40,12 @@ final class CLIExporter: NSObject {
     static let defaultTimeoutSeconds: TimeInterval = 60
 
     static func parseArguments(_ args: [String]) -> (rawInputURL: URL, outputURL: URL)? {
-        guard let idx = args.firstIndex(of: "--export-pdf") else { return nil }
-        var tail = Array(args[(idx + 1)...])
-        if tail.first == "--" {
-            tail.removeFirst()
+        guard case .exportPDF(let inputPath, let outputPath) = CLIArgumentRouter.parse(args) else {
+            return nil
         }
-        guard !tail.isEmpty, tail.count <= 2 else { return nil }
-        let inputPath = tail[0]
-        guard !inputPath.isEmpty else { return nil }
-        let rawInputURL = URL(fileURLWithPath: inputPath)
-        let outputURL: URL
-        if tail.count == 2 {
-            guard !tail[1].isEmpty else { return nil }
-            outputURL = URL(fileURLWithPath: tail[1]).standardizedFileURL
-        } else {
-            outputURL = rawInputURL.standardizedFileURL.deletingPathExtension().appendingPathExtension("pdf")
-        }
+        let rawInputURL = URL(fileURLWithPath: inputPath, isDirectory: false)
+        let outputURL = outputPath.map { URL(fileURLWithPath: $0, isDirectory: false).standardizedFileURL }
+            ?? rawInputURL.standardizedFileURL.deletingPathExtension().appendingPathExtension("pdf")
         return (rawInputURL, outputURL)
     }
 
@@ -115,8 +105,11 @@ final class CLIExporter: NSObject {
 
     private let stateLock = NSLock()
     private var finished = false
+    private var committingOutput = false
     private var deadlineTimer: DispatchSourceTimer?
     private var cancelActivePrint: (() -> Void)?
+    /// Test hook invoked inside async `run()` before input/output path resolution so timeout can be tested deterministically.
+    var beforePathResolutionHook: (() -> Void)?
 
     convenience init(input: URL, output: URL) {
         self.init(rawInputURL: input, outputURL: output)
@@ -140,6 +133,14 @@ final class CLIExporter: NSObject {
         return finished
     }
 
+    private func tryBeginDestinationCommit() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !finished, !committingOutput else { return false }
+        committingOutput = true
+        return true
+    }
+
     private func finishOnce(
         exitCode: Int32,
         message: String? = nil,
@@ -148,10 +149,16 @@ final class CLIExporter: NSObject {
         stage: CLIExportStage? = nil,
         error: Error? = nil,
         reason: IncidentReason? = nil,
-        renderingBlocker: FailureKind? = nil
+        renderingBlocker: FailureKind? = nil,
+        fromTimeout: Bool = false
     ) {
         stateLock.lock()
         guard !finished else {
+            stateLock.unlock()
+            return
+        }
+        // If destination commit already owns the operation, timeout must yield so the actual commit outcome is reported.
+        if fromTimeout && committingOutput {
             stateLock.unlock()
             return
         }
@@ -181,7 +188,12 @@ final class CLIExporter: NSObject {
         exitHandler(exitCode)
     }
 
-    private func armWallClockDeadline() {
+    func armWallClockDeadline() {
+        stateLock.lock()
+        guard !finished, deadlineTimer == nil else {
+            stateLock.unlock()
+            return
+        }
         let queue = DispatchQueue.global(qos: .userInitiated)
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + timeoutSeconds)
@@ -190,32 +202,34 @@ final class CLIExporter: NSObject {
                 exitCode: 1,
                 message: "Error: PDF export timed out\n",
                 reportKind: .exportPDF,
-                stage: .timeout
+                stage: .timeout,
+                fromTimeout: true
             )
         }
-        stateLock.lock()
         deadlineTimer = timer
         stateLock.unlock()
         timer.resume()
     }
 
     func run() {
-        // Start wall-clock timeout immediately on an independent queue so slow disk/network I/O cannot bypass it.
+        // Ensure wall-clock timeout is armed on an independent queue BEFORE any path/filesystem I/O.
         armWallClockDeadline()
-
-        if let validationError = Self.validateOutputDestination(
-            rawInputURL: rawInputURL,
-            resolvedInputURL: nil,
-            outputURL: outputURL
-        ) {
-            handleValidationFailure(validationError)
-            return
-        }
 
         let rawInput = rawInputURL
         let output = outputURL
+        let pathHook = beforePathResolutionHook
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            pathHook?()
             guard let self, !self.isFinished() else { return }
+
+            if let validationError = Self.validateOutputDestination(
+                rawInputURL: rawInput,
+                resolvedInputURL: nil,
+                outputURL: output
+            ) {
+                self.handleValidationFailure(validationError)
+                return
+            }
 
             let resolved: URL
             switch DocumentOpenSupport.resolveForOpening(rawInput) {
@@ -502,7 +516,10 @@ final class CLIExporter: NSObject {
             to: capturedOutputURL,
             paperSize: a4PaperSize,
             protectedInputURLs: protectedURLs,
-            protectedInputIdentity: inputIdentity
+            protectedInputIdentity: inputIdentity,
+            beginCommit: { [weak self] in
+                self?.tryBeginDestinationCommit() ?? false
+            }
         ) { [weak self] success in
             guard let self else { return }
             if success {

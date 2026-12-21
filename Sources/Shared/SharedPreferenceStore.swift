@@ -58,6 +58,47 @@ public class SharedPreferenceStore {
     /// stat-fingerprint (inode + nanosecond mtime/ctime + size) invalidation.
     private let alwaysReload: Bool
 
+    /// Test hooks to deterministically exercise simultaneous two-writer merge ordering.
+    var beforeDiskReadInSynchronize: (() -> Void)?
+    var afterDiskReadBeforeWriteInSynchronize: (() -> Void)?
+
+    private static let processLockTableLock = NSLock()
+    private static var processLocksByPath: [String: NSLock] = [:]
+
+    private static func processLock(for lockPath: String) -> NSLock {
+        processLockTableLock.lock()
+        defer { processLockTableLock.unlock() }
+        if let existing = processLocksByPath[lockPath] { return existing }
+        let lock = NSLock()
+        processLocksByPath[lockPath] = lock
+        return lock
+    }
+
+    private func withFileWriteLock<T>(_ body: () -> T) -> T {
+        let dir = fileURL.deletingLastPathComponent()
+        let lockURL = dir.appendingPathComponent(".\(fileURL.lastPathComponent).lock")
+        let lockKey = lockURL.standardizedFileURL.path
+        let localLock = Self.processLock(for: lockKey)
+        localLock.lock()
+        defer { localLock.unlock() }
+
+        let fd = lockURL.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        }
+        if fd >= 0 {
+            defer {
+                _ = flock(fd, LOCK_UN)
+                Darwin.close(fd)
+            }
+            while flock(fd, LOCK_EX) != 0 {
+                if errno == EINTR { continue }
+                break
+            }
+        }
+        return body()
+    }
+
     /// Creates a store backed by the default shared plist location.
     /// - Parameter alwaysReload: When true, re-reads from disk on every read.
     ///   Use `true` for the QuickLook extension (short-lived, needs latest settings).
@@ -258,8 +299,8 @@ public class SharedPreferenceStore {
         return realHomeDirectory().appendingPathComponent(relativePath)
     }
 
-    /// Must be called within `queue.sync`. Merges dirty keys with the latest on-disk plist
-    /// and writes atomically. Returns `true` immediately if there are no local pending changes.
+    /// Must be called within `queue.sync`. Coordinates the entire read, merge, atomic replacement,
+    /// and fingerprint update across instances and processes using a stable advisory lock file.
     @discardableResult
     private func _synchronizeUnsafe() -> Bool {
         guard canWrite else { return false }
@@ -267,42 +308,46 @@ public class SharedPreferenceStore {
             return true
         }
 
-        // Re-read the latest on-disk plist before writing so edits from other processes
-        // are preserved when merging our locally modified keys.
-        var merged: [String: Any]
-        if let diskDict = NSDictionary(contentsOf: fileURL) as? [String: Any] {
-            merged = diskDict
-        } else if !FileManager.default.fileExists(atPath: fileURL.path) {
-            merged = [:]
-        } else {
-            merged = cache
-        }
-        for key in dirtyRemovals {
-            merged.removeValue(forKey: key)
-        }
-        for (key, value) in dirtyValues {
-            merged[key] = value
-        }
+        return withFileWriteLock {
+            beforeDiskReadInSynchronize?()
+            // Re-read the latest on-disk plist under the cross-process lock before writing so
+            // simultaneous writers never lose unrelated preference changes.
+            var merged: [String: Any]
+            if let diskDict = NSDictionary(contentsOf: fileURL) as? [String: Any] {
+                merged = diskDict
+            } else if !FileManager.default.fileExists(atPath: fileURL.path) {
+                merged = [:]
+            } else {
+                merged = cache
+            }
+            afterDiskReadBeforeWriteInSynchronize?()
+            for key in dirtyRemovals {
+                merged.removeValue(forKey: key)
+            }
+            for (key, value) in dirtyValues {
+                merged[key] = value
+            }
 
-        // Validate that all values are plist-serializable before writing
-        guard PropertyListSerialization.propertyList(
-            merged, isValidFor: .xml
-        ) else {
-            os_log("Cache contains non-plist-serializable values — write skipped. Keys: %{public}@",
-                   log: logger, type: .error, Array(merged.keys).joined(separator: ", "))
-            return false
-        }
+            // Validate that all values are plist-serializable before writing
+            guard PropertyListSerialization.propertyList(
+                merged, isValidFor: .xml
+            ) else {
+                os_log("Cache contains non-plist-serializable values — write skipped. Keys: %{public}@",
+                       log: logger, type: .error, Array(merged.keys).joined(separator: ", "))
+                return false
+            }
 
-        let success = (merged as NSDictionary).write(to: fileURL, atomically: true)
-        if success {
-            cache = merged
-            dirtyValues.removeAll()
-            dirtyRemovals.removeAll()
-            lastFingerprint = Self.fileFingerprint(of: fileURL)
-        } else {
-            os_log("Failed to write preferences to %{private}@", log: logger, type: .error, fileURL.path)
+            let success = (merged as NSDictionary).write(to: fileURL, atomically: true)
+            if success {
+                cache = merged
+                dirtyValues.removeAll()
+                dirtyRemovals.removeAll()
+                lastFingerprint = Self.fileFingerprint(of: fileURL)
+            } else {
+                os_log("Failed to write preferences to %{private}@", log: logger, type: .error, fileURL.path)
+            }
+            return success
         }
-        return success
     }
 
     /// Must be called within `queue.sync`.

@@ -167,6 +167,9 @@ enum WebRendererHost {
     /// Attaches an in-memory CorePrinting generic printer (`PMCreateGenericPrinter`) so PDF export
     /// succeeds even on Macs with zero configured printers (avoiding `-30872 kPMNoDefaultPrinter`).
     /// Returns a cancellation closure that cleans up any staging PDF file if the caller times out.
+    /// Test hook invoked immediately before attempting destination commit inside PDF export.
+    static var beforePDFDestinationCommitHook: (() -> Void)?
+
     @discardableResult
     static func exportPDF(from webView: WKWebView,
                           in window: NSWindow,
@@ -174,6 +177,7 @@ enum WebRendererHost {
                           paperSize: NSSize = NSSize(width: 595.0, height: 842.0),
                           protectedInputURLs: [URL] = [],
                           protectedInputIdentity: FileIdentity? = nil,
+                          beginCommit: (() -> Bool)? = nil,
                           completion: @escaping (Bool) -> Void) -> () -> Void {
         dispatchPrecondition(condition: .onQueue(.main))
         if isProtectedOutputCollision(
@@ -238,6 +242,7 @@ enum WebRendererHost {
             destinationURL: destinationURL,
             protectedInputURLs: protectedInputURLs,
             protectedInputIdentity: protectedInputIdentity,
+            beginCommit: beginCommit,
             completion: completion
         )
         runner.start(printOperation, for: window)
@@ -245,14 +250,69 @@ enum WebRendererHost {
     }
 }
 
+/// Shared terminal-state transition arbiter for atomic destination commit vs timeout/cancellation.
+final class PDFPublicationArbiter {
+    enum State: Equatable {
+        case running
+        case committing
+        case completed(Bool)
+        case cancelled
+    }
+
+    private let lock = NSLock()
+    private(set) var state: State = .running
+
+    /// Attempts to claim exclusive ownership for destination commit. Returns false if already cancelled/finished.
+    func tryBeginCommit() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard state == .running else { return false }
+        state = .committing
+        return true
+    }
+
+    /// Marks a claimed commit as finished with its actual outcome.
+    func finishCommit(succeeded: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard state == .committing else { return false }
+        state = .completed(succeeded)
+        return true
+    }
+
+    /// Attempts to cancel before commit begins. Returns false if commit has already started or completed.
+    func tryCancelBeforeCommit() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard state == .running else { return false }
+        state = .cancelled
+        return true
+    }
+
+    var isFinished: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        switch state {
+        case .running, .committing: return false
+        case .completed, .cancelled: return true
+        }
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return state == .cancelled
+    }
+}
+
 private final class PDFPrintOperationRunner: NSObject {
     private static var activeRunners: Set<PDFPrintOperationRunner> = []
-    private let lock = NSLock()
-    private var cancelled = false
+    private let arbiter = PDFPublicationArbiter()
     private let stagingURL: URL
     private let destinationURL: URL
     private let protectedInputURLs: [URL]
     private let protectedInputIdentity: FileIdentity?
+    private let beginCommit: (() -> Bool)?
     private let completion: (Bool) -> Void
 
     init(
@@ -260,12 +320,14 @@ private final class PDFPrintOperationRunner: NSObject {
         destinationURL: URL,
         protectedInputURLs: [URL],
         protectedInputIdentity: FileIdentity?,
+        beginCommit: (() -> Bool)?,
         completion: @escaping (Bool) -> Void
     ) {
         self.stagingURL = stagingURL
         self.destinationURL = destinationURL
         self.protectedInputURLs = protectedInputURLs
         self.protectedInputIdentity = protectedInputIdentity
+        self.beginCommit = beginCommit
         self.completion = completion
     }
 
@@ -281,10 +343,10 @@ private final class PDFPrintOperationRunner: NSObject {
     }
 
     func cancelAndCleanup() {
-        lock.lock()
-        cancelled = true
-        lock.unlock()
-        try? FileManager.default.removeItem(at: stagingURL)
+        // Only remove staging if commit has not already started claiming the destination.
+        if arbiter.tryCancelBeforeCommit() {
+            try? FileManager.default.removeItem(at: stagingURL)
+        }
     }
 
     @objc private func printOperationDidRun(_ printOperation: NSPrintOperation,
@@ -294,20 +356,20 @@ private final class PDFPrintOperationRunner: NSObject {
         let destination = destinationURL
         let protectedURLs = protectedInputURLs
         let protectedIdentity = protectedInputIdentity
+        let beginCommit = self.beginCommit
         let callback = completion
         DispatchQueue.main.async {
             Self.activeRunners.remove(self)
             let fm = FileManager.default
             defer { try? fm.removeItem(at: staging) }
-            self.lock.lock()
-            let wasCancelled = self.cancelled
-            self.lock.unlock()
-            guard !wasCancelled else { return }
+            guard !self.arbiter.isCancelled else { return }
 
             let attrs = try? fm.attributesOfItem(atPath: staging.path)
             let fileSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
             guard success && fileSize > 0 else {
-                callback(false)
+                if self.arbiter.tryCancelBeforeCommit() {
+                    callback(false)
+                }
                 return
             }
             // Re-verify destination is not a directory or a protected input file right before replacing.
@@ -316,19 +378,33 @@ private final class PDFPrintOperationRunner: NSObject {
                 protectedInputURLs: protectedURLs,
                 protectedInputIdentity: protectedIdentity
             ) else {
-                callback(false)
+                if self.arbiter.tryCancelBeforeCommit() {
+                    callback(false)
+                }
                 return
             }
+
+            WebRendererHost.beforePDFDestinationCommitHook?()
+            // Arbitrate destination commit atomically against external timeout/cancellation.
+            guard self.arbiter.tryBeginCommit() else { return }
+            if let beginCommit, !beginCommit() {
+                _ = self.arbiter.finishCommit(succeeded: false)
+                return
+            }
+
+            let committed: Bool
             do {
                 if fm.fileExists(atPath: destination.path) {
                     _ = try fm.replaceItemAt(destination, withItemAt: staging)
                 } else {
                     try fm.moveItem(at: staging, to: destination)
                 }
-                callback(true)
+                committed = true
             } catch {
-                callback(false)
+                committed = false
             }
+            _ = self.arbiter.finishCommit(succeeded: committed)
+            callback(committed)
         }
     }
 }

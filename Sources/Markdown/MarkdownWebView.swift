@@ -111,10 +111,9 @@ struct MarkdownWebView: NSViewRepresentable {
             os_log("Failed to find index.html in bundle", log: coordinator.logger, type: .error)
             coordinator.showFailure(.rendererResources, recoveryTitle: "Download Latest Version", recovery: { [weak coordinator] in
                 let url = URL(string: "https://github.com/xykong/flux-markdown/releases/latest")!
-                if !NSWorkspace.shared.open(url) {
-                    coordinator?.showFailure(.browser, recoveryTitle: "Copy Link", recovery: {
-                        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(url.absoluteString, forType: .string)
-                    })
+                if !NSWorkspace.shared.open(url), let view = coordinator?.currentWebView {
+                    let incident = coordinator?.errorRegistry.nativeFailure(.browser) ?? ErrorFeedback.capture(.browser)
+                    IncidentNotice.attachCopyLinkFailure(to: view, incident: incident, text: url.absoluteString)
                 }
             })
         }
@@ -221,27 +220,38 @@ struct MarkdownWebView: NSViewRepresentable {
         func retryPreview() {
             guard let webView = currentWebView else { return }
             isWebViewLoaded = false
-            let retained = lastRenderedContent
-            lastRenderedContent = ""; lastRenderedFeatures = nil
-            enqueuePendingRender(PendingRenderRequest(
-                webView: webView,
-                content: retained,
-                fileURL: currentFileURL,
-                viewMode: lastViewMode,
-                appearanceMode: lastAppearanceMode,
-                baseFontSize: lastBaseFontSize,
-                enableMermaid: lastEnableMermaid,
-                enableKatex: lastEnableKatex,
-                enableEmoji: lastEnableEmoji,
-                enableTypst: lastEnableTypst,
-                codeHighlightTheme: lastCodeHighlightTheme,
-                collapseBlockquotesByDefault: lastCollapseBlockquotesByDefault,
-                showLineNumbers: lastShowLineNumbers,
-                showCopyButtons: lastShowCopyButtons,
-                nativeToolbarWidth: lastNativeToolbarWidth,
-                forceFullRender: true,
-                reloadCompletions: []
-            ))
+            requestedNativeGeneration += 1
+            lastRenderedFeatures = nil
+            // Promote the most recent queued request (preserving its content, mode, and callbacks)
+            // instead of overwriting it with an empty or older lastRenderedContent snapshot.
+            if var existing = pendingRenderRequest {
+                existing.webView = webView
+                existing.forceFullRender = true
+                pendingRenderRequest = existing
+            } else {
+                let retained = lastRenderedContent
+                lastRenderedContent = ""
+                enqueuePendingRender(PendingRenderRequest(
+                    webView: webView,
+                    content: retained,
+                    fileURL: currentFileURL,
+                    viewMode: lastViewMode,
+                    appearanceMode: lastAppearanceMode,
+                    baseFontSize: lastBaseFontSize,
+                    enableMermaid: lastEnableMermaid,
+                    enableKatex: lastEnableKatex,
+                    enableEmoji: lastEnableEmoji,
+                    enableTypst: lastEnableTypst,
+                    codeHighlightTheme: lastCodeHighlightTheme,
+                    collapseBlockquotesByDefault: lastCollapseBlockquotesByDefault,
+                    showLineNumbers: lastShowLineNumbers,
+                    showCopyButtons: lastShowCopyButtons,
+                    nativeToolbarWidth: lastNativeToolbarWidth,
+                    forceFullRender: true,
+                    isDiskReload: false,
+                    reloadCompletions: []
+                ))
+            }
             armRendererTimeout(); webView.reload()
         }
         private struct PendingRenderRequest {
@@ -261,6 +271,7 @@ struct MarkdownWebView: NSViewRepresentable {
             var showCopyButtons: Bool
             var nativeToolbarWidth: Int
             var forceFullRender: Bool
+            var isDiskReload: Bool
             var reloadCompletions: [(Bool?) -> Void]
         }
         weak var starReminder: StarReminderSession?
@@ -277,6 +288,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 var merged = request
                 if existing.fileURL == request.fileURL {
                     merged.forceFullRender = existing.forceFullRender || request.forceFullRender
+                    merged.isDiskReload = existing.isDiskReload || request.isDiskReload
                     merged.reloadCompletions = existing.reloadCompletions + request.reloadCompletions
                 } else {
                     for cb in existing.reloadCompletions { cb(nil) }
@@ -311,16 +323,19 @@ struct MarkdownWebView: NSViewRepresentable {
                 showCopyButtons: request.showCopyButtons,
                 nativeToolbarWidth: request.nativeToolbarWidth,
                 forceFullRender: request.forceFullRender,
+                isDiskReload: request.isDiskReload,
                 reloadCompletions: request.reloadCompletions
             )
         }
 
         // File monitoring
+        private let fileMonitorIOQueue = DispatchQueue(label: "com.xykong.Markdown.FileMonitorIO", qos: .utility)
         private let fileReadVersion = RenderVersionCounter()
         private var activeReadToken: Int?
         private var isFileReadInFlight: Bool { activeReadToken != nil }
+        private var isPollProbeInFlight = false
         private var pendingReloadWhileReading = false
-        private var consecutiveMidWriteRetries = 0
+        private var lastObservedDiskRevision: BoundedFileReader.FileRevisionSnapshot?
         private var monitorGeneration = 0
         private var pendingRenameWorkItem: DispatchWorkItem?
         private var isExportingPDF = false
@@ -352,6 +367,8 @@ struct MarkdownWebView: NSViewRepresentable {
         private var hasAppliedInitialZoomReset: Bool = false
         private let renderVersion = RenderVersionCounter()
         private var navigationRenderVersion = 0
+        private var requestedNativeGeneration = 0
+        private var lastCommittedNativeGeneration = 0
         private var renderingPositionContent = false
 
         override init() {
@@ -699,8 +716,10 @@ struct MarkdownWebView: NSViewRepresentable {
 
             if fileURL != currentFileURL {
                 navigationRenderVersion += 1
+                requestedNativeGeneration += 1
                 diskIsTruncated = nil
                 lastFailedFileRevision = nil
+                lastObservedDiskRevision = nil
                 selectedImageFolders.removeAll()
                 diagramExportBridge.cancelAll()
                 (webView.configuration.urlSchemeHandler(forURLScheme: "local-md") as? LocalSchemeHandler)?.invalidateResources()
@@ -727,6 +746,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 showCopyButtons: showCopyButtons,
                 nativeToolbarWidth: nativeToolbarWidth,
                 forceFullRender: false,
+                isDiskReload: false,
                 reloadCompletions: []
             )
             enqueuePendingRender(request)
@@ -738,9 +758,24 @@ struct MarkdownWebView: NSViewRepresentable {
             }
         }
 
-        private func executeRender(webView: WKWebView, content: String, fileURL: URL?, viewMode: ViewMode, appearanceMode: AppearanceMode, baseFontSize: Double, enableMermaid: Bool, enableKatex: Bool, enableEmoji: Bool, enableTypst: Bool, codeHighlightTheme: String, collapseBlockquotesByDefault: Bool, showLineNumbers: Bool = false, showCopyButtons: Bool = true, nativeToolbarWidth: Int = 296, forceFullRender: Bool = false, reloadCompletions: [(Bool?) -> Void] = []) {
+        private func deferRenderDuringPDFExport(_ deferred: PendingRenderRequest) {
+            if let existing = deferredRenderAfterPDFExport, existing.fileURL == deferred.fileURL {
+                var merged = deferred
+                merged.forceFullRender = existing.forceFullRender || deferred.forceFullRender
+                merged.isDiskReload = existing.isDiskReload || deferred.isDiskReload
+                merged.reloadCompletions = existing.reloadCompletions + deferred.reloadCompletions
+                deferredRenderAfterPDFExport = merged
+            } else {
+                if let existing = deferredRenderAfterPDFExport {
+                    for cb in existing.reloadCompletions { cb(nil) }
+                }
+                deferredRenderAfterPDFExport = deferred
+            }
+        }
+
+        private func executeRender(webView: WKWebView, content: String, fileURL: URL?, viewMode: ViewMode, appearanceMode: AppearanceMode, baseFontSize: Double, enableMermaid: Bool, enableKatex: Bool, enableEmoji: Bool, enableTypst: Bool, codeHighlightTheme: String, collapseBlockquotesByDefault: Bool, showLineNumbers: Bool = false, showCopyButtons: Bool = true, nativeToolbarWidth: Int = 296, forceFullRender: Bool = false, isDiskReload: Bool = false, reloadCompletions: [(Bool?) -> Void] = []) {
             if isExportingPDF {
-                let deferred = PendingRenderRequest(
+                deferRenderDuringPDFExport(PendingRenderRequest(
                     webView: webView,
                     content: content,
                     fileURL: fileURL,
@@ -757,19 +792,9 @@ struct MarkdownWebView: NSViewRepresentable {
                     showCopyButtons: showCopyButtons,
                     nativeToolbarWidth: nativeToolbarWidth,
                     forceFullRender: forceFullRender,
+                    isDiskReload: isDiskReload,
                     reloadCompletions: reloadCompletions
-                )
-                if let existing = deferredRenderAfterPDFExport, existing.fileURL == deferred.fileURL {
-                    var merged = deferred
-                    merged.forceFullRender = existing.forceFullRender || deferred.forceFullRender
-                    merged.reloadCompletions = existing.reloadCompletions + deferred.reloadCompletions
-                    deferredRenderAfterPDFExport = merged
-                } else {
-                    if let existing = deferredRenderAfterPDFExport {
-                        for cb in existing.reloadCompletions { cb(nil) }
-                    }
-                    deferredRenderAfterPDFExport = deferred
-                }
+                ))
                 return
             }
 
@@ -833,7 +858,9 @@ struct MarkdownWebView: NSViewRepresentable {
 
             let capturedRenderVersion = renderVersion.next()
             navigationRenderVersion += 1
+            requestedNativeGeneration += 1
             let generation = navigationRenderVersion
+            let capturedRequestedGen = requestedNativeGeneration
             let capturedTheme = WebRendererHost.resolvedTheme(for: webView)
             let capturedImageFolders = fileURL.map { [$0.deletingLastPathComponent()] + Array(selectedImageFolders) } ?? []
             let capturedDefaultCopyFormat = AppearancePreference.shared.defaultCopyFormat.rawValue
@@ -914,6 +941,32 @@ struct MarkdownWebView: NSViewRepresentable {
                           self.renderVersion.isCurrent(capturedRenderVersion),
                           self.currentFileURL == fileURL else {
                         for cb in reloadCompletions { cb(nil) }
+                        return
+                    }
+
+                    // Do not mutate the live WebView DOM if PDF printing began while image analysis was running.
+                    if self.isExportingPDF {
+                        self.renderingPositionContent = false
+                        self.deferRenderDuringPDFExport(PendingRenderRequest(
+                            webView: webView,
+                            content: content,
+                            fileURL: fileURL,
+                            viewMode: viewMode,
+                            appearanceMode: appearanceMode,
+                            baseFontSize: baseFontSize,
+                            enableMermaid: enableMermaid,
+                            enableKatex: enableKatex,
+                            enableEmoji: enableEmoji,
+                            enableTypst: enableTypst,
+                            codeHighlightTheme: codeHighlightTheme,
+                            collapseBlockquotesByDefault: collapseBlockquotesByDefault,
+                            showLineNumbers: showLineNumbers,
+                            showCopyButtons: showCopyButtons,
+                            nativeToolbarWidth: nativeToolbarWidth,
+                            forceFullRender: true,
+                            isDiskReload: isDiskReload,
+                            reloadCompletions: reloadCompletions
+                        ))
                         return
                     }
 
@@ -1004,9 +1057,12 @@ struct MarkdownWebView: NSViewRepresentable {
                                 for cb in reloadCompletions { cb(false) }
                                 return
                             }
-                            // Only retire render-scoped notices on a clean render commit; preserve export/link notices.
+                            self.lastCommittedNativeGeneration = capturedRequestedGen
+                            // Only retire render-scoped notices on a clean render commit; retire `.reload`
+                            // notices ONLY after an actual successful disk reload (never on view-mode or feature toggles).
+                            let retiredKinds = RenderExecutionPolicy.retiredNoticeKindsOnRenderCommit(isDiskReload: isDiskReload)
                             for notice in webView.subviews.compactMap({ $0 as? IncidentNotice })
-                                where [.renderer, .source, .reload, .images].contains(notice.failureKind) {
+                                where retiredKinds.contains(notice.failureKind) {
                                 notice.removeFromSuperview()
                             }
                             self.starReminder?.rendered()
@@ -1122,15 +1178,30 @@ struct MarkdownWebView: NSViewRepresentable {
         }
         
         func exportHTML(webView: WKWebView, expectedScope: UUID? = nil, completion: @escaping (Result<String, RendererExportFailure>) -> Void) {
+            // Gate export on the latest requested native render having cleanly committed so an
+            // in-flight native image analysis / reload never exports the previous render.
+            guard RenderExecutionPolicy.canExportCommittedRender(
+                isWebViewLoaded: isWebViewLoaded,
+                renderingPositionContent: renderingPositionContent,
+                hasPendingRenderRequest: pendingRenderRequest != nil,
+                requestedNativeGeneration: requestedNativeGeneration,
+                lastCommittedNativeGeneration: lastCommittedNativeGeneration
+            ) else {
+                completion(.failure(.documentChanged))
+                return
+            }
             let handler = webView.configuration.urlSchemeHandler(forURLScheme: "local-md") as? LocalSchemeHandler
             let frozenSnapshot = handler?.currentAuthorizedResourcesSnapshot()
             let capturedScope = expectedScope ?? errorRegistry.scope
+            let capturedGen = requestedNativeGeneration
             webView.callAsyncJavaScript(RendererExportPreparation.htmlPackageScript, arguments: [:], in: nil, in: .page) { [weak self] outcome in
                 guard let self else {
                     completion(.failure(.documentChanged))
                     return
                 }
-                guard self.errorRegistry.scope == capturedScope else {
+                guard self.errorRegistry.scope == capturedScope,
+                      self.requestedNativeGeneration == capturedGen,
+                      self.lastCommittedNativeGeneration == capturedGen else {
                     completion(.failure(.documentChanged))
                     return
                 }
@@ -1187,10 +1258,22 @@ struct MarkdownWebView: NSViewRepresentable {
                 os_log("exportPDF: webView has no window", log: logger, type: .error)
                 return
             }
+            // Do not export an older committed render while a newer native analysis/render is still pending.
+            guard RenderExecutionPolicy.canExportCommittedRender(
+                isWebViewLoaded: isWebViewLoaded,
+                renderingPositionContent: renderingPositionContent,
+                hasPendingRenderRequest: pendingRenderRequest != nil,
+                requestedNativeGeneration: requestedNativeGeneration,
+                lastCommittedNativeGeneration: lastCommittedNativeGeneration
+            ) else {
+                showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() })
+                return
+            }
 
             isExportingPDF = true
             let resolvedSize = fontSize ?? (AppearancePreference.shared.baseFontSize * ((webView as? NativeMagnifyingWebView)?.readingZoom ?? 1))
             let exportScope = errorRegistry.scope
+            let exportGen = requestedNativeGeneration
             let exportFileURL = currentFileURL
             webView.callAsyncJavaScript(RendererExportPreparation.pdfScript, arguments: ["fontSize": resolvedSize], in: nil, in: .page) { [weak self, weak webView] result in
                 guard let self else { return }
@@ -1198,7 +1281,9 @@ struct MarkdownWebView: NSViewRepresentable {
                     self.finishPDFExportLifecycle()
                     return
                 }
-                guard self.errorRegistry.scope == exportScope else {
+                guard self.errorRegistry.scope == exportScope,
+                      self.requestedNativeGeneration == exportGen,
+                      self.lastCommittedNativeGeneration == exportGen else {
                     self.finishPDFExportLifecycle()
                     self.showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() })
                     return
@@ -1278,67 +1363,82 @@ struct MarkdownWebView: NSViewRepresentable {
             monitorGeneration += 1
             let capturedMonitorGen = monitorGeneration
 
-            // Seed known file revision before starting polling so opening a document
-            // does not trigger a spurious reload 2 seconds later.
-            if let rev = BoundedFileReader.revision(at: url) {
-                lastKnownFileRevision = rev
-                lastKnownFileSize = rev.size
-                lastKnownFileModificationDate = rev.modificationDate
-            } else {
-                lastKnownFileRevision = nil
-                lastKnownFileSize = 0
-                lastKnownFileModificationDate = nil
-            }
-
-            let fd = open(url.path, O_EVTONLY)
-            guard fd >= 0 else {
-                os_log("🔴 Cannot open file for monitoring, using polling only: %{private}@", log: logger, type: .error, url.lastPathComponent)
-                startPollingTimer()
-                return
-            }
-
-            let source = DispatchSource.makeFileSystemObjectSource(
-                fileDescriptor: fd,
-                eventMask: [.write, .delete, .rename],
-                queue: .main
-            )
-
-            source.setEventHandler { [weak self] in
-                guard let self, self.monitorGeneration == capturedMonitorGen, self.currentFileURL == url else { return }
-                let flags = source.data
-                if flags.contains(.delete) || flags.contains(.rename) {
-                    os_log("🟡 File replaced/renamed — restarting monitor: %{private}@",
-                           log: self.logger, type: .debug, url.lastPathComponent)
-                    self.stopDispatchMonitor()
-                    let work = DispatchWorkItem { [weak self] in
-                        guard let self,
-                              self.monitorGeneration == capturedMonitorGen,
-                              self.currentFileURL == url,
-                              self.currentWebView != nil else { return }
-                        self.pendingRenameWorkItem = nil
-                        self.startFileMonitoring()
-                        self.reloadFromDisk(url: url)
+            // Move initial stat and O_EVTONLY open off the main thread so slow/unresponsive
+            // mounted volumes never stall UI input.
+            fileMonitorIOQueue.async { [weak self] in
+                let initialRev = BoundedFileReader.revision(at: url)
+                let fd = open(url.path, O_EVTONLY)
+                DispatchQueue.main.async {
+                    guard let self,
+                          self.monitorGeneration == capturedMonitorGen,
+                          self.currentFileURL == url,
+                          self.currentWebView != nil else {
+                        if fd >= 0 { close(fd) }
+                        return
                     }
-                    self.pendingRenameWorkItem?.cancel()
-                    self.pendingRenameWorkItem = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
-                    return
+
+                    if let rev = initialRev {
+                        self.lastKnownFileRevision = rev
+                        self.lastObservedDiskRevision = rev
+                        self.lastKnownFileSize = rev.size
+                        self.lastKnownFileModificationDate = rev.modificationDate
+                    } else {
+                        self.lastKnownFileRevision = nil
+                        self.lastObservedDiskRevision = nil
+                        self.lastKnownFileSize = 0
+                        self.lastKnownFileModificationDate = nil
+                    }
+
+                    guard fd >= 0 else {
+                        os_log("🔴 Cannot open file for monitoring, using polling only: %{private}@", log: self.logger, type: .error, url.lastPathComponent)
+                        self.startPollingTimer()
+                        return
+                    }
+
+                    let source = DispatchSource.makeFileSystemObjectSource(
+                        fileDescriptor: fd,
+                        eventMask: [.write, .delete, .rename],
+                        queue: .main
+                    )
+
+                    source.setEventHandler { [weak self] in
+                        guard let self, self.monitorGeneration == capturedMonitorGen, self.currentFileURL == url else { return }
+                        let flags = source.data
+                        if flags.contains(.delete) || flags.contains(.rename) {
+                            os_log("🟡 File replaced/renamed — restarting monitor: %{private}@",
+                                   log: self.logger, type: .debug, url.lastPathComponent)
+                            self.stopDispatchMonitor()
+                            let work = DispatchWorkItem { [weak self] in
+                                guard let self,
+                                      self.monitorGeneration == capturedMonitorGen,
+                                      self.currentFileURL == url,
+                                      self.currentWebView != nil else { return }
+                                self.pendingRenameWorkItem = nil
+                                self.startFileMonitoring()
+                                self.reloadFromDisk(url: url)
+                            }
+                            self.pendingRenameWorkItem?.cancel()
+                            self.pendingRenameWorkItem = work
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+                            return
+                        }
+                        self.handleFileChange()
+                    }
+
+                    // Capture this source's immutable descriptor directly so canceling an old source
+                    // NEVER closes a newly opened descriptor and never leaks when Coordinator deallocates.
+                    let capturedFD = fd
+                    source.setCancelHandler {
+                        close(capturedFD)
+                    }
+
+                    source.resume()
+                    self.fileMonitor = source
+                    os_log("🟢 File monitoring started: %{private}@", log: self.logger, type: .default, url.lastPathComponent)
+
+                    self.startPollingTimer()
                 }
-                self.handleFileChange()
             }
-
-            // Capture this source's immutable descriptor directly so canceling an old source
-            // NEVER closes a newly opened descriptor and never leaks when Coordinator deallocates.
-            let capturedFD = fd
-            source.setCancelHandler {
-                close(capturedFD)
-            }
-
-            source.resume()
-            fileMonitor = source
-            os_log("🟢 File monitoring started: %{private}@", log: logger, type: .default, url.lastPathComponent)
-
-            startPollingTimer()
         }
 
         private func stopDispatchMonitor() {
@@ -1352,8 +1452,8 @@ struct MarkdownWebView: NSViewRepresentable {
             monitorGeneration += 1
             fileReadVersion.next()
             activeReadToken = nil
+            isPollProbeInFlight = false
             pendingReloadWhileReading = false
-            consecutiveMidWriteRetries = 0
             stopDispatchMonitor()
             stopPollingTimer()
         }
@@ -1374,53 +1474,70 @@ struct MarkdownWebView: NSViewRepresentable {
         }
 
         private func pollFileForChanges() {
-            guard let url = currentFileURL else { return }
-            guard let rev = BoundedFileReader.revision(at: url) else { return }
-            // Stop re-reading and re-alerting the exact same unreadable revision every 2 seconds.
-            if let failedRev = lastFailedFileRevision, failedRev == rev {
-                return
+            guard let url = currentFileURL, !isPollProbeInFlight else { return }
+            let capturedMonitorGen = monitorGeneration
+            isPollProbeInFlight = true
+            fileMonitorIOQueue.async { [weak self] in
+                let rev = BoundedFileReader.revision(at: url)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if self.monitorGeneration == capturedMonitorGen {
+                        self.isPollProbeInFlight = false
+                    }
+                    guard self.monitorGeneration == capturedMonitorGen,
+                          self.currentFileURL == url,
+                          let rev else { return }
+                    self.lastObservedDiskRevision = rev
+                    // Stop re-reading and re-alerting the exact same unreadable revision every 2 seconds.
+                    if let failedRev = self.lastFailedFileRevision, failedRev == rev {
+                        return
+                    }
+                    let changed: Bool
+                    if let knownRev = self.lastKnownFileRevision {
+                        changed = rev != knownRev
+                    } else {
+                        changed = FileMonitorHelpers.shouldReload(
+                            newSize: rev.size, newMtime: rev.modificationDate,
+                            knownSize: self.lastKnownFileSize, knownMtime: self.lastKnownFileModificationDate
+                        )
+                    }
+                    guard changed else { return }
+                    os_log("🟢 [poll] File changed, re-rendering: %{private}@", log: self.logger, type: .default, url.lastPathComponent)
+                    self.reloadFromDisk(url: url)
+                }
             }
-            let changed: Bool
-            if let knownRev = lastKnownFileRevision {
-                changed = rev != knownRev
-            } else {
-                changed = FileMonitorHelpers.shouldReload(
-                    newSize: rev.size, newMtime: rev.modificationDate,
-                    knownSize: lastKnownFileSize, knownMtime: lastKnownFileModificationDate
-                )
-            }
-            guard changed else { return }
-            os_log("🟢 [poll] File changed, re-rendering: %{private}@", log: logger, type: .default, url.lastPathComponent)
-            reloadFromDisk(url: url)
         }
 
-        private func reloadFromDisk(url: URL, force: Bool = false, completion: ((Bool?) -> Void)? = nil) {
-            if isFileReadInFlight && !force {
+        private func reloadFromDisk(url: URL, force: Bool = false, internalRetryCount: Int = 0, completion: ((Bool?) -> Void)? = nil) {
+            if isFileReadInFlight && !force && internalRetryCount == 0 {
                 // Record dirty event so a coalesced follow-up read runs once the current read finishes.
                 pendingReloadWhileReading = true
                 return
             }
             if force {
                 lastFailedFileRevision = nil
-                consecutiveMidWriteRetries = 0
             }
             let generation = fileReadVersion.next()
             activeReadToken = generation
             pendingReloadWhileReading = false
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                var capturedReadRevision: BoundedFileReader.FileRevisionSnapshot? = nil
                 let result = Result { () -> (String, BoundedFileReader.FileRevisionSnapshot?, Bool, Bool) in
                     if url.pathExtension.lowercased() == "tsv" {
                         let preRev = BoundedFileReader.revision(at: url)
+                        capturedReadRevision = preRev
                         let preview = try PreviewFileReader.read(url)
                         let postRev = BoundedFileReader.revision(at: url)
                         let changed = preRev != nil && postRev != nil && preRev != postRev
                         return (preview.content, preRev ?? postRev, preview.isTruncated, changed)
                     }
                     let readResult = try BoundedFileReader.readWithRevision(url, maxBytes: BoundedFileReader.documentLimit)
+                    // Bind revision BEFORE decoding so a decode error pins the revision actually read, not a newer save.
+                    capturedReadRevision = readResult.revision
                     let text = try DocumentTextDecoder.decode(readResult.data).text
                     return (text, readResult.revision, false, readResult.changedDuringRead)
                 }
-                let failureRevision: BoundedFileReader.FileRevisionSnapshot? = {
+                let postFailureRevision: BoundedFileReader.FileRevisionSnapshot? = {
                     if case .failure = result { return BoundedFileReader.revision(at: url) }
                     return nil
                 }()
@@ -1434,20 +1551,31 @@ struct MarkdownWebView: NSViewRepresentable {
                     do {
                         let (newContent, rev, truncated, changedDuringRead) = try result.get()
                         self.lastFailedFileRevision = nil
-                        // If a concurrent save occurred mid-read, do not pin old bytes to new metadata;
-                        // coalesce a follow-up read to converge on the latest revision.
-                        if (changedDuringRead || self.pendingReloadWhileReading) && self.consecutiveMidWriteRetries < 3 {
-                            self.consecutiveMidWriteRetries += 1
+                        switch HostReloadPolicy.afterSuccessfulRead(
+                            readRevision: rev,
+                            changedDuringRead: changedDuringRead,
+                            pendingReloadWhileReading: self.pendingReloadWhileReading,
+                            lastObservedDiskRevision: self.lastObservedDiskRevision,
+                            internalRetryCount: internalRetryCount
+                        ) {
+                        case .retry(let nextAttempt):
                             self.pendingReloadWhileReading = false
-                            self.reloadFromDisk(url: url, force: true, completion: completion)
+                            self.reloadFromDisk(url: url, force: false, internalRetryCount: nextAttempt, completion: completion)
                             return
+                        case .failBudgetExhausted:
+                            self.pendingReloadWhileReading = false
+                            self.showFailure(.reload, recoveryTitle: "Try Again", recovery: { [weak self] in self?.reloadFromDisk(url: url, force: true) })
+                            completion?(false)
+                            return
+                        case .commit:
+                            break
                         }
-                        self.consecutiveMidWriteRetries = 0
                         self.pendingReloadWhileReading = false
                         self.diskIsTruncated = truncated
                         self.contentState.receivedDiskText(newContent, for: url)
                         if let rev {
                             self.lastKnownFileRevision = rev
+                            self.lastObservedDiskRevision = rev
                             self.lastKnownFileSize = rev.size
                             self.lastKnownFileModificationDate = rev.modificationDate
                         }
@@ -1469,6 +1597,7 @@ struct MarkdownWebView: NSViewRepresentable {
                             showCopyButtons: self.lastShowCopyButtons,
                             nativeToolbarWidth: self.lastNativeToolbarWidth,
                             forceFullRender: true,
+                            isDiskReload: true,
                             reloadCompletions: completion.map { [$0] } ?? []
                         )
                         self.enqueuePendingRender(request)
@@ -1477,9 +1606,18 @@ struct MarkdownWebView: NSViewRepresentable {
                         }
                     } catch {
                         let nsError = error as NSError
-                        self.lastFailedFileRevision = failureRevision
+                        let decision = HostReloadPolicy.afterFailedRead(
+                            capturedReadRevision: capturedReadRevision,
+                            postFailureRevision: postFailureRevision,
+                            pendingReloadWhileReading: self.pendingReloadWhileReading,
+                            internalRetryCount: internalRetryCount
+                        )
+                        self.lastFailedFileRevision = decision.pinnedFailedRevision
                         self.pendingReloadWhileReading = false
-                        self.consecutiveMidWriteRetries = 0
+                        if decision.shouldRetry {
+                            self.reloadFromDisk(url: url, force: false, internalRetryCount: decision.nextAttempt, completion: completion)
+                            return
+                        }
                         os_log("Reload failed (domain=%{public}@ code=%ld)", log: self.logger, type: .error, nsError.domain, nsError.code)
                         self.showFailure(.reload, error: error, recoveryTitle: "Try Again", recovery: { [weak self] in self?.reloadFromDisk(url: url, force: true) })
                         completion?(false)
@@ -1494,10 +1632,9 @@ struct MarkdownWebView: NSViewRepresentable {
         }
 
         private func showDestinationFailure(_ text: String) {
-            showFailure(.link, recoveryTitle: "Copy Link", recovery: {
-                NSPasteboard.general.clearContents()
-                _ = NSPasteboard.general.setString(text, forType: .string)
-            })
+            guard let view = currentWebView else { return }
+            let incident = errorRegistry.nativeFailure(.link)
+            IncidentNotice.attachCopyLinkFailure(to: view, incident: incident, text: text)
         }
 
         private func showDestinationFailure(_ url: URL) {

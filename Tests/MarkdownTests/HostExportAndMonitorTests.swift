@@ -297,29 +297,137 @@ final class HostExportAndMonitorTests: XCTestCase {
         )
     }
 
-    // MARK: - M01, M07, E09 static structural verification on MarkdownWebView & CLIExporter
+    // MARK: - R2-54: Behavioral tests for HostFileMonitor descriptor lifetime, reload policy & export commit gate
 
-    func testHostSourceFixesMonitorFDLeakTimeoutPlacementAndPrivacyLogs() throws {
-        let webViewSource = try String(
-            contentsOf: projectRoot().appendingPathComponent("Sources/Markdown/MarkdownWebView.swift"),
-            encoding: .utf8
+    func testHostFileMonitorClosesDescriptorsOnStopAndIgnoresStaleAsyncOpen() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("r2-mon-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let file = dir.appendingPathComponent("note.md")
+        try "hello".write(to: file, atomically: true, encoding: .utf8)
+
+        let lock = NSLock()
+        var openedFDs: [Int32] = []
+        var closedFDs: [Int32] = []
+        let blockOpen = DispatchSemaphore(value: 0)
+        let openEntered = expectation(description: "open entered on background queue")
+        let fdClosed = expectation(description: "stale fd closed after stop")
+
+        let monitor = HostFileMonitor(
+            openDescriptor: { url in
+                openEntered.fulfill()
+                _ = blockOpen.wait(timeout: .now() + 2)
+                let fd = Darwin.open(url.path, O_EVTONLY)
+                lock.lock(); openedFDs.append(fd); lock.unlock()
+                return fd
+            },
+            closeDescriptor: { fd in
+                _ = Darwin.close(fd)
+                lock.lock(); closedFDs.append(fd); lock.unlock()
+                fdClosed.fulfill()
+            }
         )
-        let cliSource = try String(
-            contentsOf: projectRoot().appendingPathComponent("Sources/Markdown/CLIExporter.swift"),
-            encoding: .utf8
+
+        monitor.start(
+            url: file,
+            pollingInterval: 60,
+            isStillActive: { true },
+            onInitialRevision: { _ in },
+            onPollRevision: { _ in },
+            onWriteEvent: {},
+            onRenameOrDelete: {}
+        )
+        wait(for: [openEntered], timeout: 2)
+        // Stop monitor BEFORE open returns: the opened descriptor must be closed immediately without leaking!
+        monitor.stop()
+        blockOpen.signal()
+        wait(for: [fdClosed], timeout: 2)
+
+        lock.lock()
+        let opened = openedFDs
+        let closed = closedFDs
+        lock.unlock()
+        XCTAssertEqual(opened.count, 1)
+        XCTAssertEqual(closed, opened, "Stale descriptor returned after monitor invalidation must be closed once")
+    }
+
+    func testHostReloadPolicyEnforcesRetryBudgetPinsFailedRevisionAndGatesExports() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("r2-pol-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileA = dir.appendingPathComponent("a.md")
+        let fileB = dir.appendingPathComponent("b.md")
+        try "A".write(to: fileA, atomically: true, encoding: .utf8)
+        try "BB".write(to: fileB, atomically: true, encoding: .utf8)
+        let revA = try XCTUnwrap(BoundedFileReader.revision(at: fileA))
+        let revB = try XCTUnwrap(BoundedFileReader.revision(at: fileB))
+
+        // S1-05: Stable slow read spanning a poll observing the SAME revision commits without spurious retry.
+        XCTAssertEqual(
+            HostReloadPolicy.afterSuccessfulRead(
+                readRevision: revA,
+                changedDuringRead: false,
+                pendingReloadWhileReading: true,
+                lastObservedDiskRevision: revA,
+                internalRetryCount: 0
+            ),
+            .commit
+        )
+        // S1-05: Sustained mid-write retries exhaust cleanly after 3 attempts instead of looping forever.
+        XCTAssertEqual(
+            HostReloadPolicy.afterSuccessfulRead(
+                readRevision: revA,
+                changedDuringRead: true,
+                pendingReloadWhileReading: false,
+                lastObservedDiskRevision: revB,
+                internalRetryCount: 2
+            ),
+            .retry(nextAttempt: 3)
+        )
+        XCTAssertEqual(
+            HostReloadPolicy.afterSuccessfulRead(
+                readRevision: revA,
+                changedDuringRead: true,
+                pendingReloadWhileReading: false,
+                lastObservedDiskRevision: revB,
+                internalRetryCount: 3
+            ),
+            .failBudgetExhausted
         )
 
-        // M01: Immutable fd closed unconditionally in cancel handler; no shared mutable monitoredFileDescriptor.
-        XCTAssertFalse(webViewSource.contains("monitoredFileDescriptor"))
-        XCTAssertTrue(webViewSource.contains("let capturedFD = fd"))
-        XCTAssertTrue(webViewSource.contains("close(capturedFD)"))
+        // S1-06: Failed decode of revA while revB arrived pins revA (NOT revB) and triggers bounded retry!
+        let failDecision = HostReloadPolicy.afterFailedRead(
+            capturedReadRevision: revA,
+            postFailureRevision: revB,
+            pendingReloadWhileReading: true,
+            internalRetryCount: 0
+        )
+        XCTAssertEqual(failDecision.pinnedFailedRevision, revA)
+        XCTAssertTrue(failDecision.shouldRetry)
+        XCTAssertEqual(failDecision.nextAttempt, 1)
 
-        // M07: Renderer timeout only armed when rendererBundleSchemeHandler exists.
-        XCTAssertFalse(webViewSource.contains("coordinator.armRendererTimeout()\n        \n        if coordinator.rendererBundleSchemeHandler != nil"))
+        // S1-07: Export blocked while native generation has not yet committed.
+        XCTAssertFalse(RenderExecutionPolicy.canExportCommittedRender(
+            isWebViewLoaded: true,
+            renderingPositionContent: true,
+            hasPendingRenderRequest: false,
+            requestedNativeGeneration: 2,
+            lastCommittedNativeGeneration: 1
+        ))
+        XCTAssertTrue(RenderExecutionPolicy.canExportCommittedRender(
+            isWebViewLoaded: true,
+            renderingPositionContent: false,
+            hasPendingRenderRequest: false,
+            requestedNativeGeneration: 2,
+            lastCommittedNativeGeneration: 2
+        ))
 
-        // E09: No public localizedDescription or JS error string logs.
-        XCTAssertFalse(cliSource.contains("CLIExporter JS: %{public}@"))
-        XCTAssertTrue(cliSource.contains("CLIExporter JS: %{private}@"))
-        XCTAssertFalse(webViewSource.contains("error.localizedDescription"))
+        // S1-22: Presentation toggles must NOT retire `.reload` notices; only disk reloads do.
+        XCTAssertFalse(RenderExecutionPolicy.retiredNoticeKindsOnRenderCommit(isDiskReload: false).contains(.reload))
+        XCTAssertTrue(RenderExecutionPolicy.retiredNoticeKindsOnRenderCommit(isDiskReload: true).contains(.reload))
     }
 }

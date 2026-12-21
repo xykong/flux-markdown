@@ -151,8 +151,7 @@ struct WelcomeView: View {
                        !NSWorkspace.shared.open(url) {
                         let incident = ErrorFeedback.capture(.browser)
                         ErrorFeedback.present(incident, recoveryTitle: "Copy Link", recovery: {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                            SafePasteboard.copyLinkWithAlertFallback(url.absoluteString)
                         })
                     }
                 }
