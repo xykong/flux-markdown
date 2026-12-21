@@ -228,18 +228,20 @@ final class SettingsHistoryStore {
         return queue.sync { state }
     }
 
-    func clear(settings: [String: Any]) {
+    @discardableResult
+    func clear(settings: [String: Any]) -> Bool {
         queue.sync {
             scheduled?.cancel()
             scheduled = nil
             pending = [:]
             state = SettingsHistorySnapshot()
             state.knownSettings = DiagnosticSettings.sanitize(settings)
-            writeUnsafe()
+            return writeUnsafe()
         }
     }
 
-    private func writeUnsafe() {
+    @discardableResult
+    private func writeUnsafe() -> Bool {
         state.events.append(contentsOf: pending.values.filter { $0.oldValue != $0.newValue })
         pending = [:]
         state.events.sort { $0.date < $1.date }
@@ -274,8 +276,10 @@ final class SettingsHistoryStore {
                 data = try encoder.encode(state)
             }
             try PrivateFileWriter.writeAtomic(data, to: fileURL)
+            return true
         } catch {
             state.warning = "history-unavailable-or-incomplete"
+            return false
         }
     }
 }

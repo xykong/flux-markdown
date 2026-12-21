@@ -96,9 +96,9 @@ extension FeedbackAttachmentTests {
 extension FeedbackAttachmentTests {
     @MainActor func testLiveNativeAttachmentRoundTripWhenExplicitlyEnabled() async throws {
         guard ProcessInfo.processInfo.environment["FLUX_LIVE_ATTACHMENT"] == "1" else { throw XCTSkip("Explicit public-fixture upload only") }
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("flux-live-pub-\(UUID().uuidString)", isDirectory: true)
         FeedbackAttachmentJob.directoryOverride = root
-        defer { FeedbackAttachmentJob.directoryOverride = nil }
+        defer { FeedbackAttachmentJob.directoryOverride = nil; try? FileManager.default.removeItem(at: root) }
         let draft = IncidentDraft(ErrorIncident(kind: .math, source: .app))
         draft.materialContext = FeedbackMaterialContext(document: "# Public attachment acceptance fixture\n\nNo user content.\n", sample: nil, originalURL: nil, provenance: "public-test-fixture", displayName: "public-fixture.md")
         draft.shareAttachment = true
@@ -110,14 +110,17 @@ extension FeedbackAttachmentTests {
         let url = try XCTUnwrap(form)
         let job = try FeedbackAttachmentJob.load(draft.incident.id)
         let receipt = try XCTUnwrap(job.receipt)
-        let out = URL(fileURLWithPath: "/tmp/flux-live-attachment-result.json")
-        let data = try JSONSerialization.data(withJSONObject: ["form": url.absoluteString, "attachment": receipt.url!.absoluteString, "sha256": receipt.sha256, "job": job.folder.path, "deleteToken": receipt.delete_token, "id": receipt.id], options: .prettyPrinted)
-        try data.write(to: out, options: .atomic); try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: out.path)
+        // Store redacted summary atomically with 0o600 permissions inside the unique 0o700 test directory (capabilities remain solely in the protected journal).
+        let out = root.appendingPathComponent("live-attachment-summary.json")
+        let data = try JSONSerialization.data(withJSONObject: ["form": url.absoluteString, "attachment": receipt.url!.absoluteString, "sha256": receipt.sha256, "id": receipt.id], options: .prettyPrinted)
+        try PrivateFileWriter.writeAtomic(data, to: out)
         let view = try XCTUnwrap(controller.window?.contentView)
         view.layoutSubtreeIfNeeded()
         if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
             view.cacheDisplay(in: view.bounds, to: rep)
-            try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/flux-upload-native-dialog.png"))
+            if let png = rep.representation(using: .png, properties: [:]) {
+                try PrivateFileWriter.writeAtomic(png, to: root.appendingPathComponent("upload-native-dialog.png"))
+            }
         }
         controller.window?.close()
     }
@@ -187,8 +190,9 @@ extension FeedbackAttachmentTests {
     }
     @MainActor func testLivePrivateNativeSubmissionWhenExplicitlyEnabled() async throws {
         guard ProcessInfo.processInfo.environment["FLUX_LIVE_PRIVATE_ATTACHMENT"]=="1" else {throw XCTSkip("Explicit non-sensitive private fixture only")}
-        let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString);FeedbackAttachmentJob.directoryOverride=root
-        defer {FeedbackAttachmentJob.directoryOverride=nil}
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("flux-live-priv-\(UUID().uuidString)", isDirectory: true)
+        FeedbackAttachmentJob.directoryOverride = root
+        defer { FeedbackAttachmentJob.directoryOverride = nil; try? FileManager.default.removeItem(at: root) }
         let draft=IncidentDraft(ErrorIncident(kind:.math,source:.app));draft.materialContext=FeedbackMaterialContext(document:"# Non-sensitive private delivery fixture\nOnly maintainers may retrieve this fixture.\n",sample:nil,originalURL:nil,provenance:"private-test-fixture",displayName:"private-fixture.md")
         let controller=IncidentReportWindow(draft:draft);var form:URL?
         controller.openFeedback={value in form=value.incident.feedbackURL(notes:value.notes,attachmentReference:value.uploadedAttachmentReference);XCTAssertNil(value.uploadedAttachment)}
@@ -196,9 +200,9 @@ extension FeedbackAttachmentTests {
         for _ in 0..<1800 {if form != nil {break};try await Task.sleep(nanoseconds:100_000_000)}
         let url=try XCTUnwrap(form);let job=try FeedbackAttachmentJob.load(draft.incident.id);let receipt=try XCTUnwrap(job.receipt)
         XCTAssertNil(receipt.url);XCTAssertEqual(receipt.visibility,"private")
-        let path=URL(fileURLWithPath:"/tmp/flux-private-live-result.json")
-        let data=try JSONSerialization.data(withJSONObject:["form":url.absoluteString,"reference":receipt.reference,"id":receipt.id,"sha256":receipt.sha256,"deleteToken":receipt.delete_token,"uploadKey":job.key,"job":job.folder.path],options:.prettyPrinted)
-        try data.write(to:path,options:.atomic);try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:path.path)
+        let path=root.appendingPathComponent("private-live-summary.json")
+        let data=try JSONSerialization.data(withJSONObject:["form":url.absoluteString,"reference":receipt.reference,"id":receipt.id,"sha256":receipt.sha256],options:.prettyPrinted)
+        try PrivateFileWriter.writeAtomic(data,to:path)
         controller.window?.close()
     }
 }

@@ -248,3 +248,19 @@
 "Report copied." = "Report copied.";
 "Could not copy the report. Select the text or save it instead." = "Could not copy the report. Select the text or save it instead.";
 "Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing." = "Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing.";
+
+"Report an Issue" = "Report an Issue";
+"Review your report before continuing. The summary will be sent to GitHub; submitted issues are public." = "Review your report before continuing. The summary will be sent to GitHub; submitted issues are public.";
+"Referenced files changed since review. Review the updated attachment before continuing." = "Referenced files changed since review. Review the updated attachment before continuing.";
+"Local attachment draft discarded." = "Local attachment draft discarded.";
+"Deletion pending confirmation. Keep this entry and retry Delete shortly." = "Deletion pending confirmation. Keep this entry and retry Delete shortly.";
+"Feedback Attachments" = "Feedback Attachments";
+"Staged locally (not uploaded)" = "Staged locally (not uploaded)";
+"Uploading attachment…" = "Uploading attachment…";
+"Upload unconfirmed" = "Upload unconfirmed";
+"Deletion pending confirmation" = "Deletion pending confirmation";
+"Uploaded (private)" = "Uploaded (private)";
+"Uploaded (public link)" = "Uploaded (public link)";
+"Could not clear settings history on disk. Try again or check disk permissions." = "Could not clear settings history on disk. Try again or check disk permissions.";
+"Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions." = "Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions.";
+"Could not copy the link. Select it below to copy manually." = "Could not copy the link. Select it below to copy manually.";

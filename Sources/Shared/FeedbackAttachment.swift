@@ -14,35 +14,162 @@ struct FeedbackAttachmentReceipt: Codable {
     var reference: String { "FM-" + id }
     enum CodingKeys: String, CodingKey { case id, url, size, sha256, delete_token, expires_at, visibility, schema_version }
     init(id: String, url: URL?, size: Int, sha256: String, delete_token: String, expires_at: Int, visibility: String = "public", schema_version: Int? = 2) {
-        self.id=id; self.url=url; self.size=size; self.sha256=sha256; self.delete_token=delete_token; self.expires_at=expires_at; self.visibility=visibility; self.schema_version=schema_version
+        self.id = id; self.url = url; self.size = size; self.sha256 = sha256; self.delete_token = delete_token
+        self.expires_at = expires_at; self.visibility = visibility; self.schema_version = schema_version
     }
     init(from decoder: Decoder) throws {
-        let c=try decoder.container(keyedBy:CodingKeys.self)
-        id=try c.decode(String.self,forKey:.id); url=try c.decodeIfPresent(URL.self,forKey:.url)
-        size=try c.decode(Int.self,forKey:.size);sha256=try c.decode(String.self,forKey:.sha256)
-        delete_token=try c.decode(String.self,forKey:.delete_token);expires_at=try c.decode(Int.self,forKey:.expires_at)
-        visibility=try c.decodeIfPresent(String.self,forKey:.visibility) ?? (url == nil ? "private" : "public")
-        schema_version=try c.decodeIfPresent(Int.self,forKey:.schema_version)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        url = try c.decodeIfPresent(URL.self, forKey: .url)
+        size = try c.decode(Int.self, forKey: .size)
+        sha256 = try c.decode(String.self, forKey: .sha256)
+        delete_token = try c.decode(String.self, forKey: .delete_token)
+        expires_at = try c.decode(Int.self, forKey: .expires_at)
+        visibility = try c.decodeIfPresent(String.self, forKey: .visibility) ?? (url == nil ? "private" : "public")
+        schema_version = try c.decodeIfPresent(Int.self, forKey: .schema_version)
+        guard size >= 0, size <= FeedbackAttachmentJob.maxArchiveBytes, expires_at >= 0 else {
+            throw FeedbackAttachmentError.invalid
+        }
     }
     func valid(size: Int, sha: String) -> Bool {
-        guard Self.hex(id),Self.hex(delete_token),Self.hex(sha256),self.size == size,sha256 == sha else { return false }
+        guard size >= 0, size <= FeedbackAttachmentJob.maxArchiveBytes, expires_at >= 0,
+              Self.hex(id), Self.hex(delete_token), Self.hex(sha256), self.size == size, sha256 == sha else { return false }
         if visibility == "private" { return url == nil }
-        guard visibility == "public",let url else { return false }
-        let name=url.lastPathComponent
+        guard visibility == "public", let url else { return false }
+        let name = url.lastPathComponent
         guard name.hasSuffix(".zip") else { return false }
-        let token=String(name.dropLast(4))
+        let token = String(name.dropLast(4))
         return Self.hex(token) && url.absoluteString == "https://t.xykong.cc/feedback/files/\(token).zip"
     }
-    static func hex(_ value: String) -> Bool { value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } }
+    static func hex(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
 }
-enum FeedbackAttachmentError: Error, Equatable { case invalid, http(Int), tooLarge, busy, tampered, unreadableJournal }
 
-/// Fixed HTTPS origin, no cookies, credentials or redirects. The complete downloaded
-/// public bytes must match the ZIP before publishing its link. Private receipts
-/// are verified by the service; this client never downloads private data.
-private final class FeedbackNoRedirect: NSObject, URLSessionTaskDelegate {
-    static let shared = FeedbackNoRedirect()
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+enum FeedbackAttachmentError: Error, Equatable {
+    case invalid, http(Int), tooLarge, busy, tampered, unreadableJournal, persistenceFailed
+}
+
+enum FeedbackAttachmentRevokeOutcome: Equatable {
+    case localDiscarded
+    case serverRevoked
+    case pendingConfirmation
+    case notFound
+}
+
+/// Streaming delegate that rejects redirects, validates response origin, and aborts oversized
+/// advertised or chunked responses BEFORE buffering unbounded bytes into memory.
+private final class BoundedAttachmentSessionDelegate: NSObject, URLSessionDataDelegate {
+    private final class TaskState {
+        let expectedURL: URL
+        let maxBytes: Int
+        let completion: (Result<(Data, Int), Error>) -> Void
+        var statusCode: Int?
+        var data = Data()
+        var failure: Error?
+        var finished = false
+
+        init(expectedURL: URL, maxBytes: Int, completion: @escaping (Result<(Data, Int), Error>) -> Void) {
+            self.expectedURL = expectedURL
+            self.maxBytes = maxBytes
+            self.completion = completion
+        }
+    }
+
+    private let lock = NSLock()
+    private var states: [Int: TaskState] = [:]
+
+    func register(
+        task: URLSessionDataTask,
+        expectedURL: URL,
+        maxBytes: Int,
+        completion: @escaping (Result<(Data, Int), Error>) -> Void
+    ) {
+        lock.lock()
+        states[task.taskIdentifier] = TaskState(expectedURL: expectedURL, maxBytes: maxBytes, completion: completion)
+        lock.unlock()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        lock.lock()
+        guard let state = states[dataTask.taskIdentifier] else {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        guard let http = response as? HTTPURLResponse, http.url == state.expectedURL else {
+            state.failure = FeedbackAttachmentError.invalid
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        if response.expectedContentLength > Int64(state.maxBytes) {
+            state.failure = FeedbackAttachmentError.tooLarge
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        state.statusCode = http.statusCode
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        guard let state = states[dataTask.taskIdentifier], !state.finished else {
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        if state.data.count + data.count > state.maxBytes {
+            state.failure = FeedbackAttachmentError.tooLarge
+            state.data.removeAll(keepingCapacity: false)
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        state.data.append(data)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        guard let state = states.removeValue(forKey: task.taskIdentifier), !state.finished else {
+            lock.unlock()
+            return
+        }
+        state.finished = true
+        let presetFailure = state.failure
+        let status = state.statusCode
+        let payload = state.data
+        let completion = state.completion
+        lock.unlock()
+
+        if let presetFailure {
+            completion(.failure(presetFailure))
+        } else if let error {
+            completion(.failure(error))
+        } else if let status {
+            completion(.success((payload, status)))
+        } else {
+            completion(.failure(FeedbackAttachmentError.invalid))
+        }
+    }
 }
 
 private final class CancelableDataTaskBox: @unchecked Sendable {
@@ -68,31 +195,34 @@ private final class CancelableDataTaskBox: @unchecked Sendable {
 }
 
 final class FeedbackAttachmentClient {
+    static let maxJSONResponseBytes = 64 * 1024
+
+    private let delegate = BoundedAttachmentSessionDelegate()
     private var session: URLSession!
     init(configuration: URLSessionConfiguration = .ephemeral) {
         configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false
         configuration.urlCredentialStorage = nil; configuration.urlCache = nil
         configuration.timeoutIntervalForRequest = 90; configuration.timeoutIntervalForResource = 180
-        session = URLSession(configuration: configuration, delegate: FeedbackNoRedirect.shared, delegateQueue: nil)
+        session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
     }
     deinit { session.invalidateAndCancel() }
     static func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
     private func request(_ path: String, method: String = "GET", headers: [String: String] = [:], body: Data? = nil) -> URLRequest {
-        var r = URLRequest(url: URL(string: "https://t.xykong.cc/feedback/" + path)!); r.httpMethod = method; r.httpBody = body
+        var r = URLRequest(url: URL(string: "https://t.xykong.cc/feedback/" + path)!)
+        r.httpMethod = method; r.httpBody = body
         r.setValue("FluxMarkdown-Feedback", forHTTPHeaderField: "User-Agent")
-        for (key, value) in headers { r.setValue(value, forHTTPHeaderField: key) }; return r
+        for (key, value) in headers { r.setValue(value, forHTTPHeaderField: key) }
+        return r
     }
-    private func send(_ request: URLRequest) async throws -> (Data, Int) {
+    private func send(_ request: URLRequest, maxResponseBytes: Int = FeedbackAttachmentClient.maxJSONResponseBytes) async throws -> (Data, Int) {
         try Task.checkCancellation()
+        guard let expectedURL = request.url else { throw FeedbackAttachmentError.invalid }
         let box = CancelableDataTaskBox()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let task = session.dataTask(with: request) { data, response, error in
-                    if let error { continuation.resume(throwing: error); return }
-                    guard let response = response as? HTTPURLResponse, response.url == request.url, let data, data.count <= 25 * 1024 * 1024 else {
-                        continuation.resume(throwing: FeedbackAttachmentError.invalid); return
-                    }
-                    continuation.resume(returning: (data, response.statusCode))
+                let task = session.dataTask(with: request)
+                delegate.register(task: task, expectedURL: expectedURL, maxBytes: maxResponseBytes) { result in
+                    continuation.resume(with: result)
                 }
                 box.bind(task)
                 task.resume()
@@ -102,7 +232,9 @@ final class FeedbackAttachmentClient {
         }
     }
     func upload(_ bytes: Data, incident: UUID, key: String, sharePublic: Bool = false) async throws -> FeedbackAttachmentReceipt {
-        guard !bytes.isEmpty, bytes.count <= 25 * 1024 * 1024, FeedbackAttachmentReceipt.hex(key) else { throw FeedbackAttachmentError.tooLarge }
+        guard !bytes.isEmpty, bytes.count <= FeedbackAttachmentJob.maxArchiveBytes, FeedbackAttachmentReceipt.hex(key) else {
+            throw FeedbackAttachmentError.tooLarge
+        }
         let sha = Self.digest(bytes)
         // Every retry reconciles the original capability first, including after a timeout/restart.
         let (statusData, status) = try await send(request("uploads", headers: ["X-Upload-Key": key]))
@@ -110,15 +242,34 @@ final class FeedbackAttachmentClient {
         if status == 200 { data = statusData }
         else if status == 404 {
             try Task.checkCancellation()
-            let (posted, code) = try await send(request("uploads", method: "POST", headers: ["Content-Type": "application/zip", "X-Incident-ID": incident.uuidString, "X-Upload-Key": key, "X-Content-SHA256": sha, "X-Attachment-Visibility": sharePublic ? "public" : "private"], body: bytes))
-            guard code == 200 else { throw FeedbackAttachmentError.http(code) }; data = posted
+            let (posted, code) = try await send(
+                request(
+                    "uploads",
+                    method: "POST",
+                    headers: [
+                        "Content-Type": "application/zip",
+                        "X-Incident-ID": incident.uuidString,
+                        "X-Upload-Key": key,
+                        "X-Content-SHA256": sha,
+                        "X-Attachment-Visibility": sharePublic ? "public" : "private",
+                    ],
+                    body: bytes
+                )
+            )
+            guard code == 200 else { throw FeedbackAttachmentError.http(code) }
+            data = posted
         } else { throw FeedbackAttachmentError.http(status) }
         let receipt = try JSONDecoder().decode(FeedbackAttachmentReceipt.self, from: data)
-        guard receipt.schema_version == 2, receipt.visibility == (sharePublic ? "public" : "private"), receipt.valid(size: bytes.count, sha: sha) else { throw FeedbackAttachmentError.invalid }
+        guard receipt.schema_version == 2,
+              receipt.visibility == (sharePublic ? "public" : "private"),
+              receipt.valid(size: bytes.count, sha: sha) else { throw FeedbackAttachmentError.invalid }
         guard sharePublic, let url = receipt.url else { return receipt }
         try Task.checkCancellation()
-        let (download, code) = try await send(request("files/\(url.lastPathComponent)"))
-        guard code == 200, download.count == bytes.count, Self.digest(download) == sha else { throw FeedbackAttachmentError.invalid }
+        // Cap public download verification tightly to the exact expected archive size.
+        let (download, code) = try await send(request("files/\(url.lastPathComponent)"), maxResponseBytes: bytes.count)
+        guard code == 200, download.count == bytes.count, Self.digest(download) == sha else {
+            throw FeedbackAttachmentError.invalid
+        }
         return receipt
     }
     func lookup(_ bytes: Data, key: String) async throws -> FeedbackAttachmentReceipt? {
@@ -143,6 +294,121 @@ final class FeedbackAttachmentClient {
         let (_, code) = try await send(request("objects/\(receipt.id)/issue", method: "POST", headers: ["X-Delete-Token": receipt.delete_token, "Content-Type": "application/json"], body: data))
         guard code == 204 else { throw FeedbackAttachmentError.http(code) }
     }
+}
+
+/// Process-local + cross-process advisory lock coordinating all journal directory reads/mutations
+/// so concurrent writers or windows can never revive a deleted job or clobber a newer revision.
+private enum FeedbackAttachmentJournalLock {
+    private static let processLock = NSRecursiveLock()
+
+    static func withLock<T>(root: URL, createRoot: Bool = false, _ body: () throws -> T) throws -> T {
+        processLock.lock()
+        defer { processLock.unlock() }
+        if createRoot {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        }
+        guard FileManager.default.fileExists(atPath: root.path) else {
+            return try body()
+        }
+        let lockFile = root.appendingPathComponent(".journal.lock")
+        let fd = lockFile.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        }
+        if fd >= 0 {
+            defer {
+                _ = flock(fd, LOCK_UN)
+                Darwin.close(fd)
+            }
+            while flock(fd, LOCK_EX) != 0 {
+                if errno == EINTR { continue }
+                break
+            }
+        }
+        return try body()
+    }
+}
+
+/// Lightweight Codable projection that skips any legacy inline `"document"` string during
+/// metadata-only listing/pruning so startup retains zero megabytes of legacy document bodies.
+private struct FeedbackAttachmentMetadataProjection: Decodable {
+    let incident: ErrorIncident
+    let notes: String
+    let includeDiagnostics: Bool
+    let displayName: String
+    let fingerprint: String
+    let key: String
+    let receipt: FeedbackAttachmentReceipt?
+    let sharePublic: Bool?
+    let opened: Bool
+    let linked: Bool
+    let created: Date
+    let zipSHA256: String?
+    let zipSize: Int?
+    let uploadState: FeedbackAttachmentJob.UploadState?
+    let revision: Int?
+    let mode: String?
+    let lastAttemptAt: Date?
+    let uncertainDeletionRequestedAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case incident, notes, includeDiagnostics, displayName, fingerprint, key
+        case receipt, sharePublic, opened, linked, created, zipSHA256, zipSize
+        case uploadState, revision, mode, lastAttemptAt, uncertainDeletionRequestedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        incident = try c.decode(ErrorIncident.self, forKey: .incident)
+        notes = try c.decode(String.self, forKey: .notes)
+        includeDiagnostics = try c.decode(Bool.self, forKey: .includeDiagnostics)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        fingerprint = try c.decode(String.self, forKey: .fingerprint)
+        key = try c.decode(String.self, forKey: .key)
+        receipt = try c.decodeIfPresent(FeedbackAttachmentReceipt.self, forKey: .receipt)
+        sharePublic = try c.decodeIfPresent(Bool.self, forKey: .sharePublic)
+        opened = try c.decodeIfPresent(Bool.self, forKey: .opened) ?? false
+        linked = try c.decodeIfPresent(Bool.self, forKey: .linked) ?? false
+        created = try c.decodeIfPresent(Date.self, forKey: .created) ?? Date()
+        zipSHA256 = try c.decodeIfPresent(String.self, forKey: .zipSHA256)
+        zipSize = try c.decodeIfPresent(Int.self, forKey: .zipSize)
+        uploadState = try c.decodeIfPresent(FeedbackAttachmentJob.UploadState.self, forKey: .uploadState)
+        revision = try c.decodeIfPresent(Int.self, forKey: .revision)
+        mode = try c.decodeIfPresent(String.self, forKey: .mode)
+        lastAttemptAt = try c.decodeIfPresent(Date.self, forKey: .lastAttemptAt)
+        uncertainDeletionRequestedAt = try c.decodeIfPresent(Date.self, forKey: .uncertainDeletionRequestedAt)
+    }
+
+    func toJob() throws -> FeedbackAttachmentJob {
+        let job = FeedbackAttachmentJob(
+            incident: incident,
+            notes: notes,
+            includeDiagnostics: includeDiagnostics,
+            document: "",
+            displayName: displayName,
+            fingerprint: fingerprint,
+            key: key,
+            receipt: receipt,
+            sharePublic: sharePublic,
+            opened: opened,
+            linked: linked,
+            created: created,
+            zipSHA256: zipSHA256,
+            zipSize: zipSize,
+            uploadState: uploadState,
+            revision: revision,
+            mode: mode,
+            lastAttemptAt: lastAttemptAt,
+            uncertainDeletionRequestedAt: uncertainDeletionRequestedAt
+        )
+        try job.validateMetadata()
+        return job
+    }
+}
+
+private struct LegacyEmbeddedDocumentOnly: Decodable {
+    let document: String?
 }
 
 /// Private crash-recovery journal: capability never appears in a public URL/log.
@@ -170,26 +436,57 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     var uploadState: UploadState? = nil
     var revision: Int? = nil
     var mode: String? = nil
+    var lastAttemptAt: Date? = nil
+    var uncertainDeletionRequestedAt: Date? = nil
 
+    /// Receipt-less legacy jobs (missing `uploadState`) MUST default to `.uncertain` so
+    /// Delete reconciles with the server and pruning never discards a live server key.
     var effectiveUploadState: UploadState {
         if let uploadState { return uploadState }
-        return receipt != nil ? .uploaded : .staged
+        return receipt != nil ? .uploaded : .uncertain
     }
     var effectiveRevision: Int { revision ?? 1 }
     var effectiveMode: String { mode ?? "document" }
 
+    var statusLabelKey: String {
+        switch effectiveUploadState {
+        case .staged:
+            return "Staged locally (not uploaded)"
+        case .uploading:
+            return "Uploading attachment…"
+        case .uncertain:
+            if uncertainDeletionRequestedAt != nil {
+                return "Deletion pending confirmation"
+            }
+            return "Upload unconfirmed"
+        case .uploaded:
+            if receipt?.visibility == "public" || (sharePublic == true && receipt?.url != nil) {
+                return "Uploaded (public link)"
+            }
+            return "Uploaded (private)"
+        case .revoked:
+            return "Uploaded attachment deleted."
+        }
+    }
+
     static let jobsDidChange = Notification.Name("FluxMarkdown.FeedbackAttachmentJobsChanged")
     static let maxMetadataBytes = 256 * 1024
     static let maxArchiveBytes = 25 * 1024 * 1024
+    /// Grace period longer than `timeoutIntervalForResource` (180s) before a 404 lookup miss
+    /// on an `.uncertain` POST can be treated as a terminal non-commit.
+    static let uncertainCommitGraceSeconds: TimeInterval = 300
+    static let maxValidRevision = Int.max - 1
     static var directoryOverride: URL?
     static var root: URL { directoryOverride ?? SharedPreferenceStore.applicationSupportDirectory().appendingPathComponent("FeedbackUploads", isDirectory: true) }
     var folder: URL { Self.root.appendingPathComponent(incident.id.uuidString, isDirectory: true) }
     var zip: URL { folder.appendingPathComponent("reproduction.zip") }
     var documentFile: URL { folder.appendingPathComponent("document.txt") }
+    var metadataFile: URL { folder.appendingPathComponent("job.json") }
 
     enum CodingKeys: String, CodingKey {
         case incident, notes, includeDiagnostics, document, displayName, fingerprint, key
-        case receipt, sharePublic, opened, linked, created, zipSHA256, zipSize, uploadState, revision, mode
+        case receipt, sharePublic, opened, linked, created, zipSHA256, zipSize
+        case uploadState, revision, mode, lastAttemptAt, uncertainDeletionRequestedAt
     }
 
     init(
@@ -209,7 +506,9 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         zipSize: Int? = nil,
         uploadState: UploadState? = nil,
         revision: Int? = nil,
-        mode: String? = nil
+        mode: String? = nil,
+        lastAttemptAt: Date? = nil,
+        uncertainDeletionRequestedAt: Date? = nil
     ) {
         self.incident = incident
         self.notes = notes
@@ -228,6 +527,8 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         self.uploadState = uploadState
         self.revision = revision
         self.mode = mode
+        self.lastAttemptAt = lastAttemptAt
+        self.uncertainDeletionRequestedAt = uncertainDeletionRequestedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -249,6 +550,9 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         uploadState = try c.decodeIfPresent(UploadState.self, forKey: .uploadState)
         revision = try c.decodeIfPresent(Int.self, forKey: .revision)
         mode = try c.decodeIfPresent(String.self, forKey: .mode)
+        lastAttemptAt = try c.decodeIfPresent(Date.self, forKey: .lastAttemptAt)
+        uncertainDeletionRequestedAt = try c.decodeIfPresent(Date.self, forKey: .uncertainDeletionRequestedAt)
+        try validateMetadata()
     }
 
     func encode(to encoder: Encoder) throws {
@@ -270,43 +574,153 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         try c.encodeIfPresent(uploadState, forKey: .uploadState)
         try c.encodeIfPresent(revision, forKey: .revision)
         try c.encodeIfPresent(mode, forKey: .mode)
+        try c.encodeIfPresent(lastAttemptAt, forKey: .lastAttemptAt)
+        try c.encodeIfPresent(uncertainDeletionRequestedAt, forKey: .uncertainDeletionRequestedAt)
+    }
+
+    func validateMetadata() throws {
+        guard incident.isValid, FeedbackAttachmentReceipt.hex(key) else {
+            throw FeedbackAttachmentError.invalid
+        }
+        let validDates = (-62135596800.0...253402300799.0)
+        guard created.timeIntervalSince1970.isFinite, validDates.contains(created.timeIntervalSince1970) else {
+            throw FeedbackAttachmentError.invalid
+        }
+        if let lastAttemptAt, (!lastAttemptAt.timeIntervalSince1970.isFinite || !validDates.contains(lastAttemptAt.timeIntervalSince1970)) {
+            throw FeedbackAttachmentError.invalid
+        }
+        if let uncertainDeletionRequestedAt, (!uncertainDeletionRequestedAt.timeIntervalSince1970.isFinite || !validDates.contains(uncertainDeletionRequestedAt.timeIntervalSince1970)) {
+            throw FeedbackAttachmentError.invalid
+        }
+        if let revision {
+            guard revision >= 1, revision <= Self.maxValidRevision else {
+                throw FeedbackAttachmentError.invalid
+            }
+        }
+        if let zipSize {
+            guard zipSize >= 0, zipSize <= Self.maxArchiveBytes else {
+                throw FeedbackAttachmentError.invalid
+            }
+        }
+        if let zipSHA256 {
+            guard FeedbackAttachmentReceipt.hex(zipSHA256) else {
+                throw FeedbackAttachmentError.invalid
+            }
+        }
+        if let mode {
+            guard mode == "document" || mode == "sample" else {
+                throw FeedbackAttachmentError.invalid
+            }
+        }
+    }
+
+    func checkedNextRevision() throws -> Int {
+        let current = effectiveRevision
+        guard current >= 1, current < Self.maxValidRevision else {
+            throw FeedbackAttachmentError.invalid
+        }
+        return current + 1
     }
 
     private static func decodeMetadata(from url: URL, expectedID: UUID) throws -> Self {
-        let data: Data
-        do {
-            // Legacy jobs embedded document inline up to 32 MiB; new jobs keep job.json tiny (< 256 KiB).
-            data = try BoundedFileReader.read(url, maxBytes: 32 * 1024 * 1024, rejectSymlink: true)
-        } catch let error as CocoaError where error.code == .fileReadTooLarge {
-            throw FeedbackAttachmentError.tooLarge
+        return try autoreleasepool {
+            let data: Data
+            do {
+                // Legacy jobs embedded document inline up to 32 MiB; new jobs keep job.json tiny (< 256 KiB).
+                data = try BoundedFileReader.read(url, maxBytes: 32 * 1024 * 1024, rejectSymlink: true)
+            } catch let error as CocoaError where error.code == .fileReadTooLarge {
+                throw FeedbackAttachmentError.tooLarge
+            }
+            let projected = try JSONDecoder().decode(FeedbackAttachmentMetadataProjection.self, from: data)
+            let job = try projected.toJob()
+            guard job.incident.id == expectedID else {
+                throw FeedbackAttachmentError.invalid
+            }
+            return job
         }
-        let job = try JSONDecoder().decode(Self.self, from: data)
-        guard job.incident.id == expectedID, job.incident.isValid, FeedbackAttachmentReceipt.hex(job.key) else {
-            throw FeedbackAttachmentError.invalid
-        }
-        return job
     }
 
-    /// Loads small capability metadata only without reading `document.txt`.
+    /// Migrates a legacy embedded `"document"` field from `job.json` into `document.txt`
+    /// atomically BEFORE any metadata-only rewrite drops the inline field.
+    private static func migrateLegacyEmbeddedDocumentIfNeeded(folder: URL) throws {
+        let docURL = folder.appendingPathComponent("document.txt")
+        let metaURL = folder.appendingPathComponent("job.json")
+        var st = stat()
+        let docExists = docURL.withUnsafeFileSystemRepresentation { path -> Bool in
+            guard let path else { return false }
+            return lstat(path, &st) == 0
+        }
+        if docExists { return }
+        let legacyDoc: String? = try autoreleasepool {
+            let data = try BoundedFileReader.read(metaURL, maxBytes: 32 * 1024 * 1024, rejectSymlink: true)
+            return try JSONDecoder().decode(LegacyEmbeddedDocumentOnly.self, from: data).document
+        }
+        if let legacyDoc {
+            let bytes = Data(legacyDoc.utf8)
+            guard bytes.count <= FeedbackReproduction.inputLimit else {
+                throw FeedbackAttachmentError.tooLarge
+            }
+            try PrivateFileWriter.writeAtomic(bytes, to: docURL)
+            // Verify the sidecar round-trips cleanly before allowing job.json to omit `document`.
+            let verify = try BoundedFileReader.read(docURL, maxBytes: FeedbackReproduction.inputLimit, rejectSymlink: true)
+            guard verify == bytes else {
+                throw FeedbackAttachmentError.persistenceFailed
+            }
+        }
+    }
+
+    /// Loads small capability metadata only without reading `document.txt` or retaining legacy inline text.
     static func loadMetadata(_ id: UUID) throws -> Self {
         let url = root.appendingPathComponent(id.uuidString).appendingPathComponent("job.json")
         return try decodeMetadata(from: url, expectedID: id)
     }
 
-    /// Loads full job including externalized `document.txt`.
+    /// Distinguishes an absent job folder from a corrupt/unreadable `job.json` WITHOUT touching `document.txt`.
+    static func loadMetadataIfPresent(_ id: UUID) throws -> Self? {
+        let folderURL = root.appendingPathComponent(id.uuidString, isDirectory: true)
+        var st = stat()
+        let exists = folderURL.withUnsafeFileSystemRepresentation { path -> Bool in
+            guard let path else { return false }
+            return lstat(path, &st) == 0
+        }
+        if !exists {
+            if errno == ENOENT { return nil }
+            throw FeedbackAttachmentError.unreadableJournal
+        }
+        do {
+            return try loadMetadata(id)
+        } catch {
+            throw FeedbackAttachmentError.unreadableJournal
+        }
+    }
+
+    /// Loads full job including externalized `document.txt` (or legacy embedded `"document"` on demand).
     static func load(_ id: UUID) throws -> Self {
         var job = try loadMetadata(id)
-        if job.document.isEmpty && FileManager.default.fileExists(atPath: job.documentFile.path) {
+        var st = stat()
+        let docExists = job.documentFile.withUnsafeFileSystemRepresentation { path -> Bool in
+            guard let path else { return false }
+            return lstat(path, &st) == 0
+        }
+        if docExists {
             let docData = try BoundedFileReader.read(job.documentFile, maxBytes: FeedbackReproduction.inputLimit, rejectSymlink: true)
             guard let text = String(data: docData, encoding: .utf8) else {
                 throw FeedbackAttachmentError.invalid
             }
             job.document = text
+        } else {
+            let legacyDoc: String? = try autoreleasepool {
+                let data = try BoundedFileReader.read(job.metadataFile, maxBytes: 32 * 1024 * 1024, rejectSymlink: true)
+                return try JSONDecoder().decode(LegacyEmbeddedDocumentOnly.self, from: data).document
+            }
+            if let legacyDoc {
+                job.document = legacyDoc
+            }
         }
         return job
     }
 
-    /// Distinguishes an absent job folder from a corrupt, oversized, or unreadable journal.
+    /// Distinguishes an absent job folder from a corrupt, oversized, or unreadable full journal.
     static func loadIfPresent(_ id: UUID) throws -> Self? {
         let folderURL = root.appendingPathComponent(id.uuidString, isDirectory: true)
         var st = stat()
@@ -326,17 +740,61 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     }
 
     func save(writeDocument: Bool = true) throws {
-        try FileManager.default.createDirectory(at: Self.root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: Self.root.path)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
-        if writeDocument {
-            try PrivateFileWriter.writeAtomic(Data(document.utf8), to: documentFile)
+        try validateMetadata()
+        try FeedbackAttachmentJournalLock.withLock(root: Self.root, createRoot: true) {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            if writeDocument {
+                try PrivateFileWriter.writeAtomic(Data(document.utf8), to: documentFile)
+            } else if FileManager.default.fileExists(atPath: metadataFile.path) {
+                // Never drop a legacy inline document without migrating it to document.txt first.
+                try? Self.migrateLegacyEmbeddedDocumentIfNeeded(folder: folder)
+            }
+            let encoded = try JSONEncoder().encode(self)
+            guard encoded.count <= Self.maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
+            try PrivateFileWriter.writeAtomic(encoded, to: metadataFile)
         }
-        let encoded = try JSONEncoder().encode(self)
-        guard encoded.count <= Self.maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
-        try PrivateFileWriter.writeAtomic(encoded, to: folder.appendingPathComponent("job.json"))
         Self.postJobsDidChange()
+    }
+
+    /// Atomic compare-and-swap metadata update that NEVER recreates a deleted job folder
+    /// and never overwrites a newer key/revision.
+    @discardableResult
+    static func updateMetadataCAS(
+        incident id: UUID,
+        expectedKey: String,
+        expectedRevision: Int? = nil,
+        allowRevoked: Bool = false,
+        migrateLegacyDocument: Bool = true,
+        mutate: (inout FeedbackAttachmentJob) throws -> Bool
+    ) throws -> FeedbackAttachmentJob? {
+        let updated: FeedbackAttachmentJob? = try FeedbackAttachmentJournalLock.withLock(root: Self.root) {
+            guard var current = try loadMetadataIfPresent(id) else { return nil }
+            guard current.key == expectedKey else { return nil }
+            if let expectedRevision, current.effectiveRevision != expectedRevision { return nil }
+            if !allowRevoked && current.effectiveUploadState == .revoked { return nil }
+            if migrateLegacyDocument {
+                // Migrate legacy embedded document before writing compact job.json;
+                // ignore unreadable existing document.txt so capability updates still succeed.
+                try? migrateLegacyEmbeddedDocumentIfNeeded(folder: current.folder)
+            }
+            guard try mutate(&current) else { return current }
+            current.revision = try current.checkedNextRevision()
+            try current.validateMetadata()
+            // Double-check folder still exists (never recreate a deleted folder).
+            var st = stat()
+            let folderExists = current.folder.withUnsafeFileSystemRepresentation { p -> Bool in
+                guard let p else { return false }
+                return lstat(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+            }
+            guard folderExists else { return nil }
+            let encoded = try JSONEncoder().encode(current)
+            guard encoded.count <= Self.maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
+            try PrivateFileWriter.writeAtomic(encoded, to: current.metadataFile)
+            return current
+        }
+        if updated != nil { Self.postJobsDidChange() }
+        return updated
     }
 
     func readVerifiedZIP() throws -> Data {
@@ -356,7 +814,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         return bytes
     }
 
-    static func prepare(_ draft: IncidentDraft, zip: URL) throws -> Self {
+    static func prepare(_ draft: IncidentDraft, zip: URL, expectedZipSHA256: String? = nil) throws -> Self {
         pruneExpired()
         let candidateBytes: Data
         do {
@@ -366,139 +824,161 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         }
         guard !candidateBytes.isEmpty else { throw FeedbackAttachmentError.invalid }
         let candidateSHA = FeedbackAttachmentClient.digest(candidateBytes)
+        if let expectedZipSHA256, candidateSHA != expectedZipSHA256 {
+            throw FeedbackAttachmentError.tampered
+        }
         let candidateSize = candidateBytes.count
         let fingerprint = draft.attachmentFingerprint ?? FeedbackAttachmentClient.digest(Data((draft.materialContext?.document ?? "").utf8) + Data(draft.report.utf8))
 
-        if var previous = try loadIfPresent(draft.incident.id) {
-            if previous.fingerprint == fingerprint && (previous.sharePublic ?? false) == draft.shareAttachment {
-                if FileManager.default.fileExists(atPath: previous.zip.path) {
-                    let verified = try previous.readVerifiedZIP()
-                    var changed = false
-                    if previous.zipSHA256 == nil || previous.zipSize == nil {
-                        previous.zipSHA256 = FeedbackAttachmentClient.digest(verified)
-                        previous.zipSize = verified.count
-                        changed = true
-                    }
-                    if previous.notes != draft.notes {
+        let prepared: FeedbackAttachmentJob = try FeedbackAttachmentJournalLock.withLock(root: Self.root, createRoot: true) {
+            if var previous = try loadIfPresent(draft.incident.id) {
+                if previous.fingerprint == fingerprint && (previous.sharePublic ?? false) == draft.shareAttachment {
+                    if FileManager.default.fileExists(atPath: previous.zip.path) {
+                        let verified = try previous.readVerifiedZIP()
+                        var changed = false
+                        if previous.zipSHA256 == nil || previous.zipSize == nil {
+                            previous.zipSHA256 = FeedbackAttachmentClient.digest(verified)
+                            previous.zipSize = verified.count
+                            changed = true
+                        }
+                        if previous.notes != draft.notes {
+                            previous.notes = draft.notes
+                            changed = true
+                        }
+                        if changed {
+                            // Explicitly migrate any legacy embedded document before writing compact job.json.
+                            try migrateLegacyEmbeddedDocumentIfNeeded(folder: previous.folder)
+                            previous.revision = try previous.checkedNextRevision()
+                            try previous.validateMetadata()
+                            let encoded = try JSONEncoder().encode(previous)
+                            guard encoded.count <= maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
+                            try PrivateFileWriter.writeAtomic(encoded, to: previous.metadataFile)
+                        }
+                        return previous
+                    } else if previous.effectiveUploadState == .staged && previous.receipt == nil {
+                        // Repair an interrupted local staging under the original key before any upload occurred.
+                        try PrivateFileWriter.writeAtomic(candidateBytes, to: previous.zip)
+                        previous.zipSHA256 = candidateSHA
+                        previous.zipSize = candidateSize
                         previous.notes = draft.notes
-                        previous.revision = previous.effectiveRevision + 1
-                        changed = true
+                        previous.revision = try previous.checkedNextRevision()
+                        try previous.validateMetadata()
+                        try PrivateFileWriter.writeAtomic(Data(previous.document.utf8), to: previous.documentFile)
+                        let encoded = try JSONEncoder().encode(previous)
+                        guard encoded.count <= maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
+                        try PrivateFileWriter.writeAtomic(encoded, to: previous.metadataFile)
+                        return try load(draft.incident.id)
+                    } else {
+                        throw FeedbackAttachmentError.tampered
                     }
-                    if changed { try previous.save(writeDocument: false) }
-                    return previous
-                } else if previous.effectiveUploadState == .staged && previous.receipt == nil {
-                    // Repair an interrupted local staging under the original key before any upload occurred.
-                    try PrivateFileWriter.writeAtomic(candidateBytes, to: previous.zip)
-                    previous.zipSHA256 = candidateSHA
-                    previous.zipSize = candidateSize
-                    previous.notes = draft.notes
-                    previous.revision = previous.effectiveRevision + 1
-                    try previous.save(writeDocument: true)
-                    return try load(draft.incident.id)
-                } else {
-                    throw FeedbackAttachmentError.tampered
                 }
+                // Retain any already prepared/uploaded revision and its delete capability rather than overwriting it.
+                throw FeedbackAttachmentError.busy
             }
-            // Retain any already prepared/uploaded revision and its delete capability rather than overwriting it.
-            throw FeedbackAttachmentError.busy
+
+            let root = Self.root
+            let activeCount = (try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil))
+                .filter { UUID(uuidString: $0.lastPathComponent) != nil }.count
+            guard activeCount < 100 else { throw FeedbackAttachmentError.busy }
+
+            let key = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
+            let documentText = draft.materialContext?.document ?? ""
+            let job = Self(
+                incident: draft.incident,
+                notes: draft.notes,
+                includeDiagnostics: draft.includeDiagnostics,
+                document: documentText,
+                displayName: draft.documentName,
+                fingerprint: fingerprint,
+                key: key,
+                sharePublic: draft.shareAttachment,
+                zipSHA256: candidateSHA,
+                zipSize: candidateSize,
+                uploadState: .staged,
+                revision: 1,
+                mode: draft.materialContext?.mode ?? "document"
+            )
+
+            // Stage a complete private job directory atomically before exposing it under the incident UUID.
+            let staging = root.appendingPathComponent(".staging-\(draft.incident.id.uuidString)-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            var committed = false
+            defer { if !committed { try? FileManager.default.removeItem(at: staging) } }
+
+            let stagedDoc = staging.appendingPathComponent("document.txt")
+            let stagedZip = staging.appendingPathComponent("reproduction.zip")
+            let stagedMeta = staging.appendingPathComponent("job.json")
+
+            try PrivateFileWriter.writeAtomic(Data(documentText.utf8), to: stagedDoc)
+            try PrivateFileWriter.writeAtomic(candidateBytes, to: stagedZip)
+            let metaData = try JSONEncoder().encode(job)
+            guard metaData.count <= maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
+            try PrivateFileWriter.writeAtomic(metaData, to: stagedMeta)
+
+            // Verify round-trip readability in staging before making the directory live.
+            let verifiedMeta = try decodeMetadata(from: stagedMeta, expectedID: draft.incident.id)
+            let verifiedDoc = try BoundedFileReader.read(stagedDoc, maxBytes: FeedbackReproduction.inputLimit, rejectSymlink: true)
+            guard String(data: verifiedDoc, encoding: .utf8) == documentText else { throw FeedbackAttachmentError.invalid }
+            let verifiedZip = try BoundedFileReader.read(stagedZip, maxBytes: maxArchiveBytes, rejectSymlink: true)
+            guard verifiedZip.count == candidateSize, FeedbackAttachmentClient.digest(verifiedZip) == candidateSHA,
+                  verifiedMeta.key == key else { throw FeedbackAttachmentError.invalid }
+
+            try FileManager.default.moveItem(at: staging, to: job.folder)
+            committed = true
+            return try load(draft.incident.id)
         }
-
-        let root = Self.root
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
-        let activeCount = (try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil))
-            .filter { UUID(uuidString: $0.lastPathComponent) != nil }.count
-        guard activeCount < 100 else { throw FeedbackAttachmentError.busy }
-
-        let key = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
-        let documentText = draft.materialContext?.document ?? ""
-        let job = Self(
-            incident: draft.incident,
-            notes: draft.notes,
-            includeDiagnostics: draft.includeDiagnostics,
-            document: documentText,
-            displayName: draft.documentName,
-            fingerprint: fingerprint,
-            key: key,
-            sharePublic: draft.shareAttachment,
-            zipSHA256: candidateSHA,
-            zipSize: candidateSize,
-            uploadState: .staged,
-            revision: 1,
-            mode: draft.materialContext?.mode ?? "document"
-        )
-
-        // Stage a complete private job directory atomically before exposing it under the incident UUID.
-        let staging = root.appendingPathComponent(".staging-\(draft.incident.id.uuidString)-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        var committed = false
-        defer { if !committed { try? FileManager.default.removeItem(at: staging) } }
-
-        let stagedDoc = staging.appendingPathComponent("document.txt")
-        let stagedZip = staging.appendingPathComponent("reproduction.zip")
-        let stagedMeta = staging.appendingPathComponent("job.json")
-
-        try PrivateFileWriter.writeAtomic(Data(documentText.utf8), to: stagedDoc)
-        try PrivateFileWriter.writeAtomic(candidateBytes, to: stagedZip)
-        let metaData = try JSONEncoder().encode(job)
-        guard metaData.count <= maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
-        try PrivateFileWriter.writeAtomic(metaData, to: stagedMeta)
-
-        // Verify round-trip readability in staging before making the directory live.
-        let verifiedMeta = try decodeMetadata(from: stagedMeta, expectedID: draft.incident.id)
-        let verifiedDoc = try BoundedFileReader.read(stagedDoc, maxBytes: FeedbackReproduction.inputLimit, rejectSymlink: true)
-        guard String(data: verifiedDoc, encoding: .utf8) == documentText else { throw FeedbackAttachmentError.invalid }
-        let verifiedZip = try BoundedFileReader.read(stagedZip, maxBytes: maxArchiveBytes, rejectSymlink: true)
-        guard verifiedZip.count == candidateSize, FeedbackAttachmentClient.digest(verifiedZip) == candidateSHA,
-              verifiedMeta.key == key else { throw FeedbackAttachmentError.invalid }
-
-        try FileManager.default.moveItem(at: staging, to: job.folder)
-        committed = true
         Self.postJobsDidChange()
-        return try load(draft.incident.id)
+        return prepared
     }
 
-    /// Removes confirmed-expired, revoked, or stale never-submitted staging folders without destroying live delete capabilities.
+    /// Removes confirmed-expired unlinked jobs, revoked jobs, or stale explicitly `.staged` folders
+    /// without destroying linked capabilities or uncertain reconciliation keys.
     static func pruneExpired(now: Date = Date()) {
-        guard FileManager.default.fileExists(atPath: root.path),
-              let children = try? FileManager.default.contentsOfDirectory(
-                at: root,
-                includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey, .isSymbolicLinkKey]
-              ) else { return }
         var removedAny = false
-        for child in children {
-            let name = child.lastPathComponent
-            if name.hasPrefix(".staging-") {
-                if let vals = try? child.resourceValues(forKeys: [.contentModificationDateKey]),
-                   let date = vals.contentModificationDate, date < now.addingTimeInterval(-3600) {
-                    try? FileManager.default.removeItem(at: child)
+        try? FeedbackAttachmentJournalLock.withLock(root: Self.root) {
+            guard FileManager.default.fileExists(atPath: root.path),
+                  let children = try? FileManager.default.contentsOfDirectory(
+                    at: root,
+                    includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey, .isSymbolicLinkKey]
+                  ) else { return }
+            for child in children {
+                let name = child.lastPathComponent
+                if name.hasPrefix(".staging-") {
+                    if let vals = try? child.resourceValues(forKeys: [.contentModificationDateKey]),
+                       let date = vals.contentModificationDate, date < now.addingTimeInterval(-3600) {
+                        try? FileManager.default.removeItem(at: child)
+                    }
+                    continue
                 }
-                continue
-            }
-            guard let id = UUID(uuidString: name),
-                  let job = try? loadMetadata(id) else { continue }
-            let shouldRemove: Bool
-            if job.effectiveUploadState == .revoked {
-                shouldRemove = true
-            } else if let receipt = job.receipt {
-                // Only prune after server expiry has clearly elapsed (1h grace buffer).
-                let expiry = Date(timeIntervalSince1970: TimeInterval(receipt.expires_at))
-                shouldRemove = expiry < now.addingTimeInterval(-3600)
-            } else if job.effectiveUploadState == .staged {
-                shouldRemove = job.created < now.addingTimeInterval(-7 * 86400)
-            } else {
-                // Keep `.uploading` / `.uncertain` jobs so reconciliation & deletion remain possible.
-                shouldRemove = false
-            }
-            if shouldRemove {
-                try? FileManager.default.removeItem(at: child)
-                removedAny = true
+                guard let id = UUID(uuidString: name),
+                      let job = try? loadMetadata(id) else { continue }
+                let shouldRemove: Bool
+                if job.effectiveUploadState == .revoked {
+                    shouldRemove = true
+                } else if job.linked {
+                    // Linked attachments (both public indefinite and private extended lifetimes) keep their
+                    // deletion credentials until confirmed revocation or authoritative reconciliation.
+                    shouldRemove = false
+                } else if let receipt = job.receipt {
+                    // Only prune unlinked receipts after server expiry has clearly elapsed (1h grace buffer).
+                    let expiry = Date(timeIntervalSince1970: TimeInterval(receipt.expires_at))
+                    shouldRemove = expiry < now.addingTimeInterval(-3600)
+                } else if job.effectiveUploadState == .staged {
+                    shouldRemove = job.created < now.addingTimeInterval(-7 * 86400)
+                } else {
+                    // Keep `.uploading` / `.uncertain` (including legacy receipt-less jobs) so deletion can reconcile.
+                    shouldRemove = false
+                }
+                if shouldRemove {
+                    try? FileManager.default.removeItem(at: child)
+                    removedAny = true
+                }
             }
         }
         if removedAny { postJobsDidChange() }
     }
 
-    /// Lightweight listing for startup restoration and the upload manager UI (never loads 20 MB document text).
+    /// Lightweight listing for startup restoration and the upload manager UI (retains zero document text).
     static func allMetadata() -> [Self] {
         let children = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
         return children
@@ -515,11 +995,17 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
 
     func draft() -> IncidentDraft {
         var resolvedDocument = document
-        if resolvedDocument.isEmpty,
-           FileManager.default.fileExists(atPath: documentFile.path),
-           let docData = try? BoundedFileReader.read(documentFile, maxBytes: FeedbackReproduction.inputLimit, rejectSymlink: true),
-           let text = String(data: docData, encoding: .utf8) {
-            resolvedDocument = text
+        if resolvedDocument.isEmpty {
+            if FileManager.default.fileExists(atPath: documentFile.path),
+               let docData = try? BoundedFileReader.read(documentFile, maxBytes: FeedbackReproduction.inputLimit, rejectSymlink: true),
+               let text = String(data: docData, encoding: .utf8) {
+                resolvedDocument = text
+            } else if let legacyDoc: String = autoreleasepool(invoking: {
+                guard let data = try? BoundedFileReader.read(metadataFile, maxBytes: 32 * 1024 * 1024, rejectSymlink: true) else { return nil }
+                return (try? JSONDecoder().decode(LegacyEmbeddedDocumentOnly.self, from: data))?.document
+            }) {
+                resolvedDocument = legacyDoc
+            }
         }
         let draft = IncidentDraft(incident)
         draft.restoreNotes(notes)
@@ -548,6 +1034,18 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         }
     }
 
+    fileprivate static func removeFolderIfKeyMatches(incident id: UUID, expectedKey: String) throws -> Bool {
+        let removed: Bool = try FeedbackAttachmentJournalLock.withLock(root: Self.root) {
+            guard let current = try loadMetadataIfPresent(id), current.key == expectedKey else {
+                return false
+            }
+            try FileManager.default.removeItem(at: current.folder)
+            return true
+        }
+        if removed { Self.postJobsDidChange() }
+        return removed
+    }
+
     fileprivate static func postJobsDidChange() {
         if Thread.isMainThread {
             NotificationCenter.default.post(name: jobsDidChange, object: nil)
@@ -559,8 +1057,8 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     }
 }
 
-/// Serializes upload, reconciliation, association, and revocation per incident UUID across windows
-/// so a closed window's in-flight POST can never race a reopened window's Delete or replacement.
+/// Serializes upload, reconciliation, association, opened-marking, and revocation per incident UUID
+/// across windows so a closed window's in-flight POST or form-open can never race Delete or revive a deleted job.
 actor FeedbackAttachmentCoordinator {
     static let shared = FeedbackAttachmentCoordinator()
 
@@ -592,13 +1090,15 @@ actor FeedbackAttachmentCoordinator {
         expectedKey: String,
         expectedSHA256: String,
         sharePublic: Bool,
-        client: FeedbackAttachmentClient
+        client: FeedbackAttachmentClient,
+        now: () -> Date = Date.init
     ) async throws -> FeedbackAttachmentReceipt {
         await acquire(incident)
         defer { release(incident) }
 
         try Task.checkCancellation()
-        var job = try FeedbackAttachmentJob.load(incident)
+        // Read capability metadata ONLY (decoupled from document.txt so corrupt document text never breaks upload/receipt persistence).
+        let job = try FeedbackAttachmentJob.loadMetadata(incident)
         guard job.key == expectedKey,
               (job.sharePublic ?? false) == sharePublic,
               job.effectiveUploadState != .revoked else {
@@ -609,67 +1109,147 @@ actor FeedbackAttachmentCoordinator {
             throw FeedbackAttachmentError.tampered
         }
         if job.receipt == nil {
-            job.uploadState = .uploading
-            job.revision = job.effectiveRevision + 1
-            try job.save(writeDocument: false)
+            let marked = try FeedbackAttachmentJob.updateMetadataCAS(
+                incident: incident,
+                expectedKey: expectedKey,
+                expectedRevision: job.effectiveRevision
+            ) { current in
+                current.uploadState = .uploading
+                current.lastAttemptAt = now()
+                current.uncertainDeletionRequestedAt = nil
+                return true
+            }
+            guard marked != nil else { throw FeedbackAttachmentError.busy }
         }
 
         do {
             let receipt = try await client.upload(bytes, incident: job.incident.id, key: job.key, sharePublic: sharePublic)
-            // Always persist a confirmed server receipt (preserving delete_token) if this key is still current.
-            if var current = try? FeedbackAttachmentJob.load(incident),
-               current.key == expectedKey,
-               current.effectiveUploadState != .revoked {
+            // Durably persist the confirmed receipt via metadata-only CAS (never depends on document.txt).
+            let saved = try FeedbackAttachmentJob.updateMetadataCAS(
+                incident: incident,
+                expectedKey: expectedKey
+            ) { current in
                 current.receipt = receipt
                 current.uploadState = .uploaded
-                current.revision = current.effectiveRevision + 1
-                try current.save(writeDocument: false)
+                current.uncertainDeletionRequestedAt = nil
+                return true
+            }
+            guard saved != nil else {
+                // Job disappeared or changed unexpectedly; surface persistence failure rather than claiming receipt is saved.
+                throw FeedbackAttachmentError.persistenceFailed
             }
             return receipt
         } catch {
             // Preserve the capability key durably under `.uncertain` so retry/revoke always reconciles with the server.
-            if var current = try? FeedbackAttachmentJob.load(incident),
-               current.key == expectedKey,
-               current.receipt == nil,
-               current.effectiveUploadState != .revoked {
+            _ = try? FeedbackAttachmentJob.updateMetadataCAS(
+                incident: incident,
+                expectedKey: expectedKey
+            ) { current in
+                guard current.receipt == nil else { return false }
                 current.uploadState = .uncertain
-                current.revision = current.effectiveRevision + 1
-                try? current.save(writeDocument: false)
+                current.lastAttemptAt = now()
+                return true
             }
             throw error
         }
     }
 
-    func revoke(incident: UUID, client: FeedbackAttachmentClient) async throws {
+    @discardableResult
+    func revoke(
+        incident: UUID,
+        client: FeedbackAttachmentClient,
+        now: () -> Date = Date.init
+    ) async throws -> FeedbackAttachmentRevokeOutcome {
         await acquire(incident)
         defer { release(incident) }
 
-        guard var job = try FeedbackAttachmentJob.loadIfPresent(incident) else { return }
+        // Read capability metadata ONLY so corrupt/unreadable document.txt NEVER blocks deletion!
+        guard let job = try FeedbackAttachmentJob.loadMetadataIfPresent(incident) else {
+            return .notFound
+        }
+        let key = job.key
         if job.effectiveUploadState == .staged && job.receipt == nil {
-            try FileManager.default.removeItem(at: job.folder)
-            FeedbackAttachmentJob.postJobsDidChange()
-            return
+            _ = try FeedbackAttachmentJob.removeFolderIfKeyMatches(incident: incident, expectedKey: key)
+            return .localDiscarded
         }
 
         let receipt: FeedbackAttachmentReceipt?
         if let saved = job.receipt {
             receipt = saved
         } else if let bytes = try? job.readVerifiedZIP() {
-            receipt = try await client.lookup(bytes, key: job.key)
+            receipt = try await client.lookup(bytes, key: key)
         } else if let size = job.zipSize, let sha = job.zipSHA256 {
-            receipt = try await client.lookup(size: size, sha256: sha, key: job.key)
+            receipt = try await client.lookup(size: size, sha256: sha, key: key)
         } else {
             throw FeedbackAttachmentError.tampered
         }
 
         if let receipt {
             try await client.delete(receipt)
+            _ = try? FeedbackAttachmentJob.updateMetadataCAS(
+                incident: incident,
+                expectedKey: key,
+                allowRevoked: true,
+                migrateLegacyDocument: false
+            ) { current in
+                current.uploadState = .revoked
+                return true
+            }
+            _ = try FeedbackAttachmentJob.removeFolderIfKeyMatches(incident: incident, expectedKey: key)
+            return .serverRevoked
         }
-        job.uploadState = .revoked
-        job.revision = job.effectiveRevision + 1
-        try? job.save(writeDocument: false)
-        try FileManager.default.removeItem(at: job.folder)
-        FeedbackAttachmentJob.postJobsDidChange()
+
+        // Lookup returned 404 for an `.uncertain` / `.uploading` job.
+        // Do NOT finalize deletion on a single miss while a previously transmitted POST may still commit!
+        let currentNow = now()
+        let referenceTime = job.lastAttemptAt ?? job.created
+        let requestedAt = job.uncertainDeletionRequestedAt
+        let withinCommitWindow = currentNow.timeIntervalSince(referenceTime) < FeedbackAttachmentJob.uncertainCommitGraceSeconds
+        let firstLookupMiss = (requestedAt == nil)
+        if firstLookupMiss || withinCommitWindow {
+            _ = try? FeedbackAttachmentJob.updateMetadataCAS(
+                incident: incident,
+                expectedKey: key,
+                migrateLegacyDocument: false
+            ) { current in
+                current.uploadState = .uncertain
+                if current.uncertainDeletionRequestedAt == nil {
+                    current.uncertainDeletionRequestedAt = currentNow
+                }
+                return true
+            }
+            return .pendingConfirmation
+        }
+
+        // Confirmed absent on server after the full resource-timeout grace window has elapsed.
+        _ = try? FeedbackAttachmentJob.updateMetadataCAS(
+            incident: incident,
+            expectedKey: key,
+            allowRevoked: true,
+            migrateLegacyDocument: false
+        ) { current in
+            current.uploadState = .revoked
+            return true
+        }
+        _ = try FeedbackAttachmentJob.removeFolderIfKeyMatches(incident: incident, expectedKey: key)
+        return .serverRevoked
+    }
+
+    func markOpened(incident: UUID, expectedKey: String? = nil) async {
+        await acquire(incident)
+        defer { release(incident) }
+
+        guard let job = try? FeedbackAttachmentJob.loadMetadataIfPresent(incident) else { return }
+        if let expectedKey, job.key != expectedKey { return }
+        guard !job.opened else { return }
+        _ = try? FeedbackAttachmentJob.updateMetadataCAS(
+            incident: incident,
+            expectedKey: job.key,
+            expectedRevision: job.effectiveRevision
+        ) { current in
+            current.opened = true
+            return true
+        }
     }
 
     func associate(incident: UUID, issue: Int, client: FeedbackAttachmentClient = FeedbackAttachmentClient()) async {
@@ -684,13 +1264,15 @@ actor FeedbackAttachmentCoordinator {
         let expectedRevision = job.effectiveRevision
         do {
             try await client.associate(receipt, issue: issue)
-            guard var current = try? FeedbackAttachmentJob.loadMetadata(incident),
-                  current.key == expectedKey,
-                  current.effectiveRevision == expectedRevision,
-                  current.effectiveUploadState == .uploaded else { return }
-            current.linked = true
-            current.revision = current.effectiveRevision + 1
-            try current.save(writeDocument: false)
+            _ = try? FeedbackAttachmentJob.updateMetadataCAS(
+                incident: incident,
+                expectedKey: expectedKey,
+                expectedRevision: expectedRevision
+            ) { current in
+                guard current.effectiveUploadState == .uploaded else { return false }
+                current.linked = true
+                return true
+            }
         } catch {
             // Retain capability; the next public Issue synchronization retries.
         }

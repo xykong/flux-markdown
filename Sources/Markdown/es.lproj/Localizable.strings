@@ -418,3 +418,17 @@
 "System notifications are disabled. Enable them in System Settings to receive reply alerts." = "Las notificaciones del sistema están desactivadas. Actívelas en Ajustes del Sistema para recibir avisos de respuesta.";
 "Discard Draft" = "Descartar borrador";
 "Preparing ZIP…" = "Preparando ZIP…";
+
+"Referenced files changed since review. Review the updated attachment before continuing." = "Los archivos referenciados cambiaron desde la revisión. Revisa el archivo adjunto actualizado antes de continuar.";
+"Local attachment draft discarded." = "Borrador de adjunto local descartado.";
+"Deletion pending confirmation. Keep this entry and retry Delete shortly." = "Eliminación pendiente de confirmación. Conserva esta entrada y vuelve a intentar eliminar en unos momentos.";
+"Feedback Attachments" = "Adjuntos de comentarios";
+"Staged locally (not uploaded)" = "Preparado localmente (no subido)";
+"Uploading attachment…" = "Subiendo adjunto…";
+"Upload unconfirmed" = "Subida sin confirmar";
+"Deletion pending confirmation" = "Eliminación pendiente de confirmación";
+"Uploaded (private)" = "Subido (privado)";
+"Uploaded (public link)" = "Subido (enlace público)";
+"Could not clear settings history on disk. Try again or check disk permissions." = "No se pudo borrar el historial de ajustes en el disco. Inténtalo de nuevo o comprueba los permisos del disco.";
+"Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions." = "No se pudo guardar tu preferencia. Mantén abierto FluxMarkdown e inténtalo de nuevo, o comprueba el espacio y los permisos del disco.";
+"Could not copy the link. Select it below to copy manually." = "No se pudo copiar el enlace. Selecciónalo abajo para copiarlo manualmente.";

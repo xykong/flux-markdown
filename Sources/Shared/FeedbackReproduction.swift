@@ -107,17 +107,229 @@ enum FeedbackReproduction {
     }
 
     /// Includes explicit inline, HTML and reference-definition image destinations.
-    /// Conservative parser: unsupported forms remain listed in the document, never guessed by directory scanning.
-    static func references(_ source: String) -> [String] {
-        let patterns = [#"!\[[^\]\r\n]*\]\(\s*<?([^\s<>\)]+)>?(?:\s+[^\)]*)?\)"#,
-                        #"(?mi)^\s{0,3}\[[^\]\r\n]+\]:\s*<?([^\s<>]+)>?"#,
-                        #"(?i)<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']"#]
+    /// Strict O(N) forward-only parser: never rescans suffixes on unmatched openers and supports cancellation.
+    static func references(_ source: String, shouldCancel: (() -> Bool)? = nil) -> [String] {
+        let units = Array(source.utf16)
+        let count = units.count
         var found = Set<String>()
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-            for match in regex.matches(in: source, range: NSRange(source.startIndex..., in: source)) {
-                if let range = Range(match.range(at: 1), in: source) { found.insert(String(source[range])) }
+        var i = 0
+        var atLineStart = true
+        var leadingSpaces = 0
+        var steps = 0
+        var nextGTCached = -1
+        var noGTToEnd = false
+
+        @inline(__always) func isWS(_ u: UInt16) -> Bool { u == 0x20 || u == 0x09 }
+        @inline(__always) func isNewline(_ u: UInt16) -> Bool { u == 0x0A || u == 0x0D }
+        @inline(__always) func isAnyWS(_ u: UInt16) -> Bool { isWS(u) || isNewline(u) || u == 0x0C }
+        @inline(__always) func slice(_ a: Int, _ b: Int) -> String {
+            String(decoding: units[a..<b], as: UTF16.self)
+        }
+
+        while i < count {
+            steps += 1
+            if (steps & 4095) == 0, shouldCancel?() == true { return [] }
+            let u = units[i]
+
+            if isNewline(u) {
+                atLineStart = true
+                leadingSpaces = 0
+                i += 1
+                continue
             }
+
+            // 1. Reference definition at start of line (0-3 leading spaces): `[label]: <dest>` or `[label]: dest`
+            if atLineStart {
+                if u == 0x20 && leadingSpaces < 3 {
+                    leadingSpaces += 1
+                    i += 1
+                    continue
+                }
+                atLineStart = false
+                if u == 0x5B { // '['
+                    var j = i + 1
+                    while j < count && !isNewline(units[j]) && units[j] != 0x5D && units[j] != 0x5B {
+                        j += 1
+                    }
+                    if j > i + 1, j + 1 < count, units[j] == 0x5D, units[j + 1] == 0x3A { // "]:"
+                        var k = j + 2
+                        while k < count && isWS(units[k]) { k += 1 }
+                        if k < count && !isNewline(units[k]) {
+                            let destStart: Int
+                            let destEnd: Int
+                            if units[k] == 0x3C { // '<'
+                                destStart = k + 1
+                                var m = destStart
+                                while m < count && !isAnyWS(units[m]) && units[m] != 0x3E && units[m] != 0x3C {
+                                    m += 1
+                                }
+                                destEnd = m
+                                i = (m < count && units[m] == 0x3E) ? m + 1 : m
+                            } else {
+                                destStart = k
+                                var m = destStart
+                                while m < count && !isAnyWS(units[m]) && units[m] != 0x3C && units[m] != 0x3E {
+                                    m += 1
+                                }
+                                destEnd = m
+                                i = m
+                            }
+                            if destEnd > destStart {
+                                found.insert(slice(destStart, destEnd))
+                            }
+                            continue
+                        }
+                    }
+                    // Advance monotonically past the failed '[' without revisiting inner bytes.
+                    i += 1
+                    continue
+                }
+            }
+
+            // 2. Inline Markdown image: `![alt](dest ...)` (strictly single-line alt, bounded monotonic advance)
+            if u == 0x21, i + 1 < count, units[i + 1] == 0x5B { // "!["
+                var j = i + 2
+                while j < count && !isNewline(units[j]) && units[j] != 0x5D {
+                    // Restart monotonically if another `![` appears before `]`
+                    if units[j] == 0x21 && j + 1 < count && units[j + 1] == 0x5B {
+                        break
+                    }
+                    j += 1
+                }
+                if j < count && units[j] == 0x5D && j + 1 < count && units[j + 1] == 0x28 { // "]("
+                    var k = j + 2
+                    while k < count && isAnyWS(units[k]) { k += 1 }
+                    if k < count {
+                        let destStart: Int
+                        let destEnd: Int
+                        var m: Int
+                        if units[k] == 0x3C { // '<'
+                            destStart = k + 1
+                            m = destStart
+                            while m < count && !isAnyWS(units[m]) && units[m] != 0x3E && units[m] != 0x3C && units[m] != 0x29 {
+                                m += 1
+                            }
+                            destEnd = m
+                            if m < count && units[m] == 0x3E { m += 1 }
+                        } else {
+                            destStart = k
+                            m = destStart
+                            while m < count && !isAnyWS(units[m]) && units[m] != 0x3C && units[m] != 0x3E && units[m] != 0x29 {
+                                m += 1
+                            }
+                            destEnd = m
+                        }
+                        // Scan forward for closing ')' on this tag (bounded to 1024 units past destEnd).
+                        let closeLimit = min(count, m + 1024)
+                        var closeIdx = m
+                        while closeIdx < closeLimit && units[closeIdx] != 0x29 && !isNewline(units[closeIdx]) {
+                            closeIdx += 1
+                        }
+                        if destEnd > destStart && closeIdx < closeLimit && units[closeIdx] == 0x29 {
+                            found.insert(slice(destStart, destEnd))
+                            i = closeIdx + 1
+                            continue
+                        }
+                        i = max(i + 2, m)
+                        continue
+                    }
+                }
+                // Advance monotonically to j so unmatched `![` openers never rescan the same line suffix.
+                i = max(i + 2, j)
+                continue
+            }
+
+            // 3. HTML `<img ... src="..." >` (monotonic tag scan with cached nextGT so unterminated tags never swallow subsequent Markdown or rescan suffixes)
+            if u == 0x3C, i + 4 < count { // '<'
+                let c1 = units[i + 1] | 0x20
+                let c2 = units[i + 2] | 0x20
+                let c3 = units[i + 3] | 0x20
+                let c4 = units[i + 4]
+                if c1 == 0x69 && c2 == 0x6D && c3 == 0x67 && (isAnyWS(c4) || c4 == 0x2F) { // "<img"
+                    if nextGTCached < i + 4 && !noGTToEnd {
+                        var scan = i + 4
+                        var foundGT = -1
+                        while scan < count {
+                            steps += 1
+                            if (steps & 4095) == 0, shouldCancel?() == true { return [] }
+                            if units[scan] == 0x3E { foundGT = scan; break }
+                            scan += 1
+                        }
+                        if foundGT >= 0 {
+                            nextGTCached = foundGT
+                        } else {
+                            noGTToEnd = true
+                        }
+                    }
+                    if noGTToEnd || nextGTCached - i >= 32768 {
+                        // Unterminated `<img` with no closing `>` within tag cap: skip opener in O(1) without swallowing later Markdown.
+                        i += 4
+                        continue
+                    }
+                    var j = i + 4
+                    let tagLimit = min(count, i + 32768)
+                    var restartedAt: Int? = nil
+                    var closed = false
+                    while j < tagLimit {
+                        steps += 1
+                        if (steps & 4095) == 0, shouldCancel?() == true { return [] }
+                        let ch = units[j]
+                        if ch == 0x3E { // '>'
+                            j += 1
+                            closed = true
+                            break
+                        }
+                        if ch == 0x3C { // unquoted '<' starts a new tag; restart here without rescanning
+                            restartedAt = j
+                            break
+                        }
+                        if isAnyWS(ch) || ch == 0x2F {
+                            j += 1
+                            continue
+                        }
+                        // Read attribute name
+                        let nameStart = j
+                        while j < tagLimit && !isAnyWS(units[j]) && units[j] != 0x3D && units[j] != 0x3E && units[j] != 0x3C && units[j] != 0x2F {
+                            j += 1
+                        }
+                        let nameEnd = j
+                        let isSrc = (nameEnd - nameStart == 3)
+                            && ((units[nameStart] | 0x20) == 0x73)
+                            && ((units[nameStart + 1] | 0x20) == 0x72)
+                            && ((units[nameStart + 2] | 0x20) == 0x63)
+                        while j < tagLimit && isAnyWS(units[j]) { j += 1 }
+                        if j < tagLimit && units[j] == 0x3D { // '='
+                            j += 1
+                            while j < tagLimit && isAnyWS(units[j]) { j += 1 }
+                            if j < tagLimit && (units[j] == 0x22 || units[j] == 0x27) {
+                                let quote = units[j]
+                                j += 1
+                                let valStart = j
+                                while j < tagLimit && units[j] != quote { j += 1 }
+                                let valEnd = j
+                                if j < tagLimit && units[j] == quote {
+                                    if isSrc && valEnd > valStart {
+                                        found.insert(slice(valStart, valEnd))
+                                    }
+                                    j += 1
+                                }
+                            } else {
+                                let valStart = j
+                                while j < tagLimit && !isAnyWS(units[j]) && units[j] != 0x3E && units[j] != 0x3C {
+                                    j += 1
+                                }
+                                if isSrc && j > valStart {
+                                    found.insert(slice(valStart, j))
+                                }
+                            }
+                        }
+                    }
+                    i = restartedAt ?? (closed ? j : i + 4)
+                    continue
+                }
+            }
+
+            i += 1
         }
         return found.sorted()
     }
@@ -146,8 +358,10 @@ enum FeedbackReproduction {
         incident: UUID,
         originalURL: URL? = nil,
         resources: [URL] = [],
-        provenance: String = "selected-at-report-time"
+        provenance: String = "selected-at-report-time",
+        shouldCancel: (() -> Bool)? = nil
     ) throws -> Package {
+        if shouldCancel?() == true { throw CancellationError() }
         guard ["sample", "document"].contains(mode), resources.count <= 96 else { throw CocoaError(.fileReadTooLarge) }
         var entries = [
             Entry(name: mode == "document" ? "document.md" : "sample.md", data: Data(source.utf8)),
@@ -155,13 +369,15 @@ enum FeedbackReproduction {
         ]
         var total = entries.reduce(0) { $0 + $1.data.count }
         guard total <= inputLimit else { throw CocoaError(.fileReadTooLarge) }
-        let refs = references(source)
+        let refs = references(source, shouldCancel: shouldCancel)
+        if shouldCancel?() == true { throw CancellationError() }
         let rawBase = originalURL?.deletingLastPathComponent().standardizedFileURL
         let canonicalBase = rawBase?.resolvingSymlinksInPath().standardizedFileURL
         var included = Set<String>()
         var includedNormalized = Set<String>(reservedRootNamesLowercased)
 
         for url in resources {
+            if shouldCancel?() == true { throw CancellationError() }
             guard let rawBase, let canonicalBase, url.isFileURL else {
                 throw CocoaError(.fileReadNoPermission)
             }
@@ -185,7 +401,8 @@ enum FeedbackReproduction {
             let secureRead = try BoundedFileReader.readSecure(
                 relativeTo: canonicalBase,
                 relativeComponents: components,
-                maxBytes: inputLimit - total
+                maxBytes: inputLimit - total,
+                shouldCancel: shouldCancel
             )
             total += secureRead.data.count
             entries.append(Entry(name: name, data: secureRead.data))
@@ -220,10 +437,14 @@ struct FeedbackMaterialContext {
     var mode: String = "document"
 
     private static func withReferenceContext(_ fragment: String, document: String) -> String {
-        guard let refs = try? NSRegularExpression(pattern: #"\\(?:eqref|ref)\{([^{}]+)\}"#),
-              let formulas = try? NSRegularExpression(pattern: #"(?s)\$\$.*?\$\$|\\\[.*?\\\]|\\\(.*?\\\)|\$[^$\n]+\$|(?m)^```(?:math|latex|tex)[^\n]*\n.*?^```"#) else { return fragment }
+        guard fragment.contains("\\ref{") || fragment.contains("\\eqref{"),
+              let refs = try? NSRegularExpression(pattern: #"\\(?:eqref|ref)\{([^{}]+)\}"#) else { return fragment }
         let matches = refs.matches(in: fragment, range: NSRange(fragment.startIndex..., in: fragment))
         let labels = Set(matches.compactMap { Range($0.range(at: 1), in: fragment).map { String(fragment[$0]) } })
+        guard !labels.isEmpty,
+              let formulas = try? NSRegularExpression(pattern: #"(?s)\$\$.*?\$\$|\\\[.*?\\\]|\\\(.*?\\\)|\$[^$\n]+\$|(?m)^```(?:math|latex|tex)[^\n]*\n.*?^```"#) else {
+            return fragment
+        }
         var result = fragment
         for match in formulas.matches(in: document, range: NSRange(document.startIndex..., in: document)) {
             guard let range = Range(match.range, in: document) else { continue }
@@ -232,6 +453,38 @@ struct FeedbackMaterialContext {
             if result.utf8.count + formula.utf8.count + 2 <= 6000 { result += "\n\n" + formula }
         }
         return result
+    }
+
+    /// Slices 1-based inclusive line range `[first...last]` in a single pass without splitting the entire document.
+    private static func sliceLines(in document: String, first: Int, last: Int) -> String? {
+        guard first >= 1, last >= first else { return nil }
+        let utf8 = document.utf8
+        var currentLine = 1
+        var rangeStart: String.Index? = (first == 1) ? document.startIndex : nil
+        var rangeEnd: String.Index? = nil
+        var idx = utf8.startIndex
+        while idx < utf8.endIndex {
+            if utf8[idx] == 0x0A { // '\n'
+                if currentLine == last {
+                    rangeEnd = idx
+                    break
+                }
+                currentLine += 1
+                let nextIdx = utf8.index(after: idx)
+                if currentLine == first {
+                    rangeStart = nextIdx
+                }
+                idx = nextIdx
+            } else {
+                idx = utf8.index(after: idx)
+            }
+        }
+        guard let start = rangeStart else { return nil }
+        if rangeEnd == nil {
+            guard currentLine == last else { return nil }
+            rangeEnd = document.endIndex
+        }
+        return String(document[start..<rangeEnd!])
     }
 
     static func captured(
@@ -246,14 +499,10 @@ struct FeedbackMaterialContext {
         if let first, let last, last >= first, last - first < 100 {
             let localFirst = first - safeOffset
             let localLast = last - safeOffset
-            if localFirst > 0, localLast >= localFirst, localLast <= 1_000_000 {
-                let lines = document.components(separatedBy: "\n")
-                if localLast <= lines.count {
-                    let value = lines[(localFirst - 1)..<localLast].joined(separator: "\n")
-                    if value.utf8.count <= 6000 {
-                        sample = FeedbackMaterialContext.withReferenceContext(value, document: document)
-                    }
-                }
+            if localFirst > 0, localLast >= localFirst, localLast <= 1_000_000,
+               let value = sliceLines(in: document, first: localFirst, last: localLast),
+               value.utf8.count <= 6000 {
+                sample = FeedbackMaterialContext.withReferenceContext(value, document: document)
             }
         }
         return Self(

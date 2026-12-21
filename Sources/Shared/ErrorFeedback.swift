@@ -5,6 +5,9 @@ final class IncidentDraft {
     var incident: ErrorIncident
     var includeDiagnostics = true
     var notes = ""
+    var customDiagnostics: String? = nil
+    var materialRevision: UInt64 = 0
+    var explicitMaterialSelection = false
     private var didPrepareDefaultContent = false
     var materialContext: FeedbackMaterialContext?
     var includeDocument = true
@@ -17,9 +20,11 @@ final class IncidentDraft {
     var attachmentZipSHA256: String?
     var restoredUpload = false
     var documentName: String { materialContext?.displayName ?? materialContext?.originalURL?.lastPathComponent ?? "document.md" }
+    var diagnosticsText: String { customDiagnostics ?? incident.report }
     func prepareDefaultContent() {
         guard !didPrepareDefaultContent else { return }; didPrepareDefaultContent = true
         guard notes.isEmpty else { return }
+        guard incident.kind != .general else { return }
         notes = ErrorFeedback.text("Observed problem:") + " " + ErrorFeedback.text(incident.kind.title)
             + "\n" + ErrorFeedback.text("Source:") + " " + incident.source.rawValue
             + "\n" + ErrorFeedback.text("Operation:") + " " + incident.kind.rawValue
@@ -36,23 +41,35 @@ final class IncidentDraft {
         for child in try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) where UUID(uuidString: child.lastPathComponent) != nil {
             if let date = try child.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, date < Date().addingTimeInterval(-86400) { try FileManager.default.removeItem(at: child) }
         }
-        let folder = root.appendingPathComponent(incident.id.uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let incidentFolder = root.appendingPathComponent(incident.id.uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: incidentFolder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: incidentFolder.path)
+        // Give each preparation its own immutable private directory so concurrent/reopened preparations never overwrite a reviewed ZIP.
+        let prepFolder = incidentFolder.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: prepFolder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let mode = materialContext?.mode ?? "document"
         let package = try FeedbackReproduction.prepare(source: document, mode: mode, diagnostics: includeDiagnostics ? report : "", incident: incident.id, originalURL: materialContext?.originalURL, resources: attachmentResources, provenance: materialContext?.provenance ?? "unknown")
-        let url = folder.appendingPathComponent("FluxMarkdown-reproduction.zip")
+        let url = prepFolder.appendingPathComponent("FluxMarkdown-reproduction.zip")
         try package.writeZIP(to: url)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         let zipBytes = try BoundedFileReader.read(url, maxBytes: FeedbackAttachmentJob.maxArchiveBytes, rejectSymlink: true)
         attachmentURL = url
         attachmentZipSHA256 = FeedbackAttachmentClient.digest(zipBytes)
-        attachmentFingerprint = FeedbackAttachmentClient.digest(package.entries.reduce(into: Data()) { data, entry in
-            data.append(Data(entry.name.utf8)); data.append(0); data.append(Data(FeedbackAttachmentClient.digest(entry.data).utf8))
-        })
+        attachmentFingerprint = Self.packageFingerprint(package)
         return url
     }
+    static func packageFingerprint(_ package: FeedbackReproduction.Package) -> String {
+        FeedbackAttachmentClient.digest(package.entries.reduce(into: Data()) { data, entry in
+            data.append(Data(entry.name.utf8)); data.append(0); data.append(Data(FeedbackAttachmentClient.digest(entry.data).utf8))
+        })
+    }
     init(_ incident: ErrorIncident) { self.incident = incident }
-    var report: String { "Operation: \(incident.kind.rawValue)\nObserved result: \(incident.kind.title)\n" + notes + (includeDiagnostics ? "\n\n" + incident.report : "") }
+    var report: String {
+        if incident.kind == .general {
+            return "Incident: \(incident.id.uuidString)\n" + notes + (includeDiagnostics ? "\n\n" + diagnosticsText : "")
+        }
+        return "Operation: \(incident.kind.rawValue)\nObserved result: \(incident.kind.title)\n" + notes + (includeDiagnostics ? "\n\n" + diagnosticsText : "")
+    }
 }
 
 /// App-owned errors share collection, recovery controls and a single feedback route.
@@ -71,22 +88,46 @@ enum ErrorFeedback {
     private static var windows: [UUID: IncidentReportWindow] = [:]
     private static var drafts: [UUID: IncidentDraft] = [:]
     private static var draftOrder: [UUID] = []
-    private static func remember(_ incoming: IncidentDraft) -> IncidentDraft {
+    private static func remember(_ incoming: IncidentDraft) -> (draft: IncidentDraft, materialChanged: Bool) {
         if let existing = drafts[incoming.incident.id] {
             if existing !== incoming {
+                if incoming.explicitMaterialSelection || incoming.materialRevision > existing.materialRevision {
+                    // Explicit new material revision replaces any older selection and invalidates prior consent & packages.
+                    existing.materialContext = incoming.materialContext
+                    existing.attachmentResources = incoming.attachmentResources
+                    existing.includeDiagnostics = incoming.includeDiagnostics
+                    existing.includeDocument = incoming.includeDocument
+                    existing.notes = incoming.notes
+                    existing.customDiagnostics = incoming.customDiagnostics
+                    existing.materialRevision = max(existing.materialRevision &+ 1, incoming.materialRevision)
+                    existing.explicitMaterialSelection = true
+                    existing.shareAttachment = false
+                    existing.restoredUpload = false
+                    existing.attachmentURL = nil
+                    existing.attachmentFingerprint = nil
+                    existing.attachmentZipSHA256 = nil
+                    existing.uploadedAttachment = nil
+                    existing.uploadedAttachmentReference = nil
+                    return (existing, true)
+                }
                 existing.includeDiagnostics = existing.includeDiagnostics && incoming.includeDiagnostics
                 existing.includeDocument = existing.includeDocument && incoming.includeDocument
                 if existing.notes.isEmpty { existing.notes = incoming.notes }
-                if existing.materialContext == nil { existing.materialContext = incoming.materialContext }
+                if existing.customDiagnostics == nil { existing.customDiagnostics = incoming.customDiagnostics }
+                if existing.materialContext == nil && incoming.materialContext != nil {
+                    existing.materialContext = incoming.materialContext
+                    existing.attachmentResources = incoming.attachmentResources
+                    return (existing, true)
+                }
             }
-            return existing
+            return (existing, false)
         }
         drafts[incoming.incident.id] = incoming; draftOrder.append(incoming.incident.id)
         while draftOrder.count > 100 {
             let oldest = draftOrder.removeFirst()
             if windows[oldest] == nil { drafts.removeValue(forKey: oldest) }
         }
-        return incoming
+        return (incoming, false)
     }
     static func restorePendingUploads() {
         IncidentDocumentTransfer.sweepExpired()
@@ -146,7 +187,7 @@ enum ErrorFeedback {
             }
             return
         }
-        let draft = remember(requestDraft)
+        let (draft, _) = remember(requestDraft)
         guard pending.count < 100 else { failure?(draft); return }
         guard pending.insert(draft.incident.id).inserted else { return }
         if collectSupplement, draft.includeDiagnostics, draft.incident.quickLookCheck == nil,
@@ -194,17 +235,17 @@ enum ErrorFeedback {
             reportPrepared?(draft.incident)
             let attachedPublic = draft.includeDocument && draft.shareAttachment ? draft.uploadedAttachment : nil
             let attachedPrivate = draft.includeDocument && !draft.shareAttachment ? draft.uploadedAttachmentReference : nil
-            let opened = openURL(draft.incident.feedbackURL(includeDiagnostics: draft.includeDiagnostics, notes: draft.notes, attachment: attachedPublic, attachmentReference: attachedPrivate))
+            let opened = openURL(draft.incident.feedbackURL(includeDiagnostics: draft.includeDiagnostics, notes: draft.notes, attachment: attachedPublic, attachmentReference: attachedPrivate, customDiagnostics: draft.customDiagnostics))
             // Keep the same draft reachable even if the browser later fails to load/sign in.
             if !opened { if let failure { failure(draft) } else { showDraft(draft, failed: true) } }
             else {
                 windows[draft.incident.id]?.updateStatus(failed: false)
-                // Only mark a persisted job as opened when the form actually carried its uploaded attachment.
-                if (attachedPublic != nil || attachedPrivate != nil),
-                   var job = try? FeedbackAttachmentJob.loadMetadata(draft.incident.id) {
-                    job.opened = true
-                    job.revision = job.effectiveRevision + 1
-                    try? job.save(writeDocument: false)
+                // Coordinate `opened` persistence through FeedbackAttachmentCoordinator so it can never revive a deleted job.
+                if attachedPublic != nil || attachedPrivate != nil {
+                    let incidentID = draft.incident.id
+                    Task {
+                        await FeedbackAttachmentCoordinator.shared.markOpened(incident: incidentID)
+                    }
                 }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { pending.remove(draft.incident.id) }
@@ -223,10 +264,13 @@ enum ErrorFeedback {
             report(draft, review: review)
         }
         if items[0].name == "handoff" {
-            // Authenticated single-use broker handoff (written by auditToken-verified SearchLauncher).
+            // Single-use private handoff file. Because the receiving app cannot independently
+            // authenticate the local file writer without a live broker exchange, assign a fresh
+            // incident identity (never merging into an existing local draft) and always require review.
             guard let token = UUID(uuidString: value),
                   let request = try? IncidentFeedbackHandoff.consume(token: token, in: handoffDirectory) else { return true }
-            let draft = IncidentDraft(request.incident)
+            let freshIncident = request.incident.withFreshIdentity()
+            let draft = IncidentDraft(freshIncident)
             draft.includeDiagnostics = request.includeDiagnostics
             draft.notes = request.notes
             draft.includeDocument = request.includeDocument ?? true
@@ -249,7 +293,7 @@ enum ErrorFeedback {
                 return true
             }
             if request.followUp == true { showFollowUp?(); return true }
-            dispatchReport(draft, request.review)
+            dispatchReport(draft, true)
             return true
         }
         // Unauthenticated external URL: assign fresh identity, ignore caller transferToken, never merge
@@ -321,11 +365,11 @@ enum ErrorFeedback {
     }
 
     static func showDraft(_ incoming: IncidentDraft, failed: Bool = false, bringForward: Bool = true) {
-        let draft = remember(incoming)
+        let (draft, materialChanged) = remember(incoming)
         draft.prepareDefaultContent()
         if let existing = windows[draft.incident.id] {
-            existing.updateStatus(failed: failed)
-            if bringForward { existing.showWindow(nil); existing.window?.makeKeyAndOrderFront(nil) }
+            existing.refreshFromDraft(invalidateConsent: materialChanged, failed: failed)
+            if bringForward { existing.showWindow(nil); NSApp.activate(ignoringOtherApps: true); existing.window?.makeKeyAndOrderFront(nil) }
             return
         }
         let controller = IncidentReportWindow(draft: draft)

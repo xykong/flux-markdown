@@ -248,3 +248,19 @@
 "Report copied." = "报告已复制。";
 "Could not copy the report. Select the text or save it instead." = "无法复制报告。请手动选择下方文本或改为保存。";
 "Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing." = "待上传的附件与已审阅文件不一致。请先删除旧附件或重新准备后再继续。";
+
+"Report an Issue" = "报告问题";
+"Review your report before continuing. The summary will be sent to GitHub; submitted issues are public." = "继续前请检查报告。摘要将发送到 GitHub；提交的问题会公开显示。";
+"Referenced files changed since review. Review the updated attachment before continuing." = "引用的文件在预览后发生了变化。请重新检查更新后的附件后再继续。";
+"Local attachment draft discarded." = "已放弃本地附件草稿。";
+"Deletion pending confirmation. Keep this entry and retry Delete shortly." = "删除待确认。请保留此条目并在稍后重试删除。";
+"Feedback Attachments" = "反馈附件";
+"Staged locally (not uploaded)" = "已在本地暂存（未上传）";
+"Uploading attachment…" = "正在上传附件…";
+"Upload unconfirmed" = "上传尚未确认";
+"Deletion pending confirmation" = "删除待确认";
+"Uploaded (private)" = "已上传（仅维护者可见）";
+"Uploaded (public link)" = "已上传（公开链接）";
+"Could not clear settings history on disk. Try again or check disk permissions." = "无法在磁盘上清除设置历史记录。请重试或检查磁盘权限。";
+"Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions." = "无法保存你的偏好设置。请保持 FluxMarkdown 打开并重试，或检查磁盘空间与权限。";
+"Could not copy the link. Select it below to copy manually." = "无法复制链接。请在下方选中后手动复制。";

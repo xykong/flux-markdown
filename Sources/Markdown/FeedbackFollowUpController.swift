@@ -259,14 +259,17 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     }
 
     func enable(_ value: Bool) {
+        let currentStored = UserDefaults.standard.bool(forKey: "feedback.followReplies")
+        if value == followRepliesEnabled && value == currentStored {
+            return
+        }
         UserDefaults.standard.set(value, forKey: "feedback.followReplies")
         followRepliesEnabled = value
+        activeRefreshTask?.cancel()
+        activeRefreshTask = nil
+        syncing = false
         syncGeneration += 1
-        if !value {
-            activeRefreshTask?.cancel()
-            activeRefreshTask = nil
-            syncing = false
-        } else {
+        if value {
             refresh(force: true)
         }
     }
@@ -360,13 +363,31 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                try await FeedbackAttachmentCoordinator.shared.revoke(incident: job.incident.id, client: client)
+                let outcome = try await FeedbackAttachmentCoordinator.shared.revoke(incident: job.incident.id, client: client)
                 self.reloadAttachmentJobs()
-                self.status = ErrorFeedback.text("Uploaded attachment deleted.")
+                switch outcome {
+                case .localDiscarded, .notFound:
+                    self.status = ErrorFeedback.text("Local attachment draft discarded.")
+                case .serverRevoked:
+                    self.status = ErrorFeedback.text("Uploaded attachment deleted.")
+                case .pendingConfirmation:
+                    self.status = ErrorFeedback.text("Deletion pending confirmation. Keep this entry and retry Delete shortly.")
+                }
             } catch {
                 self.status = ErrorFeedback.text("Could not delete attachment. Keep this window and retry.")
             }
         }
+    }
+
+    func copyReplyLink(_ url: URL, writer: (String) -> Bool = { text in
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(text, forType: .string)
+    }) -> Bool {
+        if writer(url.absoluteString) {
+            return true
+        }
+        status = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.") + " " + url.absoluteString
+        return false
     }
 
     func refresh(force: Bool = false) {
@@ -562,8 +583,7 @@ private struct FeedbackFollowUpView: View {
                         Button("● #\(item.issue.number) · @\(item.reply.author)") { controller.open(item) }
                         Text(item.reply.body).lineLimit(3)
                         Button(ErrorFeedback.text("Copy Link")) {
-                            NSPasteboard.general.clearContents()
-                            _ = NSPasteboard.general.setString(item.url.absoluteString, forType: .string)
+                            _ = controller.copyReplyLink(item.url)
                         }
                     }
                 }
@@ -584,12 +604,13 @@ private struct FeedbackFollowUpView: View {
                     }
                 }
                 if !controller.attachmentJobs.isEmpty {
-                    Section(header: Text(ErrorFeedback.text("Uploaded Attachments"))) {
+                    Section(header: Text(ErrorFeedback.text("Feedback Attachments"))) {
                         ForEach(controller.attachmentJobs) { job in
                             HStack {
                                 VStack(alignment: .leading) {
                                     Text(job.displayName).font(.callout)
-                                    Text(job.incident.id.uuidString).font(.caption).foregroundColor(.secondary)
+                                    Text(ErrorFeedback.text(job.statusLabelKey)).font(.caption).foregroundColor(.secondary)
+                                    Text(job.incident.id.uuidString).font(.caption2).foregroundColor(.secondary)
                                 }
                                 Spacer()
                                 Button(ErrorFeedback.text("Review…")) { controller.reviewAttachmentJob(job) }

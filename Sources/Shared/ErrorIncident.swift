@@ -6,11 +6,13 @@ enum IncidentSource: String, Codable { case app, quicklook, cli }
 enum IncidentReason: String, Codable { case operationFailed, invalidInput, moduleUnavailable, resourceUnavailable, mathSyntax, mathOutput, mathReference, mathLimit }
 enum IncidentPhase: String, Codable { case started, failed, completed, timeout }
 enum FailureKind: String, Codable, CaseIterable {
+    case general
     case diagramExport, attribution, copy, usageSettings, update, relaunch, fileRead, fileTooLarge, reload, exportHTML, exportPDF, renderer, rendererResources, source
     case mermaid, typst, graphviz, vega, math, search, quickLook, images, previewLimit, previewLimitBeyondApp, link, browser
 
     var title: String {
         switch self {
+        case .general: return "Report an Issue"
         case .attribution: return "Promotion source could not be linked"
 
         case .diagramExport: return "Diagram could not be copied or saved"
@@ -33,6 +35,7 @@ enum FailureKind: String, Codable, CaseIterable {
     }
     var guidance: String {
         switch self {
+        case .general: return "Review your report before continuing. The summary will be sent to GitHub; submitted issues are public."
         case .attribution: return "Source association is optional. Try again if the connection failed, or return to the promotion page for a fresh link. Your documents are unaffected."
 
         case .diagramExport: return "Try the diagram action again, or choose another writable folder. Your document is unchanged."
@@ -254,19 +257,32 @@ struct ErrorIncident: Codable {
         }
         return lines.joined(separator: "\n")
     }
-    func feedbackURL(includeDiagnostics: Bool = true, notes: String = "", useTemplate: Bool = false, attachment: URL? = nil, attachmentReference: String? = nil) -> URL {
+    func feedbackURL(
+        includeDiagnostics: Bool = true,
+        notes: String = "",
+        useTemplate: Bool = false,
+        attachment: URL? = nil,
+        attachmentReference: String? = nil,
+        customDiagnostics: String? = nil
+    ) -> URL {
         var c = URLComponents(string: "https://github.com/xykong/flux-markdown/issues/new")!
         let privateText = attachmentReference.flatMap { value -> String? in
             guard value.hasPrefix("FM-"), value.utf8.count == 67, value.dropFirst(3).utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
             return "\n\nAttachment reference: \(value) (private; maintainers only)\n"
         } ?? ""
         let attachmentText = !privateText.isEmpty ? privateText : attachment.map { "\n\n[Download reproduction ZIP](\($0.absoluteString))\n" } ?? ""
-        var description = "Operation: \(kind.rawValue)\nObserved result: \(titleForReport)\nIncident: \(id.uuidString)\n"
+        var description: String
+        if kind == .general {
+            description = "Incident: \(id.uuidString)\n"
+        } else {
+            description = "Operation: \(kind.rawValue)\nObserved result: \(titleForReport)\nIncident: \(id.uuidString)\n"
+        }
         // Bound user-entered additions. The complete edited report remains local.
         description += String(notes.prefix(600))
-        var diagnostic = includeDiagnostics ? report : ""
+        var diagnostic = includeDiagnostics ? (customDiagnostics ?? report) : ""
+        let issueTitle = kind == .general ? titleForReport : "[\(kind.rawValue)] \(titleForReport)"
         func items() -> [URLQueryItem] {
-            var items = [URLQueryItem(name: "title", value: "[\(kind.rawValue)] \(titleForReport)")]
+            var items = [URLQueryItem(name: "title", value: issueTitle)]
             if useTemplate {
                 items.append(URLQueryItem(name: "template", value: "app_error.yml"))
                 items.append(URLQueryItem(name: "description", value: attachmentText + description))

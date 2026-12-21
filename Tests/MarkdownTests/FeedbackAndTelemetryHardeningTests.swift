@@ -8,8 +8,12 @@ private final class SerializedAttachmentProtocol: URLProtocol {
     static var storedReceipt: FeedbackAttachmentReceipt?
     static var blockPostSemaphore: DispatchSemaphore?
     static var postStartedExpectation: XCTestExpectation?
-    static var cancelledExpectation: XCTestExpectation?
+    static var postCancelledExpectation: XCTestExpectation?
     static var postBytes = Data()
+
+    private let instanceLock = NSLock()
+    private var isBlockedPost = false
+    private var stopped = false
 
     static func reset() {
         lock.lock()
@@ -17,7 +21,7 @@ private final class SerializedAttachmentProtocol: URLProtocol {
         storedReceipt = nil
         blockPostSemaphore = nil
         postStartedExpectation = nil
-        cancelledExpectation = nil
+        postCancelledExpectation = nil
         postBytes = Data()
         lock.unlock()
     }
@@ -37,11 +41,18 @@ private final class SerializedAttachmentProtocol: URLProtocol {
         Self.lock.unlock()
 
         if method == "POST" && path.hasSuffix("/uploads") {
+            instanceLock.lock()
+            isBlockedPost = (postSem != nil)
+            instanceLock.unlock()
             postStarted?.fulfill()
             if let postSem {
                 DispatchQueue.global().async { [weak self] in
                     _ = postSem.wait(timeout: .now() + 5)
                     guard let self else { return }
+                    self.instanceLock.lock()
+                    let wasStopped = self.stopped
+                    self.instanceLock.unlock()
+                    guard !wasStopped else { return }
                     self.finishRequest(method: method, path: path)
                 }
                 return
@@ -51,6 +62,11 @@ private final class SerializedAttachmentProtocol: URLProtocol {
     }
 
     private func finishRequest(method: String, path: String) {
+        instanceLock.lock()
+        let wasStopped = stopped
+        instanceLock.unlock()
+        guard !wasStopped else { return }
+
         Self.lock.lock()
         let bytes = Self.postBytes
         var status = 200
@@ -87,9 +103,14 @@ private final class SerializedAttachmentProtocol: URLProtocol {
     }
 
     override func stopLoading() {
+        instanceLock.lock()
+        stopped = true
+        let wasBlockedPost = isBlockedPost
+        instanceLock.unlock()
+        guard wasBlockedPost else { return }
         Self.lock.lock()
-        let exp = Self.cancelledExpectation
-        Self.cancelledExpectation = nil
+        let exp = Self.postCancelledExpectation
+        Self.postCancelledExpectation = nil
         Self.lock.unlock()
         exp?.fulfill()
     }
@@ -199,7 +220,9 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
             "Untrusted payload must not consume the broker transfer file"
         )
 
-        // 2. Authenticated broker `handoff=` URL succeeds once, preserves UUID & document, and rejects replay.
+        // 2. File-backed `handoff=` URL without independent live peer authentication succeeds once,
+        // redeems matching transferToken into materialContext for review, assigns a fresh UUID (so a local
+        // writer cannot merge into a remembered draft), always forces review = true, and rejects replay.
         var brokerRequest = reviewRequest
         brokerRequest.transferToken = transferToken
         brokerRequest.review = false
@@ -212,8 +235,8 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
             receivedDraft = draft
             receivedReview = review
         })
-        XCTAssertEqual(receivedDraft?.incident.id, originalIncident.id)
-        XCTAssertEqual(receivedReview, false)
+        XCTAssertNotEqual(receivedDraft?.incident.id, originalIncident.id, "File-backed handoff without live peer proof must get fresh identity")
+        XCTAssertEqual(receivedReview, true, "File-backed handoff without live peer proof must always require review")
         XCTAssertEqual(receivedDraft?.materialContext?.document, "# Quick Look content\n")
 
         // Replay must do nothing.
@@ -398,16 +421,22 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
         await fulfillment(of: [postStarted], timeout: 3)
 
         // Start a concurrent revoke (simulating close + reopen + click Delete while POST is still in flight).
+        let revokeStarted = expectation(description: "revoke task entered")
         let revokeTask = Task {
-            try await FeedbackAttachmentCoordinator.shared.revoke(incident: job.incident.id, client: revokeClient)
+            revokeStarted.fulfill()
+            return try await FeedbackAttachmentCoordinator.shared.revoke(incident: job.incident.id, client: revokeClient)
         }
+        await fulfillment(of: [revokeStarted], timeout: 2)
+        // Give the revoke task a brief moment to queue on the coordinator actor before releasing POST.
+        try await Task.sleep(nanoseconds: 50_000_000)
 
         // Release the blocked POST so server commits the object.
         sem.signal()
         _ = try await uploadTask.value
-        try await revokeTask.value
+        let revokeOutcome = try await revokeTask.value
 
         // Revoke must have waited for upload, issued DELETE on the committed object, and removed the local folder.
+        XCTAssertEqual(revokeOutcome, .serverRevoked)
         XCTAssertTrue(SerializedAttachmentProtocol.events.contains { $0.hasPrefix("DELETE /feedback/objects/") })
         XCTAssertNil(SerializedAttachmentProtocol.storedReceipt)
         XCTAssertNil(try FeedbackAttachmentJob.loadIfPresent(job.incident.id))
@@ -419,12 +448,12 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
 
         let sem = DispatchSemaphore(value: 0)
         let postStarted = expectation(description: "POST started")
-        let cancelled = expectation(description: "URLSessionTask cancelled")
+        let postCancelled = expectation(description: "blocked POST URLSessionTask cancelled")
         let bytes = Data("PK\u{03}\u{04}cancel-test".utf8)
         SerializedAttachmentProtocol.postBytes = bytes
         SerializedAttachmentProtocol.blockPostSemaphore = sem
         SerializedAttachmentProtocol.postStartedExpectation = postStarted
-        SerializedAttachmentProtocol.cancelledExpectation = cancelled
+        SerializedAttachmentProtocol.postCancelledExpectation = postCancelled
 
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [SerializedAttachmentProtocol.self]
@@ -435,8 +464,16 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
         }
         await fulfillment(of: [postStarted], timeout: 3)
         task.cancel()
-        await fulfillment(of: [cancelled], timeout: 3)
+        await fulfillment(of: [postCancelled], timeout: 3)
         sem.signal()
+
+        do {
+            _ = try await task.value
+            XCTFail("Cancelled upload task must throw")
+        } catch {
+            // Expected cancellation / NSURLErrorCancelled
+        }
+        XCTAssertNil(SerializedAttachmentProtocol.storedReceipt, "Cancelled POST must not commit a receipt")
     }
 
     // MARK: - S2-F1: Consent Binding & Failed Document Replacement

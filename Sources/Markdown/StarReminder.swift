@@ -160,10 +160,12 @@ struct StarReminderCard: View {
         NSPasteboard.general.clearContents()
         return NSPasteboard.general.setString(text, forType: .string)
     }
-    var reportIncident: (ErrorIncident) -> Void = { ErrorFeedback.report(IncidentDraft($0)) }
+    var reportDraft: (IncidentDraft) -> Void = { ErrorFeedback.report($0) }
+    var reportIncident: ((ErrorIncident) -> Void)? = nil
 
     @ObservedObject private var store = StarReminderStore.shared
-    @State private var failureIncident: ErrorIncident?
+    @State private var failureDraft: IncidentDraft?
+    @State private var includeDiagnostics = true
     @State private var copyFailed = false
     private func text(_ key: String) -> String { NSLocalizedString(key, comment: "GitHub Star reminder") }
     private var columnWidth: CGFloat {
@@ -186,12 +188,14 @@ struct StarReminderCard: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: columnWidth), alignment: .leading)], alignment: .leading, spacing: 8) {
                     ReminderButton(title: text("Star on GitHub"), primary: true, dismiss: dismiss) {
                         if openRepository() {
-                            failureIncident = nil
+                            failureDraft = nil
                             copyFailed = false
                         } else {
                             copyFailed = false
-                            if failureIncident == nil {
-                                failureIncident = ErrorFeedback.capture(.browser)
+                            if failureDraft == nil {
+                                let draft = IncidentDraft(ErrorFeedback.capture(.browser))
+                                draft.includeDiagnostics = includeDiagnostics
+                                failureDraft = draft
                             }
                         }
                     }.frame(height: 28)
@@ -199,7 +203,7 @@ struct StarReminderCard: View {
                     ReminderButton(title: text("Don't Remind Me"), dismiss: dismiss) { store.stop(.optedOut) }.frame(height: 28)
                     ReminderButton(title: text("I've Already Starred"), dismiss: dismiss) { store.stop(.selfReportedStarred) }.frame(height: 28)
                 }
-                if let incident = failureIncident {
+                if let draft = failureDraft {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
                             Text(text("Could not open GitHub")).foregroundColor(.secondary)
@@ -207,9 +211,24 @@ struct StarReminderCard: View {
                                 copyFailed = !copyLink(GitHubStar.repository.absoluteString)
                             }.frame(minWidth: 100, minHeight: 28, maxHeight: 28)
                             ReminderButton(title: text("Report This Problem"), dismiss: dismiss) {
-                                reportIncident(incident)
+                                draft.includeDiagnostics = includeDiagnostics
+                                if let reportIncident {
+                                    reportIncident(draft.incident)
+                                } else {
+                                    reportDraft(draft)
+                                }
                             }.frame(minWidth: 140, minHeight: 28, maxHeight: 28)
                         }
+                        Toggle(ErrorFeedback.text("Include diagnostics"), isOn: Binding(
+                            get: { includeDiagnostics },
+                            set: { value in
+                                includeDiagnostics = value
+                                draft.includeDiagnostics = value
+                            }
+                        ))
+                        Text(ErrorFeedback.disclosure)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                         if copyFailed {
                             Text(text("Could not copy the link. Copy it manually from the text below."))
                                 .foregroundColor(.secondary)

@@ -324,12 +324,32 @@ extension FeedbackFollowUpTests {
 extension FeedbackFollowUpTests {
     func testPrepareInstalledFeedbackSmokeFixtureWhenExplicitlyEnabled() throws {
         guard ProcessInfo.processInfo.environment["FLUX_INSTALLED_FEEDBACK_FIXTURE"] == "1" else { throw XCTSkip("Explicit local installed-app smoke fixture") }
-        var incident=ErrorIncident(kind:.math,source:.app,environment:["appVersion":"1.51.834"]);incident.reason = .mathSyntax
-        var request=IncidentFeedbackRequest(incident:incident,includeDiagnostics:true,notes:"");request.review=true
-        let transfer=IncidentDocumentTransfer(request:request,document:"# 自动反馈验收\n\n这是公开的本地测试材料。\n\n$\\unknownCommand{x}$",sample:nil,displayName:"自动反馈验收.md")
-        request.transferToken=try transfer.persist()
-        let url=try XCTUnwrap(request.hostURL)
-        XCTAssertFalse(url.absoluteString.contains("unknownCommand"))
-        try url.absoluteString.write(to:URL(fileURLWithPath:"/tmp/flux-installed-feedback-smoke.url"),atomically:true,encoding:.utf8)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("flux-smoke-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var incident = ErrorIncident(kind: .math, source: .app, environment: ["appVersion": "1.51.834"])
+        incident.reason = .mathSyntax
+        var request = IncidentFeedbackRequest(incident: incident, includeDiagnostics: true, notes: "")
+        request.review = true
+        let transfer = IncidentDocumentTransfer(request: request, document: "# 自动反馈验收\n\n这是公开的本地测试材料。\n\n$\\unknownCommand{x}$", sample: nil, displayName: "自动反馈验收.md")
+        request.transferToken = try transfer.persist(in: dir)
+
+        // Negative control: legacy payload= URL must NOT redeem transferToken.
+        let legacyURL = try XCTUnwrap(request.hostURL)
+        XCTAssertFalse(legacyURL.absoluteString.contains("unknownCommand"))
+        var legacyDraft: IncidentDraft?
+        XCTAssertTrue(ErrorFeedback.receive(legacyURL, handoffDirectory: dir) { draft, _ in legacyDraft = draft })
+        XCTAssertNil(legacyDraft?.materialContext)
+
+        // Positive control: single-use handoff= URL delivers document to explicit review once.
+        let handoffToken = try IncidentFeedbackHandoff(request: request, createdAt: Date()).persist(in: dir)
+        let handoffURL = IncidentFeedbackHandoff.hostURL(for: handoffToken)
+        var receivedDraft: IncidentDraft?
+        var receivedReview = false
+        XCTAssertTrue(ErrorFeedback.receive(handoffURL, handoffDirectory: dir) { draft, review in
+            receivedDraft = draft
+            receivedReview = review
+        })
+        XCTAssertTrue(receivedReview)
+        XCTAssertTrue(receivedDraft?.materialContext?.document?.contains("自动反馈验收") == true)
     }
 }

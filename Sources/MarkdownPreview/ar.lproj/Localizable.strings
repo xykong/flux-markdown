@@ -243,3 +243,19 @@
 "Report copied." = "تم نسخ التقرير.";
 "Could not copy the report. Select the text or save it instead." = "تعذر نسخ التقرير. حدد النص أو احفظه بدلاً من ذلك.";
 "Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing." = "المرفق لا يطابق الملف الذي تمت مراجعته. احذفه أو أعد تحضيره قبل المتابعة.";
+
+"Report an Issue" = "الإبلاغ عن مشكلة";
+"Review your report before continuing. The summary will be sent to GitHub; submitted issues are public." = "راجع تقريرك قبل المتابعة. سيُرسل الملخص إلى GitHub، والمشكلات المُرسلة عامة.";
+"Referenced files changed since review. Review the updated attachment before continuing." = "تغيّرت الملفات المرجعية منذ المراجعة. راجع المرفق المحدّث قبل المتابعة.";
+"Local attachment draft discarded." = "تم تجاهل مسودة المرفق المحلية.";
+"Deletion pending confirmation. Keep this entry and retry Delete shortly." = "الحذف بانتظار التأكيد. احتفظ بهذا العنصر وأعد محاولة الحذف بعد قليل.";
+"Feedback Attachments" = "مرفقات البلاغات";
+"Staged locally (not uploaded)" = "مُجهّز محليًا (غير مرفوع)";
+"Uploading attachment…" = "جارٍ رفع المرفق…";
+"Upload unconfirmed" = "الرفع غير مؤكد";
+"Deletion pending confirmation" = "الحذف بانتظار التأكيد";
+"Uploaded (private)" = "مرفوع (خاص)";
+"Uploaded (public link)" = "مرفوع (رابط عام)";
+"Could not clear settings history on disk. Try again or check disk permissions." = "تعذّر مسح سجل الإعدادات من القرص. حاول مرة أخرى أو تحقق من أذونات القرص.";
+"Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions." = "تعذّر حفظ تفضيلك. أبقِ FluxMarkdown مفتوحًا وحاول مرة أخرى، أو تحقق من مساحة القرص والأذونات.";
+"Could not copy the link. Select it below to copy manually." = "تعذّر نسخ الرابط. حدّده أدناه لنسخه يدويًا.";

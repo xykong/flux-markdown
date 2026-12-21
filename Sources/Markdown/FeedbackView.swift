@@ -11,7 +11,7 @@ private func feedbackText(_ key: String) -> String {
 final class GeneralFeedbackDraftStore: ObservableObject {
     static let shared = GeneralFeedbackDraftStore()
     @Published var includeDiagnostics = true
-    @Published var trackingIncident = ErrorIncident(kind: .renderer, source: .app)
+    @Published var trackingIncident = ErrorIncident(kind: .general, source: .app, phase: .started, environment: DiagnosticEnvironment.current())
     @Published var notes = ""
     @Published var diagnostics = ""
     @Published var status = ""
@@ -19,6 +19,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     var fullReport: String {
         let header = "Incident: \(trackingIncident.id.uuidString)\n"
         return header + notes + (includeDiagnostics ? "\n\n" + diagnostics : "")
+    }
+
+    func makeMaterialDraft() -> IncidentDraft {
+        let incidentDraft = IncidentDraft(trackingIncident)
+        incidentDraft.restoreNotes(notes)
+        incidentDraft.includeDiagnostics = includeDiagnostics
+        incidentDraft.customDiagnostics = diagnostics
+        return incidentDraft
     }
 
     func copyReport(using writer: (String) -> Bool = { text in
@@ -36,7 +44,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
     func reset() {
         includeDiagnostics = true
-        trackingIncident = ErrorIncident(kind: .renderer, source: .app)
+        trackingIncident = ErrorIncident(kind: .general, source: .app, phase: .started, environment: DiagnosticEnvironment.current())
         notes = ""
         diagnostics = ""
         status = ""
@@ -121,10 +129,7 @@ struct FeedbackView: View {
                 )
                 Button(feedbackText("My Feedback")) { followUp.show() }
                 Button(feedbackText("Attach Reproduction Materials…")) {
-                    let incidentDraft = IncidentDraft(draft.trackingIncident)
-                    incidentDraft.notes = draft.notes
-                    incidentDraft.includeDiagnostics = draft.includeDiagnostics
-                    FeedbackMaterialWindow.show(incidentDraft)
+                    FeedbackMaterialWindow.show(draft.makeMaterialDraft())
                 }
             }
             Text(feedbackText("What happened? Include steps to reproduce and what you expected."))
@@ -176,9 +181,11 @@ struct FeedbackView: View {
                   message: Text(feedbackText("This removes recorded changes and startup snapshots. Your current settings stay unchanged.")),
                   primaryButton: .destructive(Text(feedbackText("Clear"))) {
                       let preference = AppearancePreference.shared
-                      preference.history?.clear(settings: preference.diagnosticSettings)
+                      let cleared = preference.history?.clear(settings: preference.diagnosticSettings) ?? false
                       refresh()
-                      draft.status = feedbackText("Settings history cleared.")
+                      draft.status = feedbackText(cleared
+                          ? "Settings history cleared."
+                          : "Could not clear settings history on disk. Try again or check disk permissions.")
                   }, secondaryButton: .cancel(Text(feedbackText("Cancel"))))
         }
         .interfaceLayoutDirection(for: AppearancePreference.shared.uiLanguage)

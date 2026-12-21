@@ -418,3 +418,17 @@
 "System notifications are disabled. Enable them in System Settings to receive reply alerts." = "Les notifications système sont désactivées. Activez-les dans Réglages Système pour recevoir les alertes de réponse.";
 "Discard Draft" = "Supprimer le brouillon";
 "Preparing ZIP…" = "Préparation du ZIP…";
+
+"Referenced files changed since review. Review the updated attachment before continuing." = "Les fichiers référencés ont été modifiés depuis la vérification. Vérifiez la pièce jointe mise à jour avant de continuer.";
+"Local attachment draft discarded." = "Brouillon de pièce jointe local supprimé.";
+"Deletion pending confirmation. Keep this entry and retry Delete shortly." = "Suppression en attente de confirmation. Conservez cette entrée et réessayez de supprimer dans un instant.";
+"Feedback Attachments" = "Pièces jointes de signalement";
+"Staged locally (not uploaded)" = "Préparée localement (non envoyée)";
+"Uploading attachment…" = "Envoi de la pièce jointe…";
+"Upload unconfirmed" = "Envoi non confirmé";
+"Deletion pending confirmation" = "Suppression en attente de confirmation";
+"Uploaded (private)" = "Envoyée (privée)";
+"Uploaded (public link)" = "Envoyée (lien public)";
+"Could not clear settings history on disk. Try again or check disk permissions." = "Impossible d’effacer l’historique des réglages sur le disque. Réessayez ou vérifiez les autorisations du disque.";
+"Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions." = "Impossible d’enregistrer votre préférence. Laissez FluxMarkdown ouvert et réessayez, ou vérifiez l’espace disque et les autorisations.";
+"Could not copy the link. Select it below to copy manually." = "Impossible de copier le lien. Sélectionnez-le ci-dessous pour le copier manuellement.";

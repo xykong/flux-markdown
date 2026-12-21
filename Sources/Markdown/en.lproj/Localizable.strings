@@ -418,3 +418,17 @@
 "System notifications are disabled. Enable them in System Settings to receive reply alerts." = "System notifications are disabled. Enable them in System Settings to receive reply alerts.";
 "Discard Draft" = "Discard Draft";
 "Preparing ZIP…" = "Preparing ZIP…";
+
+"Referenced files changed since review. Review the updated attachment before continuing." = "Referenced files changed since review. Review the updated attachment before continuing.";
+"Local attachment draft discarded." = "Local attachment draft discarded.";
+"Deletion pending confirmation. Keep this entry and retry Delete shortly." = "Deletion pending confirmation. Keep this entry and retry Delete shortly.";
+"Feedback Attachments" = "Feedback Attachments";
+"Staged locally (not uploaded)" = "Staged locally (not uploaded)";
+"Uploading attachment…" = "Uploading attachment…";
+"Upload unconfirmed" = "Upload unconfirmed";
+"Deletion pending confirmation" = "Deletion pending confirmation";
+"Uploaded (private)" = "Uploaded (private)";
+"Uploaded (public link)" = "Uploaded (public link)";
+"Could not clear settings history on disk. Try again or check disk permissions." = "Could not clear settings history on disk. Try again or check disk permissions.";
+"Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions." = "Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions.";
+"Could not copy the link. Select it below to copy manually." = "Could not copy the link. Select it below to copy manually.";

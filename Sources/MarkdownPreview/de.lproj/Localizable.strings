@@ -248,3 +248,19 @@
 "Report copied." = "Bericht kopiert.";
 "Could not copy the report. Select the text or save it instead." = "Der Bericht konnte nicht kopiert werden. Markieren Sie den Text oder speichern Sie ihn stattdessen.";
 "Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing." = "Der Anhang stimmt nicht mit der geprüften Datei überein. Löschen Sie ihn oder bereiten Sie ihn erneut vor, bevor Sie fortfahren.";
+
+"Report an Issue" = "Problem melden";
+"Review your report before continuing. The summary will be sent to GitHub; submitted issues are public." = "Prüfen Sie den Bericht. Die Zusammenfassung wird an GitHub gesendet; eingereichte Meldungen sind öffentlich.";
+"Referenced files changed since review. Review the updated attachment before continuing." = "Referenzierte Dateien wurden seit der Prüfung geändert. Prüfen Sie den aktualisierten Anhang, bevor Sie fortfahren.";
+"Local attachment draft discarded." = "Lokaler Anhangsentwurf verworfen.";
+"Deletion pending confirmation. Keep this entry and retry Delete shortly." = "Löschung wartet auf Bestätigung. Behalten Sie diesen Eintrag und versuchen Sie das Löschen in Kürze erneut.";
+"Feedback Attachments" = "Feedback-Anhänge";
+"Staged locally (not uploaded)" = "Lokal vorbereitet (nicht hochgeladen)";
+"Uploading attachment…" = "Anhang wird hochgeladen…";
+"Upload unconfirmed" = "Upload unbestätigt";
+"Deletion pending confirmation" = "Löschung wartet auf Bestätigung";
+"Uploaded (private)" = "Hochgeladen (privat)";
+"Uploaded (public link)" = "Hochgeladen (öffentlicher Link)";
+"Could not clear settings history on disk. Try again or check disk permissions." = "Der Einstellungsverlauf konnte nicht auf der Festplatte gelöscht werden. Versuchen Sie es erneut oder prüfen Sie die Zugriffsrechte.";
+"Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions." = "Ihre Einstellung konnte nicht gespeichert werden. Lassen Sie FluxMarkdown geöffnet und versuchen Sie es erneut, oder prüfen Sie Speicherplatz und Zugriffsrechte.";
+"Could not copy the link. Select it below to copy manually." = "Der Link konnte nicht kopiert werden. Markieren Sie ihn unten zum manuellen Kopieren.";

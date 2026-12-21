@@ -2,8 +2,8 @@ import Foundation
 
 struct FeedbackIssue: Codable, Equatable {
     let number: Int
-    let title: String
-    let body: String
+    var title: String
+    var body: String
     let author: String
     let createdAt: Date
     static func number(from url: URL) -> Int? {
@@ -75,7 +75,11 @@ struct FeedbackFollowUpState: Codable {
         guard matches.count == 1, let index = reports.firstIndex(where: { $0.incident == incident }),
               !reports.contains(where: { $0.incident != incident && $0.issue?.number == matches[0].number }) else { throw FeedbackStateError.association }
         if let existing = reports[index].issue, existing.number != matches[0].number { throw FeedbackStateError.association }
-        reports[index].issue = matches[0]
+        // Discard full GitHub Issue body after matching so linked reports never bloat local storage.
+        var stored = matches[0]
+        stored.body = ""
+        reports[index].issue = stored
+        compactForStorage()
     }
     mutating func merge(number: Int, replies: [FeedbackReply]) {
         guard let index = reports.firstIndex(where: { $0.issue?.number == number }), let issue = reports[index].issue else { return }
@@ -115,9 +119,15 @@ struct FeedbackFollowUpState: Codable {
         return true
     }
 
-    /// Bounds stored reply bodies independently of unread identity and compacts acknowledged
-    /// replies into a per-report high-water mark so persistence never gets trapped above 8 MiB.
+    /// Bounds stored reply and legacy issue bodies independently of unread identity and compacts
+    /// acknowledged replies into a per-report high-water mark so persistence never gets trapped above 8 MiB.
     mutating func compactForStorage(maxBytes: Int = FeedbackFollowUpState.compactTargetBytes) {
+        // Phase 0: strip any persisted full GitHub Issue bodies (never needed after association).
+        for i in reports.indices {
+            if let existing = reports[i].issue, !existing.body.isEmpty {
+                reports[i].issue?.body = ""
+            }
+        }
         // Phase 1: strip bodies from all acknowledged replies.
         for i in reports.indices {
             for j in reports[i].replies.indices where reports[i].isAcknowledged(reports[i].replies[j].id) {
@@ -165,6 +175,16 @@ struct FeedbackFollowUpState: Codable {
                     if reports[i].replies[j].body.count > limit {
                         reports[i].replies[j].body = limit == 0 ? "" : String(reports[i].replies[j].body.prefix(limit))
                     }
+                }
+            }
+            if let size = try? encoder.encode(self).count, size <= maxBytes { return }
+        }
+
+        // Phase 4: if stored titles across many linked reports still exceed budget, shorten cached titles.
+        for titleLimit in [120, 48, 16] {
+            for i in reports.indices {
+                if let title = reports[i].issue?.title, title.count > titleLimit {
+                    reports[i].issue?.title = String(title.prefix(titleLimit))
                 }
             }
             if let size = try? encoder.encode(self).count, size <= maxBytes { return }

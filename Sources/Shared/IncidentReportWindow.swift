@@ -10,8 +10,17 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let mode: String
         let resources: [URL]
         let notes: String
+        let customDiagnostics: String?
+        let materialRevision: UInt64
         let fingerprint: String?
         let zipSHA256: String?
+    }
+
+    private struct ReviewedPackage: Equatable {
+        let url: URL
+        let fingerprint: String
+        let zipSHA256: String
+        let selection: ConsentSnapshot
     }
 
     let draft: IncidentDraft
@@ -32,11 +41,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private let includeDiagnosticsCheckbox = NSButton(checkboxWithTitle: ErrorFeedback.text("Include diagnostics"), target: nil, action: nil)
     private let shareFile = NSButton(checkboxWithTitle: ErrorFeedback.text("Share attachment download link publicly"), target: nil, action: nil)
     private var preparingAttachment = false
+    private var verifyingReviewedResources = false
     private var prepareGeneration = 0
     private var uploadTask: Task<Void, Never>?
     private let submit = NSButton()
     private let deleteAttachment = NSButton()
     private var pendingConsent: ConsentSnapshot?
+    private var reviewedPackage: ReviewedPackage?
     private var isClosed = false
     private let status = NSTextField(wrappingLabelWithString: "")
     var onClose: (() -> Void)?
@@ -87,7 +98,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         technical.orientation = .vertical; technical.alignment = .leading; technical.spacing = 8
         includeDiagnosticsCheckbox.target = self; includeDiagnosticsCheckbox.action = #selector(toggle(_:)); includeDiagnosticsCheckbox.state = draft.includeDiagnostics ? .on : .off
         technical.addArrangedSubview(includeDiagnosticsCheckbox)
-        details.string = draft.incident.report; details.isEditable = false; details.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        details.string = draft.diagnosticsText; details.isEditable = false; details.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         technical.addArrangedSubview(scroll(details, height: 160)); technical.isHidden = true
         content.addArrangedSubview(technical)
         status.font = .systemFont(ofSize: 11); status.textColor = .secondaryLabelColor; status.isSelectable = true
@@ -111,9 +122,32 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
     required init?(coder: NSCoder) { nil }
 
+    /// Synchronizes the entire review panel when a new material revision or reopened draft arrives.
+    func refreshFromDraft(invalidateConsent: Bool, failed: Bool) {
+        updateStatus(failed: failed)
+        guard uploadTask == nil else { return }
+        notes.string = draft.notes
+        details.string = draft.diagnosticsText
+        includeFile.state = draft.includeDocument ? .on : .off
+        includeDiagnosticsCheckbox.state = draft.includeDiagnostics ? .on : .off
+        shareFile.state = draft.shareAttachment ? .on : .off
+        shareFile.isEnabled = draft.includeDocument
+        deleteAttachment.isHidden = !hasPersistedJob()
+        submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
+        if invalidateConsent {
+            pendingConsent = nil
+            reviewedPackage = nil
+            preparingAttachment = false
+            verifyingReviewedResources = false
+            prepareGeneration += 1
+            revealFile.isEnabled = false
+            prepareAttachment()
+        }
+    }
+
     private func hasPersistedJob() -> Bool {
         do {
-            return try FeedbackAttachmentJob.loadIfPresent(draft.incident.id) != nil
+            return try FeedbackAttachmentJob.loadMetadataIfPresent(draft.incident.id) != nil
         } catch {
             // Corrupt/unreadable journal still occupies this incident slot; keep Delete reachable.
             return true
@@ -129,19 +163,35 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             mode: draft.materialContext?.mode ?? "document",
             resources: draft.attachmentResources,
             notes: notes.string,
+            customDiagnostics: draft.customDiagnostics,
+            materialRevision: draft.materialRevision,
             fingerprint: fingerprint ?? draft.attachmentFingerprint,
             zipSHA256: zipSHA256 ?? draft.attachmentZipSHA256
         )
     }
 
-    private func matchesConsentIgnoringDigests(_ a: ConsentSnapshot, _ b: ConsentSnapshot) -> Bool {
+    private func matchesSelection(_ a: ConsentSnapshot, _ b: ConsentSnapshot) -> Bool {
         a.includeDocument == b.includeDocument &&
         a.shareAttachment == b.shareAttachment &&
         a.includeDiagnostics == b.includeDiagnostics &&
         a.document == b.document &&
         a.mode == b.mode &&
         a.resources == b.resources &&
-        a.notes == b.notes
+        a.notes == b.notes &&
+        a.customDiagnostics == b.customDiagnostics &&
+        a.materialRevision == b.materialRevision
+    }
+
+    /// True if the package contents (excluding public-sharing visibility) match a previously prepared ZIP.
+    private func matchesPackageInputs(_ a: ConsentSnapshot, _ b: ConsentSnapshot) -> Bool {
+        a.includeDocument == b.includeDocument &&
+        a.includeDiagnostics == b.includeDiagnostics &&
+        a.document == b.document &&
+        a.mode == b.mode &&
+        a.resources == b.resources &&
+        (!a.includeDiagnostics || a.notes == b.notes) &&
+        a.customDiagnostics == b.customDiagnostics &&
+        a.materialRevision == b.materialRevision
     }
 
     private func setEditingEnabled(_ enabled: Bool) {
@@ -158,6 +208,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         guard uploadTask == nil else { return }
         pendingConsent = nil
         draft.notes = notes.string
+        if draft.includeDiagnostics {
+            reviewedPackage = nil
+        }
     }
 
     func updateStatus(failed: Bool) {
@@ -171,6 +224,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     @objc private func toggle(_ sender: NSButton) {
         guard uploadTask == nil else { sender.state = draft.includeDiagnostics ? .on : .off; return }
         pendingConsent = nil
+        reviewedPackage = nil
         draft.includeDiagnostics = sender.state == .on
         prepareAttachment()
     }
@@ -182,6 +236,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         shareFile.isEnabled = draft.includeDocument
         guard draft.includeDocument else {
             draft.uploadedAttachment = nil; draft.uploadedAttachmentReference = nil
+            reviewedPackage = nil
             attachmentInfo.stringValue = ErrorFeedback.text("Document excluded."); revealFile.isEnabled = false
             pendingConsent = nil
             if let consent, !consent.includeDocument { openFeedback(draft) }
@@ -192,17 +247,17 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
            job.includeDiagnostics == draft.includeDiagnostics,
            (job.sharePublic ?? false) == draft.shareAttachment,
            (!draft.includeDiagnostics || job.notes == notes.string),
+           let jobSHA = job.zipSHA256,
            FileManager.default.fileExists(atPath: job.zip.path) {
             draft.attachmentURL = job.zip
             draft.attachmentFingerprint = job.fingerprint
-            draft.attachmentZipSHA256 = job.zipSHA256
+            draft.attachmentZipSHA256 = jobSHA
+            let live = currentConsentSnapshot(fingerprint: job.fingerprint, zipSHA256: jobSHA)
+            reviewedPackage = ReviewedPackage(url: job.zip, fingerprint: job.fingerprint, zipSHA256: jobSHA, selection: live)
             attachmentInfo.stringValue = draft.documentName + " · " + ErrorFeedback.text(job.receipt == nil ? "ZIP ready locally; not uploaded." : "A previous upload is saved. Continue to verify its receipt.")
             revealFile.isEnabled = true
-            if let consent {
-                let live = currentConsentSnapshot(fingerprint: job.fingerprint, zipSHA256: job.zipSHA256)
-                if matchesConsentIgnoringDigests(consent, live) {
-                    uploadAttachment(job.zip, consent: live)
-                }
+            if let consent, matchesSelection(consent, live) {
+                uploadAttachment(job.zip, expectedZipSHA256: jobSHA, consent: live)
             }
             return
         }
@@ -212,6 +267,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         }
         preparingAttachment = true
         pendingConsent = consent
+        reviewedPackage = nil
         prepareGeneration += 1
         let capturedGeneration = prepareGeneration
         revealFile.isEnabled = false
@@ -220,13 +276,16 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let snapshot = IncidentDraft(draft.incident)
         snapshot.notes = draft.notes
         snapshot.includeDiagnostics = draft.includeDiagnostics
+        snapshot.customDiagnostics = draft.customDiagnostics
         snapshot.materialContext = draft.materialContext
         snapshot.attachmentResources = draft.attachmentResources
+        snapshot.materialRevision = draft.materialRevision
         let snapshotConsent = currentConsentSnapshot(fingerprint: nil, zipSHA256: nil)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let result = Result { try snapshot.prepareDocumentAttachment() }
             DispatchQueue.main.async {
                 guard let self, !self.isClosed else { return }
+                guard self.prepareGeneration == capturedGeneration else { return }
                 self.preparingAttachment = false
                 let requestedConsent = self.pendingConsent
                 self.pendingConsent = nil
@@ -239,37 +298,40 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     fingerprint: snapshot.attachmentFingerprint,
                     zipSHA256: snapshot.attachmentZipSHA256
                 )
-                let contentChanged = self.prepareGeneration != capturedGeneration ||
-                    self.draft.materialContext?.document != snapshot.materialContext?.document ||
-                    self.draft.materialContext?.mode != snapshot.materialContext?.mode ||
-                    self.draft.attachmentResources != snapshot.attachmentResources ||
-                    self.draft.includeDiagnostics != snapshot.includeDiagnostics ||
-                    (self.draft.includeDiagnostics && self.notes.string != snapshot.notes)
+                let contentChanged = !self.matchesPackageInputs(snapshotConsent, liveConsent)
                 if contentChanged {
-                    // Never carry a pre-edit Continue intent across changed document/diagnostics/sharing.
                     let unchangedConsent: ConsentSnapshot? = requestedConsent.flatMap {
-                        self.matchesConsentIgnoringDigests($0, liveConsent) ? $0 : nil
+                        self.matchesSelection($0, liveConsent) ? $0 : nil
                     }
                     self.prepareAttachment(consent: unchangedConsent)
                     return
                 }
                 switch result {
                 case .success(let url):
+                    guard let fp = snapshot.attachmentFingerprint, let sha = snapshot.attachmentZipSHA256 else {
+                        self.draft.attachmentURL = nil
+                        self.draft.attachmentFingerprint = nil
+                        self.draft.attachmentZipSHA256 = nil
+                        self.attachmentInfo.stringValue = ErrorFeedback.text("Current document unavailable. Choose a document or uncheck its attachment to continue.")
+                        self.revealFile.isEnabled = false
+                        return
+                    }
                     self.draft.attachmentURL = url
-                    self.draft.attachmentFingerprint = snapshot.attachmentFingerprint
-                    self.draft.attachmentZipSHA256 = snapshot.attachmentZipSHA256
+                    self.draft.attachmentFingerprint = fp
+                    self.draft.attachmentZipSHA256 = sha
+                    self.reviewedPackage = ReviewedPackage(url: url, fingerprint: fp, zipSHA256: sha, selection: liveConsent)
                     self.attachmentInfo.stringValue = self.draft.documentName + " · " + ErrorFeedback.text("ZIP ready locally; not uploaded.")
                     self.revealFile.isEnabled = true
-                    // Only proceed automatically if the exact consent snapshot (including visibility & notes) is unchanged.
                     if let requestedConsent,
-                       self.matchesConsentIgnoringDigests(requestedConsent, liveConsent),
-                       self.matchesConsentIgnoringDigests(snapshotConsent, liveConsent) {
-                        self.uploadAttachment(url, consent: liveConsent)
+                       self.matchesSelection(requestedConsent, liveConsent),
+                       self.matchesPackageInputs(snapshotConsent, liveConsent) {
+                        self.uploadAttachment(url, expectedZipSHA256: sha, consent: liveConsent)
                     }
                 case .failure:
                     self.draft.attachmentURL = nil
                     self.draft.attachmentFingerprint = nil
                     self.draft.attachmentZipSHA256 = nil
+                    self.reviewedPackage = nil
                     self.attachmentInfo.stringValue = ErrorFeedback.text("Current document unavailable. Choose a document or uncheck its attachment to continue.")
                     self.revealFile.isEnabled = false
                 }
@@ -277,13 +339,125 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         }
     }
 
-    private func uploadAttachment(_ url: URL, consent: ConsentSnapshot) {
+    /// Verifies that the reviewed immutable ZIP still hashes to its captured digest AND that no
+    /// referenced resource on disk has changed since review. If anything changed, updates the
+    /// reviewed package and stops for renewed user confirmation with zero network requests.
+    private func verifyReviewedPackageAndUpload(_ reviewed: ReviewedPackage, consent: ConsentSnapshot) {
+        guard uploadTask == nil, !verifyingReviewedResources else { return }
+        verifyingReviewedResources = true
+        prepareGeneration += 1
+        let capturedGeneration = prepareGeneration
+
+        let snapshot = IncidentDraft(draft.incident)
+        snapshot.notes = consent.notes
+        snapshot.includeDiagnostics = consent.includeDiagnostics
+        snapshot.customDiagnostics = consent.customDiagnostics
+        snapshot.materialContext = draft.materialContext
+        snapshot.attachmentResources = consent.resources
+        snapshot.materialRevision = consent.materialRevision
+
+        let hasExternalResources = !consent.resources.isEmpty
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // 1. Verify the exact reviewed immutable ZIP bytes on disk still match their captured SHA-256.
+            let reviewedBytesMatch: Bool = {
+                guard let data = try? BoundedFileReader.read(reviewed.url, maxBytes: FeedbackAttachmentJob.maxArchiveBytes, rejectSymlink: true) else {
+                    return false
+                }
+                return FeedbackAttachmentClient.digest(data) == reviewed.zipSHA256
+            }()
+
+            // 2. If referenced disk resources were attached, verify their current on-disk contents match the reviewed fingerprint.
+            var rebuiltDraft: IncidentDraft? = nil
+            var resourcesChanged = false
+            var resourceUnavailable = false
+            if hasExternalResources {
+                do {
+                    let pkg = try FeedbackReproduction.prepare(
+                        source: snapshot.materialContext?.document ?? "",
+                        mode: snapshot.materialContext?.mode ?? "document",
+                        diagnostics: snapshot.includeDiagnostics ? snapshot.report : "",
+                        incident: snapshot.incident.id,
+                        originalURL: snapshot.materialContext?.originalURL,
+                        resources: snapshot.attachmentResources,
+                        provenance: snapshot.materialContext?.provenance ?? "unknown"
+                    )
+                    let currentFingerprint = IncidentDraft.packageFingerprint(pkg)
+                    if currentFingerprint != reviewed.fingerprint {
+                        resourcesChanged = true
+                        // Prepare a fresh immutable ZIP for the user to inspect before reconfirming.
+                        if (try? snapshot.prepareDocumentAttachment()) != nil {
+                            rebuiltDraft = snapshot
+                        }
+                    }
+                } catch {
+                    resourceUnavailable = true
+                }
+            }
+
+            DispatchQueue.main.async {
+                guard let self, !self.isClosed else { return }
+                self.verifyingReviewedResources = false
+                guard self.prepareGeneration == capturedGeneration, self.uploadTask == nil else { return }
+                let live = self.currentConsentSnapshot(fingerprint: reviewed.fingerprint, zipSHA256: reviewed.zipSHA256)
+                guard self.matchesSelection(consent, live) else { return }
+
+                if resourcesChanged {
+                    self.pendingConsent = nil
+                    if let rebuilt = rebuiltDraft,
+                       let newURL = rebuilt.attachmentURL,
+                       let newFP = rebuilt.attachmentFingerprint,
+                       let newSHA = rebuilt.attachmentZipSHA256 {
+                        self.draft.attachmentURL = newURL
+                        self.draft.attachmentFingerprint = newFP
+                        self.draft.attachmentZipSHA256 = newSHA
+                        let updatedSelection = self.currentConsentSnapshot(fingerprint: newFP, zipSHA256: newSHA)
+                        self.reviewedPackage = ReviewedPackage(url: newURL, fingerprint: newFP, zipSHA256: newSHA, selection: updatedSelection)
+                        self.revealFile.isEnabled = true
+                        self.attachmentInfo.stringValue = self.draft.documentName + " · " + ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing.")
+                    } else {
+                        self.draft.attachmentURL = nil
+                        self.draft.attachmentFingerprint = nil
+                        self.draft.attachmentZipSHA256 = nil
+                        self.reviewedPackage = nil
+                        self.revealFile.isEnabled = false
+                        self.attachmentInfo.stringValue = ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing.")
+                    }
+                    self.status.stringValue = ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing.")
+                    return
+                }
+
+                if resourceUnavailable {
+                    self.pendingConsent = nil
+                    self.reviewedPackage = nil
+                    self.draft.attachmentURL = nil
+                    self.draft.attachmentFingerprint = nil
+                    self.draft.attachmentZipSHA256 = nil
+                    self.revealFile.isEnabled = false
+                    self.attachmentInfo.stringValue = ErrorFeedback.text("Current document unavailable. Choose a document or uncheck its attachment to continue.")
+                    return
+                }
+
+                if !reviewedBytesMatch {
+                    // Reviewed temp ZIP was deleted or altered on disk; re-prepare and require fresh confirmation.
+                    self.pendingConsent = nil
+                    self.reviewedPackage = nil
+                    self.status.stringValue = ErrorFeedback.text("Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing.")
+                    self.prepareAttachment()
+                    return
+                }
+
+                self.uploadAttachment(reviewed.url, expectedZipSHA256: reviewed.zipSHA256, consent: live)
+            }
+        }
+    }
+
+    private func uploadAttachment(_ url: URL, expectedZipSHA256: String, consent: ConsentSnapshot) {
         guard uploadTask == nil else { return }
-        guard matchesConsentIgnoringDigests(consent, currentConsentSnapshot()) else { return }
+        guard matchesSelection(consent, currentConsentSnapshot()) else { return }
         draft.notes = consent.notes
         let job: FeedbackAttachmentJob
         do {
-            job = try FeedbackAttachmentJob.prepare(draft, zip: url)
+            job = try FeedbackAttachmentJob.prepare(draft, zip: url, expectedZipSHA256: expectedZipSHA256)
         } catch FeedbackAttachmentError.tampered {
             deleteAttachment.isHidden = !hasPersistedJob()
             status.stringValue = ErrorFeedback.text("Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing.")
@@ -294,6 +468,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             return
         }
         guard let expectedSHA = job.zipSHA256,
+              expectedSHA == expectedZipSHA256,
               (job.sharePublic ?? false) == consent.shareAttachment,
               job.includeDiagnostics == consent.includeDiagnostics,
               job.document == (consent.document ?? "") else {
@@ -326,7 +501,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 )
                 guard !self.isClosed, !Task.isCancelled else { return }
                 let live = self.currentConsentSnapshot(fingerprint: job.fingerprint, zipSHA256: expectedSHA)
-                guard self.matchesConsentIgnoringDigests(consent, live),
+                guard self.matchesSelection(consent, live),
                       live.includeDocument else {
                     self.status.stringValue = ErrorFeedback.text("Attachment uploaded. Your edits changed; delete the uploaded attachment before replacing it, or continue without a file.")
                     return
@@ -362,12 +537,24 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.deleteAttachment.isHidden = !self.hasPersistedJob()
             }
             do {
-                try await FeedbackAttachmentCoordinator.shared.revoke(incident: incidentID, client: client)
-                self.draft.uploadedAttachment = nil
-                self.draft.uploadedAttachmentReference = nil
-                self.draft.restoredUpload = false
-                self.deleteAttachment.isHidden = true
-                self.attachmentInfo.stringValue = ErrorFeedback.text("Uploaded attachment deleted.")
+                let outcome = try await FeedbackAttachmentCoordinator.shared.revoke(incident: incidentID, client: client)
+                switch outcome {
+                case .localDiscarded, .notFound:
+                    self.draft.uploadedAttachment = nil
+                    self.draft.uploadedAttachmentReference = nil
+                    self.draft.restoredUpload = false
+                    self.deleteAttachment.isHidden = true
+                    self.attachmentInfo.stringValue = ErrorFeedback.text("Local attachment draft discarded.")
+                case .serverRevoked:
+                    self.draft.uploadedAttachment = nil
+                    self.draft.uploadedAttachmentReference = nil
+                    self.draft.restoredUpload = false
+                    self.deleteAttachment.isHidden = true
+                    self.attachmentInfo.stringValue = ErrorFeedback.text("Uploaded attachment deleted.")
+                case .pendingConfirmation:
+                    self.deleteAttachment.isHidden = false
+                    self.status.stringValue = ErrorFeedback.text("Deletion pending confirmation. Keep this entry and retry Delete shortly.")
+                }
             } catch {
                 self.status.stringValue = ErrorFeedback.text("Could not delete attachment. Keep this window and retry.")
             }
@@ -378,11 +565,22 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         pendingConsent = nil
         draft.shareAttachment = sender.state == .on
         draft.uploadedAttachment = nil; draft.uploadedAttachmentReference = nil
+        // Sharing toggle does not change ZIP contents when a reviewed package already matches inputs; update visibility on it.
+        if let existing = reviewedPackage, matchesPackageInputs(existing.selection, currentConsentSnapshot()) {
+            reviewedPackage = ReviewedPackage(
+                url: existing.url,
+                fingerprint: existing.fingerprint,
+                zipSHA256: existing.zipSHA256,
+                selection: currentConsentSnapshot(fingerprint: existing.fingerprint, zipSHA256: existing.zipSHA256)
+            )
+            return
+        }
         prepareAttachment()
     }
     @objc private func toggleDocument(_ sender: NSButton) {
         guard uploadTask == nil else { sender.state = draft.includeDocument ? .on : .off; return }
         pendingConsent = nil
+        reviewedPackage = nil
         draft.includeDocument = sender.state == .on
         prepareAttachment()
     }
@@ -403,6 +601,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     func applyChosenDocument(_ url: URL) {
         guard uploadTask == nil else { return }
         pendingConsent = nil
+        reviewedPackage = nil
         prepareGeneration += 1
         do {
             let snapshot = try FeedbackReproduction.document(url)
@@ -413,6 +612,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             draft.attachmentURL = nil
             draft.attachmentFingerprint = nil
             draft.attachmentZipSHA256 = nil
+            draft.materialRevision &+= 1
             includeFile.state = .on
             prepareAttachment()
         } catch {
@@ -426,6 +626,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             draft.attachmentZipSHA256 = nil
             draft.uploadedAttachment = nil
             draft.uploadedAttachmentReference = nil
+            draft.materialRevision &+= 1
             includeFile.state = .off
             shareFile.isEnabled = false
             revealFile.isEnabled = false
@@ -435,9 +636,18 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
 
     @objc private func openPage() {
-        guard uploadTask == nil else { return }
+        guard uploadTask == nil, !verifyingReviewedResources else { return }
         draft.notes = notes.string
         let consent = currentConsentSnapshot()
+        if !draft.includeDocument {
+            openFeedback(draft)
+            return
+        }
+        if let reviewed = reviewedPackage, matchesPackageInputs(reviewed.selection, consent) {
+            let boundConsent = currentConsentSnapshot(fingerprint: reviewed.fingerprint, zipSHA256: reviewed.zipSHA256)
+            verifyReviewedPackageAndUpload(reviewed, consent: boundConsent)
+            return
+        }
         prepareAttachment(consent: consent)
     }
     @objc private func copyReport() {
@@ -458,6 +668,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     func windowWillClose(_ notification: Notification) {
         isClosed = true
         pendingConsent = nil
+        prepareGeneration += 1
         uploadTask?.cancel()
         draft.notes = notes.string
         onClose?()
