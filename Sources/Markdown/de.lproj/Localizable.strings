@@ -432,3 +432,17 @@
 "Could not clear settings history on disk. Try again or check disk permissions." = "Der Einstellungsverlauf konnte nicht auf der Festplatte gelöscht werden. Versuchen Sie es erneut oder prüfen Sie die Zugriffsrechte.";
 "Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions." = "Ihre Einstellung konnte nicht gespeichert werden. Lassen Sie FluxMarkdown geöffnet und versuchen Sie es erneut, oder prüfen Sie Speicherplatz und Zugriffsrechte.";
 "Could not copy the link. Select it below to copy manually." = "Der Link konnte nicht kopiert werden. Markieren Sie ihn unten zum manuellen Kopieren.";
+
+"Could not save the report." = "Der Bericht konnte nicht gespeichert werden.";
+"Turn On Usage Statistics" = "Nutzungsstatistiken aktivieren";
+"FluxMarkdown could not save your usage statistics preference. Try turning usage statistics on again." = "FluxMarkdown konnte Ihre Einstellung für Nutzungsstatistiken nicht speichern. Versuchen Sie erneut, die Nutzungsstatistiken zu aktivieren.";
+"FluxMarkdown could not save your usage statistics preference. Try turning usage statistics off again." = "FluxMarkdown konnte Ihre Einstellung für Nutzungsstatistiken nicht speichern. Versuchen Sie erneut, die Nutzungsstatistiken zu deaktivieren.";
+"Preference could not be saved" = "Einstellung konnte nicht gespeichert werden";
+"Some images could not be loaded for export. Choose the image folder or check the image paths, then try again." = "Einige Bilder konnten für den Export nicht geladen werden. Wählen Sie den Bildordner oder prüfen Sie die Bildpfade und versuchen Sie es erneut.";
+"Export preparation timed out while waiting for the page to finish rendering. Try exporting again." = "Zeitüberschreitung bei der Exportvorbereitung während des Wartens auf das Rendern der Seite. Versuchen Sie den Export erneut.";
+"Restore Previous Document" = "Vorheriges Dokument wiederherstellen";
+"Could not verify Quick Look signature in time. Try repairing Quick Look again." = "Die Quick-Look-Signatur konnte nicht rechtzeitig geprüft werden. Versuchen Sie erneut, Quick Look zu reparieren.";
+"Selection changed. Save a new ZIP before attaching it on GitHub." = "Auswahl geändert. Speichern Sie vor dem Anhängen auf GitHub ein neues ZIP.";
+"Deletion pending confirmation. Retry Delete shortly to confirm removal." = "Löschung wartet auf Bestätigung. Versuchen Sie das Löschen in Kürze erneut.";
+"Upload status unconfirmed. Continue to verify receipt or Delete to cancel." = "Upload-Status unbestätigt. Fahren Sie fort, um die Quittung zu prüfen, oder löschen Sie zum Abbrechen.";
+"Legacy restored report: review diagnostic text before continuing." = "Wiederhergestellter älterer Bericht: Prüfen Sie den Diagnosetext vor dem Fortfahren.";

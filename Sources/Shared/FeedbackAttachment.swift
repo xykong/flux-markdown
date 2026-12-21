@@ -316,16 +316,19 @@ private enum FeedbackAttachmentJournalLock {
             guard let path else { return -1 }
             return Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         }
-        if fd >= 0 {
-            defer {
-                _ = flock(fd, LOCK_UN)
-                Darwin.close(fd)
-            }
-            while flock(fd, LOCK_EX) != 0 {
-                if errno == EINTR { continue }
-                break
-            }
+        guard fd >= 0 else {
+            throw FeedbackAttachmentError.persistenceFailed
         }
+        var locked = false
+        defer {
+            if locked { _ = flock(fd, LOCK_UN) }
+            Darwin.close(fd)
+        }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw FeedbackAttachmentError.persistenceFailed
+        }
+        locked = true
         return try body()
     }
 }
@@ -351,11 +354,13 @@ private struct FeedbackAttachmentMetadataProjection: Decodable {
     let mode: String?
     let lastAttemptAt: Date?
     let uncertainDeletionRequestedAt: Date?
+    let hasCustomDiagnosticsSidecar: Bool?
 
     enum CodingKeys: String, CodingKey {
         case incident, notes, includeDiagnostics, displayName, fingerprint, key
         case receipt, sharePublic, opened, linked, created, zipSHA256, zipSize
         case uploadState, revision, mode, lastAttemptAt, uncertainDeletionRequestedAt
+        case hasCustomDiagnosticsSidecar
     }
 
     init(from decoder: Decoder) throws {
@@ -378,6 +383,7 @@ private struct FeedbackAttachmentMetadataProjection: Decodable {
         mode = try c.decodeIfPresent(String.self, forKey: .mode)
         lastAttemptAt = try c.decodeIfPresent(Date.self, forKey: .lastAttemptAt)
         uncertainDeletionRequestedAt = try c.decodeIfPresent(Date.self, forKey: .uncertainDeletionRequestedAt)
+        hasCustomDiagnosticsSidecar = try c.decodeIfPresent(Bool.self, forKey: .hasCustomDiagnosticsSidecar)
     }
 
     func toJob() throws -> FeedbackAttachmentJob {
@@ -400,7 +406,8 @@ private struct FeedbackAttachmentMetadataProjection: Decodable {
             revision: revision,
             mode: mode,
             lastAttemptAt: lastAttemptAt,
-            uncertainDeletionRequestedAt: uncertainDeletionRequestedAt
+            uncertainDeletionRequestedAt: uncertainDeletionRequestedAt,
+            hasCustomDiagnosticsSidecar: hasCustomDiagnosticsSidecar
         )
         try job.validateMetadata()
         return job
@@ -438,6 +445,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     var mode: String? = nil
     var lastAttemptAt: Date? = nil
     var uncertainDeletionRequestedAt: Date? = nil
+    var hasCustomDiagnosticsSidecar: Bool? = nil
 
     /// Receipt-less legacy jobs (missing `uploadState`) MUST default to `.uncertain` so
     /// Delete reconciles with the server and pruning never discards a live server key.
@@ -481,12 +489,14 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     var folder: URL { Self.root.appendingPathComponent(incident.id.uuidString, isDirectory: true) }
     var zip: URL { folder.appendingPathComponent("reproduction.zip") }
     var documentFile: URL { folder.appendingPathComponent("document.txt") }
+    var diagnosticsFile: URL { folder.appendingPathComponent("diagnostics.txt") }
     var metadataFile: URL { folder.appendingPathComponent("job.json") }
 
     enum CodingKeys: String, CodingKey {
         case incident, notes, includeDiagnostics, document, displayName, fingerprint, key
         case receipt, sharePublic, opened, linked, created, zipSHA256, zipSize
         case uploadState, revision, mode, lastAttemptAt, uncertainDeletionRequestedAt
+        case hasCustomDiagnosticsSidecar
     }
 
     init(
@@ -508,7 +518,8 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         revision: Int? = nil,
         mode: String? = nil,
         lastAttemptAt: Date? = nil,
-        uncertainDeletionRequestedAt: Date? = nil
+        uncertainDeletionRequestedAt: Date? = nil,
+        hasCustomDiagnosticsSidecar: Bool? = nil
     ) {
         self.incident = incident
         self.notes = notes
@@ -529,6 +540,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         self.mode = mode
         self.lastAttemptAt = lastAttemptAt
         self.uncertainDeletionRequestedAt = uncertainDeletionRequestedAt
+        self.hasCustomDiagnosticsSidecar = hasCustomDiagnosticsSidecar
     }
 
     init(from decoder: Decoder) throws {
@@ -552,6 +564,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         mode = try c.decodeIfPresent(String.self, forKey: .mode)
         lastAttemptAt = try c.decodeIfPresent(Date.self, forKey: .lastAttemptAt)
         uncertainDeletionRequestedAt = try c.decodeIfPresent(Date.self, forKey: .uncertainDeletionRequestedAt)
+        hasCustomDiagnosticsSidecar = try c.decodeIfPresent(Bool.self, forKey: .hasCustomDiagnosticsSidecar)
         try validateMetadata()
     }
 
@@ -576,6 +589,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         try c.encodeIfPresent(mode, forKey: .mode)
         try c.encodeIfPresent(lastAttemptAt, forKey: .lastAttemptAt)
         try c.encodeIfPresent(uncertainDeletionRequestedAt, forKey: .uncertainDeletionRequestedAt)
+        try c.encodeIfPresent(hasCustomDiagnosticsSidecar, forKey: .hasCustomDiagnosticsSidecar)
     }
 
     func validateMetadata() throws {
@@ -883,6 +897,14 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
 
             let key = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
             let documentText = draft.materialContext?.document ?? ""
+            let customDiagPayload: Data?
+            if draft.includeDiagnostics, let edited = draft.customDiagnostics {
+                let bytes = Data(edited.utf8)
+                guard bytes.count <= maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
+                customDiagPayload = bytes
+            } else {
+                customDiagPayload = nil
+            }
             let job = Self(
                 incident: draft.incident,
                 notes: draft.notes,
@@ -896,7 +918,8 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                 zipSize: candidateSize,
                 uploadState: .staged,
                 revision: 1,
-                mode: draft.materialContext?.mode ?? "document"
+                mode: draft.materialContext?.mode ?? "document",
+                hasCustomDiagnosticsSidecar: customDiagPayload != nil
             )
 
             // Stage a complete private job directory atomically before exposing it under the incident UUID.
@@ -906,10 +929,14 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             defer { if !committed { try? FileManager.default.removeItem(at: staging) } }
 
             let stagedDoc = staging.appendingPathComponent("document.txt")
+            let stagedDiag = staging.appendingPathComponent("diagnostics.txt")
             let stagedZip = staging.appendingPathComponent("reproduction.zip")
             let stagedMeta = staging.appendingPathComponent("job.json")
 
             try PrivateFileWriter.writeAtomic(Data(documentText.utf8), to: stagedDoc)
+            if let customDiagPayload {
+                try PrivateFileWriter.writeAtomic(customDiagPayload, to: stagedDiag)
+            }
             try PrivateFileWriter.writeAtomic(candidateBytes, to: stagedZip)
             let metaData = try JSONEncoder().encode(job)
             guard metaData.count <= maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
@@ -919,6 +946,10 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             let verifiedMeta = try decodeMetadata(from: stagedMeta, expectedID: draft.incident.id)
             let verifiedDoc = try BoundedFileReader.read(stagedDoc, maxBytes: FeedbackReproduction.inputLimit, rejectSymlink: true)
             guard String(data: verifiedDoc, encoding: .utf8) == documentText else { throw FeedbackAttachmentError.invalid }
+            if let customDiagPayload {
+                let verifiedDiag = try BoundedFileReader.read(stagedDiag, maxBytes: maxMetadataBytes, rejectSymlink: true)
+                guard verifiedDiag == customDiagPayload else { throw FeedbackAttachmentError.invalid }
+            }
             let verifiedZip = try BoundedFileReader.read(stagedZip, maxBytes: maxArchiveBytes, rejectSymlink: true)
             guard verifiedZip.count == candidateSize, FeedbackAttachmentClient.digest(verifiedZip) == candidateSHA,
                   verifiedMeta.key == key else { throw FeedbackAttachmentError.invalid }
@@ -1010,6 +1041,19 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         let draft = IncidentDraft(incident)
         draft.restoreNotes(notes)
         draft.includeDiagnostics = includeDiagnostics
+        if includeDiagnostics {
+            if hasCustomDiagnosticsSidecar == true {
+                if let diagData = try? BoundedFileReader.read(diagnosticsFile, maxBytes: Self.maxMetadataBytes, rejectSymlink: true),
+                   let diagText = String(data: diagData, encoding: .utf8) {
+                    draft.customDiagnostics = diagText
+                } else {
+                    draft.requiresDiagnosticsReview = true
+                }
+            } else if hasCustomDiagnosticsSidecar == nil {
+                // Legacy jobs created before custom diagnostics persistence may differ from default incident.report.
+                draft.requiresDiagnosticsReview = true
+            }
+        }
         draft.materialContext = FeedbackMaterialContext(
             document: resolvedDocument,
             sample: nil,
@@ -1239,16 +1283,20 @@ actor FeedbackAttachmentCoordinator {
         await acquire(incident)
         defer { release(incident) }
 
-        guard let job = try? FeedbackAttachmentJob.loadMetadataIfPresent(incident) else { return }
-        if let expectedKey, job.key != expectedKey { return }
-        guard !job.opened else { return }
-        _ = try? FeedbackAttachmentJob.updateMetadataCAS(
-            incident: incident,
-            expectedKey: job.key,
-            expectedRevision: job.effectiveRevision
-        ) { current in
-            current.opened = true
-            return true
+        for _ in 0..<3 {
+            guard let job = try? FeedbackAttachmentJob.loadMetadataIfPresent(incident) else { return }
+            if let expectedKey, job.key != expectedKey { return }
+            guard !job.opened else { return }
+            if let updated = try? FeedbackAttachmentJob.updateMetadataCAS(
+                incident: incident,
+                expectedKey: job.key,
+                expectedRevision: job.effectiveRevision
+            ) { current in
+                current.opened = true
+                return true
+            }, updated != nil {
+                return
+            }
         }
     }
 
@@ -1261,17 +1309,24 @@ actor FeedbackAttachmentCoordinator {
               job.effectiveUploadState == .uploaded,
               let receipt = job.receipt else { return }
         let expectedKey = job.key
-        let expectedRevision = job.effectiveRevision
         do {
             try await client.associate(receipt, issue: issue)
-            _ = try? FeedbackAttachmentJob.updateMetadataCAS(
-                incident: incident,
-                expectedKey: expectedKey,
-                expectedRevision: expectedRevision
-            ) { current in
-                guard current.effectiveUploadState == .uploaded else { return false }
-                current.linked = true
-                return true
+            for _ in 0..<3 {
+                guard let latest = try? FeedbackAttachmentJob.loadMetadataIfPresent(incident),
+                      latest.key == expectedKey,
+                      latest.effectiveUploadState == .uploaded else { return }
+                if latest.linked { return }
+                if let updated = try? FeedbackAttachmentJob.updateMetadataCAS(
+                    incident: incident,
+                    expectedKey: expectedKey,
+                    expectedRevision: latest.effectiveRevision
+                ) { current in
+                    guard current.effectiveUploadState == .uploaded else { return false }
+                    current.linked = true
+                    return true
+                }, updated != nil {
+                    return
+                }
             }
         } catch {
             // Retain capability; the next public Issue synchronization retries.

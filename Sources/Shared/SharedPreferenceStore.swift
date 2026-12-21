@@ -50,7 +50,7 @@ public class SharedPreferenceStore {
     private var dirtyValues: [String: Any] = [:]
     private var dirtyRemovals: Set<String> = []
     private let fileURL: URL
-    private let canWrite: Bool
+    private var canWrite: Bool
     private var lastFingerprint: FileFingerprint?
     private let queue = DispatchQueue(label: "com.xykong.Markdown.SharedPreferenceStore")
 
@@ -58,9 +58,10 @@ public class SharedPreferenceStore {
     /// stat-fingerprint (inode + nanosecond mtime/ctime + size) invalidation.
     private let alwaysReload: Bool
 
-    /// Test hooks to deterministically exercise simultaneous two-writer merge ordering.
+    /// Test hooks to deterministically exercise simultaneous two-writer merge ordering and reader races.
     var beforeDiskReadInSynchronize: (() -> Void)?
     var afterDiskReadBeforeWriteInSynchronize: (() -> Void)?
+    var afterDiskReadBeforeFingerprintCapture: (() -> Void)?
 
     private static let processLockTableLock = NSLock()
     private static var processLocksByPath: [String: NSLock] = [:]
@@ -74,7 +75,7 @@ public class SharedPreferenceStore {
         return lock
     }
 
-    private func withFileWriteLock<T>(_ body: () -> T) -> T {
+    private func withFileWriteLock<T>(_ body: () -> T) -> T? {
         let dir = fileURL.deletingLastPathComponent()
         let lockURL = dir.appendingPathComponent(".\(fileURL.lastPathComponent).lock")
         let lockKey = lockURL.standardizedFileURL.path
@@ -86,17 +87,54 @@ public class SharedPreferenceStore {
             guard let path else { return -1 }
             return Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         }
-        if fd >= 0 {
-            defer {
-                _ = flock(fd, LOCK_UN)
-                Darwin.close(fd)
+        guard fd >= 0 else {
+            os_log("Failed to open preference lock file (errno=%d)", log: logger, type: .error, errno)
+            return nil
+        }
+        var locked = false
+        defer {
+            if locked { _ = flock(fd, LOCK_UN) }
+            Darwin.close(fd)
+        }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            os_log("Failed to acquire preference lock file (errno=%d)", log: logger, type: .error, errno)
+            return nil
+        }
+        locked = true
+        return body()
+    }
+
+    private func ensureWritableLocked() -> Bool {
+        if canWrite { return true }
+        let dir = fileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if FileManager.default.isWritableFile(atPath: dir.path) {
+            canWrite = true
+            return true
+        }
+        return false
+    }
+
+    private static func loadValidatedSnapshot(
+        from fileURL: URL,
+        afterReadHook: (() -> Void)? = nil
+    ) -> (dict: [String: Any]?, fingerprint: FileFingerprint?, fileExists: Bool) {
+        for attempt in 0..<2 {
+            let before = fileFingerprint(of: fileURL)
+            let dict = NSDictionary(contentsOf: fileURL) as? [String: Any]
+            if attempt == 0 { afterReadHook?() }
+            let after = fileFingerprint(of: fileURL)
+            if before == after {
+                let exists = (after != nil) || FileManager.default.fileExists(atPath: fileURL.path)
+                return (dict, after, exists)
             }
-            while flock(fd, LOCK_EX) != 0 {
-                if errno == EINTR { continue }
-                break
+            if attempt == 1 {
+                let exists = (after != nil) || FileManager.default.fileExists(atPath: fileURL.path)
+                return (dict, nil, exists)
             }
         }
-        return body()
+        return (nil, nil, FileManager.default.fileExists(atPath: fileURL.path))
     }
 
     /// Creates a store backed by the default shared plist location.
@@ -122,10 +160,12 @@ public class SharedPreferenceStore {
         // since createDirectory can succeed for an existing directory even without write access.
         self.canWrite = FileManager.default.isWritableFile(atPath: dir.path)
 
-        // Load existing preferences from file
-        if let dict = NSDictionary(contentsOf: fileURL) as? [String: Any] {
+        // Load existing preferences from file with before/after fingerprint validation so
+        // an intervening atomic replacement never pairs old values with a new fingerprint.
+        let initial = Self.loadValidatedSnapshot(from: fileURL)
+        if let dict = initial.dict {
             self.cache = dict
-            self.lastFingerprint = Self.fileFingerprint(of: fileURL)
+            self.lastFingerprint = initial.fingerprint
         } else {
             self.cache = [:]
             self.lastFingerprint = nil
@@ -303,7 +343,7 @@ public class SharedPreferenceStore {
     /// and fingerprint update across instances and processes using a stable advisory lock file.
     @discardableResult
     private func _synchronizeUnsafe() -> Bool {
-        guard canWrite else { return false }
+        guard ensureWritableLocked() else { return false }
         if dirtyValues.isEmpty && dirtyRemovals.isEmpty {
             return true
         }
@@ -347,32 +387,38 @@ public class SharedPreferenceStore {
                 os_log("Failed to write preferences to %{private}@", log: logger, type: .error, fileURL.path)
             }
             return success
-        }
+        } ?? false
     }
 
     /// Must be called within `queue.sync`.
-    /// Uses nanosecond stat fingerprint (device, inode, size, mtime, ctime) so both
-    /// host and extension catch atomic/same-second updates immediately while avoiding
-    /// redundant plist re-parses when the file has not changed.
+    /// Uses nanosecond stat fingerprint (device, inode, size, mtime, ctime) with before/after
+    /// validation so both host and extension catch atomic/same-second updates immediately and
+    /// never associate an older dictionary with a newer replacement fingerprint.
     private func reloadIfNeeded() {
         let current = Self.fileFingerprint(of: fileURL)
-        guard current != lastFingerprint else { return }
+        guard current != lastFingerprint || lastFingerprint == nil else { return }
+        if current == nil && lastFingerprint == nil && !FileManager.default.fileExists(atPath: fileURL.path) {
+            return
+        }
         reloadFromDisk()
-        lastFingerprint = current
     }
 
     /// Must be called within `queue.sync`. Replays any pending local dirty keys on top of
     /// newly loaded disk contents so external writes never clobber unsaved local edits.
     private func reloadFromDisk() {
+        let snapshot = Self.loadValidatedSnapshot(from: fileURL, afterReadHook: afterDiskReadBeforeFingerprintCapture)
         var loaded: [String: Any]
-        if let dict = NSDictionary(contentsOf: fileURL) as? [String: Any] {
+        if let dict = snapshot.dict {
             loaded = dict
-        } else if FileManager.default.fileExists(atPath: fileURL.path) {
+            lastFingerprint = snapshot.fingerprint
+        } else if snapshot.fileExists {
             os_log("WARNING: plist at %{private}@ exists but failed to parse — keeping cached values",
                    log: logger, type: .error, fileURL.path)
             loaded = cache
+            lastFingerprint = nil
         } else {
             loaded = [:]
+            lastFingerprint = nil
         }
         for key in dirtyRemovals {
             loaded.removeValue(forKey: key)

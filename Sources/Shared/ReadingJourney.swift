@@ -10,16 +10,30 @@ struct ReadingSnapshot: Codable, Equatable {
     var top: Double
     var scrollY: Double
     var zoom: Double
+    var sourceLine: Int?
     static let initial = ReadingSnapshot(id:"", hash:"", index:0, top:0, scrollY:0, zoom:1)
-    var valid: Bool { id.utf8.count <= 1024 && hash.utf8.count <= 16 && (0...1_000_000).contains(index) && top.isFinite && abs(top) <= 10_000_000 && scrollY.isFinite && (0...1_000_000_000).contains(scrollY) && zoom.isFinite && (0.5...3).contains(zoom) }
+    var valid: Bool {
+        let validLine = sourceLine.map { (1...10_000_000).contains($0) } ?? true
+        return id.utf8.count <= 1024 && hash.utf8.count <= 16 && (0...1_000_000).contains(index) && top.isFinite && abs(top) <= 10_000_000 && scrollY.isFinite && (0...1_000_000_000).contains(scrollY) && zoom.isFinite && (0.5...3).contains(zoom) && validLine
+    }
     init?(body: Any) {
-        guard let value=body as? [String:Any], Set(value.keys)==Set(["id","hash","index","top","scrollY","zoom"]),
+        let requiredKeys = Set(["id","hash","index","top","scrollY","zoom"])
+        let allowedKeys = requiredKeys.union(["sourceLine"])
+        guard let value=body as? [String:Any],
+              requiredKeys.isSubset(of: value.keys),
+              Set(value.keys).isSubset(of: allowedKeys),
               let data=try? JSONSerialization.data(withJSONObject:value),
               let decoded=try? JSONDecoder().decode(Self.self,from:data), decoded.valid else {return nil}
         self=decoded
     }
-    init(id:String,hash:String,index:Int,top:Double,scrollY:Double,zoom:Double) {self.id=id;self.hash=hash;self.index=index;self.top=top;self.scrollY=scrollY;self.zoom=zoom}
-    var object: [String:Any] { ["id":id,"hash":hash,"index":index,"top":top,"scrollY":scrollY,"zoom":zoom] }
+    init(id:String,hash:String,index:Int,top:Double,scrollY:Double,zoom:Double,sourceLine:Int? = nil) {
+        self.id=id;self.hash=hash;self.index=index;self.top=top;self.scrollY=scrollY;self.zoom=zoom;self.sourceLine=sourceLine
+    }
+    var object: [String:Any] {
+        var dict: [String:Any] = ["id":id,"hash":hash,"index":index,"top":top,"scrollY":scrollY,"zoom":zoom]
+        if let sourceLine { dict["sourceLine"] = sourceLine }
+        return dict
+    }
 }
 
 protocol DocumentOpening: AnyObject {
@@ -37,6 +51,7 @@ final class ReadingJourneyStore:ObservableObject {
     private func changed() {objectWillChange.send();NotificationCenter.default.post(name:Self.changed,object:nil)}
     private let defaults: UserDefaults
     private let key="readingSnapshots.v1"
+    private let recordsLock = NSLock()
     private var records: [Entry]=[]
     private(set) var history: [Entry]=[]
     private(set) var committedCursor = -1
@@ -57,14 +72,20 @@ final class ReadingJourneyStore:ObservableObject {
     var canForward:Bool {cursor>=0 && cursor<history.count-1}
     func state(for url:URL)->ReadingSnapshot? {
         let targetPath = Self.path(url)
+        recordsLock.lock()
+        defer { recordsLock.unlock() }
         return records.first { $0.path == targetPath }?.state
     }
     func save(_ state:ReadingSnapshot,for url:URL) {
         guard url.isFileURL,state.valid else{return}
         let path=Self.path(url)
+        let encoded: Data?
+        recordsLock.lock()
         records.removeAll{$0.path==path};records.insert(Entry(path:path,state:state),at:0)
         records=Array(records.prefix(100))
-        if let data=try? JSONEncoder().encode(records){defaults.set(data,forKey:key)}
+        encoded = try? JSONEncoder().encode(records)
+        recordsLock.unlock()
+        if let data = encoded { defaults.set(data, forKey: key) }
         // Always update the displayed committed entry (never an uncommitted pendingTargetCursor).
         if history.indices.contains(committedCursor),history[committedCursor].path==path{history[committedCursor].state=state}
     }
@@ -208,7 +229,7 @@ final class ReadingJourneyBridge {
         webView.callAsyncJavaScript("window.closeDiagramFocus?.();window.restoreReadingState?.(state)",arguments:["state":state.object],in:nil,in:.page){_ in}
         (webView as? NativeMagnifyingWebView)?.adoptReadingZoom(CGFloat(state.zoom))
     }
-    static func handle(_ message:WKScriptMessage,url:URL?,generation:String,allowNavigation:Bool) {
+    static func handle(_ message:WKScriptMessage,url:URL?,generation:String,allowNavigation:Bool,allowSave:Bool = true) {
         guard RendererBridgePolicy.accepts(message),let url,
               let body=message.body as? [String:Any],body["generation"] as? String==generation,
               body["documentId"] as? String==ReadingJourneyStore.documentID(url),
@@ -216,7 +237,11 @@ final class ReadingJourneyBridge {
               let action=body["action"] as? String else{return}
         let store=ReadingJourneyStore.shared
         switch action {
-        case "save":if let state=body["state"].flatMap(ReadingSnapshot.init(body:)){store.save(state,for:url);(message.webView as? NativeMagnifyingWebView)?.adoptReadingZoom(CGFloat(state.zoom))}
+        case "save":
+            if allowSave, let state=body["state"].flatMap(ReadingSnapshot.init(body:)){
+                store.save(state,for:url)
+                (message.webView as? NativeMagnifyingWebView)?.adoptReadingZoom(CGFloat(state.zoom))
+            }
         case "jump":if allowNavigation,let before=body["before"].flatMap(ReadingSnapshot.init(body:)),let after=body["after"].flatMap(ReadingSnapshot.init(body:)){store.jump(in:url,from:before,to:after)}
         case "navigate":if allowNavigation,let direction=body["direction"] as? Int,[-1,1].contains(direction),let state=body["state"].flatMap(ReadingSnapshot.init(body:)){store.navigate(direction,from:url,state:state)}
         case "availability":break

@@ -2,11 +2,24 @@ import AppKit
 import Foundation
 
 extension UsageTelemetry {
-    static func showPreferenceFailure() {
+    static func showPreferenceFailure(requestedEnabled: Bool = false, onSuccess: ((Bool) -> Void)? = nil) {
         let incident = ErrorFeedback.capture(.usageSettings)
-        ErrorFeedback.present(incident, recoveryTitle: ErrorFeedback.text("Turn Off Usage Statistics"), recovery: {
-            if !shared.setEnabled(false) { showPreferenceFailure() }
-        })
+        let titleKey = requestedEnabled ? "Turn On Usage Statistics" : "Turn Off Usage Statistics"
+        let guidanceKey = requestedEnabled
+            ? "FluxMarkdown could not save your usage statistics preference. Try turning usage statistics on again."
+            : "FluxMarkdown could not save your usage statistics preference. Try turning usage statistics off again."
+        ErrorFeedback.present(
+            incident,
+            guidance: ErrorFeedback.text(guidanceKey),
+            recoveryTitle: ErrorFeedback.text(titleKey),
+            recovery: {
+                if shared.setEnabled(requestedEnabled) {
+                    onSuccess?(requestedEnabled)
+                } else {
+                    showPreferenceFailure(requestedEnabled: requestedEnabled, onSuccess: onSuccess)
+                }
+            }
+        )
     }
 }
 
@@ -40,9 +53,21 @@ final class UsageTelemetrySession {
         }
     }
     func setHostVisible(_ visible: Bool) { hostVisible = visible; if visible { sample(seconds: 0) } else { flush() } }
-    func rendered() { ready = true; sample(seconds: 0) }
+    func rendered() {
+        ready = true
+        if document != nil && timer == nil {
+            lastTick = ProcessInfo.processInfo.systemUptime
+            timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+        }
+        sample(seconds: 0)
+    }
     func rendering() { flush(); ready = false }
+    /// Pauses reading counters during renderer termination while preserving session identity,
+    /// visibility, and view-counted state so same-window recovery resumes seconds without double-counting views.
+    func pauseForRendererLoss() { flush(); timer?.invalidate(); timer = nil; ready = false }
     func stop() { flush(); timer?.invalidate(); timer = nil; ready = false; counted = false; document = nil; hostVisible = false }
+    /// Test hook allowing deterministic tick advancement without waiting for a 1s RunLoop timer.
+    func simulateTickForTesting(seconds: Int = 1, now: Date = Date()) { sample(seconds: seconds, now: now) }
     deinit { flush(); timer?.invalidate() }
     private func flush() {
         if pendingSeconds > 0 { telemetry.record(source: source, seconds: pendingSeconds, views: 0, installationID: generation, now: pendingDate) }
@@ -54,7 +79,7 @@ final class UsageTelemetrySession {
         guard elapsed > 0, elapsed < 2.5 else { flush(); return }
         sample(seconds: 1)
     }
-    private func sample(seconds: Int) {
+    private func sample(seconds: Int, now: Date = Date()) {
         guard ready, document != nil, let view else { return }
         if source == "quicklook" {
             guard hostVisible else { flush(); return }
@@ -62,7 +87,7 @@ final class UsageTelemetrySession {
             guard let window = view.window, window.isVisible, !window.isMiniaturized,
                   window.occlusionState.contains(.visible), NSApp.isActive, window.isKeyWindow else { flush(); return }
         }
-        let now = Date(), second = Int(now.timeIntervalSince1970)
+        let second = Int(now.timeIntervalSince1970)
         if seconds > 0 { guard second != lastSecond else { return }; lastSecond = second }
         guard let state = telemetry.readSnapshot() else { pendingSeconds = 0; return }
         if generation != state.installationID { pendingSeconds = 0; counted = false; generation = state.installationID }

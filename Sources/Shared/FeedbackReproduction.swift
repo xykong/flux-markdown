@@ -106,16 +106,24 @@ enum FeedbackReproduction {
         return Snapshot(source: source)
     }
 
-    /// Includes explicit inline, HTML and reference-definition image destinations.
+    /// Includes explicit inline, HTML and reference-definition image destinations using the shared
+    /// bounded CommonMark destination grammar (angle brackets with spaces, balanced parentheses, escapes).
     /// Strict O(N) forward-only parser: never rescans suffixes on unmatched openers and supports cancellation.
     static func references(_ source: String, shouldCancel: (() -> Bool)? = nil) -> [String] {
         let units = Array(source.utf16)
         let count = units.count
         var found = Set<String>()
-        var i = 0
-        var atLineStart = true
-        var leadingSpaces = 0
         var steps = 0
+
+        // 1. Reference definitions via the shared CommonMark definition scanner
+        //    (handles blockquotes, lists, multi-line labels, optional newline after ':', `<cat photo.png>`, `cat(1).png`, escapes).
+        let defs = MarkdownImageDataCollector.collectReferenceDefinitions(units: units, ops: &steps, shouldCancel: shouldCancel)
+        if shouldCancel?() == true { return [] }
+        for dest in defs.values where !dest.isEmpty {
+            found.insert(dest)
+        }
+
+        var i = 0
         var nextGTCached = -1
         var noGTToEnd = false
 
@@ -131,110 +139,37 @@ enum FeedbackReproduction {
             if (steps & 4095) == 0, shouldCancel?() == true { return [] }
             let u = units[i]
 
-            if isNewline(u) {
-                atLineStart = true
-                leadingSpaces = 0
-                i += 1
+            if u == 0x5C { // backslash escape
+                i += 2
                 continue
             }
 
-            // 1. Reference definition at start of line (0-3 leading spaces): `[label]: <dest>` or `[label]: dest`
-            if atLineStart {
-                if u == 0x20 && leadingSpaces < 3 {
-                    leadingSpaces += 1
-                    i += 1
-                    continue
-                }
-                atLineStart = false
-                if u == 0x5B { // '['
-                    var j = i + 1
-                    while j < count && !isNewline(units[j]) && units[j] != 0x5D && units[j] != 0x5B {
-                        j += 1
-                    }
-                    if j > i + 1, j + 1 < count, units[j] == 0x5D, units[j + 1] == 0x3A { // "]:"
-                        var k = j + 2
-                        while k < count && isWS(units[k]) { k += 1 }
-                        if k < count && !isNewline(units[k]) {
-                            let destStart: Int
-                            let destEnd: Int
-                            if units[k] == 0x3C { // '<'
-                                destStart = k + 1
-                                var m = destStart
-                                while m < count && !isAnyWS(units[m]) && units[m] != 0x3E && units[m] != 0x3C {
-                                    m += 1
-                                }
-                                destEnd = m
-                                i = (m < count && units[m] == 0x3E) ? m + 1 : m
-                            } else {
-                                destStart = k
-                                var m = destStart
-                                while m < count && !isAnyWS(units[m]) && units[m] != 0x3C && units[m] != 0x3E {
-                                    m += 1
-                                }
-                                destEnd = m
-                                i = m
-                            }
-                            if destEnd > destStart {
-                                found.insert(slice(destStart, destEnd))
-                            }
-                            continue
-                        }
-                    }
-                    // Advance monotonically past the failed '[' without revisiting inner bytes.
-                    i += 1
-                    continue
-                }
-            }
-
-            // 2. Inline Markdown image: `![alt](dest ...)` (strictly single-line alt, bounded monotonic advance)
+            // 2. Inline Markdown image: `![alt](<cat photo.png>)` / `![alt](cat(1).png "title")`
             if u == 0x21, i + 1 < count, units[i + 1] == 0x5B { // "!["
                 var j = i + 2
-                while j < count && !isNewline(units[j]) && units[j] != 0x5D {
-                    // Restart monotonically if another `![` appears before `]`
-                    if units[j] == 0x21 && j + 1 < count && units[j + 1] == 0x5B {
+                var bracketDepth = 0
+                while j < count && !isNewline(units[j]) {
+                    let ch = units[j]
+                    if ch == 0x5C && j + 1 < count { j += 2; continue }
+                    if ch == 0x21 && j + 1 < count && units[j + 1] == 0x5B && bracketDepth == 0 {
                         break
+                    }
+                    if ch == 0x5B { bracketDepth += 1 }
+                    else if ch == 0x5D {
+                        if bracketDepth == 0 { break }
+                        bracketDepth -= 1
                     }
                     j += 1
                 }
                 if j < count && units[j] == 0x5D && j + 1 < count && units[j + 1] == 0x28 { // "]("
-                    var k = j + 2
-                    while k < count && isAnyWS(units[k]) { k += 1 }
-                    if k < count {
-                        let destStart: Int
-                        let destEnd: Int
-                        var m: Int
-                        if units[k] == 0x3C { // '<'
-                            destStart = k + 1
-                            m = destStart
-                            while m < count && !isAnyWS(units[m]) && units[m] != 0x3E && units[m] != 0x3C && units[m] != 0x29 {
-                                m += 1
-                            }
-                            destEnd = m
-                            if m < count && units[m] == 0x3E { m += 1 }
-                        } else {
-                            destStart = k
-                            m = destStart
-                            while m < count && !isAnyWS(units[m]) && units[m] != 0x3C && units[m] != 0x3E && units[m] != 0x29 {
-                                m += 1
-                            }
-                            destEnd = m
-                        }
-                        // Scan forward for closing ')' on this tag (bounded to 1024 units past destEnd).
-                        let closeLimit = min(count, m + 1024)
-                        var closeIdx = m
-                        while closeIdx < closeLimit && units[closeIdx] != 0x29 && !isNewline(units[closeIdx]) {
-                            closeIdx += 1
-                        }
-                        if destEnd > destStart && closeIdx < closeLimit && units[closeIdx] == 0x29 {
-                            found.insert(slice(destStart, destEnd))
-                            i = closeIdx + 1
-                            continue
-                        }
-                        i = max(i + 2, m)
-                        continue
+                    if let dest = MarkdownImageDataCollector.parseInlineDestination(units: units, openParen: j + 1, ops: &steps),
+                       !dest.isEmpty {
+                        found.insert(dest)
                     }
+                    i = j + 2
+                    continue
                 }
-                // Advance monotonically to j so unmatched `![` openers never rescan the same line suffix.
+                // Advance monotonically past unmatched `![` so suffixes are never rescanned.
                 i = max(i + 2, j)
                 continue
             }

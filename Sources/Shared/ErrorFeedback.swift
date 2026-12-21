@@ -6,6 +6,8 @@ final class IncidentDraft {
     var includeDiagnostics = true
     var notes = ""
     var customDiagnostics: String? = nil
+    var textEditRevision: UInt64 = 0
+    var requiresDiagnosticsReview = false
     var materialRevision: UInt64 = 0
     var explicitMaterialSelection = false
     private var didPrepareDefaultContent = false
@@ -92,17 +94,22 @@ enum ErrorFeedback {
         if let existing = drafts[incoming.incident.id] {
             if existing !== incoming {
                 if incoming.explicitMaterialSelection || incoming.materialRevision > existing.materialRevision {
-                    // Explicit new material revision replaces any older selection and invalidates prior consent & packages.
+                    // Explicit new material revision replaces attachment fields and invalidates prior consent & packages,
+                    // while preserving newer notes/diagnostics edits made in an already-open review panel.
                     existing.materialContext = incoming.materialContext
                     existing.attachmentResources = incoming.attachmentResources
-                    existing.includeDiagnostics = incoming.includeDiagnostics
                     existing.includeDocument = incoming.includeDocument
-                    existing.notes = incoming.notes
-                    existing.customDiagnostics = incoming.customDiagnostics
+                    if incoming.textEditRevision >= existing.textEditRevision {
+                        existing.includeDiagnostics = incoming.includeDiagnostics
+                        existing.notes = incoming.notes
+                        existing.customDiagnostics = incoming.customDiagnostics
+                        existing.textEditRevision = incoming.textEditRevision
+                    }
                     existing.materialRevision = max(existing.materialRevision &+ 1, incoming.materialRevision)
                     existing.explicitMaterialSelection = true
                     existing.shareAttachment = false
                     existing.restoredUpload = false
+                    existing.requiresDiagnosticsReview = false
                     existing.attachmentURL = nil
                     existing.attachmentFingerprint = nil
                     existing.attachmentZipSHA256 = nil
@@ -146,7 +153,7 @@ enum ErrorFeedback {
     static var disclosure: String { text("Opens GitHub with this error and system information. You confirm publication there.") + " " + text("FluxMarkdown can check this public Issue for replies while running. Manage reminders in My Feedback.") }
 
     @discardableResult static func capture(_ kind: FailureKind, error: Error? = nil,
-                                          phase: IncidentPhase = .failed, scope: UUID? = nil, reason: IncidentReason? = nil, targetVersion: String? = nil, renderingBlocker: FailureKind? = nil) -> ErrorIncident {
+                                          phase: IncidentPhase = .failed, scope: UUID? = nil, reason: IncidentReason? = nil, targetVersion: String? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil) -> ErrorIncident {
         let source: IncidentSource = Bundle.main.bundleIdentifier == "com.xykong.Markdown.QuickLook" ? .quicklook : .app
         var environment = DiagnosticEnvironment.current()
         if let targetVersion { environment["targetVersion"] = targetVersion }
@@ -154,7 +161,7 @@ enum ErrorFeedback {
         let settings = [.attribution, .update, .browser, .link, .fileRead, .fileTooLarge].contains(kind)
             ? allSettings.filter { $0.key == "uiLanguage" } : allSettings
         var incident = ErrorIncident(kind: kind, source: source, phase: phase, scope: scope, error: error,
-                                     environment: environment, settings: settings)
+                                     environment: environment, settings: settings, stage: stage)
         if kind == .update, let error {
             incident.updateSession = UpdateDiagnostics.shared.freeze(error: error)
         }
@@ -187,7 +194,7 @@ enum ErrorFeedback {
             }
             return
         }
-        let (draft, _) = remember(requestDraft)
+        let (draft, materialChanged) = remember(requestDraft)
         guard pending.count < 100 else { failure?(draft); return }
         guard pending.insert(draft.incident.id).inserted else { return }
         if collectSupplement, draft.includeDiagnostics, draft.incident.quickLookCheck == nil,
@@ -231,14 +238,19 @@ enum ErrorFeedback {
                 if !success { failure?(draft) }
             }
         } else {
-            if review { pending.remove(draft.incident.id); showDraft(draft); return }
-            reportPrepared?(draft.incident)
+            if review {
+                pending.remove(draft.incident.id)
+                showDraft(draft, forceInvalidateConsent: materialChanged)
+                return
+            }
             let attachedPublic = draft.includeDocument && draft.shareAttachment ? draft.uploadedAttachment : nil
             let attachedPrivate = draft.includeDocument && !draft.shareAttachment ? draft.uploadedAttachmentReference : nil
             let opened = openURL(draft.incident.feedbackURL(includeDiagnostics: draft.includeDiagnostics, notes: draft.notes, attachment: attachedPublic, attachmentReference: attachedPrivate, customDiagnostics: draft.customDiagnostics))
             // Keep the same draft reachable even if the browser later fails to load/sign in.
             if !opened { if let failure { failure(draft) } else { showDraft(draft, failed: true) } }
             else {
+                // Register for follow-up Issue discovery only after the browser handoff actually succeeded.
+                reportPrepared?(draft.incident)
                 windows[draft.incident.id]?.updateStatus(failed: false)
                 // Coordinate `opened` persistence through FeedbackAttachmentCoordinator so it can never revive a deleted job.
                 if attachedPublic != nil || attachedPrivate != nil {
@@ -346,7 +358,7 @@ enum ErrorFeedback {
             DispatchQueue.main.async { present(incident, guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery) }; return
         }
         let draft = IncidentDraft(incident), alert = NSAlert()
-        alert.messageText = text(incident.kind.title)
+        alert.messageText = text(incident.displayTitle)
         alert.informativeText = text(guidance ?? incident.guidance)
         if let recoveryTitle, recovery != nil { alert.addButton(withTitle: text(recoveryTitle)) }
         alert.addButton(withTitle: text("Report This Problem"))
@@ -364,8 +376,9 @@ enum ErrorFeedback {
         else if selected == 0 && reportIndex == 1 { recovery?() }
     }
 
-    static func showDraft(_ incoming: IncidentDraft, failed: Bool = false, bringForward: Bool = true) {
-        let (draft, materialChanged) = remember(incoming)
+    static func showDraft(_ incoming: IncidentDraft, failed: Bool = false, bringForward: Bool = true, forceInvalidateConsent: Bool = false) {
+        let (draft, rememberedChange) = remember(incoming)
+        let materialChanged = forceInvalidateConsent || rememberedChange
         draft.prepareDefaultContent()
         if let existing = windows[draft.incident.id] {
             existing.refreshFromDraft(invalidateConsent: materialChanged, failed: failed)
@@ -406,11 +419,11 @@ final class RendererErrorRegistry {
         sourceLineOffset = nil
         return scope.uuidString
     }
-    func nativeFailure(_ kind: FailureKind, error: Error? = nil, reason: IncidentReason? = nil, renderingBlocker: FailureKind? = nil) -> ErrorIncident {
-        let key = "native:" + kind.rawValue + ":" + (reason?.rawValue ?? "none") + ":" + (renderingBlocker?.rawValue ?? "none")
+    func nativeFailure(_ kind: FailureKind, error: Error? = nil, reason: IncidentReason? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil) -> ErrorIncident {
+        let key = "native:" + kind.rawValue + ":" + (reason?.rawValue ?? "none") + ":" + (renderingBlocker?.rawValue ?? "none") + ":" + (stage ?? "none")
         let codes = ErrorIncident(kind: kind, source: .app, error: error).codes
         if let existing = incidents[key], existing.codes == codes { return existing }
-        let incident = ErrorFeedback.capture(kind, error: error, scope: scope, reason: reason, renderingBlocker: renderingBlocker)
+        let incident = ErrorFeedback.capture(kind, error: error, scope: scope, reason: reason, renderingBlocker: renderingBlocker, stage: stage)
         incidents[key] = incident
         return incident
     }

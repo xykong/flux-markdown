@@ -133,15 +133,27 @@ struct ErrorIncident: Codable {
     var historyUnavailable: Bool?
     var reason: IncidentReason?
     var renderingBlocker: FailureKind?
+    var stage: String?
     var quickLookCheck: IncidentQuickLookCheck?
     var updateSession: UpdateSessionSnapshot?
 
+    static let allowedStages: Set<String> = [
+        "preference-save", "relaunch",
+        "signature-launch", "signature-timeout", "signature-invalid",
+        "pluginkit-add", "pluginkit-use", "qlmanage-reset",
+        "validate-input", "read-input", "load-renderer", "render-markdown",
+        "prepare-export", "print-pdf", "commit-pdf", "timeout",
+        "export-diagram", "export-image", "export-timeout"
+    ]
+
     init(kind: FailureKind, source: IncidentSource, phase: IncidentPhase = .failed, scope: UUID? = nil,
-         error: Error? = nil, environment: [String: String] = [:], settings: [String: String] = [:]) {
+         error: Error? = nil, environment: [String: String] = [:], settings: [String: String] = [:],
+         stage: String? = nil) {
         schema = 1; id = UUID(); self.scope = scope ?? id; date = Date()
         self.kind = kind; self.source = source; self.phase = phase
         self.environment = Self.cleanEnvironment(environment)
         self.settings = Self.cleanSettings(settings)
+        self.stage = stage.flatMap { Self.allowedStages.contains($0) ? $0 : nil }
         var chain: [IncidentCode] = [], current = error as NSError?
         while let item = current, chain.count < 8 {
             chain.append(IncidentCode(domain: IncidentCode.domains.contains(item.domain) ? item.domain : "other", code: item.code))
@@ -167,6 +179,7 @@ struct ErrorIncident: Codable {
         self.historyUnavailable = other.historyUnavailable
         self.reason = other.reason
         self.renderingBlocker = other.renderingBlocker
+        self.stage = other.stage
         self.quickLookCheck = other.quickLookCheck
         self.updateSession = other.updateSession
     }
@@ -217,14 +230,36 @@ struct ErrorIncident: Codable {
         }
     }
 
+    var displayTitle: String {
+        if kind == .relaunch && stage == "preference-save" {
+            return "Preference could not be saved"
+        }
+        return kind.title
+    }
+
     var guidance: String {
-        if renderingBlocker == .math { return FailureKind.math.guidance }
+        if kind == .relaunch && stage == "preference-save" {
+            return "Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions."
+        }
+        if kind == .quickLook && (stage == "signature-timeout" || stage == "signature-launch") {
+            return "Could not verify Quick Look signature in time. Try repairing Quick Look again."
+        }
+        if let renderingBlocker {
+            switch renderingBlocker {
+            case .math: return FailureKind.math.guidance
+            case .mermaid: return FailureKind.mermaid.guidance
+            case .images: return "Some images could not be loaded for export. Choose the image folder or check the image paths, then try again."
+            case .renderer: return "Export preparation timed out while waiting for the page to finish rendering. Try exporting again."
+            default: break
+            }
+        }
         if isEncodingFailure { return Self.unsupportedEncodingGuidance }
         return kind.guidance
     }
 
     var isValid: Bool {
-        (renderingBlocker == nil || (renderingBlocker == .math && [.exportHTML, .exportPDF].contains(kind))) &&
+        (renderingBlocker == nil || ([.math, .mermaid, .images, .renderer].contains(renderingBlocker!) && [.exportHTML, .exportPDF].contains(kind))) &&
+        (stage == nil || Self.allowedStages.contains(stage!)) &&
         schema == 1 && (-62135596800...253402300799).contains(date.timeIntervalSince1970) && codes.count <= 8 && steps.count <= 12 &&
         (quickLookCheck?.isValid ?? true) && (updateSession?.isValid ?? true) && settingChanges.count <= 5 && settingChanges.allSatisfy(\.isValid) &&
         (previewTest == nil || ["rendered", "unconfirmed", "not-run"].contains(previewTest!)) &&
@@ -247,6 +282,7 @@ struct ErrorIncident: Codable {
         lines += ["", "## Related operation events"] + steps.map { "- \(formatter.string(from: $0.date)): \($0.kind.rawValue) / \($0.phase.rawValue)" }
         if let updateSession { lines += updateSession.report }
         if let reason { lines += ["Failure category: \(reason.rawValue)"] }
+        if let stage { lines += ["Stage: \(stage)"] }
         if let renderingBlocker { lines += ["Rendering blocker: \(renderingBlocker.rawValue)"] }
         if historyUnavailable == true { lines += ["", "Some diagnostic information is unavailable. This report includes the current incident."] }
         if let previewTest { lines += ["", "Last explicit preview test (historical, not proof of current rendering): \(previewTest)"] }
@@ -306,7 +342,7 @@ struct ErrorIncident: Codable {
         }
         return c.url!
     }
-    private var titleForReport: String { kind.title }
+    private var titleForReport: String { displayTitle }
 }
 
 final class ErrorIncidentStore {

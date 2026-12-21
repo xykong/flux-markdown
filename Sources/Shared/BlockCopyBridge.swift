@@ -26,6 +26,11 @@ final class BlockCopyBridge {
         return pasteboard.setString(text, forType: .string)
     }
 
+    func reset() {
+        scope = ""
+        lastRequestID = 0
+    }
+
     func acceptSequence(_ request: Request) -> Bool {
         if scope != request.generation { scope = request.generation; lastRequestID = 0 }
         guard let id = UInt64(request.id), id > lastRequestID else { return false }

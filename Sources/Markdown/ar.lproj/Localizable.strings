@@ -427,3 +427,17 @@
 "Could not clear settings history on disk. Try again or check disk permissions." = "تعذّر مسح سجل الإعدادات من القرص. حاول مرة أخرى أو تحقق من أذونات القرص.";
 "Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions." = "تعذّر حفظ تفضيلك. أبقِ FluxMarkdown مفتوحًا وحاول مرة أخرى، أو تحقق من مساحة القرص والأذونات.";
 "Could not copy the link. Select it below to copy manually." = "تعذّر نسخ الرابط. حدّده أدناه لنسخه يدويًا.";
+
+"Could not save the report." = "تعذر حفظ التقرير.";
+"Turn On Usage Statistics" = "تفعيل إحصاءات الاستخدام";
+"FluxMarkdown could not save your usage statistics preference. Try turning usage statistics on again." = "تعذر على FluxMarkdown حفظ تفضيل إحصاءات الاستخدام. حاول تفعيل إحصاءات الاستخدام مرة أخرى.";
+"FluxMarkdown could not save your usage statistics preference. Try turning usage statistics off again." = "تعذر على FluxMarkdown حفظ تفضيل إحصاءات الاستخدام. حاول إيقاف إحصاءات الاستخدام مرة أخرى.";
+"Preference could not be saved" = "تعذر حفظ التفضيل";
+"Some images could not be loaded for export. Choose the image folder or check the image paths, then try again." = "تعذر تحميل بعض الصور للتصدير. اختر مجلد الصور أو تحقق من مسارات الصور ثم أعد المحاولة.";
+"Export preparation timed out while waiting for the page to finish rendering. Try exporting again." = "انتهت مهلة تحضير التصدير أثناء انتظار اكتمال عرض الصفحة. حاول التصدير مرة أخرى.";
+"Restore Previous Document" = "استعادة المستند السابق";
+"Could not verify Quick Look signature in time. Try repairing Quick Look again." = "تعذر التحقق من توقيع Quick Look في الوقت المحدد. حاول إصلاح Quick Look مرة أخرى.";
+"Selection changed. Save a new ZIP before attaching it on GitHub." = "تغير التحديد. احفظ ملف ZIP جديداً قبل إرفاقه في GitHub.";
+"Deletion pending confirmation. Retry Delete shortly to confirm removal." = "الحذف بانتظار التأكيد. أعد محاولة الحذف قريباً لتأكيد الإزالة.";
+"Upload status unconfirmed. Continue to verify receipt or Delete to cancel." = "حالة الرفع غير مؤكدة. تابع للتحقق من الإيصال أو احذف للإلغاء.";
+"Legacy restored report: review diagnostic text before continuing." = "تقرير مستعاد من إصدار سابق: راجع نص التشخيص قبل المتابعة.";

@@ -432,3 +432,17 @@
 "Could not clear settings history on disk. Try again or check disk permissions." = "No se pudo borrar el historial de ajustes en el disco. Inténtalo de nuevo o comprueba los permisos del disco.";
 "Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions." = "No se pudo guardar tu preferencia. Mantén abierto FluxMarkdown e inténtalo de nuevo, o comprueba el espacio y los permisos del disco.";
 "Could not copy the link. Select it below to copy manually." = "No se pudo copiar el enlace. Selecciónalo abajo para copiarlo manualmente.";
+
+"Could not save the report." = "No se pudo guardar el informe.";
+"Turn On Usage Statistics" = "Activar las estadísticas de uso";
+"FluxMarkdown could not save your usage statistics preference. Try turning usage statistics on again." = "FluxMarkdown no pudo guardar tu preferencia de estadísticas de uso. Intenta volver a activar las estadísticas de uso.";
+"FluxMarkdown could not save your usage statistics preference. Try turning usage statistics off again." = "FluxMarkdown no pudo guardar tu preferencia de estadísticas de uso. Intenta volver a desactivar las estadísticas de uso.";
+"Preference could not be saved" = "No se pudo guardar la preferencia";
+"Some images could not be loaded for export. Choose the image folder or check the image paths, then try again." = "Algunas imágenes no se pudieron cargar para la exportación. Elige la carpeta de imágenes o revisa las rutas y vuelve a intentarlo.";
+"Export preparation timed out while waiting for the page to finish rendering. Try exporting again." = "Se agotó el tiempo de espera de preparación de exportación mientras la página terminaba de renderizarse. Vuelve a intentar la exportación.";
+"Restore Previous Document" = "Restaurar documento anterior";
+"Could not verify Quick Look signature in time. Try repairing Quick Look again." = "No se pudo verificar la firma de Quick Look a tiempo. Intenta reparar Quick Look de nuevo.";
+"Selection changed. Save a new ZIP before attaching it on GitHub." = "La selección cambió. Guarda un nuevo ZIP antes de adjuntarlo en GitHub.";
+"Deletion pending confirmation. Retry Delete shortly to confirm removal." = "Eliminación pendiente de confirmación. Vuelve a intentar Eliminar en breve para confirmar.";
+"Upload status unconfirmed. Continue to verify receipt or Delete to cancel." = "Estado de carga sin confirmar. Continúa para verificar el recibo o elimina para cancelar.";
+"Legacy restored report: review diagnostic text before continuing." = "Informe restaurado de versión anterior: revisa el texto de diagnóstico antes de continuar.";

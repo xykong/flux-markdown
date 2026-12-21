@@ -432,3 +432,17 @@
 "Could not clear settings history on disk. Try again or check disk permissions." = "Could not clear settings history on disk. Try again or check disk permissions.";
 "Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions." = "Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions.";
 "Could not copy the link. Select it below to copy manually." = "Could not copy the link. Select it below to copy manually.";
+
+"Could not save the report." = "Could not save the report.";
+"Turn On Usage Statistics" = "Turn On Usage Statistics";
+"FluxMarkdown could not save your usage statistics preference. Try turning usage statistics on again." = "FluxMarkdown could not save your usage statistics preference. Try turning usage statistics on again.";
+"FluxMarkdown could not save your usage statistics preference. Try turning usage statistics off again." = "FluxMarkdown could not save your usage statistics preference. Try turning usage statistics off again.";
+"Preference could not be saved" = "Preference could not be saved";
+"Some images could not be loaded for export. Choose the image folder or check the image paths, then try again." = "Some images could not be loaded for export. Choose the image folder or check the image paths, then try again.";
+"Export preparation timed out while waiting for the page to finish rendering. Try exporting again." = "Export preparation timed out while waiting for the page to finish rendering. Try exporting again.";
+"Restore Previous Document" = "Restore Previous Document";
+"Could not verify Quick Look signature in time. Try repairing Quick Look again." = "Could not verify Quick Look signature in time. Try repairing Quick Look again.";
+"Selection changed. Save a new ZIP before attaching it on GitHub." = "Selection changed. Save a new ZIP before attaching it on GitHub.";
+"Deletion pending confirmation. Retry Delete shortly to confirm removal." = "Deletion pending confirmation. Retry Delete shortly to confirm removal.";
+"Upload status unconfirmed. Continue to verify receipt or Delete to cancel." = "Upload status unconfirmed. Continue to verify receipt or Delete to cancel.";
+"Legacy restored report: review diagnostic text before continuing." = "Legacy restored report: review diagnostic text before continuing.";

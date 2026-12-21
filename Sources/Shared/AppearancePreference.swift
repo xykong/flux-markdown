@@ -299,6 +299,7 @@ public class AppearancePreference: ObservableObject {
             objectWillChange.send()
             recordSetting(key: uiLanguageKey, newValue: newValue, source: .settings)
             sharedStore.set(newValue, forKey: uiLanguageKey)
+            syncObservedBaselinesAfterLocalWrite(language: newValue)
             scheduleSyncToSharedStore()
             LocalizationManager.apply(languageCode: newValue)
             LocalizationManager.applyAppleLanguages(for: newValue)
@@ -407,6 +408,7 @@ public class AppearancePreference: ObservableObject {
     /// Coalesces rapid preference changes into a single disk write.
     /// Writes after a 0.3s debounce, preventing 5+ writes when changing multiple settings.
     private func scheduleSyncToSharedStore() {
+        syncObservedBaselinesAfterLocalWrite()
         pendingSyncWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
             self?.sharedStore.synchronize()
@@ -471,6 +473,13 @@ public class AppearancePreference: ObservableObject {
         }
     }
 
+    private func syncObservedBaselinesAfterLocalWrite(language: String? = nil) {
+        if let language {
+            lastObservedLanguage = Self.validatedUILanguage(language)
+        }
+        lastObservedSettings = diagnosticSettings.mapValues { String(describing: $0) }
+    }
+
     private func recordSetting(key: String, newValue: Any, source: SettingChangeSource) {
         guard let history else { return }
         observePreferenceChanges()
@@ -484,6 +493,7 @@ public class AppearancePreference: ObservableObject {
         recordSetting(key: key, newValue: mode.rawValue, source: source)
         _currentMode = mode
         sharedStore.set(mode.rawValue, forKey: key)
+        syncObservedBaselinesAfterLocalWrite()
         scheduleSyncToSharedStore()
     }
 

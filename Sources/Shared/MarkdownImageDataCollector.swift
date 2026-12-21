@@ -921,39 +921,289 @@ enum MarkdownImageDataCollector {
         scanImagePathMatches(in: content, shouldCancel: nil)
     }
 
+    /// Normalizes a CommonMark/markdown-it reference label by collapsing whitespace runs
+    /// and applying Unicode full case folding (`lowercased().uppercased()`), matching `markdown-it`'s
+    /// `normalizeReference` (`Straße` == `STRASSE`, `A\nB` == `A B`).
+    static func normalizeReferenceLabel(_ value: String) -> String {
+        value.split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+            .lowercased()
+            .uppercased()
+    }
+
+    /// Parses a CommonMark link/image destination starting at `start` (up to `limit`):
+    /// - Angle-bracket form `<...>` allowing spaces and backslash escapes (no raw `<`, `>`, or newline).
+    /// - Bare form allowing balanced parentheses and backslash escapes (no ASCII control/whitespace).
+    /// Returns `(destination, nextIndex)` where `nextIndex` points immediately after the destination.
+    static func parseCommonMarkDestination(
+        units: [UInt16],
+        from start: Int,
+        limit: Int,
+        stopAtUnbalancedClosingParen: Bool,
+        ops: inout Int
+    ) -> (destination: String, nextIndex: Int)? {
+        func isWS(_ u: UInt16) -> Bool { u == 0x20 || u == 0x09 || u == 0x0A || u == 0x0D || u == 0x0C }
+        guard start < limit else { return nil }
+        var p = start
+        if units[p] == 0x3C { // '<'
+            p += 1
+            let destStart = p
+            let destLimit = min(limit, destStart + maxCandidateUnits)
+            while p < destLimit && units[p] != 0x3E && units[p] != 0x3C && units[p] != 0x0A && units[p] != 0x0D {
+                ops += 1
+                if units[p] == 0x5C && p + 1 < destLimit { p += 2; continue }
+                p += 1
+            }
+            guard p < destLimit && units[p] == 0x3E else { return nil }
+            let raw = String(utf16CodeUnits: Array(units[destStart..<p]), count: p - destStart)
+            return (unescapeMarkdownDestination(raw), p + 1)
+        } else {
+            let destStart = p
+            let destLimit = min(limit, destStart + maxCandidateUnits)
+            var parenDepth = 0
+            while p < destLimit && !isWS(units[p]) && units[p] > 0x1F {
+                ops += 1
+                let u = units[p]
+                if u == 0x5C && p + 1 < destLimit { p += 2; continue }
+                if u == 0x28 {
+                    parenDepth += 1
+                } else if u == 0x29 {
+                    if parenDepth == 0 {
+                        if stopAtUnbalancedClosingParen { break }
+                        return nil
+                    }
+                    parenDepth -= 1
+                }
+                p += 1
+            }
+            guard p > destStart && p <= destLimit && parenDepth == 0 else { return nil }
+            let raw = String(utf16CodeUnits: Array(units[destStart..<p]), count: p - destStart)
+            return (unescapeMarkdownDestination(raw), p)
+        }
+    }
+
+    /// Strips CommonMark block container prefixes (nested blockquotes `>` and list markers `-`/`*`/`+`/`1.`/`1)`)
+    /// from the beginning of a line slice `units[lineStart..<lineEnd]`.
+    private static func stripContainerPrefixes(units: [UInt16], from start: Int, lineEnd: Int) -> Int {
+        var p = start
+        while p < lineEnd {
+            var indent = 0
+            var q = p
+            while q < lineEnd && (units[q] == 0x20 || units[q] == 0x09) && indent < 4 {
+                indent += (units[q] == 0x09) ? (4 - (indent % 4)) : 1
+                q += 1
+            }
+            if indent > 3 || q >= lineEnd {
+                return q
+            }
+            let ch = units[q]
+            // Blockquote marker `>` with optional following space.
+            if ch == 0x3E {
+                q += 1
+                if q < lineEnd && (units[q] == 0x20 || units[q] == 0x09) { q += 1 }
+                p = q
+                continue
+            }
+            // Unordered list marker `-`, `*`, `+` followed by space/tab.
+            if (ch == 0x2D || ch == 0x2A || ch == 0x2B),
+               q + 1 < lineEnd, (units[q + 1] == 0x20 || units[q + 1] == 0x09) {
+                q += 1
+                while q < lineEnd && (units[q] == 0x20 || units[q] == 0x09) { q += 1 }
+                p = q
+                continue
+            }
+            // Ordered list marker `1.` or `1)` (1-9 digits) followed by space/tab.
+            if ch >= 0x30 && ch <= 0x39 {
+                var d = q
+                while d < lineEnd && d - q < 9 && units[d] >= 0x30 && units[d] <= 0x39 { d += 1 }
+                if d < lineEnd && (units[d] == 0x2E || units[d] == 0x29),
+                   d + 1 < lineEnd, (units[d + 1] == 0x20 || units[d + 1] == 0x09) {
+                    q = d + 1
+                    while q < lineEnd && (units[q] == 0x20 || units[q] == 0x09) { q += 1 }
+                    p = q
+                    continue
+                }
+            }
+            return q
+        }
+        return p
+    }
+
+    /// Strips optional blockquote markers (`> `) from the start of a continuation line inside a multi-line label.
+    private static func stripBlockquoteContinuationPrefix(units: [UInt16], from start: Int, lineEnd: Int) -> Int {
+        var p = start
+        while p < lineEnd {
+            var q = p
+            var spaces = 0
+            while q < lineEnd && units[q] == 0x20 && spaces < 3 { spaces += 1; q += 1 }
+            if q < lineEnd && units[q] == 0x3E {
+                q += 1
+                if q < lineEnd && (units[q] == 0x20 || units[q] == 0x09) { q += 1 }
+                p = q
+                continue
+            }
+            break
+        }
+        return p
+    }
+
+    /// Single-pass O(N) CommonMark reference definition collector supporting blockquotes, list items,
+    /// multi-line labels, escaped brackets (`a\]b`), optional newline after `:`, angle-bracket destinations,
+    /// balanced parentheses, and Unicode reference normalization.
+    static func collectReferenceDefinitions(
+        units: [UInt16],
+        ops: inout Int,
+        shouldCancel: (() -> Bool)?
+    ) -> [String: String] {
+        let len = units.count
+        var definitions: [String: String] = [:]
+        let lf: UInt16 = 0x0A
+        let cr: UInt16 = 0x0D
+        let space: UInt16 = 0x20
+        let tab: UInt16 = 0x09
+        let lBracket: UInt16 = 0x5B
+        let rBracket: UInt16 = 0x5D
+        let colon: UInt16 = 0x3A
+        let backslash: UInt16 = 0x5C
+
+        @inline(__always) func findLineEnd(from pos: Int) -> Int {
+            var e = pos
+            while e < len && units[e] != lf && units[e] != cr { e += 1 }
+            return e
+        }
+        @inline(__always) func advancePastNewline(from pos: Int) -> Int {
+            if pos >= len { return len }
+            if units[pos] == cr && pos + 1 < len && units[pos + 1] == lf { return pos + 2 }
+            if units[pos] == lf || units[pos] == cr { return pos + 1 }
+            return pos
+        }
+        @inline(__always) func isHorizontalWS(_ u: UInt16) -> Bool { u == space || u == tab }
+
+        var lineStart = 0
+        while lineStart < len {
+            if (ops & 0x3FF) == 0, shouldCancel?() == true { break }
+            ops += 1
+            let lineEnd = findLineEnd(from: lineStart)
+            let contentStart = stripContainerPrefixes(units: units, from: lineStart, lineEnd: lineEnd)
+            let nextLineStart = advancePastNewline(from: lineEnd)
+
+            guard contentStart < lineEnd && units[contentStart] == lBracket else {
+                lineStart = nextLineStart
+                continue
+            }
+
+            // Scan label `[...]:` across at most maxReferenceLabelUnits, handling escapes and single-line breaks.
+            var labelUnits: [UInt16] = []
+            labelUnits.reserveCapacity(64)
+            var p = contentStart + 1
+            let labelLimit = min(len, contentStart + 1 + maxReferenceLabelUnits)
+            var foundCloseColon = -1
+            var curLineEnd = lineEnd
+            while p < labelLimit {
+                ops += 1
+                if p == curLineEnd {
+                    // Advance across single newline if next line is non-blank.
+                    let afterNL = advancePastNewline(from: curLineEnd)
+                    if afterNL >= len { break }
+                    let nextEnd = findLineEnd(from: afterNL)
+                    let nextContent = stripBlockquoteContinuationPrefix(units: units, from: afterNL, lineEnd: nextEnd)
+                    var nonWS = nextContent
+                    while nonWS < nextEnd && isHorizontalWS(units[nonWS]) { nonWS += 1 }
+                    if nonWS >= nextEnd { break } // blank line terminates label
+                    labelUnits.append(space)
+                    p = nextContent
+                    curLineEnd = nextEnd
+                    continue
+                }
+                let ch = units[p]
+                if ch == backslash && p + 1 < curLineEnd {
+                    labelUnits.append(ch)
+                    labelUnits.append(units[p + 1])
+                    p += 2
+                    continue
+                }
+                if ch == lBracket {
+                    // Unescaped '[' is forbidden inside a CommonMark link label.
+                    break
+                }
+                if ch == rBracket {
+                    if p + 1 < curLineEnd && units[p + 1] == colon {
+                        foundCloseColon = p + 1
+                    }
+                    break
+                }
+                labelUnits.append(ch)
+                p += 1
+            }
+
+            guard foundCloseColon >= 0, !labelUnits.isEmpty else {
+                lineStart = nextLineStart
+                continue
+            }
+
+            let rawLabel = String(utf16CodeUnits: labelUnits, count: labelUnits.count)
+            let key = normalizeReferenceLabel(rawLabel)
+            guard !key.isEmpty else {
+                lineStart = nextLineStart
+                continue
+            }
+
+            // Skip optional horizontal whitespace and at most one newline after ':'.
+            var destPos = foundCloseColon + 1
+            var destLineEnd = curLineEnd
+            while destPos < destLineEnd && isHorizontalWS(units[destPos]) { destPos += 1 }
+            if destPos == destLineEnd {
+                let afterNL = advancePastNewline(from: destLineEnd)
+                if afterNL < len {
+                    let nextEnd = findLineEnd(from: afterNL)
+                    var nextContent = stripBlockquoteContinuationPrefix(units: units, from: afterNL, lineEnd: nextEnd)
+                    while nextContent < nextEnd && isHorizontalWS(units[nextContent]) { nextContent += 1 }
+                    if nextContent < nextEnd {
+                        destPos = nextContent
+                        destLineEnd = nextEnd
+                    }
+                }
+            }
+
+            if destPos < destLineEnd,
+               let parsed = parseCommonMarkDestination(
+                units: units,
+                from: destPos,
+                limit: destLineEnd,
+                stopAtUnbalancedClosingParen: false,
+                ops: &ops
+               ) {
+                let dest = stripMarkdownImageTitle(from: parsed.destination)
+                if !dest.isEmpty && definitions[key] == nil {
+                    definitions[key] = dest
+                }
+                lineStart = advancePastNewline(from: destLineEnd)
+                continue
+            }
+
+            lineStart = nextLineStart
+        }
+
+        return definitions
+    }
+
     /// Single-pass linear-time extraction of every image reference in the document:
     /// - Markdown inline images with balanced brackets in alt text (`![See [Fig 1]](pic.png)`)
-    /// - Reference-style images (`![alt][ref]`, `![alt][]`, `![ref]`)
+    /// - Reference-style images (`![alt][ref]`, `![alt][]`, `![ref]`) including blockquotes, lists,
+    ///   multi-line labels, escaped brackets, and Unicode reference case folding
     /// - HTML `<img src=...>` and `<source>/<img srcset=...>` via proper attribute tokenization
     private static func scanImagePathMatches(in content: String, shouldCancel: (() -> Bool)?) -> ScanStats {
         let maskResult = maskCodeAndCommentsWithStats(content, shouldCancel: shouldCancel)
         let masked = maskResult.masked
         var ops = maskResult.operations
         let nsContent = masked as NSString
-        let fullRange = NSRange(location: 0, length: nsContent.length)
         var pathMatches: [(location: Int, path: String)] = []
 
-        func label(_ value: String) -> String {
-            value.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").lowercased()
-        }
-
-        // Collect reference definitions (supporting single optional newline after ':').
-        var definitions: [String: String] = [:]
-        let definitionPattern = #"(?m)^[ \t]{0,3}\[([^\]\r\n]{1,1024})\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>\r\n]{1,8192}>|[^\s]{1,8192})"#
-        if let regex = try? NSRegularExpression(pattern: definitionPattern) {
-            for match in regex.matches(in: masked, range: fullRange) {
-                if (ops & 0x3FF) == 0, shouldCancel?() == true { break }
-                ops += 1
-                let key = label(nsContent.substring(with: match.range(at: 1)))
-                if definitions[key] == nil {
-                    definitions[key] = stripMarkdownImageTitle(from: nsContent.substring(with: match.range(at: 2)))
-                }
-            }
-        }
-
-        // Single-pass O(N) bracket-stack scan for Markdown images.
+        // Single-pass O(N) bracket-stack & definition scan over UTF-16 code units.
         let units = Array(masked.utf16)
         let len = units.count
+        let definitions = collectReferenceDefinitions(units: units, ops: &ops, shouldCancel: shouldCancel)
+
         let bang: UInt16 = 0x21
         let lBracket: UInt16 = 0x5B
         let rBracket: UInt16 = 0x5D
@@ -963,6 +1213,45 @@ enum MarkdownImageDataCollector {
         let cr: UInt16 = 0x0D
         let space: UInt16 = 0x20
         let tab: UInt16 = 0x09
+
+        /// Scans a CommonMark reference label starting right after `[` up to its closing `]`,
+        /// allowing single newlines (with optional blockquote `> ` continuation prefixes) and `\]` escapes.
+        func scanReferenceLabel(from start: Int) -> (text: String, closeIndex: Int)? {
+            let limit = min(len, start + maxReferenceLabelUnits + 1)
+            var out: [UInt16] = []
+            var k = start
+            while k < limit {
+                ops += 1
+                let ch = units[k]
+                if ch == backslash && k + 1 < limit {
+                    out.append(ch)
+                    out.append(units[k + 1])
+                    k += 2
+                    continue
+                }
+                if ch == rBracket {
+                    return (String(utf16CodeUnits: out, count: out.count), k)
+                }
+                if ch == lBracket {
+                    return nil
+                }
+                if ch == lf || ch == cr {
+                    let afterNL = (ch == cr && k + 1 < len && units[k + 1] == lf) ? k + 2 : k + 1
+                    var nextEnd = afterNL
+                    while nextEnd < len && units[nextEnd] != lf && units[nextEnd] != cr { nextEnd += 1 }
+                    let stripped = stripBlockquoteContinuationPrefix(units: units, from: afterNL, lineEnd: nextEnd)
+                    var nonWS = stripped
+                    while nonWS < nextEnd && (units[nonWS] == space || units[nonWS] == tab) { nonWS += 1 }
+                    if nonWS >= nextEnd { return nil } // blank line terminates label
+                    out.append(space)
+                    k = stripped
+                    continue
+                }
+                out.append(ch)
+                k += 1
+            }
+            return nil
+        }
 
         var bracketStack: [(index: Int, isImage: Bool)] = []
         var lineHasContent = false
@@ -981,7 +1270,7 @@ enum MarkdownImageDataCollector {
                 i += 1
                 continue
             }
-            if u != space && u != tab && u != cr {
+            if u != space && u != tab && u != cr && u != 0x3E {
                 lineHasContent = true
             }
 
@@ -1009,18 +1298,10 @@ enum MarkdownImageDataCollector {
                         }
                     } else if closeBracket + 1 < len && units[closeBracket + 1] == lBracket {
                         // Full or collapsed reference: `![alt][label]` or `![alt][]`
-                        let refStart = closeBracket + 2
-                        let refLimit = min(len, refStart + maxReferenceLabelUnits + 1)
-                        var k = refStart
-                        while k < refLimit && units[k] != rBracket && units[k] != lf && units[k] != cr {
-                            ops += 1
-                            if units[k] == backslash { k += 2; continue }
-                            k += 1
-                        }
-                        if k < refLimit && units[k] == rBracket && (closeBracket - altStart) <= maxReferenceLabelUnits {
+                        if (closeBracket - altStart) <= maxReferenceLabelUnits,
+                           let scanned = scanReferenceLabel(from: closeBracket + 2) {
                             let altText = nsContent.substring(with: NSRange(location: altStart, length: closeBracket - altStart))
-                            let refText = nsContent.substring(with: NSRange(location: refStart, length: k - refStart))
-                            let key = label(refText.isEmpty ? altText : refText)
+                            let key = normalizeReferenceLabel(scanned.text.isEmpty ? altText : scanned.text)
                             if let path = definitions[key] {
                                 pathMatches.append((opener.index, path))
                             }
@@ -1028,7 +1309,7 @@ enum MarkdownImageDataCollector {
                     } else if (closeBracket - altStart) <= maxReferenceLabelUnits {
                         // Shortcut reference: `![label]`
                         let altText = nsContent.substring(with: NSRange(location: altStart, length: closeBracket - altStart))
-                        let key = label(altText)
+                        let key = normalizeReferenceLabel(altText)
                         if let path = definitions[key] {
                             pathMatches.append((opener.index, path))
                         }
@@ -1300,47 +1581,22 @@ enum MarkdownImageDataCollector {
 
     /// Parses `( <dest> | dest [title] )` starting at `openParen` following CommonMark rules,
     /// including balanced parentheses in paths and `"..."` / `'...'` / `(...)` titles.
-    private static func parseInlineDestination(units: [UInt16], openParen: Int, ops: inout Int) -> String? {
+    static func parseInlineDestination(units: [UInt16], openParen: Int, ops: inout Int) -> String? {
         let len = units.count
         let limit = min(len, openParen + maxCandidateUnits + 256)
         var p = openParen + 1
         func isWS(_ u: UInt16) -> Bool { u == 0x20 || u == 0x09 || u == 0x0A || u == 0x0D }
         while p < limit && isWS(units[p]) { p += 1; ops += 1 }
-        guard p < limit else { return nil }
-
-        let destination: String
-        if units[p] == 0x3C { // `<...>`
-            p += 1
-            let start = p
-            let destLimit = min(limit, start + maxCandidateUnits)
-            while p < destLimit && units[p] != 0x3E && units[p] != 0x0A && units[p] != 0x0D {
-                ops += 1
-                if units[p] == 0x5C { p += 2; continue }
-                p += 1
-            }
-            guard p < destLimit && units[p] == 0x3E else { return nil }
-            let raw = String(utf16CodeUnits: Array(units[start..<p]), count: p - start)
-            destination = unescapeMarkdownDestination(raw)
-            p += 1
-        } else {
-            let start = p
-            let destLimit = min(limit, start + maxCandidateUnits)
-            var parenDepth = 0
-            while p < destLimit && !isWS(units[p]) {
-                ops += 1
-                let u = units[p]
-                if u == 0x5C && p + 1 < destLimit { p += 2; continue }
-                if u == 0x28 { parenDepth += 1 }
-                else if u == 0x29 {
-                    if parenDepth == 0 { break }
-                    parenDepth -= 1
-                }
-                p += 1
-            }
-            guard p > start && p <= destLimit else { return nil }
-            let raw = String(utf16CodeUnits: Array(units[start..<p]), count: p - start)
-            destination = unescapeMarkdownDestination(raw)
-        }
+        guard p < limit,
+              let parsed = parseCommonMarkDestination(
+                units: units,
+                from: p,
+                limit: limit,
+                stopAtUnbalancedClosingParen: true,
+                ops: &ops
+              ) else { return nil }
+        let destination = parsed.destination
+        p = parsed.nextIndex
 
         while p < limit && isWS(units[p]) { p += 1; ops += 1 }
         guard p < limit else { return nil }

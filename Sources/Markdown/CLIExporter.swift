@@ -483,6 +483,30 @@ final class CLIExporter: NSObject {
                         stage: .prepareExport,
                         renderingBlocker: .math
                     )
+                case .diagram:
+                    self.finishOnce(
+                        exitCode: 1,
+                        message: "Error: export blocked by diagram rendering error in document\n",
+                        reportKind: .exportPDF,
+                        stage: .prepareExport,
+                        renderingBlocker: .mermaid
+                    )
+                case .image:
+                    self.finishOnce(
+                        exitCode: 1,
+                        message: "Error: export blocked by an image that could not be loaded\n",
+                        reportKind: .exportPDF,
+                        stage: .prepareExport,
+                        renderingBlocker: .images
+                    )
+                case .timeout:
+                    self.finishOnce(
+                        exitCode: 1,
+                        message: "Error: export preparation timed out\n",
+                        reportKind: .exportPDF,
+                        stage: .timeout,
+                        renderingBlocker: .renderer
+                    )
                 case .renderFailed:
                     self.finishOnce(
                         exitCode: 1,

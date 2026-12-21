@@ -145,7 +145,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var pendingReloadCompletionsAfterPrepare: [(QuickLookReloadOutcome) -> Void] = []
     private var pendingHandshakeReloadCompletions: [(QuickLookReloadOutcome) -> Void] = []
     private var activeReadCancellation: ReadCancellationToken?
+    private var pendingForcedReloadRequested = false
     private var pendingForcedReloadCompletions: [(QuickLookReloadOutcome) -> Void] = []
+    private var lastCommittedPreviewContent: String? = nil
+    private var lastCommittedWindowStartByte: UInt64 = 0
     private var rendererNeedsReload = false
     private var currentURLOriginallySymlink = false
     private let prepareVersion = RenderVersionCounter()
@@ -154,6 +157,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         activeReadCancellation?.cancel()
         activeReadCancellation = nil
         activeReadToken = nil
+        pendingForcedReloadRequested = false
     }
 
     private func finishPendingPrepare(_ error: Error?, forVersion version: Int? = nil) {
@@ -169,6 +173,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         pendingReloadCompletionsAfterPrepare.removeAll()
         let afterHandshake = pendingHandshakeReloadCompletions
         pendingHandshakeReloadCompletions.removeAll()
+        pendingForcedReloadRequested = false
         let coalesced = pendingForcedReloadCompletions
         pendingForcedReloadCompletions.removeAll()
         for cb in afterPrepare { cb(outcome) }
@@ -185,6 +190,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             for notice in webView.subviews.compactMap({ $0 as? IncidentNotice }) {
                 notice.removeFromSuperview()
             }
+        }
+    }
+
+    private func removeResolvedRenderNotices() {
+        let resolvedKinds: Set<FailureKind> = [.fileRead, .renderer, .source]
+        for notice in view.subviews.compactMap({ $0 as? IncidentNotice }) where resolvedKinds.contains(notice.failureKind) {
+            notice.removeFromSuperview()
         }
     }
 
@@ -946,6 +958,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         usageReady = false
         clearRenderBusy()
         cancelActiveRead()
+        lastCommittedPreviewContent = nil
+        lastCommittedWindowStartByte = 0
+        blockCopyBridge.reset()
         diagramExportBridge.cancelAll()
         localSchemeHandler?.invalidateResources()
         localSchemeHandler = nil
@@ -1116,12 +1131,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                    self.isWebViewLoaded ? "true" : "false")
             self.updateSourceButtonState()
             self.updateFollowButton()
-            self.refreshLimitRecovery()
             
             // Retire any in-flight render busy token from the previous view mode.
             self.clearRenderBusy()
             if self.isWebViewLoaded {
                 self.renderCurrentMode()
+                self.refreshLimitRecovery()
                 
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self, weak activeWebView] in
                     guard let self, let activeWebView, self.webView === activeWebView, self.documentGeneration == capturedDocGen else { return }
@@ -1300,6 +1315,29 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             button.heightAnchor.constraint(equalToConstant: 30)
         ])
     }
+
+    private func refreshLocalizedToolbarLabels() {
+        guard isViewLoaded else { return }
+        if themeButton != nil { updateThemeButtonState() }
+        if sourceButton != nil { updateSourceButtonState() }
+        if followButton != nil {
+            followMenuItem?.title = NSLocalizedString("Follow Changes", comment: "Follow toolbar")
+            resumeMenuItem?.title = NSLocalizedString("Resume Following", comment: "Follow toolbar")
+            stopMenuItem?.title = NSLocalizedString("Stop Following", comment: "Follow toolbar")
+            updateFollowButton()
+        }
+        let buttonsAndTitles: [(CircularToolbarButton?, String, String)] = [
+            (searchButton, "magnifyingglass", NSLocalizedString("Search in FluxMarkdown", comment: "Quick Look search handoff button")),
+            (helpButton, "questionmark.circle", NSLocalizedString("Show Help", comment: "Show help tooltip")),
+            (zoomInButton, "textformat.size.larger", NSLocalizedString("Zoom In", comment: "Zoom in tooltip")),
+            (resetZoomButton, "arrow.uturn.backward", NSLocalizedString("Reset Zoom (⌘0)", comment: "Reset zoom tooltip")),
+            (zoomOutButton, "textformat.size.smaller", NSLocalizedString("Zoom Out", comment: "Zoom out tooltip")),
+            (reloadButton, "arrow.clockwise", NSLocalizedString("Reload File (⌘R)", comment: "Reload file tooltip")),
+        ]
+        for (button, icon, title) in buttonsAndTitles {
+            button?.configure(systemName: icon, accessibilityDescription: title, tintColor: NSColor.labelColor, toolTip: title)
+        }
+    }
     
     private func setupVersionLabel() {
         let version = DisplayVersion.text(in: Bundle(for: type(of: self))) ?? ""
@@ -1419,8 +1457,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         errorRegistry.sourceLineOffset = { capturedLineOffset }
         activeWebView.evaluateJavaScript("window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)');", completionHandler: nil)
         var sourceOptionsObject:[String:Any]=["format":currentURL?.pathExtension.lowercased()=="tsv" ? "tsv":"markdown","isTruncated":previewIsTruncated,"context":"quicklook","uiLanguage":AppearancePreference.shared.uiLanguage,
+                                             "documentGeneration":feedbackGeneration,
                                              "selectionCopy":SelectionCopyBridge.enabled(expanded:currentPreviewMode != .compact,visible:true,fileExtension:currentURL?.pathExtension),"showCopyButtons":AppearancePreference.shared.showCopyButtons]
-        if let url=currentURL{sourceOptionsObject.merge(ReadingJourneyBridge.options(for:url)){_,new in new}}
+        if let url=currentURL, !showsTailWindow && !followState.enabled {
+            sourceOptionsObject.merge(ReadingJourneyBridge.options(for:url)){_,new in new}
+        }
         guard let optionsData=try? JSONSerialization.data(withJSONObject:sourceOptionsObject),let sourceOptions=String(data:optionsData,encoding:.utf8) else {
             clearRenderBusy(token: usageRenderVersion)
             completion?(.failed)
@@ -1486,6 +1527,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 }
                 if ok {
                     activeWebView.isHidden = false
+                    self.removeResolvedRenderNotices()
                     self.usageReady = true
                     self.usage.rendered()
                     self.isSearchReady = true
@@ -1529,9 +1571,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             guard let self, self.documentGeneration == capturedDocGen else { return }
             switch outcome {
             case .succeeded:
-                self.showToolbarFeedbackToast(NSLocalizedString("Document reloaded", comment: "Reload success toast"))
+                self.showToolbarFeedbackToast(NSLocalizedString("Document reloaded", comment: "Reload success toast"), iconName: "checkmark.circle.fill")
             case .failed:
-                self.showToolbarFeedbackToast(NSLocalizedString("Reload failed", comment: "Reload failure toast"))
+                self.showToolbarFeedbackToast(NSLocalizedString("Reload failed", comment: "Reload failure toast"), iconName: "exclamationmark.triangle.fill")
             case .cancelled:
                 break
             }
@@ -1660,7 +1702,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     }
     
     public func preparePreviewOfFile(at url: URL, completionHandler handler: @escaping (Error?) -> Void) {
+        AppearancePreference.shared.observePreferenceChanges()
         LocalizationManager.apply(languageCode: AppearancePreference.shared.uiLanguage)
+        refreshLocalizedToolbarLabels()
         documentGeneration += 1
         let capturedDocGen = documentGeneration
         finishPendingPrepare(CocoaError(.userCancelled))
@@ -1673,6 +1717,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         currentURLOriginallySymlink = PreviewFileReader.isSymbolicLink(at: url)
 
         windowStartByte = 0; windowStartLine = 0; scrollToTopAfterRender = false
+        lastCommittedPreviewContent = nil
+        lastCommittedWindowStartByte = 0
         stopFollowing()
         stopFileMonitoring()
         clearRenderBusy()
@@ -1685,12 +1731,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         isSearchReady = false
 
         if isViewLoaded {
+            applySelectedAppearanceToView()
             if rendererNeedsReload {
                 cleanupWebView()
                 rendererNeedsReload = false
                 configureWebViewIfNeeded()
             } else if webView == nil {
                 configureWebViewIfNeeded()
+            } else if isWebViewLoaded {
+                applyThemeToWebView()
             }
         }
         // Immediately revoke previous document's image permissions, cancel diagram exports,
@@ -1893,13 +1942,24 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let capturedFollowCapability = followEligible
         let capturedWindowStart = windowStartByte
         let capturedWindowLine = windowStartLine
+        let suppressTailReadingSave = showsTailWindow || followState.enabled
+        // Compute revision change from previously committed content & window BEFORE encoding options
+        // so repeated grouped renderer errors get a fresh scope shared by Swift and JS.
+        if effectiveAppended == nil,
+           let previousCommitted = lastCommittedPreviewContent,
+           (previousCommitted != rawContent || lastCommittedWindowStartByte != capturedWindowStart) {
+            _ = errorRegistry.beginDocument()
+        }
         let capturedDocumentGeneration = errorRegistry.scope.uuidString
+        // Snapshot ReadingJourney options and RenderVersionCounter on MainActor before detaching
+        // so background preparation never reads mutable ReadingJourneyStore state concurrently.
+        let capturedReadingOptions: [String: Any]? = (!suppressTailReadingSave) ? capturedURL.map { ReadingJourneyBridge.options(for: $0) } : nil
+        let renderVersionCounter = self.renderVersion
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self = self else { return }
-            let isObsolete: () -> Bool = { [weak self] in
-                guard let self else { return true }
-                return !self.renderVersion.isCurrent(capturedRenderVersion)
+            let isObsolete: () -> Bool = {
+                return !renderVersionCounter.isCurrent(capturedRenderVersion)
             }
             
             let contextValue = capturedPreviewMode == .compact ? "finder" : "quicklook"
@@ -1916,7 +1976,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }
             let imageAnalysis: MarkdownImageDataCollector.AnalysisResult?
             if let url = capturedURL {
-                options.merge(ReadingJourneyBridge.options(for:url)){_,new in new}
+                if let readingOptions = capturedReadingOptions {
+                    options.merge(readingOptions) { _, new in new }
+                }
                 options["filename"] = url.lastPathComponent
                 options["baseUrl"] = url.deletingLastPathComponent().path
                 let isTSV = url.pathExtension.lowercased() == "tsv"
@@ -1990,15 +2052,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     }
                     self.dismissedImageFailureGeneration = nil
                 }
-                // Rotate error registry revision when a non-append full replacement renders new content
-                // so repeated grouped errors attach the current revision rather than an earlier Follow window.
-                if effectiveAppended == nil && self.prevMarkdown != nil && self.prevMarkdown != rawContent {
-                    _ = self.errorRegistry.beginDocument()
-                }
-                let feedbackGeneration = self.errorRegistry.scope.uuidString
-                let capturedLineOffset = self.windowStartLine
+                let feedbackGeneration = capturedDocumentGeneration
                 self.errorRegistry.sourceContext = { (rawContent, capturedURL) }
-                self.errorRegistry.sourceLineOffset = { capturedLineOffset }
+                self.errorRegistry.sourceLineOffset = { capturedWindowLine }
                 ErrorFeedback.capture(.renderer, phase: .started, scope: self.errorRegistry.scope)
                 currentWebView.evaluateJavaScript("window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)');", completionHandler: nil)
                 self.logDiagnosticStage(.renderStarted)
@@ -2057,6 +2113,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             break
                         }
                         currentWebView.isHidden = false
+                        self.lastCommittedPreviewContent = rawContent
+                        self.lastCommittedWindowStartByte = capturedWindowStart
+                        self.removeResolvedRenderNotices()
                         // Clean render commit: retire stale image notices if no new read failures occurred.
                         if !self.previewHasUnreadableImages {
                             self.removeImageNotices()
@@ -2220,7 +2279,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         isWebViewLoaded = false
         isSearchReady = false
         usageReady = false
-        usage.stop()
+        usage.pauseForRendererLoss()
         stopFollowing()
         cancelActiveRead()
         diagramExportBridge.cancelAll()
@@ -2240,7 +2299,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             let generation=errorRegistry.scope.uuidString
             diagramExportBridge.handle(message,generation:generation,fileURL:currentURL,quickLook:true,isCurrent:{[weak self] in self?.errorRegistry.scope.uuidString==generation},reload:{[weak self] in self?.reloadFileManually()});return
         }
-        if message.name == "readingJourney" {ReadingJourneyBridge.handle(message,url:currentURL,generation:errorRegistry.scope.uuidString,allowNavigation:false);return}
+        if message.name == "readingJourney" {
+            ReadingJourneyBridge.handle(
+                message,
+                url: currentURL,
+                generation: errorRegistry.scope.uuidString,
+                allowNavigation: false,
+                allowSave: !showsTailWindow && !followState.enabled
+            )
+            return
+        }
         if message.name == "blockCopy" { blockCopyBridge.handle(message, generation: errorRegistry.scope.uuidString, enabled: AppearancePreference.shared.showCopyButtons && currentPreviewMode != .compact); return }
         if message.name == "errorFeedback" { errorRegistry.handle(message.body); return }
         if message.name == "logger", let body = message.body as? String {
@@ -2314,8 +2382,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         )
     }
 
-    private func showToolbarFeedbackToast(_ message: String) {
-        showToast(message: message, hint: nil, iconName: "checkmark.circle.fill")
+    private func showToolbarFeedbackToast(_ message: String, iconName: String = "checkmark.circle.fill") {
+        showToast(message: message, hint: nil, iconName: iconName)
     }
 
     private func showToast(message: String, hint: String?, iconName: String, duration: TimeInterval = 3) {
@@ -2653,13 +2721,17 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         if force && rendererNeedsReload && isViewLoaded {
             cleanupWebView()
+            // Rotate document error scope & copy sequence when rebuilding the WebView after WebContent termination
+            // so block/selection copy IDs starting at 1 in the fresh page are accepted immediately.
+            _ = errorRegistry.beginDocument()
             rendererNeedsReload = false
             configureWebViewIfNeeded()
         }
         if isFileReadInFlight {
             if force {
-                // Cancel the superseded scan immediately and coalesce forced completion callbacks
-                // so overlapping forced reloads never spawn parallel full-file scans.
+                // Record forced reload intent independently of completion closures so Follow Changes
+                // (which passes nil completion) is never swallowed by an overlapping metadata poll.
+                pendingForcedReloadRequested = true
                 if let completion { pendingForcedReloadCompletions.append(completion) }
                 activeReadCancellation?.cancel()
             }
@@ -2686,14 +2758,22 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }
             DispatchQueue.main.async {
                 guard let self else { completion?(.cancelled); return }
-                if self.activeReadToken == version {
+                let isCurrentDoc = self.documentGeneration == capturedDocGen && self.currentURL == url
+                let ownsActiveRead = self.activeReadToken == version
+                if ownsActiveRead {
                     self.activeReadToken = nil
                     if self.activeReadCancellation === readCancel { self.activeReadCancellation = nil }
                 }
-                let coalescedForced = self.pendingForcedReloadCompletions
-                self.pendingForcedReloadCompletions.removeAll()
-                let isCurrentDoc = self.documentGeneration == capturedDocGen && self.currentURL == url
-                if !coalescedForced.isEmpty && isCurrentDoc {
+                // Validate document generation AND owning active read BEFORE consuming queued forced reloads
+                // so a late callback from a previous document can never steal the current document's queue.
+                guard isCurrentDoc, ownsActiveRead || self.fileReadVersion.isCurrent(version) else {
+                    completion?(.cancelled)
+                    return
+                }
+                if self.pendingForcedReloadRequested || !self.pendingForcedReloadCompletions.isEmpty {
+                    let coalescedForced = self.pendingForcedReloadCompletions
+                    self.pendingForcedReloadCompletions.removeAll()
+                    self.pendingForcedReloadRequested = false
                     // Supersede this finished/cancelled read with ONE coalesced forced reload.
                     completion?(.cancelled)
                     self.reloadFromDisk(force: true) { outcome in
@@ -2701,17 +2781,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     }
                     return
                 }
-                if !coalescedForced.isEmpty {
-                    for cb in coalescedForced { cb(.cancelled) }
-                }
-                guard isCurrentDoc,
-                      self.fileReadVersion.isCurrent(version) else {
+                guard self.fileReadVersion.isCurrent(version) else {
                     completion?(.cancelled)
                     return
                 }
                 do {
                     guard let snapshot = try result.get() else {
                         self.followState.succeeded()
+                        if self.pollingTimer == nil { self.startFileMonitoring() }
                         for notice in self.view.subviews.compactMap({ $0 as? IncidentNotice }) where notice.failureKind == .reload {
                             notice.removeFromSuperview()
                         }
@@ -2719,9 +2796,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         return
                     }
                     self.followState.succeeded()
+                    if self.pollingTimer == nil { self.startFileMonitoring() }
                     for notice in self.view.subviews.compactMap({ $0 as? IncidentNotice })
                         // Following shows the end, so the incomplete-preview panel goes until Follow is off.
-                        where notice.failureKind == .reload || ([.previewLimit, .previewLimitBeyondApp].contains(notice.failureKind) && !snapshot.isTruncated) {
+                        where notice.failureKind == .reload || notice.failureKind == .fileRead || ([.previewLimit, .previewLimitBeyondApp].contains(notice.failureKind) && !snapshot.isTruncated) {
                         notice.removeFromSuperview()
                     }
                     let moved = snapshot.startByte != self.windowStartByte || snapshot.startLine != self.windowStartLine

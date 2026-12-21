@@ -147,9 +147,9 @@ struct MarkdownWebView: NSViewRepresentable {
         private let blockCopyBridge = BlockCopyBridge()
         private let diagramExportBridge = DiagramExportBridge()
         let usage = UsageTelemetrySession(source: "app")
-        func showFailure(_ kind: FailureKind, error: Error? = nil, reason: IncidentReason? = nil, renderingBlocker: FailureKind? = nil, recoveryTitle: String = "Reload", recovery: (() -> Void)? = nil) {
+        func showFailure(_ kind: FailureKind, error: Error? = nil, reason: IncidentReason? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil, recoveryTitle: String = "Reload", recovery: (() -> Void)? = nil) {
             guard let view = currentWebView else { return }
-            let incident = errorRegistry.nativeFailure(kind, error: error, reason: reason, renderingBlocker: renderingBlocker)
+            let incident = errorRegistry.nativeFailure(kind, error: error, reason: reason, renderingBlocker: renderingBlocker, stage: stage)
             IncidentNotice.attach(to: view, incident: incident, recoveryTitle: recoveryTitle,
                                   recovery: recovery ?? { [weak self] in self?.retryPreview() })
         }
@@ -176,12 +176,26 @@ struct MarkdownWebView: NSViewRepresentable {
                 present(incident)
             }
         }
-        private func showMathematicalExportFailure(_ kind: FailureKind, scope: UUID) {
+        private func showExportBlockerFailure(_ kind: FailureKind, blocker: FailureKind, stage: String? = nil, scope: UUID) {
             guard errorRegistry.scope == scope else { return }
-            showFailure(kind, renderingBlocker: .math, recoveryTitle: "Open in External Editor", recovery: { [weak self] in
-                guard self?.errorRegistry.scope == scope else { return }
-                self?.handleOpenInExternalEditor()
-            })
+            switch blocker {
+            case .math, .mermaid:
+                showFailure(kind, renderingBlocker: blocker, stage: stage, recoveryTitle: "Open in External Editor", recovery: { [weak self] in
+                    guard self?.errorRegistry.scope == scope else { return }
+                    self?.handleOpenInExternalEditor()
+                })
+            case .images:
+                showFailure(kind, renderingBlocker: .images, stage: stage, recoveryTitle: "Choose Image Folder…", recovery: { [weak self] in
+                    guard self?.errorRegistry.scope == scope else { return }
+                    self?.chooseImageFolder()
+                })
+            default:
+                let retryTitle = "Export Again"
+                showFailure(kind, renderingBlocker: blocker, stage: stage, recoveryTitle: retryTitle, recovery: { [weak self] in
+                    guard self?.errorRegistry.scope == scope else { return }
+                    if kind == .exportHTML { self?.handleExportHTML() } else { self?.handleExportPDF() }
+                })
+            }
         }
         private var rendererTimeout: DispatchWorkItem?
         private var rendererNavigationGeneration = 0
@@ -583,7 +597,16 @@ struct MarkdownWebView: NSViewRepresentable {
                         }
                         htmlString = html
                     case .failure(.mathematics):
-                        self.showMathematicalExportFailure(.exportHTML, scope: exportScope)
+                        self.showExportBlockerFailure(.exportHTML, blocker: .math, scope: exportScope)
+                        return
+                    case .failure(.diagram):
+                        self.showExportBlockerFailure(.exportHTML, blocker: .mermaid, stage: "export-diagram", scope: exportScope)
+                        return
+                    case .failure(.image):
+                        self.showExportBlockerFailure(.exportHTML, blocker: .images, stage: "export-image", scope: exportScope)
+                        return
+                    case .failure(.timeout):
+                        self.showExportBlockerFailure(.exportHTML, blocker: .renderer, stage: "export-timeout", scope: exportScope)
                         return
                     case .failure(.documentChanged):
                         self.showFailure(.exportHTML, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportHTML() })
@@ -1219,6 +1242,12 @@ struct MarkdownWebView: NSViewRepresentable {
                 switch decoded {
                 case .mathematics:
                     completion(.failure(.mathematics))
+                case .diagram:
+                    completion(.failure(.diagram))
+                case .image:
+                    completion(.failure(.image))
+                case .timeout:
+                    completion(.failure(.timeout))
                 case .renderFailed:
                     completion(.failure(.renderFailed))
                 case .ready(let renderedHTML):
@@ -1304,7 +1333,16 @@ struct MarkdownWebView: NSViewRepresentable {
                 switch preparation {
                 case .mathematics:
                     self.finishPDFExportLifecycle()
-                    self.showMathematicalExportFailure(.exportPDF, scope: exportScope)
+                    self.showExportBlockerFailure(.exportPDF, blocker: .math, scope: exportScope)
+                case .diagram:
+                    self.finishPDFExportLifecycle()
+                    self.showExportBlockerFailure(.exportPDF, blocker: .mermaid, stage: "export-diagram", scope: exportScope)
+                case .image:
+                    self.finishPDFExportLifecycle()
+                    self.showExportBlockerFailure(.exportPDF, blocker: .images, stage: "export-image", scope: exportScope)
+                case .timeout:
+                    self.finishPDFExportLifecycle()
+                    self.showExportBlockerFailure(.exportPDF, blocker: .renderer, stage: "export-timeout", scope: exportScope)
                 case .renderFailed:
                     self.finishPDFExportLifecycle()
                     self.showFailure(.renderer, recoveryTitle: "Reload", recovery: { [weak self] in self?.handleReloadFile() })

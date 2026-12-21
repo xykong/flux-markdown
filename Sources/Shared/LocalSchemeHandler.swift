@@ -8,12 +8,70 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     private var prefixAliases: [(rawPrefix: String, canonicalPrefix: String)] = []
     private var activeLimits: MarkdownImageDataCollector.Limits = .default
     private let resourceQueue = DispatchQueue(label: "com.xykong.Markdown.images", qos: .userInitiated)
-    private var activeTasks: [ObjectIdentifier: (token: UUID, generation: Int, canonicalPath: String)] = [:]
+    private struct InFlightWaiter {
+        let task: WKURLSchemeTask
+        let key: ObjectIdentifier
+        let token: UUID
+        let url: URL
+    }
+
+    private struct InFlightGroup {
+        let id: UUID
+        var waiters: [InFlightWaiter]
+    }
+
+    private var activeTasks: [ObjectIdentifier: (token: UUID, generation: Int, canonicalPath: String, groupID: UUID)] = [:]
     private var committedBytesByPath: [String: Int] = [:]
     private var reservedBytesByPath: [String: Int] = [:]
-    private var inFlightTasksByPath: [String: [(task: WKURLSchemeTask, key: ObjectIdentifier, token: UUID, url: URL)]] = [:]
+    private var inFlightTasksByPath: [String: InFlightGroup] = [:]
+    private var pendingGenerationCancelledTasks: [ObjectIdentifier: (task: WKURLSchemeTask, token: UUID)] = [:]
     private var resourceGeneration = 0
     private var _baseDirectory: URL?
+
+    var activeTaskCountForTesting: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return activeTasks.count
+    }
+
+    private func retireInFlightGroupsLocked() -> [(key: ObjectIdentifier, token: UUID, task: WKURLSchemeTask)] {
+        var retired: [(key: ObjectIdentifier, token: UUID, task: WKURLSchemeTask)] = []
+        for (_, group) in inFlightTasksByPath {
+            for waiter in group.waiters {
+                if let active = activeTasks[waiter.key], active.token == waiter.token {
+                    activeTasks.removeValue(forKey: waiter.key)
+                    pendingGenerationCancelledTasks[waiter.key] = (task: waiter.task, token: waiter.token)
+                    retired.append((waiter.key, waiter.token, waiter.task))
+                }
+            }
+        }
+        inFlightTasksByPath.removeAll()
+        return retired
+    }
+
+    private func settleGenerationCancelledTasks(_ retired: [(key: ObjectIdentifier, token: UUID, task: WKURLSchemeTask)]) {
+        guard !retired.isEmpty else { return }
+        let deliver = { [weak self] in
+            guard let self else { return }
+            var toFail: [WKURLSchemeTask] = []
+            self.stateLock.lock()
+            for entry in retired {
+                if let pending = self.pendingGenerationCancelledTasks[entry.key], pending.token == entry.token {
+                    self.pendingGenerationCancelledTasks.removeValue(forKey: entry.key)
+                    toFail.append(pending.task)
+                }
+            }
+            self.stateLock.unlock()
+            for task in toFail {
+                task.didFailWithError(CocoaError(.userCancelled))
+            }
+        }
+        if Thread.isMainThread {
+            deliver()
+        } else {
+            DispatchQueue.main.async(execute: deliver)
+        }
+    }
 
     var onReadFailure: (() -> Void)?
     /// Generation-scoped read failure callback so callers can ignore stale image failures
@@ -61,11 +119,12 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         resourceGeneration += 1
         committedBytesByPath.removeAll()
         reservedBytesByPath.removeAll()
-        inFlightTasksByPath.removeAll()
+        let retired = retireInFlightGroupsLocked()
         authorizedResourcesByPath.removeAll()
         prefixAliases.removeAll()
         _baseDirectory = nil
         stateLock.unlock()
+        settleGenerationCancelledTasks(retired)
     }
 
     /// Atomically installs a pre-validated, descriptor-bound resource snapshot computed off the main thread.
@@ -86,11 +145,12 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         let assigned = resourceGeneration
         committedBytesByPath.removeAll()
         reservedBytesByPath.removeAll()
-        inFlightTasksByPath.removeAll()
+        let retired = retireInFlightGroupsLocked()
         _baseDirectory = baseDirectory
         authorizedResourcesByPath = map
         self.prefixAliases = prefixAliases
         stateLock.unlock()
+        settleGenerationCancelledTasks(retired)
         return assigned
     }
 
@@ -193,10 +253,11 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             resourceGeneration += 1
             committedBytesByPath.removeAll()
             reservedBytesByPath.removeAll()
-            inFlightTasksByPath.removeAll()
+            let retired = retireInFlightGroupsLocked()
             authorizedResourcesByPath = map
             prefixAliases = aliases
             stateLock.unlock()
+            settleGenerationCancelledTasks(retired)
         }
     }
 
@@ -254,10 +315,10 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
 
         // Deduplicate concurrent reads of the exact same authorized file within the same generation
         // so repeated requests share one reserved buffer rather than amplifying retained memory.
-        if var existingWaiters = inFlightTasksByPath[canonicalPath] {
-            activeTasks[key] = (token: token, generation: generation, canonicalPath: canonicalPath)
-            existingWaiters.append((task: urlSchemeTask, key: key, token: token, url: url))
-            inFlightTasksByPath[canonicalPath] = existingWaiters
+        if var existingGroup = inFlightTasksByPath[canonicalPath] {
+            activeTasks[key] = (token: token, generation: generation, canonicalPath: canonicalPath, groupID: existingGroup.id)
+            existingGroup.waiters.append(InFlightWaiter(task: urlSchemeTask, key: key, token: token, url: url))
+            inFlightTasksByPath[canonicalPath] = existingGroup
             stateLock.unlock()
             return
         }
@@ -283,11 +344,15 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
 
+        let groupID = UUID()
         let maxReadBytes = min(perImageLimit, totalLimit - usageWithoutPath.totalBytes)
         let reserved = max(estimatedBytes, committedBytesByPath[canonicalPath] ?? 0)
         reservedBytesByPath[canonicalPath] = reserved
-        activeTasks[key] = (token: token, generation: generation, canonicalPath: canonicalPath)
-        inFlightTasksByPath[canonicalPath] = [(task: urlSchemeTask, key: key, token: token, url: url)]
+        activeTasks[key] = (token: token, generation: generation, canonicalPath: canonicalPath, groupID: groupID)
+        inFlightTasksByPath[canonicalPath] = InFlightGroup(
+            id: groupID,
+            waiters: [InFlightWaiter(task: urlSchemeTask, key: key, token: token, url: url)]
+        )
         stateLock.unlock()
 
         let readOverride = self.readResourceOverride
@@ -300,8 +365,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                 self.stateLock.lock()
                 defer { self.stateLock.unlock() }
                 guard self.resourceGeneration == generation,
-                      let waiters = self.inFlightTasksByPath[canonicalPath],
-                      !waiters.isEmpty else {
+                      let group = self.inFlightTasksByPath[canonicalPath],
+                      group.id == groupID,
+                      !group.waiters.isEmpty else {
                     return true
                 }
                 return false
@@ -309,21 +375,21 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
 
             if isCancelled() {
                 DispatchQueue.main.async {
-                    self.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation)
+                    self.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation, groupID: groupID)
                 }
                 return
             }
 
             // Recompute tight remaining read ceiling accounting for all active reservations and committed entries.
             self.stateLock.lock()
-            let stillCurrent = self.resourceGeneration == generation
+            let stillCurrent = self.resourceGeneration == generation && self.inFlightTasksByPath[canonicalPath]?.id == groupID
             let currentUsage = self.aggregateUsageLocked(excluding: canonicalPath)
             let currentLimits = self.activeLimits
             self.stateLock.unlock()
 
             guard stillCurrent else {
                 DispatchQueue.main.async {
-                    self.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation)
+                    self.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation, groupID: groupID)
                 }
                 return
             }
@@ -352,7 +418,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             // Immediately drop data buffer if all waiters were cancelled before hopping to main queue.
             if isCancelled() {
                 DispatchQueue.main.async {
-                    self.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation)
+                    self.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation, groupID: groupID)
                 }
                 return
             }
@@ -361,29 +427,31 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             // see the exact retained buffer footprint while main queue drains.
             if case .success(let data) = result {
                 self.stateLock.lock()
-                if self.resourceGeneration == generation, self.inFlightTasksByPath[canonicalPath] != nil {
+                if self.resourceGeneration == generation, self.inFlightTasksByPath[canonicalPath]?.id == groupID {
                     self.reservedBytesByPath[canonicalPath] = max(self.reservedBytesByPath[canonicalPath] ?? 0, data.count)
                 }
                 self.stateLock.unlock()
             }
 
             DispatchQueue.main.async {
-                self.completeInFlight(canonicalPath: canonicalPath, generation: generation, resource: resource, result: result)
+                self.completeInFlight(canonicalPath: canonicalPath, generation: generation, groupID: groupID, resource: resource, result: result)
             }
         }
     }
 
-    private func releaseInFlightIfCancelled(canonicalPath: String, generation: Int) {
+    private func releaseInFlightIfCancelled(canonicalPath: String, generation: Int, groupID: UUID) {
         stateLock.lock()
-        guard resourceGeneration == generation else {
+        guard resourceGeneration == generation,
+              let group = inFlightTasksByPath[canonicalPath],
+              group.id == groupID else {
             stateLock.unlock()
             return
         }
-        let waiters = inFlightTasksByPath.removeValue(forKey: canonicalPath) ?? []
+        inFlightTasksByPath.removeValue(forKey: canonicalPath)
         reservedBytesByPath.removeValue(forKey: canonicalPath)
         var stillActiveWaiters: [WKURLSchemeTask] = []
-        for entry in waiters {
-            if let active = activeTasks[entry.key], active.token == entry.token {
+        for entry in group.waiters {
+            if let active = activeTasks[entry.key], active.token == entry.token, active.groupID == groupID {
                 activeTasks.removeValue(forKey: entry.key)
                 stillActiveWaiters.append(entry.task)
             }
@@ -397,18 +465,25 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     private func completeInFlight(
         canonicalPath: String,
         generation: Int,
+        groupID: UUID,
         resource: AuthorizedLocalResource,
         result: Result<Data, Error>
     ) {
         stateLock.lock()
         let currentGeneration = resourceGeneration
-        let waiters = (currentGeneration == generation) ? (inFlightTasksByPath.removeValue(forKey: canonicalPath) ?? []) : []
-        if currentGeneration == generation {
+        let waiters: [InFlightWaiter]
+        if currentGeneration == generation,
+           let group = inFlightTasksByPath[canonicalPath],
+           group.id == groupID {
+            inFlightTasksByPath.removeValue(forKey: canonicalPath)
             reservedBytesByPath.removeValue(forKey: canonicalPath)
+            waiters = group.waiters
+        } else {
+            waiters = []
         }
         var liveWaiters: [(task: WKURLSchemeTask, url: URL)] = []
         for entry in waiters {
-            if let active = activeTasks[entry.key], active.token == entry.token {
+            if let active = activeTasks[entry.key], active.token == entry.token, active.groupID == groupID {
                 activeTasks.removeValue(forKey: entry.key)
                 liveWaiters.append((entry.task, entry.url))
             }
@@ -457,14 +532,15 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
         let key = ObjectIdentifier(urlSchemeTask)
         stateLock.lock()
+        pendingGenerationCancelledTasks.removeValue(forKey: key)
         if let stopped = activeTasks.removeValue(forKey: key), stopped.generation == resourceGeneration {
-            if var waiters = inFlightTasksByPath[stopped.canonicalPath] {
-                waiters.removeAll { $0.key == key && $0.token == stopped.token }
-                if waiters.isEmpty {
+            if var group = inFlightTasksByPath[stopped.canonicalPath], group.id == stopped.groupID {
+                group.waiters.removeAll { $0.key == key && $0.token == stopped.token }
+                if group.waiters.isEmpty {
                     inFlightTasksByPath.removeValue(forKey: stopped.canonicalPath)
                     reservedBytesByPath.removeValue(forKey: stopped.canonicalPath)
                 } else {
-                    inFlightTasksByPath[stopped.canonicalPath] = waiters
+                    inFlightTasksByPath[stopped.canonicalPath] = group
                 }
             }
         }
