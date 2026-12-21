@@ -51,7 +51,7 @@ final class ReadingJourneyStore:ObservableObject {
     private func changed() {objectWillChange.send();NotificationCenter.default.post(name:Self.changed,object:nil)}
     private let defaults: UserDefaults
     private let key="readingSnapshots.v1"
-    private let recordsLock = NSLock()
+    private let recordsLock = NSRecursiveLock()
     private var records: [Entry]=[]
     private(set) var history: [Entry]=[]
     private(set) var committedCursor = -1
@@ -59,6 +59,8 @@ final class ReadingJourneyStore:ObservableObject {
     var cursor: Int { pendingTargetCursor ?? committedCursor }
     private var pending: [String: (token: UInt64, state: ReadingSnapshot)]=[:]
     private var navigationToken: UInt64 = 0
+    /// Test hook invoked under the serialized save path just before writing to defaults (S2-24).
+    var beforePersistForTesting: (() -> Void)?
     init(defaults:UserDefaults = .standard) {
         self.defaults=defaults
         if let data=defaults.data(forKey:key), data.count<=1024*1024,
@@ -79,12 +81,14 @@ final class ReadingJourneyStore:ObservableObject {
     func save(_ state:ReadingSnapshot,for url:URL) {
         guard url.isFileURL,state.valid else{return}
         let path=Self.path(url)
-        let encoded: Data?
+        // Serialize mutation, defaults publication, and committed history update under one lock
+        // so concurrent saves can never persist an older snapshot last (S2-24).
         recordsLock.lock()
+        defer { recordsLock.unlock() }
         records.removeAll{$0.path==path};records.insert(Entry(path:path,state:state),at:0)
         records=Array(records.prefix(100))
-        encoded = try? JSONEncoder().encode(records)
-        recordsLock.unlock()
+        let encoded = try? JSONEncoder().encode(records)
+        beforePersistForTesting?()
         if let data = encoded { defaults.set(data, forKey: key) }
         // Always update the displayed committed entry (never an uncommitted pendingTargetCursor).
         if history.indices.contains(committedCursor),history[committedCursor].path==path{history[committedCursor].state=state}
@@ -171,6 +175,8 @@ final class ReadingJourneyStore:ObservableObject {
                 self.pendingTargetCursor = nil
                 self.changed()
                 DocumentOpenSupport.captureOpenFailureAsync(error, for: entry.url) { incident in
+                    // Recheck navigation token after async classification before presenting a modal (H21).
+                    guard self.navigationToken == token else { return }
                     let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: entry.url) { controller.openDocument(nil) }
                     ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
                 }
@@ -187,6 +193,8 @@ final class ReadingJourneyStore:ObservableObject {
                             self.pendingTargetCursor = nil
                             self.changed()
                             DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { incident in
+                                // Recheck navigation token after async classification before presenting a modal (H21).
+                                guard self.navigationToken == token else { return }
                                 let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: resolvedURL) { controller.openDocument(nil) }
                                 ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
                             }

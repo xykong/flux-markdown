@@ -144,20 +144,42 @@ enum RendererExportPreparation: Equatable {
 enum HTMLExportAssembler {
     static let defaultMaxTotalOutputBytes: Int = 64 * 1024 * 1024
 
-    private static func escapeHTMLAttribute(_ value: String) -> String {
+    private static func escapeHTMLAttributeBounded(
+        _ value: String,
+        maxBytes: Int,
+        shouldCancel: (() -> Bool)? = nil
+    ) -> Result<String, RendererExportFailure> {
         var out = ""
-        out.reserveCapacity(value.count)
+        out.reserveCapacity(min(value.utf8.count, max(0, maxBytes)))
+        var outBytes = 0
+        var count = 0
         for ch in value {
-            switch ch {
-            case "&": out.append("&amp;")
-            case "\"": out.append("&quot;")
-            case "'": out.append("&#39;")
-            case "<": out.append("&lt;")
-            case ">": out.append("&gt;")
-            default: out.append(ch)
+            count += 1
+            if (count & 0x3FFF) == 0, shouldCancel?() == true {
+                return .failure(.documentChanged)
             }
+            let addition: String
+            switch ch {
+            case "&": addition = "&amp;"
+            case "\"": addition = "&quot;"
+            case "'": addition = "&#39;"
+            case "<": addition = "&lt;"
+            case ">": addition = "&gt;"
+            default:
+                let chBytes = ch.utf8.count
+                let (next, overflow) = outBytes.addingReportingOverflow(chBytes)
+                if overflow || next > maxBytes { return .failure(.budgetExceeded) }
+                out.append(ch)
+                outBytes = next
+                continue
+            }
+            let addBytes = addition.utf8.count
+            let (next, overflow) = outBytes.addingReportingOverflow(addBytes)
+            if overflow || next > maxBytes { return .failure(.budgetExceeded) }
+            out.append(addition)
+            outBytes = next
         }
-        return out
+        return .success(out)
     }
 
     private static func sanitizeFragment(_ fragment: String?) -> String {
@@ -168,24 +190,36 @@ enum HTMLExportAssembler {
         return fragment
     }
 
+    private static func permittedTags(forAttribute attr: String) -> Set<String> {
+        switch attr {
+        case "src": return ["img"]
+        case "srcset": return ["img", "source"]
+        case "href", "xlink:href": return ["image"]
+        default: return []
+        }
+    }
+
     /// Indexes all slot tokens in ONE linear UTF-8 traversal over `html`, enforcing:
     /// 1. Every token occurs strictly once in the entire document (never duplicated in prose/code).
-    /// 2. Every occurrence is a complete quoted HTML attribute value (`="TOKEN"` or `='TOKEN'`).
-    /// Returns nil on any missing, duplicated, or non-attribute occurrence.
+    /// 2. Every occurrence is a complete quoted HTML attribute value matching the slot's declared
+    ///    attribute name AND enclosed inside a permitted image start tag (S2-26).
+    /// Returns nil on any missing, duplicated, non-attribute, or wrong-tag/attribute occurrence.
     private static func indexUniqueAttributeTokens(
         in html: String,
-        tokens: [String],
+        slots: [ExportImageSlot],
         shouldCancel: (() -> Bool)? = nil
     ) -> [String: Range<String.Index>]? {
+        let tokens = slots.map(\.token)
         guard !tokens.isEmpty else { return [:] }
-        var expected = Set<String>()
-        expected.reserveCapacity(tokens.count)
-        for t in tokens {
-            guard !t.isEmpty, expected.insert(t).inserted else { return nil }
+        var expectedAttributeByToken: [String: String] = [:]
+        expectedAttributeByToken.reserveCapacity(slots.count)
+        for slot in slots {
+            guard !slot.token.isEmpty, expectedAttributeByToken[slot.token] == nil else { return nil }
+            expectedAttributeByToken[slot.token] = slot.attribute.lowercased()
         }
 
         // Compute longest common UTF-8 prefix across all tokens. Production tokens from
-        // `exportHTMLPackage()` always share `__FLUX_EXPORT_IMG_<nonce>_` (>= 24 bytes),
+        // `exportHTMLPackage()` always share `__FLUX_IMG_<nonce>_` (>= 24 bytes),
         // letting us jump directly over non-matching spans in O(N) time.
         let tokenBytesList = tokens.map { Array($0.utf8) }
         var commonPrefix = tokenBytesList[0]
@@ -201,9 +235,6 @@ enum HTMLExportAssembler {
         let htmlBytes = Array(utf8View)
         let n = htmlBytes.count
 
-        // Map UTF-8 byte offsets back to String.Index in O(1) via UTF8View index advancing.
-        // Because hits are discovered strictly left-to-right, maintaining a running (offset, index)
-        // pair converts every hit to String.Index in O(N) total across the whole document.
         var cursorOffset = 0
         var cursorIndex = utf8View.startIndex
         func stringIndex(atByteOffset target: Int) -> String.Index {
@@ -213,28 +244,74 @@ enum HTMLExportAssembler {
             return cursorIndex
         }
 
-        func isValidQuotedAttributeBoundary(startByte: Int, endByte: Int) -> Bool {
+        @inline(__always) func isASCIIWS(_ b: UInt8) -> Bool {
+            b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0C
+        }
+        @inline(__always) func isAttrChar(_ b: UInt8) -> Bool {
+            (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39)
+                || b == 0x2D || b == 0x5F || b == 0x3A
+        }
+
+        func isValidQuotedAttributeBoundary(startByte: Int, endByte: Int, expectedAttribute: String) -> Bool {
             guard startByte > 0, endByte < n else { return false }
             let openQuote = htmlBytes[startByte - 1]
             let closeQuote = htmlBytes[endByte]
             guard (openQuote == 0x22 || openQuote == 0x27), closeQuote == openQuote else { return false }
-            var eqPos = startByte - 2
-            while eqPos >= 0 {
-                let b = htmlBytes[eqPos]
-                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
-                    eqPos -= 1
-                    continue
+
+            // 1. Walk backwards across optional whitespace to '='.
+            var p = startByte - 2
+            while p >= 0 && isASCIIWS(htmlBytes[p]) { p -= 1 }
+            guard p >= 0 && htmlBytes[p] == 0x3D else { return false } // '='
+            p -= 1
+            while p >= 0 && isASCIIWS(htmlBytes[p]) { p -= 1 }
+
+            // 2. Read attribute name immediately before '=' and match declared slot attribute.
+            let attrEnd = p + 1
+            while p >= 0 && isAttrChar(htmlBytes[p]) { p -= 1 }
+            let attrStart = p + 1
+            guard attrEnd > attrStart, p >= 0, isASCIIWS(htmlBytes[p]) else { return false }
+            let attrName = String(decoding: htmlBytes[attrStart..<attrEnd], as: UTF8.self).lowercased()
+            guard attrName == expectedAttribute else { return false }
+
+            // 3. Walk backwards to enclosing unquoted start tag '<tagName ...' (rejecting any unquoted '>' before '<').
+            let allowedTags = permittedTags(forAttribute: expectedAttribute)
+            var inQuote: UInt8? = nil
+            var tagStart = -1
+            let minScan = max(0, attrStart - 65536)
+            var q = p
+            while q >= minScan {
+                let b = htmlBytes[q]
+                if let activeQuote = inQuote {
+                    if b == activeQuote { inQuote = nil }
+                } else {
+                    if b == 0x22 || b == 0x27 {
+                        inQuote = b
+                    } else if b == 0x3E { // unquoted '>' means we are outside any start tag (prose/code)
+                        return false
+                    } else if b == 0x3C { // '<'
+                        tagStart = q
+                        break
+                    }
                 }
-                return b == 0x3D // '='
+                q -= 1
             }
-            return false
+            guard tagStart >= 0, tagStart + 1 < attrStart else { return false }
+            let nameStart = tagStart + 1
+            var nameEnd = nameStart
+            while nameEnd < attrStart && ((htmlBytes[nameEnd] >= 0x41 && htmlBytes[nameEnd] <= 0x5A)
+                || (htmlBytes[nameEnd] >= 0x61 && htmlBytes[nameEnd] <= 0x7A)
+                || (htmlBytes[nameEnd] >= 0x30 && htmlBytes[nameEnd] <= 0x39)) {
+                nameEnd += 1
+            }
+            guard nameEnd > nameStart, nameEnd < attrStart, isASCIIWS(htmlBytes[nameEnd]) else { return false }
+            let tagName = String(decoding: htmlBytes[nameStart..<nameEnd], as: UTF8.self).lowercased()
+            return allowedTags.contains(tagName)
         }
 
         var found: [String: Range<String.Index>] = [:]
         found.reserveCapacity(tokens.count)
 
         if commonPrefix.count >= 4 {
-            // Fast single-pass prefix scan: check the shared prefix and match suffix against exact token set.
             let pLen = commonPrefix.count
             let p0 = commonPrefix[0]
             let pLast = commonPrefix[pLen - 1]
@@ -250,28 +327,24 @@ enum HTMLExportAssembler {
                         j += 1
                     }
                     if match {
-                        // Look for closing quote or end of candidate token within maxTokenLen.
                         var endPos = i + pLen
                         let scanLimit = min(n, i + maxTokenLen)
                         while endPos < scanLimit && htmlBytes[endPos] != 0x22 && htmlBytes[endPos] != 0x27 {
-                            // Also check if an exact token ended at any prefix (catches bare prose duplicates).
                             endPos += 1
                         }
                         let candidate = String(decoding: htmlBytes[i..<endPos], as: UTF8.self)
-                        if expected.contains(candidate) {
+                        if let expectedAttr = expectedAttributeByToken[candidate] {
                             if found[candidate] != nil { return nil }
-                            guard isValidQuotedAttributeBoundary(startByte: i, endByte: endPos) else { return nil }
+                            guard isValidQuotedAttributeBoundary(startByte: i, endByte: endPos, expectedAttribute: expectedAttr) else { return nil }
                             let lower = stringIndex(atByteOffset: i)
                             let upper = stringIndex(atByteOffset: endPos)
                             found[candidate] = lower..<upper
                             i = endPos
                             continue
                         }
-                        // Check if any expected token is a prefix right here (duplicate token in prose/code).
                         for tokenBytes in tokenBytesList {
                             let tLen = tokenBytes.count
                             if i + tLen <= n && htmlBytes[i..<(i + tLen)].elementsEqual(tokenBytes) {
-                                // Duplicate or non-attribute occurrence!
                                 return nil
                             }
                         }
@@ -280,12 +353,10 @@ enum HTMLExportAssembler {
                 i += 1
             }
         } else {
-            // General single-pass bucketed byte scan for arbitrary synthetic tokens.
             var buckets: [[(token: String, bytes: [UInt8])]] = Array(repeating: [], count: 256)
             for (idx, bytes) in tokenBytesList.enumerated() {
                 buckets[Int(bytes[0])].append((tokens[idx], bytes))
             }
-            // Sort longer tokens first in each bucket.
             for b in 0..<256 where buckets[b].count > 1 {
                 buckets[b].sort { $0.bytes.count > $1.bytes.count }
             }
@@ -298,8 +369,9 @@ enum HTMLExportAssembler {
                     for entry in bucket {
                         let tLen = entry.bytes.count
                         if i + tLen <= n && htmlBytes[i..<(i + tLen)].elementsEqual(entry.bytes) {
-                            if found[entry.token] != nil { return nil }
-                            guard isValidQuotedAttributeBoundary(startByte: i, endByte: i + tLen) else { return nil }
+                            guard let expectedAttr = expectedAttributeByToken[entry.token],
+                                  found[entry.token] == nil,
+                                  isValidQuotedAttributeBoundary(startByte: i, endByte: i + tLen, expectedAttribute: expectedAttr) else { return nil }
                             let lower = stringIndex(atByteOffset: i)
                             let upper = stringIndex(atByteOffset: i + tLen)
                             found[entry.token] = lower..<upper
@@ -321,7 +393,8 @@ enum HTMLExportAssembler {
         package: HTMLExportPackage,
         snapshot: LocalSchemeHandler.AuthorizedResourcesSnapshot,
         maxTotalOutputBytes: Int = defaultMaxTotalOutputBytes,
-        shouldCancel: (() -> Bool)? = nil
+        shouldCancel: (() -> Bool)? = nil,
+        readResource: ((AuthorizedLocalResource, Int, (() -> Bool)?) throws -> Data)? = nil
     ) -> Result<String, RendererExportFailure> {
         var totalBytes = package.html.utf8.count
         guard totalBytes <= maxTotalOutputBytes else {
@@ -336,7 +409,7 @@ enum HTMLExportAssembler {
 
         guard let tokenRanges = indexUniqueAttributeTokens(
             in: package.html,
-            tokens: package.slots.map(\.token),
+            slots: package.slots,
             shouldCancel: shouldCancel
         ) else {
             if shouldCancel?() == true { return .failure(.documentChanged) }
@@ -361,14 +434,34 @@ enum HTMLExportAssembler {
                 return .failure(.renderFailed)
             }
 
-            var renderedCandidates: [String] = []
+            let tokenBytes = slot.token.utf8.count
+            let baseBytesWithoutToken = max(0, totalBytes - tokenBytes)
+            let slotMaxBytes = maxTotalOutputBytes - baseBytesWithoutToken
+            guard slotMaxBytes >= 0 else {
+                return .failure(.budgetExceeded)
+            }
+
+            var slotEscaped = ""
+            var slotBytes = 0
+            var candidateCount = 0
             var firstFailure: RendererExportFailure?
 
             for candidate in slot.candidates {
                 if shouldCancel?() == true {
                     return .failure(.documentChanged)
                 }
-                let resolvedURL: String
+                if slot.attribute != "srcset" && candidateCount > 0 {
+                    break
+                }
+
+                let separator = (slot.attribute == "srcset" && candidateCount > 0) ? ", " : ""
+                let sepBytes = separator.utf8.count
+                let frag = candidate.isLocal ? sanitizeFragment(candidate.fragment) : ""
+                let descSuffix = (slot.attribute == "srcset" && !(candidate.descriptor ?? "").isEmpty)
+                    ? " \(candidate.descriptor!)"
+                    : ""
+
+                let rawCandidateValue: String
                 if candidate.isLocal {
                     guard let resource = snapshot.resolve(rawTarget: candidate.url) else {
                         if firstFailure == nil { firstFailure = .missingResource }
@@ -376,15 +469,41 @@ enum HTMLExportAssembler {
                     }
                     let baseDataURI: String
                     if let cached = encodedCache[resource.canonicalPath] {
+                        // Preflight cached length BEFORE allocating combined candidate string (S2-11).
+                        let minNeeded = sepBytes + cached.utf8.count + frag.utf8.count + descSuffix.utf8.count
+                        let (projected, ov) = slotBytes.addingReportingOverflow(minNeeded)
+                        if ov || projected > slotMaxBytes {
+                            return .failure(.budgetExceeded)
+                        }
                         baseDataURI = cached
                     } else {
+                        // Preflight expected base64 expansion BEFORE reading or encoding the file (S2-11).
+                        let prefix = "data:\(resource.mimeType);base64,"
+                        let (rawPlus2, ov1) = resource.size.addingReportingOverflow(2)
+                        let base64Groups = ov1 ? UInt64.max : (rawPlus2 / 3)
+                        let (base64Len64, ov2) = base64Groups.multipliedReportingOverflow(by: 4)
+                        let overhead = UInt64(sepBytes + prefix.utf8.count + frag.utf8.count + descSuffix.utf8.count)
+                        let (minNeeded64, ov3) = base64Len64.addingReportingOverflow(overhead)
+                        let remaining64 = UInt64(max(0, slotMaxBytes - slotBytes))
+                        if ov1 || ov2 || ov3 || minNeeded64 > remaining64 {
+                            return .failure(.budgetExceeded)
+                        }
+                        // Also tighten maxReadBytes to what can still fit in the remaining output allowance.
+                        let availableBase64Bytes = Int(min(UInt64(Int.max), remaining64 - overhead))
+                        let maxRawFit = (availableBase64Bytes / 4) * 3
+                        let effectiveReadCap = min(perImageLimit, maxRawFit)
                         do {
-                            let bytes = try resource.readBounded(
-                                maxBytes: perImageLimit,
-                                verifyRevision: true,
-                                shouldCancel: shouldCancel
-                            )
-                            let encoded = "data:\(resource.mimeType);base64,\(bytes.base64EncodedString())"
+                            let bytes: Data
+                            if let readResource {
+                                bytes = try readResource(resource, effectiveReadCap, shouldCancel)
+                            } else {
+                                bytes = try resource.readBounded(
+                                    maxBytes: effectiveReadCap,
+                                    verifyRevision: true,
+                                    shouldCancel: shouldCancel
+                                )
+                            }
+                            let encoded = prefix + bytes.base64EncodedString()
                             encodedCache[resource.canonicalPath] = encoded
                             baseDataURI = encoded
                         } catch let error as CocoaError where error.code == .userCancelled {
@@ -399,42 +518,46 @@ enum HTMLExportAssembler {
                             continue
                         }
                     }
-                    let frag = sanitizeFragment(candidate.fragment)
-                    resolvedURL = frag.isEmpty ? baseDataURI : (baseDataURI + frag)
+                    rawCandidateValue = frag.isEmpty ? (baseDataURI + descSuffix) : (baseDataURI + frag + descSuffix)
                 } else {
-                    resolvedURL = candidate.url
+                    rawCandidateValue = candidate.url + descSuffix
                 }
 
-                if slot.attribute == "srcset", let desc = candidate.descriptor, !desc.isEmpty {
-                    renderedCandidates.append("\(resolvedURL) \(desc)")
-                } else {
-                    renderedCandidates.append(resolvedURL)
+                let remainingForCandidate = slotMaxBytes - slotBytes - sepBytes
+                guard remainingForCandidate >= 0 else {
+                    return .failure(.budgetExceeded)
                 }
+                let escapedPart: String
+                switch escapeHTMLAttributeBounded(rawCandidateValue, maxBytes: remainingForCandidate, shouldCancel: shouldCancel) {
+                case .success(let value):
+                    escapedPart = value
+                case .failure(let err):
+                    return .failure(err)
+                }
+                if !separator.isEmpty {
+                    slotEscaped.append(separator)
+                    slotBytes += sepBytes
+                }
+                slotEscaped.append(escapedPart)
+                slotBytes += escapedPart.utf8.count
+                candidateCount += 1
             }
 
-            if renderedCandidates.isEmpty {
+            if candidateCount == 0 {
                 if slot.required {
                     return .failure(firstFailure ?? .missingResource)
                 }
-                let tokenBytes = slot.token.utf8.count
-                totalBytes = max(0, totalBytes - tokenBytes)
+                totalBytes = baseBytesWithoutToken
                 planned.append(PlannedReplacement(range: tokenRange, value: ""))
                 continue
             }
 
-            let joined = slot.attribute == "srcset"
-                ? renderedCandidates.joined(separator: ", ")
-                : renderedCandidates[0]
-            let escapedValue = escapeHTMLAttribute(joined)
-            let tokenBytes = slot.token.utf8.count
-            let replacementBytes = escapedValue.utf8.count
-            let (afterRemove, _) = totalBytes.subtractingReportingOverflow(tokenBytes)
-            let (nextTotal, overflow) = max(0, afterRemove).addingReportingOverflow(replacementBytes)
+            let (nextTotal, overflow) = baseBytesWithoutToken.addingReportingOverflow(slotBytes)
             if overflow || nextTotal > maxTotalOutputBytes {
                 return .failure(.budgetExceeded)
             }
             totalBytes = nextTotal
-            planned.append(PlannedReplacement(range: tokenRange, value: escapedValue))
+            planned.append(PlannedReplacement(range: tokenRange, value: slotEscaped))
         }
 
         // Single-pass assembly over sorted, non-overlapping ranges with guaranteed preflight byte cap.

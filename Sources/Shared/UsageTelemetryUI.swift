@@ -2,23 +2,34 @@ import AppKit
 import Foundation
 
 extension UsageTelemetry {
-    static func showPreferenceFailure(requestedEnabled: Bool = false, onSuccess: ((Bool) -> Void)? = nil) {
-        let incident = ErrorFeedback.capture(.usageSettings)
+    /// Test hook allowing tests to intercept preference-failure presentation and invoke the recovery closure without blocking on NSAlert.
+    static var preferenceFailurePresenterForTesting: ((ErrorIncident, String, String, @escaping () -> Void) -> Void)?
+
+    static func showPreferenceFailure(
+        requestedEnabled: Bool = false,
+        telemetry: UsageTelemetry = .shared,
+        onSuccess: ((Bool) -> Void)? = nil
+    ) {
+        let stage = requestedEnabled ? "usage-enable" : "usage-disable"
+        let incident = ErrorFeedback.capture(.usageSettings, stage: stage)
         let titleKey = requestedEnabled ? "Turn On Usage Statistics" : "Turn Off Usage Statistics"
-        let guidanceKey = requestedEnabled
-            ? "FluxMarkdown could not save your usage statistics preference. Try turning usage statistics on again."
-            : "FluxMarkdown could not save your usage statistics preference. Try turning usage statistics off again."
+        let guidanceKey = incident.guidance
+        let retryAction: () -> Void = {
+            if telemetry.setEnabled(requestedEnabled) {
+                onSuccess?(requestedEnabled)
+            } else {
+                showPreferenceFailure(requestedEnabled: requestedEnabled, telemetry: telemetry, onSuccess: onSuccess)
+            }
+        }
+        if let testPresenter = preferenceFailurePresenterForTesting {
+            testPresenter(incident, ErrorFeedback.text(guidanceKey), ErrorFeedback.text(titleKey), retryAction)
+            return
+        }
         ErrorFeedback.present(
             incident,
             guidance: ErrorFeedback.text(guidanceKey),
             recoveryTitle: ErrorFeedback.text(titleKey),
-            recovery: {
-                if shared.setEnabled(requestedEnabled) {
-                    onSuccess?(requestedEnabled)
-                } else {
-                    showPreferenceFailure(requestedEnabled: requestedEnabled, onSuccess: onSuccess)
-                }
-            }
+            recovery: retryAction
         )
     }
 }
@@ -41,6 +52,7 @@ final class UsageTelemetrySession {
     private var pendingSeconds = 0
     private var pendingDate = Date()
     private var generation = ""
+    private weak var disclosureBanner: NSView?
     private let source: String
     private let telemetry: UsageTelemetry
     init(source: String, telemetry: UsageTelemetry = .shared) { self.source = source; self.telemetry = telemetry }
@@ -53,13 +65,13 @@ final class UsageTelemetrySession {
         }
     }
     func setHostVisible(_ visible: Bool) { hostVisible = visible; if visible { sample(seconds: 0) } else { flush() } }
-    func rendered() {
+    func rendered(now: Date = Date()) {
         ready = true
         if document != nil && timer == nil {
             lastTick = ProcessInfo.processInfo.systemUptime
             timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
         }
-        sample(seconds: 0)
+        sample(seconds: 0, now: now)
     }
     func rendering() { flush(); ready = false }
     /// Pauses reading counters during renderer termination while preserving session identity,
@@ -91,7 +103,12 @@ final class UsageTelemetrySession {
         if seconds > 0 { guard second != lastSecond else { return }; lastSecond = second }
         guard let state = telemetry.readSnapshot() else { pendingSeconds = 0; return }
         if generation != state.installationID { pendingSeconds = 0; counted = false; generation = state.installationID }
-        guard state.enabled else { pendingSeconds = 0; return }
+        guard state.enabled else {
+            pendingSeconds = 0
+            disclosureBanner?.removeFromSuperview()
+            disclosureBanner = nil
+            return
+        }
         if !state.disclosed {
             telemetry.markDisclosed(for: state.installationID)
             disclose(in: view)
@@ -111,13 +128,22 @@ final class UsageTelemetrySession {
         for (key, disable) in [("Turn Off Usage Statistics", true), ("Dismiss", false)] {
             let button = UsageActionButton(title: NSLocalizedString(key, comment: "Telemetry action"), target: nil, action: #selector(UsageActionButton.invoke))
             button.target = button
-            button.actionBlock = { [weak banner, telemetry] in
-                if disable, !telemetry.setEnabled(false) { UsageTelemetry.showPreferenceFailure(); return }
+            button.actionBlock = { [weak self, weak banner, telemetry] in
+                if disable, !telemetry.setEnabled(false) {
+                    UsageTelemetry.showPreferenceFailure(requestedEnabled: false, telemetry: telemetry) { [weak self, weak banner] _ in
+                        banner?.removeFromSuperview()
+                        if self?.disclosureBanner === banner { self?.disclosureBanner = nil }
+                    }
+                    return
+                }
                 banner?.removeFromSuperview()
+                if self?.disclosureBanner === banner { self?.disclosureBanner = nil }
             }
             actions.addArrangedSubview(button)
         }
         banner.addArrangedSubview(actions); banner.translatesAutoresizingMaskIntoConstraints = false
+        disclosureBanner?.removeFromSuperview()
+        disclosureBanner = banner
         view.addSubview(banner)
         NSLayoutConstraint.activate([banner.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
             banner.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),

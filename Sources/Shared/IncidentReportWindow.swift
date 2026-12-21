@@ -33,6 +33,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private let notes = NSTextView()
     private let details = NSTextView()
     private let technical = NSStackView()
+    private let disclosure = NSButton()
     private let failureActions = NSStackView()
     private let attachmentInfo = NSTextField(wrappingLabelWithString: "")
     private let includeFile = NSButton(checkboxWithTitle: ErrorFeedback.text("Include current document"), target: nil, action: nil)
@@ -51,13 +52,18 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var reviewedPackage: ReviewedPackage?
     private var isClosed = false
     private let status = NSTextField(wrappingLabelWithString: "")
+    private var jobsObserver: NSObjectProtocol?
     var onClose: (() -> Void)?
 
     /// Exposed internally for unit testing async prepare-replacement and restored-state behavior.
     var isPreparingForTesting: Bool { isPreparingAttachment }
     var attachmentInfoTextForTesting: String { attachmentInfo.stringValue }
+    var statusTextForTesting: String { status.stringValue }
     var isSubmitEnabledForTesting: Bool { submit.isEnabled }
     var isRevealEnabledForTesting: Bool { revealFile.isEnabled }
+    var isTechnicalHiddenForTesting: Bool { technical.isHidden }
+    var includeDiagnosticsStateForTesting: Bool { includeDiagnosticsCheckbox.state == .on }
+    var includeDocumentStateForTesting: Bool { includeFile.state == .on }
     var notesTextForTesting: String {
         get { notes.string }
         set {
@@ -65,6 +71,20 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             draft.notes = newValue
             draft.textEditRevision &+= 1
         }
+    }
+    func clickSubmitForTesting() { openPage() }
+    func clickDeleteForTesting() { revokeAttachment() }
+    func setIncludeDocumentForTesting(_ enabled: Bool) {
+        includeFile.state = enabled ? .on : .off
+        toggleDocument(includeFile)
+    }
+    func setIncludeDiagnosticsForTesting(_ enabled: Bool) {
+        includeDiagnosticsCheckbox.state = enabled ? .on : .off
+        toggle(includeDiagnosticsCheckbox)
+    }
+    func clickToggleTechnicalForTesting() {
+        disclosure.state = disclosure.state == .on ? .off : .on
+        toggleTechnical(disclosure)
     }
 
     init(draft: IncidentDraft) {
@@ -107,7 +127,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         content.addArrangedSubview(deleteAttachment)
         let sharing = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Attachments go to FluxMarkdown (t.xykong.cc), privately by default. Only maintainers can retrieve private files; GitHub shows a reference only. Enable public sharing to publish a download link. Unlinked files expire in 7 days; private files within 30 days. You can delete uploaded files here.")); sharing.font = .systemFont(ofSize: 11); sharing.textColor = .secondaryLabelColor
         content.addArrangedSubview(sharing); sharing.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
-        let disclosure = NSButton(title: "▸ " + ErrorFeedback.text("Diagnostic report"), target: self, action: #selector(toggleTechnical(_:)))
+        disclosure.title = "▸ " + ErrorFeedback.text("Diagnostic report")
+        disclosure.target = self; disclosure.action = #selector(toggleTechnical(_:))
         disclosure.setButtonType(.pushOnPushOff); disclosure.bezelStyle = .inline; disclosure.setAccessibilityValue("collapsed")
         content.addArrangedSubview(disclosure)
         technical.orientation = .vertical; technical.alignment = .leading; technical.spacing = 8
@@ -133,7 +154,21 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             NSLayoutConstraint.activate([content.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: 24), content.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -24), content.topAnchor.constraint(equalTo: rootView.topAnchor, constant: 20), content.bottomAnchor.constraint(lessThanOrEqualTo: rootView.bottomAnchor, constant: -20)])
         }
         window.initialFirstResponder = notes; window.center()
+        jobsObserver = NotificationCenter.default.addObserver(
+            forName: FeedbackAttachmentJob.jobsDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.isClosed else { return }
+            self.updateSubmitAvailability()
+        }
         prepareAttachment()
+        updateStatus(failed: false)
+    }
+    deinit {
+        if let jobsObserver {
+            NotificationCenter.default.removeObserver(jobsObserver)
+        }
     }
     required init?(coder: NSCoder) { nil }
 
@@ -208,8 +243,30 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         a.materialRevision == b.materialRevision
     }
 
+    private func persistedBlockingMessage() -> String? {
+        guard let job = try? FeedbackAttachmentJob.loadMetadataIfPresent(draft.incident.id) else {
+            return nil
+        }
+        let info = Self.restoredStatusMessage(for: job)
+        return info.blocksUpload ? info.text : nil
+    }
+
+    private func updateSubmitAvailability() {
+        deleteAttachment.isHidden = !hasPersistedJob()
+        if uploadTask != nil {
+            submit.isEnabled = false
+            return
+        }
+        if draft.includeDocument, let blocked = persistedBlockingMessage() {
+            submit.isEnabled = false
+            attachmentInfo.stringValue = draft.documentName + " · " + blocked
+        } else {
+            submit.isEnabled = true
+        }
+    }
+
     private func setEditingEnabled(_ enabled: Bool) {
-        submit.isEnabled = enabled
+        submit.isEnabled = enabled && (!draft.includeDocument || persistedBlockingMessage() == nil)
         includeFile.isEnabled = enabled
         shareFile.isEnabled = enabled && draft.includeDocument
         chooseFileButton.isEnabled = enabled
@@ -230,11 +287,34 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
     func updateStatus(failed: Bool) {
         failureActions.isHidden = !failed
-        status.stringValue = ErrorFeedback.text(failed ? "The feedback page could not be opened. Copy or save this report and try again later." : "Opens GitHub with this error and system information. You confirm publication there.")
+        if failed {
+            status.stringValue = ErrorFeedback.text("The feedback page could not be opened. Copy or save this report and try again later.")
+        } else if draft.requiresDiagnosticsReview {
+            status.stringValue = ErrorFeedback.text("Legacy restored report: review diagnostic text before continuing.")
+        } else {
+            status.stringValue = ErrorFeedback.text("Opens GitHub with this error and system information. You confirm publication there.")
+        }
+    }
+    private func expandTechnicalPanel() {
+        technical.isHidden = false
+        disclosure.state = .on
+        disclosure.title = "▾ " + ErrorFeedback.text("Diagnostic report")
+        disclosure.setAccessibilityValue("expanded")
+        if let window {
+            var frame = window.frame
+            frame.size.height = max(frame.height, 860)
+            window.setFrame(frame, display: true)
+        }
     }
     @objc private func toggleTechnical(_ sender: NSButton) {
         technical.isHidden = sender.state != .on; sender.title = (technical.isHidden ? "▸ " : "▾ ") + ErrorFeedback.text("Diagnostic report"); sender.setAccessibilityValue(technical.isHidden ? "collapsed" : "expanded")
-        if !technical.isHidden, let window { var frame = window.frame; frame.size.height = max(frame.height, 860); window.setFrame(frame, display: true) }
+        if !technical.isHidden {
+            if draft.requiresDiagnosticsReview {
+                draft.requiresDiagnosticsReview = false
+                updateStatus(failed: false)
+            }
+            if let window { var frame = window.frame; frame.size.height = max(frame.height, 860); window.setFrame(frame, display: true) }
+        }
     }
     @objc private func toggle(_ sender: NSButton) {
         guard uploadTask == nil else { sender.state = draft.includeDiagnostics ? .on : .off; return }
@@ -245,6 +325,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         draft.includeDiagnostics = sender.state == .on
         draft.textEditRevision &+= 1
         draft.requiresDiagnosticsReview = false
+        updateStatus(failed: false)
         prepareAttachment()
     }
     @objc private func dismiss() { window?.close() }
@@ -306,8 +387,15 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             }
             return
         }
-        if draft.restoredUpload && draft.requiresDiagnosticsReview {
-            draft.requiresDiagnosticsReview = false
+        if let blocked = persistedBlockingMessage() {
+            activePrepareToken = nil
+            pendingConsent = nil
+            attachmentInfo.stringValue = draft.documentName + " · " + blocked
+            submit.isEnabled = false
+            deleteAttachment.isHidden = !hasPersistedJob()
+            return
+        }
+        if draft.requiresDiagnosticsReview {
             status.stringValue = ErrorFeedback.text("Legacy restored report: review diagnostic text before continuing.")
             if consent != nil {
                 return
@@ -585,7 +673,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             defer {
                 self.uploadTask = nil
                 self.setEditingEnabled(true)
-                self.deleteAttachment.isHidden = !self.hasPersistedJob()
+                self.updateSubmitAvailability()
             }
             do {
                 let outcome = try await FeedbackAttachmentCoordinator.shared.revoke(incident: incidentID, client: client)
@@ -594,17 +682,20 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.draft.uploadedAttachment = nil
                     self.draft.uploadedAttachmentReference = nil
                     self.draft.restoredUpload = false
+                    self.draft.preparedAttachmentJobKey = nil
                     self.deleteAttachment.isHidden = true
                     self.attachmentInfo.stringValue = ErrorFeedback.text("Local attachment draft discarded.")
                 case .serverRevoked:
                     self.draft.uploadedAttachment = nil
                     self.draft.uploadedAttachmentReference = nil
                     self.draft.restoredUpload = false
+                    self.draft.preparedAttachmentJobKey = nil
                     self.deleteAttachment.isHidden = true
                     self.attachmentInfo.stringValue = ErrorFeedback.text("Uploaded attachment deleted.")
                 case .pendingConfirmation:
                     self.deleteAttachment.isHidden = false
                     self.status.stringValue = ErrorFeedback.text("Deletion pending confirmation. Keep this entry and retry Delete shortly.")
+                    self.updateSubmitAvailability()
                 }
             } catch {
                 self.status.stringValue = ErrorFeedback.text("Could not delete attachment. Keep this window and retry.")
@@ -693,9 +784,23 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     @objc private func openPage() {
         guard uploadTask == nil, !verifyingReviewedResources else { return }
         draft.notes = notes.string
+        if draft.requiresDiagnosticsReview {
+            if technical.isHidden || draft.includeDiagnostics {
+                expandTechnicalPanel()
+                status.stringValue = ErrorFeedback.text("Legacy restored report: review diagnostic text before continuing.")
+                return
+            }
+            draft.requiresDiagnosticsReview = false
+            updateStatus(failed: false)
+        }
         let consent = currentConsentSnapshot()
         if !draft.includeDocument {
             openFeedback(draft)
+            return
+        }
+        if let blocked = persistedBlockingMessage() {
+            updateSubmitAvailability()
+            status.stringValue = blocked
             return
         }
         if let reviewed = reviewedPackage, matchesPackageInputs(reviewed.selection, consent) {
@@ -722,6 +827,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
     func windowWillClose(_ notification: Notification) {
         isClosed = true
+        if let jobsObserver {
+            NotificationCenter.default.removeObserver(jobsObserver)
+            self.jobsObserver = nil
+        }
         pendingConsent = nil
         activePrepareToken = nil
         activeVerifyToken = nil

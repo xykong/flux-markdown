@@ -279,7 +279,7 @@ final class UsageTelemetry {
             }
             if Bundle.main.bundleURL.pathExtension == "appex" {
                 self.wakeUploadBroker()
-            } else { self.uploadIfDue(now: Date()) }
+            } else { self.uploadIfDue(now: now) }
         }
     }
     private func wakeUploadBroker() {
@@ -296,6 +296,9 @@ final class UsageTelemetry {
     }
     func flush(now: Date = Date(), completion: @escaping (Bool) -> Void) {
         queue.async { self.uploadIfDue(now: now, completion: completion) }
+    }
+    func drainQueueForTesting() {
+        queue.sync {}
     }
     private func uploadIfDue(now: Date, completion: @escaping (Bool) -> Void = { _ in }) {
         taskLock.lock()

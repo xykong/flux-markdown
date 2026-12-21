@@ -15,9 +15,19 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         let url: URL
     }
 
+    /// Cancellable container for an in-flight read result so stopping the last waiter or retiring a
+    /// generation synchronously drops the retained `Data` buffer BEFORE releasing the byte budget (S2-10).
+    private final class DeliveryPayloadHolder {
+        var result: Result<Data, Error>?
+        func clear() {
+            result = nil
+        }
+    }
+
     private struct InFlightGroup {
         let id: UUID
         var waiters: [InFlightWaiter]
+        let payloadHolder: DeliveryPayloadHolder
     }
 
     private var activeTasks: [ObjectIdentifier: (token: UUID, generation: Int, canonicalPath: String, groupID: UUID)] = [:]
@@ -37,6 +47,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     private func retireInFlightGroupsLocked() -> [(key: ObjectIdentifier, token: UUID, task: WKURLSchemeTask)] {
         var retired: [(key: ObjectIdentifier, token: UUID, task: WKURLSchemeTask)] = []
         for (_, group) in inFlightTasksByPath {
+            group.payloadHolder.clear()
             for waiter in group.waiters {
                 if let active = activeTasks[waiter.key], active.token == waiter.token {
                     activeTasks.removeValue(forKey: waiter.key)
@@ -53,17 +64,19 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         guard !retired.isEmpty else { return }
         let deliver = { [weak self] in
             guard let self else { return }
-            var toFail: [WKURLSchemeTask] = []
-            self.stateLock.lock()
+            // Keep each waiter cancellable up to its own terminal callback so reentrant stop()
+            // triggered by an earlier waiter prevents failing a stopped sibling (S2-25).
             for entry in retired {
+                self.stateLock.lock()
+                let taskToFail: WKURLSchemeTask?
                 if let pending = self.pendingGenerationCancelledTasks[entry.key], pending.token == entry.token {
                     self.pendingGenerationCancelledTasks.removeValue(forKey: entry.key)
-                    toFail.append(pending.task)
+                    taskToFail = pending.task
+                } else {
+                    taskToFail = nil
                 }
-            }
-            self.stateLock.unlock()
-            for task in toFail {
-                task.didFailWithError(CocoaError(.userCancelled))
+                self.stateLock.unlock()
+                taskToFail?.didFailWithError(CocoaError(.userCancelled))
             }
         }
         if Thread.isMainThread {
@@ -154,21 +167,56 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         return assigned
     }
 
+    fileprivate static func lookupNormalizedResource(
+        standardizedPath: String,
+        resources: [String: AuthorizedLocalResource],
+        prefixAliases: [(rawPrefix: String, canonicalPrefix: String)]
+    ) -> AuthorizedLocalResource? {
+        guard MarkdownImageDataCollector.mimeType(for: URL(fileURLWithPath: standardizedPath)) != nil else {
+            return nil
+        }
+        if let direct = resources[standardizedPath] {
+            return direct
+        }
+        for alias in prefixAliases {
+            if standardizedPath == alias.rawPrefix, let hit = resources[alias.canonicalPrefix] {
+                return hit
+            }
+            let rawWithSlash = alias.rawPrefix.hasSuffix("/") ? alias.rawPrefix : alias.rawPrefix + "/"
+            if standardizedPath.hasPrefix(rawWithSlash) {
+                let suffix = String(standardizedPath.dropFirst(rawWithSlash.count))
+                let remapped = (alias.canonicalPrefix.hasSuffix("/") ? alias.canonicalPrefix : alias.canonicalPrefix + "/") + suffix
+                if let hit = resources[remapped] {
+                    return hit
+                }
+            }
+        }
+        for osPrefix in ["/tmp/", "/var/", "/etc/"] {
+            if standardizedPath.hasPrefix(osPrefix) {
+                let mapped = "/private" + standardizedPath
+                if let hit = resources[mapped] {
+                    return hit
+                }
+            }
+        }
+        return nil
+    }
+
     struct AuthorizedResourcesSnapshot: Sendable {
         let generation: Int
         let resources: [String: AuthorizedLocalResource]
         let prefixAliases: [(rawPrefix: String, canonicalPrefix: String)]
         let limits: MarkdownImageDataCollector.Limits
 
+        /// Resolves a DOM-level slot URL (already HTML-decoded once by the browser) with single URL path decoding (S2-12).
         func resolve(rawTarget: String) -> AuthorizedLocalResource? {
-            let unescaped = rawTarget.replacingOccurrences(of: "&amp;", with: "&")
             let stripped: String
-            if unescaped.lowercased().hasPrefix("local-md://") {
-                stripped = String(unescaped.dropFirst("local-md://".count))
-            } else if unescaped.lowercased().hasPrefix("file://") {
-                stripped = String(unescaped.dropFirst("file://".count))
+            if rawTarget.lowercased().hasPrefix("local-md://") {
+                stripped = String(rawTarget.dropFirst("local-md://".count))
+            } else if rawTarget.lowercased().hasPrefix("file://") {
+                stripped = String(rawTarget.dropFirst("file://".count))
             } else {
-                stripped = unescaped
+                stripped = rawTarget
             }
             // Strip query and fragment without losing literal commas/spaces/quotes in filenames.
             let withoutFragment = stripped.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? stripped
@@ -176,23 +224,11 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             let decodedPath = MarkdownImageDataCollector.decodePercentEscapesLenient(rawPath)
             let normalized = decodedPath.hasPrefix("/") ? decodedPath : "/" + decodedPath
             let standardized = URL(fileURLWithPath: normalized).standardizedFileURL.path
-            if let direct = resources[standardized] {
-                return direct
-            }
-            for alias in prefixAliases {
-                if standardized == alias.rawPrefix, let hit = resources[alias.canonicalPrefix] {
-                    return hit
-                }
-                let rawWithSlash = alias.rawPrefix.hasSuffix("/") ? alias.rawPrefix : alias.rawPrefix + "/"
-                if standardized.hasPrefix(rawWithSlash) {
-                    let suffix = String(standardized.dropFirst(rawWithSlash.count))
-                    let remapped = (alias.canonicalPrefix.hasSuffix("/") ? alias.canonicalPrefix : alias.canonicalPrefix + "/") + suffix
-                    if let hit = resources[remapped] {
-                        return hit
-                    }
-                }
-            }
-            return nil
+            return LocalSchemeHandler.lookupNormalizedResource(
+                standardizedPath: standardized,
+                resources: resources,
+                prefixAliases: prefixAliases
+            )
         }
     }
 
@@ -345,13 +381,15 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         }
 
         let groupID = UUID()
+        let payloadHolder = DeliveryPayloadHolder()
         let maxReadBytes = min(perImageLimit, totalLimit - usageWithoutPath.totalBytes)
         let reserved = max(estimatedBytes, committedBytesByPath[canonicalPath] ?? 0)
         reservedBytesByPath[canonicalPath] = reserved
         activeTasks[key] = (token: token, generation: generation, canonicalPath: canonicalPath, groupID: groupID)
         inFlightTasksByPath[canonicalPath] = InFlightGroup(
             id: groupID,
-            waiters: [InFlightWaiter(task: urlSchemeTask, key: key, token: token, url: url)]
+            waiters: [InFlightWaiter(task: urlSchemeTask, key: key, token: token, url: url)],
+            payloadHolder: payloadHolder
         )
         stateLock.unlock()
 
@@ -423,18 +461,33 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                 return
             }
 
-            // Reserve actual read byte size before enqueueing onto main so subsequent worker tasks
-            // see the exact retained buffer footprint while main queue drains.
-            if case .success(let data) = result {
-                self.stateLock.lock()
-                if self.resourceGeneration == generation, self.inFlightTasksByPath[canonicalPath]?.id == groupID {
-                    self.reservedBytesByPath[canonicalPath] = max(self.reservedBytesByPath[canonicalPath] ?? 0, data.count)
-                }
+            // Store payload inside the group's cancellable holder under `stateLock` so a stop() or
+            // generation change immediately releases `Data` BEFORE freeing the budget (S2-10).
+            self.stateLock.lock()
+            guard self.resourceGeneration == generation,
+                  let liveGroup = self.inFlightTasksByPath[canonicalPath],
+                  liveGroup.id == groupID,
+                  !liveGroup.waiters.isEmpty else {
                 self.stateLock.unlock()
+                DispatchQueue.main.async {
+                    self.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation, groupID: groupID)
+                }
+                return
             }
+            if case .success(let data) = result {
+                self.reservedBytesByPath[canonicalPath] = max(self.reservedBytesByPath[canonicalPath] ?? 0, data.count)
+            }
+            payloadHolder.result = result
+            self.stateLock.unlock()
 
             DispatchQueue.main.async {
-                self.completeInFlight(canonicalPath: canonicalPath, generation: generation, groupID: groupID, resource: resource, result: result)
+                self.completeInFlight(
+                    canonicalPath: canonicalPath,
+                    generation: generation,
+                    groupID: groupID,
+                    resource: resource,
+                    payloadHolder: payloadHolder
+                )
             }
         }
     }
@@ -447,19 +500,34 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             stateLock.unlock()
             return
         }
+        group.payloadHolder.clear()
         inFlightTasksByPath.removeValue(forKey: canonicalPath)
         reservedBytesByPath.removeValue(forKey: canonicalPath)
-        var stillActiveWaiters: [WKURLSchemeTask] = []
-        for entry in group.waiters {
+        let waiters = group.waiters
+        stateLock.unlock()
+
+        for entry in waiters {
+            stateLock.lock()
+            let taskToFail: WKURLSchemeTask?
             if let active = activeTasks[entry.key], active.token == entry.token, active.groupID == groupID {
                 activeTasks.removeValue(forKey: entry.key)
-                stillActiveWaiters.append(entry.task)
+                taskToFail = entry.task
+            } else {
+                taskToFail = nil
             }
+            stateLock.unlock()
+            taskToFail?.didFailWithError(CocoaError(.userCancelled))
         }
-        stateLock.unlock()
-        for task in stillActiveWaiters {
-            task.didFailWithError(CocoaError(.userCancelled))
+    }
+
+    private func isWaiterLiveLocked(_ entry: InFlightWaiter, generation: Int, groupID: UUID) -> Bool {
+        guard resourceGeneration == generation,
+              let active = activeTasks[entry.key],
+              active.token == entry.token,
+              active.groupID == groupID else {
+            return false
         }
+        return true
     }
 
     private func completeInFlight(
@@ -467,11 +535,13 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         generation: Int,
         groupID: UUID,
         resource: AuthorizedLocalResource,
-        result: Result<Data, Error>
+        payloadHolder: DeliveryPayloadHolder
     ) {
         stateLock.lock()
         let currentGeneration = resourceGeneration
         let waiters: [InFlightWaiter]
+        let capturedResult = payloadHolder.result
+        payloadHolder.clear()
         if currentGeneration == generation,
            let group = inFlightTasksByPath[canonicalPath],
            group.id == groupID {
@@ -481,21 +551,24 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         } else {
             waiters = []
         }
-        var liveWaiters: [(task: WKURLSchemeTask, url: URL)] = []
-        for entry in waiters {
-            if let active = activeTasks[entry.key], active.token == entry.token, active.groupID == groupID {
-                activeTasks.removeValue(forKey: entry.key)
-                liveWaiters.append((entry.task, entry.url))
-            }
-        }
         let currentLimits = activeLimits
         let usageWithoutPath = aggregateUsageLocked(excluding: canonicalPath)
         stateLock.unlock()
 
-        guard !liveWaiters.isEmpty else { return }
-        guard currentGeneration == generation else {
-            for waiter in liveWaiters {
-                waiter.task.didFailWithError(CocoaError(.userCancelled))
+        guard !waiters.isEmpty else { return }
+
+        guard currentGeneration == generation, let result = capturedResult else {
+            for entry in waiters {
+                stateLock.lock()
+                let taskToFail: WKURLSchemeTask?
+                if let active = activeTasks[entry.key], active.token == entry.token, active.groupID == groupID {
+                    activeTasks.removeValue(forKey: entry.key)
+                    taskToFail = entry.task
+                } else {
+                    taskToFail = nil
+                }
+                stateLock.unlock()
+                taskToFail?.didFailWithError(CocoaError(.userCancelled))
             }
             return
         }
@@ -511,10 +584,29 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                 committedBytesByPath[canonicalPath] = data.count
             }
             stateLock.unlock()
-            for waiter in liveWaiters {
-                waiter.task.didReceive(buildResponse(for: waiter.url, data: data))
-                waiter.task.didReceive(data)
-                waiter.task.didFinish()
+
+            // Deliver per waiter while keeping each waiter cancellable up to its own terminal callback (S2-25).
+            for entry in waiters {
+                stateLock.lock()
+                let canSendResponse = isWaiterLiveLocked(entry, generation: generation, groupID: groupID)
+                stateLock.unlock()
+                guard canSendResponse else { continue }
+                entry.task.didReceive(buildResponse(for: entry.url, data: data))
+
+                stateLock.lock()
+                let canSendData = isWaiterLiveLocked(entry, generation: generation, groupID: groupID)
+                stateLock.unlock()
+                guard canSendData else { continue }
+                entry.task.didReceive(data)
+
+                stateLock.lock()
+                let canFinish = isWaiterLiveLocked(entry, generation: generation, groupID: groupID)
+                if canFinish {
+                    activeTasks.removeValue(forKey: entry.key)
+                }
+                stateLock.unlock()
+                guard canFinish else { continue }
+                entry.task.didFinish()
             }
         } catch {
             let isCancel = (error as NSError).domain == NSCocoaErrorDomain && (error as NSError).code == CocoaError.userCancelled.rawValue
@@ -523,8 +615,17 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                 onReadFailure?()
                 onReadFailureWithGeneration?(generation)
             }
-            for waiter in liveWaiters {
-                waiter.task.didFailWithError(error)
+            for entry in waiters {
+                stateLock.lock()
+                let taskToFail: WKURLSchemeTask?
+                if let active = activeTasks[entry.key], active.token == entry.token, active.groupID == groupID {
+                    activeTasks.removeValue(forKey: entry.key)
+                    taskToFail = entry.task
+                } else {
+                    taskToFail = nil
+                }
+                stateLock.unlock()
+                taskToFail?.didFailWithError(error)
             }
         }
     }
@@ -537,6 +638,8 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             if var group = inFlightTasksByPath[stopped.canonicalPath], group.id == stopped.groupID {
                 group.waiters.removeAll { $0.key == key && $0.token == stopped.token }
                 if group.waiters.isEmpty {
+                    // Synchronously release any buffered Data before clearing the byte reservation (S2-10).
+                    group.payloadHolder.clear()
                     inFlightTasksByPath.removeValue(forKey: stopped.canonicalPath)
                     reservedBytesByPath.removeValue(forKey: stopped.canonicalPath)
                 } else {
@@ -581,31 +684,11 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     private func lookupAuthorizedResourceLocked(for url: URL) -> AuthorizedLocalResource? {
         let rawPath = resolveFilePath(from: url)
         let standardized = URL(fileURLWithPath: rawPath).standardizedFileURL.path
-        guard MarkdownImageDataCollector.mimeType(for: URL(fileURLWithPath: standardized)) != nil else {
-            return nil
-        }
-        if let direct = authorizedResourcesByPath[standardized] {
-            return direct
-        }
-        for alias in prefixAliases {
-            let prefixWithSlash = alias.rawPrefix.hasSuffix("/") ? alias.rawPrefix : alias.rawPrefix + "/"
-            if standardized.hasPrefix(prefixWithSlash) {
-                let suffix = String(standardized.dropFirst(alias.rawPrefix.count))
-                let mapped = alias.canonicalPrefix + suffix
-                if let resource = authorizedResourcesByPath[mapped] {
-                    return resource
-                }
-            }
-        }
-        for osPrefix in ["/tmp/", "/var/", "/etc/"] {
-            if standardized.hasPrefix(osPrefix) {
-                let mapped = "/private" + standardized
-                if let resource = authorizedResourcesByPath[mapped] {
-                    return resource
-                }
-            }
-        }
-        return nil
+        return Self.lookupNormalizedResource(
+            standardizedPath: standardized,
+            resources: authorizedResourcesByPath,
+            prefixAliases: prefixAliases
+        )
     }
 
     func buildResponse(for url: URL, data: Data) -> URLResponse {

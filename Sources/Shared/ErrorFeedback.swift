@@ -20,6 +20,7 @@ final class IncidentDraft {
     var attachmentResources: [URL] = []
     var attachmentFingerprint: String?
     var attachmentZipSHA256: String?
+    var preparedAttachmentJobKey: String?
     var restoredUpload = false
     var documentName: String { materialContext?.displayName ?? materialContext?.originalURL?.lastPathComponent ?? "document.md" }
     var diagnosticsText: String { customDiagnostics ?? incident.report }
@@ -27,7 +28,7 @@ final class IncidentDraft {
         guard !didPrepareDefaultContent else { return }; didPrepareDefaultContent = true
         guard notes.isEmpty else { return }
         guard incident.kind != .general else { return }
-        notes = ErrorFeedback.text("Observed problem:") + " " + ErrorFeedback.text(incident.kind.title)
+        notes = ErrorFeedback.text("Observed problem:") + " " + ErrorFeedback.text(incident.displayTitle)
             + "\n" + ErrorFeedback.text("Source:") + " " + incident.source.rawValue
             + "\n" + ErrorFeedback.text("Operation:") + " " + incident.kind.rawValue
             + "\n" + ErrorFeedback.text("Failure category:") + " " + (incident.reason?.rawValue ?? "operationFailed")
@@ -70,7 +71,7 @@ final class IncidentDraft {
         if incident.kind == .general {
             return "Incident: \(incident.id.uuidString)\n" + notes + (includeDiagnostics ? "\n\n" + diagnosticsText : "")
         }
-        return "Operation: \(incident.kind.rawValue)\nObserved result: \(incident.kind.title)\n" + notes + (includeDiagnostics ? "\n\n" + diagnosticsText : "")
+        return "Operation: \(incident.kind.rawValue)\nObserved result: \(incident.displayTitle)\n" + notes + (includeDiagnostics ? "\n\n" + diagnosticsText : "")
     }
 }
 
@@ -113,6 +114,7 @@ enum ErrorFeedback {
                     existing.attachmentURL = nil
                     existing.attachmentFingerprint = nil
                     existing.attachmentZipSHA256 = nil
+                    existing.preparedAttachmentJobKey = nil
                     existing.uploadedAttachment = nil
                     existing.uploadedAttachmentReference = nil
                     return (existing, true)
@@ -252,11 +254,13 @@ enum ErrorFeedback {
                 // Register for follow-up Issue discovery only after the browser handoff actually succeeded.
                 reportPrepared?(draft.incident)
                 windows[draft.incident.id]?.updateStatus(failed: false)
-                // Coordinate `opened` persistence through FeedbackAttachmentCoordinator so it can never revive a deleted job.
+                // Coordinate `opened` persistence through FeedbackAttachmentCoordinator with the exact
+                // prepared job key so a delayed task can never hide a replacement draft (S2-29).
                 if attachedPublic != nil || attachedPrivate != nil {
                     let incidentID = draft.incident.id
+                    let expectedKey = draft.preparedAttachmentJobKey
                     Task {
-                        await FeedbackAttachmentCoordinator.shared.markOpened(incident: incidentID)
+                        await FeedbackAttachmentCoordinator.shared.markOpened(incident: incidentID, expectedKey: expectedKey)
                     }
                 }
             }
@@ -394,6 +398,12 @@ enum ErrorFeedback {
     static func showLatest() {
         guard let incident = store.incidents.last(where: { $0.phase == .failed || $0.phase == .timeout }) else { return }
         showDraft(IncidentDraft(incident))
+    }
+    static func windowForTesting(incidentID: UUID) -> IncidentReportWindow? {
+        windows[incidentID]
+    }
+    static var registeredWindowCountForTesting: Int {
+        windows.count
     }
 }
 

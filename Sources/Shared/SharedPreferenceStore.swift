@@ -45,23 +45,38 @@ public class SharedPreferenceStore {
         let ctimeNsec: Int
     }
 
+    private enum SnapshotState: Equatable {
+        case uninitialized
+        case valid(FileFingerprint)
+        case absent
+        case invalidOnDisk
+    }
+
+    private enum DiskReadOutcome {
+        case loaded([String: Any])
+        case absent
+        case corruptPlist
+    }
+
     private let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "SharedPreferenceStore")
     private var cache: [String: Any]
     private var dirtyValues: [String: Any] = [:]
     private var dirtyRemovals: Set<String> = []
     private let fileURL: URL
     private var canWrite: Bool
-    private var lastFingerprint: FileFingerprint?
+    private var snapshotState: SnapshotState = .uninitialized
     private let queue = DispatchQueue(label: "com.xykong.Markdown.SharedPreferenceStore")
 
     /// Retained for source compatibility; both host and extension now use fast
     /// stat-fingerprint (inode + nanosecond mtime/ctime + size) invalidation.
     private let alwaysReload: Bool
 
-    /// Test hooks to deterministically exercise simultaneous two-writer merge ordering and reader races.
+    /// Test hooks to deterministically exercise simultaneous two-writer merge ordering, I/O errors, and reader races.
     var beforeDiskReadInSynchronize: (() -> Void)?
     var afterDiskReadBeforeWriteInSynchronize: (() -> Void)?
     var afterDiskReadBeforeFingerprintCapture: (() -> Void)?
+    var diskDataReaderForTesting: ((URL) throws -> Data)?
+    var beforeMigrationLockForTesting: (() -> Void)?
 
     private static let processLockTableLock = NSLock()
     private static var processLocksByPath: [String: NSLock] = [:]
@@ -83,11 +98,27 @@ public class SharedPreferenceStore {
         localLock.lock()
         defer { localLock.unlock() }
 
-        let fd = lockURL.withUnsafeFileSystemRepresentation { path -> Int32 in
+        var fd = lockURL.withUnsafeFileSystemRepresentation { path -> Int32 in
             guard let path else { return -1 }
             return Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         }
+        // If a previously writable parent directory disappeared at runtime, invalidate the positive cache,
+        // recreate the parent directory, and perform one bounded retry (S2-22).
+        if fd < 0 && errno == ENOENT {
+            canWrite = false
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if FileManager.default.isWritableFile(atPath: dir.path) {
+                canWrite = true
+                fd = lockURL.withUnsafeFileSystemRepresentation { path -> Int32 in
+                    guard let path else { return -1 }
+                    return Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+                }
+            }
+        }
         guard fd >= 0 else {
+            if errno == ENOENT || errno == EACCES || errno == EPERM || errno == EROFS {
+                canWrite = false
+            }
             os_log("Failed to open preference lock file (errno=%d)", log: logger, type: .error, errno)
             return nil
         }
@@ -106,14 +137,59 @@ public class SharedPreferenceStore {
     }
 
     private func ensureWritableLocked() -> Bool {
-        if canWrite { return true }
         let dir = fileURL.deletingLastPathComponent()
+        if canWrite {
+            var st = stat()
+            let dirPresent = dir.withUnsafeFileSystemRepresentation { p -> Bool in
+                guard let p else { return false }
+                return stat(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+            }
+            if dirPresent { return true }
+            canWrite = false
+        }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if FileManager.default.isWritableFile(atPath: dir.path) {
             canWrite = true
             return true
         }
         return false
+    }
+
+    private static func isNoSuchFileError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoSuchFileError { return true }
+        if ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOENT) { return true }
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isNoSuchFileError(underlying)
+        }
+        return false
+    }
+
+    /// Throwing disk reader distinguishing confirmed ENOENT absence, malformed plist bytes,
+    /// and transient I/O errors so a read failure never overwrites valid preferences with stale cache (S2-05).
+    private func readDiskDictionaryThrowing() throws -> DiskReadOutcome {
+        let data: Data
+        do {
+            if let reader = diskDataReaderForTesting {
+                data = try reader(fileURL)
+            } else {
+                data = try Data(contentsOf: fileURL)
+            }
+        } catch {
+            if Self.isNoSuchFileError(error) {
+                return .absent
+            }
+            throw error
+        }
+        do {
+            let plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+            if let dict = plist as? [String: Any] {
+                return .loaded(dict)
+            }
+            return .corruptPlist
+        } catch {
+            return .corruptPlist
+        }
     }
 
     private static func loadValidatedSnapshot(
@@ -165,10 +241,13 @@ public class SharedPreferenceStore {
         let initial = Self.loadValidatedSnapshot(from: fileURL)
         if let dict = initial.dict {
             self.cache = dict
-            self.lastFingerprint = initial.fingerprint
+            self.snapshotState = initial.fingerprint.map { .valid($0) } ?? .uninitialized
+        } else if initial.fileExists {
+            self.cache = [:]
+            self.snapshotState = .invalidOnDisk
         } else {
             self.cache = [:]
-            self.lastFingerprint = nil
+            self.snapshotState = .absent
         }
     }
 
@@ -179,17 +258,9 @@ public class SharedPreferenceStore {
     /// Should be called from the main app's init path (not the extension).
     public func migrateFromAppGroupIfNeeded(legacyDefaults: UserDefaults? = nil, onMigration: ((String, Any) -> Void)? = nil) {
         queue.sync {
-            guard canWrite else { return }
+            guard ensureWritableLocked() else { return }
             reloadIfNeeded()
             guard cache[Self.migrationDoneKey] == nil else { return }
-
-            guard let legacyDefaults = legacyDefaults ?? UserDefaults(suiteName: Self.legacyAppGroupIdentifier) else {
-                cache[Self.migrationDoneKey] = true
-                dirtyValues[Self.migrationDoneKey] = true
-                dirtyRemovals.remove(Self.migrationDoneKey)
-                _synchronizeUnsafe()
-                return
-            }
 
             let keysToMigrate = [
                 "preferredAppearanceMode",
@@ -202,23 +273,84 @@ public class SharedPreferenceStore {
                 "uiLanguage",
                 "collapseBlockquotesByDefault"
             ]
-
-            var migrated = 0
-            for key in keysToMigrate {
-                if cache[key] == nil, let value = legacyDefaults.object(forKey: key) {
-                    cache[key] = value
-                    dirtyValues[key] = value
-                    dirtyRemovals.remove(key)
-                    onMigration?(key, value)
-                    migrated += 1
+            let resolvedLegacy = legacyDefaults ?? UserDefaults(suiteName: Self.legacyAppGroupIdentifier)
+            var candidateLegacyValues: [(String, Any)] = []
+            if let resolvedLegacy {
+                for key in keysToMigrate {
+                    if let value = resolvedLegacy.object(forKey: key) {
+                        candidateLegacyValues.append((key, value))
+                    }
                 }
             }
 
-            cache[Self.migrationDoneKey] = true
-            dirtyValues[Self.migrationDoneKey] = true
-            dirtyRemovals.remove(Self.migrationDoneKey)
-            if _synchronizeUnsafe() && migrated > 0 {
-                os_log("Migrated %{public}d preference(s) from App Group UserDefaults", log: logger, type: .info, migrated)
+            beforeMigrationLockForTesting?()
+
+            // Recheck the migration marker and still-absent keys against the locked on-disk snapshot
+            // so a concurrent writer's newer preference is never overwritten (S2-06).
+            let committedMigrations: [(String, Any)] = withFileWriteLock {
+                let outcome: DiskReadOutcome
+                do {
+                    outcome = try readDiskDictionaryThrowing()
+                } catch {
+                    os_log("Skipping preference migration due to transient disk read failure", log: logger, type: .error)
+                    return []
+                }
+                var merged: [String: Any]
+                switch outcome {
+                case .loaded(let dict):
+                    merged = dict
+                case .absent:
+                    merged = [:]
+                case .corruptPlist:
+                    merged = cache
+                }
+
+                if merged[Self.migrationDoneKey] != nil {
+                    // Another writer already completed migration; adopt locked disk state + local dirty edits.
+                    var refreshed = merged
+                    for key in dirtyRemovals { refreshed.removeValue(forKey: key) }
+                    for (key, value) in dirtyValues { refreshed[key] = value }
+                    cache = refreshed
+                    if let fp = Self.fileFingerprint(of: fileURL) {
+                        snapshotState = .valid(fp)
+                    }
+                    return []
+                }
+
+                var applied: [(String, Any)] = []
+                for (key, value) in candidateLegacyValues {
+                    if merged[key] == nil && dirtyValues[key] == nil && !dirtyRemovals.contains(key) {
+                        merged[key] = value
+                        applied.append((key, value))
+                    }
+                }
+                for key in dirtyRemovals {
+                    merged.removeValue(forKey: key)
+                }
+                for (key, value) in dirtyValues {
+                    merged[key] = value
+                }
+                merged[Self.migrationDoneKey] = true
+
+                guard PropertyListSerialization.propertyList(merged, isValidFor: .xml) else {
+                    return []
+                }
+                let success = (merged as NSDictionary).write(to: fileURL, atomically: true)
+                if success {
+                    cache = merged
+                    dirtyValues.removeAll()
+                    dirtyRemovals.removeAll()
+                    snapshotState = Self.fileFingerprint(of: fileURL).map { .valid($0) } ?? .uninitialized
+                    return applied
+                }
+                return []
+            } ?? []
+
+            if !committedMigrations.isEmpty {
+                for (key, value) in committedMigrations {
+                    onMigration?(key, value)
+                }
+                os_log("Migrated %{public}d preference(s) from App Group UserDefaults", log: logger, type: .info, committedMigrations.count)
             }
         }
     }
@@ -350,14 +482,24 @@ public class SharedPreferenceStore {
 
         return withFileWriteLock {
             beforeDiskReadInSynchronize?()
-            // Re-read the latest on-disk plist under the cross-process lock before writing so
-            // simultaneous writers never lose unrelated preference changes.
+            // Re-read the latest on-disk plist under the cross-process lock using a throwing read so
+            // I/O errors abort safely (preserving pending edits and on-disk settings) instead of
+            // falling back to stale cache (S2-05).
+            let outcome: DiskReadOutcome
+            do {
+                outcome = try readDiskDictionaryThrowing()
+            } catch {
+                os_log("Failed to read existing preferences before merge — keeping dirty edits intact",
+                       log: logger, type: .error)
+                return false
+            }
             var merged: [String: Any]
-            if let diskDict = NSDictionary(contentsOf: fileURL) as? [String: Any] {
+            switch outcome {
+            case .loaded(let diskDict):
                 merged = diskDict
-            } else if !FileManager.default.fileExists(atPath: fileURL.path) {
+            case .absent:
                 merged = [:]
-            } else {
+            case .corruptPlist:
                 merged = cache
             }
             afterDiskReadBeforeWriteInSynchronize?()
@@ -382,7 +524,7 @@ public class SharedPreferenceStore {
                 cache = merged
                 dirtyValues.removeAll()
                 dirtyRemovals.removeAll()
-                lastFingerprint = Self.fileFingerprint(of: fileURL)
+                snapshotState = Self.fileFingerprint(of: fileURL).map { .valid($0) } ?? .uninitialized
             } else {
                 os_log("Failed to write preferences to %{private}@", log: logger, type: .error, fileURL.path)
             }
@@ -392,15 +534,22 @@ public class SharedPreferenceStore {
 
     /// Must be called within `queue.sync`.
     /// Uses nanosecond stat fingerprint (device, inode, size, mtime, ctime) with before/after
-    /// validation so both host and extension catch atomic/same-second updates immediately and
-    /// never associate an older dictionary with a newer replacement fingerprint.
+    /// validation and distinguishes verified absence from on-disk parse corruption (S2-23).
     private func reloadIfNeeded() {
         let current = Self.fileFingerprint(of: fileURL)
-        guard current != lastFingerprint || lastFingerprint == nil else { return }
-        if current == nil && lastFingerprint == nil && !FileManager.default.fileExists(atPath: fileURL.path) {
-            return
+        if let current {
+            if case .valid(let prev) = snapshotState, prev == current {
+                return
+            }
+            reloadFromDisk()
+        } else {
+            // File is absent (or unstatable): only skip reload when we ALREADY verified absence.
+            // If the previous state was `.valid` or `.invalidOnDisk`, reload so stale cached keys clear (S2-23).
+            if snapshotState == .absent && !FileManager.default.fileExists(atPath: fileURL.path) {
+                return
+            }
+            reloadFromDisk()
         }
-        reloadFromDisk()
     }
 
     /// Must be called within `queue.sync`. Replays any pending local dirty keys on top of
@@ -410,15 +559,15 @@ public class SharedPreferenceStore {
         var loaded: [String: Any]
         if let dict = snapshot.dict {
             loaded = dict
-            lastFingerprint = snapshot.fingerprint
+            snapshotState = snapshot.fingerprint.map { .valid($0) } ?? .uninitialized
         } else if snapshot.fileExists {
             os_log("WARNING: plist at %{private}@ exists but failed to parse — keeping cached values",
                    log: logger, type: .error, fileURL.path)
             loaded = cache
-            lastFingerprint = nil
+            snapshotState = .invalidOnDisk
         } else {
             loaded = [:]
-            lastFingerprint = nil
+            snapshotState = .absent
         }
         for key in dirtyRemovals {
             loaded.removeValue(forKey: key)

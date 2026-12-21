@@ -446,6 +446,9 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     var lastAttemptAt: Date? = nil
     var uncertainDeletionRequestedAt: Date? = nil
     var hasCustomDiagnosticsSidecar: Bool? = nil
+    /// Transient in-memory carrier used only when rewriting nonterminal metadata of a legacy job
+    /// that has no verified `document.txt` sidecar yet, so the inline `"document"` field is never lost (S2-03).
+    private var preservedInlineLegacyDocument: String? = nil
 
     /// Receipt-less legacy jobs (missing `uploadState`) MUST default to `.uncertain` so
     /// Delete reconciles with the server and pruning never discards a live server key.
@@ -573,7 +576,11 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         try c.encode(incident, forKey: .incident)
         try c.encode(notes, forKey: .notes)
         try c.encode(includeDiagnostics, forKey: .includeDiagnostics)
-        // Store bulk document in document.txt so job.json stays small regardless of escaping expansion.
+        // Store bulk document in document.txt so job.json stays small; preserve legacy inline document
+        // on nonterminal rewrites until a verified document.txt sidecar exists (S2-03).
+        if let preservedInlineLegacyDocument {
+            try c.encode(preservedInlineLegacyDocument, forKey: .document)
+        }
         try c.encode(displayName, forKey: .displayName)
         try c.encode(fingerprint, forKey: .fingerprint)
         try c.encode(key, forKey: .key)
@@ -654,22 +661,31 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         }
     }
 
-    /// Migrates a legacy embedded `"document"` field from `job.json` into `document.txt`
-    /// atomically BEFORE any metadata-only rewrite drops the inline field.
-    private static func migrateLegacyEmbeddedDocumentIfNeeded(folder: URL) throws {
+    private static func documentSidecarExists(in folder: URL) -> Bool {
         let docURL = folder.appendingPathComponent("document.txt")
-        let metaURL = folder.appendingPathComponent("job.json")
         var st = stat()
-        let docExists = docURL.withUnsafeFileSystemRepresentation { path -> Bool in
+        return docURL.withUnsafeFileSystemRepresentation { path -> Bool in
             guard let path else { return false }
             return lstat(path, &st) == 0
         }
-        if docExists { return }
-        let legacyDoc: String? = try autoreleasepool {
+    }
+
+    /// Reads any legacy embedded `"document"` field from `job.json` when no `document.txt` sidecar exists.
+    private static func readLegacyEmbeddedDocumentIfNoSidecar(in folder: URL) throws -> String? {
+        if documentSidecarExists(in: folder) { return nil }
+        let metaURL = folder.appendingPathComponent("job.json")
+        return try autoreleasepool {
             let data = try BoundedFileReader.read(metaURL, maxBytes: 32 * 1024 * 1024, rejectSymlink: true)
             return try JSONDecoder().decode(LegacyEmbeddedDocumentOnly.self, from: data).document
         }
-        if let legacyDoc {
+    }
+
+    /// Migrates a legacy embedded `"document"` field from `job.json` into `document.txt`
+    /// atomically BEFORE any metadata-only rewrite drops the inline field.
+    private static func migrateLegacyEmbeddedDocumentIfNeeded(folder: URL) throws {
+        if documentSidecarExists(in: folder) { return }
+        let docURL = folder.appendingPathComponent("document.txt")
+        if let legacyDoc = try readLegacyEmbeddedDocumentIfNoSidecar(in: folder) {
             let bytes = Data(legacyDoc.utf8)
             guard bytes.count <= FeedbackReproduction.inputLimit else {
                 throw FeedbackAttachmentError.tooLarge
@@ -761,8 +777,8 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             if writeDocument {
                 try PrivateFileWriter.writeAtomic(Data(document.utf8), to: documentFile)
             } else if FileManager.default.fileExists(atPath: metadataFile.path) {
-                // Never drop a legacy inline document without migrating it to document.txt first.
-                try? Self.migrateLegacyEmbeddedDocumentIfNeeded(folder: folder)
+                // Never silently drop a legacy inline document; migrate to document.txt and fail on error (S2-03).
+                try Self.migrateLegacyEmbeddedDocumentIfNeeded(folder: folder)
             }
             let encoded = try JSONEncoder().encode(self)
             guard encoded.count <= Self.maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
@@ -787,10 +803,25 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             guard current.key == expectedKey else { return nil }
             if let expectedRevision, current.effectiveRevision != expectedRevision { return nil }
             if !allowRevoked && current.effectiveUploadState == .revoked { return nil }
-            if migrateLegacyDocument {
-                // Migrate legacy embedded document before writing compact job.json;
-                // ignore unreadable existing document.txt so capability updates still succeed.
-                try? migrateLegacyEmbeddedDocumentIfNeeded(folder: current.folder)
+            if !allowRevoked {
+                if migrateLegacyDocument {
+                    // Migrate legacy embedded document to verified document.txt before dropping it from job.json.
+                    // If migration fails, retain the inline legacy document rather than silently losing the draft (S2-03).
+                    do {
+                        try migrateLegacyEmbeddedDocumentIfNeeded(folder: current.folder)
+                    } catch {
+                        if let legacyInline = try? readLegacyEmbeddedDocumentIfNoSidecar(in: current.folder) {
+                            current.preservedInlineLegacyDocument = legacyInline
+                        } else {
+                            throw error
+                        }
+                    }
+                } else if !documentSidecarExists(in: current.folder),
+                          let legacyInline = try? readLegacyEmbeddedDocumentIfNoSidecar(in: current.folder) {
+                    // Nonterminal metadata rewrite without migration (e.g., pending deletion on first 404):
+                    // preserve the inline legacy document until a verified sidecar exists or deletion confirms (S2-03, H06).
+                    current.preservedInlineLegacyDocument = legacyInline
+                }
             }
             guard try mutate(&current) else { return current }
             current.revision = try current.checkedNextRevision()
@@ -803,7 +834,8 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             }
             guard folderExists else { return nil }
             let encoded = try JSONEncoder().encode(current)
-            guard encoded.count <= Self.maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
+            let sizeLimit = current.preservedInlineLegacyDocument != nil ? (32 * 1024 * 1024) : Self.maxMetadataBytes
+            guard encoded.count <= sizeLimit else { throw FeedbackAttachmentError.tooLarge }
             try PrivateFileWriter.writeAtomic(encoded, to: current.metadataFile)
             return current
         }
@@ -1047,10 +1079,14 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                    let diagText = String(data: diagData, encoding: .utf8) {
                     draft.customDiagnostics = diagText
                 } else {
+                    // Default to exclusion while saved edited diagnostics are unavailable and require explicit review (S2-04, H07).
+                    draft.includeDiagnostics = false
                     draft.requiresDiagnosticsReview = true
                 }
             } else if hasCustomDiagnosticsSidecar == nil {
-                // Legacy jobs created before custom diagnostics persistence may differ from default incident.report.
+                // Legacy jobs created before custom diagnostics persistence may differ from default incident.report;
+                // default to exclusion until explicitly reviewed (S2-04, H07).
+                draft.includeDiagnostics = false
                 draft.requiresDiagnosticsReview = true
             }
         }
@@ -1064,6 +1100,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         )
         draft.attachmentURL = zip
         draft.restoredUpload = true
+        draft.preparedAttachmentJobKey = key
         draft.attachmentFingerprint = fingerprint
         draft.attachmentZipSHA256 = zipSHA256
         draft.shareAttachment = sharePublic ?? false
@@ -1078,9 +1115,31 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         }
     }
 
-    fileprivate static func removeFolderIfKeyMatches(incident id: UUID, expectedKey: String) throws -> Bool {
+    /// Atomically verifies under the cross-process lock that the job still has the exact key,
+    /// revision, `.staged` state, and no receipt before removing a local staged folder (S2-01).
+    fileprivate static func removeStagedFolderIfMatching(incident id: UUID, expectedKey: String, expectedRevision: Int) throws -> Bool {
         let removed: Bool = try FeedbackAttachmentJournalLock.withLock(root: Self.root) {
-            guard let current = try loadMetadataIfPresent(id), current.key == expectedKey else {
+            guard let current = try loadMetadataIfPresent(id),
+                  current.key == expectedKey,
+                  current.effectiveRevision == expectedRevision,
+                  current.effectiveUploadState == .staged,
+                  current.receipt == nil else {
+                return false
+            }
+            try FileManager.default.removeItem(at: current.folder)
+            return true
+        }
+        if removed { Self.postJobsDidChange() }
+        return removed
+    }
+
+    /// Atomically verifies under the cross-process lock that the job still matches key and `.revoked`
+    /// before removing the folder (S2-01).
+    fileprivate static func removeRevokedFolderIfMatching(incident id: UUID, expectedKey: String) throws -> Bool {
+        let removed: Bool = try FeedbackAttachmentJournalLock.withLock(root: Self.root) {
+            guard let current = try loadMetadataIfPresent(id),
+                  current.key == expectedKey,
+                  current.effectiveUploadState == .revoked else {
                 return false
             }
             try FileManager.default.removeItem(at: current.folder)
@@ -1108,6 +1167,21 @@ actor FeedbackAttachmentCoordinator {
 
     private var activeQueues: [UUID: [CheckedContinuation<Void, Never>]] = [:]
     private var busyIncidents: Set<UUID> = []
+    private var revocationGenerations: [UUID: UInt64] = [:]
+    /// Test hook invoked right after reading a `.staged` job and before acquiring the removal lock (S2-01).
+    var beforeStagedRemoveHook: (() async -> Void)?
+
+    func setBeforeStagedRemoveHookForTesting(_ hook: (() async -> Void)?) {
+        beforeStagedRemoveHook = hook
+    }
+
+    func revocationGeneration(for incident: UUID) -> UInt64 {
+        revocationGenerations[incident] ?? 0
+    }
+
+    private func advanceRevocationGeneration(for incident: UUID) {
+        revocationGenerations[incident, default: 0] &+= 1
+    }
 
     private func acquire(_ incident: UUID) async {
         if !busyIncidents.contains(incident) {
@@ -1145,7 +1219,8 @@ actor FeedbackAttachmentCoordinator {
         let job = try FeedbackAttachmentJob.loadMetadata(incident)
         guard job.key == expectedKey,
               (job.sharePublic ?? false) == sharePublic,
-              job.effectiveUploadState != .revoked else {
+              job.effectiveUploadState != .revoked,
+              job.uncertainDeletionRequestedAt == nil else {
             throw FeedbackAttachmentError.busy
         }
         let bytes = try job.readVerifiedZIP()
@@ -1158,12 +1233,18 @@ actor FeedbackAttachmentCoordinator {
                 expectedKey: expectedKey,
                 expectedRevision: job.effectiveRevision
             ) { current in
+                // Reject upload under the journal lock while deletion confirmation is pending (S2-02, H04).
+                guard current.uncertainDeletionRequestedAt == nil,
+                      current.effectiveUploadState != .revoked else {
+                    return false
+                }
                 current.uploadState = .uploading
                 current.lastAttemptAt = now()
-                current.uncertainDeletionRequestedAt = nil
                 return true
             }
-            guard marked != nil else { throw FeedbackAttachmentError.busy }
+            guard let marked, marked.effectiveUploadState == .uploading, marked.uncertainDeletionRequestedAt == nil else {
+                throw FeedbackAttachmentError.busy
+            }
         }
 
         do {
@@ -1201,82 +1282,139 @@ actor FeedbackAttachmentCoordinator {
     @discardableResult
     func revoke(
         incident: UUID,
+        expectedKey: String? = nil,
         client: FeedbackAttachmentClient,
         now: () -> Date = Date.init
     ) async throws -> FeedbackAttachmentRevokeOutcome {
         await acquire(incident)
         defer { release(incident) }
 
-        // Read capability metadata ONLY so corrupt/unreadable document.txt NEVER blocks deletion!
-        guard let job = try FeedbackAttachmentJob.loadMetadataIfPresent(incident) else {
-            return .notFound
-        }
-        let key = job.key
-        if job.effectiveUploadState == .staged && job.receipt == nil {
-            _ = try FeedbackAttachmentJob.removeFolderIfKeyMatches(incident: incident, expectedKey: key)
-            return .localDiscarded
-        }
+        for _ in 0..<4 {
+            // Read capability metadata ONLY so corrupt/unreadable document.txt NEVER blocks deletion!
+            guard let job = try FeedbackAttachmentJob.loadMetadataIfPresent(incident) else {
+                advanceRevocationGeneration(for: incident)
+                return .notFound
+            }
+            if let expectedKey, job.key != expectedKey {
+                return .notFound
+            }
+            let key = job.key
+            let observedRevision = job.effectiveRevision
+            let observedAttemptAt = job.lastAttemptAt
+            let observedDeletionRequestedAt = job.uncertainDeletionRequestedAt
 
-        let receipt: FeedbackAttachmentReceipt?
-        if let saved = job.receipt {
-            receipt = saved
-        } else if let bytes = try? job.readVerifiedZIP() {
-            receipt = try await client.lookup(bytes, key: key)
-        } else if let size = job.zipSize, let sha = job.zipSHA256 {
-            receipt = try await client.lookup(size: size, sha256: sha, key: key)
-        } else {
-            throw FeedbackAttachmentError.tampered
-        }
+            if job.effectiveUploadState == .staged && job.receipt == nil {
+                if let hook = beforeStagedRemoveHook {
+                    await hook()
+                }
+                if try FeedbackAttachmentJob.removeStagedFolderIfMatching(
+                    incident: incident,
+                    expectedKey: key,
+                    expectedRevision: observedRevision
+                ) {
+                    advanceRevocationGeneration(for: incident)
+                    return .localDiscarded
+                }
+                // Another process claimed or modified this job between read and removal; reload and reconcile (S2-01).
+                continue
+            }
 
-        if let receipt {
-            try await client.delete(receipt)
-            _ = try? FeedbackAttachmentJob.updateMetadataCAS(
+            let receipt: FeedbackAttachmentReceipt?
+            if let saved = job.receipt {
+                receipt = saved
+            } else if let bytes = try? job.readVerifiedZIP() {
+                receipt = try await client.lookup(bytes, key: key)
+            } else if let size = job.zipSize, let sha = job.zipSHA256 {
+                receipt = try await client.lookup(size: size, sha256: sha, key: key)
+            } else {
+                throw FeedbackAttachmentError.tampered
+            }
+
+            if let receipt {
+                try await client.delete(receipt)
+                let markedRevoked = try FeedbackAttachmentJob.updateMetadataCAS(
+                    incident: incident,
+                    expectedKey: key,
+                    allowRevoked: true,
+                    migrateLegacyDocument: false
+                ) { current in
+                    current.uploadState = .revoked
+                    return true
+                }
+                if markedRevoked == nil {
+                    if (try? FeedbackAttachmentJob.loadMetadataIfPresent(incident)) == nil {
+                        advanceRevocationGeneration(for: incident)
+                        return .serverRevoked
+                    }
+                    continue
+                }
+                guard try FeedbackAttachmentJob.removeRevokedFolderIfMatching(incident: incident, expectedKey: key)
+                        || (try? FeedbackAttachmentJob.loadMetadataIfPresent(incident)) == nil else {
+                    continue
+                }
+                advanceRevocationGeneration(for: incident)
+                return .serverRevoked
+            }
+
+            // Lookup returned 404 for an `.uncertain` / `.uploading` job.
+            // Do NOT finalize deletion on a single miss while a previously transmitted POST may still commit!
+            let currentNow = now()
+            let referenceTime = observedAttemptAt ?? job.created
+            let withinCommitWindow = currentNow.timeIntervalSince(referenceTime) < FeedbackAttachmentJob.uncertainCommitGraceSeconds
+            let firstLookupMiss = (observedDeletionRequestedAt == nil)
+            if firstLookupMiss || withinCommitWindow {
+                let updated = try FeedbackAttachmentJob.updateMetadataCAS(
+                    incident: incident,
+                    expectedKey: key,
+                    expectedRevision: observedRevision,
+                    migrateLegacyDocument: false
+                ) { current in
+                    guard current.receipt == nil,
+                          current.effectiveUploadState != .uploaded,
+                          current.lastAttemptAt == observedAttemptAt else {
+                        return false
+                    }
+                    current.uploadState = .uncertain
+                    if current.uncertainDeletionRequestedAt == nil {
+                        current.uncertainDeletionRequestedAt = currentNow
+                    }
+                    return true
+                }
+                guard let updated, updated.receipt == nil, updated.uncertainDeletionRequestedAt != nil else {
+                    continue
+                }
+                return .pendingConfirmation
+            }
+
+            // Confirmed absent on server after the full resource-timeout grace window has elapsed.
+            // Bind the final retirement to the exact observed revision and attempt so a newer attempt is never discarded (S2-01).
+            let retired = try FeedbackAttachmentJob.updateMetadataCAS(
                 incident: incident,
                 expectedKey: key,
+                expectedRevision: observedRevision,
                 allowRevoked: true,
                 migrateLegacyDocument: false
             ) { current in
+                guard current.receipt == nil,
+                      current.effectiveUploadState != .uploaded,
+                      current.lastAttemptAt == observedAttemptAt,
+                      current.uncertainDeletionRequestedAt == observedDeletionRequestedAt else {
+                    return false
+                }
                 current.uploadState = .revoked
                 return true
             }
-            _ = try FeedbackAttachmentJob.removeFolderIfKeyMatches(incident: incident, expectedKey: key)
+            guard let retired, retired.effectiveUploadState == .revoked else {
+                continue
+            }
+            guard try FeedbackAttachmentJob.removeRevokedFolderIfMatching(incident: incident, expectedKey: key)
+                    || (try? FeedbackAttachmentJob.loadMetadataIfPresent(incident)) == nil else {
+                continue
+            }
+            advanceRevocationGeneration(for: incident)
             return .serverRevoked
         }
-
-        // Lookup returned 404 for an `.uncertain` / `.uploading` job.
-        // Do NOT finalize deletion on a single miss while a previously transmitted POST may still commit!
-        let currentNow = now()
-        let referenceTime = job.lastAttemptAt ?? job.created
-        let requestedAt = job.uncertainDeletionRequestedAt
-        let withinCommitWindow = currentNow.timeIntervalSince(referenceTime) < FeedbackAttachmentJob.uncertainCommitGraceSeconds
-        let firstLookupMiss = (requestedAt == nil)
-        if firstLookupMiss || withinCommitWindow {
-            _ = try? FeedbackAttachmentJob.updateMetadataCAS(
-                incident: incident,
-                expectedKey: key,
-                migrateLegacyDocument: false
-            ) { current in
-                current.uploadState = .uncertain
-                if current.uncertainDeletionRequestedAt == nil {
-                    current.uncertainDeletionRequestedAt = currentNow
-                }
-                return true
-            }
-            return .pendingConfirmation
-        }
-
-        // Confirmed absent on server after the full resource-timeout grace window has elapsed.
-        _ = try? FeedbackAttachmentJob.updateMetadataCAS(
-            incident: incident,
-            expectedKey: key,
-            allowRevoked: true,
-            migrateLegacyDocument: false
-        ) { current in
-            current.uploadState = .revoked
-            return true
-        }
-        _ = try FeedbackAttachmentJob.removeFolderIfKeyMatches(incident: incident, expectedKey: key)
-        return .serverRevoked
+        throw FeedbackAttachmentError.busy
     }
 
     func markOpened(incident: UUID, expectedKey: String? = nil) async {
@@ -1287,14 +1425,15 @@ actor FeedbackAttachmentCoordinator {
             guard let job = try? FeedbackAttachmentJob.loadMetadataIfPresent(incident) else { return }
             if let expectedKey, job.key != expectedKey { return }
             guard !job.opened else { return }
-            if let updated = try? FeedbackAttachmentJob.updateMetadataCAS(
+            if (try? FeedbackAttachmentJob.updateMetadataCAS(
                 incident: incident,
                 expectedKey: job.key,
-                expectedRevision: job.effectiveRevision
-            ) { current in
-                current.opened = true
-                return true
-            }, updated != nil {
+                expectedRevision: job.effectiveRevision,
+                mutate: { current in
+                    current.opened = true
+                    return true
+                }
+            )) != nil {
                 return
             }
         }
@@ -1316,15 +1455,16 @@ actor FeedbackAttachmentCoordinator {
                       latest.key == expectedKey,
                       latest.effectiveUploadState == .uploaded else { return }
                 if latest.linked { return }
-                if let updated = try? FeedbackAttachmentJob.updateMetadataCAS(
+                if (try? FeedbackAttachmentJob.updateMetadataCAS(
                     incident: incident,
                     expectedKey: expectedKey,
-                    expectedRevision: latest.effectiveRevision
-                ) { current in
-                    guard current.effectiveUploadState == .uploaded else { return false }
-                    current.linked = true
-                    return true
-                }, updated != nil {
+                    expectedRevision: latest.effectiveRevision,
+                    mutate: { current in
+                        guard current.effectiveUploadState == .uploaded else { return false }
+                        current.linked = true
+                        return true
+                    }
+                )) != nil {
                     return
                 }
             }

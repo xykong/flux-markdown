@@ -1110,6 +1110,43 @@ struct MarkdownLineScanner {
         offset = start + UInt64(bytes.count)
         return false
     }
+
+    /// Feeds one decoded fixed-width UTF-16/UTF-32 unit with its exact post-unit file byte offset
+    /// through the same top-level fence and blank-line state machine as the UTF-8 scanner (S2-16).
+    mutating func feedFixedWidthScalar(
+        _ scalar: UInt32,
+        nextByteOffset: UInt64,
+        lineEnded: (_ next: UInt64, _ wasBlank: Bool, _ lines: Int, _ inFence: Bool) -> Bool
+    ) -> Bool {
+        if scalar == 0x0A {
+            if run >= 3 {
+                if !inFence { inFence = true; fenceByte = markerByte; fenceLength = run }
+                else if markerByte == fenceByte && run >= fenceLength && !trailing { inFence = false }
+            }
+            let wasBlank = blank
+            line += 1
+            phase = 0; leading = 0; markerByte = 0; run = 0; trailing = false; blank = true
+            offset = nextByteOffset
+            return lineEnded(offset, wasBlank, line, inFence)
+        }
+        let byte: UInt8 = scalar <= 0x7F ? UInt8(scalar) : 0x78
+        let space = byte == 0x20 || byte == 0x09 || byte == 0x0D
+        if !space { blank = false }
+        switch phase {
+        case 0:
+            if byte == 0x20 && leading < 3 { leading += 1 }
+            else if byte == 0x60 || byte == 0x7E { phase = 1; markerByte = byte; run = 1 }
+            else { phase = 3 }
+        case 1:
+            if byte == markerByte { run += 1 } else { phase = 2; if !space { trailing = true } }
+        case 2:
+            if !space { trailing = true }
+        default:
+            break
+        }
+        offset = nextByteOffset
+        return false
+    }
 }
 
 /// Identity and timestamps used to skip reading unchanged preview files.
@@ -1432,56 +1469,6 @@ enum PreviewFileReader {
         )
     }
 
-    private static func countFixedWidthLines(
-        file: FileHandle,
-        from startOffset: UInt64,
-        to endOffset: UInt64,
-        info: DocumentTextDecoder.FixedWidthUTFInfo,
-        shouldCancel: (() -> Bool)?
-    ) throws -> (lines: Int, bytesScanned: UInt64) {
-        guard endOffset > startOffset else { return (0, 0) }
-        let unit = info.unitBytes
-        let bigEndian = info.encoding == .utf16BigEndian || info.encoding == .utf32BigEndian
-        let alignedEnd = startOffset + ((endOffset - startOffset) / UInt64(unit)) * UInt64(unit)
-        try file.seek(toOffset: startOffset)
-        var pos = startOffset
-        var lines = 0
-        var scanned: UInt64 = 0
-        let chunkBytes = 1024 * 1024 // multiple of 4
-        while pos < alignedEnd {
-            if shouldCancel?() == true { throw CocoaError(.userCancelled) }
-            let toRead = Int(min(UInt64(chunkBytes), alignedEnd - pos))
-            guard let chunk = try file.read(upToCount: toRead), !chunk.isEmpty else { break }
-            let usable = (chunk.count / unit) * unit
-            chunk.withUnsafeBytes { raw in
-                let bytes = raw.bindMemory(to: UInt8.self)
-                if unit == 2 {
-                    var i = 0
-                    while i + 1 < usable {
-                        let u: UInt16 = bigEndian
-                            ? (UInt16(bytes[i]) << 8) | UInt16(bytes[i + 1])
-                            : (UInt16(bytes[i + 1]) << 8) | UInt16(bytes[i])
-                        if u == 0x000A { lines += 1 }
-                        i += 2
-                    }
-                } else {
-                    var i = 0
-                    while i + 3 < usable {
-                        let u: UInt32 = bigEndian
-                            ? (UInt32(bytes[i]) << 24) | (UInt32(bytes[i + 1]) << 16) | (UInt32(bytes[i + 2]) << 8) | UInt32(bytes[i + 3])
-                            : (UInt32(bytes[i + 3]) << 24) | (UInt32(bytes[i + 2]) << 16) | (UInt32(bytes[i + 1]) << 8) | UInt32(bytes[i])
-                        if u == 0x0000_000A { lines += 1 }
-                        i += 4
-                    }
-                }
-            }
-            pos += UInt64(usable)
-            scanned += UInt64(usable)
-            if usable < toRead { break }
-        }
-        return (lines, scanned)
-    }
-
     private static func readFixedWidthUTFTail(
         file: FileHandle,
         revision: PreviewFileRevision,
@@ -1491,73 +1478,93 @@ enum PreviewFileReader {
     ) throws -> Snapshot {
         let size = revision.size
         let bom = UInt64(info.bomLength)
-        let unit = UInt64(info.unitBytes)
-        var startByte = max(bom, cut)
-        let rem = (startByte - bom) % unit
-        if rem != 0 {
-            startByte += unit - rem
-        }
-        if startByte > size { startByte = size }
-
+        let unit = info.unitBytes
+        let unit64 = UInt64(unit)
         let bigEndian = info.encoding == .utf16BigEndian || info.encoding == .utf32BigEndian
 
-        // Check whether startByte already sits right after a line break (or at BOM).
-        var alreadyAtLineBoundary = (startByte == bom)
-        if !alreadyAtLineBoundary && startByte >= bom + unit {
-            let prevUnitData = readSample(file, at: startByte - unit, length: info.unitBytes)
-            if prevUnitData.count == info.unitBytes {
-                let prevScalar: UInt32 = info.unitBytes == 2
-                    ? UInt32(DocumentTextDecoder.utf16Unit(in: prevUnitData, at: prevUnitData.startIndex, bigEndian: bigEndian))
-                    : DocumentTextDecoder.utf32Scalar(in: prevUnitData, at: prevUnitData.startIndex, bigEndian: bigEndian)
-                if prevScalar == 0x0A {
-                    alreadyAtLineBoundary = true
+        var alignedCut = max(bom, cut)
+        let rem = (alignedCut - bom) % unit64
+        if rem != 0 {
+            alignedCut += unit64 - rem
+        }
+        if alignedCut > size { alignedCut = size }
+
+        // Stream fixed-width units from BOM through the same fence & blank-line window finder as UTF-8 (S2-16).
+        var finder = WindowStartFinder(cut: alignedCut, size: size)
+        var scanner = MarkdownLineScanner()
+        var pos = bom
+        var bytesScanned: UInt64 = 0
+        let alignedSize = bom + ((size >= bom ? (size - bom) : 0) / unit64) * unit64
+        try file.seek(toOffset: bom)
+
+        let chunkBytes = 1024 * 1024 // multiple of 4
+        while finder.safe == nil && pos < alignedSize {
+            if shouldCancel?() == true { throw CocoaError(.userCancelled) }
+            let toRead = Int(min(UInt64(chunkBytes), alignedSize - pos))
+            guard let chunk = try file.read(upToCount: toRead), !chunk.isEmpty else { break }
+            let usable = (chunk.count / unit) * unit
+            var stopped = false
+            chunk.withUnsafeBytes { raw in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                var i = 0
+                while i + unit <= usable {
+                    let scalar: UInt32
+                    if unit == 2 {
+                        let u: UInt16 = bigEndian
+                            ? (UInt16(bytes[i]) << 8) | UInt16(bytes[i + 1])
+                            : (UInt16(bytes[i + 1]) << 8) | UInt16(bytes[i])
+                        scalar = UInt32(u)
+                    } else {
+                        scalar = bigEndian
+                            ? (UInt32(bytes[i]) << 24) | (UInt32(bytes[i + 1]) << 16) | (UInt32(bytes[i + 2]) << 8) | UInt32(bytes[i + 3])
+                            : (UInt32(bytes[i + 3]) << 24) | (UInt32(bytes[i + 2]) << 16) | (UInt32(bytes[i + 1]) << 8) | UInt32(bytes[i])
+                    }
+                    let nextOffset = pos + UInt64(i + unit)
+                    if scanner.feedFixedWidthScalar(scalar, nextByteOffset: nextOffset, lineEnded: { next, wasBlank, lines, inFence in
+                        finder.lineEnded(next: next, wasBlank: wasBlank, lines: lines, inFence: inFence)
+                    }) {
+                        stopped = true
+                        break
+                    }
+                    i += unit
                 }
             }
+            pos += UInt64(usable)
+            bytesScanned += UInt64(usable)
+            if stopped || usable < toRead { break }
         }
 
-        try file.seek(toOffset: startByte)
-        var rawTail = try file.read(upToCount: Int(size - startByte)) ?? Data()
-
-        if info.unitBytes == 2 && rawTail.count >= 2 {
-            let firstUnit = DocumentTextDecoder.utf16Unit(in: rawTail, at: rawTail.startIndex, bigEndian: bigEndian)
-            if (0xDC00...0xDFFF).contains(firstUnit) {
-                rawTail = rawTail.dropFirst(2)
-                startByte += 2
-                alreadyAtLineBoundary = false
-            }
-        }
-
-        // Only advance past a partial line when the cut landed mid-line.
-        if !alreadyAtLineBoundary {
-            let step = info.unitBytes
-            var offset = 0
-            while offset + step <= rawTail.count {
-                let scalar: UInt32 = step == 2
-                    ? UInt32(DocumentTextDecoder.utf16Unit(in: rawTail, at: rawTail.startIndex + offset, bigEndian: bigEndian))
-                    : DocumentTextDecoder.utf32Scalar(in: rawTail, at: rawTail.startIndex + offset, bigEndian: bigEndian)
-                offset += step
-                if scalar == 0x0A && offset < rawTail.count {
-                    rawTail = rawTail.dropFirst(offset)
-                    startByte += UInt64(offset)
-                    break
+        // Handle start-of-file / exact-BOM boundary or mid-line cut fallback with UTF-16 surrogate alignment.
+        var chosen: (byte: UInt64, line: Int)
+        if alignedCut <= bom {
+            chosen = (bom, 0)
+        } else if let found = finder.start {
+            chosen = found
+        } else {
+            // Single line spans the cut: check if alignedCut lands on a UTF-16 trailing surrogate and skip it.
+            var startByte = alignedCut
+            if unit == 2 && startByte + 2 <= size {
+                let probe = readSample(file, at: startByte, length: 2)
+                if probe.count == 2 {
+                    let firstUnit = DocumentTextDecoder.utf16Unit(in: probe, at: probe.startIndex, bigEndian: bigEndian)
+                    if (0xDC00...0xDFFF).contains(firstUnit) {
+                        startByte += 2
+                    }
                 }
             }
+            chosen = (startByte, finder.linesBeforeCut)
         }
 
-        let (startLine, bytesScanned) = try countFixedWidthLines(
-            file: file,
-            from: bom,
-            to: startByte,
-            info: info,
-            shouldCancel: shouldCancel
-        )
+        if shouldCancel?() == true { throw CocoaError(.userCancelled) }
+        try file.seek(toOffset: chosen.byte)
+        let rawTail = try file.read(upToCount: Int(size - chosen.byte)) ?? Data()
         let decoded = try DocumentTextDecoder.decodeFixedWidthUTF(rawTail, encoding: info.encoding, truncated: true)
         return Snapshot(
             content: decoded,
             isTruncated: false,
             revision: revision,
-            startByte: startByte,
-            startLine: startLine,
+            startByte: chosen.byte,
+            startLine: chosen.line,
             tailCheckpoint: nil,
             bytesScanned: bytesScanned,
             encoding: info.encoding

@@ -4,6 +4,8 @@ import WebKit
 final class DiagramExportBridge {
     let service: DiagramExportService
     var pasteboard: NSPasteboard
+    /// Optional test override for XPC open-in-app requests (defaults to `SearchLaunchClient.openForReading`).
+    var openForReading: (URL, @escaping (Bool) -> Void) -> Void = SearchLaunchClient.openForReading
     /// Optional test observer capturing `(id, generation, status)` replies delivered to the renderer.
     var replyObserver: ((String, String, String) -> Void)?
     /// Monotonic counter tracking ONLY incoming JS-allocated request IDs so native retries never consume future JS IDs.
@@ -97,8 +99,8 @@ final class DiagramExportBridge {
             guard let fileURL else { reply("failed"); return }
             func openApp() {
                 guard isCurrent(), self.scope == generation else { reply("cancelled"); return }
-                SearchLaunchClient.openForReading(fileURL) { [weak self, weak webView] success in
-                    guard let self, isCurrent(), self.scope == generation else { return }
+                self.openForReading(fileURL) { [weak self, weak webView] success in
+                    guard let self, isCurrent(), self.scope == generation else { reply("cancelled"); return }
                     if success {
                         reply("openApp")
                     } else if let view = webView {
@@ -107,6 +109,8 @@ final class DiagramExportBridge {
                         let attached = view.subviews.compactMap { $0 as? IncidentNotice }.last
                         notice = attached
                         self.trackNotice(attached)
+                    } else {
+                        reply("cancelled")
                     }
                 }
             }
@@ -119,10 +123,12 @@ final class DiagramExportBridge {
             panel.nameFieldStringValue = "Diagram." + request.action
             panel.allowedFileTypes = [request.action]
             if let window = webView.window {
-                panel.beginSheetModal(for: window) { result in
+                panel.beginSheetModal(for: window) { [weak self] result in
+                    guard let self, isCurrent(), self.scope == generation else { reply("cancelled"); return }
                     if result == .OK { run(panel.url, attemptToken: attemptToken) } else { reply("cancelled") }
                 }
             } else if panel.runModal() == .OK {
+                guard isCurrent(), self.scope == generation else { reply("cancelled"); return }
                 run(panel.url, attemptToken: attemptToken)
             } else {
                 reply("cancelled")
@@ -171,7 +177,7 @@ final class DiagramExportBridge {
                         reply("cancelled")
                         return
                     }
-                    guard stillCurrent else { reply("failed"); return }
+                    guard stillCurrent else { reply("cancelled"); return }
                     // Drop superseded copy failures so an older diagram never shows a dead retry after a newer copy won.
                     if request.action == "copy" && self.latestCopyAttemptToken != attemptToken {
                         reply("cancelled")

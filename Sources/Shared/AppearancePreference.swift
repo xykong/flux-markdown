@@ -301,8 +301,7 @@ public class AppearancePreference: ObservableObject {
             sharedStore.set(newValue, forKey: uiLanguageKey)
             syncObservedBaselinesAfterLocalWrite(language: newValue)
             scheduleSyncToSharedStore()
-            LocalizationManager.apply(languageCode: newValue)
-            LocalizationManager.applyAppleLanguages(for: newValue)
+            applyLocalLanguage(newValue)
         }
     }
 
@@ -439,7 +438,11 @@ public class AppearancePreference: ObservableObject {
 
     private var lastObservedSettings: [String: String] = [:]
     private var lastObservedLanguage: String?
-    /// Hook allowing tests to observe external language application without requiring app-bundle `.lproj` inside `xctest`.
+    /// Hooks allowing tests to observe local and external language application without writing `UserDefaults.standard` (S2-31).
+    var applyLocalLanguage: (String) -> Void = {
+        LocalizationManager.apply(languageCode: $0)
+        LocalizationManager.applyAppleLanguages(for: $0)
+    }
     var applyObservedLanguage: (String) -> Void = { LocalizationManager.apply(languageCode: $0) }
 
     private static let allowedUILanguages: Set<String> = ["system", "en", "zh", "zh-Hans", "de", "fr", "es", "ar"]

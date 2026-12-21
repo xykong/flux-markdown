@@ -139,6 +139,7 @@ struct ErrorIncident: Codable {
 
     static let allowedStages: Set<String> = [
         "preference-save", "relaunch",
+        "usage-enable", "usage-disable",
         "signature-launch", "signature-timeout", "signature-invalid",
         "pluginkit-add", "pluginkit-use", "qlmanage-reset",
         "validate-input", "read-input", "load-renderer", "render-markdown",
@@ -241,8 +242,17 @@ struct ErrorIncident: Codable {
         if kind == .relaunch && stage == "preference-save" {
             return "Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions."
         }
-        if kind == .quickLook && (stage == "signature-timeout" || stage == "signature-launch") {
+        if kind == .usageSettings && stage == "usage-enable" {
+            return "FluxMarkdown could not save your usage statistics preference. Try turning usage statistics on again."
+        }
+        if kind == .usageSettings && stage == "usage-disable" {
+            return "FluxMarkdown could not save your usage statistics preference. Try turning usage statistics off again."
+        }
+        if kind == .quickLook && stage == "signature-timeout" {
             return "Could not verify Quick Look signature in time. Try repairing Quick Look again."
+        }
+        if kind == .quickLook && stage == "signature-launch" {
+            return "Could not start the system code-signature check. Try repairing Quick Look again."
         }
         if let renderingBlocker {
             switch renderingBlocker {
@@ -307,17 +317,18 @@ struct ErrorIncident: Codable {
             return "\n\nAttachment reference: \(value) (private; maintainers only)\n"
         } ?? ""
         let attachmentText = !privateText.isEmpty ? privateText : attachment.map { "\n\n[Download reproduction ZIP](\($0.absoluteString))\n" } ?? ""
-        var description: String
+        let fixedHeader: String
         if kind == .general {
-            description = "Incident: \(id.uuidString)\n"
+            fixedHeader = "Incident: \(id.uuidString)\n"
         } else {
-            description = "Operation: \(kind.rawValue)\nObserved result: \(titleForReport)\nIncident: \(id.uuidString)\n"
+            fixedHeader = "Operation: \(kind.rawValue)\nObserved result: \(titleForReport)\nIncident: \(id.uuidString)\n"
         }
-        // Bound user-entered additions. The complete edited report remains local.
-        description += String(notes.prefix(600))
+        var userNotes = String(notes.prefix(600))
+        var omissionNotice = ""
         var diagnostic = includeDiagnostics ? (customDiagnostics ?? report) : ""
         let issueTitle = kind == .general ? titleForReport : "[\(kind.rawValue)] \(titleForReport)"
         func items() -> [URLQueryItem] {
+            let description = omissionNotice + fixedHeader + userNotes
             var items = [URLQueryItem(name: "title", value: issueTitle)]
             if useTemplate {
                 items.append(URLQueryItem(name: "template", value: "app_error.yml"))
@@ -330,15 +341,24 @@ struct ErrorIncident: Codable {
             return items
         }
         c.queryItems = items()
-        if notes.count > 600 || c.url!.absoluteString.utf8.count > 6000 { description = "[Some details omitted; the full report is retained locally.]\n" + description }
-        c.queryItems = items()
-        while c.url!.absoluteString.utf8.count > 6000 && !diagnostic.isEmpty {
-            let lines = diagnostic.components(separatedBy: "\n")
-            diagnostic = lines.dropLast().joined(separator: "\n")
+        if notes.count > 600 || c.url!.absoluteString.utf8.count > 6000 {
+            omissionNotice = "[Some details omitted; the full report is retained locally.]\n"
             c.queryItems = items()
         }
-        while c.url!.absoluteString.utf8.count > 6000 && description.count > 120 {
-            description.removeLast(); c.queryItems = items()
+        while c.url!.absoluteString.utf8.count > 6000 && !diagnostic.isEmpty {
+            let lines = diagnostic.components(separatedBy: "\n")
+            if lines.count > 1 {
+                diagnostic = lines.dropLast().joined(separator: "\n")
+            } else {
+                diagnostic = ""
+            }
+            c.queryItems = items()
+        }
+        // Trim user-entered notes by whole graphemes (down to empty) while preserving the fixed
+        // Incident header and attachment reference so even a single long combining grapheme fits <= 6000 bytes (H25).
+        while c.url!.absoluteString.utf8.count > 6000 && !userNotes.isEmpty {
+            userNotes.removeLast()
+            c.queryItems = items()
         }
         return c.url!
     }
@@ -411,7 +431,7 @@ struct IncidentQuickLookCheck: Codable {
             switch key {
             case "registeredCopies", "otherRegisteredCopies": return Int(value).map { (0...10000).contains($0) } ?? false
             case "installedCopyRegistered", "installedCopyEnabled", "firstInSavedOrder": return ["true", "false"].contains(value)
-            case "signature": return ["valid", "invalid"].contains(value)
+            case "signature": return ["valid", "invalid", "timeout", "launch-failed"].contains(value)
             case "registrationQuery": return value == "failed"
             case "extensionVersion", "lastExplicitPreviewTestVersion": return value == "unknown" || ErrorIncident.cleanEnvironment(["appVersion": value])["appVersion"] != nil
             case "lastExplicitPreviewTest": return ["rendered", "unconfirmed", "not-run"].contains(value)

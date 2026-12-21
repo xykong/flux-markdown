@@ -63,17 +63,21 @@ final class Round3SharedAndQuickLookTests: XCTestCase {
         XCTAssertEqual(aEnteredLock.wait(timeout: .now() + 5), .success)
 
         // Probe lock file from a real separate OS process while A is paused inside the transaction.
+        // Use a Pipe for deterministic ordering (never a fixed timer sleep, S2-32): child signals
+        // "CONTENDED\n" only after observing real BlockingIOError on LOCK_NB!
         let pythonScript = """
-        import fcntl, os, plistlib, sys, tempfile
+        import fcntl, os, plistlib, sys
         lock_path, plist_path = sys.argv[1], sys.argv[2]
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                # Lock was NOT held! Fail with exit code 99.
+                sys.stdout.write('UNCONTENDED\\n')
+                sys.stdout.flush()
                 sys.exit(99)
             except BlockingIOError:
-                pass
+                sys.stdout.write('CONTENDED\\n')
+                sys.stdout.flush()
             # Now block until process A releases the lock.
             fcntl.flock(fd, fcntl.LOCK_EX)
             with open(plist_path, 'rb') as f:
@@ -87,25 +91,45 @@ final class Round3SharedAndQuickLookTests: XCTestCase {
         finally:
             os.close(fd)
         """
+        let signalPipe = Pipe()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         proc.arguments = ["-c", pythonScript, lockPath, plistURL.path]
+        proc.standardOutput = signalPipe
         try proc.run()
+        signalPipe.fileHandleForWriting.closeFile()
 
-        // Give the child process time to verify LOCK_NB fails and enter blocking LOCK_EX.
-        Thread.sleep(forTimeInterval: 0.25)
-        XCTAssertTrue(proc.isRunning, "Child process must block on flock while A is inside synchronize")
-        nonBlockingFailed.set(true)
+        // Wait deterministically on the pipe until the child reports real EWOULDBLOCK contention (bounded 5s timeout).
+        let contendedSem = DispatchSemaphore(value: 0)
+        let childMessage = LockedBox<String>("")
+        DispatchQueue.global(qos: .userInitiated).async {
+            var collected = Data()
+            while true {
+                let chunk = signalPipe.fileHandleForReading.availableData
+                if chunk.isEmpty { break }
+                collected.append(chunk)
+                if collected.contains(0x0A) { break }
+            }
+            childMessage.set(String(data: collected, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+            contendedSem.signal()
+        }
+        let waited = contendedSem.wait(timeout: .now() + 5)
+        if waited == .success && childMessage.get() == "CONTENDED" {
+            nonBlockingFailed.set(true)
+        }
 
         // Release A so it finishes writing uiLanguage=de and unlocks; B then runs and adds baseFontSize=19.
         releaseA.signal()
         DispatchQueue.global(qos: .userInitiated).async {
             proc.waitUntilExit()
+            signalPipe.fileHandleForReading.closeFile()
             childExitedOK.set(proc.terminationStatus == 0)
             bExitExpectation.fulfill()
         }
 
         wait(for: [aDone, bExitExpectation], timeout: 10)
+        XCTAssertEqual(waited, .success, "Child process must signal flock contention within timeout")
+        XCTAssertEqual(childMessage.get(), "CONTENDED")
         XCTAssertTrue(nonBlockingFailed.get())
         XCTAssertTrue(childExitedOK.get(), "Child process B should see EWOULDBLOCK first, then succeed after A unlocks")
 
@@ -563,18 +587,54 @@ final class Round3SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - R3-15: UsageTelemetrySession pauses across renderer loss and resumes seconds without double-counting views
 
+    private final class StubTelemetryURLProtocol: URLProtocol {
+        static let lock = NSLock()
+        static var recordedRequests: [URLRequest] = []
+        static var onRequest: (() -> Void)?
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func startLoading() {
+            Self.lock.lock()
+            Self.recordedRequests.append(request)
+            let callback = Self.onRequest
+            Self.lock.unlock()
+            callback?()
+            let response = HTTPURLResponse(url: request.url!, statusCode: 204, httpVersion: "HTTP/1.1", headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+        override func stopLoading() {}
+    }
+
     func testUsageTelemetrySessionPauseForRendererLossResumesWithoutDoubleViewCount() throws {
+        let requestReceived = expectation(description: "Stub transport intercepts synthetic telemetry request")
+        requestReceived.assertForOverFulfill = false
+        StubTelemetryURLProtocol.lock.lock()
+        StubTelemetryURLProtocol.recordedRequests.removeAll()
+        StubTelemetryURLProtocol.onRequest = { requestReceived.fulfill() }
+        StubTelemetryURLProtocol.lock.unlock()
+        defer {
+            StubTelemetryURLProtocol.lock.lock()
+            StubTelemetryURLProtocol.onRequest = nil
+            StubTelemetryURLProtocol.recordedRequests.removeAll()
+            StubTelemetryURLProtocol.lock.unlock()
+        }
+
         let dir = try makeTempDir("telemetry-pause")
-        let telemetry = UsageTelemetry(directory: dir)
+        // Inject an isolated URLProtocol configuration so this test NEVER transmits synthetic statistics to production (S2-17).
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubTelemetryURLProtocol.self]
+        let telemetry = UsageTelemetry(directory: dir, configuration: config)
         XCTAssertTrue(telemetry.setEnabled(true))
         let session = UsageTelemetrySession(source: "quicklook", telemetry: telemetry)
 
         let view = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 200))
         let doc = dir.appendingPathComponent("doc.md")
-        let t0 = Date()
+        // Fixed mid-day UTC timestamp away from UTC midnight so 2 seconds stay in one UTC day bucket (S2-17).
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
         session.attach(view, document: doc)
         session.setHostVisible(true)
-        session.rendered()
+        session.rendered(now: t0)
         session.simulateTickForTesting(seconds: 1, now: t0.addingTimeInterval(1))
 
         // Simulate WebContent termination -> pause (NOT stop).
@@ -583,14 +643,19 @@ final class Round3SharedAndQuickLookTests: XCTestCase {
         session.simulateTickForTesting(seconds: 1, now: t0.addingTimeInterval(2))
 
         // Simulate successful same-window recovery render -> resumes counting seconds with SAME view count!
-        session.rendered()
+        session.rendered(now: t0.addingTimeInterval(2))
         session.simulateTickForTesting(seconds: 1, now: t0.addingTimeInterval(3))
         session.stop()
 
-        // Allow async telemetry queue flush to persist counters.json.
-        let flushExp = expectation(description: "Telemetry queue flushes")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { flushExp.fulfill() }
-        wait(for: [flushExp], timeout: 3)
+        // Wait deterministically for the isolated stub transport and drain the telemetry serial queue before cleanup (S2-17).
+        wait(for: [requestReceived], timeout: 5)
+        telemetry.drainQueueForTesting()
+
+        StubTelemetryURLProtocol.lock.lock()
+        let captured = StubTelemetryURLProtocol.recordedRequests
+        StubTelemetryURLProtocol.lock.unlock()
+        XCTAssertGreaterThanOrEqual(captured.count, 1, "Isolated URLProtocol must intercept the synthetic telemetry snapshot request")
+        XCTAssertEqual(captured.first?.httpMethod, "POST")
 
         let day = UsageTelemetryState.day(t0)
         let persisted = telemetry.transaction { $0 }
@@ -608,17 +673,23 @@ final class Round3SharedAndQuickLookTests: XCTestCase {
         let localDefaults = UserDefaults(suiteName: suiteName)!
         defer { localDefaults.removePersistentDomain(forName: suiteName) }
 
+        let beforeAppleLanguages = UserDefaults.standard.array(forKey: "AppleLanguages") as? [String]
+
         let storeA = SharedPreferenceStore(fileURL: plistURL, alwaysReload: false)
         storeA.set("en", forKey: "uiLanguage")
         XCTAssertTrue(storeA.synchronize())
 
         let pref = AppearancePreference(sharedStore: storeA, localStore: localDefaults, migrateFromAppGroup: false, history: nil)
-        var appliedLanguages: [String] = []
-        pref.applyObservedLanguage = { appliedLanguages.append($0) }
+        var localAppliedLanguages: [String] = []
+        var observedAppliedLanguages: [String] = []
+        // Inject BOTH local and external language callbacks so this test NEVER mutates UserDefaults.standard (S2-31).
+        pref.applyLocalLanguage = { localAppliedLanguages.append($0) }
+        pref.applyObservedLanguage = { observedAppliedLanguages.append($0) }
 
         // Local change en -> fr.
         pref.uiLanguage = "fr"
         XCTAssertTrue(pref.flushSharedPreferences())
+        XCTAssertEqual(localAppliedLanguages, ["fr"])
 
         // External process reverts fr -> en.
         let storeB = SharedPreferenceStore(fileURL: plistURL, alwaysReload: false)
@@ -627,7 +698,10 @@ final class Round3SharedAndQuickLookTests: XCTestCase {
 
         // First process observes external changes and MUST apply "en"!
         pref.observePreferenceChanges()
-        XCTAssertEqual(appliedLanguages, ["en"])
+        XCTAssertEqual(observedAppliedLanguages, ["en"])
+
+        let afterAppleLanguages = UserDefaults.standard.array(forKey: "AppleLanguages") as? [String]
+        XCTAssertEqual(afterAppleLanguages, beforeAppleLanguages, "Test must not leak AppleLanguages override into UserDefaults.standard")
     }
 
     // MARK: - R3-19 & H14: RendererExportPreparation typed blockers and linear O(N) assembly
