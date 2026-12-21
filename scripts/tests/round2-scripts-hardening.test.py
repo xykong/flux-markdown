@@ -630,8 +630,8 @@ exit 99
     # ------------------------------------------------------------------
     def test_issue64_stage_check_rejects_wrong_or_missing_stage(self):
         script_text = (ROOT / 'scripts/test-issue64-product-export.sh').read_text(encoding='utf-8')
-        self.assertIn("stage_lines != ['stage: prepare-export']", script_text)
-        # Extract and execute the exact embedded Python snippet against valid, wrong-stage, and missing-stage logs.
+        self.assertIn("set(stage_lines) != {'stage: prepare-export'}", script_text)
+        # Extract and execute the exact embedded Python snippet against valid, contradictory, wrong-stage, and missing-stage logs.
         import re
         m = re.search(r"ISSUE64_INVALID_REASON=\$\(python3 - \"\$ISSUE64_EXPORT/invalid\.log\" <<'PY'\n(.*?)\nPY\n\)", script_text, re.S)
         self.assertIsNotNone(m)
@@ -642,11 +642,16 @@ exit 99
             bad = subprocess.run([sys.executable, '-c', checker, str(log)], capture_output=True, text=True)
             self.assertNotEqual(bad.returncode, 0, 'Wrong Stage: read-input must be rejected')
 
+            log.write_text('Export blocked by mathematics rendering error\nStage: prepare-export\nStage: read-input\n', encoding='utf-8')
+            contradictory = subprocess.run([sys.executable, '-c', checker, str(log)], capture_output=True, text=True)
+            self.assertNotEqual(contradictory.returncode, 0, 'Contradictory stages must be rejected')
+
             log.write_text('Export blocked by mathematics rendering error\n', encoding='utf-8')
             missing = subprocess.run([sys.executable, '-c', checker, str(log)], capture_output=True, text=True)
             self.assertNotEqual(missing.returncode, 0, 'Missing Stage line must be rejected')
 
-            log.write_text('Export blocked by mathematics rendering error\nStage: prepare-export\n', encoding='utf-8')
+            # Real CLIExporter emits Stage: prepare-export in both the top-level summary and safe diagnostic report.
+            log.write_text('Export blocked by mathematics rendering error\nStage: prepare-export\n## Related operation events\nStage: prepare-export\n', encoding='utf-8')
             ok = subprocess.run([sys.executable, '-c', checker, str(log)], capture_output=True, text=True)
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertEqual(ok.stdout.strip(), 'mathematics-blocker-prepare-export')

@@ -53,7 +53,7 @@ log = Path(sys.argv[1]).read_text(encoding='utf-8', errors='replace')
 if 'export blocked by mathematics rendering error' not in log.lower():
     sys.exit('Invalid PDF export did not report a mathematics rendering blocker:\n' + log)
 stage_lines = [line.strip().lower() for line in log.splitlines() if line.strip().lower().startswith('stage:')]
-if stage_lines != ['stage: prepare-export']:
+if not stage_lines or set(stage_lines) != {'stage: prepare-export'}:
     sys.exit(f'Invalid PDF export must report exact "Stage: prepare-export" (found {stage_lines!r}):\n' + log)
 print('mathematics-blocker-prepare-export')
 PY
