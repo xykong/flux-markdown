@@ -1,12 +1,86 @@
 import { isRendererOwned } from './renderer-owned';
 
 export class MathematicalExportError extends Error {}
-export type ExportPreparation = { status: 'ready' } | { status: 'mathematics' };
+export class DiagramExportError extends Error {}
+export class ImageExportError extends Error {}
+export class ExportTimeoutError extends Error {}
+
+export type ExportPreparation =
+    | { status: 'ready' }
+    | { status: 'mathematics' }
+    | { status: 'diagram' }
+    | { status: 'image' }
+    | { status: 'timeout' };
+
+interface SVGImageTrackRecord {
+    state: 'pending' | 'loaded' | 'failed';
+    promise: Promise<void>;
+    resolve: () => void;
+    reject: (err: Error) => void;
+}
+
+const svgImageTrackers = new WeakMap<Element, SVGImageTrackRecord>();
+
+export function trackSVGImageLoad(svgImg: Element): { markLoaded: () => void; markFailed: () => void } {
+    let resolveFn!: () => void;
+    let rejectFn!: (err: Error) => void;
+    const promise = new Promise<void>((resolve, reject) => {
+        resolveFn = resolve;
+        rejectFn = reject;
+    });
+    // Prevent unhandled rejection noise when an image fails outside an export.
+    promise.catch(() => {});
+
+    const record: SVGImageTrackRecord = {
+        state: 'pending',
+        promise,
+        resolve: resolveFn,
+        reject: rejectFn,
+    };
+    svgImageTrackers.set(svgImg, record);
+
+    return {
+        markLoaded: () => {
+            if (svgImageTrackers.get(svgImg) !== record) return;
+            record.state = 'loaded';
+            record.resolve();
+        },
+        markFailed: () => {
+            if (svgImageTrackers.get(svgImg) !== record) return;
+            record.state = 'failed';
+            record.reject(new ImageExportError('Cannot export: an SVG image failed to load'));
+        },
+    };
+}
+
+/**
+ * Verifies whether a completed HTMLImageElement with naturalWidth === 0 actually decoded
+ * (for example, a 1x1 PNG selected as a 2x srcset candidate whose density-adjusted integer
+ * naturalWidth rounds to 0 in WebKit) rather than failing to load.
+ */
+export async function verifyCompletedZeroWidthImage(img: HTMLImageElement): Promise<boolean> {
+    if (img.naturalWidth > 0 || img.naturalHeight > 0) return true;
+    if (img.classList.contains('image-load-failed')) return false;
+    if (typeof img.decode === 'function') {
+        try {
+            await img.decode();
+            return !img.classList.contains('image-load-failed');
+        } catch {
+            return false;
+        }
+    }
+    return false;
+}
 
 export async function prepareExport(wait: () => Promise<void>): Promise<ExportPreparation> {
-    try { await wait(); return { status: 'ready' }; }
-    catch (error) {
+    try {
+        await wait();
+        return { status: 'ready' };
+    } catch (error) {
         if (error instanceof MathematicalExportError) return { status: 'mathematics' };
+        if (error instanceof DiagramExportError) return { status: 'diagram' };
+        if (error instanceof ImageExportError) return { status: 'image' };
+        if (error instanceof ExportTimeoutError) return { status: 'timeout' };
         throw error;
     }
 }
@@ -39,65 +113,98 @@ export async function waitForExportReady(
         throw new MathematicalExportError('Cannot export: mathematics or an equation reference failed to render');
     }
     if (hasFailureMatch(root, '.mermaid-error, .vega-error, .graphviz-error, .typst-error', requireOwnedErrors)) {
-        throw new Error('Cannot export: a diagram failed to render');
+        throw new DiagramExportError('Cannot export: a diagram failed to render');
     }
 
     const cleanup: Array<() => void> = [];
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    // Promote offscreen lazy images to eager for export so they do not stall until timeout,
-    // and restore their original author attributes during cleanup.
-    const imgs = Array.from(root.querySelectorAll('img'));
-    for (const img of imgs) {
-        const originalLoading = img.getAttribute('loading');
-        if (originalLoading && originalLoading.toLowerCase() === 'lazy') {
-            img.setAttribute('loading', 'eager');
-            cleanup.push(() => {
-                if (img.isConnected) img.setAttribute('loading', originalLoading);
-            });
-        }
-    }
-
-    const svgImages = Array.from(root.querySelectorAll('svg image'));
-    for (const svgImg of svgImages) {
-        if (svgImg.classList.contains('image-load-failed')) {
-            throw new Error('Cannot export: an SVG image failed to load');
-        }
-        const href = svgImg.getAttribute('href') ?? svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? '';
-        if (href && !href.startsWith('data:') && !href.startsWith('blob:') && !href.startsWith('local-md:') && !/^https?:/i.test(href)) {
-            throw new Error('Cannot export: an SVG image reference could not be resolved');
-        }
-    }
-
-    const images = imgs.map(img => {
-        const check = () => { if (img.naturalWidth === 0) throw new Error('Cannot export: an image failed to load'); };
-        if (img.complete) return Promise.resolve().then(check);
-        return new Promise<void>((resolve, reject) => {
-            const loaded = () => resolve();
-            const failed = () => reject(new Error('Cannot export: an image failed to load'));
-            img.addEventListener('load', loaded, { once: true });
-            img.addEventListener('error', failed, { once: true });
-            cleanup.push(() => { img.removeEventListener('load', loaded); img.removeEventListener('error', failed); });
-        });
-    });
-
-    const fontsReady = async () => {
-        // Font requests can start only after the new mathematics participates in
-        // layout. Recheck after each ready promise rather than trusting an old one.
-        for (let pass = 0; pass < 6; pass++) {
-            checkCurrent();
-            root.getBoundingClientRect();
-            await document.fonts?.ready;
-            checkCurrent();
-            root.getBoundingClientRect();
-            if (!document.fonts || document.fonts.status === 'loaded') return;
-        }
-        throw new Error('Export fonts did not settle');
-    };
     try {
+        // Put every temporary loading mutation inside the cleanup scope so any early throw
+        // (including an already-failed SVG image) restores original author attributes.
+        const imgs = Array.from(root.querySelectorAll('img'));
+        for (const img of imgs) {
+            const originalLoading = img.getAttribute('loading');
+            if (originalLoading && originalLoading.toLowerCase() === 'lazy') {
+                img.setAttribute('loading', 'eager');
+                cleanup.push(() => {
+                    if (img.isConnected) img.setAttribute('loading', originalLoading);
+                });
+            }
+        }
+
+        const svgImages = Array.from(root.querySelectorAll('svg image'));
+        const svgWaits: Array<Promise<void>> = [];
+        for (const svgImg of svgImages) {
+            if (svgImg.classList.contains('image-load-failed')) {
+                throw new ImageExportError('Cannot export: an SVG image failed to load');
+            }
+            const href = svgImg.getAttribute('href') ?? svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? '';
+            if (href && !href.startsWith('data:') && !href.startsWith('blob:') && !href.startsWith('local-md:') && !/^https?:/i.test(href)) {
+                throw new ImageExportError('Cannot export: an SVG image reference could not be resolved');
+            }
+            const tracker = svgImageTrackers.get(svgImg);
+            if (tracker) {
+                if (tracker.state === 'failed') {
+                    throw new ImageExportError('Cannot export: an SVG image failed to load');
+                }
+                if (tracker.state === 'pending') {
+                    svgWaits.push(tracker.promise);
+                }
+            }
+        }
+
+        const images = imgs.map(img => {
+            if (img.classList.contains('image-load-failed')) {
+                return Promise.reject(new ImageExportError('Cannot export: an image failed to load'));
+            }
+            if (img.complete) {
+                if (img.naturalWidth > 0 || img.naturalHeight > 0) return Promise.resolve();
+                return verifyCompletedZeroWidthImage(img).then(ok => {
+                    if (!ok) throw new ImageExportError('Cannot export: an image failed to load');
+                });
+            }
+            return new Promise<void>((resolve, reject) => {
+                const loaded = () => {
+                    if (img.classList.contains('image-load-failed')) {
+                        reject(new ImageExportError('Cannot export: an image failed to load'));
+                        return;
+                    }
+                    if (img.naturalWidth > 0 || img.naturalHeight > 0 || typeof img.decode !== 'function') {
+                        resolve();
+                        return;
+                    }
+                    verifyCompletedZeroWidthImage(img).then(ok => {
+                        if (ok) resolve();
+                        else reject(new ImageExportError('Cannot export: an image failed to load'));
+                    });
+                };
+                const failed = () => reject(new ImageExportError('Cannot export: an image failed to load'));
+                img.addEventListener('load', loaded, { once: true });
+                img.addEventListener('error', failed, { once: true });
+                cleanup.push(() => { img.removeEventListener('load', loaded); img.removeEventListener('error', failed); });
+            });
+        });
+
+        const fontsReady = async () => {
+            // Font requests can start only after the new mathematics participates in
+            // layout. Recheck after each ready promise rather than trusting an old one.
+            for (let pass = 0; pass < 6; pass++) {
+                checkCurrent();
+                root.getBoundingClientRect();
+                await document.fonts?.ready;
+                checkCurrent();
+                root.getBoundingClientRect();
+                if (!document.fonts || document.fonts.status === 'loaded') return;
+            }
+            throw new ExportTimeoutError('Export fonts did not settle');
+        };
+
         await Promise.race([
-            Promise.all([...images, fontsReady()]),
-            new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Export resources timed out')), timeoutMs); }),
+            Promise.all([...images, ...svgWaits, fontsReady()]),
+            new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(new ExportTimeoutError('Export resources timed out')), timeoutMs);
+            }),
         ]);
         checkCurrent();
     } finally {

@@ -4,6 +4,7 @@ import { originalDisplayForCollapsedQuote } from './blockquote-collapse';
 import { escapeHtml } from './frontmatter';
 import { parseSrcset, preservedSVGFragment, relativeImageSource, splitLocalImageSuffix } from './image-source';
 import { cloneWithOriginMap, isRendererOwned } from './renderer-owned';
+import { renderTSVTable } from './tsv';
 import type { ExportHTMLPackage, ExportImageCandidate, ExportImageSlot, RenderLifecycleStatus } from './render-types';
 
 export interface ActiveSourceSnapshot {
@@ -32,6 +33,26 @@ export function setExportRevisionProvider(provider: (() => ExportRevisionState) 
 
 export function getActiveSourceSnapshot(): ActiveSourceSnapshot | null {
     return activeSourceSnapshot;
+}
+
+/**
+ * Shared TSV Source View snapshot builder used by BOTH HTML export and PDF beforeprint
+ * so localized `.tsv-truncated` and `.tsv-empty` notices are always preserved.
+ */
+export function buildTSVSourceFragment(previewDiv: HTMLElement | null, snapshot: ActiveSourceSnapshot): DocumentFragment {
+    const fragment = document.createDocumentFragment();
+    const existingNotice = previewDiv?.querySelector('.tsv-truncated, .tsv-empty');
+    if (existingNotice) {
+        fragment.appendChild(existingNotice.cloneNode(true));
+    } else {
+        const synthesized = renderTSVTable(snapshot.text, snapshot.isTruncated);
+        const notice = synthesized.element.querySelector('.tsv-truncated, .tsv-empty');
+        if (notice) fragment.appendChild(notice);
+    }
+    const pre = document.createElement('pre');
+    pre.textContent = snapshot.text;
+    fragment.appendChild(pre);
+    return fragment;
 }
 
 function escapeStyleContent(css: string): string {
@@ -194,11 +215,7 @@ function buildCleanPreviewClone(
     if (isSourceMode && activeSourceSnapshot) {
         if (activeSourceSnapshot.format === 'tsv') {
             const container = document.createElement('div');
-            const notice = previewDiv.querySelector('.tsv-truncated, .tsv-empty');
-            if (notice) container.appendChild(notice.cloneNode(true));
-            const pre = document.createElement('pre');
-            pre.textContent = activeSourceSnapshot.text;
-            container.appendChild(pre);
+            container.appendChild(buildTSVSourceFragment(previewDiv, activeSourceSnapshot));
             return { innerHTML: container.innerHTML, slots };
         }
         return {

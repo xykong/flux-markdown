@@ -13,9 +13,10 @@ let recordedIDsInGeneration = new Set<string>();
 const groupIDs = new Map<string, string>();
 const activeScanners = new Set<() => void>();
 const activeInvalidators = new Set<() => void>();
-const claimedErrorElements = new WeakSet<HTMLElement>();
+const claimedErrorElements = new WeakSet<Element>();
 
 export function feedbackGeneration(): string { return generation; }
+export function pendingFeedbackGeneration(): string | null { return pendingGeneration; }
 
 function resetGenerationState(value: string): void {
     if (value !== generation) {
@@ -72,17 +73,23 @@ const selectors: Array<[string, ErrorKind]> = [
     ['.render-error', 'renderer'],
     ['.source-render-error', 'source'],
     ['img.image-load-failed', 'images'],
+    ['svg.svg-image-load-failed', 'images'],
 ];
 const combinedSelector = selectors.map(([selector]) => selector).join(',');
 const IGNORED_MUTATION_CONTAINERS = '#reading-status, #reading-controls, #toc-container, #zoom-feedback, .error-feedback-controls';
 
-function isElementHidden(element: HTMLElement): boolean {
-    return element.hidden || element.style.display === 'none';
+function isElementHidden(element: Element): boolean {
+    if (element instanceof HTMLElement) {
+        return element.hidden || element.style.display === 'none';
+    }
+    return element.hasAttribute('hidden') || (element as SVGElement).style?.display === 'none';
 }
 
-function isErrorStillActive(element: HTMLElement, kind: ErrorKind): boolean {
+function isErrorStillActive(element: Element, kind: ErrorKind): boolean {
     if (!element.isConnected || isElementHidden(element)) return false;
-    if (kind === 'images') return element.classList.contains('image-load-failed');
+    if (kind === 'images') {
+        return element.classList.contains('image-load-failed') || element.classList.contains('svg-image-load-failed');
+    }
     return true;
 }
 
@@ -91,15 +98,15 @@ function isErrorStillActive(element: HTMLElement, kind: ErrorKind): boolean {
  * - Never detach an `<img>` from its `<picture>` parent (avoids WHATWG source-selection reload loop).
  * - Never insert feedback buttons inside an `<a>` link (prevents activating feedback from navigating the link).
  */
-function safeAnchorTarget(element: HTMLElement, root: HTMLElement): HTMLElement {
-    let target: HTMLElement = element;
+function safeAnchorTarget(element: Element, root: HTMLElement): Element {
+    let target: Element = element;
     if (element.tagName === 'IMG') {
-        const picture = element.closest<HTMLElement>('picture');
+        const picture = element.closest('picture');
         if (picture && root.contains(picture) && picture !== root) {
             target = picture;
         }
     }
-    const anchor = target.closest<HTMLElement>('a');
+    const anchor = target.closest('a');
     if (anchor && root.contains(anchor) && anchor !== root) {
         target = anchor;
     }
@@ -109,9 +116,9 @@ function safeAnchorTarget(element: HTMLElement, root: HTMLElement): HTMLElement 
 export function installErrorFeedback(root: HTMLElement, options?: { requireOwned?: boolean }): () => void {
     const requireOwned = options?.requireOwned === true;
     const attached = new WeakMap<Element, string>();
-    const externalControls = new Map<HTMLElement, { controls: HTMLElement; region: HTMLElement; kind: ErrorKind; eventGeneration: string }>();
+    const externalControls = new Map<Element, { controls: HTMLElement; region: HTMLElement; kind: ErrorKind; eventGeneration: string }>();
 
-    function removeEntry(element: HTMLElement): void {
+    function removeEntry(element: Element): void {
         const entry = externalControls.get(element);
         if (!entry) return;
         const { controls, region } = entry;
@@ -132,7 +139,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         }
     }
 
-    function processElement(element: HTMLElement, kind: ErrorKind): void {
+    function processElement(element: Element, kind: ErrorKind): void {
         if (!generation || renderCommitPending || isElementHidden(element)) return;
         if (requireOwned && !isRendererOwned(element, 'error-node')) return;
         if (element.parentElement?.closest(combinedSelector)) return;
@@ -151,7 +158,8 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             'unresolved-reference': 'mathReference',
             'input-limit': 'mathLimit',
         };
-        const mathReason = kind === 'math' ? mathReasons[element.dataset.mathFailure || ''] : undefined;
+        const mathFailureAttr = element.getAttribute('data-math-failure') || '';
+        const mathReason = kind === 'math' ? mathReasons[mathFailureAttr] : undefined;
         const reason = element.classList.contains('module-load-error')
             ? 'moduleUnavailable'
             : kind === 'images' || element.classList.contains('math-resource-unsupported')
@@ -161,9 +169,9 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                     : mathReason || 'operationFailed';
 
         const group = kind + ':' + reason;
-        const sourceBlock = element.closest<HTMLElement>('[data-source-line]');
-        const first = Number(element.dataset.mathFirst ?? sourceBlock?.dataset.sourceLine);
-        const last = Number(element.dataset.mathLast ?? sourceBlock?.dataset.sourceLineEnd);
+        const sourceBlock = element.closest('[data-source-line]');
+        const first = Number(element.getAttribute('data-math-first') ?? sourceBlock?.getAttribute('data-source-line'));
+        const last = Number(element.getAttribute('data-math-last') ?? sourceBlock?.getAttribute('data-source-line-end'));
         const sourceRange = Number.isInteger(first) && Number.isInteger(last) && first > 0 && last >= first && last - first < 100 && last <= 100000000
             ? { lineStart: first, lineEnd: last }
             : {};
@@ -241,7 +249,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             post('inspect');
         });
 
-        if (kind === 'images' && element.dataset.chooseImageFolder === 'true') {
+        if (kind === 'images' && element.getAttribute('data-choose-image-folder') === 'true') {
             const titles: Record<string, string> = {
                 en: 'Choose Image Folder…',
                 zh: '选择图片文件夹…',
@@ -264,7 +272,8 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         controls.append(trigger);
 
         const anchorTarget = safeAnchorTarget(element, root);
-        const inline = anchorTarget.tagName === 'IMG' || anchorTarget.tagName === 'SPAN' || anchorTarget.tagName === 'A' || anchorTarget.tagName === 'PICTURE';
+        const tagUpper = anchorTarget.tagName.toUpperCase();
+        const inline = tagUpper === 'IMG' || tagUpper === 'SPAN' || tagUpper === 'A' || tagUpper === 'PICTURE' || tagUpper === 'SVG';
         let region: HTMLElement;
         if (anchorTarget.parentElement?.classList.contains('error-feedback-region')) {
             region = anchorTarget.parentElement;
@@ -295,9 +304,9 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         if (!generation || renderCommitPending) return;
         for (const [selector, kind] of selectors) {
             if (scope.matches(selector)) {
-                processElement(scope as HTMLElement, kind);
+                processElement(scope, kind);
             }
-            scope.querySelectorAll<HTMLElement>(selector).forEach(el => processElement(el, kind));
+            scope.querySelectorAll(selector).forEach(el => processElement(el, kind));
         }
     }
 

@@ -8,13 +8,12 @@ module.exports = {
     '(?:\\.(?:wasm|otf)|/wasm)\\?url$': '<rootDir>/test/assetMock.js',
     '\\.(css|less|scss|sass)$': '<rootDir>/test/styleMock.js',
     '^markdown-it$': '<rootDir>/node_modules/markdown-it/dist/markdown-it.js',
-    '^markdown-it-github-alerts$': '<rootDir>/test/__mocks__/markdown-it-github-alerts.js',
     '^vega$': '<rootDir>/test/__mocks__/vega.js',
     '^vega-lite$': '<rootDir>/test/__mocks__/vega-lite.js',
     '^@hpcc-js/wasm-graphviz$': '<rootDir>/test/__mocks__/@hpcc-js/wasm-graphviz.js'
   },
   transformIgnorePatterns: [
-    'node_modules/(?!tex2typst)'
+    'node_modules/(?!(?:tex2typst|markdown-it-github-alerts)/)'
   ],
   transform: {
     '^.+\\.tsx?$': ['ts-jest', {
@@ -23,8 +22,8 @@ module.exports = {
         '@mathjax/mathjax-newcm-font/js/*': ['node_modules/@mathjax/mathjax-newcm-font/cjs/*']
       } }
     }],
-    'node_modules/tex2typst/.+\\.js$': ['ts-jest', {
-      tsconfig: { module: 'commonjs', moduleResolution: 'node' }
+    'node_modules/(?:tex2typst|markdown-it-github-alerts)/.+\\.m?js$': ['ts-jest', {
+      tsconfig: { module: 'commonjs', moduleResolution: 'node', allowJs: true }
     }]
   }
 };

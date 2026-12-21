@@ -42,7 +42,11 @@ export function updateReadingControlsLayout(): void {
     const nativeBase = reportedNativeToolbarWidth !== null ? reportedNativeToolbarWidth : defaultNativeBase;
     const status = document.getElementById('reading-status');
     const hasStatus = !!status && !status.hidden && window.innerWidth >= nativeBase + 156;
-    const hasTools = ['toc-button-container', 'collapse-btn-container'].some(id => {
+    const navEl = document.getElementById('reading-navigation');
+    const hasNav = root.dataset.context === 'app'
+        && !!navEl && !navEl.hidden
+        && Array.from(navEl.querySelectorAll<HTMLButtonElement>('button')).some(btn => !btn.disabled);
+    const hasTools = hasNav || ['toc-button-container', 'collapse-btn-container'].some(id => {
         const slot = document.getElementById(id);
         return slot && !slot.hidden && slot.childElementCount > 0;
     });

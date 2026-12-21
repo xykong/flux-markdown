@@ -124,7 +124,7 @@ describe('Codex Round 2 Web Renderer Regressions (W01-W38)', () => {
         expect(preview.querySelector('.diff-char-removed')).toBeNull();
         expect(preview.textContent).not.toContain('1250');
         expect(preview.textContent).toContain('total=50');
-        const rows = Array.from(preview.querySelectorAll('.source-diff-line'));
+        const rows = Array.from(preview.querySelectorAll('.source-print-row'));
         expect(rows).toHaveLength(3);
 
         window.dispatchEvent(new Event('afterprint'));
@@ -222,8 +222,7 @@ describe('Codex Round 2 Web Renderer Regressions (W01-W38)', () => {
         expect(authorSpan.style.backgroundColor).toBe('yellow');
     });
 
-    test('W12: Follow detects middle-byte image changes with equal length and matching prefix/suffix', async () => {
-        window.setQuickLookFollow(true);
+    test('W12 & R20: Follow detects middle-byte image changes on a proven mounted incremental baseline', async () => {
         const pad = 'A'.repeat(64);
         const imgA = `data:image/svg+xml;utf8,<svg>${pad}RED${pad}</svg>`;
         const imgB = `data:image/svg+xml;utf8,<svg>${pad}BLU${pad}</svg>`;
@@ -231,15 +230,46 @@ describe('Codex Round 2 Web Renderer Regressions (W01-W38)', () => {
         expect(imgA.slice(0, 32)).toBe(imgB.slice(0, 32));
         expect(imgA.slice(-16)).toBe(imgB.slice(-16));
 
-        await window.renderMarkdown('![s](s.svg)\n\nLine 1', {
+        // Mount FollowFile, enable Follow, then render active baseline snapshot (matching real Quick Look lifecycle).
+        const initialText = '![s](s.svg)\n\nLine 1';
+        await window.renderMarkdown(initialText, {
             context: 'quicklook',
             followFile: true,
             imageAssets: { a1: imgA },
             imageAliases: { 's.svg': 'a1' },
         });
-        expect(document.querySelector('#markdown-preview img')!.getAttribute('src')).toBe(imgA);
+        window.setQuickLookFollow(true);
+        await window.renderMarkdown(initialText, {
+            context: 'quicklook',
+            followFile: true,
+            imageAssets: { a1: imgA },
+            imageAliases: { 's.svg': 'a1' },
+        });
+        const firstImg = document.querySelector('#markdown-preview img')!;
+        expect(firstImg.getAttribute('src')).toBe(imgA);
 
-        await window.renderMarkdown('![s](s.svg)\n\nLine 1\n\nLine 2', {
+        // Control: unchanged image assets must accept incremental followAppendBase without requesting full render.
+        const unchangedResult = await window.renderMarkdown('\n\nLine 2', {
+            context: 'quicklook',
+            followFile: true,
+            followAppendBase: initialText.length,
+            imageAssets: { a1: imgA },
+            imageAliases: { 's.svg': 'a1' },
+        });
+        expect(unchangedResult?.needsFullRender).toBeFalsy();
+        expect(document.querySelector('#markdown-preview img')).toBe(firstImg);
+
+        // Changing middle bytes of imgA -> imgB MUST invalidate incremental reuse and request full render.
+        const changedResult = await window.renderMarkdown('\n\nLine 3', {
+            context: 'quicklook',
+            followFile: true,
+            followAppendBase: (initialText + '\n\nLine 2').length,
+            imageAssets: { a1: imgB },
+            imageAliases: { 's.svg': 'a1' },
+        });
+        expect(changedResult?.needsFullRender).toBe(true);
+
+        await window.renderMarkdown(initialText + '\n\nLine 2\n\nLine 3', {
             context: 'quicklook',
             followFile: true,
             imageAssets: { a1: imgB },
@@ -338,7 +368,7 @@ describe('Codex Round 2 Web Renderer Regressions (W01-W38)', () => {
         expect(previewHeading?.tagName).toBe('H1');
     });
 
-    test('W19 & W38: overlapping Help and Diagram Focus restore aria-hidden cleanly, Help refresh keeps focus, and Ctrl+Shift+Tab passes through', () => {
+    test('W19 & W38: overlapping Help and Diagram Focus restore aria-hidden cleanly, Help refresh keeps focus, and Ctrl+Shift+Tab passes through', async () => {
         const preview = document.getElementById('markdown-preview')!;
         preview.innerHTML = '<div class="mermaid"><svg viewBox="0 0 100 50"><text>Hi</text></svg></div>';
         const host = preview.querySelector<HTMLElement>('.mermaid')!;
@@ -350,10 +380,13 @@ describe('Codex Round 2 Web Renderer Regressions (W01-W38)', () => {
         window.hideHelp();
         expect(document.getElementById('reading-layout')!.getAttribute('aria-hidden')).toBeNull();
 
-        // W38: Help refresh with same language does not drop focus; Ctrl+Shift+Tab is not prevented.
+        // W38 & R20: Help refresh with same language preserves focus; Ctrl+Shift+Tab is not prevented.
         window.showHelp();
         const closeBtn = document.querySelector<HTMLElement>('#help-overlay-close')!;
         closeBtn.focus();
+        expect(document.activeElement).toBe(closeBtn);
+        await window.renderMarkdown('# Refresh same lang', { context: 'app', uiLanguage: 'en' });
+        expect(document.activeElement).toBe(document.querySelector('#help-overlay-close'));
         const tabEvt = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, ctrlKey: true, cancelable: true, bubbles: true });
         document.dispatchEvent(tabEvt);
         expect(tabEvt.defaultPrevented).toBe(false);
@@ -466,18 +499,19 @@ describe('Codex Round 2 Web Renderer Regressions (W01-W38)', () => {
         }
     });
 
-    test('W25: clicking a math copy button inside a link does not trigger linkClicked navigation', async () => {
+    test('W25 & R20: clicking a math copy button inside a link does not trigger linkClicked navigation', async () => {
         const linkClicked = jest.fn();
         window.webkit!.messageHandlers.linkClicked = { postMessage: linkClicked };
         await window.renderMarkdown('[Cost $x$](https://example.invalid)', {
             context: 'app',
             showCopyButtons: true,
         });
-        const copyBtn = document.querySelector<HTMLButtonElement>('#markdown-preview .block-copy-tools button');
-        if (copyBtn) {
-            copyBtn.click();
-            expect(linkClicked).not.toHaveBeenCalled();
-        }
+        const link = document.querySelector<HTMLAnchorElement>('#markdown-preview a')!;
+        expect(link).not.toBeNull();
+        const copyBtn = link.querySelector<HTMLButtonElement>('.block-copy-tools button');
+        expect(copyBtn).not.toBeNull();
+        copyBtn!.click();
+        expect(linkClicked).not.toHaveBeenCalled();
     });
 
     test('W26: default BlockquoteCollapse preserves authored .blockquote-placeholder and hidden quotes', () => {
@@ -544,16 +578,29 @@ describe('Codex Round 2 Web Renderer Regressions (W01-W38)', () => {
         stop();
     });
 
-    test('S2-13: resetDocumentSurface closes diagram focus and clears reading status filename and preview', async () => {
+    test('S2-13 & R20: resetDocumentSurface closes active Diagram Focus, restores aria-hidden, and clears reading status and preview', async () => {
         await window.renderMarkdown('# Heading A\n\n```mermaid\ngraph TD; A-->B\n```', {
             context: 'quicklook',
             filename: 'secret-a.md',
         });
+        const host = document.querySelector<HTMLElement>('#markdown-preview .mermaid')!;
+        expect(host).not.toBeNull();
+        if (!host.querySelector('svg')) {
+            host.innerHTML = '<svg viewBox="0 0 100 50"><text>A</text></svg>';
+        }
+        const disposeMermaid = installMermaidLayout(document.getElementById('markdown-preview')!);
+        expect(openDiagramFocus(host)).toBe(true);
+        expect(document.getElementById('diagram-focus')).not.toBeNull();
+        expect(document.getElementById('reading-layout')!.getAttribute('aria-hidden')).toBe('true');
+
         const status = document.getElementById('reading-status')!;
         expect(status.textContent).toContain('secret-a.md');
         window.resetDocumentSurface();
+        expect(document.getElementById('diagram-focus')).toBeNull();
+        expect(document.getElementById('reading-layout')!.getAttribute('aria-hidden')).toBeNull();
         expect(document.getElementById('markdown-preview')!.innerHTML).toBe('');
         expect(status.textContent).toBe('');
         expect(status.hidden).toBe(true);
+        disposeMermaid();
     });
 });

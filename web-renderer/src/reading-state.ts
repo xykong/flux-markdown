@@ -3,8 +3,11 @@ import { setReadingZoom } from './reading-zoom';
 import { feedbackGeneration } from './error-feedback';
 import { workflowButton, workflowLabels } from './reading-workflow-ui';
 import { isCommandOnly } from './keyboard-shortcuts';
+import { revealCollapsedAncestors } from './blockquote-collapse';
+import { findSourceLineTarget } from './position-navigation';
+import { updateReadingControlsLayout } from './reading-controls';
 
-export interface ReadingState { id: string; hash: string; index: number; top: number; scrollY: number; zoom: number }
+export interface ReadingState { id: string; hash: string; index: number; top: number; scrollY: number; zoom: number; sourceLine?: number }
 let documentId='';
 let history: ReadingState[]=[];
 let cursor=-1;
@@ -13,7 +16,15 @@ let rendering=false;
 let renderAnchor: ReadingState | undefined;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 let nativeHistory=false;
-function blocks(): HTMLElement[] { return Array.from(document.getElementById('markdown-preview')?.children || []).filter((el): el is HTMLElement=>el instanceof HTMLElement); }
+function blocks(): HTMLElement[] {
+    const root=document.getElementById('markdown-preview');
+    if(!root)return [];
+    if(root.classList.contains('source-mode')){
+        const rows=Array.from(root.querySelectorAll<HTMLElement>('.source-diff-line'));
+        if(rows.length)return rows;
+    }
+    return Array.from(root.children).filter((el): el is HTMLElement=>el instanceof HTMLElement);
+}
 function fingerprint(element: HTMLElement): string {
     let text='';
     const walker=document.createTreeWalker(element,NodeFilter.SHOW_TEXT,{acceptNode:node=>node.parentElement?.closest('style,script,.diagram-tools,.block-copy-tools,.error-feedback-controls')?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_ACCEPT});
@@ -26,12 +37,22 @@ function fingerprint(element: HTMLElement): string {
 export function captureReadingState(): ReadingState {
     const root=document.getElementById('markdown-preview');
     const list=blocks();
+    const isSource=!!root?.classList.contains('source-mode');
     const rect=root && readingRect(root);
     const top=Math.max(80,document.getElementById('reading-controls')?.getBoundingClientRect().bottom || 0)+8;
     let element=rect && document.elementFromPoint?.(Math.max(2,rect.left)+Math.min(rect.width,innerWidth-Math.max(2,rect.left))/2,Math.min(top,innerHeight-2));
-    while(element?.parentElement && element.parentElement!==root)element=element.parentElement;
+    if(isSource){
+        element=element?.closest?.('.source-diff-line') || null;
+    }else{
+        while(element?.parentElement && element.parentElement!==root)element=element.parentElement;
+    }
     const target=list.find(el=>el===element) || list.find(el=>readingRect(el).bottom>top) || list[0];
-    return {id:target?.id || '',hash:target?fingerprint(target):'',index:Math.max(0,list.indexOf(target)),top:(target && readingRect(target).top) || 0,scrollY:window.scrollY,zoom:parseFloat(root?.style.getPropertyValue('zoom') || '') || 1};
+    const lineNode=target?.hasAttribute('data-source-line') ? target : target?.querySelector<HTMLElement>(':scope > [data-source-line]');
+    const parsedLine=Number(lineNode?.getAttribute('data-source-line') || '');
+    const sourceLine=Number.isInteger(parsedLine) && parsedLine>0 ? parsedLine : undefined;
+    const state: ReadingState={id:target?.id || '',hash:target?fingerprint(target):'',index:Math.max(0,list.indexOf(target)),top:(target && readingRect(target).top) || 0,scrollY:window.scrollY,zoom:parseFloat(root?.style.getPropertyValue('zoom') || '') || 1};
+    if(sourceLine!==undefined)state.sourceLine=sourceLine;
+    return state;
 }
 /**
  * A scroll made while Quick Look shows or resizes the preview can reach the page but not
@@ -50,6 +71,10 @@ export function restoreReadingState(state: ReadingState): boolean {
     const root=document.getElementById('markdown-preview'), list=blocks();
     const byID=state.id?document.getElementById(state.id):null;
     let target: HTMLElement | undefined = byID && root?.contains(byID) ? byID : undefined;
+    if(!target && root && typeof state.sourceLine==='number' && Number.isInteger(state.sourceLine) && state.sourceLine>0){
+        const byLine=findSourceLineTarget(root,state.sourceLine);
+        if(byLine && root.contains(byLine))target=byLine;
+    }
     if(!target) {
         const matches=list.filter(el=>fingerprint(el)===state.hash);
         matches.sort((a,b)=>Math.abs(list.indexOf(a)-state.index)-Math.abs(list.indexOf(b)-state.index));
@@ -100,18 +125,27 @@ export function recordReadingJump(before: ReadingState, after: ReadingState): vo
     if(cursor<0){history=[before];cursor=0;}else history[cursor]=before;
     history.splice(cursor+1);history.push(after);if(history.length>100)history.shift();cursor=history.length-1;updateNavigation();
 }
-export function jumpToReadingTarget(target: Element): void {
+export function jumpToReadingTarget(target: Element): boolean {
+    revealCollapsedAncestors(target,{focus:false});
+    const root=document.getElementById('markdown-preview');
+    const hasLayout=(root?.getBoundingClientRect().height || 0)>0;
+    if(hasLayout && typeof target.getClientRects==='function' && target.getClientRects().length===0)return false;
     const before=captureReadingState();
     const list=blocks();
     let block:Element=target;
-    while(block.parentElement && block.parentElement.id!=='markdown-preview')block=block.parentElement;
+    if(!root?.classList.contains('source-mode')){
+        while(block.parentElement && block.parentElement.id!=='markdown-preview')block=block.parentElement;
+    }
     const zoom=before.zoom;
     const margin=(parseFloat(getComputedStyle(target).scrollMarginTop) || 0)*zoom;
     const delta=readingRect(target).top-margin;
+    const parsedLine=Number(block.getAttribute('data-source-line') || '');
     const after:ReadingState={id:block.id,hash:fingerprint(block as HTMLElement),index:Math.max(0,list.indexOf(block as HTMLElement)),top:readingRect(block).top-delta,scrollY:Math.max(0,window.scrollY+delta),zoom};
+    if(Number.isInteger(parsedLine) && parsedLine>0)after.sourceLine=parsedLine;
     const reduced=window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     target.scrollIntoView({behavior:reduced?'auto':'smooth',block:'start'});
     recordReadingJump(before,after);
+    return true;
 }
 export function navigateReadingHistory(direction: number): void {
     if(post('navigate',{direction,state:captureReadingState()}))return;
@@ -153,6 +187,7 @@ export function updateNavigation(back?: boolean, forward?: boolean): void {
         resolved.back.disabled=back===undefined ? cursor<=0 : !back;
         resolved.forward.disabled=forward===undefined ? cursor<0 || cursor>=history.length-1 : !forward;
     }
+    updateReadingControlsLayout();
 }
 function installNavigation(): void {
     if(document.documentElement.dataset.context!=='app')return;

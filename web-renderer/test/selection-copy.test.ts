@@ -185,7 +185,7 @@ test('an unconfirmed copy records shared feedback and ignores a late acknowledge
     window.webkit = {messageHandlers:{logger:{postMessage:jest.fn()},linkClicked:{postMessage:jest.fn()},
         selectionCopy:{postMessage:copy},errorFeedback:{postMessage:feedback}}};
     setFeedbackGeneration('copy-timeout');
-    const stopFeedback = installErrorFeedback(root);
+    const stopFeedback = installErrorFeedback(root, { requireOwned: true });
     const dispose = installSelectionCopy(root, 'copy-timeout', {context:'quicklook',selectionCopy:true});
     try {
         const range = document.createRange();
@@ -201,7 +201,11 @@ test('an unconfirmed copy records shared feedback and ignores a late acknowledge
         expect(toolbar.dataset.copyState).toBe('error');
         expect(feedback).toHaveBeenCalledWith({action:'record', kind:'copy', generation:'copy-timeout',
             id:expect.any(String), reason:'operationFailed'});
-        expect(toolbar.querySelector('[data-feedback-action=inspect]')).not.toBeNull();
+        const inspectBtn = toolbar.querySelector<HTMLButtonElement>('[data-feedback-action=inspect]');
+        expect(inspectBtn).not.toBeNull();
+        inspectBtn!.click();
+        expect(feedback).toHaveBeenCalledWith({action:'inspect', kind:'copy', generation:'copy-timeout',
+            id:expect.any(String), reason:'operationFailed'});
         blockCopyResult(request.id, request.generation, true);
         await Promise.resolve();
         expect(toolbar.dataset.copyState).toBe('error');

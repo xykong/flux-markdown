@@ -136,12 +136,20 @@ export class TableOfContents {
 
     private updateActiveHeading(): void {
         if (!this.headings.length) return;
+        const root = document.getElementById('markdown-preview');
+        const hasLayout = (root?.getBoundingClientRect().height || 0) > 0;
+        const visibleHeadings = this.headings.filter(h => {
+            if (!h.isConnected || h.hidden) return false;
+            if (hasLayout && typeof h.getClientRects === 'function' && h.getClientRects().length === 0) return false;
+            return true;
+        });
+        if (!visibleHeadings.length) return;
         const controls = document.getElementById('reading-controls');
-        const scrollMargin = parseFloat(getComputedStyle(this.headings[0]).scrollMarginTop);
+        const scrollMargin = parseFloat(getComputedStyle(visibleHeadings[0]).scrollMarginTop);
         const threshold = (Number.isFinite(scrollMargin) ? scrollMargin
             : Math.max(64, (controls && !controls.hidden ? controls.getBoundingClientRect().bottom : 0) + 8) + 16) + 2;
-        let active = this.headings[0];
-        for (const heading of this.headings) {
+        let active = visibleHeadings[0];
+        for (const heading of visibleHeadings) {
             if (readingRect(heading).top > threshold) break;
             active = heading;
         }

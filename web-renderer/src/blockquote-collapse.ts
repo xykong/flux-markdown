@@ -38,6 +38,30 @@ export function originalDisplayForCollapsedQuote(target: Element): string | unde
     return target instanceof HTMLElement ? collapsedByTarget.get(target)?.prevDisplay : undefined;
 }
 
+/**
+ * Reveals any collapsed `<details>` or renderer-collapsed blockquote ancestors of `target`
+ * without overriding author-hidden elements (`hidden` or author `display:none`).
+ */
+export function revealCollapsedAncestors(target: Element, options: { focus?: boolean } = {}): void {
+    let cur: HTMLElement | null = target instanceof HTMLElement ? target : target.parentElement;
+    while (cur && cur.id !== 'markdown-preview') {
+        if (cur.tagName === 'DETAILS' && !(cur as HTMLDetailsElement).open) {
+            (cur as HTMLDetailsElement).open = true;
+        }
+        if (cur.matches('blockquote, .markdown-alert') && cur.style.display === 'none') {
+            if (!expandCollapsedQuote(cur, options)) {
+                const placeholder = cur.previousElementSibling;
+                if (placeholder?.classList.contains('blockquote-placeholder') && isRendererOwned(placeholder, 'blockquote-placeholder')) {
+                    cur.style.display = '';
+                    cur.removeAttribute('data-flux-collapsed');
+                    placeholder.remove();
+                }
+            }
+        }
+        cur = cur.parentElement;
+    }
+}
+
 export class BlockquoteCollapse {
     private container: HTMLElement;
     private preview: HTMLElement;
@@ -82,6 +106,24 @@ export class BlockquoteCollapse {
 
     isCollapsed(): boolean {
         return this.collapsed;
+    }
+
+    /** Releases all owned quote references and hides the toggle control (used on surface reset / TSV source). */
+    reset(): void {
+        for (const [target, record] of Array.from(this.ownedRecords.entries())) {
+            unmarkRendererOwned(record.placeholder, 'blockquote-placeholder');
+            record.placeholder.remove();
+            collapsedByTarget.delete(target);
+            this.ownedRecords.delete(target);
+        }
+        this.collapsed = false;
+        const labels = readingLabels();
+        this.button.setAttribute('aria-label', labels.collapse);
+        this.button.textContent = labels.collapse;
+        this.button.classList.remove('active');
+        this.button.setAttribute('aria-expanded', 'true');
+        this.container.hidden = true;
+        updateReadingControlsLayout();
     }
 
     public expandQuote(target: HTMLElement, options: { focus?: boolean } = {}): void {

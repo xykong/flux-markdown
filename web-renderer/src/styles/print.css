@@ -65,6 +65,61 @@
     word-break: break-word !important;
   }
 
+  .source-diff-wrap {
+    overflow: visible !important;
+  }
+
+  .source-diff-content {
+    min-width: 0 !important;
+    overflow: visible !important;
+  }
+
+  .source-diff-line {
+    white-space: pre-wrap !important;
+    overflow-wrap: anywhere !important;
+    word-break: break-word !important;
+    overflow: visible !important;
+    height: auto !important;
+  }
+
+  .source-print-wrap {
+    display: table;
+    width: 100%;
+    table-layout: fixed;
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    overflow: visible !important;
+  }
+
+  .source-print-row {
+    display: table-row;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .source-print-num {
+    display: table-cell;
+    width: 44px;
+    padding: 0 8px 0 0;
+    text-align: right;
+    vertical-align: top;
+    color: #59636e;
+    border-right: 1px solid #d1d9e0;
+    user-select: none;
+  }
+
+  .source-print-code {
+    display: table-cell;
+    padding: 0 0 0 10px;
+    vertical-align: top;
+    white-space: pre-wrap !important;
+    word-wrap: break-word !important;
+    overflow-wrap: anywhere !important;
+    word-break: break-word !important;
+    overflow: visible !important;
+  }
+
   pre {
     overflow: visible !important;
     max-width: 100% !important;

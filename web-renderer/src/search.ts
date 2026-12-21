@@ -1,6 +1,6 @@
 import { originalMathSource } from './math-source-store';
 import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
-import { expandCollapsedQuote, isRendererCollapsedQuote } from './blockquote-collapse';
+import { expandCollapsedQuote, isRendererCollapsedQuote, revealCollapsedAncestors } from './blockquote-collapse';
 
 /**
  * Search engine for finding and highlighting text in the rendered markdown content.
@@ -218,7 +218,7 @@ export class SearchEngine {
 
     constructor() {}
 
-    public search(query: string, options: SearchOptions): number {
+    public search(query: string, options: SearchOptions, searchOpts?: { preserveIndex?: number; scroll?: boolean }): number {
         this.clear();
 
         if (!query) {
@@ -238,8 +238,11 @@ export class SearchEngine {
             this.highlightMatches();
 
             if (this.matches.length > 0) {
-                this.currentIndex = 0;
-                this.setActiveMatch(0);
+                const desired = searchOpts?.preserveIndex !== undefined && searchOpts.preserveIndex >= 0
+                    ? Math.min(searchOpts.preserveIndex, this.matches.length - 1)
+                    : 0;
+                this.currentIndex = desired;
+                this.setActiveMatch(desired, searchOpts?.scroll !== false);
             }
 
             return this.matches.length;
@@ -363,14 +366,18 @@ export class SearchEngine {
             };
 
             regex.lastIndex = 0;
+            let segCursor = 0;
             let match: RegExpExecArray | null = regex.exec(runText);
             while (match) {
                 const startOffset = match.index;
                 const endOffset = match.index + match[0].length;
                 if (endOffset > startOffset && (!enforceWholeWord || matchesWholeWordBoundary(runText, startOffset, endOffset, getCache))) {
+                    while (segCursor < runSegments.length && runSegments[segCursor].end <= startOffset) {
+                        segCursor++;
+                    }
                     const spans: Array<{ textNode: Text; startOffset: number; endOffset: number }> = [];
-                    for (const seg of runSegments) {
-                        if (seg.end <= startOffset) continue;
+                    for (let s = segCursor; s < runSegments.length; s++) {
+                        const seg = runSegments[s];
                         if (seg.start >= endOffset) break;
                         const localStart = Math.max(0, startOffset - seg.start);
                         const localEnd = Math.min(seg.end - seg.start, endOffset - seg.start);
@@ -592,27 +599,10 @@ export class SearchEngine {
     }
 
     private revealIfCollapsed(target: Element): void {
-        let cur: HTMLElement | null = target instanceof HTMLElement ? target : target.parentElement;
-        while (cur && cur.id !== 'markdown-preview') {
-            if (cur.tagName === 'DETAILS' && !(cur as HTMLDetailsElement).open) {
-                (cur as HTMLDetailsElement).open = true;
-            }
-            if (cur.matches('blockquote, .markdown-alert') && cur.style.display === 'none') {
-                // Expand without stealing focus away from the Find input.
-                if (!expandCollapsedQuote(cur, { focus: false })) {
-                    const placeholder = cur.previousElementSibling;
-                    if (placeholder?.classList.contains('blockquote-placeholder') && isRendererOwned(placeholder, 'blockquote-placeholder')) {
-                        cur.style.display = '';
-                        cur.removeAttribute('data-flux-collapsed');
-                        placeholder.remove();
-                    }
-                }
-            }
-            cur = cur.parentElement;
-        }
+        revealCollapsedAncestors(target, { focus: false });
     }
 
-    private setActiveMatch(index: number): void {
+    private setActiveMatch(index: number, shouldScroll = true): void {
         if (index < 0 || index >= this.matches.length) return;
 
         for (const el of this.activeTargets) {
@@ -630,7 +620,7 @@ export class SearchEngine {
             this.activeTargets.push(target);
         }
 
-        if (typeof targets[0].scrollIntoView === 'function') {
+        if (shouldScroll && typeof targets[0].scrollIntoView === 'function') {
             targets[0].scrollIntoView({
                 behavior: 'smooth',
                 block: 'center',

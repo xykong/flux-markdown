@@ -108,9 +108,8 @@ pre.hljs.line-numbers code {
 }
 
 pre.hljs.line-numbers .code-line {
-  display: block;
+  display: inline;
   position: relative;
-  min-height: 1.4em;
 }
 
 pre.hljs.line-numbers .code-line::before {

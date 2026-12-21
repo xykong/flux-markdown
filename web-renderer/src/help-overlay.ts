@@ -249,6 +249,15 @@ const STRINGS: Record<Lang, I18n> = {
     },
 };
 
+const GESTURE_KEY_LABELS: Record<Lang, Record<string, string>> = {
+    en: { Click: 'Click', '⬆scroll': '⬆scroll', Pinch: 'Pinch', Hold: 'Hold' },
+    zh: { Click: '点击', '⬆scroll': '⬆滚轮', Pinch: '双指缩放', Hold: '长按' },
+    de: { Click: 'Klick', '⬆scroll': '⬆Scrollen', Pinch: 'Aufziehen', Hold: 'Halten' },
+    fr: { Click: 'Clic', '⬆scroll': '⬆Défiler', Pinch: 'Pincer', Hold: 'Maintenir' },
+    es: { Click: 'Clic', '⬆scroll': '⬆Desplazar', Pinch: 'Pellizcar', Hold: 'Mantener' },
+    ar: { Click: 'نقر', '⬆scroll': '⬆تمرير', Pinch: 'تقريب', Hold: 'اضغط مطولاً' },
+};
+
 interface ShortcutGroup {
     icon: string;
     groupKey: keyof I18n['groups'];
@@ -377,6 +386,7 @@ export class HelpOverlay {
             ? `<span class="help-context-badge help-context-ql">${s.contextBadgeQL}</span>`
             : `<span class="help-context-badge help-context-app">${s.contextBadgeApp}</span>`;
 
+        const gestureLabels = GESTURE_KEY_LABELS[lang] || GESTURE_KEY_LABELS.en;
         const gestureGuide = `<p class="help-gesture-guide">${workflowLabels().gestures}</p>`;
         const groups = SHORTCUT_GROUPS.map(g => {
             const groupStrings = s.groups[g.groupKey];
@@ -396,7 +406,7 @@ export class HelpOverlay {
 
                 return `
                     <li class="${className}">
-                        <span class="help-keys">${item.keys.map(k => `<kbd>${k}</kbd>`).join('')}</span>
+                        <span class="help-keys">${item.keys.map(k => `<kbd>${gestureLabels[k] ?? k}</kbd>`).join('')}</span>
                         <span class="help-label">${label}${badges.join('')}</span>
                     </li>
                 `;

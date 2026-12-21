@@ -12,6 +12,50 @@ let mermaidCurrentTheme: string | null = null;
 let mermaidRenderCounter = 0;
 let graphvizInstance: { dot: (src: string) => string } | null = null;
 
+/**
+ * Applies readable foreground/axis/title/legend defaults for Vega / Vega-Lite in dark mode
+ * while preserving any explicit author-specified colors or backgrounds.
+ */
+function applyVegaThemeConfig(vegaSpec: Record<string, unknown>, isDark: boolean): void {
+    const config = (typeof vegaSpec.config === 'object' && vegaSpec.config !== null
+        ? { ...(vegaSpec.config as Record<string, unknown>) }
+        : {}) as Record<string, unknown>;
+    const authorSpecifiedBackground = vegaSpec.background !== undefined || config.background !== undefined;
+    if (!authorSpecifiedBackground) {
+        config.background = isDark ? '#0d1117' : '#ffffff';
+    }
+    if (isDark && !authorSpecifiedBackground) {
+        const fg = '#e6edf3';
+        const subtle = '#8b949e';
+        const rule = '#30363d';
+        const mergeObj = (key: string, defaults: Record<string, unknown>) => {
+            const existing = config[key];
+            config[key] = typeof existing === 'object' && existing !== null
+                ? { ...defaults, ...(existing as Record<string, unknown>) }
+                : { ...defaults };
+        };
+        mergeObj('axis', { domainColor: rule, gridColor: rule, tickColor: rule, labelColor: fg, titleColor: fg });
+        mergeObj('legend', { labelColor: fg, titleColor: fg });
+        mergeObj('title', { color: fg, subtitleColor: subtle });
+        mergeObj('header', { labelColor: fg, titleColor: fg });
+        mergeObj('text', { fill: fg });
+        const existingStyle = (typeof config.style === 'object' && config.style !== null
+            ? { ...(config.style as Record<string, unknown>) }
+            : {}) as Record<string, unknown>;
+        const mergeStyle = (k: string, d: Record<string, unknown>) => {
+            const cur = existingStyle[k];
+            existingStyle[k] = typeof cur === 'object' && cur !== null ? { ...d, ...(cur as Record<string, unknown>) } : { ...d };
+        };
+        mergeStyle('text', { fill: fg });
+        mergeStyle('guide-label', { fill: fg });
+        mergeStyle('guide-title', { fill: fg });
+        mergeStyle('group-title', { fill: fg });
+        mergeStyle('group-subtitle', { fill: subtle });
+        config.style = existingStyle;
+    }
+    vegaSpec.config = config;
+}
+
 export function copySourceRange(from: Element, to: Element): void {
     for (const attribute of ['data-source-line', 'data-source-line-end']) {
         const value = from.getAttribute(attribute);
@@ -147,8 +191,7 @@ export async function renderVegaDiagrams(
             const rawSpec = JSON.parse(src);
             const vegaSpec = isVegaLite ? vegaLiteModule!.compile(rawSpec).spec : rawSpec;
             const isDark = theme === 'dark';
-            if (!vegaSpec.config) vegaSpec.config = {};
-            vegaSpec.config.background = isDark ? '#0d1117' : '#ffffff';
+            applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark);
             const runtime = vegaModule!.parse(vegaSpec);
             view = new vegaModule!.View(runtime, { renderer: 'svg' });
             const svgStr = await view.toSVG();
@@ -253,8 +296,7 @@ export async function refreshThemeDependentDiagrams(
                 try {
                     const rawSpec = JSON.parse(src);
                     const vegaSpec = isVL && vegaLiteModule ? vegaLiteModule.compile(rawSpec).spec : rawSpec;
-                    if (!vegaSpec.config) vegaSpec.config = {};
-                    vegaSpec.config.background = isDark ? '#0d1117' : '#ffffff';
+                    applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark);
                     const runtime = vegaModule.parse(vegaSpec);
                     view = new vegaModule.View(runtime, { renderer: 'svg' });
                     const svgStr = await view.toSVG();

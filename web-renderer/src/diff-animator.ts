@@ -124,6 +124,25 @@ export function buildCleanStaticSourceHTML(text: string, theme: string): string 
     `</div>`;
 }
 
+/**
+ * Builds a wrapping row-aligned Source View print layout so long lines wrap cleanly across
+ * printed PDF pages without clipping AND each line number stays aligned to its variable-height row.
+ */
+export function buildPrintableSourceHTML(text: string, theme: string, showGutter = true): string {
+  const themeClass = theme === 'dark' ? 'source-view-dark' : 'source-view-light';
+  const normalized = text.replace(/\r\n?/g, '\n');
+  const lines = normalized.split('\n');
+  let rowsHtml = '';
+  for (let i = 0; i < lines.length; i++) {
+    const lineNum = i + 1;
+    const escaped = escapeHtml(lines[i]);
+    const gutterCell = showGutter ? `<span class="source-print-num">${lineNum}</span>` : '';
+    rowsHtml += `<div class="source-print-row" data-source-line="${lineNum}" data-source-line-end="${lineNum}">` +
+      `${gutterCell}<span class="source-print-code">${escaped || '\u00a0'}</span></div>`;
+  }
+  return `<div class="source-print-wrap ${themeClass}">${rowsHtml}</div>`;
+}
+
 export class DiffAnimator {
   buildSourceHTML(diffs: LineDiff[], theme: string): string {
     const themeClass = theme === 'dark' ? 'source-view-dark' : 'source-view-light';

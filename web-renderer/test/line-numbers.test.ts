@@ -1,70 +1,65 @@
-/**
- * @jest-environment node
- */
-import { JSDOM } from 'jsdom';
+import fs from 'fs';
+import path from 'path';
+import '../src/index';
 
-describe('line-numbers CSS attribute injection', () => {
-  it('renders block elements with data-source-line attribute', () => {
-    const dom = new JSDOM(`
-      <html>
-        <body>
-          <div id="markdown-preview">
-            <h1 data-source-line="1" data-source-line-end="2">Title</h1>
-            <p data-source-line="3" data-source-line-end="5">Paragraph</p>
-          </div>
-        </body>
-      </html>
-    `);
-    const h1 = dom.window.document.querySelector('h1');
-    const p = dom.window.document.querySelector('p');
-    expect(h1?.getAttribute('data-source-line')).toBe('1');
-    expect(p?.getAttribute('data-source-line')).toBe('3');
-  });
+describe('Line numbers rendering across Preview and Source View (production renderer)', () => {
+    beforeEach(() => {
+        document.body.innerHTML = `
+            <div id="reading-controls"><div id="reading-toolbar"></div><div id="collapse-btn-container"></div></div>
+            <div id="reading-status"></div>
+            <div id="toc-container"></div>
+            <div id="search-container" style="display:none"></div>
+            <div id="reading-layout"><div id="markdown-preview" class="markdown-body"></div></div>
+        `;
+        document.documentElement.removeAttribute('data-line-numbers');
+    });
 
-  it('data-line-numbers attribute controls gutter visibility', () => {
-    const dom = new JSDOM(`<html data-line-numbers="true"><body></body></html>`);
-    expect(dom.window.document.documentElement.getAttribute('data-line-numbers')).toBe('true');
+    it('renders block elements with accurate data-source-line attributes and toggles data-line-numbers in Preview', async () => {
+        const md = '# Title\n\nParagraph text\n\n```js\nconst a = 1;\nconst b = 2;\n```';
+        await window.renderMarkdown(md, { context: 'app', showLineNumbers: true });
 
-    dom.window.document.documentElement.setAttribute('data-line-numbers', 'false');
-    expect(dom.window.document.documentElement.getAttribute('data-line-numbers')).toBe('false');
-  });
+        expect(document.documentElement.getAttribute('data-line-numbers')).toBe('true');
+        const preview = document.getElementById('markdown-preview')!;
+        expect(preview.querySelector('h1')?.getAttribute('data-source-line')).toBe('1');
+        expect(preview.querySelector('p')?.getAttribute('data-source-line')).toBe('3');
+        const codeLines = preview.querySelectorAll('pre.line-numbers code .code-line');
+        expect(codeLines).toHaveLength(2);
+        expect(codeLines[0].getAttribute('data-line')).toBe('1');
+        expect(codeLines[1].getAttribute('data-line')).toBe('2');
+
+        await window.renderMarkdown(md, { context: 'app', showLineNumbers: false });
+        expect(document.documentElement.getAttribute('data-line-numbers')).toBe('false');
+        expect(preview.querySelectorAll('pre code .code-line')).toHaveLength(0);
+    });
+
+    it('renders real source gutter and line rows in Source View and respects showLineNumbers', () => {
+        window.renderSource('line one\nline two\nline three', 'light', '', {
+            context: 'app',
+            showLineNumbers: true,
+        });
+
+        expect(document.documentElement.getAttribute('data-line-numbers')).toBe('true');
+        const preview = document.getElementById('markdown-preview')!;
+        const gutter = preview.querySelector('.source-diff-gutter');
+        expect(gutter).not.toBeNull();
+        const nums = Array.from(preview.querySelectorAll('.source-diff-line-num')).map(el => el.textContent);
+        expect(nums).toEqual(['1', '2', '3']);
+        const rows = Array.from(preview.querySelectorAll('.source-diff-line'));
+        expect(rows.map(el => el.getAttribute('data-source-line'))).toEqual(['1', '2', '3']);
+        expect(rows.map(el => el.textContent)).toEqual(['line one', 'line two', 'line three']);
+
+        window.renderSource('line one\nline two', 'light', '', {
+            context: 'app',
+            showLineNumbers: false,
+        });
+        expect(document.documentElement.getAttribute('data-line-numbers')).toBe('false');
+    });
+
+    it('keeps .code-line inline in highlight-adaptive.css so numbered code does not add blank lines', () => {
+        const css = fs.readFileSync(path.resolve(__dirname, '../src/styles/highlight-adaptive.css'), 'utf8');
+        const ruleMatch = css.match(/\.code-line\s*\{[^}]*\}/);
+        expect(ruleMatch).not.toBeNull();
+        expect(ruleMatch![0]).toContain('display: inline');
+        expect(ruleMatch![0]).not.toContain('display: block');
+    });
 });
-
-describe('showLineNumbers option', () => {
-  it('sets data-line-numbers=true on html when enabled', () => {
-    const dom = new JSDOM('<!DOCTYPE html><html><head></head><body></body></html>');
-    const doc = dom.window.document;
-
-    function applyLineNumbers(enabled: boolean) {
-      doc.documentElement.setAttribute('data-line-numbers', enabled ? 'true' : 'false');
-    }
-
-    applyLineNumbers(true);
-    expect(doc.documentElement.getAttribute('data-line-numbers')).toBe('true');
-
-    applyLineNumbers(false);
-    expect(doc.documentElement.getAttribute('data-line-numbers')).toBe('false');
-  });
-});
-
-describe('source view gutter visibility', () => {
-  it('source-diff-wrap has gutter element', () => {
-    const dom = new JSDOM(`
-      <div class="source-diff-wrap source-view-light">
-        <div class="source-diff-gutter">
-          <span class="source-diff-line-num">1</span>
-          <span class="source-diff-line-num">2</span>
-        </div>
-        <div class="source-diff-content">
-          <span class="source-diff-line">line one</span>
-          <span class="source-diff-line">line two</span>
-        </div>
-      </div>
-    `);
-    const gutter = dom.window.document.querySelector('.source-diff-gutter');
-    expect(gutter).not.toBeNull();
-    const nums = dom.window.document.querySelectorAll('.source-diff-line-num');
-    expect(nums.length).toBe(2);
-  });
-});
-

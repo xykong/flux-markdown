@@ -132,6 +132,7 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
         } else {
             const failure = document.createElement('span');
             failure.className = 'block-copy-error';
+            markRendererOwned(failure, 'error-node');
             failure.textContent = strings[3];
             if (!oversized) {
                 const retry = document.createElement('button');

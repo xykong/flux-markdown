@@ -4,18 +4,39 @@
  * - structuredClone (Safari 15.4+, required by Vega-Lite and Mermaid pie diagrams at module init)
  * - Array.prototype.at / String.prototype.at / TypedArray.prototype.at (Safari 15.4+, required by Mermaid classDiagram namespaces)
  */
-function fallbackStructuredClone<T>(value: T, seen = new WeakMap<object, unknown>()): T {
+export function fallbackStructuredClone<T>(value: T, seen = new WeakMap<object, unknown>()): T {
     if (value === null || typeof value !== 'object') return value;
     if (seen.has(value as object)) return seen.get(value as object) as T;
 
-    if (value instanceof Date) return new Date(value.getTime()) as unknown as T;
-    if (value instanceof RegExp) return new RegExp(value.source, value.flags) as unknown as T;
-    if (value instanceof ArrayBuffer) return value.slice(0) as unknown as T;
+    if (value instanceof Date) {
+        const cloned = new Date(value.getTime());
+        seen.set(value, cloned);
+        return cloned as unknown as T;
+    }
+    if (value instanceof RegExp) {
+        const cloned = new RegExp(value.source, value.flags);
+        cloned.lastIndex = value.lastIndex;
+        seen.set(value, cloned);
+        return cloned as unknown as T;
+    }
+    if (value instanceof ArrayBuffer) {
+        const cloned = value.slice(0);
+        seen.set(value, cloned);
+        return cloned as unknown as T;
+    }
     if (ArrayBuffer.isView(value)) {
         const view = value as ArrayBufferView;
-        const copyBuffer = new Uint8Array(view.buffer, view.byteOffset, view.byteLength).slice().buffer;
-        const Ctor = value.constructor as new (buf: ArrayBuffer) => T;
-        return new Ctor(copyBuffer);
+        const clonedBuffer = fallbackStructuredClone(view.buffer, seen);
+        let clonedView: ArrayBufferView;
+        if (view instanceof DataView) {
+            clonedView = new DataView(clonedBuffer, view.byteOffset, view.byteLength);
+        } else {
+            const TypedCtor = value.constructor as new (buf: ArrayBufferLike, byteOffset: number, length: number) => ArrayBufferView;
+            const elemBytes = (value as unknown as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT || 1;
+            clonedView = new TypedCtor(clonedBuffer, view.byteOffset, view.byteLength / elemBytes);
+        }
+        seen.set(value as object, clonedView);
+        return clonedView as unknown as T;
     }
     if (value instanceof Map) {
         const result = new Map<unknown, unknown>();
@@ -30,7 +51,8 @@ function fallbackStructuredClone<T>(value: T, seen = new WeakMap<object, unknown
         return result as unknown as T;
     }
     if (Array.isArray(value)) {
-        const result: unknown[] = [];
+        // Preserve sparse array length and holes accurately.
+        const result: unknown[] = new Array(value.length);
         seen.set(value, result);
         for (let i = 0; i < value.length; i++) {
             if (i in value) result[i] = fallbackStructuredClone(value[i], seen);

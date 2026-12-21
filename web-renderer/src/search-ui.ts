@@ -207,7 +207,7 @@ export class SearchUI {
 		}
 	}
 
-	private performSearch(): void {
+	private performSearch(searchOpts?: { preserveIndex?: number; scroll?: boolean }): void {
 		const query = this.searchInput.value;
 
 		this.hideError();
@@ -225,7 +225,7 @@ export class SearchUI {
 			useRegex: this.regexCheckbox.checked,
 		};
 
-		const matchCount = this.searchEngine.search(query, options);
+		const matchCount = this.searchEngine.search(query, options, searchOpts);
 
 		if (matchCount === -1) {
 			this.showError(localizedSearchLabels().invalidRegex);
@@ -298,9 +298,18 @@ export class SearchUI {
 		}
 	}
 
-	public refresh(): void {
+	public refresh(opts?: { scroll?: boolean; preserveIndex?: number }): void {
 		this.refreshLabels();
-		if (this.isVisible) this.performSearch();
+		if (this.isVisible) {
+			const fallbackPrev = this.searchEngine.getCurrentIndex() - 1;
+			const preserve = opts?.preserveIndex !== undefined
+				? opts.preserveIndex
+				: (fallbackPrev >= 0 ? fallbackPrev : undefined);
+			this.performSearch({
+				preserveIndex: preserve,
+				scroll: opts?.scroll ?? false,
+			});
+		}
 	}
 
 	public show(): void {
@@ -332,5 +341,9 @@ export class SearchUI {
 
 	public isSearchVisible(): boolean {
 		return this.isVisible;
+	}
+
+	public isMounted(): boolean {
+		return this.container.isConnected && this.container === document.getElementById('search-container');
 	}
 }

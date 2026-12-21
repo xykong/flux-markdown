@@ -49,6 +49,13 @@ img.image-load-failed::after {
   }
 }
 
+/* Highlight inline SVGs that contain a failed embedded <image> */
+svg.svg-image-load-failed {
+  outline: 2px dashed #ffc107;
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
 /* Center only image-only SVG paragraphs; inline icons keep their text flow. */
 img.svg-standalone {
   display: block;

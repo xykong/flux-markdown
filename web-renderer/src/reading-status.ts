@@ -1,4 +1,30 @@
 import { updateReadingControlsLayout } from './reading-controls';
+import { isRendererOwned } from './renderer-owned';
+
+const HEADING_EXCLUDED_SELECTOR = '.block-copy-tools, .error-feedback-controls, .selection-copy-tools, .diagram-tools, .mermaid-tools, mjx-assistive-mml, style, script';
+
+function cleanHeadingText(heading: HTMLElement): string {
+    const parts: string[] = [];
+    const walker = document.createTreeWalker(heading, NodeFilter.SHOW_TEXT, {
+        acceptNode: node => {
+            const parent = node.parentElement;
+            if (!parent) return NodeFilter.FILTER_REJECT;
+            if (parent.closest(HEADING_EXCLUDED_SELECTOR)) return NodeFilter.FILTER_REJECT;
+            if (parent.closest('[aria-hidden="true"]') && !parent.closest('mjx-container')) return NodeFilter.FILTER_REJECT;
+            let cur: Element | null = parent;
+            while (cur && cur !== heading) {
+                if (isRendererOwned(cur, 'ui-control')) return NodeFilter.FILTER_REJECT;
+                cur = cur.parentElement;
+            }
+            return NodeFilter.FILTER_ACCEPT;
+        },
+    });
+    let node: Node | null;
+    while ((node = walker.nextNode())) {
+        if (node.textContent) parts.push(node.textContent);
+    }
+    return parts.join('').replace(/\s+/g, ' ').trim();
+}
 
 export function headingPath(headings: HTMLElement[], active: HTMLElement): string[] {
     const stack: HTMLElement[] = [];
@@ -7,7 +33,7 @@ export function headingPath(headings: HTMLElement[], active: HTMLElement): strin
         stack.push(heading);
         if (heading === active) break;
     }
-    return stack.map(heading => heading.textContent?.trim() || '');
+    return stack.map(heading => cleanHeadingText(heading));
 }
 export function scrollProgress(y: number, height: number, viewport: number): number | null {
     return height <= viewport + 1 ? null : Math.round(Math.max(0, Math.min(1, y / (height - viewport))) * 100);

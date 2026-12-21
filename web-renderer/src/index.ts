@@ -59,8 +59,9 @@ import {
     beginPendingFeedbackGeneration,
     commitFeedbackGeneration,
     feedbackGeneration,
+    pendingFeedbackGeneration,
 } from './error-feedback';
-import { waitForExportReady, prepareExport } from './export-readiness';
+import { ExportTimeoutError, waitForExportReady, prepareExport, trackSVGImageLoad, verifyCompletedZeroWidthImage } from './export-readiness';
 import { sanitizeDocumentFragment } from './safe-html';
 import { renderTSVTable } from './tsv';
 import { installMathSyntax } from './math-syntax';
@@ -118,9 +119,9 @@ import {
 import { SearchEngine } from './search';
 import { SearchUI } from './search-ui';
 import { HelpOverlay } from './help-overlay';
-import { BlockquoteCollapse } from './blockquote-collapse';
+import { BlockquoteCollapse, revealCollapsedAncestors } from './blockquote-collapse';
 import { detectRtlContent } from './rtl';
-import { DiffAnimator, buildCleanStaticSourceHTML, clearOwnedDiffMarks } from './diff-animator';
+import { DiffAnimator, buildPrintableSourceHTML, clearOwnedDiffMarks } from './diff-animator';
 import { computeLineDiff } from './diff-engine';
 import { currentRendererLanguage, rendererLabels } from './renderer-strings';
 import { hljs, resolveLanguage, applyCodeTheme, addLineNumbersToCodeBlocks } from './code-highlight';
@@ -128,6 +129,7 @@ import { escapeHtml, extractFrontMatter, renderFrontMatterHtml } from './frontma
 import { findElementByAnchor } from './anchor-navigation';
 import { installLinkStatusBar } from './link-status-bar';
 import {
+    buildTSVSourceFragment,
     exportDocumentHTML,
     exportDocumentHTMLPackage,
     getActiveSourceSnapshot,
@@ -164,26 +166,30 @@ window.addEventListener('beforeprint', () => {
     const root = document.getElementById('markdown-preview');
     if (!root) return;
 
-    // Temporarily strip renderer-owned search highlights during print and re-apply on afterprint.
+    // Temporarily strip renderer-owned search highlights during print and re-apply on afterprint
+    // without resetting the active match index or scrolling away.
     if (searchUI?.isSearchVisible()) {
+        const savedZeroBasedIndex = (searchEngine?.getCurrentIndex() ?? 0) - 1;
         searchEngine?.clear();
         restoreSearchPrint = () => {
-            searchUI?.refresh();
+            searchUI?.refresh({
+                scroll: false,
+                preserveIndex: savedZeroBasedIndex >= 0 ? savedZeroBasedIndex : undefined,
+            });
         };
     }
 
-    // Print a clean Source View snapshot (zero `.diff-char-removed`, deleted rows, or badges)
+    // Print a clean, wrapping Source View snapshot (preserving TSV notices and avoiding line clipping)
     // and restore the live interactive diff tree on afterprint.
     const sourceSnap = getActiveSourceSnapshot();
     if (root.classList.contains('source-mode') && sourceSnap) {
         const savedFragment = document.createDocumentFragment();
+        const tsvFragment = sourceSnap.format === 'tsv' ? buildTSVSourceFragment(root, sourceSnap) : null;
         while (root.firstChild) savedFragment.appendChild(root.firstChild);
-        if (sourceSnap.format === 'tsv') {
-            const pre = document.createElement('pre');
-            pre.textContent = sourceSnap.text;
-            root.appendChild(pre);
+        if (tsvFragment) {
+            root.appendChild(tsvFragment);
         } else {
-            root.innerHTML = buildCleanStaticSourceHTML(sourceSnap.text, sourceSnap.theme);
+            root.innerHTML = buildPrintableSourceHTML(sourceSnap.text, sourceSnap.theme, lastShowLineNumbers);
         }
         restoreSourcePrint = () => {
             root.replaceChildren(savedFragment);
@@ -345,7 +351,9 @@ function getSourceParser(): MarkdownIt {
 
 let renderGeneration = 0;
 let completedRenderGeneration = -1;
+let feedbackEpoch = 0;
 let themeRevision = 0;
+let activeTheme: 'dark' | 'default' = 'default';
 let currentThemeRefresh: Promise<void> = Promise.resolve();
 let renderStatus: RenderLifecycleStatus = 'idle';
 let renderMode: 'preview' | 'source' = 'preview';
@@ -390,8 +398,14 @@ function computeImageSignature(options: RenderOptions): string {
 function rootHasSchemeImages(root: HTMLElement): boolean {
     const imgs = root.querySelectorAll('img[src], img[srcset], source[srcset], svg image');
     for (const el of Array.from(imgs)) {
-        const src = el.getAttribute('src') || el.getAttribute('srcset') || el.getAttribute('href') || el.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || '';
-        if (/local-md:/i.test(src)) return true;
+        const src = el.getAttribute('src') || '';
+        if (/^local-md:/i.test(src)) return true;
+        const srcset = el.getAttribute('srcset') || '';
+        if (srcset && parseSrcset(srcset).some(c => /^local-md:/i.test(c.url))) return true;
+        const href = el.getAttribute('href') || '';
+        if (/^local-md:/i.test(href)) return true;
+        const xlinkHref = el.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || '';
+        if (/^local-md:/i.test(xlinkHref)) return true;
     }
     return false;
 }
@@ -488,7 +502,7 @@ window.waitForExportReady = async (timeoutMs = 15000) => {
     try {
         await Promise.race([
             Promise.all([currentRender, currentThemeRefresh]),
-            new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Export rendering timed out')), timeoutMs); }),
+            new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new ExportTimeoutError('Export rendering timed out')), timeoutMs); }),
         ]);
         checkCurrent();
         if (renderStatus === 'failed') {
@@ -550,8 +564,10 @@ window.resetDocumentSurface = () => {
         outputDiv.innerHTML = '';
         outputDiv.classList.remove('source-mode');
     }
+    blockquoteCollapse?.reset();
     renderStatus = 'invalidated';
     ++renderGeneration;
+    ++feedbackEpoch;
     ++themeRevision;
 };
 
@@ -726,8 +742,17 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
 
         // Catch fast-failing loads (including srcset-only and <picture> images) that errored
         // before listeners attached and did not trigger a fresh fetch via attribute rewrite.
+        // Verify via decode() when available so a valid 1x1 PNG at 2x srcset is not misclassified.
         if (!attributeChanged && (originalSrc || originalSrcset || picture) && img.complete && img.naturalWidth === 0) {
-            markFailed();
+            if (typeof img.decode === 'function') {
+                void verifyCompletedZeroWidthImage(img).then(ok => {
+                    if (!ok && img.isConnected && img.complete && img.naturalWidth === 0) {
+                        markFailed();
+                    }
+                });
+            } else {
+                markFailed();
+            }
         }
     });
 
@@ -740,18 +765,70 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
         if (!rawHref) return;
         if (relativeImageSource(rawHref)) svgImg.setAttribute('data-original-image-source', rawHref);
         const resolved = resolveImageSource(rawHref, options);
-        if (resolved !== rawHref) {
-            if (hasHref) svgImg.setAttribute('href', resolved);
-            else svgImg.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', resolved);
+
+        const canRecoverFolder = options.canChooseImageFolder === true && relativeImageSource(rawHref);
+        if (canRecoverFolder) {
+            svgImg.setAttribute('data-choose-image-folder', 'true');
+        } else {
+            svgImg.removeAttribute('data-choose-image-folder');
         }
+
+        const findOuterSVG = (): SVGSVGElement | null => {
+            let outer = svgImg.closest('svg');
+            while (outer?.parentElement?.closest('svg')) {
+                outer = outer.parentElement.closest('svg');
+            }
+            return outer;
+        };
+        const syncOuterSVGError = () => {
+            const outer = findOuterSVG();
+            if (!outer) return;
+            const failedImgs = outer.querySelectorAll('image.image-load-failed');
+            if (failedImgs.length > 0) {
+                outer.classList.add('svg-image-load-failed');
+                if (outer.querySelector('image.image-load-failed[data-choose-image-folder="true"]')) {
+                    outer.setAttribute('data-choose-image-folder', 'true');
+                } else {
+                    outer.removeAttribute('data-choose-image-folder');
+                }
+                markRendererOwned(outer, 'error-node');
+            } else {
+                outer.classList.remove('svg-image-load-failed');
+                outer.removeAttribute('data-choose-image-folder');
+                unmarkRendererOwned(outer, 'error-node');
+            }
+        };
+
+        const needsAsyncWait = /^(?:local-md|https?|blob):/i.test(resolved);
+        const tracker = needsAsyncWait ? trackSVGImageLoad(svgImg) : null;
+
         svgImg.addEventListener('error', () => {
             svgImg.classList.add('image-load-failed');
             markRendererOwned(svgImg, 'error-node');
+            syncOuterSVGError();
+            tracker?.markFailed();
         });
         svgImg.addEventListener('load', () => {
             svgImg.classList.remove('image-load-failed');
             unmarkRendererOwned(svgImg, 'error-node');
+            syncOuterSVGError();
+            tracker?.markLoaded();
         });
+
+        // Attach listeners and tracking BEFORE mutating href so fast/cached loads are observed.
+        if (resolved !== rawHref) {
+            if (hasHref) svgImg.setAttribute('href', resolved);
+            else svgImg.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', resolved);
+        } else if (needsAsyncWait) {
+            // Clear and re-assign unchanged scheme/HTTP href so WebKit dispatches load/error after listener attachment.
+            if (hasHref) {
+                svgImg.removeAttribute('href');
+                svgImg.setAttribute('href', resolved);
+            } else {
+                svgImg.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+                svgImg.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', resolved);
+            }
+        }
     });
 }
 
@@ -893,14 +970,15 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
     const followingAtStart = followCapable && followFile?.status().active === true;
     const preservedReading = followingAtStart ? undefined : beginReadingRender(options.documentId);
     const callId = ++renderGeneration;
+    const startFeedbackEpoch = feedbackEpoch;
     ++themeRevision;
     renderStatus = 'pending';
     setActiveSourceSnapshot(null);
-    const isCurrent = () => callId === renderGeneration;
+    const isCurrent = () => callId === renderGeneration && startFeedbackEpoch === feedbackEpoch;
 
     // Hold new feedback generation pending until the new DOM commits so old errors cannot
     // be attributed to the next document during async MathJax/module imports.
-    const targetFeedbackGen = options.documentGeneration ?? feedbackGeneration();
+    const targetFeedbackGen = options.documentGeneration || pendingFeedbackGeneration() || feedbackGeneration();
     if (options.documentGeneration && options.documentGeneration !== feedbackGeneration()) {
         beginPendingFeedbackGeneration(options.documentGeneration);
     }
@@ -954,6 +1032,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         currentTheme = 'default';
     }
     const mermaidTheme: 'dark' | 'default' = currentTheme === 'dark' ? 'dark' : 'default';
+    activeTheme = mermaidTheme;
     document.documentElement.setAttribute('data-theme', currentTheme);
 
     let commitInFlight = false;
@@ -1320,7 +1399,24 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             if (!isCurrent()) return;
         }
 
-        searchUI?.refresh();
+        // Reconcile mounted diagrams if `updateTheme()` arrived while async MathJax/Mermaid/Vega were still rendering.
+        let renderedDiagramTheme: 'dark' | 'default' = mermaidTheme;
+        while (isCurrent() && activeTheme !== renderedDiagramTheme) {
+            const targetTheme = activeTheme;
+            const reconcileThemeRev = themeRevision;
+            await refreshThemeDependentDiagrams(
+                outputDiv,
+                targetTheme,
+                () => isCurrent() && reconcileThemeRev === themeRevision,
+                logToSwift
+            );
+            if (!isCurrent()) return;
+            if (reconcileThemeRev === themeRevision) {
+                renderedDiagramTheme = targetTheme;
+            }
+        }
+
+        searchUI?.refresh({ scroll: false });
         readingStatus?.render(text, options.filename, options.prevContent);
         followFile?.restoreAnchor();
         followFile?.endCommit();
@@ -1366,7 +1462,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
     const preservedReading = beginReadingRender(options.documentId);
     disposeMathLayout?.(); disposeMathLayout = undefined;
     clearMathStyles();
-    const targetFeedbackGen = options.documentGeneration ?? feedbackGeneration();
+    const targetFeedbackGen = options.documentGeneration || pendingFeedbackGeneration() || feedbackGeneration();
     if (options.documentGeneration && options.documentGeneration !== feedbackGeneration()) {
         beginPendingFeedbackGeneration(options.documentGeneration);
     }
@@ -1386,6 +1482,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
     document.documentElement.setAttribute('data-line-numbers', showLineNumbers ? 'true' : 'false');
 
     const normalizedTheme = (theme === 'light') ? 'default' : theme;
+    activeTheme = normalizedTheme === 'dark' ? 'dark' : 'default';
     document.documentElement.setAttribute('data-theme', normalizedTheme);
     const outputDiv = document.getElementById('markdown-preview');
     const loadingDiv = document.getElementById('loading-status');
@@ -1422,8 +1519,9 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         pre.textContent = text;
         outputDiv.appendChild(pre);
         commitFeedbackGeneration(targetFeedbackGen || undefined);
+        blockquoteCollapse?.reset();
         toc?.render([]);
-        searchUI?.refresh();
+        searchUI?.refresh({ scroll: false });
         readingStatus?.render(text, options.filename);
         finishReadingRender(options.readingState, preservedReading);
         completedRenderGeneration = callId;
@@ -1440,7 +1538,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         outputDiv.innerHTML = diffAnimator.buildSourceHTML(diffs, theme);
         diffAnimator.attachSourceMarkListeners(outputDiv);
         commitFeedbackGeneration(targetFeedbackGen || undefined);
-        blockquoteCollapse?.setInitialState(false);
+        blockquoteCollapse?.reset();
         updateReadingControlsLayout();
         const prefix = extractFrontMatter(text);
         const sourceTokens = getSourceParser().parse(prefix.body, {});
@@ -1451,7 +1549,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             const row = outputDiv.querySelector<HTMLElement>(`[data-source-line="${token.map[0] + offset + 1}"]`);
             if (row && id) row.id = id;
         }
-        searchUI?.refresh();
+        searchUI?.refresh({ scroll: false });
         disposeSelectionCopy = installSelectionCopy(outputDiv, feedbackGeneration(), options);
         finishReadingRender(options.readingState, preservedReading);
         completedRenderGeneration = callId;
@@ -1482,18 +1580,29 @@ window.updateTheme = function (theme: string) {
     } else if (theme === 'light') {
         normalizedTheme = 'default';
     }
+    activeTheme = normalizedTheme === 'dark' ? 'dark' : 'default';
     document.documentElement.setAttribute('data-theme', normalizedTheme);
     const myThemeRev = ++themeRevision;
     const outputDiv = document.getElementById('markdown-preview');
     if (outputDiv) {
         const gen = renderGeneration;
         const isCurrent = () => gen === renderGeneration && myThemeRev === themeRevision;
-        currentThemeRefresh = refreshThemeDependentDiagrams(outputDiv, normalizedTheme, isCurrent, logToSwift)
-            .then(() => {
+        if (renderStatus === 'pending') {
+            // Let the active render's reconciliation loop refresh newly mounted diagrams in order
+            // rather than racing a concurrent Mermaid/Vega pass against partial DOM output.
+            currentThemeRefresh = currentRender.then(() => {
                 if (isCurrent() && searchUI?.isSearchVisible()) {
-                    searchUI.refresh();
+                    searchUI.refresh({ scroll: false });
                 }
             });
+        } else {
+            currentThemeRefresh = refreshThemeDependentDiagrams(outputDiv, normalizedTheme, isCurrent, logToSwift)
+                .then(() => {
+                    if (isCurrent() && searchUI?.isSearchVisible()) {
+                        searchUI.refresh({ scroll: false });
+                    }
+                });
+        }
     } else {
         currentThemeRefresh = Promise.resolve();
     }
@@ -1617,14 +1726,22 @@ window.adjustFontSize = function (delta: number) {
 };
 
 window.showSearch = function () {
-    if (!searchEngine || !searchUI) {
+    // Do not move focus behind an open modal dialog (Help or Diagram Focus).
+    if (helpOverlay?.isOpen() || isDiagramFocusOpen()) return;
+    if (!searchEngine || !searchUI || !searchUI.isMounted()) {
         searchEngine = new SearchEngine();
         searchUI = new SearchUI('search-container', searchEngine);
     }
     searchUI.show();
 };
 window.hideSearch = function () { if (searchUI) searchUI.hide(); };
-window.toggleSearch = function () { if (searchUI) searchUI.toggle(); };
+window.toggleSearch = function () {
+    if (searchUI?.isSearchVisible()) {
+        searchUI.hide();
+        return;
+    }
+    window.showSearch();
+};
 
 window.showHelp = function () {
     if (!helpOverlay) {
@@ -1652,6 +1769,11 @@ window.navigateDocumentPosition = function (position: DocumentPosition): boolean
     const target = position.line !== undefined ? findSourceLineTarget(root, position.line)
         : position.anchor ? findElementByAnchor(position.anchor) : null;
     if (!target || !root.contains(target)) return false;
+    revealCollapsedAncestors(target, { focus: false });
+    const hasLayout = root.getBoundingClientRect().height > 0;
+    if (hasLayout && typeof target.getClientRects === 'function' && target.getClientRects().length === 0) {
+        return false;
+    }
     target.scrollIntoView({ behavior: 'auto', block: 'start' });
     return true;
 };
@@ -1673,7 +1795,9 @@ Object.assign(window, {
     updateReadingNavigation: updateNavigation,
     blockCopyResult,
     setFeedbackGeneration: (value: string) => {
-        if (value !== feedbackGeneration()) {
+        const effectiveCurrent = pendingFeedbackGeneration() ?? feedbackGeneration();
+        if (value !== effectiveCurrent) {
+            ++feedbackEpoch;
             disposeBlockCopy();
             pruneDiagramActions();
             beginPendingFeedbackGeneration(value);
