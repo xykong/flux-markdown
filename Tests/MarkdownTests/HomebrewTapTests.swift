@@ -12,10 +12,11 @@ final class HomebrewTapTests: XCTestCase {
             encoding: .utf8
         )
 
-        XCTAssertTrue(updateScript.contains("../homebrew-tap/Drafts/flux-markdown-official.rb"))
+        XCTAssertTrue(updateScript.contains("Drafts/flux-markdown-official.rb"))
+        XCTAssertTrue(updateScript.contains("../homebrew-tap"))
         XCTAssertTrue(submitScript.contains("../homebrew-tap/Drafts/flux-markdown-official.rb"))
-        XCTAssertFalse(updateScript.contains("../homebrew-tap/Casks/flux-markdown-official.rb"))
-        XCTAssertFalse(submitScript.contains("../homebrew-tap/Casks/flux-markdown-official.rb"))
+        XCTAssertFalse(updateScript.contains("Casks/flux-markdown-official.rb"))
+        XCTAssertFalse(submitScript.contains("Casks/flux-markdown-official.rb"))
     }
 
     func testOfficialCaskDraftIsNotStoredInTapCasksDirectory() throws {

@@ -25,15 +25,21 @@ final class ResourceLoadingTests: XCTestCase {
         let foundDist = try XCTUnwrap(ResourceLoader.findIndexHtml(in: distBundle))
         XCTAssertEqual(foundDist.standardizedFileURL, distIndex.standardizedFileURL)
 
-        // 3. WebRenderer/index.html takes precedence over dist/index.html
-        let wrDir = distBundleURL.appendingPathComponent("WebRenderer", isDirectory: true)
-        try FileManager.default.createDirectory(at: wrDir, withIntermediateDirectories: true)
-        let wrIndex = wrDir.appendingPathComponent("index.html")
+        // 3. WebRenderer/index.html takes precedence over dist/index.html (use distinct bundle URL to avoid CFBundle cache)
+        let precedenceBundleURL = tempRoot.appendingPathComponent("Precedence.bundle", isDirectory: true)
+        let precDistDir = precedenceBundleURL.appendingPathComponent("dist", isDirectory: true)
+        let precWRDir = precedenceBundleURL.appendingPathComponent("WebRenderer", isDirectory: true)
+        try FileManager.default.createDirectory(at: precDistDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: precWRDir, withIntermediateDirectories: true)
+        try "<!doctype html><script type=\"module\" src=\"./assets/dist.js\"></script>".write(
+            to: precDistDir.appendingPathComponent("index.html"), atomically: true, encoding: .utf8
+        )
+        let wrIndex = precWRDir.appendingPathComponent("index.html")
         try "<!doctype html><script type=\"module\" src=\"./assets/entry.js\"></script>".write(
             to: wrIndex, atomically: true, encoding: .utf8
         )
-        let refreshedBundle = try XCTUnwrap(Bundle(url: distBundleURL))
-        let foundWR = try XCTUnwrap(ResourceLoader.findIndexHtml(in: refreshedBundle))
+        let precedenceBundle = try XCTUnwrap(Bundle(url: precedenceBundleURL))
+        let foundWR = try XCTUnwrap(ResourceLoader.findIndexHtml(in: precedenceBundle))
         XCTAssertEqual(foundWR.standardizedFileURL, wrIndex.standardizedFileURL)
     }
 
