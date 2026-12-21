@@ -15,6 +15,7 @@ on:
 permissions:
   contents: read
   actions: read
+  pull-requests: read
 
 jobs:
   notify:
@@ -35,13 +36,12 @@ jobs:
           FEISHU_MENTION_OPEN_ID: ${{ vars.FEISHU_MENTION_OPEN_ID }}
         with:
           script: |
-            const { buildMessage, sendMessage } = require(`${process.env.GITHUB_WORKSPACE}/scripts/feishu-notify.cjs`);
+            const { buildMessage, sendMessage, resolveTrustedReviewEvent } = require(`${process.env.GITHUB_WORKSPACE}/scripts/feishu-notify.cjs`);
+            const expectedRepo = `${context.repo.owner}/${context.repo.repo}`;
             let eventName = context.eventName;
             let payload = context.payload;
             if (eventName === 'workflow_run') {
               const run = payload.workflow_run;
-              if (run.repository.full_name !== `${context.repo.owner}/${context.repo.repo}`) throw new Error('Unexpected review repository');
-              if (!['pull_request_review', 'pull_request_review_comment'].includes(run.event)) throw new Error('Unexpected review event');
               const { data } = await github.rest.actions.listWorkflowRunArtifacts({ ...context.repo, run_id: run.id });
               const artifact = data.artifacts.find(a => a.name === 'feishu-review-event' && !a.expired);
               if (!artifact || artifact.size_in_bytes > 65536) throw new Error('Missing or oversized review event');
@@ -49,16 +49,17 @@ jobs:
               const fs = require('node:fs');
               const path = require('node:path');
               const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'feishu-event-'));
+              let rawEvent;
               try {
                 const file = path.join(dir, 'event.zip');
                 fs.writeFileSync(file, Buffer.from(archive.data));
                 // Read just this JSON entry; never extract or execute artifact contents.
                 const raw = require('node:child_process').execFileSync('unzip', ['-p', file, 'event.json'], { maxBuffer: 65536, timeout: 10000 });
-                const event = JSON.parse(raw.toString('utf8'));
-                if (event.eventName !== run.event || event.payload?.repository?.full_name !== `${context.repo.owner}/${context.repo.repo}`) throw new Error('Invalid review event data');
-                eventName = event.eventName;
-                payload = event.payload;
+                rawEvent = JSON.parse(raw.toString('utf8'));
               } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+              const resolved = await resolveTrustedReviewEvent({ run, event: rawEvent, expectedRepo, github });
+              eventName = resolved.eventName;
+              payload = resolved.payload;
             }
             const result = await sendMessage(buildMessage(eventName, payload, process.env.FEISHU_MENTION_OPEN_ID), {
               url: process.env.FEISHU_WEBHOOK_URL, secret: process.env.FEISHU_WEBHOOK_SECRET

@@ -107,9 +107,11 @@ jobs:
 
       - name: Run standalone macOS packaging, signing and integration tests
         run: |
+          python3 scripts/tests/appcast-generation.test.py
           python3 scripts/tests/macports-export.test.py
           python3 scripts/tests/quicklook-session.test.py
           python3 scripts/tests/update-diagnostics.test.py
+          python3 scripts/tests/round2-scripts-hardening.test.py
           python3 Tests/scripts/test-vendor-installer.py
           bash scripts/test-install-signing.sh
           bash scripts/test-feedback-follow-up.sh

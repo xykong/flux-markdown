@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Verify Sparkle Ed25519 signatures using a preflighted OpenSSL 3 or macOS CryptoKit backend.
+
+Exit codes:
+  0  Signature cryptographically verified.
+  1  Signature or key is invalid / does not match payload.
+  2  No supported Ed25519 verifier backend available or I/O / usage error.
+"""
+import argparse
+import base64
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+# RFC 8032 §7.1 Test Vector 1 (empty message) for backend preflight validation.
+RFC8032_PUB = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+RFC8032_SIG = bytes.fromhex(
+    "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+    "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+)
+ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+
+CRYPTOKIT_SWIFT = r"""
+import CryptoKit
+import Foundation
+
+let args = CommandLine.arguments
+guard args.count == 4 else {
+    fputs("Usage: swift verify <payload-path> <sig-b64> <pub-b64>\n", stderr)
+    exit(2)
+}
+let payloadURL = URL(fileURLWithPath: args[1])
+guard let sigData = Data(base64Encoded: args[2]), sigData.count == 64,
+      let pubData = Data(base64Encoded: args[3]), pubData.count == 32 else {
+    fputs("Invalid base64 signature or public key\n", stderr)
+    exit(1)
+}
+let payloadData: Data
+do {
+    payloadData = try Data(contentsOf: payloadURL, options: .mappedIfSafe)
+} catch {
+    fputs("Failed to read payload: \(error)\n", stderr)
+    exit(2)
+}
+do {
+    let publicKey = try Curve25519.Signing.PublicKey(rawRepresentation: pubData)
+    exit(publicKey.isValidSignature(sigData, for: payloadData) ? 0 : 1)
+} catch {
+    fputs("Invalid Ed25519 public key: \(error)\n", stderr)
+    exit(1)
+}
+"""
+
+
+def _ed25519_pem(pub: bytes) -> str:
+    spki = ED25519_SPKI_PREFIX + pub
+    return (
+        "-----BEGIN PUBLIC KEY-----\n"
+        + base64.b64encode(spki).decode("ascii")
+        + "\n-----END PUBLIC KEY-----\n"
+    )
+
+
+def _run_openssl_verify(openssl_bin: str, payload_path: Path, sig: bytes, pub: bytes) -> tuple[int, str]:
+    with tempfile.TemporaryDirectory(prefix="flux-ed25519-") as tmp:
+        pub_file = Path(tmp) / "pub.pem"
+        sig_file = Path(tmp) / "sig.bin"
+        pub_file.write_text(_ed25519_pem(pub), encoding="ascii")
+        sig_file.write_bytes(sig)
+        res = subprocess.run(
+            [
+                openssl_bin,
+                "pkeyutl",
+                "-verify",
+                "-pubin",
+                "-inkey",
+                str(pub_file),
+                "-rawin",
+                "-in",
+                str(payload_path),
+                "-sigfile",
+                str(sig_file),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        return res.returncode, (res.stdout + "\n" + res.stderr).strip()
+
+
+def _preflight_openssl(openssl_bin: str) -> bool:
+    if not openssl_bin or not Path(openssl_bin).is_file() or not os.access(openssl_bin, os.X_OK):
+        return False
+    try:
+        ver = subprocess.run([openssl_bin, "version"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    # LibreSSL does not support pkeyutl -rawin for Ed25519; confirm OpenSSL + real vector check.
+    if "LibreSSL" in ver.stdout or ver.returncode != 0:
+        return False
+    with tempfile.TemporaryDirectory(prefix="flux-ed25519-preflight-") as tmp:
+        empty_payload = Path(tmp) / "empty.bin"
+        empty_payload.write_bytes(b"")
+        rc, _ = _run_openssl_verify(openssl_bin, empty_payload, RFC8032_SIG, RFC8032_PUB)
+        if rc != 0:
+            return False
+        # Negative control: mutated signature must fail.
+        bad_sig = bytes([RFC8032_SIG[0] ^ 0xFF]) + RFC8032_SIG[1:]
+        bad_rc, _ = _run_openssl_verify(openssl_bin, empty_payload, bad_sig, RFC8032_PUB)
+        return bad_rc != 0
+
+
+def _find_openssl_candidates(explicit: str | None) -> list[str]:
+    if explicit:
+        return [explicit]
+    candidates = []
+    for path in (
+        os.environ.get("FLUX_OPENSSL_BIN"),
+        "/opt/homebrew/opt/openssl@3/bin/openssl",
+        "/usr/local/opt/openssl@3/bin/openssl",
+        shutil.which("openssl"),
+        "/usr/bin/openssl",
+    ):
+        if path and path not in candidates:
+            candidates.append(path)
+    return candidates
+
+
+def _verify_with_cryptokit(payload_path: Path, sig_b64: str, pub_b64: str) -> int:
+    swift_bin = shutil.which("swift") or "/usr/bin/swift"
+    if not Path(swift_bin).is_file() or not os.access(swift_bin, os.X_OK):
+        return 2
+    with tempfile.TemporaryDirectory(prefix="flux-cryptokit-") as tmp:
+        script_file = Path(tmp) / "verify.swift"
+        script_file.write_text(CRYPTOKIT_SWIFT, encoding="utf-8")
+        res = subprocess.run(
+            [swift_bin, str(script_file), str(payload_path), sig_b64, pub_b64],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            return 0
+        if res.returncode == 1:
+            return 1
+        sys.stderr.write(f"CryptoKit verifier error: {res.stderr.strip()}\n")
+        return 2
+
+
+def verify(payload_path: Path, sig_b64: str, pub_b64: str, backend: str = "auto", openssl_bin: str | None = None) -> int:
+    if not payload_path.is_file():
+        sys.stderr.write(f"Payload file not found: {payload_path}\n")
+        return 2
+    try:
+        sig = base64.b64decode(sig_b64, validate=True)
+        pub = base64.b64decode(pub_b64, validate=True)
+    except Exception as exc:
+        sys.stderr.write(f"Invalid base64 in Sparkle signature or SUPublicEDKey: {exc}\n")
+        return 1
+    if len(pub) != 32 or len(sig) != 64:
+        sys.stderr.write(f"Unexpected Ed25519 key/signature length (pub={len(pub)}, sig={len(sig)})\n")
+        return 1
+
+    if backend in ("auto", "openssl"):
+        for candidate in _find_openssl_candidates(openssl_bin):
+            if _preflight_openssl(candidate):
+                rc, detail = _run_openssl_verify(candidate, payload_path, sig, pub)
+                if rc == 0:
+                    return 0
+                if "unknown option" in detail.lower() or "unsupported" in detail.lower():
+                    sys.stderr.write(f"OpenSSL backend error ({candidate}): {detail}\n")
+                    return 2
+                return 1
+        if backend == "openssl":
+            sys.stderr.write("No OpenSSL binary supporting Ed25519 pkeyutl -rawin was found.\n")
+            return 2
+
+    if backend in ("auto", "cryptokit") and sys.platform == "darwin":
+        return _verify_with_cryptokit(payload_path, sig_b64, pub_b64)
+
+    sys.stderr.write("No supported Ed25519 verification backend (OpenSSL 3 or macOS CryptoKit) is available.\n")
+    return 2
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Verify an Ed25519 signature over a file.")
+    parser.add_argument("payload", type=Path)
+    parser.add_argument("signature_b64")
+    parser.add_argument("public_key_b64")
+    parser.add_argument("--backend", choices=("auto", "openssl", "cryptokit"), default="auto")
+    parser.add_argument("--openssl", dest="openssl_bin", default=None)
+    args = parser.parse_args(argv)
+    return verify(args.payload, args.signature_b64, args.public_key_b64, backend=args.backend, openssl_bin=args.openssl_bin)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

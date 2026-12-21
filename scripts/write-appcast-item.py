@@ -1,12 +1,31 @@
 """Insert an already-rendered item as data, without interpreting its contents."""
 import argparse
+import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 SPARKLE = 'http://www.andymatuschak.org/xml-namespaces/sparkle'
 DEFAULT_MAX_ITEMS = 15
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def prune_items(xml_text, max_items):
@@ -27,8 +46,51 @@ def prune_items(xml_text, max_items):
     return re.sub(r'(?:[ \t]*\n){2,}([ \t]*</channel>)', r'\n\1', xml_text)
 
 
+def _extract_item_blocks(xml_text: str):
+    root = ET.fromstring(xml_text)
+    blocks = list(re.finditer(r'<item\b[^>]*>.*?</item>', xml_text, re.S))
+    if len(blocks) != len(root.findall('./channel/item')):
+        raise ValueError('Ambiguous appcast item boundaries')
+    version_tag = f'{{{SPARKLE}}}shortVersionString'
+    items = []
+    for m in blocks:
+        raw = m.group(0)
+        node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw}</rss>')[0]
+        items.append((node.findtext(version_tag), raw))
+    skeleton = re.sub(r'[ \t]*<item\b[^>]*>.*?</item>[ \t]*\n?', '', xml_text, flags=re.S)
+    skeleton = re.sub(r'(?:[ \t]*\n)+', '\n', skeleton).strip()
+    return skeleton, items
+
+
+def verify_baseline_diff(current_path: Path, baseline_path: Path, target_version: str, max_items: int = DEFAULT_MAX_ITEMS) -> None:
+    """Verify current_path differs from baseline_path ONLY by target_version and optional retention pruning."""
+    base_text = baseline_path.read_text(encoding='utf-8')
+    curr_text = current_path.read_text(encoding='utf-8')
+    if base_text == curr_text:
+        return
+    base_skel, base_items = _extract_item_blocks(base_text)
+    curr_skel, curr_items = _extract_item_blocks(curr_text)
+    if base_skel != curr_skel:
+        raise ValueError('Unexpected edits outside <item> entries in appcast.xml')
+
+    base_others = [raw for ver, raw in base_items if ver != target_version]
+    curr_targets = [raw for ver, raw in curr_items if ver == target_version]
+    curr_others = [raw for ver, raw in curr_items if ver != target_version]
+
+    if len(curr_targets) > 1:
+        raise ValueError(f'Multiple appcast items found for target version {target_version}')
+
+    expected_other_count = len(base_others)
+    if max_items and max_items > 0:
+        limit_for_others = max(0, max_items - len(curr_targets))
+        expected_other_count = min(expected_other_count, limit_for_others)
+
+    if curr_others != base_others[:len(curr_others)] or len(curr_others) not in (len(base_others), expected_other_count):
+        raise ValueError('Unexpected edits to unrelated historical items in appcast.xml')
+
+
 def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS):
-    original = path.read_text()
+    original = path.read_text(encoding='utf-8')
     root = ET.fromstring(original)
     incoming = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{item}</rss>')
     if len(incoming) != 1 or incoming[0].tag != 'item':
@@ -53,27 +115,33 @@ def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS):
         raise ValueError('Missing appcast language insertion point')
     updated = prune_items(updated, max_items)
     ET.fromstring(updated)  # Validate before touching the live feed.
-    path.write_text(updated)
+    _atomic_write_text(path, updated)
 
 
 def prune_file(path, max_items=DEFAULT_MAX_ITEMS):
-    original = path.read_text()
+    original = path.read_text(encoding='utf-8')
     ET.fromstring(original)
     updated = prune_items(original, max_items)
     ET.fromstring(updated)
-    path.write_text(updated)
+    _atomic_write_text(path, updated)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Update or prune Sparkle appcast.xml items.')
+    parser = argparse.ArgumentParser(description='Update, prune, or verify Sparkle appcast.xml items.')
     parser.add_argument('path', type=Path)
     parser.add_argument('version', nargs='?')
     parser.add_argument('--max-items', type=int, default=DEFAULT_MAX_ITEMS,
                         help=f'Maximum items to retain in appcast.xml (default: {DEFAULT_MAX_ITEMS}; 0 keeps all)')
     parser.add_argument('--prune-only', action='store_true',
                         help='Only prune existing items to --max-items without inserting a new item')
+    parser.add_argument('--verify-baseline', type=Path, default=None,
+                        help='Verify path differs from baseline XML only by version insert/replace and retention pruning')
     args = parser.parse_args(argv)
-    if args.prune_only:
+    if args.verify_baseline is not None:
+        if not args.version:
+            parser.error('version is required with --verify-baseline')
+        verify_baseline_diff(args.path, args.verify_baseline, args.version, max_items=args.max_items)
+    elif args.prune_only:
         prune_file(args.path, max_items=args.max_items)
     else:
         if not args.version:

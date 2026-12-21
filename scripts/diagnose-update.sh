@@ -81,13 +81,39 @@ start=$SECONDS
 start_epoch=$(/bin/date +%s)
 stop_reason=duration
 stream_pid=
+stream_lstart=
 stream_dead=0
 baseline_pid=
+baseline_lstart=
 finished=0
-# Recursively stop only descendants owned by this collector. Never target app/helper PIDs.
+
+pid_lstart() {
+  /bin/ps -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//'
+}
+pid_ppid() {
+  /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' '
+}
+# Recursively stop only live descendants whose (pid, ppid, lstart) identity still matches.
+# Prevents signaling a recycled PID after a background child has already exited.
 stop_tree() {
-  local pid=$1 child
-  for child in $(/usr/bin/pgrep -P "$pid" 2>/dev/null); do stop_tree "$child"; done
+  local pid=$1 expected_lstart=${2:-} expected_ppid=${3:-} cur_lstart cur_ppid child child_lstart
+  [ -n "$pid" ] && [ -n "$expected_lstart" ] || return 0
+  cur_lstart=$(pid_lstart "$pid")
+  [ "$cur_lstart" = "$expected_lstart" ] || return 0
+  if [ -n "$expected_ppid" ]; then
+    cur_ppid=$(pid_ppid "$pid")
+    [ "$cur_ppid" = "$expected_ppid" ] || return 0
+  fi
+  for child in $(/usr/bin/pgrep -P "$pid" 2>/dev/null); do
+    child_lstart=$(pid_lstart "$child")
+    [ -n "$child_lstart" ] && stop_tree "$child" "$child_lstart" "$pid"
+  done
+  cur_lstart=$(pid_lstart "$pid")
+  [ "$cur_lstart" = "$expected_lstart" ] || return 0
+  if [ -n "$expected_ppid" ]; then
+    cur_ppid=$(pid_ppid "$pid")
+    [ "$cur_ppid" = "$expected_ppid" ] || return 0
+  fi
   kill -KILL "$pid" 2>/dev/null || :
 }
 # Each capture has its own five-second watchdog and 32 KiB output cap.
@@ -96,16 +122,18 @@ process_snapshot() {
   /bin/ps -axo pid=,ppid=,etime=,comm= | /usr/bin/awk -v app="$app/Contents/" -v cache="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/" 'index($0,app) || index($0,cache)'
 }
 capture() {
-  local label=$1 pid guard status=0 began=$SECONDS
+  local label=$1 pid pid_start guard guard_start status=0 began=$SECONDS
   shift
   printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
   (ulimit -f 32; "$@") <&0 > "$raw/$label.txt" 2>&1 & pid=$!
-  (sleep 5; if kill -0 "$pid" 2>/dev/null; then
+  pid_start=$(pid_lstart "$pid")
+  (sleep 5; if [ -n "$pid_start" ] && [ "$(pid_lstart "$pid")" = "$pid_start" ]; then
      : > "$raw/$label.timeout"
-     stop_tree "$pid"
+     stop_tree "$pid" "$pid_start"
    fi) & guard=$!
+  guard_start=$(pid_lstart "$guard")
   wait "$pid" 2>/dev/null || status=$?
-  stop_tree "$guard"; wait "$guard" 2>/dev/null || :
+  stop_tree "$guard" "$guard_start" "$$"; wait "$guard" 2>/dev/null || :
   [ ! -f "$raw/$label.timeout" ] || status=124
   printf '%s exit=%s elapsed=%s bytes=%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" >> "$raw/checks.txt"
   # Labels are internal constants only. No arbitrary command output enters the manifest.
@@ -116,16 +144,18 @@ capture() {
   return "$status"
 }
 capture_stdout_only() {
-  local label=$1 pid guard status=0 began=$SECONDS
+  local label=$1 pid pid_start guard guard_start status=0 began=$SECONDS
   shift
   printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
   (ulimit -f 32; "$@") <&0 > "$raw/$label.txt" 2> "$raw/$label.stderr" & pid=$!
-  (sleep 5; if kill -0 "$pid" 2>/dev/null; then
+  pid_start=$(pid_lstart "$pid")
+  (sleep 5; if [ -n "$pid_start" ] && [ "$(pid_lstart "$pid")" = "$pid_start" ]; then
      : > "$raw/$label.timeout"
-     stop_tree "$pid"
+     stop_tree "$pid" "$pid_start"
    fi) & guard=$!
+  guard_start=$(pid_lstart "$guard")
   wait "$pid" 2>/dev/null || status=$?
-  stop_tree "$guard"; wait "$guard" 2>/dev/null || :
+  stop_tree "$guard" "$guard_start" "$$"; wait "$guard" 2>/dev/null || :
   [ ! -f "$raw/$label.timeout" ] || status=124
   printf '%s exit=%s elapsed=%s bytes=%s stderrBytes=%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" "$(/usr/bin/stat -f %z "$raw/$label.stderr")" >> "$raw/checks.txt"
   printf '%s exit=%s elapsed=%s sinceStart=%s\n' "$label" "$status" "$((SECONDS-began))" "$((SECONDS-start))" >> "$safe/checks.txt"
@@ -209,25 +239,57 @@ finalize() {
   [ "$finished" = 0 ] || return
   finished=1
   trap '' INT TERM
-  [ -z "$stream_pid" ] || [ "$stream_dead" = 1 ] || { stop_tree "$stream_pid"; wait "$stream_pid" 2>/dev/null || :; }
-  [ -z "$baseline_pid" ] || { stop_tree "$baseline_pid"; wait "$baseline_pid" 2>/dev/null || :; }
+  if [ -n "$stream_pid" ] && [ "$stream_dead" = 0 ]; then
+    stop_tree "$stream_pid" "$stream_lstart" "$$"
+    wait "$stream_pid" 2>/dev/null || :
+  fi
+  stream_pid=; stream_lstart=
+  if [ -n "$baseline_pid" ]; then
+    stop_tree "$baseline_pid" "$baseline_lstart" "$$"
+    wait "$baseline_pid" 2>/dev/null || :
+  fi
+  baseline_pid=; baseline_lstart=
   printf 'stop=%s\nelapsed=%s\nendUTC=%s\nbaselineComplete=%s\n' "$stop_reason" "$((SECONDS-start))" "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$([ -f "$raw/baseline.complete" ] && echo yes || echo no)" >> "$safe/session.txt"
   if [ -f "$raw/events.log" ] && [ "$(/usr/bin/stat -f %z "$raw/events.log")" -ge 8388608 ]; then
     echo 'streamOutputLimit=true' >> "$safe/session.txt"
   fi
   metadata final
   artifacts_and_crashes
-  # JXA is supplied by macOS. Parse the existing incident store through a strict
-  # allowlist; keep command stderr in a separate private file and validate stdout JSON before sharing.
+  # JXA is supplied by macOS. Both passes open with O_NOFOLLOW + fstat(S_ISREG) + bounded single-handle reads.
   if capture_stdout_only incident-summary /usr/bin/osascript -l JavaScript - "$HOME/Library/Application Support/FluxMarkdown/error-incidents.json" "$start_epoch" <<'JXA'
 ObjC.import('Foundation');
+ObjC.bindFunction('open', ['int', ['string', 'int', 'int']]);
+ObjC.bindFunction('fstat', ['int', ['int', 'void*']]);
+function readRegularLimited(path, maxBytes) {
+  // Single handle: O_RDONLY | O_NONBLOCK (0x4) | O_NOFOLLOW (0x100)
+  var fd = $.open(path, 0x0104, 0);
+  if (fd < 0) throw Error('incident store unavailable or symlink');
+  var fh = $.NSFileHandle.alloc.initWithFileDescriptorCloseOnDealloc(fd, true);
+  try {
+    var buf = $.NSMutableData.dataWithLength(256);
+    if ($.fstat(fd, buf.mutableBytes) !== 0) throw Error('fstat failed');
+    var b64 = ObjC.unwrap(buf.base64EncodedStringWithOptions(0));
+    var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    var bytes = [];
+    for (var i = 0; i < 8; i += 4) {
+      var c0 = chars.indexOf(b64[i]), c1 = chars.indexOf(b64[i+1]), c2 = chars.indexOf(b64[i+2]), c3 = chars.indexOf(b64[i+3]);
+      bytes.push((c0 << 2) | (c1 >> 4));
+      bytes.push(((c1 & 15) << 4) | (c2 >> 2));
+      bytes.push(((c2 & 3) << 6) | c3);
+    }
+    var st_mode = bytes[4] | (bytes[5] << 8);
+    if ((st_mode & 0xF000) !== 0x8000) throw Error('incident store is not a regular file');
+    var data = fh.readDataOfLength(maxBytes + 1);
+    if (Number(data.length) > maxBytes) throw Error('incident store oversized');
+    var text = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+    if (!text || text.isNil()) throw Error('incident store encoding invalid');
+    return ObjC.unwrap(text);
+  } finally {
+    fh.closeFile;
+  }
+}
 function run(args) {
-  var path = $(args[0]);
-  var attrs = $.NSFileManager.defaultManager.attributesOfItemAtPathError(path, null);
-  if (!attrs || Number(ObjC.unwrap(attrs.objectForKey('NSFileSize'))) > 65536) throw Error('incident store unavailable or oversized');
-  var data = $.NSData.dataWithContentsOfFile(path);
-  if (!data) throw Error('incident store unavailable');
-  var items = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)));
+  var items = JSON.parse(readRegularLimited(args[0], 65536));
   if (!Array.isArray(items) || items.length > 100) throw Error('invalid incident store');
   var domains=['SUSparkleErrorDomain','NSCocoaErrorDomain','NSPOSIXErrorDomain','NSURLErrorDomain','NSOSStatusErrorDomain','other'];
   var result = items.filter(function(x) {return x.kind==='update' && typeof x.date==='number' && isFinite(x.date) && x.date+978307200>=Number(args[1])-2 && x.date+978307200<=Date.now()/1000+2;}).map(function(x) {
@@ -252,10 +314,37 @@ JXA
   then
     if /usr/bin/osascript -l JavaScript - "$raw/incident-summary.txt" > "$raw/incident-summary.validated.json" 2>> "$raw/incident-summary.stderr" <<'JXA_VALID'
 ObjC.import('Foundation');
+ObjC.bindFunction('open', ['int', ['string', 'int', 'int']]);
+ObjC.bindFunction('fstat', ['int', ['int', 'void*']]);
+function readRegularLimited(path, maxBytes) {
+  var fd = $.open(path, 0x0104, 0);
+  if (fd < 0) throw Error('unavailable or symlink');
+  var fh = $.NSFileHandle.alloc.initWithFileDescriptorCloseOnDealloc(fd, true);
+  try {
+    var buf = $.NSMutableData.dataWithLength(256);
+    if ($.fstat(fd, buf.mutableBytes) !== 0) throw Error('fstat failed');
+    var b64 = ObjC.unwrap(buf.base64EncodedStringWithOptions(0));
+    var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    var bytes = [];
+    for (var i = 0; i < 8; i += 4) {
+      var c0 = chars.indexOf(b64[i]), c1 = chars.indexOf(b64[i+1]), c2 = chars.indexOf(b64[i+2]), c3 = chars.indexOf(b64[i+3]);
+      bytes.push((c0 << 2) | (c1 >> 4));
+      bytes.push(((c1 & 15) << 4) | (c2 >> 2));
+      bytes.push(((c2 & 3) << 6) | c3);
+    }
+    var st_mode = bytes[4] | (bytes[5] << 8);
+    if ((st_mode & 0xF000) !== 0x8000) throw Error('not regular file');
+    var data = fh.readDataOfLength(maxBytes + 1);
+    if (Number(data.length) > maxBytes) throw Error('invalid size');
+    var text = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+    if (!text || text.isNil()) throw Error('encoding invalid');
+    return ObjC.unwrap(text);
+  } finally {
+    fh.closeFile;
+  }
+}
 function run(args) {
-  var data = $.NSData.dataWithContentsOfFile($(args[0]));
-  if (!data || Number(data.length) > 32768) throw Error('invalid size');
-  var parsed = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)));
+  var parsed = JSON.parse(readRegularLimited(args[0], 32768));
   if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.matchingIncidents)) throw Error('invalid shape');
   return JSON.stringify({ matchingIncidents: parsed.matchingIncidents });
 }
@@ -292,21 +381,28 @@ trap finalize EXIT
 printf 'collector=%s\nsession=%s\nstartUTC=%s\nrequestedSeconds=%s\nlocation=%s\n' "$VERSION" "$session" "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$duration" "$([ "$app" = /Applications/FluxMarkdown.app ] && echo applications || echo other)" > "$safe/session.txt"
 predicate='subsystem == "org.sparkle-project.Sparkle" OR (subsystem == "com.markdownquicklook.app" AND category == "Updater") OR process == "Autoupdate" OR process == "Updater" OR ((process == "launchd" OR process == "amfid" OR process == "syspolicyd" OR process == "taskgated-helper" OR process == "sandboxd") AND (eventMessage CONTAINS[c] "com.xykong.Markdown" OR eventMessage CONTAINS[c] "FluxMarkdown" OR eventMessage CONTAINS[c] "Autoupdate"))'
 (ulimit -f 8192; exec /usr/bin/log stream --style compact --level debug --predicate "$predicate") > "$raw/events.log" 2>&1 & stream_pid=$!
+stream_lstart=$(pid_lstart "$stream_pid")
 metadata initial
 baseline & baseline_pid=$!
+baseline_lstart=$(pid_lstart "$baseline_pid")
 sleep 1
 if kill -0 "$stream_pid" 2>/dev/null; then
   echo 'stream=running-coverage-unconfirmed' >> "$safe/session.txt"
   echo "Observation running. Attempt ONE normal in-app update now. Auto-finish in $duration seconds; Ctrl+C finishes early."
 else
   stream_status=0; wait "$stream_pid" || stream_status=$?
-  stream_dead=1
+  stream_dead=1; stream_pid=; stream_lstart=
   printf 'stream=failed\nstreamExit=%s\n' "$stream_status" >> "$safe/session.txt"
   echo 'Log stream unavailable; collecting degraded process/job evidence. Do not repeat an update solely for this capture.'
 fi
 uid=$(/usr/bin/id -u)
 sample=0
 while [ "$((SECONDS-start))" -lt "$duration" ]; do
+  # Reap completed baseline handle promptly so its PID can never be reused and later signaled.
+  if [ -n "$baseline_pid" ] && ! kill -0 "$baseline_pid" 2>/dev/null; then
+    wait "$baseline_pid" 2>/dev/null || :
+    baseline_pid=; baseline_lstart=
+  fi
   sample=$((sample+1))
   capture "sample-$sample-processes" process_snapshot
   # Match exact executable locations; unrelated Sparkle processes stay private.
@@ -332,9 +428,9 @@ while [ "$((SECONDS-start))" -lt "$duration" ]; do
   printf 'sample=%s elapsed=%s\n' "$sample" "$((SECONDS-start))" >> "$safe/session.txt"
   kb=$(/usr/bin/du -sk "$raw" | /usr/bin/awk '{print $1}')
   if [ "$kb" -ge 18000 ]; then stop_reason=sizeLimit; break; fi
-  if [ "$stream_dead" = 0 ] && ! kill -0 "$stream_pid" 2>/dev/null; then
+  if [ "$stream_dead" = 0 ] && [ -n "$stream_pid" ] && ! kill -0 "$stream_pid" 2>/dev/null; then
     stream_status=0; wait "$stream_pid" || stream_status=$?
-    stream_dead=1
+    stream_dead=1; stream_pid=; stream_lstart=
     printf 'streamExit=%s\n' "$stream_status" >> "$safe/session.txt"
     echo 'stream=exited-early-or-output-limit' >> "$safe/session.txt"
     # Keep sampling jobs even if the log stream failed.

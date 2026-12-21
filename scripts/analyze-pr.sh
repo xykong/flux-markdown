@@ -18,16 +18,35 @@ if ! command -v jq &> /dev/null; then
     exit 1
 fi
 
+TARGET_REPO="${RELEASE_TARGET_REPO:-xykong/flux-markdown}"
+unset GH_REPO
+
 DIFF_FILE=$(mktemp)
 trap 'rm -f "$DIFF_FILE"' EXIT
 
-echo "📊 Analyzing PR #$PR_NUMBER..."
+echo "📊 Analyzing PR #$PR_NUMBER ($TARGET_REPO)..."
 echo ""
 
-# Fetch PR metadata (including headRefOid) and full diff ONCE so both display and line count share one snapshot.
-PR_INFO=$(gh pr view "$PR_NUMBER" --json title,body,author,files,additions,deletions,headRefOid)
-if ! gh pr diff "$PR_NUMBER" > "$DIFF_FILE"; then
+# Capture both base and head revision SHAs BEFORE fetching diff, then re-verify AFTER fetch
+# so a concurrent push can never pair stale metadata/SHAs with a different diff.
+PR_INFO=$(gh pr view "$PR_NUMBER" --repo "$TARGET_REPO" --json title,body,author,files,additions,deletions,baseRefOid,headRefOid)
+PR_BASE_SHA=$(printf '%s' "$PR_INFO" | jq -r '.baseRefOid // empty')
+PR_HEAD_SHA=$(printf '%s' "$PR_INFO" | jq -r '.headRefOid // empty')
+if [ -z "$PR_BASE_SHA" ] || [ -z "$PR_HEAD_SHA" ]; then
+    echo "❌ Error: Missing baseRefOid or headRefOid for PR #$PR_NUMBER" >&2
+    exit 1
+fi
+
+if ! gh pr diff "$PR_NUMBER" --repo "$TARGET_REPO" > "$DIFF_FILE"; then
     echo "❌ Error: Failed to fetch diff for PR #$PR_NUMBER" >&2
+    exit 1
+fi
+
+POST_INFO=$(gh pr view "$PR_NUMBER" --repo "$TARGET_REPO" --json baseRefOid,headRefOid)
+POST_BASE_SHA=$(printf '%s' "$POST_INFO" | jq -r '.baseRefOid // empty')
+POST_HEAD_SHA=$(printf '%s' "$POST_INFO" | jq -r '.headRefOid // empty')
+if [ "$POST_BASE_SHA" != "$PR_BASE_SHA" ] || [ "$POST_HEAD_SHA" != "$PR_HEAD_SHA" ]; then
+    echo "❌ Error: PR #$PR_NUMBER changed while fetching diff (before: $PR_BASE_SHA..$PR_HEAD_SHA, after: $POST_BASE_SHA..$POST_HEAD_SHA). Re-run to analyze the updated revision." >&2
     exit 1
 fi
 
@@ -37,12 +56,12 @@ PR_AUTHOR_NAME=$(printf '%s' "$PR_INFO" | jq -r '.author.name // .author.login')
 PR_BODY=$(printf '%s' "$PR_INFO" | jq -r '.body // "No description provided"')
 PR_ADDITIONS=$(printf '%s' "$PR_INFO" | jq -r '.additions')
 PR_DELETIONS=$(printf '%s' "$PR_INFO" | jq -r '.deletions')
-PR_HEAD_SHA=$(printf '%s' "$PR_INFO" | jq -r '.headRefOid // "unknown"')
 
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo "📋 PR #$PR_NUMBER: $PR_TITLE"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo "👤 Author: @$PR_AUTHOR ($PR_AUTHOR_NAME)"
+echo "🔑 Base SHA: $PR_BASE_SHA"
 echo "🔑 Head SHA: $PR_HEAD_SHA"
 echo "📊 Changes: +$PR_ADDITIONS / -$PR_DELETIONS lines"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -101,7 +120,7 @@ echo "📝 Suggested CHANGELOG Entry:"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo ""
 echo "### $CATEGORY"
-echo "- **$SCOPE**: $PR_TITLE。（感谢 [@$PR_AUTHOR](https://github.com/$PR_AUTHOR) 的贡献 [#$PR_NUMBER](https://github.com/xykong/flux-markdown/pull/$PR_NUMBER)）"
+echo "- **$SCOPE**: $PR_TITLE。（感谢 [@$PR_AUTHOR](https://github.com/$PR_AUTHOR) 的贡献 [#$PR_NUMBER](https://github.com/$TARGET_REPO/pull/$PR_NUMBER)）"
 echo "  - [TODO: 分析代码变更，填写技术实现细节 1]"
 echo "  - [TODO: 技术实现细节 2]"
 echo "  - [TODO: 技术实现细节 3]"

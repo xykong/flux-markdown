@@ -1,14 +1,26 @@
-"""Exercise the real appcast generator without signing keys or network writes."""
+"""Exercise the real appcast generator and Ed25519 verifier on macOS (/bin/bash) and Linux."""
+import base64
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 NS = {'s': 'http://www.andymatuschak.org/xml-namespaces/sparkle'}
+BASH_BIN = '/bin/bash' if Path('/bin/bash').is_file() else 'bash'
+
+# RFC 8032 §7.1 Test Vector 2 (1-byte message 0x72)
+RFC8032_V2_MSG = bytes.fromhex('72')
+RFC8032_V2_PUB = bytes.fromhex('3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c')
+RFC8032_V2_SIG = bytes.fromhex(
+    '92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da'
+    '085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00'
+)
 
 
 class AppcastTests(unittest.TestCase):
@@ -17,12 +29,16 @@ class AppcastTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         (self.root / 'scripts').mkdir()
-        for name in ['generate-appcast.sh', 'render-release-notes.cjs', 'write-appcast-item.py']:
+        for name in ['generate-appcast.sh', 'render-release-notes.cjs', 'write-appcast-item.py', 'verify-ed25519.py']:
             if (ROOT / 'scripts' / name).exists():
                 shutil.copy(ROOT / 'scripts' / name, self.root / 'scripts' / name)
         (self.root / 'web-renderer').symlink_to(ROOT / 'web-renderer', target_is_directory=True)
         signer = self.root / 'sign_update'
-        signer.write_text('#!/bin/sh\necho \'sparkle:edSignature="fake-signature" length="3"\'\n')
+        signer.write_text(
+            '#!/bin/sh\n'
+            'printf "%s\\n" "$*" > sign_args.log\n'
+            'echo \'sparkle:edSignature="fake-signature" length="3"\'\n'
+        )
         signer.chmod(0o755)
         (self.root / 'test.dmg').write_bytes(b'dmg')
         (self.root / '.version').write_text('1.2.3')
@@ -40,13 +56,100 @@ class AppcastTests(unittest.TestCase):
 - Wrong version
 ''')
 
-    def generate(self, answer=''):
-        return subprocess.run(['bash', 'scripts/generate-appcast.sh', 'test.dmg'],
-                              cwd=self.root, input=answer, text=True, capture_output=True,
-                              env=dict(os.environ))
+    def generate(self, answer='', extra_args=None, extra_env=None):
+        env = dict(os.environ)
+        env.pop('SPARKLE_ACCOUNT', None)
+        env.pop('SPARKLE_SKIP_KEY_VERIFY', None)
+        env.pop('APPCAST_REQUIRE_PACKAGED_KEY', None)
+        if extra_env:
+            env.update(extra_env)
+        cmd = [BASH_BIN, 'scripts/generate-appcast.sh', *(extra_args or []), 'test.dmg']
+        return subprocess.run(cmd, cwd=self.root, input=answer, text=True, capture_output=True, env=env)
 
     def items(self):
         return ET.parse(self.root / 'appcast.xml').findall('./channel/item')
+
+    def test_system_bash_handles_default_and_explicit_sparkle_account(self):
+        # Default mode (SPARKLE_ACCOUNT unset) must NOT fail on macOS /bin/bash 3.2 set -u.
+        res1 = self.generate()
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+        self.assertEqual((self.root / 'sign_args.log').read_text().strip(), 'test.dmg')
+
+        # Explicit SPARKLE_ACCOUNT passes --account.
+        res2 = self.generate(extra_env={'SPARKLE_ACCOUNT': 'release-key'})
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        self.assertEqual((self.root / 'sign_args.log').read_text().strip(), '--account release-key test.dmg')
+
+    def test_ed25519_verifier_checks_rfc8032_vector_and_distinguishes_tool_error(self):
+        payload = self.root / 'rfc.bin'
+        payload.write_bytes(RFC8032_V2_MSG)
+        pub_b64 = base64.b64encode(RFC8032_V2_PUB).decode('ascii')
+        sig_b64 = base64.b64encode(RFC8032_V2_SIG).decode('ascii')
+
+        ok = subprocess.run(
+            [sys.executable, str(ROOT / 'scripts/verify-ed25519.py'), str(payload), sig_b64, pub_b64],
+            capture_output=True, text=True
+        )
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+        # Mutated payload -> exit code 1 (signature mismatch, NOT tool error)
+        payload.write_bytes(b'X')
+        bad = subprocess.run(
+            [sys.executable, str(ROOT / 'scripts/verify-ed25519.py'), str(payload), sig_b64, pub_b64],
+            capture_output=True, text=True
+        )
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+
+        # On macOS, explicitly verify CryptoKit backend works AND LibreSSL /usr/bin/openssl returns exit 2 (unsupported tool).
+        if sys.platform == 'darwin':
+            payload.write_bytes(RFC8032_V2_MSG)
+            ck_ok = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/verify-ed25519.py'), '--backend', 'cryptokit', str(payload), sig_b64, pub_b64],
+                capture_output=True, text=True
+            )
+            self.assertEqual(ck_ok.returncode, 0, ck_ok.stdout + ck_ok.stderr)
+
+            libressl = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/verify-ed25519.py'), '--backend', 'openssl', '--openssl', '/usr/bin/openssl', str(payload), sig_b64, pub_b64],
+                capture_output=True, text=True
+            )
+            self.assertEqual(libressl.returncode, 2, 'LibreSSL must report tool unavailable (exit 2), not signature mismatch')
+
+    def test_packaged_key_verification_and_skip_refusal_in_publication_mode(self):
+        pub_b64 = base64.b64encode(RFC8032_V2_PUB).decode('ascii')
+        sig_b64 = base64.b64encode(RFC8032_V2_SIG).decode('ascii')
+        (self.root / 'test.dmg').write_bytes(RFC8032_V2_MSG)
+        (self.root / 'sign_update').write_text(f'#!/bin/sh\necho \'sparkle:edSignature="{sig_b64}" length="1"\'\n')
+        (self.root / 'sign_update').chmod(0o755)
+
+        src_plist = self.root / 'Sources/Markdown/Info.plist'
+        src_plist.parent.mkdir(parents=True)
+        plist_data = {
+            'SUFeedURL': 'https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml',
+            'SUPublicEDKey': pub_b64,
+        }
+        src_plist.write_bytes(plistlib.dumps(plist_data))
+        pkg_plist = self.root / 'packaged-Info.plist'
+        pkg_plist.write_bytes(plistlib.dumps(plist_data))
+
+        # Publication mode refuses SPARKLE_SKIP_KEY_VERIFY=1
+        skip_res = self.generate(
+            extra_args=['--require-packaged-key', '--packaged-info-plist', str(pkg_plist)],
+            extra_env={'SPARKLE_SKIP_KEY_VERIFY': '1'},
+        )
+        self.assertNotEqual(skip_res.returncode, 0)
+        self.assertIn('forbidden during release publication', skip_res.stderr)
+
+        # Valid signature matching packaged & source key succeeds
+        ok_res = self.generate(extra_args=['--require-packaged-key', '--packaged-info-plist', str(pkg_plist)])
+        self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
+
+        # Packaged key mismatch vs source config fails
+        other_pub = base64.b64encode(bytes([0x42] * 32)).decode('ascii')
+        pkg_plist.write_bytes(plistlib.dumps({**plist_data, 'SUPublicEDKey': other_pub}))
+        mismatch_res = self.generate(extra_args=['--require-packaged-key', '--packaged-info-plist', str(pkg_plist)])
+        self.assertNotEqual(mismatch_res.returncode, 0)
+        self.assertIn('differs from approved source', mismatch_res.stderr)
 
     def test_handles_links_and_literal_text_are_data(self):
         changelog = self.root / 'CHANGELOG.md'
@@ -65,7 +168,6 @@ class AppcastTests(unittest.TestCase):
     def test_replacing_older_item_preserves_other_items(self):
         original = [ET.tostring(i) for i in self.items()]
         self.assertEqual(self.generate().returncode, 0)
-        # Put a newer item before the version being replaced, as in a backfill.
         path = self.root / 'appcast.xml'
         root = ET.parse(path)
         channel = root.getroot().find('channel')
@@ -74,7 +176,6 @@ class AppcastTests(unittest.TestCase):
         channel.insert(list(channel).index(items[0]), items[1])
         ET.register_namespace('sparkle', NS['s'])
         root.write(path, encoding='unicode')
-        # Changing the DMG signature causes a conflict; declining or EOF must exit non-zero and preserve bytes.
         (self.root / 'sign_update').write_text('#!/bin/sh\necho \'sparkle:edSignature="different-sig" length="3"\'\n')
         (self.root / 'sign_update').chmod(0o755)
         result = self.generate('y\n')
@@ -85,19 +186,60 @@ class AppcastTests(unittest.TestCase):
         for before, after in zip(original, other):
             self.assertEqual(ET.tostring(ET.fromstring(before)), ET.tostring(ET.fromstring(after)))
 
-    def test_identical_existing_item_reuses_idempotently_and_conflict_cancel_exits_nonzero(self):
+    def test_identical_existing_item_reuses_idempotently_and_conflicts_on_minos_description_or_duplicate_build(self):
         self.assertEqual(self.generate().returncode, 0)
         before = (self.root / 'appcast.xml').read_bytes()
-        # Identical signature & length is idempotently reused (exit 0, bytes unchanged).
+        # Exact identical entry is idempotently reused (exit 0, bytes unchanged).
         self.assertEqual(self.generate('n\n').returncode, 0)
         self.assertEqual(before, (self.root / 'appcast.xml').read_bytes())
-        # Conflicting signature declined ('n') or EOF ('') must fail non-zero and preserve bytes.
-        (self.root / 'sign_update').write_text('#!/bin/sh\necho \'sparkle:edSignature="changed-sig" length="3"\'\n')
-        (self.root / 'sign_update').chmod(0o755)
-        for answer in ('n\n', ''):
-            res = self.generate(answer)
-            self.assertNotEqual(res.returncode, 0)
-            self.assertEqual(before, (self.root / 'appcast.xml').read_bytes())
+
+        # Conflicting minimumSystemVersion (e.g., 13.0 instead of 11.0) must NOT be treated as identical!
+        appcast_path = self.root / 'appcast.xml'
+        appcast_path.write_text(appcast_path.read_text().replace('<sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>',
+                                                                 '<sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>'))
+        res_minos = self.generate('n\n')
+        self.assertNotEqual(res_minos.returncode, 0)
+        self.assertIn('Cancelled replacement', res_minos.stderr)
+
+        # Restore original, then edit CHANGELOG description -> must detect description conflict (not identical)
+        appcast_path.write_bytes(before)
+        (self.root / 'CHANGELOG.md').write_text('## [1.2.3]\n### Fixed\n- Edited release note\n')
+        res_desc = self.generate('n\n')
+        self.assertNotEqual(res_desc.returncode, 0)
+        self.assertIn('Cancelled replacement', res_desc.stderr)
+
+        # Duplicate build number used by a DIFFERENT shortVersionString must be rejected immediately.
+        (self.root / '.version').write_text('1.2.9')
+        (self.root / 'CHANGELOG.md').write_text('## [1.2.9]\n### Fixed\n- Same build test\n')
+        appcast_path.write_text(
+            f'<rss xmlns:sparkle="{NS["s"]}"><channel>\n<language>zh-CN</language>\n'
+            '<item><title>v1.2.8</title><sparkle:version>9</sparkle:version>'
+            '<sparkle:shortVersionString>1.2.8</sparkle:shortVersionString></item>\n'
+            '</channel></rss>'
+        )
+        res_dup = self.generate()
+        self.assertNotEqual(res_dup.returncode, 0)
+        self.assertIn('Duplicate Sparkle build number', res_dup.stderr)
+
+    def test_verify_baseline_rejects_unrelated_older_item_edit(self):
+        base = self.root / 'baseline.xml'
+        shutil.copy(self.root / 'appcast.xml', base)
+        self.assertEqual(self.generate().returncode, 0)
+        ok = subprocess.run(
+            [sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), '--verify-baseline', str(base), str(self.root / 'appcast.xml'), '1.2.3'],
+            capture_output=True, text=True
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        # Tamper with an unrelated older item's signature
+        tampered = (self.root / 'appcast.xml').read_text().replace('sparkle:edSignature="unchanged"', 'sparkle:edSignature="TAMPERED"')
+        (self.root / 'appcast.xml').write_text(tampered)
+        bad = subprocess.run(
+            [sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), '--verify-baseline', str(base), str(self.root / 'appcast.xml'), '1.2.3'],
+            capture_output=True, text=True
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn('unrelated historical items', bad.stderr)
 
     def test_mismatched_dmg_length_is_rejected(self):
         (self.root / 'sign_update').write_text('#!/bin/sh\necho \'sparkle:edSignature="fake-signature" length="999"\'\n')

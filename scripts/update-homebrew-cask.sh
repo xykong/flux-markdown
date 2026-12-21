@@ -3,8 +3,28 @@ set -euo pipefail
 
 VERSION_FILE=".version"
 DMG_PATH="build/artifacts/FluxMarkdown.dmg"
-CASK_FILE="../homebrew-tap/Casks/flux-markdown.rb"
-OFFICIAL_CASK_FILE="../homebrew-tap/Drafts/flux-markdown-official.rb"
+TAP_DIR="${HOMEBREW_TAP_DIR:-../homebrew-tap}"
+CASK_REL="Casks/flux-markdown.rb"
+OFFICIAL_REL="Drafts/flux-markdown-official.rb"
+CASK_FILE="$TAP_DIR/$CASK_REL"
+OFFICIAL_CASK_FILE="$TAP_DIR/$OFFICIAL_REL"
+ALLOW_DIRTY=0
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --allow-dirty)
+            ALLOW_DIRTY=1
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--allow-dirty] [VERSION]"
+            exit 0
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
 
 if [ ! -f "$VERSION_FILE" ]; then
     echo "❌ Error: Version file not found: $VERSION_FILE" >&2
@@ -23,10 +43,36 @@ if [ ! -f "$DMG_PATH" ]; then
     exit 1
 fi
 
-if [ ! -f "$CASK_FILE" ]; then
-    echo "❌ Error: Homebrew Cask file not found at $CASK_FILE" >&2
-    echo "Please ensure homebrew-tap repository is cloned at ../homebrew-tap" >&2
+# 1. Preflight tap repository, branch, tracked target files, and clean working state BEFORE modifying any file.
+if [ ! -d "$TAP_DIR/.git" ] && ! git -C "$TAP_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+    echo "❌ Error: homebrew-tap git repository not found at $TAP_DIR" >&2
     exit 1
+fi
+
+TAP_BRANCH=$(git -C "$TAP_DIR" branch --show-current)
+if [ "$TAP_BRANCH" != "master" ]; then
+    echo "❌ Error: homebrew-tap must be on branch 'master' (current: '${TAP_BRANCH:-detached}')." >&2
+    exit 1
+fi
+
+for rel in "$CASK_REL" "$OFFICIAL_REL"; do
+    if [ ! -f "$TAP_DIR/$rel" ]; then
+        echo "❌ Error: Required Homebrew cask file missing: $TAP_DIR/$rel" >&2
+        exit 1
+    fi
+    if ! git -C "$TAP_DIR" ls-files --error-unmatch "$rel" >/dev/null 2>&1; then
+        echo "❌ Error: Required Homebrew cask file is not tracked in git: $rel" >&2
+        exit 1
+    fi
+done
+
+if [ "$ALLOW_DIRTY" -ne 1 ]; then
+    TAP_STATUS=$(git -C "$TAP_DIR" status --porcelain --untracked-files=no)
+    if [ -n "$TAP_STATUS" ]; then
+        echo "❌ Error: homebrew-tap has pre-existing local tracked changes; clean or commit them before updating:" >&2
+        printf '%s\n' "$TAP_STATUS" >&2
+        exit 1
+    fi
 fi
 
 echo "🍺 Updating Homebrew Cask for v$VERSION..."
@@ -41,7 +87,7 @@ echo "✅ Calculated SHA256: $SHA256"
 echo ""
 
 if ! hdiutil imageinfo "$DMG_PATH" >/dev/null 2>&1; then
-    echo "Invalid DMG; refusing cask update" >&2
+    echo "❌ Invalid DMG; refusing cask update" >&2
     exit 1
 fi
 
@@ -55,55 +101,97 @@ cleanup_mount() {
 trap cleanup_mount EXIT
 hdiutil attach "$DMG_PATH" -mountpoint "$verify_mount" -nobrowse -readonly -quiet
 if [ ! -x "$verify_mount/install-flux-markdown.sh" ]; then
-    echo "DMG lacks the vendor installer; refusing migration" >&2
+    echo "❌ DMG lacks the executable vendor installer; refusing migration" >&2
+    exit 1
+fi
+MOUNTED_APP="$verify_mount/FluxMarkdown.app"
+if [ ! -d "$MOUNTED_APP" ]; then
+    echo "❌ DMG lacks FluxMarkdown.app; refusing cask update" >&2
+    exit 1
+fi
+MOUNTED_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$MOUNTED_APP/Contents/Info.plist" 2>/dev/null || true)
+MOUNTED_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$MOUNTED_APP/Contents/Info.plist" 2>/dev/null || true)
+if [ "$MOUNTED_ID" != "com.xykong.Markdown" ] || [ "$MOUNTED_VER" != "$VERSION" ]; then
+    echo "❌ Mounted DMG app mismatch (id='$MOUNTED_ID', version='$MOUNTED_VER', expected com.xykong.Markdown / $VERSION)" >&2
     exit 1
 fi
 cleanup_mount
 trap - EXIT
 
-# Always render and converge BOTH the tap cask and the official cask draft so retries repair partial updates.
-echo "🔧 Converging tap cask and official cask draft..."
+# 2. Render AND strictly validate BOTH cask files in memory BEFORE writing either file atomically.
+echo "🔧 Rendering, validating, and converging BOTH tap cask and official cask draft..."
 python3 - "$VERSION" "$SHA256" "$CASK_FILE" "$OFFICIAL_CASK_FILE" <<'PY_CASK'
-import pathlib, re, sys
+import os, pathlib, re, sys, tempfile
 
 version, checksum, tap_path_str, official_path_str = sys.argv[1:5]
+expected_url = 'https://github.com/xykong/flux-markdown/releases/download/v#{version}/FluxMarkdown.dmg'
+
+def validate_rendered_cask(label: str, content: str) -> None:
+    versions = re.findall(r'^[ \t]*version[ \t]+"([^"]+)"[ \t]*$', content, re.MULTILINE)
+    hashes = re.findall(r'^[ \t]*sha256[ \t]+"([^"]+)"[ \t]*$', content, re.MULTILINE)
+    urls = re.findall(r'^[ \t]*url[ \t]+"([^"]+)"', content, re.MULTILINE)
+    if versions != [version]:
+        sys.exit(f"❌ {label} must contain exactly one version {version!r}, found {versions!r}")
+    if hashes != [checksum]:
+        sys.exit(f"❌ {label} must contain exactly one sha256 {checksum!r}, found {hashes!r}")
+    if urls != [expected_url]:
+        sys.exit(f"❌ {label} must contain expected release url {expected_url!r}, found {urls!r}")
+
+def atomic_write(path: pathlib.Path, content: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
 template = pathlib.Path("scripts/homebrew/flux-markdown-installer.rb.in").read_text(encoding="utf-8")
 expected_tap = template.replace("@VERSION@", version).replace("@SHA256@", checksum)
 
 tap_path = pathlib.Path(tap_path_str)
+official_path = pathlib.Path(official_path_str)
+original_official = official_path.read_text(encoding="utf-8")
+
+updated_official, v_subs = re.subn(
+    r'^([ \t]*version[ \t]+)"[^"]*"', rf'\1"{version}"', original_official, flags=re.MULTILINE
+)
+updated_official, s_subs = re.subn(
+    r'^([ \t]*sha256[ \t]+)"[^"]*"', rf'\1"{checksum}"', updated_official, flags=re.MULTILINE
+)
+if v_subs != 1 or s_subs != 1:
+    sys.exit(
+        f"❌ Official cask draft has malformed metadata fields (version replacements={v_subs}, sha256 replacements={s_subs}); refusing partial update"
+    )
+
+# Validate BOTH in memory before writing either file.
+validate_rendered_cask(str(tap_path), expected_tap)
+validate_rendered_cask(str(official_path), updated_official)
+
 if tap_path.read_text(encoding="utf-8") != expected_tap:
-    tap_path.write_text(expected_tap, encoding="utf-8")
+    atomic_write(tap_path, expected_tap)
     print(f"✅ Tap cask updated: {tap_path}")
 else:
     print(f"✅ Tap cask already matches template: {tap_path}")
 
-official_path = pathlib.Path(official_path_str)
-if official_path.is_file():
-    original = official_path.read_text(encoding="utf-8")
-    updated = re.sub(r'^([ \t]*version\s+)"[^"]*"', rf'\1"{version}"', original, count=1, flags=re.MULTILINE)
-    updated = re.sub(r'^([ \t]*sha256\s+)"[^"]*"', rf'\1"{checksum}"', updated, count=1, flags=re.MULTILINE)
-    if updated != original:
-        official_path.write_text(updated, encoding="utf-8")
-        print(f"✅ Official cask updated: {official_path}")
-    else:
-        print(f"✅ Official cask already up to date: {official_path}")
+if updated_official != original_official:
+    atomic_write(official_path, updated_official)
+    print(f"✅ Official cask updated: {official_path}")
+else:
+    print(f"✅ Official cask already up to date: {official_path}")
 PY_CASK
 
 echo ""
 
-cd "$(dirname "$CASK_FILE")/.."
+cd "$TAP_DIR"
 
-TAP_BRANCH=$(git branch --show-current)
-if [ "$TAP_BRANCH" != "master" ]; then
-    echo "❌ Error: homebrew-tap must be on branch 'master' (current: '${TAP_BRANCH:-detached}')." >&2
-    exit 1
-fi
-
-TARGET_FILES=("Casks/flux-markdown.rb")
-if [ -f "Drafts/flux-markdown-official.rb" ]; then
-    TARGET_FILES+=("Drafts/flux-markdown-official.rb")
-fi
-
+TARGET_FILES=("$CASK_REL" "$OFFICIAL_REL")
 CHANGED_FILES=()
 for f in "${TARGET_FILES[@]}"; do
     if ! git diff --quiet -- "$f" || ! git diff --cached --quiet -- "$f"; then
@@ -112,6 +200,18 @@ for f in "${TARGET_FILES[@]}"; do
 done
 
 if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
+    COMMIT_MSG="chore(cask): update flux-markdown to v$VERSION"
+    COMMIT_CMD=(git commit --only -m "$COMMIT_MSG" -- "${CHANGED_FILES[@]}")
+
+    print_manual_commands() {
+        echo "   cd $(pwd)"
+        echo "   git add -- ${CHANGED_FILES[*]}"
+        printf '   git commit --only -m %q --' "$COMMIT_MSG"
+        printf ' %q' "${CHANGED_FILES[@]}"
+        printf '\n'
+        echo "   git push origin HEAD:master"
+    }
+
     echo "📝 Changes detected in: ${CHANGED_FILES[*]}"
     git diff -- "${CHANGED_FILES[@]}"
     git diff --cached -- "${CHANGED_FILES[@]}"
@@ -119,10 +219,7 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
 
     if [ -n "${CI:-}" ] || [ ! -t 0 ]; then
         echo "⚠️  Non-interactive mode: skipping commit/push. Please commit manually:"
-        echo "   cd $(pwd)"
-        echo "   git add -- ${CHANGED_FILES[*]}"
-        echo "   git commit --only -- ${CHANGED_FILES[*]} -m 'chore(cask): update flux-markdown to v$VERSION'"
-        echo "   git push origin HEAD:master"
+        print_manual_commands
         exit 2
     else
         REPLY="n"
@@ -133,27 +230,24 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
 
         if [[ $REPLY =~ ^[Yy]$ ]]; then
             git add -- "${CHANGED_FILES[@]}"
-            git commit --only -- "${CHANGED_FILES[@]}" -m "chore(cask): update flux-markdown to v$VERSION"
+            "${COMMIT_CMD[@]}"
             git push origin HEAD:master
             echo "✅ Changes committed and pushed to homebrew-tap"
         else
             echo "⚠️  Changes not committed. Please commit manually:"
-            echo "   cd $(pwd)"
-            echo "   git add -- ${CHANGED_FILES[*]}"
-            echo "   git commit --only -- ${CHANGED_FILES[*]} -m 'chore(cask): update flux-markdown to v$VERSION'"
-            echo "   git push origin HEAD:master"
+            print_manual_commands
             exit 2
         fi
     fi
 fi
 
-# Even when no local diff existed, verify remote origin/master matches both cask files.
+# Even when no local diff existed, verify remote origin/master matches BOTH cask files.
 git fetch origin master
 if ! git diff --quiet FETCH_HEAD -- "${TARGET_FILES[@]}"; then
-    echo "Cask files differ from the published tap; commit/push the prepared changes before reporting success." >&2
+    echo "❌ Cask files differ from the published tap; commit/push the prepared changes before reporting success." >&2
     exit 2
 fi
-echo "Cask files match the published tap."
+echo "✅ Both cask files match the published tap."
 
 echo ""
 echo "Cask changes completed. Verify the tap remote before announcing availability. Update command:"

@@ -1,56 +1,49 @@
 #!/bin/bash
-set -e
+# Isolated Simple Update-Check Fixture
+# Copies an existing FluxMarkdown.app into a disposable directory and lowers ONLY the copy's version.
+# NEVER mutates /Applications/FluxMarkdown.app in place.
+set -euo pipefail
 
-echo "🧪 Sparkle 更新测试（简易版）"
-echo ""
-echo "原理：降低本地版本号，触发更新到远端 v1.6.93"
-echo ""
+SOURCE_APP="${1:-/Applications/FluxMarkdown.app}"
+TEST_VERSION="${2:-1.6.90}"
+TEST_BUILD="${3:-90}"
 
-read -p "这会临时修改本地安装的应用。继续？[y/N] " -n 1 -r
-echo
-if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-    exit 0
+if [ ! -d "$SOURCE_APP" ] || [ ! -f "$SOURCE_APP/Contents/Info.plist" ]; then
+    echo "❌ Application bundle not found: $SOURCE_APP" >&2
+    exit 2
 fi
 
-APP_PATH="/Applications/FluxMarkdown.app"
-INFO_PLIST="$APP_PATH/Contents/Info.plist"
-
-if [ ! -d "$APP_PATH" ]; then
-    echo "❌ 应用未安装在 /Applications"
-    exit 1
+BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$SOURCE_APP/Contents/Info.plist" 2>/dev/null || true)
+if [ "$BUNDLE_ID" != "com.xykong.Markdown" ]; then
+    echo "❌ Expected FluxMarkdown bundle identifier (got: '$BUNDLE_ID')" >&2
+    exit 2
 fi
 
-echo "📋 当前版本信息："
-defaults read "$INFO_PLIST" CFBundleShortVersionString
-defaults read "$INFO_PLIST" CFBundleVersion
+WORK_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-simple-update-test.XXXXXX")
+SUCCESS=0
+cleanup() {
+    local code=$?
+    if [ "$SUCCESS" -ne 1 ] && [ -d "$WORK_DIR" ]; then
+        rm -rf "$WORK_DIR"
+    fi
+    exit "$code"
+}
+trap cleanup EXIT
 
-echo ""
-echo "🔧 修改版本号为 1.6.90 (build 90)..."
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.6.90" "$INFO_PLIST"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 90" "$INFO_PLIST"
+COPY_APP="$WORK_DIR/FluxMarkdown-check-only.app"
+/usr/bin/ditto "$SOURCE_APP" "$COPY_APP"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $TEST_VERSION" "$COPY_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $TEST_BUILD" "$COPY_APP/Contents/Info.plist"
+/usr/bin/codesign --force --deep --sign - "$COPY_APP" >/dev/null 2>&1
+/usr/bin/codesign --verify --deep --strict "$COPY_APP"
 
-echo "✅ 版本号已降低"
+SUCCESS=1
+echo "✅ Disposable update-check fixture prepared (original $SOURCE_APP untouched)."
+echo "   Copy path:    $COPY_APP"
+echo "   Copy version: $TEST_VERSION (build $TEST_BUILD)"
 echo ""
-echo "📋 修改后版本："
-defaults read "$INFO_PLIST" CFBundleShortVersionString
-defaults read "$INFO_PLIST" CFBundleVersion
-
+echo "🧪 Launch the disposable copy:"
+echo "   open '$COPY_APP'"
 echo ""
-echo "════════════════════════════════════════════════════════════════"
-echo "  🧪 开始测试"
-echo "════════════════════════════════════════════════════════════════"
-echo ""
-echo "1. 打开 'FluxMarkdown' 应用"
-echo "2. 点击 '检查更新...' 或按 ⌘U"
-echo "3. 应该检测到 v1.6.93"
-echo "4. 点击 'Install' 按钮"
-echo "5. 观察安装是否成功"
-echo ""
-echo "注意："
-echo "  • 远端 v1.6.93 没有修复（会失败）"
-echo "  • 这个测试只能验证「检查更新」功能"
-echo "  • 要测试修复效果，需要发布新版本"
-echo ""
-echo "恢复方法："
-echo "  ./scripts/install.sh"
-echo ""
+echo "🗑️  Cleanup when finished:"
+echo "   rm -rf '$WORK_DIR'"

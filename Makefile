@@ -52,13 +52,18 @@ ifeq ($(firstword $(MAKECMDGOALS)),release)
 .PHONY: major minor patch
 major minor patch:
 	@:
+ifneq ($(filter-out major minor patch,$(RELEASE_ARGS)),)
+$(error Invalid release goal(s): '$(RELEASE_ARGS)'. Usage: make release [major|minor|patch])
+endif
+ifneq ($(words $(RELEASE_ARGS)),0)
+ifneq ($(words $(RELEASE_ARGS)),1)
+$(error Too many release goals: '$(RELEASE_ARGS)'. Usage: make release [major|minor|patch])
+endif
+endif
 endif
 
 release:
-	@if [ "$(words $(RELEASE_ARGS))" -gt 1 ]; then \
-		echo "Usage: make release [major|minor|patch]" >&2; exit 2; \
-	fi
-	./scripts/release.sh $(RELEASE_ARGS)
+	./scripts/release.sh $(firstword $(RELEASE_ARGS))
 
 delete-release:
 	@if [ -z "$(VERSION)" ]; then \

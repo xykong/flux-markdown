@@ -1,0 +1,84 @@
+#!/bin/bash
+# Shared repository identity and authoritative GitHub access checks for release scripts.
+# Intended to be sourced by release.sh, publish-release.sh, delete_release.sh, and build-release-remotely.sh.
+
+resolve_canonical_release_repo() {
+    TARGET_REPO="${RELEASE_TARGET_REPO:-xykong/flux-markdown}"
+    if ! [[ "$TARGET_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+        echo "❌ Error: Invalid RELEASE_TARGET_REPO '$TARGET_REPO' (expected owner/repo)." >&2
+        return 1
+    fi
+    # Never let ambient GH_REPO redirect gh operations to a different repository.
+    unset GH_REPO
+    export TARGET_REPO
+}
+
+_extract_github_owner_repo() {
+    local url="$1"
+    python3 - "$url" <<'PY'
+import re, sys
+url = sys.argv[1].strip()
+patterns = [
+    r'^https?://github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$',
+    r'^git@github\.com:([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?$',
+    r'^ssh://git@github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$',
+]
+for pat in patterns:
+    m = re.match(pat, url)
+    if m:
+        print(m.group(1))
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+verify_origin_matches_target_repo() {
+    local fetch_url push_url fetch_repo push_repo expected_lower
+    fetch_url=$(git remote get-url origin 2>/dev/null) || {
+        echo "❌ Error: git remote 'origin' is not configured." >&2
+        return 1
+    }
+    push_url=$(git remote get-url --push origin 2>/dev/null) || {
+        echo "❌ Error: git push URL for remote 'origin' is not configured." >&2
+        return 1
+    }
+
+    fetch_repo=$(_extract_github_owner_repo "$fetch_url" 2>/dev/null || true)
+    push_repo=$(_extract_github_owner_repo "$push_url" 2>/dev/null || true)
+    expected_lower=$(printf '%s' "$TARGET_REPO" | tr '[:upper:]' '[:lower:]')
+
+    if [ "$(printf '%s' "$fetch_repo" | tr '[:upper:]' '[:lower:]')" != "$expected_lower" ]; then
+        echo "❌ Error: origin fetch URL ($fetch_url) does not match target repository $TARGET_REPO." >&2
+        return 1
+    fi
+    if [ "$(printf '%s' "$push_repo" | tr '[:upper:]' '[:lower:]')" != "$expected_lower" ]; then
+        echo "❌ Error: origin push URL ($push_url) does not match target repository $TARGET_REPO." >&2
+        return 1
+    fi
+}
+
+verify_github_repo_access() {
+    local err_file rc=0 actual_repo expected_lower
+    err_file=$(mktemp)
+    actual_repo=$(gh api "repos/$TARGET_REPO" --jq '.full_name' 2>"$err_file") || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "❌ Error: Cannot access GitHub repository $TARGET_REPO (refusing to infer missing releases from auth/repo errors):" >&2
+        cat "$err_file" >&2
+        rm -f "$err_file"
+        return 1
+    fi
+    expected_lower=$(printf '%s' "$TARGET_REPO" | tr '[:upper:]' '[:lower:]')
+    if [ "$(printf '%s' "$actual_repo" | tr '[:upper:]' '[:lower:]')" != "$expected_lower" ]; then
+        echo "❌ Error: GitHub API resolved repository '$actual_repo', expected '$TARGET_REPO'." >&2
+        rm -f "$err_file"
+        return 1
+    fi
+    # Confirm releases inventory endpoint is also readable for this repo.
+    if ! gh api "repos/$TARGET_REPO/releases?per_page=1" >/dev/null 2>"$err_file"; then
+        echo "❌ Error: Cannot read GitHub releases inventory for $TARGET_REPO:" >&2
+        cat "$err_file" >&2
+        rm -f "$err_file"
+        return 1
+    fi
+    rm -f "$err_file"
+}

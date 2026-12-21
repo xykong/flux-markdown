@@ -4,45 +4,48 @@
 
 ### 1. 启动日志监控
 ```bash
-./Tests/watch-console.sh
+log stream --predicate 'subsystem == "com.markdownquicklook.app"' --level debug
+```
+如需收集结构化的 Quick Look 会话诊断包，可运行：
+```bash
+bash scripts/diagnose-quicklook-session.sh
 ```
 
 ### 2. 预览测试文档
-在 Finder 中打开 `Tests/fixtures/images-test.md`，按空格键预览
+在 Finder 中打开 `Tests/fixtures/images-test.md`（或子目录中的 `Tests/fixtures/images/parent-link-test.md`），按空格键预览，或在 FluxMarkdown 宿主应用中打开。
 
 ### 3. 观察结果
 - 查看哪些图片能正常显示
-- 查看终端日志中的错误信息
+- 查看终端日志中的资源加载与安全边界日志
 
 ## 测试文件
 
-- `images-test.md` - 主测试文档（包含各种图片路径场景）
+- `images-test.md` - 主测试文档（文档同目录、子目录、特殊字符路径、Base64 与拒绝用例）
+- `images/parent-link-test.md` - 上级目录相对路径测试文档（引用 `../test-image.png`）
 - `test-image.png` - 同目录测试图片
 - `images/test-image.png` - 子目录测试图片
 - `images/logo.png` - Logo 测试图片
+- `test images/test image.png` - 含空格路径测试图片
+- `test-images/image (1).png` - 含括号和空格路径测试图片
 - `test1.png`, `test2.png`, `test3.png` - 并排显示测试图片
 
 ## 预期结果
 
-✅ **应该显示：**
+✅ **文档相对路径与内联资源（应正常显示）：**
 - 同目录下的图片 (`./test-image.png`)
-- 子目录下的图片 (`./images/test-image.png`)
-- 上级目录的图片 (`../test-image.png`) - 通过 Base64 转换
-- 用户主目录内的绝对路径 (`/Users/username/Desktop/pic.png`)
-- 网络图片 (HTTPS)
-- Base64 内嵌图片
+- 子目录下的图片 (`./images/test-image.png`, `./images/logo.png`)
+- 含空格路径（使用尖括号包裹 `<./test images/test image.png>`）与百分比编码路径 (`./test-images/image%20(1).png`)
+- 上级目录图片（在 `Tests/fixtures/images/parent-link-test.md` 中引用 `../test-image.png`；在沙箱化 Quick Look 中受文档目录边界限制，可在宿主 App 中查看或授权父目录）
+- Base64 内嵌图片 (`data:image/png;base64,...`)
+- 网络图片 (HTTPS，在开启外部图片加载时)
 
-⚠️ **不会显示：**
-- 用户主目录外的绝对路径（如 `/Users/Shared/...`）
-- 系统目录的图片（如 `/System/...`）
-- HTTP 图片（安全策略可能阻止）
-- 不存在的图片
+⚠️ **刻意拒绝或预期失败的用例（安全边界 / 负向测试）：**
+- 绝对文件系统路径（如 `/Users/Shared/test-image.png` 或 `file:///Users/Shared/test-image.png`）：默认受文档目录边界拒绝
+- 系统目录图片（如 `/System/...`）：拒绝访问
+- 不存在的相对路径 (`./does-not-exist.png`)：显示错误占位符与上下文反馈入口
 
 ## 诊断日志关键词
 
-在终端日志中查找：
-- `🔵 Start loading resource:` - 开始加载资源
-- `🟢 Successfully loaded:` - 加载成功
-- `🔴 Failed to load resource:` - 加载失败
-- `Image found:` - 发现图片（如果启用了增强日志）
-- `Image transformed:` - 路径转换（如果启用了增强日志）
+在 `log stream` 输出中查找：
+- `LocalSchemeHandler` - 本地图片授权与读取日志
+- `MarkdownImageDataCollector` - 图片发现与授权范围分析

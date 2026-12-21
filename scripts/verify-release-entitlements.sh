@@ -1,8 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
 ALLOW_HOST_ARCH=0
+SKIP_SOURCE_KEY_MATCH=0
 EXPECTED_VERSION="${EXPECTED_VERSION:-}"
+EXPECTED_SPARKLE_KEY="${EXPECTED_SPARKLE_KEY:-}"
+EXPECTED_FEED_URL="${EXPECTED_FEED_URL:-https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml}"
 TARGET_PATH=""
 
 while [ "$#" -gt 0 ]; do
@@ -12,8 +18,22 @@ while [ "$#" -gt 0 ]; do
             EXPECTED_VERSION="$2"
             shift 2
             ;;
+        --expected-sparkle-key)
+            [ "$#" -ge 2 ] || { echo "Missing value for --expected-sparkle-key" >&2; exit 2; }
+            EXPECTED_SPARKLE_KEY="$2"
+            shift 2
+            ;;
+        --expected-feed-url)
+            [ "$#" -ge 2 ] || { echo "Missing value for --expected-feed-url" >&2; exit 2; }
+            EXPECTED_FEED_URL="$2"
+            shift 2
+            ;;
         --allow-host-arch)
             ALLOW_HOST_ARCH=1
+            shift
+            ;;
+        --skip-source-key-match)
+            SKIP_SOURCE_KEY_MATCH=1
             shift
             ;;
         *)
@@ -21,7 +41,7 @@ while [ "$#" -gt 0 ]; do
                 TARGET_PATH="$1"
                 shift
             else
-                echo "Usage: $0 [--expected-version X.Y.Z] [--allow-host-arch] [APP_OR_DMG]" >&2
+                echo "Usage: $0 [--expected-version X.Y.Z] [--expected-sparkle-key KEY] [--expected-feed-url URL] [--allow-host-arch] [--skip-source-key-match] [APP_OR_DMG]" >&2
                 exit 2
             fi
             ;;
@@ -73,12 +93,26 @@ LAUNCHER_PATH="$APP_PATH/$LAUNCHER_RELATIVE_PATH"
 [ -d "$APPEX_PATH" ] || fail "QuickLook extension not found: $APPEX_PATH"
 [ -d "$LAUNCHER_PATH" ] || fail "Search launch service is missing from the release extension: $LAUNCHER_PATH"
 
-echo "🔐 Verifying bundle identifiers, versions, builds, and release flags..."
-python3 - "$APP_PATH" "$APPEX_PATH" "$LAUNCHER_PATH" "$EXPECTED_VERSION" <<'PY'
-import plistlib, re, sys
+SOURCE_INFO_PLIST=""
+if [ "$SKIP_SOURCE_KEY_MATCH" -eq 0 ] && [ -f "$PROJECT_ROOT/Sources/Markdown/Info.plist" ]; then
+    SOURCE_INFO_PLIST="$PROJECT_ROOT/Sources/Markdown/Info.plist"
+fi
+
+echo "🔐 Verifying bundle identifiers, versions, builds, Sparkle configuration, and release flags..."
+python3 - "$APP_PATH" "$APPEX_PATH" "$LAUNCHER_PATH" "$EXPECTED_VERSION" "$EXPECTED_SPARKLE_KEY" "$EXPECTED_FEED_URL" "$SOURCE_INFO_PLIST" <<'PY'
+import base64, plistlib, re, sys
 from pathlib import Path
 
-app_path, appex_path, launcher_path, expected_version = sys.argv[1:5]
+(
+    app_path,
+    appex_path,
+    launcher_path,
+    expected_version,
+    expected_sparkle_key,
+    expected_feed_url,
+    source_info_plist,
+) = sys.argv[1:8]
+
 bundles = [
     ("FluxMarkdown.app", Path(app_path) / "Contents/Info.plist", "com.xykong.Markdown"),
     ("MarkdownPreview.appex", Path(appex_path) / "Contents/Info.plist", "com.xykong.Markdown.QuickLook"),
@@ -86,10 +120,13 @@ bundles = [
 ]
 versions = set()
 builds = set()
+app_info = None
 for label, plist_path, expected_id in bundles:
     if not plist_path.is_file():
         sys.exit(f"Missing Info.plist for {label}: {plist_path}")
     info = plistlib.loads(plist_path.read_bytes())
+    if label == "FluxMarkdown.app":
+        app_info = info
     bundle_id = info.get("CFBundleIdentifier")
     if bundle_id != expected_id:
         sys.exit(f"{label} CFBundleIdentifier mismatch: expected {expected_id}, got {bundle_id!r}")
@@ -110,9 +147,49 @@ if len(versions) != 1 or len(builds) != 1:
 actual_version = next(iter(versions))
 if expected_version and actual_version != expected_version:
     sys.exit(f"Release version mismatch: expected {expected_version}, got {actual_version}")
+
+# Validate packaged Sparkle key and feed URL inside FluxMarkdown.app/Contents/Info.plist.
+feed_url = app_info.get("SUFeedURL")
+if not isinstance(feed_url, str) or feed_url != expected_feed_url:
+    sys.exit(f"FluxMarkdown.app SUFeedURL mismatch: expected {expected_feed_url!r}, got {feed_url!r}")
+
+pub_key = app_info.get("SUPublicEDKey")
+if not isinstance(pub_key, str) or not pub_key.strip() or pub_key == "SPARKLE_PUBLIC_KEY_PLACEHOLDER":
+    sys.exit(f"FluxMarkdown.app has missing or placeholder SUPublicEDKey: {pub_key!r}")
+try:
+    raw_pub = base64.b64decode(pub_key, validate=True)
+except Exception as exc:
+    sys.exit(f"FluxMarkdown.app SUPublicEDKey is not valid base64: {exc}")
+if len(raw_pub) != 32:
+    sys.exit(f"FluxMarkdown.app SUPublicEDKey must decode to 32 bytes, got {len(raw_pub)}")
+
+key_chain = app_info.get("SUPublicEDKeyChain")
+if key_chain is not None:
+    if not isinstance(key_chain, list) or not all(isinstance(k, str) for k in key_chain):
+        sys.exit("FluxMarkdown.app SUPublicEDKeyChain must be an array of strings")
+    for entry in key_chain:
+        try:
+            decoded = base64.b64decode(entry, validate=True)
+        except Exception as exc:
+            sys.exit(f"FluxMarkdown.app SUPublicEDKeyChain contains invalid base64: {exc}")
+        if len(decoded) != 32:
+            sys.exit(f"FluxMarkdown.app SUPublicEDKeyChain entry must decode to 32 bytes, got {len(decoded)}")
+    if pub_key not in key_chain:
+        sys.exit("FluxMarkdown.app SUPublicEDKey must be included in SUPublicEDKeyChain")
+
+if expected_sparkle_key and pub_key != expected_sparkle_key:
+    sys.exit(f"FluxMarkdown.app SUPublicEDKey ({pub_key!r}) does not match expected key ({expected_sparkle_key!r})")
+
+if not expected_sparkle_key and source_info_plist:
+    src_info = plistlib.loads(Path(source_info_plist).read_bytes())
+    src_key = src_info.get("SUPublicEDKey")
+    if not isinstance(src_key, str) or not src_key.strip() or src_key == "SPARKLE_PUBLIC_KEY_PLACEHOLDER":
+        sys.exit(f"Source Info.plist has missing or placeholder SUPublicEDKey: {src_key!r}")
+    if pub_key != src_key:
+        sys.exit(f"Packaged SUPublicEDKey ({pub_key!r}) differs from source Info.plist ({src_key!r})")
 PY
 
-echo "🔐 Verifying universal architectures and macOS 11.0 minimum deployment target..."
+echo "🔐 Verifying exact architectures and per-slice macOS 11.0 minimum deployment target..."
 BINARIES=(
     "$APP_PATH/Contents/MacOS/FluxMarkdown"
     "$APPEX_PATH/Contents/MacOS/MarkdownPreview"
@@ -126,15 +203,43 @@ fi
 
 for binary in "${BINARIES[@]}"; do
     [ -x "$binary" ] || fail "Missing executable binary: $binary"
-    for arch in "${REQUIRED_ARCHS[@]}"; do
-        /usr/bin/lipo "$binary" -verify_arch "$arch" || fail "Binary missing required architecture $arch: $binary"
-    done
+    actual_archs=$(/usr/bin/lipo -archs "$binary") || fail "Unable to inspect architectures via lipo: $binary"
+    python3 - "$binary" "$ALLOW_HOST_ARCH" "$actual_archs" "${REQUIRED_ARCHS[@]}" <<'PY'
+import sys
+
+binary = sys.argv[1]
+allow_host_arch = sys.argv[2] == "1"
+actual = sorted(sys.argv[3].split())
+required = sorted(sys.argv[4:])
+
+if not allow_host_arch:
+    if actual != required:
+        sys.exit(f"Binary architecture set mismatch for {binary}: expected exact {required}, got {actual}")
+else:
+    allowed = {"arm64", "x86_64"}
+    if not set(required).issubset(set(actual)):
+        sys.exit(f"Binary missing required host architecture {required} in {binary}: got {actual}")
+    unexpected = sorted(set(actual) - allowed)
+    if unexpected:
+        sys.exit(f"Binary contains unexpected architecture slice(s) {unexpected} in {binary}: got {actual}")
+PY
+
     if [ "$ALLOW_HOST_ARCH" -eq 0 ]; then
-        vtool_out=$(/usr/bin/xcrun vtool -show-build "$binary")
-        minos_count=$(printf '%s\n' "$vtool_out" | /usr/bin/awk '$1 == "minos" && $2 == "11.0" {n++} END {print n+0}')
-        if [ "$minos_count" -ne "${#REQUIRED_ARCHS[@]}" ]; then
-            fail "Binary deployment target is not macOS 11.0 across all slices ($minos_count/${#REQUIRED_ARCHS[@]}): $binary"
-        fi
+        for arch in "${REQUIRED_ARCHS[@]}"; do
+            vtool_out=$(/usr/bin/xcrun vtool -arch "$arch" -show-build "$binary") \
+                || fail "Failed to inspect build metadata via vtool for $arch slice of $binary"
+            python3 - "$binary" "$arch" "$vtool_out" <<'PY'
+import re, sys
+
+binary, arch, text = sys.argv[1:4]
+platform_matches = re.findall(r'^\s*platform\s+(\S+)\s*$', text, re.MULTILINE)
+minos_matches = re.findall(r'^\s*minos\s+(\S+)\s*$', text, re.MULTILINE)
+if len(platform_matches) != 1 or platform_matches[0] != "MACOS":
+    sys.exit(f"Unexpected macOS platform metadata for {arch} slice of {binary}: {platform_matches!r}")
+if len(minos_matches) != 1 or minos_matches[0] != "11.0":
+    sys.exit(f"Deployment target for {arch} slice of {binary} is not macOS 11.0 (got {minos_matches!r})")
+PY
+        done
     fi
 done
 
@@ -165,61 +270,8 @@ verify_entitlements_for_arch() {
         fail "MarkdownPreview.appex ($arch) is missing $REQUIRED_ENTITLEMENT"
     fi
 
-    printf '%s\n' "$raw_entitlements" | python3 - "$role" "$arch" <<'PY'
-import plistlib, sys
-
-role, arch = sys.argv[1], sys.argv[2]
-raw = sys.stdin.buffer.read()
-if not raw.strip():
-    sys.exit(f"{role} ({arch}): empty entitlements plist")
-entitlements = plistlib.loads(raw)
-
-expected_map = {
-    "FluxMarkdown.app": {
-        "com.apple.security.files.user-selected.read-only": True,
-        "com.apple.security.network.client": True,
-        "com.apple.security.cs.allow-jit": True,
-        "com.apple.security.print": True,
-        "com.apple.security.files.downloads.read-write": True,
-    },
-    "MarkdownPreview.appex": {
-        "com.apple.security.app-sandbox": True,
-        "com.apple.security.files.user-selected.read-only": True,
-        "com.apple.security.files.bookmarks.document-scope": True,
-        "com.apple.security.temporary-exception.files.home-relative-path.read-only": ["/"],
-        "com.apple.security.temporary-exception.files.home-relative-path.read-write": [
-            "/Library/Application Support/FluxMarkdown/Telemetry/",
-        ],
-        "com.apple.security.network.client": True,
-        "com.apple.security.cs.allow-jit": True,
-        "com.apple.security.print": True,
-        "com.apple.security.files.downloads.read-only": True,
-    },
-    "FluxMarkdownSearchLauncher.xpc": {
-        "com.apple.security.app-sandbox": True,
-        "com.apple.security.files.user-selected.read-only": True,
-        "com.apple.security.network.client": True,
-        "com.apple.security.temporary-exception.files.home-relative-path.read-write": [
-            "/Library/Application Support/FluxMarkdown/Telemetry/",
-            "/Library/Application Support/FluxMarkdown/FeedbackTransfers/",
-        ],
-    },
-}
-
-expected = expected_map[role]
-if entitlements != expected:
-    missing = sorted(set(expected) - set(entitlements))
-    extra = sorted(set(entitlements) - set(expected))
-    diff = {
-        k: (expected[k], entitlements[k])
-        for k in set(expected) & set(entitlements)
-        if expected[k] != entitlements[k] or type(expected[k]) is not type(entitlements[k])
-    }
-    sys.exit(
-        f"{role} ({arch}) release entitlements differ from audited policy: "
-        f"missing={missing} extra={extra} changed={diff}"
-    )
-PY
+    # Reserve stdin exclusively for the extracted XML plist by invoking the standalone Python validator.
+    printf '%s\n' "$raw_entitlements" | python3 "$SCRIPT_DIR/verify-entitlements-plist.py" "$role" "$arch"
 }
 
 echo "🔐 Verifying exact per-architecture release entitlements for all three bundles..."
@@ -229,4 +281,4 @@ for arch in "${REQUIRED_ARCHS[@]}"; do
     verify_entitlements_for_arch "$LAUNCHER_PATH" "FluxMarkdownSearchLauncher.xpc" "$arch"
 done
 
-echo "✅ Release artifact verified across all bundles, architectures, versions, and entitlements"
+echo "✅ Release artifact verified across all bundles, architectures, versions, Sparkle config, and entitlements"

@@ -43,7 +43,7 @@ function run(args){
     var uuid=/^[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/;
     if(!uuid.test(cfg.selfToken)||!uuid.test(cfg.finderToken)||cfg.selfToken===cfg.finderToken||!canonical(cfg.expectedExecutable))throw Error('Invalid session identity');
     function empty(){return {status:'unconfirmed',lastStage:null,identityMismatches:0,actualHost:'not-verified',attempts:[],events:[]};}
-    var out={schema:1,selfTest:empty(),finder:empty(),observed:choice(cfg.observed,['rendered','plain-text','blank','error','not-checked'],'not-reported'),capture:{stream:choice(cfg.stream,['completed','stopped','unavailable','exited-early','output-limit'],'unknown'),logRead:input.state,invalidRecords:invalid,eventLimitReached:records.length>1000,selfTestCommand:choice(cfg.selfTest,['rendered','unconfirmed','failed','timed-out','skipped'],'unknown')},visibleOutcomeMismatch:false,absenceIsNotProof:true,systemCandidateRecords:0};
+    var out={schema:1,selfTest:empty(),finder:empty(),observed:choice(cfg.observed,['rendered','plain-text','blank','error','not-checked'],'not-reported'),capture:{stream:choice(cfg.stream,['completed','stopped','unavailable','exited-early','output-limit'],'unknown'),logRead:input.state,invalidRecords:invalid,eventLimitReached:records.length>1000,selfTestCommand:choice(cfg.selfTest,['rendered','unconfirmed','failed','timed-out','skipped'],'unknown')},visibleOutcomeMismatch:false,visibleOutcomeCorrelation:'uncorrelated-no-rendered-full-attempt',absenceIsNotProof:true,systemCandidateRecords:0};
     var stages=['prepared','fileRead','fileReadFailed','handshake','handshakeTimeout','renderStarted','rendered','rendererFailed','renderUnverified','sourceMode'];
     var re=/^FluxQuickLookStage schema=2 token=([A-F0-9-]{36}) version=([A-Za-z0-9._-]{1,64}) build=([A-Za-z0-9._-]{1,32}) attempt=([A-F0-9-]{36}) context=(compact|quicklook|unknown) stage=([A-Za-z]+) error=(none|NSCocoaErrorDomain|NSPOSIXErrorDomain|NSURLErrorDomain|WKErrorDomain|other) code=(-?\d{1,10})$/;
     records.slice(0,1000).forEach(function(e){
@@ -63,10 +63,32 @@ function run(args){
         else out.capture.eventLimitReached=true;
     });
     [out.selfTest,out.finder].forEach(function(t){if(t.attempts.length>1)t.status='multiple-attempts';});
-    if(out.capture.eventLimitReached||input.state!=='read'||out.capture.stream==='output-limit'){
+    var captureComplete=!out.capture.eventLimitReached&&input.state==='read'&&out.capture.stream!=='output-limit';
+    if(!captureComplete){
         [out.selfTest,out.finder].forEach(function(t){if(t.status==='rendered')t.status='unconfirmed-incomplete-capture';});
     }
-    out.visibleOutcomeMismatch=out.finder.attempts.some(function(a){return a.status==='rendered';})&&['plain-text','blank','error'].indexOf(out.observed)>=0;
+    var negativeObserved=['plain-text','blank','error'].indexOf(out.observed)>=0;
+    var fullAttempts=out.finder.attempts.filter(function(a){return a.context==='quicklook';});
+    var compactAttempts=out.finder.attempts.filter(function(a){return a.context==='compact';});
+    if(!captureComplete){
+        out.visibleOutcomeCorrelation='uncorrelated-incomplete-capture';
+        out.visibleOutcomeMismatch=false;
+    }else if(out.finder.identityMismatches>0){
+        out.visibleOutcomeCorrelation='uncorrelated-identity-mismatch';
+        out.visibleOutcomeMismatch=false;
+    }else if(out.finder.attempts.length===1 && fullAttempts.length===1 && fullAttempts[0].status==='rendered'){
+        out.visibleOutcomeCorrelation=negativeObserved?'correlated-mismatch':'correlated';
+        out.visibleOutcomeMismatch=negativeObserved;
+    }else if(out.finder.attempts.length>1){
+        out.visibleOutcomeCorrelation='uncorrelated-mixed-attempts';
+        out.visibleOutcomeMismatch=false;
+    }else if(compactAttempts.length>0 && fullAttempts.length===0){
+        out.visibleOutcomeCorrelation='uncorrelated-compact-only';
+        out.visibleOutcomeMismatch=false;
+    }else{
+        out.visibleOutcomeCorrelation='uncorrelated-no-rendered-full-attempt';
+        out.visibleOutcomeMismatch=false;
+    }
     out.baseline={};
     if(cfg.baselinePath){var b=readLimited(cfg.baselinePath);out.capture.baselineRead=b.state;b.text.split('\n').forEach(function(line){var m=line.match(/^- (installedCopyEnabled|installedCopyRegistered|registeredCopies|otherRegisteredCopies|signature|diagnosticSessionSchema|registrationQuery): (true|false|valid|invalid|failed|\d{1,5})$/);if(m)out.baseline[m[1]]=m[2];});}
     out.processEvidence={expectedExtensionObserved:false,otherExtensionObserved:false,finderObserved:false,quickLookHostObserved:false,samples:0};
@@ -126,31 +148,67 @@ fixture="$output/flux-quicklook-probe-$finder_token.md"
 printf '# FluxMarkdown Quick Look Test\n\n**Rendered Markdown** confirms the extension was selected.\n\nThis temporary document contains no personal data.\n' > "$fixture"
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/PlugIns/MarkdownPreview.appex/Contents/Info.plist" 2>/dev/null || echo unknown)
 build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/PlugIns/MarkdownPreview.appex/Contents/Info.plist" 2>/dev/null || echo unknown)
-stream_state=unavailable;self_state=skipped;stream_pid=;samples_pid=;capture_pid=;watchdog_pid=;finished=0;stop_reason=duration
-stop_tree(){ local child; for child in $(/usr/bin/pgrep -P "$1" 2>/dev/null); do stop_tree "$child"; done; if kill -TERM "$1" 2>/dev/null;then sleep 0.1;kill -KILL "$1" 2>/dev/null || :;fi; }
+stream_state=unavailable;self_state=skipped
+stream_pid=;stream_lstart=
+samples_pid=;samples_lstart=
+capture_pid=;capture_lstart=
+watchdog_pid=;watchdog_lstart=
+finished=0;stop_reason=duration
+
+pid_lstart(){ /bin/ps -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//'; }
+pid_ppid(){ /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' '; }
+stop_tree(){
+ local pid=$1 expected_lstart=${2:-} expected_ppid=${3:-} cur_lstart cur_ppid child child_lstart
+ [ -n "$pid" ] && [ -n "$expected_lstart" ] || return 0
+ cur_lstart=$(pid_lstart "$pid")
+ [ "$cur_lstart" = "$expected_lstart" ] || return 0
+ if [ -n "$expected_ppid" ]; then
+  cur_ppid=$(pid_ppid "$pid")
+  [ "$cur_ppid" = "$expected_ppid" ] || return 0
+ fi
+ for child in $(/usr/bin/pgrep -P "$pid" 2>/dev/null); do
+  child_lstart=$(pid_lstart "$child")
+  [ -n "$child_lstart" ] && stop_tree "$child" "$child_lstart" "$pid"
+ done
+ cur_lstart=$(pid_lstart "$pid")
+ [ "$cur_lstart" = "$expected_lstart" ] || return 0
+ if kill -TERM "$pid" 2>/dev/null; then
+  sleep 0.1
+  # Re-verify process identity after sleep before escalating to SIGKILL so recycled PIDs are never killed.
+  if [ "$(pid_lstart "$pid")" = "$expected_lstart" ]; then
+   if [ -z "$expected_ppid" ] || [ "$(pid_ppid "$pid")" = "$expected_ppid" ]; then
+    kill -KILL "$pid" 2>/dev/null || :
+   fi
+  fi
+ fi
+}
 capture(){
  local name=$1 limit=$2;shift 2
  (ulimit -f 128;exec "$@") > "$raw/$name.txt" 2> "$raw/$name.stderr" & capture_pid=$!
- (sleep "$limit"; if kill -0 "$capture_pid" 2>/dev/null; then touch "$raw/$name.timeout";stop_tree "$capture_pid";fi) 2>/dev/null & watchdog_pid=$!
+ capture_lstart=$(pid_lstart "$capture_pid")
+ (sleep "$limit"; if [ -n "$capture_lstart" ] && [ "$(pid_lstart "$capture_pid")" = "$capture_lstart" ]; then touch "$raw/$name.timeout";stop_tree "$capture_pid" "$capture_lstart";fi) 2>/dev/null & watchdog_pid=$!
+ watchdog_lstart=$(pid_lstart "$watchdog_pid")
  local status=0;wait "$capture_pid" 2>/dev/null || status=$?
- stop_tree "$watchdog_pid";wait "$watchdog_pid" 2>/dev/null || :
- capture_pid=;watchdog_pid=
+ stop_tree "$watchdog_pid" "$watchdog_lstart" "$$";wait "$watchdog_pid" 2>/dev/null || :
+ capture_pid=;capture_lstart=;watchdog_pid=;watchdog_lstart=
  printf '%s exit=%s timeout=%s output-limit=%s\n' "$name" "$status" "$([ -f "$raw/$name.timeout" ] && echo yes || echo no)" "$([ "$status" = 153 ] && echo yes || echo no)" >> "$safe/collection-health.txt"
  return "$status"
 }
 finish(){
  [ "$finished" = 0 ] || return;finished=1
  trap '' INT TERM
- if [ -n "$capture_pid" ];then stop_tree "$capture_pid";wait "$capture_pid" 2>/dev/null || :;fi
- if [ -n "$watchdog_pid" ];then stop_tree "$watchdog_pid";wait "$watchdog_pid" 2>/dev/null || :;fi
+ if [ -n "$capture_pid" ];then stop_tree "$capture_pid" "$capture_lstart" "$$";wait "$capture_pid" 2>/dev/null || :;capture_pid=;capture_lstart=;fi
+ if [ -n "$watchdog_pid" ];then stop_tree "$watchdog_pid" "$watchdog_lstart" "$$";wait "$watchdog_pid" 2>/dev/null || :;watchdog_pid=;watchdog_lstart=;fi
  if [ -n "$samples_pid" ];then
   sample_state=stopped;kill -0 "$samples_pid" 2>/dev/null || sample_state=exited-early
-  stop_tree "$samples_pid";wait "$samples_pid" 2>/dev/null || :
+  stop_tree "$samples_pid" "$samples_lstart" "$$";wait "$samples_pid" 2>/dev/null || :
+  samples_pid=;samples_lstart=
   printf 'process-sampling=%s\n' "$sample_state" >> "$safe/collection-health.txt"
  fi
  if [ -n "$stream_pid" ];then
-  if kill -0 "$stream_pid" 2>/dev/null;then stop_tree "$stream_pid";stream_state=stopped;else stream_state=exited-early;fi
+  if kill -0 "$stream_pid" 2>/dev/null;then stop_tree "$stream_pid" "$stream_lstart" "$$";stream_state=stopped;else stream_state=exited-early;fi
   stream_exit=0;wait "$stream_pid" 2>/dev/null || stream_exit=$?
+  stream_pid=;stream_lstart=
   if [ "$stream_state" = exited-early ] && [ "$stream_exit" != 0 ];then stream_state=unavailable;fi
   [ "$stream_exit" != 153 ] || stream_state=output-limit
   printf 'stream exit=%s\n' "$stream_exit" >> "$safe/collection-health.txt"
@@ -186,6 +244,7 @@ trap 'stop_reason=terminated;finish;exit 143' TERM
 trap finish EXIT
 predicate="(subsystem == 'com.markdownquicklook.app' AND (eventMessage CONTAINS '$self_token' OR eventMessage CONTAINS '$finder_token')) OR ((process == 'pkd' OR process == 'sandboxd' OR process == 'amfid' OR process == 'syspolicyd') AND eventMessage CONTAINS 'com.xykong.Markdown')"
 (ulimit -f 4096;exec /usr/bin/log stream --style ndjson --level debug --predicate "$predicate") > "$raw/events.jsonl" 2> "$raw/stream.stderr" & stream_pid=$!
+stream_lstart=$(pid_lstart "$stream_pid")
 (
  ulimit -f 1024
  sample=0
@@ -197,6 +256,7 @@ predicate="(subsystem == 'com.markdownquicklook.app' AND (eventMessage CONTAINS 
   sleep 2
  done
 ) > "$raw/processes.txt" 2> "$raw/processes.stderr" & samples_pid=$!
+samples_lstart=$(pid_lstart "$samples_pid")
 capture baseline 8 "$exe" --quicklook-diagnostics || :
 if ! /usr/bin/grep -qx -- '- diagnosticSessionSchema: 2' "$raw/baseline.txt";then
  echo 'This app does not advertise stage tracing. Missing stages will remain unconfirmed; no repair is needed just to collect.'

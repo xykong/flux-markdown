@@ -1,11 +1,22 @@
 #!/bin/bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/release-repo-guard.sh
+source "$SCRIPT_DIR/release-repo-guard.sh"
+
 VERSION_FILE=".version"
 CHANGELOG_FILE="CHANGELOG.md"
 APPCAST_FILE="appcast.xml"
 DMG_PATH="build/artifacts/FluxMarkdown.dmg"
-MANIFEST_FILE="build/artifacts/release-manifest.json"
+ISOLATED_BUILD_DIR=""
+
+cleanup() {
+    if [ -n "$ISOLATED_BUILD_DIR" ] && [ -d "$ISOLATED_BUILD_DIR" ]; then
+        rm -rf "$ISOLATED_BUILD_DIR"
+    fi
+}
+trap cleanup EXIT
 
 if ! command -v gh &> /dev/null; then
     echo "❌ Error: 'gh' (GitHub CLI) is not installed." >&2
@@ -18,10 +29,23 @@ if [ -n "${LOCAL_DEPLOYMENT_TARGET:-}" ]; then
     exit 1
 fi
 
+if [ "$#" -gt 1 ]; then
+    echo "❌ Error: Too many arguments. Usage: $0 [major|minor|patch|--resume]" >&2
+    exit 2
+fi
+
 RESUME=false
-if [ "${1:-}" = "--resume" ]; then RESUME=true; fi
-BUMP_TYPE=${1:-minor}
-if $RESUME; then BUMP_TYPE=patch; fi
+if [ "${1:-}" = "--resume" ]; then
+    RESUME=true
+    BUMP_TYPE="patch"
+else
+    BUMP_TYPE="${1:-minor}"
+fi
+
+if [[ "$BUMP_TYPE" != "major" && "$BUMP_TYPE" != "minor" && "$BUMP_TYPE" != "patch" ]]; then
+    echo "❌ Error: Invalid bump type '$BUMP_TYPE'. Use major, minor, or patch." >&2
+    exit 2
+fi
 
 if [ "$(git branch --show-current)" != "master" ]; then
     echo "Release requires master" >&2
@@ -36,14 +60,8 @@ if [ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "tru
     exit 1
 fi
 
-if [[ "$BUMP_TYPE" == "minus" ]]; then
-    BUMP_TYPE="minor"
-fi
-
-if [[ "$BUMP_TYPE" != "major" && "$BUMP_TYPE" != "minor" && "$BUMP_TYPE" != "patch" ]]; then
-    echo "❌ Error: Invalid bump type '$BUMP_TYPE'. Use major, minor, or patch." >&2
-    exit 1
-fi
+resolve_canonical_release_repo
+verify_origin_matches_target_repo
 
 if [ ! -f "$VERSION_FILE" ]; then
     echo "1.0.0" > "$VERSION_FILE"
@@ -58,7 +76,6 @@ major="${BASH_REMATCH[1]}"
 minor="${BASH_REMATCH[2]}"
 prev_build="${BASH_REMATCH[3]}"
 
-# Get current git commit count for build number alignment
 COMMIT_COUNT=$(git rev-list --count HEAD)
 if ! [[ "$COMMIT_COUNT" =~ ^[0-9]+$ ]]; then
     echo "❌ Error: Invalid git commit count: '$COMMIT_COUNT'" >&2
@@ -84,8 +101,9 @@ NEW_FULL_VERSION="$major.$minor.$build"
 check_remote_release_not_published() {
     local tag="$1"
     local gh_out gh_err err_file rc=0
+    verify_github_repo_access
     err_file=$(mktemp)
-    gh_out=$(gh release view "$tag" --json isDraft,assets 2>"$err_file") || rc=$?
+    gh_out=$(gh release view "$tag" --repo "$TARGET_REPO" --json databaseId,isDraft,assets 2>"$err_file") || rc=$?
     gh_err=$(cat "$err_file")
     rm -f "$err_file"
     if [ "$rc" -eq 0 ]; then
@@ -98,30 +116,75 @@ if not data.get("isDraft", False):
 if data.get("assets"):
     sys.exit(f"❌ Refusing to re-prepare {tag}: draft release already has uploaded assets. Use scripts/publish-release.sh to verify/resume.")
 PY
-    elif printf '%s' "$gh_err" | grep -qiE 'release not found|HTTP 404'; then
+    elif printf '%s' "$gh_err" | grep -qiE 'release not found'; then
         return 0
     else
-        echo "❌ Error: Failed to verify GitHub release state for $tag: $gh_err" >&2
+        echo "❌ Error: Failed to verify GitHub release state for $tag on $TARGET_REPO: $gh_err" >&2
+        exit 1
+    fi
+}
+
+check_remote_tag_absent() {
+    local tag="$1"
+    local remote_out
+    remote_out=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
+    if [ -n "$remote_out" ]; then
+        echo "❌ Error: Remote tag refs/tags/$tag already exists on origin. Use --resume only for a prepared local tag, or investigate the conflict before releasing." >&2
         exit 1
     fi
 }
 
 if $RESUME; then
     NEW_FULL_VERSION="$CURRENT_FULL_VERSION"
-    git rev-parse "v$NEW_FULL_VERSION^{commit}" >/dev/null
-    [ "$(git show "v$NEW_FULL_VERSION:.version")" = "$NEW_FULL_VERSION" ] || exit 1
-    git merge-base --is-ancestor "v$NEW_FULL_VERSION" HEAD
-    if ! git diff --quiet "v$NEW_FULL_VERSION" -- Sources web-renderer project.yml Makefile scripts; then
-        echo "Build inputs differ from the prepared tag; resume from an isolated checkout of that tag." >&2
+    TAG="v$NEW_FULL_VERSION"
+    TAG_COMMIT=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+    [ "$(git show "refs/tags/$TAG:.version" | tr -d '[:space:]')" = "$NEW_FULL_VERSION" ] || {
+        echo "❌ Tag $TAG .version does not match $NEW_FULL_VERSION" >&2
+        exit 1
+    }
+    # Validate complete post-tag commit history BEFORE any push or build.
+    python3 scripts/release-manifest.py verify-history "$TAG_COMMIT"
+
+    VERSIONED_MANIFEST="build/artifacts/release-manifest-v${NEW_FULL_VERSION}.json"
+    PREP_FILE="build/artifacts/prep-v${NEW_FULL_VERSION}.json"
+    if [ -f "$VERSIONED_MANIFEST" ]; then
+        echo "❌ Existing $VERSIONED_MANIFEST found for $TAG. Do not overwrite local release evidence; use scripts/publish-release.sh or archive the prior attempt explicitly." >&2
         exit 1
     fi
-    [ -f release_notes_tmp.md ] || { echo "Missing prepared release notes; recover them before resuming" >&2; exit 1; }
-    check_remote_release_not_published "v$NEW_FULL_VERSION"
-    if [ -f "$MANIFEST_FILE" ]; then
-        echo "❌ Existing $MANIFEST_FILE found for v$NEW_FULL_VERSION. Do not overwrite local release evidence; use scripts/publish-release.sh or archive the prior attempt explicitly." >&2
+    [ -f "$PREP_FILE" ] || {
+        echo "❌ Missing per-version preparation metadata $PREP_FILE; recover frozen preparation evidence before resuming." >&2
+        exit 1
+    }
+    [ -f release_notes_tmp.md ] || {
+        echo "❌ Missing prepared release notes; recover them before resuming" >&2
+        exit 1
+    }
+    python3 - "$PREP_FILE" "$NEW_FULL_VERSION" "$TAG_COMMIT" "release_notes_tmp.md" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+prep_path, version, tag_commit, notes_path = sys.argv[1:5]
+prep = json.loads(Path(prep_path).read_text(encoding='utf-8'))
+if prep.get('version') != version or prep.get('commit') != tag_commit:
+    sys.exit(f"❌ Preparation metadata in {prep_path} does not match v{version} ({tag_commit})")
+notes_bytes = Path(notes_path).read_bytes()
+if not notes_bytes.strip():
+    sys.exit("❌ release_notes_tmp.md is empty; refusing resume")
+actual_sha = hashlib.sha256(notes_bytes).hexdigest()
+if actual_sha != prep.get('notes_sha256'):
+    sys.exit(f"❌ release_notes_tmp.md digest ({actual_sha}) differs from frozen preparation digest ({prep.get('notes_sha256')})")
+PY
+
+    # If remote tag exists, ensure it points to the exact same commit before pushing.
+    REMOTE_TAG_INFO=$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+    REMOTE_TAG_COMMIT=$(printf '%s\n' "$REMOTE_TAG_INFO" | awk -v ref="refs/tags/$TAG^{}" '$2 == ref {print $1; found=1} END {if (!found) exit 1}' 2>/dev/null || printf '%s\n' "$REMOTE_TAG_INFO" | awk -v ref="refs/tags/$TAG" '$2 == ref {print $1}')
+    if [ -n "$REMOTE_TAG_COMMIT" ] && [ "$REMOTE_TAG_COMMIT" != "$TAG_COMMIT" ]; then
+        echo "❌ Remote tag $TAG ($REMOTE_TAG_COMMIT) differs from local tag ($TAG_COMMIT)" >&2
         exit 1
     fi
+    check_remote_release_not_published "$TAG"
 else
+    TAG="v$NEW_FULL_VERSION"
     # Ensure monotonic Sparkle build number against previous .version and existing appcast.xml.
     if [ "$build" -le "$prev_build" ]; then
         echo "❌ Error: Computed build ($build) is not greater than previous build ($prev_build)." >&2
@@ -142,17 +205,19 @@ if new_build <= max_build:
     sys.exit(f"❌ Error: New Sparkle build ({new_build}) must exceed highest published appcast build ({max_build}).")
 PY
     fi
-    if git rev-parse --verify "refs/tags/v$NEW_FULL_VERSION" >/dev/null 2>&1; then
+    if git rev-parse --verify "refs/tags/$TAG" >/dev/null 2>&1; then
         echo "Tag already exists. Use scripts/release.sh --resume to rebuild the prepared version." >&2
         exit 1
     fi
-    check_remote_release_not_published "v$NEW_FULL_VERSION"
+    check_remote_tag_absent "$TAG"
+    check_remote_release_not_published "$TAG"
     echo "🎯 Target Version: $NEW_FULL_VERSION"
 
     echo "📝 Extracting user-facing release notes..."
-    RELEASE_NOTES_FILE="release_notes_tmp.md"
+    mkdir -p build/artifacts
+    TMP_NOTES=$(mktemp "build/artifacts/.release-notes-v${NEW_FULL_VERSION}.XXXXXX")
 
-    python3 - "$CHANGELOG_FILE" > "$RELEASE_NOTES_FILE" <<'PY'
+    if ! python3 - "$CHANGELOG_FILE" > "$TMP_NOTES" <<'PY'
 import re, sys
 
 BLACKLIST = ['架构', 'Architecture', '内部', 'Internal', '构建', 'Build', '测试', 'Test', 'CI', 'Refactor']
@@ -192,9 +257,19 @@ if not final_notes or not any(l.strip().startswith('-') for l in final_notes.spl
     sys.exit('❌ Error: CHANGELOG.md [Unreleased] section has no user-facing entries. Document changes before releasing.')
 print(final_notes)
 PY
+    then
+        rm -f "$TMP_NOTES"
+        exit 1
+    fi
+
+    VERSIONED_NOTES="build/artifacts/release-notes-v${NEW_FULL_VERSION}.md"
+    mv "$TMP_NOTES" "$VERSIONED_NOTES"
+    TMP_COPY=$(mktemp ".release_notes_tmp.XXXXXX")
+    cp "$VERSIONED_NOTES" "$TMP_COPY"
+    mv "$TMP_COPY" release_notes_tmp.md
 
     echo "✅ Release notes extracted:"
-    cat "$RELEASE_NOTES_FILE"
+    cat release_notes_tmp.md
     echo "----------------------------------------"
 
     echo "$NEW_FULL_VERSION" > "$VERSION_FILE"
@@ -207,26 +282,85 @@ _无待发布的变更_\\
 ## [$NEW_FULL_VERSION] - $DATE_STR/" "$CHANGELOG_FILE" > "$TEMP_CHANGELOG"
     mv "$TEMP_CHANGELOG" "$CHANGELOG_FILE"
 
-    echo "💾 Committing changes..."
-    git add "$VERSION_FILE" "$CHANGELOG_FILE"
+    echo "💾 Committing version bump (path-limited)..."
+    COMMIT_PATHS=("$VERSION_FILE" "$CHANGELOG_FILE")
+    git add -- "$VERSION_FILE" "$CHANGELOG_FILE"
     if git ls-files --error-unmatch .build_number >/dev/null 2>&1; then
-        git rm .build_number
+        git rm -- .build_number
+        COMMIT_PATHS+=(".build_number")
     fi
     if git ls-files --error-unmatch scripts/increment_version.sh >/dev/null 2>&1; then
-        git rm scripts/increment_version.sh
+        git rm -- scripts/increment_version.sh
+        COMMIT_PATHS+=("scripts/increment_version.sh")
     fi
 
-    git commit -m "chore(release): bump version to $NEW_FULL_VERSION"
-    git tag "v$NEW_FULL_VERSION"
+    git commit --only -m "chore(release): bump version to $NEW_FULL_VERSION" -- "${COMMIT_PATHS[@]}"
+    git tag "$TAG"
+    TAG_COMMIT=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+
+    # Persist immutable per-version preparation metadata atomically at tag creation.
+    python3 - "build/artifacts/prep-v${NEW_FULL_VERSION}.json" "$NEW_FULL_VERSION" "$TAG" "$TAG_COMMIT" "$VERSIONED_NOTES" <<'PY'
+import hashlib, json, os, subprocess, sys, tempfile
+from pathlib import Path
+
+prep_path, version, tag, commit, notes_path = sys.argv[1:6]
+notes_sha = hashlib.sha256(Path(notes_path).read_bytes()).hexdigest()
+changelog_sha = hashlib.sha256(subprocess.check_output(['git', 'show', f'refs/tags/{tag}:CHANGELOG.md'])).hexdigest()
+payload = json.dumps({
+    'version': version,
+    'tag': tag,
+    'commit': commit,
+    'notes_path': notes_path,
+    'notes_sha256': notes_sha,
+    'changelog_sha256': changelog_sha,
+}, indent=2, sort_keys=True) + '\n'
+target = Path(prep_path)
+target.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp = tempfile.mkstemp(prefix='.prep-', suffix='.tmp', dir=str(target.parent))
+try:
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, target)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
 fi
 
-# Both first preparation and resume synchronize the existing tag before building.
-git push origin master
-git push origin "v$NEW_FULL_VERSION"
+# Atomically synchronize master and tag to origin before building.
+git push --atomic origin HEAD:master "refs/tags/$TAG"
 
-echo "🔨 Building project and DMG..."
+echo "🔨 Building project and DMG from exact tag $TAG..."
 if [ "${RELEASE_REMOTE_BUILD:-0}" = 1 ]; then
-    RELEASE_APP_PATH=$(./scripts/build-release-remotely.sh "v$NEW_FULL_VERSION")
+    RELEASE_APP_PATH=$(./scripts/build-release-remotely.sh "refs/tags/$TAG")
+    export RELEASE_APP_PATH
+else
+    # Never inherit an unverified ambient RELEASE_APP_PATH or build from a working tree containing untracked files.
+    unset RELEASE_APP_PATH
+    ISOLATED_BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/flux-release-build-v${NEW_FULL_VERSION}.XXXXXX")
+    echo "📂 Extracting clean isolated checkout of $TAG into $ISOLATED_BUILD_DIR..."
+    git archive "refs/tags/$TAG" | tar -x -C "$ISOLATED_BUILD_DIR"
+    (
+        cd "$ISOLATED_BUILD_DIR"
+        make generate
+        xcodebuild build \
+            -project FluxMarkdown.xcodeproj \
+            -scheme Markdown \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            ARCHS='arm64 x86_64' \
+            ONLY_ACTIVE_ARCH=NO \
+            CONFIGURATION_BUILD_DIR="$ISOLATED_BUILD_DIR/build/release" \
+            CODE_SIGN_IDENTITY=- \
+            -quiet
+    )
+    RELEASE_APP_PATH="$ISOLATED_BUILD_DIR/build/release/FluxMarkdown.app"
+    ./scripts/verify-release-entitlements.sh --expected-version "$NEW_FULL_VERSION" "$RELEASE_APP_PATH"
     export RELEASE_APP_PATH
 fi
 make dmg
@@ -241,12 +375,18 @@ MACPORTS_TARBALL="build/artifacts/FluxMarkdown-${NEW_FULL_VERSION}-macports-sour
 if ./scripts/create_macports_tarball.sh "$NEW_FULL_VERSION"; then
     echo "✅ MacPorts tarball created: $MACPORTS_TARBALL"
     if [ -f "macports/Portfile" ]; then
-        git add macports/Portfile
-        if ! git diff --cached --quiet; then
-            git commit -m "chore(macports): update Portfile checksums for v$NEW_FULL_VERSION"
+        STAGED_OTHER=$(git diff --cached --name-only | awk '$0 != "macports/Portfile" && $0 != ""')
+        if [ -n "$STAGED_OTHER" ]; then
+            echo "❌ Error: Unrelated staged files detected before committing macports/Portfile:" >&2
+            printf '%s\n' "$STAGED_OTHER" >&2
+            exit 1
         fi
-        git push origin master
-        echo "✅ macports/Portfile committed"
+        if ! git diff --quiet -- macports/Portfile || ! git diff --cached --quiet -- macports/Portfile; then
+            git add -- macports/Portfile
+            git commit --only -m "chore(macports): update Portfile checksums for $TAG" -- macports/Portfile
+            git push origin HEAD:master
+            echo "✅ macports/Portfile committed"
+        fi
     fi
 else
     echo "❌ MacPorts tarball creation failed; release preparation stopped" >&2

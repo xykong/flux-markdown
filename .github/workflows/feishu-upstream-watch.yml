@@ -13,6 +13,14 @@ on:
         description: Explicitly initialize or reset the baseline cursor after cache eviction
         type: boolean
         default: false
+      resolve_pending:
+        description: Reconcile an interrupted delivery after checking Feishu (none, delivered, or retry)
+        type: choice
+        default: none
+        options:
+          - none
+          - delivered
+          - retry
 
 permissions:
   contents: read
@@ -34,9 +42,10 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .upstream-watch/state.json
-          key: upstream-5412-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: upstream-5412-v1-
-      - name: Check public hosting request and notify
+          key: upstream-5412-v2-${{ github.run_id }}-${{ github.run_attempt }}-committed
+          restore-keys: upstream-5412-v2-
+      - id: prepare
+        name: Prepare pending upstream notification (no webhook sent yet)
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
@@ -44,12 +53,33 @@ jobs:
           FEISHU_MENTION_OPEN_ID: ${{ vars.FEISHU_MENTION_OPEN_ID }}
           UPSTREAM_CACHE_HIT: ${{ steps.restore-state.outputs.cache-hit }}
           UPSTREAM_ALLOW_BASELINE_INIT: ${{ github.event.inputs.initialize_baseline || 'false' }}
+          UPSTREAM_RESOLVE_PENDING: ${{ github.event.inputs.resolve_pending || 'none' }}
         with:
           script: |
-            await require(`${process.env.GITHUB_WORKSPACE}/scripts/feishu-upstream-watch.cjs`).run({ github, context, core });
-      # Preserve pending deliveries even when the notification request fails.
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: always() && hashFiles('.upstream-watch/state.json') != ''
+            await require(`${process.env.GITHUB_WORKSPACE}/scripts/feishu-upstream-watch.cjs`).runPrepare({ github, context, core });
+      # Durable remote checkpoint BEFORE sending the Feishu webhook: if the runner dies right after
+      # webhook acceptance, the next run restores this pending record and refuses automatic resend.
+      - name: Persist pending delivery outside runner before webhook send
+        if: steps.prepare.outputs.has_pending == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .upstream-watch/state.json
-          key: upstream-5412-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          key: upstream-5412-v2-${{ github.run_id }}-${{ github.run_attempt }}-pending
+      - id: deliver
+        name: Deliver remotely-checkpointed Feishu notification
+        if: steps.prepare.outputs.has_pending == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+          FEISHU_MENTION_OPEN_ID: ${{ vars.FEISHU_MENTION_OPEN_ID }}
+        with:
+          script: |
+            await require(`${process.env.GITHUB_WORKSPACE}/scripts/feishu-upstream-watch.cjs`).runDeliver({ core });
+      # Persist committed cursor (or baseline/resolved state) after delivery succeeds or on baseline init.
+      - name: Persist committed upstream cursor
+        if: (steps.prepare.outputs.has_pending == 'true' && steps.deliver.outcome == 'success') || (steps.prepare.outputs.has_pending == 'false' && steps.prepare.outputs.state_status == 'baseline-initialized') || (github.event.inputs.resolve_pending && github.event.inputs.resolve_pending != 'none' && steps.prepare.outcome == 'success')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .upstream-watch/state.json
+          key: upstream-5412-v2-${{ github.run_id }}-${{ github.run_attempt }}-committed

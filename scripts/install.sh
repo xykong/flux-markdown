@@ -12,15 +12,127 @@ SKIP_BUILD=${2:-false}
 INSTALL_MODE=${3:-development}
 EXPLICIT_APP_PATH=${4:-${APP_PATH:-}}
 
+APP_DIR="${FLUX_INSTALL_APPDIR:-/Applications}"
+DEFAULTS_BIN="${FLUX_DEFAULTS_BIN:-/usr/bin/defaults}"
+LSREGISTER_BIN="${FLUX_LSREGISTER_BIN:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
+PLUGINKIT_BIN="${FLUX_PLUGINKIT_BIN:-/usr/bin/pluginkit}"
+LOCK_TIMEOUT="${FLUX_INSTALL_LOCK_TIMEOUT:-60}"
+
 TEMP_QUICKLOOK_ENTITLEMENTS=""
 STAGE_DIR=""
 SWIFT_TMP_DIR=""
-TARGET_APP="/Applications/FluxMarkdown.app"
-SWAPPED=false
+LOCK_DIR="$APP_DIR/.flux-install.lock"
+LOCK_ACQUIRED=false
+TARGET_APP="$APP_DIR/FluxMarkdown.app"
+STAGED_OBJECT_ID=""
+PLACED=false
+QL_PREFS_SNAPSHOT=""
+QL_PREFS_MODIFIED=false
+
+acquire_install_lock() {
+    mkdir -p "$APP_DIR"
+    local deadline=$((SECONDS + LOCK_TIMEOUT))
+    local my_lstart
+    my_lstart=$(/bin/ps -p "$$" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' || echo "unknown")
+    while true; do
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            printf '%s\n%s\n' "$$" "$my_lstart" > "$LOCK_DIR/owner"
+            LOCK_ACQUIRED=true
+            return 0
+        fi
+        # Reclaim lock only if owner record exists and owner PID+lstart is no longer live.
+        if [ -f "$LOCK_DIR/owner" ]; then
+            local owner_pid owner_lstart current_lstart
+            owner_pid=$(sed -n '1p' "$LOCK_DIR/owner" 2>/dev/null || true)
+            owner_lstart=$(sed -n '2p' "$LOCK_DIR/owner" 2>/dev/null || true)
+            if [[ "$owner_pid" =~ ^[0-9]+$ ]]; then
+                current_lstart=$(/bin/ps -p "$owner_pid" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' || true)
+                if [ -z "$current_lstart" ] || { [ -n "$owner_lstart" ] && [ "$current_lstart" != "$owner_lstart" ]; }; then
+                    rm -rf "$LOCK_DIR" 2>/dev/null || true
+                    continue
+                fi
+            fi
+        fi
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "❌ Timed out waiting for concurrent installer lock: $LOCK_DIR" >&2
+            return 1
+        fi
+        sleep 0.2
+    done
+}
+
+release_install_lock() {
+    if [ "$LOCK_ACQUIRED" = true ] && [ -d "$LOCK_DIR" ]; then
+        local owner_pid
+        owner_pid=$(sed -n '1p' "$LOCK_DIR/owner" 2>/dev/null || true)
+        if [ "$owner_pid" = "$$" ]; then
+            rm -rf "$LOCK_DIR" 2>/dev/null || true
+        fi
+        LOCK_ACQUIRED=false
+    fi
+}
+
+snapshot_ql_keys() {
+    local out_json="$1"
+    python3 - "$DEFAULTS_BIN" "$out_json" <<'PY'
+import json, plistlib, subprocess, sys
+from pathlib import Path
+
+defaults_bin, out_path = sys.argv[1:3]
+domain = "com.apple.preferences.extensions.QuickLook"
+res = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True)
+data = plistlib.loads(res.stdout) if res.returncode == 0 and res.stdout else {}
+snapshot = {
+    "hasDisplayOrder": "displayOrder" in data,
+    "displayOrder": data.get("displayOrder") if isinstance(data.get("displayOrder"), list) else None,
+    "hasUserHasOrdered": "userHasOrdered" in data,
+    "userHasOrdered": data.get("userHasOrdered") if isinstance(data.get("userHasOrdered"), bool) else None,
+}
+Path(out_path).write_text(json.dumps(snapshot), encoding="utf-8")
+PY
+}
+
+restore_ql_keys() {
+    local snap_json="$1"
+    python3 - "$DEFAULTS_BIN" "$snap_json" <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+
+defaults_bin, snap_path = sys.argv[1:3]
+domain = "com.apple.preferences.extensions.QuickLook"
+snap = json.loads(Path(snap_path).read_text(encoding="utf-8"))
+errors = []
+
+if snap.get("hasDisplayOrder") and isinstance(snap.get("displayOrder"), list):
+    items = [x for x in snap["displayOrder"] if isinstance(x, str)]
+    r = subprocess.run([defaults_bin, "write", domain, "displayOrder", "-array", *items], capture_output=True, text=True)
+    if r.returncode != 0:
+        errors.append(f"displayOrder restore failed: {r.stderr.strip()}")
+elif not snap.get("hasDisplayOrder"):
+    r = subprocess.run([defaults_bin, "delete", domain, "displayOrder"], capture_output=True, text=True)
+    if r.returncode != 0 and "does not exist" not in (r.stderr + r.stdout).lower():
+        errors.append(f"displayOrder delete failed: {r.stderr.strip()}")
+
+if snap.get("hasUserHasOrdered") and isinstance(snap.get("userHasOrdered"), bool):
+    val = "true" if snap["userHasOrdered"] else "false"
+    r = subprocess.run([defaults_bin, "write", domain, "userHasOrdered", "-bool", val], capture_output=True, text=True)
+    if r.returncode != 0:
+        errors.append(f"userHasOrdered restore failed: {r.stderr.strip()}")
+elif not snap.get("hasUserHasOrdered"):
+    r = subprocess.run([defaults_bin, "delete", domain, "userHasOrdered"], capture_output=True, text=True)
+    if r.returncode != 0 and "does not exist" not in (r.stderr + r.stdout).lower():
+        errors.append(f"userHasOrdered delete failed: {r.stderr.strip()}")
+
+if errors:
+    sys.stderr.write("⚠️  Quick Look preference rollback warning: " + "; ".join(errors) + "\n")
+    raise SystemExit(1)
+PY
+}
 
 cleanup() {
     local status=$?
     trap - EXIT
+    local keep_stage=false
     if [ -n "$TEMP_QUICKLOOK_ENTITLEMENTS" ] && [ -f "$TEMP_QUICKLOOK_ENTITLEMENTS" ]; then
         rm -f "$TEMP_QUICKLOOK_ENTITLEMENTS"
     fi
@@ -28,19 +140,39 @@ cleanup() {
         rm -rf "$SWIFT_TMP_DIR"
     fi
     if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
-        if [ "$status" -ne 0 ] && { [ "$SWAPPED" = true ] || [ -e "$STAGE_DIR/previous.app" ]; }; then
-            rm -rf "$TARGET_APP"
-            if [ -e "$STAGE_DIR/previous.app" ]; then
-                if mv "$STAGE_DIR/previous.app" "$TARGET_APP"; then
-                    echo "⚠️  Installation failed; previous /Applications/FluxMarkdown.app restored." >&2
+        if [ "$status" -ne 0 ]; then
+            if [ "$PLACED" = true ] && { [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; }; then
+                local current_id
+                current_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
+                if [ -n "$STAGED_OBJECT_ID" ] && [ "$current_id" = "$STAGED_OBJECT_ID" ]; then
+                    rm -rf "$TARGET_APP"
                 else
-                    echo "❌ Installation failed and automatic restore failed; previous app preserved at $STAGE_DIR/previous.app" >&2
-                    exit "$status"
+                    keep_stage=true
+                    echo "⚠️  $TARGET_APP ownership changed during rollback; leaving current target untouched and preserving backup at $STAGE_DIR/previous.app" >&2
                 fi
             fi
+            if [ "$keep_stage" = false ] && { [ -e "$STAGE_DIR/previous.app" ] || [ -L "$STAGE_DIR/previous.app" ]; }; then
+                if [ ! -e "$TARGET_APP" ] && [ ! -L "$TARGET_APP" ]; then
+                    if mv "$STAGE_DIR/previous.app" "$TARGET_APP"; then
+                        echo "⚠️  Installation failed; previous $TARGET_APP restored." >&2
+                    else
+                        keep_stage=true
+                        echo "❌ Installation failed and automatic restore failed; previous app preserved at $STAGE_DIR/previous.app" >&2
+                    fi
+                else
+                    keep_stage=true
+                    echo "⚠️  $TARGET_APP already exists; preserving previous app backup at $STAGE_DIR/previous.app" >&2
+                fi
+            fi
+            if [ "$QL_PREFS_MODIFIED" = true ] && [ -n "$QL_PREFS_SNAPSHOT" ] && [ -f "$QL_PREFS_SNAPSHOT" ]; then
+                restore_ql_keys "$QL_PREFS_SNAPSHOT" || true
+            fi
         fi
-        rm -rf "$STAGE_DIR"
+        if [ "$keep_stage" = false ]; then
+            rm -rf "$STAGE_DIR"
+        fi
     fi
+    release_install_lock
     exit "$status"
 }
 trap cleanup EXIT
@@ -71,16 +203,20 @@ if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
     exit 1
 fi
 
-# Validate required nested components exist before touching /Applications
+# Validate required nested components exist before touching target app directory
 [ -x "$APP_PATH/Contents/MacOS/FluxMarkdown" ] || { echo "❌ Missing host binary in $APP_PATH" >&2; exit 1; }
 [ -d "$APP_PATH/Contents/PlugIns/MarkdownPreview.appex" ] || { echo "❌ Missing MarkdownPreview.appex in $APP_PATH" >&2; exit 1; }
 [ -d "$APP_PATH/Contents/PlugIns/MarkdownPreview.appex/Contents/XPCServices/FluxMarkdownSearchLauncher.xpc" ] || { echo "❌ Missing FluxMarkdownSearchLauncher.xpc in $APP_PATH" >&2; exit 1; }
 
 echo "📋 Found app at: $APP_PATH"
 echo "📋 Configuration: $CONFIGURATION"
-echo "📋 Staging bundle on target volume before replacing existing installation..."
+echo "📋 Acquiring installer lock and staging bundle on target volume..."
 
-STAGE_DIR=$(umask 077 && mktemp -d "/Applications/.flux-dev-install.XXXXXX")
+acquire_install_lock
+STAGE_DIR=$(umask 077 && mktemp -d "$APP_DIR/.flux-dev-install.XXXXXX")
+QL_PREFS_SNAPSHOT="$STAGE_DIR/ql-prefs-snapshot.json"
+snapshot_ql_keys "$QL_PREFS_SNAPSHOT" || true
+
 INSTALLED_APP_PATH="$STAGE_DIR/FluxMarkdown.app"
 /usr/bin/ditto "$APP_PATH" "$INSTALLED_APP_PATH"
 
@@ -116,18 +252,23 @@ else
     /usr/bin/codesign --verify --strict --deep --verbose=2 "$INSTALLED_APP_PATH"
 fi
 
-# 3. Remove quarantine attribute on staged bundle, then swap atomically with backup
-echo "🔓 Removing quarantine attribute and swapping into /Applications..."
+# 3. Remove quarantine attribute on staged bundle, record object identity, then swap atomically with backup
+echo "🔓 Removing quarantine attribute and swapping into $APP_DIR..."
 /usr/bin/xattr -cr "$INSTALLED_APP_PATH"
+STAGED_OBJECT_ID=$(/usr/bin/stat -f '%d:%i' "$INSTALLED_APP_PATH")
 if [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; then
     mv "$TARGET_APP" "$STAGE_DIR/previous.app"
 fi
-SWAPPED=true
+if [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; then
+    echo "❌ Target $TARGET_APP unexpectedly reappeared before placement; aborting." >&2
+    exit 1
+fi
 mv "$INSTALLED_APP_PATH" "$TARGET_APP"
+PLACED=true
 
 # 4. Register with LaunchServices
 echo "🔧 Registering with system..."
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP"
+"$LSREGISTER_BIN" -f "$TARGET_APP"
 
 # 5. Reset QuickLook cache (before launching app)
 echo "🔄 Resetting QuickLook cache..."
@@ -135,23 +276,25 @@ qlmanage -r
 
 # 5a. Enable QuickLook extension (required on macOS Ventura+)
 echo "🔌 Enabling QuickLook extension..."
-pluginkit -e use -i com.xykong.Markdown.QuickLook
+"$PLUGINKIT_BIN" -e use -i com.xykong.Markdown.QuickLook
 
 # 5b. Ensure FluxMarkdown is FIRST in the QuickLook extension display order (even if already present later in the list).
 echo "📋 Setting QuickLook extension priority..."
 PRIORITY_OK=false
-if python3 - <<'PY'
+QL_PREFS_MODIFIED=true
+if python3 - "$DEFAULTS_BIN" <<'PY'
 import plistlib, subprocess, sys
+defaults_bin = sys.argv[1]
 domain = "com.apple.preferences.extensions.QuickLook"
 target = "com.xykong.Markdown.QuickLook"
-res = subprocess.run(["defaults", "export", domain, "-"], capture_output=True)
+res = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True)
 data = plistlib.loads(res.stdout) if res.returncode == 0 and res.stdout else {}
 current = data.get("displayOrder")
 order = [item for item in (current if isinstance(current, list) else []) if isinstance(item, str) and item != target]
 new_order = [target] + order
-subprocess.run(["defaults", "write", domain, "displayOrder", "-array", *new_order], check=True)
-subprocess.run(["defaults", "write", domain, "userHasOrdered", "-bool", "true"], check=True)
-verify = subprocess.run(["defaults", "export", domain, "-"], capture_output=True, check=True)
+subprocess.run([defaults_bin, "write", domain, "displayOrder", "-array", *new_order], check=True)
+subprocess.run([defaults_bin, "write", domain, "userHasOrdered", "-bool", "true"], check=True)
+verify = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True, check=True)
 updated = plistlib.loads(verify.stdout).get("displayOrder")
 if not isinstance(updated, list) or not updated or updated[0] != target:
     sys.exit("displayOrder verification failed")
@@ -226,7 +369,7 @@ echo "  ✅ Installation Complete - $CONFIGURATION Configuration"
 echo "════════════════════════════════════════════════════════════════"
 echo ""
 echo "📋 What was done:"
-echo "   ✓ Application staged, verified, and installed to /Applications"
+echo "   ✓ Application staged, verified, and installed to $TARGET_APP"
 echo "   ✓ Quarantine attribute removed (xattr -cr)"
 echo "   ✓ Registered with system LaunchServices"
 echo "   ✓ QuickLook extension enabled (pluginkit)"

@@ -37,9 +37,10 @@ final class ReleaseEntitlementsTests: XCTestCase {
         XCTAssertTrue(previewRelease.contains("com.apple.security.app-sandbox"))
     }
 
-    func testReleaseVerificationRejectsDebugEntitlements() throws {
+    func testReleaseVerificationRejectsDebugEntitlementsAndExecutesPlistValidator() throws {
+        let root = projectRoot()
         let script = try String(
-            contentsOf: projectRoot().appendingPathComponent("scripts/verify-release-entitlements.sh"),
+            contentsOf: root.appendingPathComponent("scripts/verify-release-entitlements.sh"),
             encoding: .utf8
         )
 
@@ -47,6 +48,42 @@ final class ReleaseEntitlementsTests: XCTestCase {
         XCTAssertTrue(script.contains("com.apple.security.temporary-exception.files.absolute-path.read-only"))
         XCTAssertTrue(script.contains("/Users/"))
         XCTAssertTrue(script.contains("release entitlements must not include"))
+        XCTAssertTrue(script.contains("verify-entitlements-plist.py"))
+
+        // Execute the real Python validator via stdin with a valid plist, an integer-for-bool plist, and a debug entitlement plist.
+        let validator = root.appendingPathComponent("scripts/verify-entitlements-plist.py").path
+        func runValidator(role: String, plist: [String: Any]) throws -> Int32 {
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            proc.arguments = [validator, role, "arm64"]
+            let inPipe = Pipe()
+            proc.standardInput = inPipe
+            proc.standardOutput = Pipe()
+            proc.standardError = Pipe()
+            try proc.run()
+            inPipe.fileHandleForWriting.write(data)
+            inPipe.fileHandleForWriting.closeFile()
+            proc.waitUntilExit()
+            return proc.terminationStatus
+        }
+
+        let validApp: [String: Any] = [
+            "com.apple.security.files.user-selected.read-only": true,
+            "com.apple.security.network.client": true,
+            "com.apple.security.cs.allow-jit": true,
+            "com.apple.security.print": true,
+            "com.apple.security.files.downloads.read-write": true,
+        ]
+        XCTAssertEqual(try runValidator(role: "FluxMarkdown.app", plist: validApp), 0)
+
+        var badInt = validApp
+        badInt["com.apple.security.print"] = 1 // integer instead of boolean
+        XCTAssertNotEqual(try runValidator(role: "FluxMarkdown.app", plist: badInt), 0)
+
+        var badDebug = validApp
+        badDebug["com.apple.security.get-task-allow"] = true
+        XCTAssertNotEqual(try runValidator(role: "FluxMarkdown.app", plist: badDebug), 0)
     }
 
     private func projectRoot() -> URL {

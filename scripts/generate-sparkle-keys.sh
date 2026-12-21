@@ -1,6 +1,7 @@
 #!/bin/bash
 
 set -euo pipefail
+umask 077
 
 ROTATE=0
 if [ "${1:-}" = "--rotate" ]; then
@@ -17,12 +18,22 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 KEYS_DIR="$PROJECT_ROOT/.sparkle-keys"
 PUBLIC_KEY_FILE="$KEYS_DIR/sparkle_public_key.txt"
 PRIVATE_KEY_FILE="$KEYS_DIR/sparkle_private_key.pem"
+STAGING_DIR=""
+
+cleanup() {
+    if [ -n "$STAGING_DIR" ] && [ -d "$STAGING_DIR" ]; then
+        rm -rf "$STAGING_DIR"
+    fi
+}
+trap cleanup EXIT
 
 echo "🔐 Sparkle Key Generator"
 echo "======================="
 echo ""
 
+HAVE_EXISTING=0
 if [ -e "$PUBLIC_KEY_FILE" ] || [ -e "$PRIVATE_KEY_FILE" ]; then
+    HAVE_EXISTING=1
     echo "⚠️  Existing Sparkle key file(s) found in $KEYS_DIR:" >&2
     [ -e "$PUBLIC_KEY_FILE" ] && echo "   Public key:  $PUBLIC_KEY_FILE" >&2
     [ -e "$PRIVATE_KEY_FILE" ] && echo "   Private key: $PRIVATE_KEY_FILE" >&2
@@ -32,7 +43,7 @@ if [ -e "$PUBLIC_KEY_FILE" ] || [ -e "$PRIVATE_KEY_FILE" ]; then
     fi
     echo ""
     REPLY="n"
-    if ! read -p "Do you want to rotate and REPLACE existing keys? (y/N): " -n 1 -r; then
+    if ! read -p "Do you want to rotate and REPLACE existing keys (existing pair will be backed up)? (y/N): " -n 1 -r; then
         REPLY="n"
     fi
     echo
@@ -44,20 +55,78 @@ if [ -e "$PUBLIC_KEY_FILE" ] || [ -e "$PRIVATE_KEY_FILE" ]; then
 fi
 
 mkdir -p "$KEYS_DIR"
+chmod 700 "$KEYS_DIR"
 
-echo "📝 Generating new EdDSA key pair..."
+# Generate and validate the new Ed25519 key pair in an isolated private staging directory
+# BEFORE touching or backing up any currently active keys.
+STAGING_DIR=$(mktemp -d "$KEYS_DIR/.staging.XXXXXX")
+chmod 700 "$STAGING_DIR"
+STAGE_PRIV="$STAGING_DIR/sparkle_private_key.pem"
+STAGE_PUB="$STAGING_DIR/sparkle_public_key.txt"
+
+echo "📝 Generating new EdDSA key pair in isolated staging directory..."
 echo ""
 
-openssl genpkey -algorithm ed25519 -out "$PRIVATE_KEY_FILE"
+OPENSSL_BIN="${FLUX_OPENSSL_BIN:-}"
+if [ -z "$OPENSSL_BIN" ]; then
+    for candidate in /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl "$(command -v openssl 2>/dev/null || true)" /usr/bin/openssl; do
+        if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+            OPENSSL_BIN="$candidate"
+            break
+        fi
+    done
+fi
+[ -n "$OPENSSL_BIN" ] && [ -x "$OPENSSL_BIN" ] || { echo "❌ OpenSSL binary not found." >&2; exit 1; }
 
-openssl pkey -in "$PRIVATE_KEY_FILE" -pubout -outform DER | tail -c 32 | base64 > "$PUBLIC_KEY_FILE"
+"$OPENSSL_BIN" genpkey -algorithm ed25519 -out "$STAGE_PRIV"
+chmod 600 "$STAGE_PRIV"
 
+PUB_DER="$STAGING_DIR/pub.der"
+"$OPENSSL_BIN" pkey -in "$STAGE_PRIV" -pubout -outform DER -out "$PUB_DER"
+
+PUBLIC_KEY=$(python3 - "$PUB_DER" "$STAGE_PUB" <<'PY'
+import base64, sys
+from pathlib import Path
+
+der = Path(sys.argv[1]).read_bytes()
+prefix = bytes.fromhex("302a300506032b6570032100")
+if len(der) != 44 or not der.startswith(prefix):
+    sys.exit(f"❌ Unexpected Ed25519 SPKI DER output (len={len(der)})")
+raw_pub = der[len(prefix):]
+b64 = base64.b64encode(raw_pub).decode("ascii")
+Path(sys.argv[2]).write_text(b64 + "\n", encoding="ascii")
+print(b64)
+PY
+)
+chmod 644 "$STAGE_PUB"
+
+# Round-trip sign + verify self-check using the staged key pair before activating.
+if "$OPENSSL_BIN" version | grep -vq "LibreSSL"; then
+    PROBE_MSG="$STAGING_DIR/probe.bin"
+    PROBE_SIG="$STAGING_DIR/probe.sig"
+    printf 'flux-sparkle-key-self-check' > "$PROBE_MSG"
+    "$OPENSSL_BIN" pkeyutl -sign -inkey "$STAGE_PRIV" -rawin -in "$PROBE_MSG" -out "$PROBE_SIG"
+    SIG_B64=$(python3 -c 'import base64, pathlib, sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii"))' "$PROBE_SIG")
+    python3 "$SCRIPT_DIR/verify-ed25519.py" "$PROBE_MSG" "$SIG_B64" "$PUBLIC_KEY"
+fi
+
+# Back up previous pair on rotation before atomic activation.
+BACKUP_DIR=""
+if [ "$HAVE_EXISTING" -eq 1 ]; then
+    BACKUP_DIR="$KEYS_DIR/backups/$(date -u +%Y%m%dT%H%M%SZ)"
+    mkdir -p "$BACKUP_DIR"
+    chmod 700 "$BACKUP_DIR"
+    [ -e "$PRIVATE_KEY_FILE" ] && cp -p "$PRIVATE_KEY_FILE" "$BACKUP_DIR/"
+    [ -e "$PUBLIC_KEY_FILE" ] && cp -p "$PUBLIC_KEY_FILE" "$BACKUP_DIR/"
+    echo "📦 Previous keys backed up to: $BACKUP_DIR"
+fi
+
+mv "$STAGE_PRIV" "$PRIVATE_KEY_FILE"
+mv "$STAGE_PUB" "$PUBLIC_KEY_FILE"
 chmod 600 "$PRIVATE_KEY_FILE"
 chmod 644 "$PUBLIC_KEY_FILE"
 
-PUBLIC_KEY=$(cat "$PUBLIC_KEY_FILE")
-
-echo "✅ Keys generated successfully!"
+echo "✅ Keys generated and verified successfully!"
 echo ""
 echo "📁 Location: $KEYS_DIR/"
 echo ""
@@ -68,42 +137,41 @@ echo "🔒 Private Key (keep secret!):"
 echo "   $PRIVATE_KEY_FILE"
 echo ""
 echo "⚠️  IMPORTANT:"
-echo "   1. Add the public key to Sources/Markdown/Info.plist:"
-echo "      Replace 'SPARKLE_PUBLIC_KEY_PLACEHOLDER' with the key above"
-echo ""
-echo "   2. Keep the private key SECRET!"
-echo "      - Never commit it to git"
-echo "      - Store it in a secure location"
-echo "      - Use it only for signing releases"
-echo ""
-echo "   3. The .sparkle-keys/ directory is already in .gitignore"
+echo "   1. Keep both the previous and new public keys in SUPublicEDKeyChain during key rotation"
+echo "      so existing installations can upgrade across the transition."
+echo "   2. Import the new key into your Keychain Sparkle signing account (SPARKLE_ACCOUNT)"
+echo "      before running ./scripts/generate-appcast.sh."
+echo "   3. Never commit .sparkle-keys/ to git (already in .gitignore)."
 echo ""
 
 cat > "$KEYS_DIR/README.md" <<EOF
 # Sparkle Keys
 
-Generated on: $(date)
+Generated on: $(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
 ## Files
 
 - \`sparkle_public_key.txt\` - Public key for verifying updates (safe to share)
-- \`sparkle_private_key.pem\` - Private key for signing updates (KEEP SECRET!)
+- \`sparkle_private_key.pem\` - Private key backup (KEEP SECRET, mode 0600)
+- \`backups/\` - Previous rotated key pairs (preserved for recovery)
 
 ## Usage
 
 ### Public Key
-Add to \`Sources/Markdown/Info.plist\`:
+Configure \`Sources/Markdown/Info.plist\`:
 
 \`\`\`xml
 <key>SUPublicEDKey</key>
-<string>$(cat "$PUBLIC_KEY_FILE")</string>
+<string>$PUBLIC_KEY</string>
 \`\`\`
 
-### Private Key
-Use with \`sign_update\` tool when releasing:
+During key rotation, keep both old and new keys in \`SUPublicEDKeyChain\` until clients have upgraded.
+
+### Signing Releases
+Publication signs via Sparkle's Keychain account (\`SPARKLE_ACCOUNT\`), verified against the packaged \`SUPublicEDKey\`:
 
 \`\`\`bash
-./sign_update build/FluxMarkdown.dmg .sparkle-keys/sparkle_private_key.pem
+SPARKLE_ACCOUNT=<your-sparkle-account> ./scripts/generate-appcast.sh build/artifacts/FluxMarkdown.dmg
 \`\`\`
 
 ## Security
@@ -111,13 +179,6 @@ Use with \`sign_update\` tool when releasing:
 ⚠️ **NEVER commit the private key to version control!**
 
 The \`.sparkle-keys/\` directory is in \`.gitignore\`.
-
-## Backup
-
-Store the private key in a secure location:
-- Password manager
-- Encrypted backup
-- Secure key management service
 EOF
 
 if ! grep -q "^\.sparkle-keys/" "$PROJECT_ROOT/.gitignore" 2>/dev/null; then
@@ -126,7 +187,7 @@ if ! grep -q "^\.sparkle-keys/" "$PROJECT_ROOT/.gitignore" 2>/dev/null; then
 fi
 
 echo "✨ Done! Next steps:"
-echo "   1. Update Info.plist with the public key"
-echo "   2. Run 'make generate' to regenerate Xcode project"
-echo "   3. Build and test the app"
+echo "   1. Update Info.plist SUPublicEDKey / SUPublicEDKeyChain"
+echo "   2. Import the key into your Sparkle Keychain signing account (SPARKLE_ACCOUNT)"
+echo "   3. Run 'make generate' to regenerate Xcode project"
 echo ""

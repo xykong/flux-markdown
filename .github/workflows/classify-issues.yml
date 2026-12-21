@@ -7,6 +7,10 @@ on:
 permissions:
   issues: write
 
+concurrency:
+  group: classify-issue-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
 jobs:
   classify-issue:
     name: Classify issue with AI
@@ -24,12 +28,13 @@ jobs:
           script: |
             const title = process.env.ISSUE_TITLE || '';
             const body = process.env.ISSUE_BODY || '';
-            const currentLabels = context.payload.issue.labels.map(l => l.name);
+            const issueNumber = context.payload.issue.number;
 
             // Strict code-enforced allowlists; lifecycle labels (done, pending-release, etc.) are never eligible.
             const ALLOWED_TYPES = new Set(['bug', 'enhancement', 'feature-request', 'question']);
             const ALLOWED_COMPONENTS = new Set(['renderer', 'quicklook', 'pdf-export', 'window', 'install', 'app-icon']);
             const ALLOWED_PLATFORMS = new Set(['platform: macOS Tahoe', 'platform: macOS Sequoia']);
+            const FORBIDDEN_LIFECYCLE = new Set(['done', 'pending-release', 'wontfix', 'duplicate', 'invalid']);
 
             const systemPrompt = [
               'You are a GitHub issue classifier for FluxMarkdown, a macOS QuickLook extension for Markdown files.',
@@ -59,8 +64,7 @@ jobs:
 
             const userPrompt = `Issue title: ${title}\nIssue body: ${body}`;
 
-            let candidates = [];
-
+            let classification;
             try {
               const endpoint = process.env.AZURE_OPENAI_ENDPOINT;
               if (!endpoint || !process.env.AZURE_OPENAI_API_KEY) {
@@ -93,37 +97,47 @@ jobs:
 
               const jsonMatch = content.match(/\{[\s\S]*\}/);
               if (!jsonMatch) throw new Error('No JSON in response: ' + content);
-              const classification = JSON.parse(jsonMatch[0]);
-
-              // Only add a type label if the issue does not already carry one (prevents conflicting types on edit).
-              const hasExistingType = currentLabels.some(l => ALLOWED_TYPES.has(l));
-              if (!hasExistingType && typeof classification.type === 'string' && ALLOWED_TYPES.has(classification.type)) {
-                candidates.push(classification.type);
-              }
-              if (Array.isArray(classification.components)) {
-                for (const c of classification.components) {
-                  if (typeof c === 'string' && ALLOWED_COMPONENTS.has(c)) candidates.push(c);
-                }
-              }
-              if (Array.isArray(classification.platforms)) {
-                for (const p of classification.platforms) {
-                  if (typeof p === 'string' && ALLOWED_PLATFORMS.has(p)) candidates.push(p);
-                }
-              }
+              classification = JSON.parse(jsonMatch[0]);
             } catch (err) {
               console.error('AI classification failed:', err.message);
               return;
             }
 
-            const repoLabels = await github.rest.issues.listLabelsForRepo({
+            // Re-read the CURRENT live issue right before applying labels so an intervening
+            // maintainer edit or rapid re-run cannot produce conflicting type labels.
+            const { data: liveIssue } = await github.rest.issues.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber
+            });
+            const currentLabels = (liveIssue.labels || []).map(l => (typeof l === 'string' ? l : l.name));
+            const hasExistingType = currentLabels.some(l => ALLOWED_TYPES.has(l));
+
+            const candidates = [];
+            if (!hasExistingType && typeof classification.type === 'string' && ALLOWED_TYPES.has(classification.type)) {
+              candidates.push(classification.type);
+            }
+            if (Array.isArray(classification.components)) {
+              for (const c of classification.components) {
+                if (typeof c === 'string' && ALLOWED_COMPONENTS.has(c)) candidates.push(c);
+              }
+            }
+            if (Array.isArray(classification.platforms)) {
+              for (const p of classification.platforms) {
+                if (typeof p === 'string' && ALLOWED_PLATFORMS.has(p)) candidates.push(p);
+              }
+            }
+
+            // Paginate ALL repository labels (not just the first 100).
+            const allRepoLabels = await github.paginate(github.rest.issues.listLabelsForRepo, {
               owner: context.repo.owner,
               repo: context.repo.repo,
               per_page: 100
             });
-            const validLabelNames = new Set(repoLabels.data.map(l => l.name));
+            const validLabelNames = new Set(allRepoLabels.map(l => l.name));
 
             const newLabels = [...new Set(candidates)].filter(l =>
-              validLabelNames.has(l) && !currentLabels.includes(l)
+              !FORBIDDEN_LIFECYCLE.has(l) && validLabelNames.has(l) && !currentLabels.includes(l)
             );
 
             if (newLabels.length === 0) {
@@ -135,6 +149,6 @@ jobs:
             await github.rest.issues.addLabels({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              issue_number: context.payload.issue.number,
+              issue_number: issueNumber,
               labels: newLabels
             });

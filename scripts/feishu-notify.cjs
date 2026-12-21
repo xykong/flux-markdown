@@ -1,6 +1,164 @@
 const { createHmac } = require('node:crypto');
 
 const clean = (value, limit = 1200) => String(value || '').replace(/</g, '＜').replace(/>/g, '＞').slice(0, limit);
+
+function isExpectedRepoUrl(url, expectedRepo) {
+  if (typeof url !== 'string' || !url) return false;
+  const prefix = `https://github.com/${expectedRepo}`;
+  return url === prefix || url.startsWith(`${prefix}/`);
+}
+
+function assertPositiveInt(value, label) {
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(`Invalid or missing ${label}`);
+  }
+  return value;
+}
+
+/**
+ * Bind an untrusted workflow_run review artifact to trusted GitHub run metadata and authoritative API objects.
+ * Never forwards unverified reviewer identities, review states, or arbitrary off-repo URLs.
+ */
+async function resolveTrustedReviewEvent({ run, event, expectedRepo, github }) {
+  if (!run || typeof run !== 'object') throw new Error('Missing workflow_run metadata');
+  if (run.repository?.full_name !== expectedRepo) throw new Error('Unexpected review repository');
+  if (!['pull_request_review', 'pull_request_review_comment'].includes(run.event)) {
+    throw new Error('Unexpected review event');
+  }
+  if (!event || typeof event !== 'object') throw new Error('Invalid review event artifact');
+  if (event.eventName !== run.event) throw new Error('Artifact eventName does not match workflow_run.event');
+  if (event.payload?.repository?.full_name !== expectedRepo) {
+    throw new Error('Artifact repository does not match expected repository');
+  }
+  if (event.runId !== undefined && event.runId !== run.id) {
+    throw new Error('Artifact runId does not match workflow_run.id');
+  }
+
+  const prNumber = assertPositiveInt(event.payload?.pull_request?.number, 'pull_request.number');
+  if (Array.isArray(run.pull_requests) && run.pull_requests.length > 0) {
+    const allowedPrNumbers = new Set(run.pull_requests.map(p => p?.number).filter(Number.isInteger));
+    if (allowedPrNumbers.size > 0 && !allowedPrNumbers.has(prNumber)) {
+      throw new Error(`Artifact PR #${prNumber} is not bound to workflow_run pull_requests`);
+    }
+  }
+
+  // Reject any off-repository URL injected into the artifact before making API calls.
+  const artifactUrls = [
+    event.payload?.repository?.html_url,
+    event.payload?.pull_request?.html_url,
+    event.payload?.review?.html_url,
+    event.payload?.comment?.html_url,
+  ].filter(Boolean);
+  for (const url of artifactUrls) {
+    if (!isExpectedRepoUrl(url, expectedRepo)) {
+      throw new Error(`Untrusted destination URL outside ${expectedRepo}: ${url}`);
+    }
+  }
+
+  const [owner, repo] = expectedRepo.split('/');
+  const repoHtmlUrl = `https://github.com/${expectedRepo}`;
+  const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+  if (!pr || pr.number !== prNumber || !isExpectedRepoUrl(pr.html_url, expectedRepo)) {
+    throw new Error(`Authoritative PR #${prNumber} verification failed`);
+  }
+
+  const trustedRepo = { full_name: expectedRepo, html_url: repoHtmlUrl };
+  const trustedPR = { number: pr.number, title: pr.title, html_url: pr.html_url };
+  const action = String(event.payload?.action || '');
+
+  if (run.event === 'pull_request_review') {
+    const reviewId = assertPositiveInt(event.payload?.review?.id, 'review.id');
+    try {
+      const { data: review } = await github.rest.pulls.getReview({
+        owner,
+        repo,
+        pull_number: prNumber,
+        review_id: reviewId,
+      });
+      if (!isExpectedRepoUrl(review.html_url, expectedRepo)) {
+        throw new Error('Unexpected review URL from GitHub API');
+      }
+      return {
+        eventName: 'pull_request_review',
+        payload: {
+          action: action || 'submitted',
+          repository: trustedRepo,
+          sender: { login: review.user?.login || 'GitHub' },
+          pull_request: trustedPR,
+          review: {
+            state: review.state,
+            body: review.body || '',
+            html_url: review.html_url,
+          },
+        },
+      };
+    } catch (err) {
+      if (err?.status !== 404) throw err;
+      return {
+        eventName: 'pull_request_review',
+        payload: {
+          action: action || 'submitted',
+          repository: trustedRepo,
+          sender: { login: 'unverified (review unavailable)' },
+          pull_request: trustedPR,
+          review: {
+            state: 'unverified',
+            body: `审核 #${reviewId} 已不可用或已删除（未转发未经核验的 artifact 内容）`,
+            html_url: trustedPR.html_url,
+          },
+        },
+      };
+    }
+  }
+
+  // pull_request_review_comment
+  const commentId = assertPositiveInt(event.payload?.comment?.id, 'comment.id');
+  try {
+    const { data: comment } = await github.rest.pulls.getReviewComment({
+      owner,
+      repo,
+      comment_id: commentId,
+    });
+    const commentPrUrl = comment.pull_request_url || '';
+    if (commentPrUrl && !commentPrUrl.endsWith(`/pulls/${prNumber}`)) {
+      throw new Error(`Review comment #${commentId} does not belong to PR #${prNumber}`);
+    }
+    if (!isExpectedRepoUrl(comment.html_url, expectedRepo)) {
+      throw new Error('Unexpected review comment URL from GitHub API');
+    }
+    return {
+      eventName: 'pull_request_review_comment',
+      payload: {
+        action: action || 'created',
+        repository: trustedRepo,
+        sender: { login: comment.user?.login || 'GitHub' },
+        pull_request: trustedPR,
+        comment: {
+          path: comment.path || '',
+          body: comment.body || '',
+          html_url: comment.html_url,
+        },
+      },
+    };
+  } catch (err) {
+    if (err?.status !== 404) throw err;
+    return {
+      eventName: 'pull_request_review_comment',
+      payload: {
+        action: action || 'deleted',
+        repository: trustedRepo,
+        sender: { login: 'unverified (comment deleted)' },
+        pull_request: trustedPR,
+        comment: {
+          path: '',
+          body: `代码行评论 #${commentId} 已删除或不可用（未转发未经核验的 artifact 内容）`,
+          html_url: trustedPR.html_url,
+        },
+      },
+    };
+  }
+}
+
 function buildMessage(event, payload, mention = '') {
   if (mention && !/^ou_[a-zA-Z0-9_-]+$/.test(mention)) throw new Error('Invalid mention Open ID');
   const repo = payload.repository;
@@ -59,4 +217,5 @@ async function sendMessage(message, { url, secret = '', fetchImpl = fetch, now =
     return { accepted: true, mentionConfigured: /<at user_id=/.test(message.content?.text || '') };
   }
 }
-module.exports = { buildMessage, sendMessage };
+
+module.exports = { buildMessage, sendMessage, resolveTrustedReviewEvent, isExpectedRepoUrl };

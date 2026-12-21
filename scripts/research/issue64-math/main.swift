@@ -83,9 +83,28 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         if message.name == "errorFeedback" {
             // Test-only recorder: never execute recovery, open a browser or send a report.
-            guard let body = message.body as? [String: String],
-                  Set(body.keys) == Set(["action", "kind", "generation", "id", "reason"]),
-                  let data = try? JSONSerialization.data(withJSONObject: body),
+            guard let body = message.body as? [String: Any] else { exit(3) }
+            let requiredKeys: Set<String> = ["action", "kind", "generation", "id", "reason"]
+            let optionalKeys: Set<String> = ["lineStart", "lineEnd"]
+            let keys = Set(body.keys)
+            guard requiredKeys.isSubset(of: keys),
+                  keys.isSubset(of: requiredKeys.union(optionalKeys)) else { exit(3) }
+            var normalized: [String: Any] = [:]
+            for key in requiredKeys {
+                guard let value = body[key] as? String else { exit(3) }
+                normalized[key] = value
+            }
+            for key in optionalKeys where body[key] != nil {
+                guard let number = body[key] as? NSNumber,
+                      CFGetTypeID(number) != CFBooleanGetTypeID(),
+                      number.doubleValue == Double(number.intValue),
+                      number.intValue > 0 else { exit(3) }
+                normalized[key] = number.intValue
+            }
+            if let start = normalized["lineStart"] as? Int,
+               let end = normalized["lineEnd"] as? Int,
+               end < start { exit(3) }
+            guard let data = try? JSONSerialization.data(withJSONObject: normalized),
                   let json = String(data: data, encoding: .utf8) else { exit(3) }
             view.evaluateJavaScript("window.__issue64FeedbackMessages.push(\(json))")
             return

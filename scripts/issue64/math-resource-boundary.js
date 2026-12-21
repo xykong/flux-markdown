@@ -15,10 +15,13 @@ for(const body of [
     assert(root.querySelectorAll('.math-error').length===1,'Resource-bearing MathML appeared successful');
     assert(!root.querySelector('mglyph,svg image,img') && root.querySelectorAll('mjx-container').length===1,'Resource node survived or following formula failed');
     assert(root.textContent.includes('issue64-forbidden-math-glyph.svg') && root.textContent.includes('After'),'Original source or following content lost');
-    assert(root.querySelector('.math-resource-unsupported') && root.querySelector('.error-feedback-controls')?.textContent.includes('image resource'),'Mathematical image error lacks specific recovery guidance');
+    const unsupported=root.querySelector('.math-resource-unsupported');
+    const inspectButton=root.querySelector('.error-feedback-controls [data-feedback-action="inspect"]');
+    assert(unsupported && unsupported.getAttribute('data-math-failure')==='unsupported-resource','Mathematical image error lacks unsupported-resource classification');
+    assert(inspectButton && inspectButton.getAttribute('aria-haspopup')==='dialog','Mathematical image error lacks contextual feedback inspect trigger');
     let rejected=false;try{await window.waitForExportReady();}catch{rejected=true;}
     assert(rejected,'Incomplete mathematics allowed export');
-    cases.push({sourcePreserved:true,followingFormulaRendered:true,exportRejected:true});
+    cases.push({sourcePreserved:true,followingFormulaRendered:true,exportRejected:true,feedbackTriggerPresent:true});
 }
 await window.renderMarkdown('$y=2$',{context:'app',uiLanguage:'en'});await window.waitForExportReady();
 assert(!document.querySelector('.math-error'),'Next document did not recover');

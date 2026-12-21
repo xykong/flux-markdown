@@ -4,7 +4,8 @@
 # What's included vs. the default GitHub source tarball:
 #   - web-renderer/dist    (pre-built; MacPorts sandbox has no npm)
 #   - FluxMarkdown.xcodeproj (pre-generated; MacPorts has no xcodegen)
-#   - Sparkle is REMOVED from project.yml + Swift sources (MacPorts manages updates)
+#   - Sparkle AND the Sparkle-dependent MarkdownTests target are REMOVED from
+#     project.yml + Swift sources (MacPorts manages updates)
 #
 # Usage: ./scripts/create_macports_tarball.sh [VERSION]
 #   VERSION defaults to the content of .version
@@ -15,31 +16,31 @@ SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 PROJECT_ROOT="$SCRIPT_DIR/.."
 cd "$PROJECT_ROOT"
 
-VERSION="${1:-$(cat .version)}"
+VERSION="${1:-$(tr -d '[:space:]' < .version)}"
 TARBALL_NAME="FluxMarkdown-${VERSION}-macports-source.tar.gz"
 OUTPUT_DIR="build/artifacts"
-STAGING_DIR="build/macports-staging/FluxMarkdown-${VERSION}"
 
 echo "📦 Creating MacPorts source tarball for v${VERSION}..."
 
 # ── 0. Prerequisites ──────────────────────────────────────────────────────────
 if ! command -v xcodegen >/dev/null 2>&1; then
-    echo "❌ xcodegen is required. Install with: brew install xcodegen"
+    echo "❌ xcodegen is required. Install with: brew install xcodegen" >&2
     exit 1
 fi
 if ! command -v npm >/dev/null 2>&1; then
-    echo "❌ npm is required."
+    echo "❌ npm is required." >&2
     exit 1
 fi
 
-# ── 1. Prepare isolated staging directory from exact git tag ─────────────────
+# ── 1. Prepare invocation-unique isolated staging directory from exact git tag ──
 echo "📂 Preparing isolated staging directory from tag v${VERSION}..."
-rm -rf "build/macports-staging"
+STAGING_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/flux-macports-staging.XXXXXX")
+STAGING_DIR="$STAGING_ROOT/FluxMarkdown-${VERSION}"
 mkdir -p "$STAGING_DIR"
-trap 'rm -rf "build/macports-staging"' EXIT
+trap 'rm -rf "$STAGING_ROOT"' EXIT
 
 # Extract ONLY the exact git tag so working-tree edits or untracked public/ assets never leak in.
-git archive "v$VERSION" | tar -x -C "$STAGING_DIR"
+git archive "refs/tags/v$VERSION" | tar -x -C "$STAGING_DIR"
 
 # ── 2. Build web-renderer inside isolated tag staging using its lockfile ─────
 echo "🔨 Building web-renderer inside isolated tag staging..."
@@ -50,54 +51,82 @@ echo "🔨 Building web-renderer inside isolated tag staging..."
     rm -rf node_modules
 )
 
-# ── 3. Strip Sparkle from project.yml ────────────────────────────────────────
-echo "🔧 Removing Sparkle from project.yml..."
+# ── 3. Strip Sparkle AND Sparkle-dependent MarkdownTests target from project.yml ──
+echo "🔧 Removing Sparkle and Sparkle-dependent test target from project.yml..."
 python3 - "$STAGING_DIR/project.yml" <<'PYEOF'
-import sys
 import re
+import sys
+
+
+def remove_yaml_block(text: str, key: str) -> str:
+    """Remove a YAML mapping block keyed by `key:` and all strictly more-indented following lines."""
+    lines = text.splitlines(keepends=True)
+    result = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.lstrip(' ')
+        if stripped.startswith(f"{key}:") and (stripped == f"{key}:\n" or stripped == f"{key}:" or stripped.startswith(f"{key}: ")):
+            base_indent = len(line) - len(stripped)
+            i += 1
+            while i < len(lines):
+                nxt = lines[i]
+                if not nxt.strip():
+                    i += 1
+                    continue
+                nxt_indent = len(nxt) - len(nxt.lstrip(' '))
+                if nxt_indent > base_indent:
+                    i += 1
+                    continue
+                break
+            continue
+        result.append(line)
+        i += 1
+    return "".join(result)
+
 
 path = sys.argv[1]
-with open(path, 'r') as f:
+with open(path, 'r', encoding='utf-8') as f:
     content = f.read()
 
-# Remove the Sparkle package declaration block
-content = re.sub(
-    r'packages:\s*\n(\s+Sparkle:\s*\n(?:\s+.*\n)*)',
-    '',
-    content
-)
+# 1. Remove the Sparkle package declaration block
+content = remove_yaml_block(content, "packages")
 
-# Remove Sparkle product dependency lines under targets
+# 2. Remove Sparkle product dependency lines under remaining targets
 content = re.sub(
     r'[ \t]*- package: Sparkle\s*\n[ \t]*product: Sparkle\s*\n',
     '',
     content
 )
 
-# Removing a target's only package dependency must not leave YAML null where
-# XcodeGen expects an array (notably the native test target).
+# 3. Remove the Sparkle-dependent MarkdownTests target and scheme test action
+content = remove_yaml_block(content, "MarkdownTests")
+content = remove_yaml_block(content, "test")
+
+# 4. Drop any empty `dependencies:` header left behind
 lines = content.splitlines(keepends=True)
 kept = []
 for index, line in enumerate(lines):
     if line.strip() == "dependencies:":
         indent = len(line) - len(line.lstrip())
-        following = next((candidate for candidate in lines[index + 1:] if candidate.strip() and not candidate.lstrip().startswith("#")), None)
+        following = next(
+            (candidate for candidate in lines[index + 1:] if candidate.strip() and not candidate.lstrip().startswith("#")),
+            None
+        )
         if following is None or len(following) - len(following.lstrip()) <= indent:
             continue
     kept.append(line)
 content = "".join(kept)
 
-with open(path, 'w') as f:
+with open(path, 'w', encoding='utf-8') as f:
     f.write(content)
 
-print("  ✅ Sparkle removed from project.yml")
+print("  ✅ Sparkle and MarkdownTests removed from project.yml")
 PYEOF
 
-# ── 4. Generate .xcodeproj (without Sparkle) ─────────────────────────────────
+# ── 4. Generate .xcodeproj (without Sparkle or Sparkle-dependent tests) ──────
 echo "🗂  Generating FluxMarkdown.xcodeproj..."
 FULL_V="$VERSION"
-MAJOR=$(echo "$FULL_V" | cut -d'.' -f1)
-MINOR=$(echo "$FULL_V" | cut -d'.' -f2)
 BUILD=$(echo "$FULL_V" | cut -d'.' -f3)
 
 (
@@ -117,20 +146,18 @@ staging = Path(sys.argv[1])
 
 # --- UpdateDelegate.swift: replace entire file with a stub ---
 ud = staging / "Sources/Markdown/UpdateDelegate.swift"
-ud.write_text("import Cocoa\n\n// Sparkle auto-updater disabled for MacPorts builds.\n")
+ud.write_text("import Cocoa\n\n// Sparkle auto-updater disabled for MacPorts builds.\n", encoding="utf-8")
 print("  ✅ UpdateDelegate.swift stubbed")
 controller = staging / "Sources/Markdown/AppUpdaterController.swift"
 if controller.exists():
-    controller.write_text("// Sparkle auto-updater disabled for MacPorts builds.\n")
+    controller.write_text("// Sparkle auto-updater disabled for MacPorts builds.\n", encoding="utf-8")
 
 # --- MarkdownApp.swift: remove Sparkle import + updaterController + CheckForUpdatesView ---
 ma = staging / "Sources/Markdown/MarkdownApp.swift"
-content = ma.read_text()
+content = ma.read_text(encoding="utf-8")
 
-# Remove `import Sparkle`
 content = content.replace("import Sparkle\n", "")
 
-# Remove updaterController property (multi-line)
 content = re.sub(
     r'[ \t]*let updaterController = (?:SPUStandardUpdaterController|AppUpdaterController)\([^)]*\)\s*\n',
     '',
@@ -138,14 +165,12 @@ content = re.sub(
     flags=re.DOTALL
 )
 
-# Remove the "Check for Updates" CommandGroup block
 content = re.sub(
     r'[ \t]*CommandGroup\(after: \.appInfo\) \{\s*\n[ \t]*CheckForUpdatesView\(updaterController: appDelegate\.updaterController\)\s*\n[ \t]*\}\s*\n',
     '',
     content
 )
 
-# Remove CheckForUpdatesView struct definition at bottom of file
 content = re.sub(
     r'\nstruct CheckForUpdatesView: View \{.*',
     '\n',
@@ -153,43 +178,93 @@ content = re.sub(
     flags=re.DOTALL
 )
 
-ma.write_text(content)
+ma.write_text(content, encoding="utf-8")
 print("  ✅ MarkdownApp.swift cleaned")
 PYEOF
 
-# ── 7. Create tarball ─────────────────────────────────────────────────────────
+# ── 6. Create tarball in invocation-private temp dir, then publish atomically under flock ──
 echo "🗜  Creating tarball..."
 mkdir -p "$OUTPUT_DIR"
-tar -czf "$OUTPUT_DIR/$TARBALL_NAME" \
-    -C "build/macports-staging" \
+STAGED_TARBALL="$STAGING_ROOT/$TARBALL_NAME"
+tar -czf "$STAGED_TARBALL" \
+    -C "$STAGING_ROOT" \
     "FluxMarkdown-${VERSION}"
 
-TARBALL_PATH="$OUTPUT_DIR/$TARBALL_NAME"
-SHA256=$(shasum -a 256 "$TARBALL_PATH" | awk '{print $1}')
-RMD160=$(openssl dgst -rmd160 "$TARBALL_PATH" | awk '{print $2}')
-SIZE=$(wc -c < "$TARBALL_PATH" | tr -d ' ')
-
-echo ""
-echo "✅ Created: $TARBALL_PATH"
-echo "   Size: $(du -sh "$TARBALL_PATH" | cut -f1)"
-echo ""
-echo "📋 Checksums:"
-echo "   sha256  $SHA256"
-echo "   rmd160  $RMD160"
-echo "   size    $SIZE"
-
 PORTFILE="$PROJECT_ROOT/macports/Portfile"
-if [ -f "$PORTFILE" ]; then
-    echo ""
-    echo "📝 Updating macports/Portfile checksums and version..."
-    sed -i '' \
-        -e "s|github.setup        xykong flux-markdown [^ ]* v|github.setup        xykong flux-markdown ${VERSION} v|" \
-        -e "s|rmd160  [0-9a-f]*|rmd160  ${RMD160}|" \
-        -e "s|sha256  [0-9a-f]*|sha256  ${SHA256}|" \
-        -e "s|size    [0-9]*|size    ${SIZE}|" \
-        "$PORTFILE"
-    echo "  ✅ macports/Portfile updated"
-fi
+TARBALL_PATH="$OUTPUT_DIR/$TARBALL_NAME"
 
-# ── 8. Cleanup staging ────────────────────────────────────────────────────────
-rm -rf "build/macports-staging"
+python3 - "$STAGED_TARBALL" "$TARBALL_PATH" "$VERSION" "$PORTFILE" <<'PYEOF'
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+staged_tarball = Path(sys.argv[1])
+final_tarball = Path(sys.argv[2])
+version = sys.argv[3]
+portfile = Path(sys.argv[4])
+
+final_tarball.parent.mkdir(parents=True, exist_ok=True)
+lock_path = final_tarball.parent / ".macports-export.lock"
+
+with open(lock_path, "w", encoding="utf-8") as lock_file:
+    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+    try:
+        # Copy into destination directory temp file then atomically os.replace onto final_tarball
+        fd, tmp_tar = tempfile.mkstemp(prefix=f".{final_tarball.name}.", suffix=".tmp", dir=str(final_tarball.parent))
+        os.close(fd)
+        try:
+            shutil.copyfile(staged_tarball, tmp_tar)
+            os.replace(tmp_tar, final_tarball)
+        except BaseException:
+            try:
+                os.unlink(tmp_tar)
+            except OSError:
+                pass
+            raise
+
+        data = final_tarball.read_bytes()
+        sha256 = hashlib.sha256(data).hexdigest()
+        size = len(data)
+        rmd_proc = subprocess.run(["openssl", "dgst", "-rmd160", str(final_tarball)], capture_output=True, text=True, check=True)
+        rmd160 = rmd_proc.stdout.strip().split()[-1]
+
+        print("")
+        print(f"✅ Created: {final_tarball}")
+        print(f"   Size: {size} bytes")
+        print("")
+        print("📋 Checksums:")
+        print(f"   sha256  {sha256}")
+        print(f"   rmd160  {rmd160}")
+        print(f"   size    {size}")
+
+        if portfile.is_file():
+            print("")
+            print("📝 Updating macports/Portfile checksums and version...")
+            text = portfile.read_text(encoding="utf-8")
+            text = re.sub(r"github\.setup        xykong flux-markdown [^ ]* v", f"github.setup        xykong flux-markdown {version} v", text, count=1)
+            text = re.sub(r"rmd160  [0-9a-f]*", f"rmd160  {rmd160}", text, count=1)
+            text = re.sub(r"sha256  [0-9a-f]*", f"sha256  {sha256}", text, count=1)
+            text = re.sub(r"size    [0-9]*", f"size    {size}", text, count=1)
+            pfd, ptmp = tempfile.mkstemp(prefix=".Portfile.", suffix=".tmp", dir=str(portfile.parent))
+            try:
+                with os.fdopen(pfd, "w", encoding="utf-8") as handle:
+                    handle.write(text)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(ptmp, portfile)
+            except BaseException:
+                try:
+                    os.unlink(ptmp)
+                except OSError:
+                    pass
+                raise
+            print("  ✅ macports/Portfile updated")
+    finally:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+PYEOF

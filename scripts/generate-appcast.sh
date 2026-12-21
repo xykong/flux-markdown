@@ -4,7 +4,55 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APPCAST_FILE="$PROJECT_ROOT/appcast.xml"
-DMG_FILE="${1:-}"
+EXPECTED_FEED_URL="${EXPECTED_FEED_URL:-https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml}"
+TARGET_REPO="${RELEASE_TARGET_REPO:-xykong/flux-markdown}"
+
+REQUIRE_PACKAGED_KEY="${APPCAST_REQUIRE_PACKAGED_KEY:-0}"
+REQUIRE_TAG_CHANGELOG="${APPCAST_REQUIRE_TAG_CHANGELOG:-0}"
+ALLOW_BACKFILL="${APPCAST_ALLOW_BACKFILL:-0}"
+CHANGELOG_FILE_OVERRIDE=""
+PACKAGED_INFO_PLIST_OVERRIDE=""
+DMG_FILE=""
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --changelog-file)
+            [ "$#" -ge 2 ] || { echo "❌ Missing value for --changelog-file" >&2; exit 2; }
+            CHANGELOG_FILE_OVERRIDE="$2"
+            shift 2
+            ;;
+        --from-tag)
+            REQUIRE_TAG_CHANGELOG=1
+            shift
+            ;;
+        --packaged-info-plist)
+            [ "$#" -ge 2 ] || { echo "❌ Missing value for --packaged-info-plist" >&2; exit 2; }
+            PACKAGED_INFO_PLIST_OVERRIDE="$2"
+            shift 2
+            ;;
+        --require-packaged-key)
+            REQUIRE_PACKAGED_KEY=1
+            shift
+            ;;
+        --allow-backfill)
+            ALLOW_BACKFILL=1
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--from-tag] [--changelog-file PATH] [--require-packaged-key] [--packaged-info-plist PATH] [--allow-backfill] <path-to-dmg>"
+            exit 0
+            ;;
+        *)
+            if [ -z "$DMG_FILE" ]; then
+                DMG_FILE="$1"
+                shift
+            else
+                echo "❌ Error: Unexpected argument: $1" >&2
+                exit 2
+            fi
+            ;;
+    esac
+done
 
 if [ -z "$DMG_FILE" ]; then
     echo "❌ Error: DMG file not specified" >&2
@@ -16,6 +64,24 @@ if [ ! -f "$DMG_FILE" ]; then
     echo "❌ Error: DMG file not found: $DMG_FILE" >&2
     exit 1
 fi
+
+if [ "$REQUIRE_PACKAGED_KEY" = "1" ] && [ "${SPARKLE_SKIP_KEY_VERIFY:-0}" = "1" ]; then
+    echo "❌ Error: SPARKLE_SKIP_KEY_VERIFY=1 is forbidden during release publication." >&2
+    exit 1
+fi
+
+TMP_WORK=""
+DMG_MOUNT=""
+cleanup() {
+    if [ -n "$DMG_MOUNT" ] && [ -d "$DMG_MOUNT" ]; then
+        hdiutil detach "$DMG_MOUNT" -quiet >/dev/null 2>&1 || true
+        rmdir "$DMG_MOUNT" >/dev/null 2>&1 || true
+    fi
+    if [ -n "$TMP_WORK" ] && [ -d "$TMP_WORK" ]; then
+        rm -rf "$TMP_WORK"
+    fi
+}
+trap cleanup EXIT
 
 # Find sign_update tool from Sparkle (prefer explicit env, project root, or project-scoped DerivedData).
 SIGN_UPDATE=""
@@ -58,18 +124,20 @@ if ! [[ "$FULL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     exit 1
 fi
 BUILD_NUMBER=$(echo "$FULL_VERSION" | cut -d'.' -f3)
-ACTUAL_SIZE=$(stat -f %z "$DMG_FILE")
+# Portable byte count across macOS (BSD) and Linux (GNU).
+ACTUAL_SIZE=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)' "$DMG_FILE")
 
 echo "📝 Generating Sparkle signature for v$FULL_VERSION..."
 echo "   Using: $SIGN_UPDATE"
 echo "   DMG: $DMG_FILE ($ACTUAL_SIZE bytes)"
 echo ""
 
-SIGN_ARGS=()
+# Avoid empty-array expansion under macOS /bin/bash 3.2 with set -u.
 if [ -n "${SPARKLE_ACCOUNT:-}" ]; then
-    SIGN_ARGS+=(--account "$SPARKLE_ACCOUNT")
+    SIGN_OUTPUT=$("$SIGN_UPDATE" --account "$SPARKLE_ACCOUNT" "$DMG_FILE" 2>&1)
+else
+    SIGN_OUTPUT=$("$SIGN_UPDATE" "$DMG_FILE" 2>&1)
 fi
-SIGN_OUTPUT=$("$SIGN_UPDATE" "${SIGN_ARGS[@]}" "$DMG_FILE" 2>&1)
 
 ED_SIGNATURE=$(printf '%s\n' "$SIGN_OUTPUT" | grep -o 'sparkle:edSignature="[^"]*"' | head -n 1 | cut -d'"' -f2 || true)
 FILE_SIZE=$(printf '%s\n' "$SIGN_OUTPUT" | grep -o 'length="[^"]*"' | head -n 1 | cut -d'"' -f2 || true)
@@ -85,49 +153,89 @@ if ! [[ "$FILE_SIZE" =~ ^[0-9]+$ ]] || [ "$FILE_SIZE" != "$ACTUAL_SIZE" ]; then
     exit 1
 fi
 
-# When the shipped Info.plist is present, cryptographically verify that the signature matches SUPublicEDKey.
-INFO_PLIST="$PROJECT_ROOT/Sources/Markdown/Info.plist"
-if [ -f "$INFO_PLIST" ] && [ "${SPARKLE_SKIP_KEY_VERIFY:-0}" != "1" ]; then
-    EXPECTED_PUBKEY=$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$INFO_PLIST" 2>/dev/null || true)
-    if [ -n "$EXPECTED_PUBKEY" ] && [ "$EXPECTED_PUBKEY" != "SPARKLE_PUBLIC_KEY_PLACEHOLDER" ]; then
-        python3 - "$DMG_FILE" "$ED_SIGNATURE" "$EXPECTED_PUBKEY" <<'PY'
-import base64, subprocess, sys, tempfile
+read_plist_sparkle_config() {
+    python3 - "$1" "$EXPECTED_FEED_URL" <<'PY'
+import base64, plistlib, sys
 from pathlib import Path
 
-dmg_path, sig_b64, pub_b64 = sys.argv[1:4]
+plist_path = Path(sys.argv[1])
+expected_feed = sys.argv[2]
+if not plist_path.is_file():
+    sys.exit(f"Missing Info.plist: {plist_path}")
+info = plistlib.loads(plist_path.read_bytes())
+pub_key = info.get("SUPublicEDKey")
+feed_url = info.get("SUFeedURL")
+if not isinstance(pub_key, str) or not pub_key.strip() or pub_key == "SPARKLE_PUBLIC_KEY_PLACEHOLDER":
+    sys.exit(f"Missing or placeholder SUPublicEDKey in {plist_path}: {pub_key!r}")
 try:
-    sig = base64.b64decode(sig_b64, validate=True)
-    pub = base64.b64decode(pub_b64, validate=True)
+    decoded = base64.b64decode(pub_key, validate=True)
 except Exception as exc:
-    sys.exit(f"❌ Invalid base64 in Sparkle signature or SUPublicEDKey: {exc}")
-if len(pub) != 32 or len(sig) != 64:
-    sys.exit(f"❌ Unexpected Ed25519 key/signature length (pub={len(pub)}, sig={len(sig)})")
-
-# DER SubjectPublicKeyInfo prefix for raw 32-byte Ed25519 public key (RFC 8410)
-spki = bytes.fromhex("302a300506032b6570032100") + pub
-pem = (
-    "-----BEGIN PUBLIC KEY-----\n"
-    + base64.b64encode(spki).decode("ascii")
-    + "\n-----END PUBLIC KEY-----\n"
-)
-with tempfile.TemporaryDirectory() as tmp:
-    pub_file = Path(tmp) / "pub.pem"
-    sig_file = Path(tmp) / "sig.bin"
-    pub_file.write_text(pem, encoding="ascii")
-    sig_file.write_bytes(sig)
-    res = subprocess.run(
-        ["/usr/bin/openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(pub_file),
-         "-rawin", "-in", dmg_path, "-sigfile", str(sig_file)],
-        capture_output=True, text=True
-    )
-    if res.returncode != 0:
-        sys.exit(
-            "❌ Sparkle signature does NOT verify against SUPublicEDKey in Sources/Markdown/Info.plist. "
-            "Check your Keychain signing account before publishing."
-        )
+    sys.exit(f"Invalid base64 SUPublicEDKey in {plist_path}: {exc}")
+if len(decoded) != 32:
+    sys.exit(f"SUPublicEDKey in {plist_path} must decode to 32 bytes, got {len(decoded)}")
+if not isinstance(feed_url, str) or feed_url != expected_feed:
+    sys.exit(f"SUFeedURL mismatch in {plist_path}: expected {expected_feed!r}, got {feed_url!r}")
+print(pub_key)
 PY
-        echo "✅ Signature verified against Info.plist SUPublicEDKey"
+}
+
+# Verify cryptographic Ed25519 signature against packaged and/or source SUPublicEDKey.
+SOURCE_INFO_PLIST="$PROJECT_ROOT/Sources/Markdown/Info.plist"
+SHOULD_VERIFY_KEY=0
+if [ "$REQUIRE_PACKAGED_KEY" = "1" ] || [ -n "$PACKAGED_INFO_PLIST_OVERRIDE" ]; then
+    SHOULD_VERIFY_KEY=1
+elif [ -f "$SOURCE_INFO_PLIST" ] && [ "${SPARKLE_SKIP_KEY_VERIFY:-0}" != "1" ]; then
+    SHOULD_VERIFY_KEY=1
+fi
+
+if [ "$SHOULD_VERIFY_KEY" -eq 1 ]; then
+    VERIFY_PUBKEY=""
+    APPROVED_SOURCE_KEY=""
+
+    if [ "$REQUIRE_TAG_CHANGELOG" = "1" ] && git -C "$PROJECT_ROOT" rev-parse --verify "refs/tags/v$FULL_VERSION" >/dev/null 2>&1; then
+        TMP_WORK=${TMP_WORK:-$(mktemp -d)}
+        TAG_INFO_PLIST="$TMP_WORK/tag-Info.plist"
+        if git -C "$PROJECT_ROOT" show "refs/tags/v$FULL_VERSION:Sources/Markdown/Info.plist" > "$TAG_INFO_PLIST" 2>/dev/null; then
+            APPROVED_SOURCE_KEY=$(read_plist_sparkle_config "$TAG_INFO_PLIST")
+        fi
+    elif [ -f "$SOURCE_INFO_PLIST" ]; then
+        APPROVED_SOURCE_KEY=$(read_plist_sparkle_config "$SOURCE_INFO_PLIST")
     fi
+
+    if [ -n "$PACKAGED_INFO_PLIST_OVERRIDE" ]; then
+        VERIFY_PUBKEY=$(read_plist_sparkle_config "$PACKAGED_INFO_PLIST_OVERRIDE")
+    elif [ "$REQUIRE_PACKAGED_KEY" = "1" ]; then
+        DMG_MOUNT=$(mktemp -d)
+        hdiutil attach "$DMG_FILE" -mountpoint "$DMG_MOUNT" -nobrowse -readonly -quiet
+        PACKAGED_PLIST="$DMG_MOUNT/FluxMarkdown.app/Contents/Info.plist"
+        VERIFY_PUBKEY=$(read_plist_sparkle_config "$PACKAGED_PLIST")
+        hdiutil detach "$DMG_MOUNT" -quiet >/dev/null 2>&1 || true
+        rmdir "$DMG_MOUNT" >/dev/null 2>&1 || true
+        DMG_MOUNT=""
+    else
+        VERIFY_PUBKEY="$APPROVED_SOURCE_KEY"
+    fi
+
+    if [ -z "$VERIFY_PUBKEY" ]; then
+        echo "❌ Error: Unable to determine SUPublicEDKey for Sparkle signature verification." >&2
+        exit 1
+    fi
+
+    if [ -n "$APPROVED_SOURCE_KEY" ] && [ "$VERIFY_PUBKEY" != "$APPROVED_SOURCE_KEY" ]; then
+        echo "❌ Error: Packaged SUPublicEDKey ($VERIFY_PUBKEY) differs from approved source configuration ($APPROVED_SOURCE_KEY)." >&2
+        exit 1
+    fi
+
+    VERIFY_RC=0
+    python3 "$SCRIPT_DIR/verify-ed25519.py" "$DMG_FILE" "$ED_SIGNATURE" "$VERIFY_PUBKEY" || VERIFY_RC=$?
+    if [ "$VERIFY_RC" -eq 2 ]; then
+        echo "❌ Error: Ed25519 verification tool is unavailable or unsupported on this system." >&2
+        exit 2
+    elif [ "$VERIFY_RC" -ne 0 ]; then
+        echo "❌ Sparkle signature does NOT verify against packaged SUPublicEDKey. Check your Keychain signing account before publishing." >&2
+        exit 1
+    fi
+    echo "✅ Signature cryptographically verified against SUPublicEDKey"
 fi
 
 PUB_DATE=$(date -u +"%a, %d %b %Y %H:%M:%S +0000")
@@ -141,38 +249,80 @@ echo "   Date:    $PUB_DATE"
 echo "   Signature: ${ED_SIGNATURE:0:50}..."
 echo ""
 
-DOWNLOAD_URL="https://github.com/xykong/flux-markdown/releases/download/v$FULL_VERSION/FluxMarkdown.dmg"
-RELEASE_URL="https://github.com/xykong/flux-markdown/releases/tag/v$FULL_VERSION"
+DOWNLOAD_URL="https://github.com/${TARGET_REPO}/releases/download/v$FULL_VERSION/FluxMarkdown.dmg"
+RELEASE_URL="https://github.com/${TARGET_REPO}/releases/tag/v$FULL_VERSION"
 
 if [ ! -f "$APPCAST_FILE" ]; then
     echo "❌ Error: Appcast file not found: $APPCAST_FILE" >&2
     exit 1
 fi
 
-# Check whether this version already exists in appcast.xml and distinguish identical reuse from conflict.
-EXISTING_STATE=$(python3 - "$APPCAST_FILE" "$FULL_VERSION" "$BUILD_NUMBER" "$DOWNLOAD_URL" "$FILE_SIZE" "$ED_SIGNATURE" <<'PY'
+# Resolve changelog input (prefer immutable tag changelog during publication).
+CHANGELOG_INPUT="$PROJECT_ROOT/CHANGELOG.md"
+if [ -n "$CHANGELOG_FILE_OVERRIDE" ]; then
+    CHANGELOG_INPUT="$CHANGELOG_FILE_OVERRIDE"
+elif [ "$REQUIRE_TAG_CHANGELOG" = "1" ]; then
+    TMP_WORK=${TMP_WORK:-$(mktemp -d)}
+    CHANGELOG_INPUT="$TMP_WORK/CHANGELOG-v$FULL_VERSION.md"
+    git -C "$PROJECT_ROOT" show "refs/tags/v$FULL_VERSION:CHANGELOG.md" > "$CHANGELOG_INPUT"
+fi
+
+# Render the complete version section with the existing Markdown parser BEFORE checking existing appcast equality.
+CHANGELOG_HTML=$(node "$SCRIPT_DIR/render-release-notes.cjs" "$CHANGELOG_INPUT" "$FULL_VERSION")
+
+# Check whether this version or build already exists in appcast.xml, validating minimumSystemVersion,
+# single enclosure, uniqueness across builds, monotonicity, and description parity.
+EXISTING_STATE=$(python3 - "$APPCAST_FILE" "$FULL_VERSION" "$BUILD_NUMBER" "$DOWNLOAD_URL" "$RELEASE_URL" "$FILE_SIZE" "$ED_SIGNATURE" "$CHANGELOG_HTML" "$ALLOW_BACKFILL" <<'PY'
 import sys, xml.etree.ElementTree as ET
-path, version, build, url, length, sig = sys.argv[1:7]
+
+path, version, build, url, release_url, length, sig, expected_html, allow_backfill = sys.argv[1:10]
 NS = {'s': 'http://www.andymatuschak.org/xml-namespaces/sparkle'}
 root = ET.parse(path).getroot()
-matches = [
-    item for item in root.findall('./channel/item')
-    if item.findtext('s:shortVersionString', namespaces=NS) == version
-]
+items = root.findall('./channel/item')
+
+build_int = int(build)
+max_other_build = 0
+matches = []
+
+for item in items:
+    enclosures = item.findall('enclosure')
+    if len(enclosures) > 1:
+        sys.exit(f"❌ Appcast item {item.findtext('s:shortVersionString', namespaces=NS)!r} contains multiple <enclosure> elements")
+    item_ver = item.findtext('s:shortVersionString', namespaces=NS)
+    item_build = item.findtext('s:version', namespaces=NS)
+    if item_ver == version:
+        matches.append(item)
+    else:
+        if item_build == build:
+            sys.exit(f"❌ Duplicate Sparkle build number {build}: already used by version {item_ver!r}")
+        if item_build and item_build.isdigit():
+            max_other_build = max(max_other_build, int(item_build))
+
 if not matches:
+    if allow_backfill != "1" and max_other_build > 0 and build_int <= max_other_build:
+        sys.exit(f"❌ Non-monotonic Sparkle build ({build_int}) does not exceed highest existing appcast build ({max_other_build})")
     print("absent")
     raise SystemExit(0)
+
 if len(matches) > 1:
     print("conflict")
     raise SystemExit(0)
+
 item = matches[0]
-enc = item.find('enclosure')
+enclosures = item.findall('enclosure')
+enc = enclosures[0] if len(enclosures) == 1 else None
+norm_desc = " ".join((item.findtext('description') or "").split())
+norm_expected = " ".join(expected_html.split())
+
 if (
     item.findtext('s:version', namespaces=NS) == build
+    and item.findtext('s:minimumSystemVersion', namespaces=NS) == '11.0'
+    and item.findtext('link') == release_url
     and enc is not None
     and enc.get('url') == url
     and enc.get('length') == length
     and enc.get(f'{{{NS["s"]}}}edSignature') == sig
+    and norm_desc == norm_expected
 ):
     print("identical")
 else:
@@ -186,7 +336,7 @@ if [ "$EXISTING_STATE" = "identical" ] && [ "${APPCAST_FORCE_REPLACE:-0}" != "1"
 fi
 
 if [ "$EXISTING_STATE" = "conflict" ]; then
-    echo "⚠️  Warning: Version $FULL_VERSION already exists in appcast.xml with different metadata or signature." >&2
+    echo "⚠️  Warning: Version $FULL_VERSION already exists in appcast.xml with different metadata, minimum OS, description, or signature." >&2
     if [ "${APPCAST_FORCE_REPLACE:-0}" != "1" ]; then
         REPLY="n"
         if ! read -p "   Do you want to replace it? (y/N): " -n 1 -r; then
@@ -199,9 +349,6 @@ if [ "$EXISTING_STATE" = "conflict" ]; then
         fi
     fi
 fi
-
-# Render the complete version section with the existing Markdown parser.
-CHANGELOG_HTML=$(node "$SCRIPT_DIR/render-release-notes.cjs" "$PROJECT_ROOT/CHANGELOG.md" "$FULL_VERSION")
 
 TEMP_ITEM=$(cat <<EOF
         <item>

@@ -1,69 +1,144 @@
 #!/usr/bin/env python3
-"""Bind publication to the exact prepared tag, branch, notes, and package bytes."""
+"""Bind publication to the exact prepared tag, branch, per-commit history, notes, and package bytes."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
-ALLOWED_POST_TAG_FILES = {'macports/Portfile', 'appcast.xml'}
+ALLOWED_POST_TAG_FILES = {b'macports/Portfile', b'appcast.xml'}
 
 
-def git(*args):
+def git_text(*args: str) -> str:
     return subprocess.check_output(['git', *args], text=True).strip()
 
 
-def verify_post_tag_history(tag_commit):
-    branch = git('branch', '--show-current')
+def git_bytes(*args: str) -> bytes:
+    return subprocess.check_output(['git', *args])
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def verify_post_tag_history(tag_commit: str) -> None:
+    branch = git_text('branch', '--show-current')
     if branch != 'master':
         sys.exit(f'Release manifest requires master branch (current: {branch or "detached"})')
     subprocess.run(['git', 'merge-base', '--is-ancestor', tag_commit, 'HEAD'], check=True)
-    head_commit = git('rev-parse', 'HEAD')
+    head_commit = git_text('rev-parse', 'HEAD')
     if head_commit == tag_commit:
         return
-    # Only reviewed release-metadata commits touching macports/Portfile or appcast.xml may follow the tag.
-    changed_files = [
-        line.strip()
-        for line in git('diff', '--name-only', f'{tag_commit}..HEAD').splitlines()
-        if line.strip()
-    ]
-    unexpected = sorted(set(changed_files) - ALLOWED_POST_TAG_FILES)
-    if unexpected:
+
+    # Reject any merge commits introduced after the release tag.
+    merges = [c for c in git_text('rev-list', '--merges', f'{tag_commit}..HEAD').splitlines() if c]
+    if merges:
         sys.exit(
-            f'HEAD contains non-release changes after tag ({", ".join(unexpected)}); '
+            f'HEAD contains unauthorized merge commit(s) after tag ({", ".join(merges[:3])}); '
             'refusing publication from diverged branch'
         )
 
+    # Inspect EVERY individual post-tag commit with exact NUL-delimited byte paths (no .strip() normalization)
+    # so change+revert pairs and whitespace-padded filenames cannot bypass checks.
+    commits = [c for c in git_text('rev-list', f'{tag_commit}..HEAD').splitlines() if c]
+    for commit_sha in commits:
+        raw_paths = git_bytes('diff-tree', '--no-commit-id', '--name-only', '-r', '-z', commit_sha)
+        changed_paths = [p for p in raw_paths.split(b'\0') if p]
+        unexpected = sorted(set(changed_paths) - ALLOWED_POST_TAG_FILES)
+        if unexpected:
+            rendered = ', '.join(repr(p.decode('utf-8', 'surrogateescape')) for p in unexpected)
+            sys.exit(
+                f'Commit {commit_sha[:12]} after tag touches non-release path(s) ({rendered}); '
+                'refusing publication from diverged branch'
+            )
 
-version = Path('.version').read_text(encoding='utf-8').strip()
-if not re.fullmatch(r'\d+\.\d+\.\d+', version):
-    sys.exit(f'Invalid version in .version: {version!r}')
-tag = 'v' + version
-commit = git('rev-parse', tag + '^{commit}')
-verify_post_tag_history(commit)
-tag_version = git('show', tag + ':.version')
-if tag_version != version:
-    sys.exit(f'Tag {tag} .version ({tag_version}) does not match .version ({version})')
 
-paths = [
-    'build/artifacts/FluxMarkdown.dmg',
-    f'build/artifacts/FluxMarkdown-{version}-macports-source.tar.gz',
-    'release_notes_tmp.md',
-]
-manifest = {
-    'version': version,
-    'commit': commit,
-    'sha256': {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in paths},
-}
-record = Path('build/artifacts/release-manifest.json')
-if sys.argv[1:] == ['write']:
-    record.parent.mkdir(parents=True, exist_ok=True)
-    record.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
-elif sys.argv[1:] == ['verify']:
-    if not record.is_file():
-        sys.exit('Missing build/artifacts/release-manifest.json')
-    if json.loads(record.read_text(encoding='utf-8')) != manifest:
-        sys.exit('Prepared release changed: refusing publication')
-else:
-    sys.exit('Usage: release-manifest.py write|verify')
+def build_manifest(version: str) -> dict:
+    tag = 'v' + version
+    commit = git_text('rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}')
+    verify_post_tag_history(commit)
+    tag_version = git_text('show', f'refs/tags/{tag}:.version')
+    if tag_version != version:
+        sys.exit(f'Tag {tag} .version ({tag_version}) does not match .version ({version})')
+
+    tag_changelog_bytes = git_bytes('show', f'refs/tags/{tag}:CHANGELOG.md')
+    tag_changelog_sha256 = hashlib.sha256(tag_changelog_bytes).hexdigest()
+
+    paths = [
+        'build/artifacts/FluxMarkdown.dmg',
+        f'build/artifacts/FluxMarkdown-{version}-macports-source.tar.gz',
+        'release_notes_tmp.md',
+    ]
+    manifest = {
+        'version': version,
+        'tag': tag,
+        'commit': commit,
+        'tag_changelog_sha256': tag_changelog_sha256,
+        'sha256': {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in paths},
+    }
+
+    prep_file = Path(f'build/artifacts/prep-v{version}.json')
+    if prep_file.is_file():
+        prep = json.loads(prep_file.read_text(encoding='utf-8'))
+        if prep.get('version') != version or prep.get('commit') != commit:
+            sys.exit(f'Preparation metadata mismatch in {prep_file}')
+        if prep.get('notes_sha256') != manifest['sha256']['release_notes_tmp.md']:
+            sys.exit(f'release_notes_tmp.md digest differs from frozen preparation metadata in {prep_file}')
+        manifest['prep_notes_sha256'] = prep['notes_sha256']
+
+    return manifest
+
+
+def main(argv=None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) == 2 and args[0] == 'verify-history':
+        tag_commit = git_text('rev-parse', '--verify', args[1])
+        verify_post_tag_history(tag_commit)
+        return 0
+
+    version = Path('.version').read_text(encoding='utf-8').strip()
+    if not re.fullmatch(r'\d+\.\d+\.\d+', version):
+        sys.exit(f'Invalid version in .version: {version!r}')
+
+    manifest = build_manifest(version)
+    versioned_record = Path(f'build/artifacts/release-manifest-v{version}.json')
+    latest_record = Path('build/artifacts/release-manifest.json')
+
+    if args == ['write']:
+        payload = json.dumps(manifest, indent=2, sort_keys=True) + '\n'
+        _atomic_write_text(versioned_record, payload)
+        _atomic_write_text(latest_record, payload)
+        return 0
+    if args == ['verify']:
+        record = versioned_record if versioned_record.is_file() else latest_record
+        if not record.is_file():
+            sys.exit(f'Missing {versioned_record} (and {latest_record})')
+        stored = json.loads(record.read_text(encoding='utf-8'))
+        if stored != manifest:
+            sys.exit('Prepared release changed: refusing publication')
+        if versioned_record.is_file() and latest_record.is_file():
+            latest_stored = json.loads(latest_record.read_text(encoding='utf-8'))
+            if latest_stored.get('version') == version and latest_stored != manifest:
+                sys.exit('Shared release-manifest.json disagrees with versioned manifest')
+        return 0
+    sys.exit('Usage: release-manifest.py write|verify|verify-history <tag-commit>')
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

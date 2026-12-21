@@ -1,123 +1,155 @@
 #!/bin/bash
-# Local Sparkle Update Testing Script
-set -e
+# Isolated Local Sparkle Update Testing Script
+# Never modifies git worktree, stash, index, .version, or /Applications/FluxMarkdown.app.
+set -euo pipefail
 
-PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$PROJECT_ROOT"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-echo "════════════════════════════════════════════════════════════════"
-echo "  🧪 Sparkle 本地更新测试"
-echo "════════════════════════════════════════════════════════════════"
-echo ""
+SOURCE_APP="${1:-}"
+WORK_DIR=""
+SUCCESS=0
 
-# 1. 临时移除修复，构建旧版本 (1.6.93)
-echo "📦 步骤 1/5: 构建旧版本 (v1.6.93 - 无修复)..."
-git stash push -m "test-update: stash fixes" Sources/Markdown/Markdown.entitlements Sources/Markdown/Info.plist
-git checkout HEAD~1 -- Sources/Markdown/Markdown.entitlements Sources/Markdown/Info.plist 2>/dev/null || true
+cleanup() {
+    local code=$?
+    if [ "$SUCCESS" -ne 1 ] && [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+        rm -rf "$WORK_DIR"
+    fi
+    exit "$code"
+}
+trap cleanup EXIT
 
-# 手动设置版本号为 93
-OLD_VERSION="1.6.93"
-sed -i.bak 's/^1\.[0-9]*/1.6/' .version
-make app CONFIGURATION=Release
+if [ -z "$SOURCE_APP" ]; then
+    if [ -d "/Applications/FluxMarkdown.app" ]; then
+        SOURCE_APP="/Applications/FluxMarkdown.app"
+    else
+        echo "❌ Usage: $0 [/path/to/built/FluxMarkdown.app]" >&2
+        echo "   Provide a built FluxMarkdown.app (or build first with 'make app LOCAL_DEPLOYMENT_TARGET=12.0')." >&2
+        exit 2
+    fi
+fi
 
-# 保存旧版本 app
-OLD_APP_PATH=$(find ~/Library/Developer/Xcode/DerivedData -name "FluxMarkdown.app" -path "*/Build/Products/Release/*" | head -n 1)
-if [ -z "$OLD_APP_PATH" ]; then
-    echo "❌ 找不到构建的应用"
-    git stash pop || true
+[ -d "$SOURCE_APP" ] && [ -f "$SOURCE_APP/Contents/Info.plist" ] || {
+    echo "❌ Invalid application bundle: $SOURCE_APP" >&2
+    exit 2
+}
+
+BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$SOURCE_APP/Contents/Info.plist" 2>/dev/null || true)
+[ "$BUNDLE_ID" = "com.xykong.Markdown" ] || {
+    echo "❌ Expected FluxMarkdown bundle identifier (got: '$BUNDLE_ID')" >&2
+    exit 2
+}
+
+ORIG_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$SOURCE_APP/Contents/Info.plist")
+ORIG_BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$SOURCE_APP/Contents/Info.plist")
+if ! [[ "$ORIG_BUILD" =~ ^[0-9]+$ ]]; then
+    echo "❌ Invalid CFBundleVersion in source app: '$ORIG_BUILD'" >&2
     exit 1
 fi
 
-TMP_DIR=$(mktemp -d)
-cp -R "$OLD_APP_PATH" "$TMP_DIR/FluxMarkdown v93.app"
-echo "   ✓ 旧版本已保存到: $TMP_DIR"
+OLD_BUILD=$((ORIG_BUILD > 1 ? ORIG_BUILD - 1 : 0))
+OLD_VERSION="0.0.${OLD_BUILD}"
 
-# 2. 恢复修复，构建新版本 (1.6.95)
+WORK_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-sparkle-local-test.XXXXXX")
+OLD_APP="$WORK_DIR/FluxMarkdown-old.app"
+NEW_APP="$WORK_DIR/FluxMarkdown-new.app"
+UPDATE_ZIP="$WORK_DIR/FluxMarkdown-update.zip"
+
+echo "════════════════════════════════════════════════════════════════"
+echo "  🧪 Isolated Local Sparkle Update Fixture"
+echo "════════════════════════════════════════════════════════════════"
+echo "   Source app (read-only): $SOURCE_APP (v$ORIG_VERSION, build $ORIG_BUILD)"
+echo "   Disposable workspace:   $WORK_DIR"
+echo "   Note: git worktree, stash, index, and /Applications are NEVER modified."
 echo ""
-echo "📦 步骤 2/5: 构建新版本 (v1.6.95 - 包含修复)..."
-git stash pop || true
-mv .version.bak .version 2>/dev/null || true
 
-# 增加版本号到 95
-echo "1.6" > .version
-git commit --allow-empty -m "test: bump to v95" --no-verify 2>/dev/null || true
-make app CONFIGURATION=Release
+# 1. Create disposable old & new app copies (signed with an ephemeral Ed25519 key pair)
+/usr/bin/ditto "$SOURCE_APP" "$NEW_APP"
+/usr/bin/ditto "$SOURCE_APP" "$OLD_APP"
 
-# 创建 DMG
-make dmg
+# Generate ephemeral Ed25519 key pair for this disposable test run.
+OPENSSL_BIN=""
+for candidate in "${FLUX_OPENSSL_BIN:-}" /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl "$(command -v openssl 2>/dev/null || true)"; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ] && "$candidate" version 2>/dev/null | grep -vq "LibreSSL"; then
+        OPENSSL_BIN="$candidate"
+        break
+    fi
+done
+if [ -z "$OPENSSL_BIN" ]; then
+    echo "❌ OpenSSL 3 is required to sign the disposable local Sparkle archive (install with: brew install openssl@3)." >&2
+    exit 1
+fi
 
-# 3. 创建本地 appcast.xml
-echo ""
-echo "📝 步骤 3/5: 创建本地 appcast.xml..."
+KEY_PRIV="$WORK_DIR/ephemeral-ed25519.pem"
+KEY_PUB_DER="$WORK_DIR/ephemeral-ed25519.pub.der"
+"$OPENSSL_BIN" genpkey -algorithm ed25519 -out "$KEY_PRIV" >/dev/null 2>&1
+chmod 600 "$KEY_PRIV"
+"$OPENSSL_BIN" pkey -in "$KEY_PRIV" -pubout -outform DER -out "$KEY_PUB_DER" >/dev/null 2>&1
 
-DMG_PATH="$PROJECT_ROOT/build/artifacts/FluxMarkdown.dmg"
-DMG_SIZE=$(stat -f%z "$DMG_PATH")
-NEW_VERSION=$(defaults read "$OLD_APP_PATH/Contents/Info.plist" CFBundleShortVersionString)
+EPHEMERAL_PUBKEY=$(python3 - "$KEY_PUB_DER" <<'PY'
+import base64, sys
+from pathlib import Path
+der = Path(sys.argv[1]).read_bytes()
+prefix = bytes.fromhex("302a300506032b6570032100")
+assert len(der) == 44 and der.startswith(prefix)
+print(base64.b64encode(der[len(prefix):]).decode("ascii"))
+PY
+)
 
-# 使用真实的 EdDSA 签名（从现有 appcast.xml 复制）
-REAL_SIGNATURE=$(grep 'sparkle:edSignature=' appcast.xml | head -1 | sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p')
+# Configure new app copy with ephemeral public key and re-sign ad-hoc so archive is self-consistent.
+/usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $EPHEMERAL_PUBKEY" "$NEW_APP/Contents/Info.plist"
+/usr/bin/codesign --force --deep --sign - "$NEW_APP" >/dev/null 2>&1
+/usr/bin/codesign --verify --deep --strict "$NEW_APP"
 
-cat > "$TMP_DIR/appcast.xml" <<EOF
+# Package disposable update zip and sign it with the ephemeral Ed25519 key.
+/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$NEW_APP" "$UPDATE_ZIP"
+UPDATE_SIZE=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)' "$UPDATE_ZIP")
+SIG_BIN="$WORK_DIR/update.sig"
+"$OPENSSL_BIN" pkeyutl -sign -inkey "$KEY_PRIV" -rawin -in "$UPDATE_ZIP" -out "$SIG_BIN"
+UPDATE_SIG=$(python3 -c 'import base64, pathlib, sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii"))' "$SIG_BIN")
+python3 "$SCRIPT_DIR/verify-ed25519.py" "$UPDATE_ZIP" "$UPDATE_SIG" "$EPHEMERAL_PUBKEY"
+
+# Write disposable local appcast.xml
+APPCAST_PATH="$WORK_DIR/appcast.xml"
+cat > "$APPCAST_PATH" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
     <channel>
-        <title>FluxMarkdown (本地测试)</title>
+        <title>FluxMarkdown (Isolated Local Test)</title>
         <item>
-            <title>Version $NEW_VERSION</title>
-            <sparkle:version>95</sparkle:version>
-            <sparkle:shortVersionString>$NEW_VERSION</sparkle:shortVersionString>
+            <title>Version $ORIG_VERSION</title>
+            <sparkle:version>$ORIG_BUILD</sparkle:version>
+            <sparkle:shortVersionString>$ORIG_VERSION</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
-            <pubDate>$(date -u +"%a, %d %b %Y %H:%M:%S %z")</pubDate>
-            <enclosure 
-                url="file://$DMG_PATH"
-                sparkle:edSignature="$REAL_SIGNATURE"
-                length="$DMG_SIZE"
+            <pubDate>$(date -u +"%a, %d %b %Y %H:%M:%S +0000")</pubDate>
+            <enclosure
+                url="file://$UPDATE_ZIP"
+                sparkle:edSignature="$UPDATE_SIG"
+                length="$UPDATE_SIZE"
                 type="application/octet-stream" />
-            <description><![CDATA[
-                <h2>测试版本</h2>
-                <ul>
-                    <li>修复 Sparkle 安装器错误</li>
-                    <li>添加必要的沙盒权限例外</li>
-                </ul>
-            ]]></description>
+            <description><![CDATA[<h2>Isolated Local Update Fixture</h2>]]></description>
         </item>
     </channel>
 </rss>
 EOF
 
-echo "   ✓ 本地 appcast.xml 已创建"
+# Configure disposable old app copy with lower version, ephemeral key, and local feed URL, then re-sign ad-hoc.
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $OLD_VERSION" "$OLD_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $OLD_BUILD" "$OLD_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $EPHEMERAL_PUBKEY" "$OLD_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :SUFeedURL file://$APPCAST_PATH" "$OLD_APP/Contents/Info.plist"
+/usr/bin/codesign --force --deep --sign - "$OLD_APP" >/dev/null 2>&1
+/usr/bin/codesign --verify --deep --strict "$OLD_APP"
 
-# 4. 修改旧版本的 Info.plist 指向本地 appcast
+SUCCESS=1
+echo "✅ Isolated local update fixture prepared (zero mutations to repo or /Applications)."
 echo ""
-echo "🔧 步骤 4/5: 配置旧版本使用本地 appcast..."
-/usr/libexec/PlistBuddy -c "Set :SUFeedURL file://$TMP_DIR/appcast.xml" "$TMP_DIR/FluxMarkdown v93.app/Contents/Info.plist"
-echo "   ✓ SUFeedURL 已设置为本地路径"
-
-# 5. 安装旧版本
+echo "   Disposable old app: $OLD_APP (v$OLD_VERSION, build $OLD_BUILD)"
+echo "   Signed update zip:  $UPDATE_ZIP (v$ORIG_VERSION, build $ORIG_BUILD, $UPDATE_SIZE bytes)"
+echo "   Local appcast:      $APPCAST_PATH"
 echo ""
-echo "📲 步骤 5/5: 安装旧版本 (v1.6.93)..."
-rm -rf "/Applications/FluxMarkdown.app"
-cp -R "$TMP_DIR/FluxMarkdown v93.app" "/Applications/FluxMarkdown.app"
-xattr -cr "/Applications/FluxMarkdown.app"
-
+echo "🧪 To run manually:"
+echo "   open '$OLD_APP'"
 echo ""
-echo "════════════════════════════════════════════════════════════════"
-echo "  ✅ 测试环境准备完成"
-echo "════════════════════════════════════════════════════════════════"
-echo ""
-echo "📋 测试信息:"
-echo "   • 已安装版本: v1.6.93 (无修复)"
-echo "   • 可更新版本: v1.6.95 (包含修复)"
-echo "   • DMG 路径: $DMG_PATH"
-echo "   • Appcast: $TMP_DIR/appcast.xml"
-echo ""
-echo "🧪 开始测试:"
-echo "   1. 打开 'FluxMarkdown' 应用"
-echo "   2. 点击 '检查更新...' 或按 ⌘U"
-echo "   3. 应该检测到 v1.6.95"
-echo "   4. 点击 'Install' 按钮"
-echo "   5. 观察是否成功安装（之前会报错）"
-echo ""
-echo "🗑️  测试完成后清理:"
-echo "   rm -rf '$TMP_DIR'"
-echo ""
+echo "🗑️  Cleanup when finished:"
+echo "   rm -rf '$WORK_DIR'"

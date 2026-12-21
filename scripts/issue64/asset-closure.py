@@ -14,20 +14,44 @@ HOST_ONLY_TYPST_PATTERNS = [
     re.compile(r'^assets/wasm-pack-shim-.*\.js$'),
 ]
 
+# Mandatory license notices tied to the packaged MathJax and NewComputerModern engines/fonts.
+# Deleting any of these in source must fail closure verification rather than silently shrinking the inventory.
+MANDATORY_LICENSES = {
+    'MathJax-Apache-2.0.txt',
+    'MathJax-NOTICE.txt',
+    'NewComputerModern-NOTICE.txt',
+    'NewComputerModern.txt',
+}
+
+
+def _normalize_rel(ref: str) -> str:
+    clean = ref.split('#', 1)[0].split('?', 1)[0].lstrip('/')
+    if clean.startswith('./'):
+        clean = clean[2:]
+    return clean
+
 
 class EntryAssetParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.refs = []
+        self.module_scripts = []
+        self.stylesheets = []
 
     def handle_starttag(self, tag, attrs):
         attr_map = dict(attrs)
         if tag == 'script' and attr_map.get('src'):
-            self.refs.append(attr_map['src'])
+            src = attr_map['src']
+            self.refs.append(src)
+            if (attr_map.get('type') or '').strip().lower() == 'module':
+                self.module_scripts.append(src)
         elif tag == 'link' and attr_map.get('href'):
-            rel = (attr_map.get('rel') or '').lower()
-            if any(token in rel.split() for token in ('stylesheet', 'modulepreload', 'preload', 'icon')):
-                self.refs.append(attr_map['href'])
+            rel_tokens = set((attr_map.get('rel') or '').lower().split())
+            if rel_tokens & {'stylesheet', 'modulepreload', 'preload', 'icon'}:
+                href = attr_map['href']
+                self.refs.append(href)
+                if 'stylesheet' in rel_tokens:
+                    self.stylesheets.append(href)
 
 
 def is_host_only_typst_asset(rel_path: str) -> bool:
@@ -41,9 +65,7 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
         raise ValueError(f'Bundle directory not found: {bundle}')
 
     def bundled_file(name: str) -> Path:
-        clean = name.lstrip('/')
-        if clean.startswith('./'):
-            clean = clean[2:]
+        clean = _normalize_rel(name)
         path = (bundle / clean).resolve()
         if not path.is_relative_to(bundle) or not path.is_file():
             raise ValueError(f'Missing or escaping bundled resource: {name}')
@@ -58,29 +80,65 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
     for ref in parser.refs:
         if re.match(r'^(?:https?:|data:|blob:)', ref, re.I):
             raise ValueError(f'Unexpected external reference in index.html: {ref}')
-        clean_ref = ref.split('#', 1)[0].split('?', 1)[0]
+        clean_ref = _normalize_rel(ref)
         if clean_ref:
             bundled_file(clean_ref)
             entry_refs.append(clean_ref)
     if not entry_refs:
         raise ValueError('index.html contains no local script or stylesheet references')
 
-    # 2. Verify Vite manifest closure.
+    # 2. Verify Vite manifest closure and match parsed index.html entry script & styles explicitly.
     manifest_path = bundled_file('.vite/manifest.json')
     manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    if 'index.html' not in manifest:
+        raise ValueError('Vite manifest is missing index.html entry')
     bootstrap = manifest['index.html']
+
+    expected_entry_script = _normalize_rel(bootstrap['file'])
+    parsed_module_scripts = [_normalize_rel(s) for s in parser.module_scripts]
+    if expected_entry_script not in parsed_module_scripts:
+        raise ValueError(
+            f'index.html is missing required <script type="module" src="..."> for entry {expected_entry_script!r} '
+            f'(found module scripts: {parsed_module_scripts!r})'
+        )
+
+    parsed_stylesheets = set(_normalize_rel(s) for s in parser.stylesheets)
+    for css_file in bootstrap.get('css', []):
+        norm_css = _normalize_rel(css_file)
+        if norm_css not in parsed_stylesheets:
+            raise ValueError(f'index.html is missing required stylesheet <link rel="stylesheet"> for {norm_css!r}')
+
     early = bootstrap.get('imports', [])
     if not early or 'renderer-compat' not in manifest[early[0]]['file']:
         raise ValueError('Renderer dependencies may execute before compatibility setup')
     if manifest[early[0]].get('imports') or manifest[early[0]].get('dynamicImports'):
         raise ValueError('Compatibility chunk must remain dependency-free')
 
+    # Compute the complete set of eagerly (statically) reachable manifest entries from index.html.
+    eager_keys = set()
+    stack = ['index.html']
+    while stack:
+        key = stack.pop()
+        if key in eager_keys:
+            continue
+        if key not in manifest:
+            raise ValueError(f'Missing statically imported manifest entry: {key}')
+        eager_keys.add(key)
+        for dep in manifest[key].get('imports', []):
+            stack.append(dep)
+
     stripped_verified = []
     for key, entry in manifest.items():
         files = [entry['file']] + entry.get('css', []) + entry.get('assets', [])
+        is_eager = key in eager_keys
         for name in files:
             if extension_mode and is_host_only_typst_asset(name):
-                candidate = (bundle / name).resolve()
+                if is_eager:
+                    raise ValueError(
+                        f'Host-only Typst asset {name!r} (from {key!r}) is statically reachable from index.html '
+                        'and cannot be safely stripped in Quick Look extension mode'
+                    )
+                candidate = (bundle / _normalize_rel(name)).resolve()
                 if candidate.exists():
                     raise ValueError(f'Host-only Typst asset leaked into QuickLook extension bundle: {name}')
                 stripped_verified.append(name)
@@ -112,11 +170,17 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
     if not modules:
         raise ValueError('No upstream dynamic glyph modules found')
 
-    # 4. Verify EVERY notice/license file in web-renderer/public/licenses/ is bundled verbatim.
+    # 4. Verify all mandatory notices AND every file in web-renderer/public/licenses/ are bundled verbatim.
     public_licenses_dir = renderer / 'public/licenses'
-    expected_licenses = sorted(p.name for p in public_licenses_dir.iterdir() if p.is_file())
-    if not expected_licenses:
-        raise ValueError('No license files found in web-renderer/public/licenses')
+    if not public_licenses_dir.is_dir():
+        raise ValueError(f'Missing source licenses directory: {public_licenses_dir}')
+    present_source_licenses = {p.name for p in public_licenses_dir.iterdir() if p.is_file()}
+    missing_mandatory = sorted(MANDATORY_LICENSES - present_source_licenses)
+    if missing_mandatory:
+        raise ValueError(
+            f'Mandatory attribution notice(s) missing from web-renderer/public/licenses: {", ".join(missing_mandatory)}'
+        )
+    expected_licenses = sorted(present_source_licenses | MANDATORY_LICENSES)
     licenses = {}
     for name in expected_licenses:
         packaged = bundled_file('licenses/' + name).read_bytes()
@@ -126,7 +190,9 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
 
     return {
         'mode': 'extension' if extension_mode else 'host',
+        'entryScript': expected_entry_script,
         'entryRefs': entry_refs,
+        'eagerManifestEntries': len(eager_keys),
         'modules': modules,
         'manifestEntries': len(manifest),
         'licenses': licenses,

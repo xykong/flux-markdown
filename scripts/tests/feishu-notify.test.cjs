@@ -1,10 +1,12 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createHmac } = require('node:crypto');
-const { buildMessage, sendMessage } = require('../feishu-notify.cjs');
+const { buildMessage, sendMessage, resolveTrustedReviewEvent } = require('../feishu-notify.cjs');
+
 const repository = { full_name: 'xykong/flux-markdown', html_url: 'https://github.com/xykong/flux-markdown' };
 const issue = { number: 7, title: 'A title', body: 'Details', html_url: `${repository.html_url}/issues/7` };
 const base = { repository, sender: { login: 'reporter' }, action: 'opened', issue };
+
 test('issue details, configured mention, and no accidental mentions from input', () => {
   const p = buildMessage('issues', { ...base, issue: { ...issue, body: '<at user_id="all">everyone</at>' } }, 'ou_example');
   assert.equal(p.msg_type, 'text');
@@ -14,26 +16,31 @@ test('issue details, configured mention, and no accidental mentions from input',
   assert.doesNotMatch(p.content.text, /<at user_id="all">/);
   assert.match(p.content.text, /issues\/7/);
 });
+
 test('merge and fork PR notifications', () => {
   const p = buildMessage('pull_request_target', { ...base, action: 'closed', pull_request: { ...issue, merged: true, head: { repo: { fork: true } } } });
   assert.match(p.content.text, /PR #7 · 已合并/);
   assert.doesNotMatch(p.content.text, /<at/);
 });
+
 test('PR conversation comments retain comment permalink', () => {
   const p = buildMessage('issue_comment', { ...base, action: 'created', issue: { ...issue, pull_request: {} }, comment: { body: 'reply', html_url: `${issue.html_url}#issuecomment-1` } });
   assert.match(p.content.text, /PR #7 · 新评论/);
   assert.match(p.content.text, /reply/);
   assert.match(p.content.text, /#issuecomment-1/);
 });
+
 test('reviews, inline comments and manual smoke notification', () => {
   assert.match(buildMessage('pull_request_review', { ...base, pull_request: issue, review: { state: 'approved', body: 'LGTM' } }).content.text, /approved/);
   assert.match(buildMessage('pull_request_review_comment', { ...base, pull_request: issue, comment: { body: 'fix', path: 'a.swift', html_url: issue.html_url } }).content.text, /a.swift/);
   assert.match(buildMessage('workflow_dispatch', { repository }).content.text, /测试/);
 });
+
 test('body is bounded and invalid mention IDs are rejected', () => {
   assert.ok(buildMessage('issues', { ...base, issue: { ...issue, body: '😀'.repeat(40000) } }).content.text.length < 4500);
   assert.throws(() => buildMessage('issues', base, 'all'), /Open ID/);
 });
+
 test('signed payload and business status are checked', async () => {
   let sent;
   await sendMessage({ msg_type: 'text', content: { text: 'test' } }, { url: 'https://open.feishu.cn/open-apis/bot/v2/hook/example', secret: 'test-secret', now: () => 123000, fetchImpl: async (_, init) => { sent = JSON.parse(init.body); return { ok: true, json: async () => ({ code: 0 }) }; } });
@@ -41,6 +48,7 @@ test('signed payload and business status are checked', async () => {
   assert.equal(sent.sign, createHmac('sha256', '123\ntest-secret').update('').digest('base64'));
   await assert.rejects(sendMessage({}, { url: 'https://open.feishu.cn/open-apis/bot/v2/hook/example', fetchImpl: async () => ({ ok: true, json: async () => ({ code: 19024 }) }) }), /19024/);
 });
+
 test('transient HTTP failures retry; timeout and business errors do not', async () => {
   let calls = 0;
   const opts = { url: 'https://open.feishu.cn/open-apis/bot/v2/hook/example', sleep: async () => {}, fetchImpl: async () => { calls++; return calls < 3 ? { ok: false, status: 503 } : { ok: true, json: async () => ({ StatusCode: 0 }) }; } };
@@ -49,4 +57,128 @@ test('transient HTTP failures retry; timeout and business errors do not', async 
   calls = 0;
   await assert.rejects(sendMessage({}, { ...opts, fetchImpl: async () => { calls++; throw new Error('secret URL'); } }), /network/);
   assert.equal(calls, 1);
+});
+
+test('resolveTrustedReviewEvent re-reads authoritative GitHub review and ignores forged artifact text', async () => {
+  const run = {
+    id: 9001,
+    event: 'pull_request_review',
+    repository: { full_name: 'xykong/flux-markdown' },
+    pull_requests: [{ number: 12 }],
+  };
+  const event = {
+    runId: 9001,
+    eventName: 'pull_request_review',
+    payload: {
+      action: 'submitted',
+      repository,
+      sender: { login: 'spoofed-attacker' },
+      pull_request: { number: 12, title: 'Spoofed title', html_url: `${repository.html_url}/pull/12` },
+      review: { id: 555, state: 'approved', body: 'Spoofed body', html_url: `${repository.html_url}/pull/12#pullrequestreview-555` },
+    },
+  };
+  const github = {
+    rest: {
+      pulls: {
+        get: async () => ({ data: { number: 12, title: 'Real PR title', html_url: `${repository.html_url}/pull/12` } }),
+        getReview: async () => ({
+          data: {
+            id: 555,
+            user: { login: 'real-reviewer' },
+            state: 'CHANGES_REQUESTED',
+            body: 'Real review feedback',
+            html_url: `${repository.html_url}/pull/12#pullrequestreview-555`,
+          },
+        }),
+      },
+    },
+  };
+
+  const resolved = await resolveTrustedReviewEvent({ run, event, expectedRepo: 'xykong/flux-markdown', github });
+  assert.equal(resolved.payload.sender.login, 'real-reviewer');
+  assert.equal(resolved.payload.pull_request.title, 'Real PR title');
+  assert.equal(resolved.payload.review.state, 'CHANGES_REQUESTED');
+  assert.equal(resolved.payload.review.body, 'Real review feedback');
+});
+
+test('resolveTrustedReviewEvent rejects mismatched PR/run/URL and handles deleted comment with unverified fallback', async () => {
+  const run = {
+    id: 9002,
+    event: 'pull_request_review_comment',
+    repository: { full_name: 'xykong/flux-markdown' },
+    pull_requests: [{ number: 15 }],
+  };
+  const github = {
+    rest: {
+      pulls: {
+        get: async ({ pull_number }) => ({ data: { number: pull_number, title: 'PR 15', html_url: `${repository.html_url}/pull/${pull_number}` } }),
+        getReviewComment: async () => {
+          const err = new Error('Not Found');
+          err.status = 404;
+          throw err;
+        },
+      },
+    },
+  };
+
+  // Mismatched PR number vs workflow_run.pull_requests
+  await assert.rejects(
+    resolveTrustedReviewEvent({
+      run,
+      expectedRepo: 'xykong/flux-markdown',
+      github,
+      event: {
+        runId: 9002,
+        eventName: 'pull_request_review_comment',
+        payload: {
+          action: 'created',
+          repository,
+          pull_request: { number: 99, html_url: `${repository.html_url}/pull/99` },
+          comment: { id: 10, html_url: `${repository.html_url}/pull/99#discussion_r10` },
+        },
+      },
+    }),
+    /not bound to workflow_run/
+  );
+
+  // Off-repo destination URL rejected
+  await assert.rejects(
+    resolveTrustedReviewEvent({
+      run,
+      expectedRepo: 'xykong/flux-markdown',
+      github,
+      event: {
+        runId: 9002,
+        eventName: 'pull_request_review_comment',
+        payload: {
+          action: 'created',
+          repository,
+          pull_request: { number: 15, html_url: `${repository.html_url}/pull/15` },
+          comment: { id: 10, html_url: 'https://evil.example/phish' },
+        },
+      },
+    }),
+    /Untrusted destination URL/
+  );
+
+  // Deleted comment returns explicitly unverified fallback pointing only to verified PR URL
+  const deletedRes = await resolveTrustedReviewEvent({
+    run,
+    expectedRepo: 'xykong/flux-markdown',
+    github,
+    event: {
+      runId: 9002,
+      eventName: 'pull_request_review_comment',
+      payload: {
+        action: 'deleted',
+        repository,
+        sender: { login: 'forged-user' },
+        pull_request: { number: 15, html_url: `${repository.html_url}/pull/15` },
+        comment: { id: 10, body: 'unverified text', html_url: `${repository.html_url}/pull/15#discussion_r10` },
+      },
+    },
+  });
+  assert.match(deletedRes.payload.sender.login, /unverified/);
+  assert.equal(deletedRes.payload.comment.html_url, `${repository.html_url}/pull/15`);
+  assert.doesNotMatch(deletedRes.payload.comment.body, /unverified text/);
 });

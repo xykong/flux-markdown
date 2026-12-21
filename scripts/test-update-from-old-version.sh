@@ -1,61 +1,101 @@
 #!/bin/bash
-set -e
+# Isolated Old-Version Sparkle Smoke Test
+# Downloads and verifies an older release into a disposable directory; NEVER modifies /Applications/FluxMarkdown.app.
+set -euo pipefail
 
-echo "🧪 Sparkle 更新测试（从旧版本更新到新版本）"
-echo ""
-echo "原理：安装一个旧版本（v1.6.96），然后测试更新到最新版本（v1.6.100+）"
-echo ""
+OLD_VERSION="1.6.96"
+EXPECTED_SHA256=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --version)
+            [ "$#" -ge 2 ] || { echo "❌ Missing value for --version" >&2; exit 2; }
+            OLD_VERSION="$2"
+            shift 2
+            ;;
+        --sha256)
+            [ "$#" -ge 2 ] || { echo "❌ Missing value for --sha256" >&2; exit 2; }
+            EXPECTED_SHA256="$2"
+            shift 2
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--version X.Y.Z] [--sha256 64HEX]"
+            echo "Downloads an older release DMG into a disposable temp folder without touching /Applications."
+            exit 0
+            ;;
+        *)
+            echo "❌ Unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+done
 
-read -p "这会临时安装旧版本应用。继续？[y/N] " -n 1 -r
-echo
-if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-    exit 0
+if ! [[ "$OLD_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "❌ Invalid version: '$OLD_VERSION'" >&2
+    exit 2
+fi
+if [ -n "$EXPECTED_SHA256" ] && ! [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "❌ Invalid SHA-256 digest: '$EXPECTED_SHA256'" >&2
+    exit 2
 fi
 
-PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$PROJECT_ROOT"
+WORK_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-old-version-test.XXXXXX")
+MOUNT_DIR="$WORK_DIR/mount"
+SUCCESS=0
 
-echo "📦 步骤 1/3: 下载旧版本 (v1.6.96)..."
-OLD_DMG_URL="https://github.com/xykong/flux-markdown/releases/download/v1.6.96/FluxMarkdown.dmg"
-TMP_DIR=$(mktemp -d)
-OLD_DMG="$TMP_DIR/old_version.dmg"
+cleanup() {
+    local code=$?
+    if [ -d "$MOUNT_DIR" ]; then
+        hdiutil detach "$MOUNT_DIR" -quiet >/dev/null 2>&1 || true
+        rmdir "$MOUNT_DIR" >/dev/null 2>&1 || true
+    fi
+    if [ "$SUCCESS" -ne 1 ] && [ -d "$WORK_DIR" ]; then
+        rm -rf "$WORK_DIR"
+    fi
+    exit "$code"
+}
+trap cleanup EXIT
 
-if ! curl -L -o "$OLD_DMG" "$OLD_DMG_URL" 2>&1 | grep -v "^  "; then
-    echo "❌ 下载失败"
-    rm -rf "$TMP_DIR"
+OLD_DMG_URL="https://github.com/xykong/flux-markdown/releases/download/v${OLD_VERSION}/FluxMarkdown.dmg"
+OLD_DMG="$WORK_DIR/FluxMarkdown-${OLD_VERSION}.dmg"
+
+echo "🧪 Isolated Old-Version Sparkle Smoke Fixture (v$OLD_VERSION)"
+echo "   Disposable directory: $WORK_DIR"
+echo "   Note: /Applications/FluxMarkdown.app is NOT touched."
+echo ""
+echo "📦 Downloading $OLD_DMG_URL ..."
+curl -fsSL "$OLD_DMG_URL" -o "$OLD_DMG"
+
+ACTUAL_SHA256=$(shasum -a 256 "$OLD_DMG" | awk '{print $1}')
+echo "   SHA-256: $ACTUAL_SHA256"
+if [ -n "$EXPECTED_SHA256" ] && [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+    echo "❌ Downloaded DMG SHA-256 ($ACTUAL_SHA256) does not match expected ($EXPECTED_SHA256)" >&2
     exit 1
 fi
 
-echo "   ✓ 旧版本已下载"
+mkdir -p "$MOUNT_DIR"
+hdiutil attach "$OLD_DMG" -mountpoint "$MOUNT_DIR" -nobrowse -readonly -quiet
+MOUNTED_APP="$MOUNT_DIR/FluxMarkdown.app"
+[ -d "$MOUNTED_APP" ] && [ -f "$MOUNTED_APP/Contents/Info.plist" ] || {
+    echo "❌ Mounted DMG does not contain FluxMarkdown.app" >&2
+    exit 1
+}
 
-echo ""
-echo "📲 步骤 2/3: 安装旧版本 (v1.6.96)..."
-hdiutil attach "$OLD_DMG" -mountpoint "$TMP_DIR/mount" -quiet
-rm -rf "/Applications/FluxMarkdown.app"
-cp -R "$TMP_DIR/mount/FluxMarkdown.app" "/Applications/"
-hdiutil detach "$TMP_DIR/mount" -quiet
-xattr -cr "/Applications/FluxMarkdown.app"
+ACTUAL_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$MOUNTED_APP/Contents/Info.plist" 2>/dev/null || true)
+ACTUAL_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$MOUNTED_APP/Contents/Info.plist" 2>/dev/null || true)
+if [ "$ACTUAL_ID" != "com.xykong.Markdown" ] || [ "$ACTUAL_VER" != "$OLD_VERSION" ]; then
+    echo "❌ Mounted bundle mismatch (id='$ACTUAL_ID', version='$ACTUAL_VER', expected com.xykong.Markdown / $OLD_VERSION)" >&2
+    exit 1
+fi
+/usr/bin/codesign --verify --deep --strict "$MOUNTED_APP"
 
-echo "   ✓ 旧版本已安装"
+ISOLATED_APP="$WORK_DIR/FluxMarkdown-${OLD_VERSION}.app"
+/usr/bin/ditto "$MOUNTED_APP" "$ISOLATED_APP"
+hdiutil detach "$MOUNT_DIR" -quiet
+rmdir "$MOUNT_DIR"
+/usr/bin/codesign --verify --deep --strict "$ISOLATED_APP"
 
-rm -rf "$TMP_DIR"
-
+SUCCESS=1
 echo ""
-echo "════════════════════════════════════════════════════════════════"
-echo "  ✅ 测试环境准备完成"
-echo "════════════════════════════════════════════════════════════════"
-echo ""
-echo "📋 测试信息:"
-echo "   • 已安装版本: v1.6.96"
-echo "   • 可更新版本: v1.6.100+"
-echo ""
-echo "🧪 开始测试:"
-echo "   1. 打开 'FluxMarkdown' 应用"
-echo "   2. 点击 '检查更新...' 或按 ⌘U"
-echo "   3. 应该检测到新版本（v1.6.100 或更高）"
-echo "   4. 点击 'Install' 按钮"
-echo "   5. 观察是否成功安装（不应报错）"
-echo ""
-echo "🔄 恢复最新版本:"
-echo "   ./scripts/install.sh"
-echo ""
+echo "✅ Verified isolated old version ready at: $ISOLATED_APP"
+echo "   Launch with: open '$ISOLATED_APP'"
+echo "   Cleanup:     rm -rf '$WORK_DIR'"

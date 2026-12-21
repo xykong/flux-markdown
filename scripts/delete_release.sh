@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/release-repo-guard.sh
+source "$SCRIPT_DIR/release-repo-guard.sh"
+
 VERSION="${1:-}"
 
 if [ -z "$VERSION" ]; then
@@ -17,47 +21,95 @@ if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 fi
 TAG="v$VERSION"
 
+resolve_canonical_release_repo
+verify_origin_matches_target_repo
+verify_github_repo_access
+
 if [ -f "appcast.xml" ] && grep -Fq "<sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>" appcast.xml; then
     echo "⚠️  WARNING: appcast.xml currently references $VERSION. Remember to update Sparkle/Homebrew/MacPorts metadata consistently." >&2
 fi
 
-# Probe remote GitHub release and remote tag BEFORE deleting anything; stop on query/auth/network errors.
 GH_ERR_FILE=$(mktemp)
 trap 'rm -f "$GH_ERR_FILE"' EXIT
+
+# Capture immutable GitHub release identity (databaseId) BEFORE prompting.
 HAS_GH_RELEASE=false
+RELEASE_ID=""
+RELEASE_DRAFT=""
 GH_RC=0
-gh release view "$TAG" --json tagName >/dev/null 2>"$GH_ERR_FILE" || GH_RC=$?
+GH_RELEASE_JSON=$(gh release view "$TAG" --repo "$TARGET_REPO" --json databaseId,tagName,isDraft,targetCommitish 2>"$GH_ERR_FILE") || GH_RC=$?
 if [ "$GH_RC" -eq 0 ]; then
     HAS_GH_RELEASE=true
-elif ! grep -qiE 'release not found|HTTP 404' "$GH_ERR_FILE"; then
-    echo "❌ Error: Could not query GitHub release $TAG (stopping to avoid split state):" >&2
+    eval "$(python3 - "$GH_RELEASE_JSON" "$TAG" <<'PY'
+import json, shlex, sys
+data = json.loads(sys.argv[1])
+tag = sys.argv[2]
+if data.get('tagName') != tag:
+    sys.exit(f"❌ Release tagName mismatch: expected {tag}, got {data.get('tagName')!r}")
+rid = data.get('databaseId')
+if not isinstance(rid, int) or rid <= 0:
+    sys.exit(f"❌ Missing immutable databaseId for release {tag}")
+print(f"RELEASE_ID={rid}")
+print(f"RELEASE_DRAFT={shlex.quote(str(bool(data.get('isDraft', False))).lower())}")
+PY
+)"
+elif ! grep -qiE 'release not found' "$GH_ERR_FILE"; then
+    echo "❌ Error: Could not query GitHub release $TAG on $TARGET_REPO (stopping to avoid split state):" >&2
     cat "$GH_ERR_FILE" >&2
     exit 1
 fi
 
+# Capture exact remote tag object ID AND peeled commit OID.
 HAS_REMOTE_TAG=false
-LS_REMOTE_OUT=""
+REMOTE_TAG_OID=""
+REMOTE_TAG_COMMIT=""
 LS_RC=0
-LS_REMOTE_OUT=$(git ls-remote --tags origin "refs/tags/$TAG" 2>"$GH_ERR_FILE") || LS_RC=$?
+LS_REMOTE_OUT=$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}" 2>"$GH_ERR_FILE") || LS_RC=$?
 if [ "$LS_RC" -ne 0 ]; then
     echo "❌ Error: Could not query remote tag refs/tags/$TAG:" >&2
     cat "$GH_ERR_FILE" >&2
     exit 1
 fi
-if printf '%s\n' "$LS_REMOTE_OUT" | awk -v ref="refs/tags/$TAG" '$2 == ref {found=1} END {exit !found}'; then
+REMOTE_TAG_OID=$(printf '%s\n' "$LS_REMOTE_OUT" | awk -v ref="refs/tags/$TAG" '$2 == ref {print $1}' | head -n 1)
+REMOTE_TAG_PEELED=$(printf '%s\n' "$LS_REMOTE_OUT" | awk -v ref="refs/tags/$TAG^{}" '$2 == ref {print $1}' | head -n 1)
+if [ -n "$REMOTE_TAG_OID" ]; then
     HAS_REMOTE_TAG=true
+    REMOTE_TAG_COMMIT="${REMOTE_TAG_PEELED:-$REMOTE_TAG_OID}"
 fi
 
+# Capture exact local tag object ID AND peeled commit OID.
 HAS_LOCAL_TAG=false
-if git rev-parse --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+LOCAL_TAG_OID=""
+LOCAL_TAG_COMMIT=""
+if LOCAL_TAG_OID=$(git rev-parse --verify "refs/tags/$TAG" 2>/dev/null); then
     HAS_LOCAL_TAG=true
+    LOCAL_TAG_COMMIT=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+fi
+
+if [ "$HAS_REMOTE_TAG" = true ] && [ "$HAS_LOCAL_TAG" = true ] && [ "$REMOTE_TAG_COMMIT" != "$LOCAL_TAG_COMMIT" ]; then
+    echo "❌ Error: Local tag refs/tags/$TAG ($LOCAL_TAG_COMMIT) and remote tag ($REMOTE_TAG_COMMIT) point to different commits." >&2
+    echo "   Refusing deletion until tag divergence is resolved manually." >&2
+    exit 1
 fi
 
 echo "⚠️  DANGER: You are about to DELETE release $TAG"
+echo "   Repository: $TARGET_REPO"
 echo "   Found:"
-echo "   - GitHub Release: $HAS_GH_RELEASE"
-echo "   - Remote tag refs/tags/$TAG: $HAS_REMOTE_TAG"
-echo "   - Local tag refs/tags/$TAG: $HAS_LOCAL_TAG"
+if [ "$HAS_GH_RELEASE" = true ]; then
+    echo "   - GitHub Release: id=$RELEASE_ID (draft=$RELEASE_DRAFT)"
+else
+    echo "   - GitHub Release: none"
+fi
+if [ "$HAS_REMOTE_TAG" = true ]; then
+    echo "   - Remote tag refs/tags/$TAG: oid=$REMOTE_TAG_OID commit=$REMOTE_TAG_COMMIT"
+else
+    echo "   - Remote tag refs/tags/$TAG: none"
+fi
+if [ "$HAS_LOCAL_TAG" = true ]; then
+    echo "   - Local tag refs/tags/$TAG:  oid=$LOCAL_TAG_OID commit=$LOCAL_TAG_COMMIT"
+else
+    echo "   - Local tag refs/tags/$TAG:  none"
+fi
 echo ""
 confirm="n"
 if ! read -p "❓ Are you sure you want to continue? (y/N) " confirm; then
@@ -69,36 +121,42 @@ if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
 fi
 
 if [ "$HAS_GH_RELEASE" = true ]; then
-    echo "🗑️  Deleting GitHub Release..."
-    gh release delete "$TAG" --yes
-    echo "   ✅ GitHub Release deleted."
+    echo "🗑️  Revalidating and deleting GitHub Release id=$RELEASE_ID on $TARGET_REPO..."
+    RECHECK_JSON=$(gh api "repos/$TARGET_REPO/releases/$RELEASE_ID")
+    python3 - "$RECHECK_JSON" "$RELEASE_ID" "$TAG" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+rid, tag = int(sys.argv[2]), sys.argv[3]
+if data.get('id') != rid or data.get('tag_name') != tag:
+    sys.exit(f"❌ Release {rid} changed while awaiting confirmation (got id={data.get('id')!r}, tag={data.get('tag_name')!r}); aborting")
+PY
+    gh api -X DELETE "repos/$TARGET_REPO/releases/$RELEASE_ID"
+    echo "   ✅ GitHub Release id=$RELEASE_ID deleted."
 else
     echo "   ⚠️  GitHub Release not found (skipping)."
 fi
 
 if [ "$HAS_REMOTE_TAG" = true ]; then
-    echo "🗑️  Deleting Remote Tag..."
-    git push origin ":refs/tags/$TAG"
+    echo "🗑️  Deleting Remote Tag refs/tags/$TAG (expected oid=$REMOTE_TAG_OID)..."
+    git push --force-with-lease="refs/tags/$TAG:$REMOTE_TAG_OID" origin ":refs/tags/$TAG"
     echo "   ✅ Remote tag deleted."
 else
     echo "   ⚠️  Remote tag not found (skipping)."
 fi
 
 if [ "$HAS_LOCAL_TAG" = true ]; then
-    echo "🗑️  Deleting Local Tag..."
-    TAG_COMMIT=$(git rev-parse "refs/tags/$TAG^{commit}")
-    git tag -d "$TAG"
-    echo "   ✅ Local tag deleted (pointed to $TAG_COMMIT)."
+    echo "🗑️  Deleting Local Tag refs/tags/$TAG (expected oid=$LOCAL_TAG_OID)..."
+    git update-ref -d "refs/tags/$TAG" "$LOCAL_TAG_OID"
+    echo "   ✅ Local tag deleted (pointed to $LOCAL_TAG_COMMIT)."
 else
-    TAG_COMMIT=""
     echo "   ⚠️  Local tag not found (skipping)."
 fi
 
 echo ""
-echo "✅ Release $TAG deletion steps completed."
+echo "✅ Release $TAG deletion steps completed on $TARGET_REPO."
 echo ""
 echo "ℹ️  Local Git history was NOT modified (no destructive git reset --hard)."
-if [ -n "$TAG_COMMIT" ]; then
+if [ -n "$LOCAL_TAG_COMMIT" ]; then
     echo "   To undo the release commit safely on master without rewriting shared history:"
-    echo "     git revert $TAG_COMMIT"
+    echo "     git revert $LOCAL_TAG_COMMIT"
 fi

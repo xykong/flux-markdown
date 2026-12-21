@@ -4,6 +4,7 @@ set -euo pipefail
 OFFICIAL_CASK_FILE="../homebrew-tap/Drafts/flux-markdown-official.rb"
 VERSION_FILE=".version"
 LOCAL_DMG_PATH="build/artifacts/FluxMarkdown.dmg"
+EXPECTED_UPSTREAM_URL="https://github.com/Homebrew/homebrew-cask.git"
 CHECK_ONLY=0
 
 while [ $# -gt 0 ]; do
@@ -44,22 +45,12 @@ if [ ! -f "$OFFICIAL_CASK_FILE" ]; then
     exit 1
 fi
 
-VERSION=$(cat "$VERSION_FILE")
-CASK_VERSION=$(sed -n 's/^[[:space:]]*version "\([^"]*\)"/\1/p' "$OFFICIAL_CASK_FILE" | head -n 1)
-CASK_SHA256=$(sed -n 's/^[[:space:]]*sha256 "\([^"]*\)"/\1/p' "$OFFICIAL_CASK_FILE" | head -n 1)
-CASK_URL=$(sed -n 's/^[[:space:]]*url "\([^"]*\)"/\1/p' "$OFFICIAL_CASK_FILE" | head -n 1)
-CASK_URL="${CASK_URL//\#\{version\}/$CASK_VERSION}"
-
-if [ -z "$CASK_VERSION" ] || [ -z "$CASK_SHA256" ] || [ -z "$CASK_URL" ]; then
-    echo "❌ Error: Failed to parse version, sha256, or url from $OFFICIAL_CASK_FILE" >&2
+VERSION=$(tr -d '[:space:]' < "$VERSION_FILE")
+if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "❌ Error: Invalid version format in $VERSION_FILE: '$VERSION'" >&2
     exit 1
 fi
-
-if [ "$CASK_VERSION" != "$VERSION" ]; then
-    echo "❌ Error: Official cask draft version ($CASK_VERSION) does not match .version ($VERSION)." >&2
-    echo "Run ./scripts/update-homebrew-cask.sh first." >&2
-    exit 1
-fi
+EXPECTED_BUILD=$(echo "$VERSION" | cut -d'.' -f3)
 
 WORK_DIR=$(mktemp -d)
 MOUNT_DIR=""
@@ -74,9 +65,46 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Freeze an immutable snapshot of the official cask so concurrent edits cannot diverge checked vs submitted content.
+# Freeze an immutable snapshot FIRST before parsing any metadata from the cask.
 FROZEN_CASK="$WORK_DIR/frozen-flux-markdown.rb"
 cp "$OFFICIAL_CASK_FILE" "$FROZEN_CASK"
+
+PARSED_METADATA=$(python3 - "$FROZEN_CASK" "$VERSION" <<'PY'
+import pathlib, re, shlex, sys
+
+cask_path = pathlib.Path(sys.argv[1])
+expected_version = sys.argv[2]
+content = cask_path.read_text(encoding="utf-8")
+
+versions = re.findall(r'^[ \t]*version[ \t]+"([^"]+)"[ \t]*$', content, re.MULTILINE)
+hashes = re.findall(r'^[ \t]*sha256[ \t]+"([^"]+)"[ \t]*$', content, re.MULTILINE)
+urls = re.findall(r'^[ \t]*url[ \t]+"([^"]+)"', content, re.MULTILINE)
+
+if len(versions) != 1 or len(hashes) != 1 or len(urls) != 1:
+    sys.exit(
+        f"❌ Expected exactly one version, sha256, and url in frozen cask "
+        f"(found versions={versions!r}, sha256={hashes!r}, urls={urls!r})"
+    )
+
+cask_version = versions[0]
+cask_sha = hashes[0]
+cask_url_template = urls[0]
+expected_url_template = 'https://github.com/xykong/flux-markdown/releases/download/v#{version}/FluxMarkdown.dmg'
+
+if cask_version != expected_version:
+    sys.exit(f"❌ Official cask draft version ({cask_version}) does not match .version ({expected_version}).")
+if not re.fullmatch(r'[0-9a-f]{64}', cask_sha):
+    sys.exit(f"❌ Invalid sha256 in official cask draft: {cask_sha!r}")
+if cask_url_template != expected_url_template:
+    sys.exit(f"❌ Unexpected download URL template in official cask draft: {cask_url_template!r}")
+
+resolved_url = cask_url_template.replace('#{version}', cask_version)
+print(f"CASK_VERSION={shlex.quote(cask_version)}")
+print(f"CASK_SHA256={shlex.quote(cask_sha)}")
+print(f"CASK_URL={shlex.quote(resolved_url)}")
+PY
+)
+eval "$PARSED_METADATA"
 
 echo "🔍 Checking official cask style..."
 mkdir -p "$WORK_DIR/style-check/Casks/f"
@@ -85,7 +113,7 @@ brew style "$WORK_DIR/style-check/Casks/f/flux-markdown.rb"
 echo "✅ Cask style check passed"
 
 echo ""
-echo "🔐 Verifying public download URL, SHA256, Apple Developer ID signing, and notarization for v$CASK_VERSION..."
+echo "🔐 Verifying public download URL, SHA256, bundle identity, Apple Developer ID signing, and notarization for v$CASK_VERSION..."
 DMG_FILE="$WORK_DIR/FluxMarkdown.dmg"
 echo "   Downloading public release DMG: $CASK_URL"
 curl -fsSL "$CASK_URL" -o "$DMG_FILE"
@@ -106,6 +134,18 @@ hdiutil attach "$DMG_FILE" -mountpoint "$MOUNT_DIR" -nobrowse -readonly -quiet
 APP_PATH="$MOUNT_DIR/FluxMarkdown.app"
 if [ ! -d "$APP_PATH" ]; then
     echo "❌ Error: FluxMarkdown.app not found inside $DMG_FILE" >&2
+    exit 1
+fi
+
+APP_BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)
+APP_SHORT_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)
+APP_BUILD_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)
+if [ "$APP_BUNDLE_ID" != "com.xykong.Markdown" ]; then
+    echo "❌ Error: Mounted app bundle identifier mismatch: '$APP_BUNDLE_ID' (expected com.xykong.Markdown)" >&2
+    exit 1
+fi
+if [ "$APP_SHORT_VER" != "$CASK_VERSION" ] || [ "$APP_BUILD_VER" != "$EXPECTED_BUILD" ]; then
+    echo "❌ Error: Mounted app version ($APP_SHORT_VER / $APP_BUILD_VER) does not match cask ($CASK_VERSION / $EXPECTED_BUILD)" >&2
     exit 1
 fi
 
@@ -133,7 +173,7 @@ fi
 hdiutil detach "$MOUNT_DIR" -quiet
 rmdir "$MOUNT_DIR"
 MOUNT_DIR=""
-echo "✅ Developer ID signature, Gatekeeper, and notarization ticket verified"
+echo "✅ Bundle identity, Developer ID signature, Gatekeeper, and notarization ticket verified"
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
     echo ""
@@ -149,7 +189,7 @@ if [ -z "$GITHUB_USER" ]; then
 fi
 
 echo ""
-echo "🍺 Preparing to submit flux-markdown v$VERSION to Homebrew/homebrew-cask"
+echo "🍺 Preparing to submit flux-markdown v$CASK_VERSION to Homebrew/homebrew-cask"
 echo "   GitHub user: $GITHUB_USER"
 echo ""
 
@@ -163,13 +203,22 @@ echo "📥 Cloning your fork..."
 gh repo clone "$GITHUB_USER/homebrew-cask" "$WORK_DIR/homebrew-cask"
 cd "$WORK_DIR/homebrew-cask"
 
-git remote add upstream https://github.com/Homebrew/homebrew-cask.git 2>/dev/null || true
-git fetch upstream
-git checkout master
-git merge upstream/master
+# Configure and verify trusted upstream remote, then branch DIRECTLY from upstream/master
+# so independent commits on a diverged fork master can NEVER enter the submission PR.
+if git remote get-url upstream >/dev/null 2>&1; then
+    git remote set-url upstream "$EXPECTED_UPSTREAM_URL"
+else
+    git remote add upstream "$EXPECTED_UPSTREAM_URL"
+fi
+ACTUAL_UPSTREAM=$(git remote get-url upstream)
+if [ "$ACTUAL_UPSTREAM" != "$EXPECTED_UPSTREAM_URL" ]; then
+    echo "❌ Error: Unexpected upstream remote URL: $ACTUAL_UPSTREAM" >&2
+    exit 1
+fi
+git fetch upstream master
 
-BRANCH="add-flux-markdown-${VERSION}"
-git checkout -b "$BRANCH"
+BRANCH="add-flux-markdown-${CASK_VERSION}"
+git checkout -B "$BRANCH" upstream/master
 
 mkdir -p Casks/f
 cp "$FROZEN_CASK" "Casks/f/flux-markdown.rb"
@@ -192,8 +241,21 @@ if [ "${HOMEBREW_INSTALL_VERIFIED:-0}" = "1" ]; then
     INSTALL_CHECK_MARK="x"
 fi
 
-git add Casks/f/flux-markdown.rb
-git commit -m "Add flux-markdown"
+# Verify byte-for-byte identity against frozen checked cask and clean single-file PR diff against upstream/master.
+cmp -s "$FROZEN_CASK" Casks/f/flux-markdown.rb || {
+    echo "❌ Error: Staged cask differs from verified frozen snapshot; aborting." >&2
+    exit 1
+}
+
+git add -- Casks/f/flux-markdown.rb
+git commit --only -m "Add flux-markdown" -- Casks/f/flux-markdown.rb
+
+COMMIT_COUNT=$(git rev-list --count upstream/master..HEAD)
+DIFF_FILES=$(git diff --name-only upstream/master..HEAD)
+if [ "$COMMIT_COUNT" != "1" ] || [ "$DIFF_FILES" != "Casks/f/flux-markdown.rb" ]; then
+    echo "❌ Error: Submission branch diff against upstream/master is unexpected (commits=$COMMIT_COUNT, files='$DIFF_FILES'); aborting push." >&2
+    exit 1
+fi
 
 git push origin "$BRANCH"
 
@@ -202,6 +264,8 @@ echo "🚀 Creating PR to Homebrew/homebrew-cask..."
 
 PR_URL=$(gh pr create \
     --repo Homebrew/homebrew-cask \
+    --base master \
+    --head "${GITHUB_USER}:${BRANCH}" \
     --title "Add flux-markdown" \
     --body "## flux-markdown
 

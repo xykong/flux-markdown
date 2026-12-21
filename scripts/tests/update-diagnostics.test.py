@@ -186,5 +186,35 @@ unknown arbitrary text password=hunter2
                 parsed = json.loads(incidents_json)
                 self.assertEqual(len(parsed['matchingIncidents']), 1)
 
+    def test_symlinked_and_oversized_incident_store_are_rejected_without_export(self):
+        for case in ('symlink', 'oversized'):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                app = root / 'FluxMarkdown.app'
+                (app / 'Contents').mkdir(parents=True)
+                (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+                    'CFBundleIdentifier': 'com.xykong.Markdown', 'CFBundleShortVersionString': '1.38.608', 'CFBundleVersion': '608'}))
+                incident = root / 'incidents.json'
+                if case == 'symlink':
+                    real_file = root / 'real-incidents.json'
+                    real_file.write_text(json.dumps([{'kind': 'update', 'date': time.time() - 978307200}]))
+                    incident.symlink_to(real_file)
+                else:
+                    incident.write_text('[' + (' ' * 70000) + ']')
+                script = TOOL.read_text().replace('sleep 5;', 'sleep 1;')
+                script = script.replace('$HOME/Library/Application Support/FluxMarkdown/error-incidents.json', str(incident))
+                for cmd, body in [('/usr/bin/log', 'exit 77'), ('/bin/launchctl', 'echo "state = waiting"'), ('/usr/bin/codesign', 'exit 0')]:
+                    s = root / ('s-' + Path(cmd).name)
+                    s.write_text('#!/bin/bash\n' + body + '\n')
+                    s.chmod(0o700)
+                    script = script.replace(cmd, str(s))
+                tool = root / 'diagnose.sh'
+                tool.write_text(script)
+                r = subprocess.run(['bash', str(tool), '--duration', '1', '--app', str(app), '--output', str(root)], capture_output=True, text=True, timeout=18)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                folder = next(root.glob('flux-update-session.*'))
+                with zipfile.ZipFile(folder / 'shareable.zip') as z:
+                    self.assertNotIn('shareable/incidents.json', z.namelist(), f'{case} incident store must be rejected')
+
 if __name__ == '__main__':
     unittest.main()

@@ -5,6 +5,18 @@ APP_NAME="FluxMarkdown"
 APP_BUNDLE="${APP_NAME}.app"
 DMG_NAME="FluxMarkdown.dmg"
 OUTPUT_DIR="build/artifacts"
+TMP_DIR=""
+TMP_DMG=""
+
+cleanup() {
+    if [ -n "$TMP_DMG" ] && [ -f "$TMP_DMG" ]; then
+        rm -f "$TMP_DMG"
+    fi
+    if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+        rm -rf "$TMP_DIR"
+    fi
+}
+trap cleanup EXIT
 
 if [ -n "${LOCAL_DEPLOYMENT_TARGET:-}" ]; then
     echo "❌ Refusing to package a DMG with LOCAL_DEPLOYMENT_TARGET=${LOCAL_DEPLOYMENT_TARGET} set." >&2
@@ -18,7 +30,7 @@ echo "📦 Building application..."
 if [ -z "${RELEASE_APP_PATH:-}" ]; then make app; fi
 
 # 2. Locate the built app
-EXPECTED_VERSION="$(cat .version 2>/dev/null || true)"
+EXPECTED_VERSION="$(tr -d '[:space:]' < .version 2>/dev/null || true)"
 APP_PATH="${RELEASE_APP_PATH:-}"
 if [ -z "$APP_PATH" ]; then
     APP_PATH="$(xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Release -showBuildSettings -json 2>/dev/null | python3 -c 'import json,sys; s=next(x["buildSettings"] for x in json.load(sys.stdin) if x["target"]=="Markdown"); print(s["TARGET_BUILD_DIR"]+"/"+s["FULL_PRODUCT_NAME"])')"
@@ -35,7 +47,6 @@ echo "✅ Found app at: $APP_PATH"
 
 # 3. Create artifacts directory
 mkdir -p "$OUTPUT_DIR"
-rm -f "$OUTPUT_DIR/$DMG_NAME"
 
 # 4. Prepare temporary folder
 TMP_DIR=$(mktemp -d)
@@ -47,8 +58,10 @@ chmod +x "$TMP_DIR/install-flux-markdown.sh"
 mkdir -p "$TMP_DIR/.background"
 cp assets/dmg/background@2x.png "$TMP_DIR/.background/background@2x.png"
 
-# 5. Create DMG using create-dmg
+# 5. Create DMG into a staging path, verify it, then atomically replace OUTPUT_DIR/DMG_NAME.
 echo "💿 Creating styled DMG using create-dmg..."
+TMP_DMG="$OUTPUT_DIR/.${DMG_NAME}.staging.$$.dmg"
+rm -f "$TMP_DMG"
 
 # Volume name must change to bypass Finder cache for the layout
 VOLUME_NAME="Install ${APP_NAME}"
@@ -61,14 +74,13 @@ create-dmg \
   --icon "${APP_BUNDLE}" 180 220 \
   --app-drop-link 480 220 \
   --icon ".background" 120 120 \
-  "$OUTPUT_DIR/$DMG_NAME" \
+  "$TMP_DMG" \
   "$TMP_DIR/"
 
-echo "🔐 Verifying release entitlements..."
-./scripts/verify-release-entitlements.sh --expected-version "$EXPECTED_VERSION" "$OUTPUT_DIR/$DMG_NAME"
-
-# 6. Cleanup
-rm -rf "$TMP_DIR"
+echo "🔐 Verifying release entitlements on staged DMG..."
+./scripts/verify-release-entitlements.sh --expected-version "$EXPECTED_VERSION" "$TMP_DMG"
+mv -f "$TMP_DMG" "$OUTPUT_DIR/$DMG_NAME"
+TMP_DMG=""
 
 echo ""
 echo "✅ DMG created successfully at: $OUTPUT_DIR/$DMG_NAME"

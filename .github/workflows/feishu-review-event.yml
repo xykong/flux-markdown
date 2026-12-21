@@ -20,14 +20,29 @@ jobs:
           script: |
             const p = context.payload;
             const event = {
+              runId: context.runId,
               eventName: context.eventName,
               payload: {
                 action: p.action,
                 repository: { full_name: p.repository.full_name, html_url: p.repository.html_url },
                 sender: { login: p.sender.login },
-                pull_request: { number: p.pull_request.number, title: p.pull_request.title.slice(0, 300), html_url: p.pull_request.html_url },
-                review: p.review ? { state: p.review.state, body: (p.review.body || '').slice(0, 1200), html_url: p.review.html_url } : undefined,
-                comment: p.comment ? { path: p.comment.path, body: (p.comment.body || '').slice(0, 1200), html_url: p.comment.html_url } : undefined,
+                pull_request: {
+                  number: p.pull_request.number,
+                  title: p.pull_request.title.slice(0, 300),
+                  html_url: p.pull_request.html_url
+                },
+                review: p.review ? {
+                  id: p.review.id,
+                  state: p.review.state,
+                  body: (p.review.body || '').slice(0, 1200),
+                  html_url: p.review.html_url
+                } : undefined,
+                comment: p.comment ? {
+                  id: p.comment.id,
+                  path: p.comment.path,
+                  body: (p.comment.body || '').slice(0, 1200),
+                  html_url: p.comment.html_url
+                } : undefined,
               }
             };
             require('node:fs').writeFileSync('event.json', JSON.stringify(event));

@@ -1,10 +1,53 @@
 import XCTest
 
-class ResourceLoadingTests: XCTestCase {
-    
-    func testIndexHtmlExists() {
-        let testBundle = Bundle(for: ResourceLoadingTests.self)
-        let foundURL = ResourceLoader.findIndexHtml(in: testBundle)
-        print("Found URL: \(String(describing: foundURL))")
+final class ResourceLoadingTests: XCTestCase {
+    func testResourceLoaderResolvesWebRendererAndDistSubdirectories() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flux-resource-loader-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        // 1. Empty bundle returns nil
+        let emptyBundleURL = tempRoot.appendingPathComponent("Empty.bundle", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyBundleURL, withIntermediateDirectories: true)
+        let emptyBundle = try XCTUnwrap(Bundle(url: emptyBundleURL))
+        XCTAssertNil(ResourceLoader.findIndexHtml(in: emptyBundle))
+
+        // 2. dist/index.html is located when present
+        let distBundleURL = tempRoot.appendingPathComponent("Dist.bundle", isDirectory: true)
+        let distDir = distBundleURL.appendingPathComponent("dist", isDirectory: true)
+        try FileManager.default.createDirectory(at: distDir, withIntermediateDirectories: true)
+        let distIndex = distDir.appendingPathComponent("index.html")
+        try "<!doctype html><script type=\"module\" src=\"./assets/index.js\"></script>".write(
+            to: distIndex, atomically: true, encoding: .utf8
+        )
+        let distBundle = try XCTUnwrap(Bundle(url: distBundleURL))
+        let foundDist = try XCTUnwrap(ResourceLoader.findIndexHtml(in: distBundle))
+        XCTAssertEqual(foundDist.standardizedFileURL, distIndex.standardizedFileURL)
+
+        // 3. WebRenderer/index.html takes precedence over dist/index.html
+        let wrDir = distBundleURL.appendingPathComponent("WebRenderer", isDirectory: true)
+        try FileManager.default.createDirectory(at: wrDir, withIntermediateDirectories: true)
+        let wrIndex = wrDir.appendingPathComponent("index.html")
+        try "<!doctype html><script type=\"module\" src=\"./assets/entry.js\"></script>".write(
+            to: wrIndex, atomically: true, encoding: .utf8
+        )
+        let refreshedBundle = try XCTUnwrap(Bundle(url: distBundleURL))
+        let foundWR = try XCTUnwrap(ResourceLoader.findIndexHtml(in: refreshedBundle))
+        XCTAssertEqual(foundWR.standardizedFileURL, wrIndex.standardizedFileURL)
+    }
+
+    func testBuiltRendererEntryExistsAndLoadsModuleScript() throws {
+        let projectRoot = URL(fileURLWithPath: #file)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let distIndex = projectRoot.appendingPathComponent("web-renderer/dist/index.html")
+        guard FileManager.default.fileExists(atPath: distIndex.path) else {
+            throw XCTSkip("web-renderer/dist/index.html has not been built yet")
+        }
+        let html = try String(contentsOf: distIndex, encoding: .utf8)
+        XCTAssertTrue(html.contains("<script type=\"module\""), "Built index.html must load its module entry script")
+        XCTAssertTrue(html.contains("markdown-preview"), "Built index.html must declare the #markdown-preview root")
     }
 }

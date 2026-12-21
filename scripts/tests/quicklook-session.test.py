@@ -28,12 +28,29 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(x['finder']['status'],'rendered')
         self.assertEqual(x['finder']['lastStage'],'rendered')
     def test_compact_and_full_attempts_are_not_combined(self):
-        x=self.summarize([event('rendered',context='compact'),event('prepared',attempt='44444444-4444-4444-8444-444444444444')])
+        x=self.summarize([event('rendered',context='compact'),event('prepared',attempt='44444444-4444-4444-8444-444444444444')],observed='blank')
         self.assertEqual(x['finder']['status'],'multiple-attempts')
         self.assertEqual(x['finder']['attempts'][0]['context'],'compact')
         self.assertEqual(x['finder']['attempts'][0]['status'],'rendered')
         self.assertEqual(x['finder']['attempts'][1]['status'],'unconfirmed')
         self.assertEqual(x['finder']['actualHost'],'not-verified')
+        self.assertFalse(x['visibleOutcomeMismatch'])
+        self.assertEqual(x['visibleOutcomeCorrelation'],'uncorrelated-mixed-attempts')
+        # Compact-only success with blank Space observation must NOT claim visibleOutcomeMismatch
+        compact_only=self.summarize([event('rendered',context='compact')],observed='blank')
+        self.assertFalse(compact_only['visibleOutcomeMismatch'])
+        self.assertEqual(compact_only['visibleOutcomeCorrelation'],'uncorrelated-compact-only')
+        # Compact success + full preview failure + blank observation must NOT claim visibleOutcomeMismatch
+        compact_then_fail=self.summarize([
+            event('rendered',context='compact'),
+            event('rendererFailed',context='quicklook',attempt='44444444-4444-4444-8444-444444444444'),
+        ],observed='blank')
+        self.assertFalse(compact_then_fail['visibleOutcomeMismatch'])
+        self.assertEqual(compact_then_fail['visibleOutcomeCorrelation'],'uncorrelated-mixed-attempts')
+        # Truncated capture with full rendered + blank must NOT claim visibleOutcomeMismatch
+        truncated=self.summarize([event('rendered',context='quicklook')],observed='blank',stream='output-limit')
+        self.assertFalse(truncated['visibleOutcomeMismatch'])
+        self.assertEqual(truncated['visibleOutcomeCorrelation'],'uncorrelated-incomplete-capture')
     def test_other_copy_version_build_and_unrelated_token(self):
         for e in [event('rendered',path='/tmp/secret/FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex/Contents/MacOS/MarkdownPreview'),event('rendered',build='762'),event('rendered',version='old')]:
             x=self.summarize([e]);self.assertEqual(x['finder']['status'],'identity-mismatch');self.assertNotIn('secret',json.dumps(x))
