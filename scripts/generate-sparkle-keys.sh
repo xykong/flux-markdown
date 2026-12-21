@@ -18,11 +18,18 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 KEYS_DIR="$PROJECT_ROOT/.sparkle-keys"
 PUBLIC_KEY_FILE="$KEYS_DIR/sparkle_public_key.txt"
 PRIVATE_KEY_FILE="$KEYS_DIR/sparkle_private_key.pem"
+LOCK_FILE="$KEYS_DIR/.sparkle-keys.flock"
+LOCK_ACQUIRED=0
 STAGING_DIR=""
 
 cleanup() {
     if [ -n "$STAGING_DIR" ] && [ -d "$STAGING_DIR" ]; then
         rm -rf "$STAGING_DIR"
+    fi
+    if [ "$LOCK_ACQUIRED" -eq 1 ]; then
+        /usr/bin/python3 -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_UN)' 2>/dev/null || true
+        { exec 8>&-; } 2>/dev/null || true
+        LOCK_ACQUIRED=0
     fi
 }
 trap cleanup EXIT
@@ -30,29 +37,6 @@ trap cleanup EXIT
 echo "🔐 Sparkle Key Generator"
 echo "======================="
 echo ""
-
-HAVE_EXISTING=0
-if [ -e "$PUBLIC_KEY_FILE" ] || [ -e "$PRIVATE_KEY_FILE" ]; then
-    HAVE_EXISTING=1
-    echo "⚠️  Existing Sparkle key file(s) found in $KEYS_DIR:" >&2
-    [ -e "$PUBLIC_KEY_FILE" ] && echo "   Public key:  $PUBLIC_KEY_FILE" >&2
-    [ -e "$PRIVATE_KEY_FILE" ] && echo "   Private key: $PRIVATE_KEY_FILE" >&2
-    if [ "$ROTATE" -ne 1 ]; then
-        echo "❌ Refusing to overwrite existing key material. Pass --rotate explicitly to rotate keys." >&2
-        exit 1
-    fi
-    echo ""
-    REPLY="n"
-    if ! read -p "Do you want to rotate and REPLACE existing keys (existing pair will be backed up)? (y/N): " -n 1 -r; then
-        REPLY="n"
-    fi
-    echo
-    if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-        echo "❌ Cancelled. Existing keys preserved." >&2
-        exit 1
-    fi
-    echo ""
-fi
 
 openssl_supports_ed25519() {
     local bin="$1"
@@ -73,6 +57,7 @@ openssl_supports_ed25519() {
     return 1
 }
 
+# Validate OpenSSL Ed25519 capability BEFORE creating .sparkle-keys/ or taking any lock.
 OPENSSL_BIN=""
 if [ -n "${FLUX_OPENSSL_BIN:-}" ]; then
     if openssl_supports_ed25519 "$FLUX_OPENSSL_BIN"; then
@@ -97,6 +82,35 @@ fi
 
 mkdir -p "$KEYS_DIR"
 chmod 700 "$KEYS_DIR"
+exec 8<>"$LOCK_FILE"
+if ! /usr/bin/python3 -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX)' ; then
+    echo "❌ Failed to acquire Sparkle key directory lock: $LOCK_FILE" >&2
+    exit 1
+fi
+LOCK_ACQUIRED=1
+
+HAVE_EXISTING=0
+if [ -e "$PUBLIC_KEY_FILE" ] || [ -e "$PRIVATE_KEY_FILE" ]; then
+    HAVE_EXISTING=1
+    echo "⚠️  Existing Sparkle key file(s) found in $KEYS_DIR:" >&2
+    [ -e "$PUBLIC_KEY_FILE" ] && echo "   Public key:  $PUBLIC_KEY_FILE" >&2
+    [ -e "$PRIVATE_KEY_FILE" ] && echo "   Private key: $PRIVATE_KEY_FILE" >&2
+    if [ "$ROTATE" -ne 1 ]; then
+        echo "❌ Refusing to overwrite existing key material. Pass --rotate explicitly to rotate keys." >&2
+        exit 1
+    fi
+    echo ""
+    REPLY="n"
+    if ! read -p "Do you want to rotate and REPLACE existing keys (existing pair will be backed up)? (y/N): " -n 1 -r; then
+        REPLY="n"
+    fi
+    echo
+    if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+        echo "❌ Cancelled. Existing keys preserved." >&2
+        exit 1
+    fi
+    echo ""
+fi
 
 # Generate and validate the new Ed25519 key pair in an isolated private staging directory
 # BEFORE touching or backing up any currently active keys.
@@ -138,38 +152,54 @@ printf 'flux-sparkle-key-self-check' > "$PROBE_MSG"
 SIG_B64=$(python3 -c 'import base64, pathlib, sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii"))' "$PROBE_SIG")
 python3 "$SCRIPT_DIR/verify-ed25519.py" "$PROBE_MSG" "$SIG_B64" "$PUBLIC_KEY"
 
-# Back up previous pair on rotation before atomic activation.
+# Back up previous pair into a unique per-generation directory before switching (P2-09).
 BACKUP_DIR=""
 if [ "$HAVE_EXISTING" -eq 1 ]; then
-    BACKUP_DIR="$KEYS_DIR/backups/$(date -u +%Y%m%dT%H%M%SZ)"
-    mkdir -p "$BACKUP_DIR"
+    mkdir -p "$KEYS_DIR/backups"
+    chmod 700 "$KEYS_DIR/backups"
+    BACKUP_DIR=$(umask 077 && mktemp -d "$KEYS_DIR/backups/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
     chmod 700 "$BACKUP_DIR"
     [ -e "$PRIVATE_KEY_FILE" ] && cp -p "$PRIVATE_KEY_FILE" "$BACKUP_DIR/"
     [ -e "$PUBLIC_KEY_FILE" ] && cp -p "$PUBLIC_KEY_FILE" "$BACKUP_DIR/"
     echo "📦 Previous keys backed up to: $BACKUP_DIR"
 fi
 
-mv "$STAGE_PRIV" "$PRIVATE_KEY_FILE"
-mv "$STAGE_PUB" "$PUBLIC_KEY_FILE"
+# Switch active key pair cleanly and roll back the first move if the second fails so the active
+# pair is never split across two generations (P2-09).
+if ! mv "$STAGE_PRIV" "$PRIVATE_KEY_FILE"; then
+    echo "❌ Failed to activate new private key; existing key pair preserved." >&2
+    exit 1
+fi
+if ! mv "$STAGE_PUB" "$PUBLIC_KEY_FILE"; then
+    echo "❌ Failed to activate new public key; restoring previous key pair..." >&2
+    if [ -n "$BACKUP_DIR" ] && [ -e "$BACKUP_DIR/sparkle_private_key.pem" ]; then
+        cp -p "$BACKUP_DIR/sparkle_private_key.pem" "$PRIVATE_KEY_FILE" || true
+    else
+        rm -f "$PRIVATE_KEY_FILE" || true
+    fi
+    exit 1
+fi
 chmod 600 "$PRIVATE_KEY_FILE"
 chmod 644 "$PUBLIC_KEY_FILE"
 
-echo "✅ Keys generated and verified successfully!"
+echo "✅ Candidate keys generated and verified successfully!"
 echo ""
 echo "📁 Location: $KEYS_DIR/"
 echo ""
-echo "🔑 Public Key (add to Info.plist):"
+echo "🔑 Candidate Public Key (Info.plist SUPublicEDKey):"
 echo "   $PUBLIC_KEY"
 echo ""
-echo "🔒 Private Key (keep secret!):"
+echo "🔒 Candidate Private Key (keep secret!):"
 echo "   $PRIVATE_KEY_FILE"
 echo ""
-echo "⚠️  IMPORTANT:"
-echo "   1. Keep both the previous and new public keys in SUPublicEDKeyChain during key rotation"
-echo "      so existing installations can upgrade across the transition."
-echo "   2. Import the new key into your Keychain Sparkle signing account (SPARKLE_ACCOUNT)"
-echo "      before running ./scripts/generate-appcast.sh."
-echo "   3. Never commit .sparkle-keys/ to git (already in .gitignore)."
+echo "⚠️  IMPORTANT (Sparkle 2.9.3 rotation constraints):"
+echo "   1. Sparkle 2.9.3's SUHost reads ONLY the single SUPublicEDKey string; listing multiple keys in"
+echo "      SUPublicEDKeyChain does NOT allow older installations to verify archives signed with a new EdDSA key."
+echo "   2. Keep your existing release signing account (SPARKLE_ACCOUNT) active unless you also have continuous"
+echo "      Developer ID code-signing identity per Sparkle's official key-rotation documentation"
+echo "      (https://sparkle-project.org/documentation/#rotating-signing-keys), or plan a manual DMG upgrade."
+echo "   3. Generating candidate keys does NOT change SPARKLE_ACCOUNT until you explicitly import them."
+echo "   4. Never commit .sparkle-keys/ to git (already in .gitignore)."
 echo ""
 
 cat > "$KEYS_DIR/README.md" <<EOF
@@ -181,9 +211,9 @@ Generated on: $(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
 - \`sparkle_public_key.txt\` - Public key for verifying updates (safe to share)
 - \`sparkle_private_key.pem\` - Private key backup (KEEP SECRET, mode 0600)
-- \`backups/\` - Previous rotated key pairs (preserved for recovery)
+- \`backups/\` - Unique per-generation rotated key backups (preserved for recovery)
 
-## Usage
+## Usage & Key Rotation Policy
 
 ### Public Key
 Configure \`Sources/Markdown/Info.plist\`:
@@ -193,7 +223,10 @@ Configure \`Sources/Markdown/Info.plist\`:
 <string>$PUBLIC_KEY</string>
 \`\`\`
 
-During key rotation, keep both old and new keys in \`SUPublicEDKeyChain\` until clients have upgraded.
+**Important:** Sparkle 2.9.3 reads only the single \`SUPublicEDKey\` value. Rotating EdDSA signing keys
+requires either a continuous Apple Developer ID code-signing identity (see
+https://sparkle-project.org/documentation/#rotating-signing-keys) or instructing existing users to install
+the next release manually via DMG/Homebrew. Do not rely on \`SUPublicEDKeyChain\` for old-client transitions.
 
 ### Signing Releases
 Publication signs via Sparkle's Keychain account (\`SPARKLE_ACCOUNT\`), verified against the packaged \`SUPublicEDKey\`:
@@ -215,7 +248,7 @@ if ! grep -q "^\.sparkle-keys/" "$PROJECT_ROOT/.gitignore" 2>/dev/null; then
 fi
 
 echo "✨ Done! Next steps:"
-echo "   1. Update Info.plist SUPublicEDKey / SUPublicEDKeyChain"
-echo "   2. Import the key into your Sparkle Keychain signing account (SPARKLE_ACCOUNT)"
+echo "   1. Verify whether your distribution meets Sparkle's key-rotation requirements before switching keys"
+echo "   2. Update Info.plist SUPublicEDKey and import into SPARKLE_ACCOUNT only when ready to transition"
 echo "   3. Run 'make generate' to regenerate Xcode project"
 echo ""

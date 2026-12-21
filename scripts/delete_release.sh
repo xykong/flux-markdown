@@ -40,8 +40,10 @@ GH_RC=0
 GH_RELEASE_JSON=$(gh release view "$TAG" --repo "$TARGET_REPO" --json databaseId,tagName,isDraft,targetCommitish 2>"$GH_ERR_FILE") || GH_RC=$?
 if [ "$GH_RC" -eq 0 ]; then
     HAS_GH_RELEASE=true
-    eval "$(python3 - "$GH_RELEASE_JSON" "$TAG" <<'PY'
-import json, shlex, sys
+    # Avoid nested `eval "$(python3 ...)"` which triggers a syntax error in macOS /bin/bash 3.2.57 (P2-04).
+    PARSED_RELEASE=""
+    if ! PARSED_RELEASE=$(python3 - "$GH_RELEASE_JSON" "$TAG" <<'PY'
+import json, sys
 data = json.loads(sys.argv[1])
 tag = sys.argv[2]
 if data.get('tagName') != tag:
@@ -49,10 +51,19 @@ if data.get('tagName') != tag:
 rid = data.get('databaseId')
 if not isinstance(rid, int) or rid <= 0:
     sys.exit(f"❌ Missing immutable databaseId for release {tag}")
-print(f"RELEASE_ID={rid}")
-print(f"RELEASE_DRAFT={shlex.quote(str(bool(data.get('isDraft', False))).lower())}")
+draft = 'true' if bool(data.get('isDraft', False)) else 'false'
+print(f"{rid} {draft}")
 PY
-)"
+    ); then
+        exit 1
+    fi
+    read -r RELEASE_ID RELEASE_DRAFT <<EOF
+$PARSED_RELEASE
+EOF
+    if ! [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || [[ "$RELEASE_DRAFT" != "true" && "$RELEASE_DRAFT" != "false" ]]; then
+        echo "❌ Error: Failed to parse release identity from GitHub metadata." >&2
+        exit 1
+    fi
 elif ! grep -qiE 'release not found' "$GH_ERR_FILE"; then
     echo "❌ Error: Could not query GitHub release $TAG on $TARGET_REPO (stopping to avoid split state):" >&2
     cat "$GH_ERR_FILE" >&2

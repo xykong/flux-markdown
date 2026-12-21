@@ -9,6 +9,7 @@ OFFICIAL_REL="Drafts/flux-markdown-official.rb"
 CASK_FILE="$TAP_DIR/$CASK_REL"
 OFFICIAL_CASK_FILE="$TAP_DIR/$OFFICIAL_REL"
 ALLOW_DIRTY=0
+VERSION_ARG_PROVIDED=0
 REQUESTED_VERSION=""
 
 while [ "$#" -gt 0 ]; do
@@ -26,10 +27,11 @@ while [ "$#" -gt 0 ]; do
             exit 2
             ;;
         *)
-            if [ -n "$REQUESTED_VERSION" ]; then
-                echo "❌ Error: Unexpected duplicate positional argument: $1 (version already set to $REQUESTED_VERSION)" >&2
+            if [ "$VERSION_ARG_PROVIDED" -eq 1 ]; then
+                echo "❌ Error: Unexpected duplicate positional argument: '$1' (version already provided as '$REQUESTED_VERSION')" >&2
                 exit 2
             fi
+            VERSION_ARG_PROVIDED=1
             REQUESTED_VERSION="$1"
             shift
             ;;
@@ -47,8 +49,8 @@ if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     exit 1
 fi
 
-if [ -n "$REQUESTED_VERSION" ]; then
-    if ! [[ "$REQUESTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+if [ "$VERSION_ARG_PROVIDED" -eq 1 ]; then
+    if [ -z "$REQUESTED_VERSION" ] || ! [[ "$REQUESTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         echo "❌ Error: Invalid requested version format: '$REQUESTED_VERSION'" >&2
         exit 2
     fi
@@ -87,15 +89,6 @@ for rel in "$CASK_REL" "$OFFICIAL_REL"; do
     fi
 done
 
-if [ "$ALLOW_DIRTY" -ne 1 ]; then
-    TAP_STATUS=$(git -C "$TAP_DIR" status --porcelain --untracked-files=no)
-    if [ -n "$TAP_STATUS" ]; then
-        echo "❌ Error: homebrew-tap has pre-existing local tracked changes; clean or commit them before updating:" >&2
-        printf '%s\n' "$TAP_STATUS" >&2
-        exit 1
-    fi
-fi
-
 echo "🍺 Updating Homebrew Cask for v$VERSION..."
 echo ""
 
@@ -106,6 +99,40 @@ if ! [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
 fi
 echo "✅ Calculated SHA256: $SHA256"
 echo ""
+
+if [ "$ALLOW_DIRTY" -ne 1 ]; then
+    TAP_STATUS=$(git -C "$TAP_DIR" status --porcelain --untracked-files=no)
+    if [ -n "$TAP_STATUS" ]; then
+        # Only resume a provable half-completed update for THIS exact version + SHA256 (tap cask
+        # already matches target template, official draft still matches HEAD, no staged/other changes) (P2-10).
+        if ! python3 - "$TAP_DIR" "$CASK_REL" "$OFFICIAL_REL" "$VERSION" "$SHA256" <<'PY_RESUME'
+import pathlib, subprocess, sys
+tap_dir, cask_rel, official_rel, version, sha256 = sys.argv[1:6]
+status_lines = [
+    l for l in subprocess.check_output(
+        ["git", "-C", tap_dir, "status", "--porcelain", "--untracked-files=no"], text=True
+    ).splitlines() if l.strip()
+]
+if status_lines != [f" M {cask_rel}"]:
+    raise SystemExit(1)
+expected_tap = pathlib.Path("scripts/homebrew/flux-markdown-installer.rb.in").read_text(encoding="utf-8")
+expected_tap = expected_tap.replace("@VERSION@", version).replace("@SHA256@", sha256)
+actual_tap = (pathlib.Path(tap_dir) / cask_rel).read_text(encoding="utf-8")
+if actual_tap != expected_tap:
+    raise SystemExit(1)
+# Confirm official draft has zero diff vs HEAD.
+diff_off = subprocess.run(["git", "-C", tap_dir, "diff", "--quiet", "HEAD", "--", official_rel])
+if diff_off.returncode != 0:
+    raise SystemExit(1)
+PY_RESUME
+        then
+            echo "❌ Error: homebrew-tap has pre-existing local tracked changes; clean or commit them before updating:" >&2
+            printf '%s\n' "$TAP_STATUS" >&2
+            exit 1
+        fi
+        echo "ℹ️  Detected provable half-completed cask update for v$VERSION; resuming official draft update."
+    fi
+fi
 
 if ! hdiutil imageinfo "$DMG_PATH" >/dev/null 2>&1; then
     echo "❌ Invalid DMG; refusing cask update" >&2
@@ -314,13 +341,25 @@ def replace_top_level_metadata(content: str, new_version: str, new_checksum: str
     return "".join(out_lines), v_subs, s_subs
 
 
-def atomic_write(path: pathlib.Path, content: str) -> None:
+def stage_temp_file(path: pathlib.Path, content: str) -> str:
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+        return tmp_name
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write(path: pathlib.Path, content: str) -> None:
+    tmp_name = stage_temp_file(path, content)
+    try:
         os.replace(tmp_name, path)
     except BaseException:
         try:
@@ -334,6 +373,7 @@ expected_tap = template.replace("@VERSION@", version).replace("@SHA256@", checks
 
 tap_path = pathlib.Path(tap_path_str)
 official_path = pathlib.Path(official_path_str)
+original_tap = tap_path.read_text(encoding="utf-8")
 original_official = official_path.read_text(encoding="utf-8")
 
 updated_official, v_subs, s_subs = replace_top_level_metadata(original_official, version, checksum)
@@ -346,14 +386,42 @@ if v_subs != 1 or s_subs != 1:
 validate_rendered_cask(str(tap_path), expected_tap, role="tap")
 validate_rendered_cask(str(official_path), updated_official, role="official")
 
-if tap_path.read_text(encoding="utf-8") != expected_tap:
-    atomic_write(tap_path, expected_tap)
+need_tap = (original_tap != expected_tap)
+need_official = (updated_official != original_official)
+
+# Stage & fsync BOTH temp files before replacing either target; roll back tap if official replace fails (P2-10).
+tap_tmp = stage_temp_file(tap_path, expected_tap) if need_tap else None
+official_tmp = stage_temp_file(official_path, updated_official) if need_official else None
+tap_replaced = False
+try:
+    if tap_tmp is not None:
+        os.replace(tap_tmp, tap_path)
+        tap_tmp = None
+        tap_replaced = True
+    if official_tmp is not None:
+        os.replace(official_tmp, official_path)
+        official_tmp = None
+except BaseException:
+    if tap_replaced:
+        try:
+            atomic_write(tap_path, original_tap)
+        except OSError as rollback_err:
+            sys.stderr.write(f"⚠️  Failed to roll back {tap_path} after second cask replace failure: {rollback_err}\n")
+    raise
+finally:
+    for leftover in (tap_tmp, official_tmp):
+        if leftover is not None:
+            try:
+                os.unlink(leftover)
+            except OSError:
+                pass
+
+if need_tap:
     print(f"✅ Tap cask updated: {tap_path}")
 else:
     print(f"✅ Tap cask already matches template: {tap_path}")
 
-if updated_official != original_official:
-    atomic_write(official_path, updated_official)
+if need_official:
     print(f"✅ Official cask updated: {official_path}")
 else:
     print(f"✅ Official cask already up to date: {official_path}")

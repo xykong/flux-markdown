@@ -61,8 +61,14 @@ class PublicationTests(unittest.TestCase):
         # Generate real versioned & shared release manifests with REAL release-manifest.py!
         subprocess.run([sys.executable, 'scripts/release-manifest.py', 'write'], cwd=self.root, check=True)
 
-        for script in ['verify-release-entitlements.sh', 'generate-appcast.sh', 'update-homebrew-cask.sh']:
+        for script in ['verify-release-entitlements.sh', 'update-homebrew-cask.sh']:
             self.write_script('scripts/' + script, 'exit 0')
+        # Use REAL write-appcast-item.py in the generate-appcast mock so commits, retry dedup & baseline checks run for real (P3-14).
+        self.write_script('scripts/generate-appcast.sh', f'''
+VER=$(tr -d '[:space:]' < .version)
+ITEM="<item><title>Version $VER</title><sparkle:version>1</sparkle:version><sparkle:shortVersionString>$VER</sparkle:shortVersionString></item>"
+printf '%s' "$ITEM" | "{sys.executable}" scripts/write-appcast-item.py appcast.xml "$VER"
+''')
 
         # Thin git wrapper that delegates real local git commands to /usr/bin/git and stubs ONLY network ls-remote & push.
         real_git = shutil.which('git')
@@ -354,17 +360,23 @@ raise SystemExit(99)
         self.assertFalse(state['draft'], 'Draft must be promoted to published after missing asset upload verifies')
 
     def test_post_promotion_push_failure_and_retry_sees_consistent_published_state(self):
-        # First run creates draft, uploads both assets, verifies downloads, promotes to published, then fails at git push!
+        # First run creates draft, uploads both assets, verifies downloads, promotes to published, commits appcast.xml, then fails at git push!
         failed = self.run_publish({'FAIL_PUSH': '1'})
         self.assertNotEqual(failed.returncode, 0)
         # Single authoritative state MUST already be non-draft (published), consistent across view & API.
         state = json.loads((self.root / 'mock_release_state.json').read_text())
         self.assertFalse(state['draft'])
+        # Appcast commit must exist locally on master with 1.0.1 item.
+        commits_after_first = git(self.root, 'rev-list', '--count', f'{self.tag_commit}..HEAD')
+        self.assertEqual(commits_after_first, '1')
 
-        # Retry with FAIL_PUSH=0 sees consistent published release across BOTH release view and API and finishes cleanly!
+        # Retry with FAIL_PUSH=0 sees consistent published release, deduplicates appcast.xml, and finishes cleanly!
         retried = self.run_publish({'FAIL_PUSH': '0'})
         self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
         self.assertIn('homebrew updater completed', (self.root / 'build/artifacts/publication-status-v1.0.1.txt').read_text())
+        self.assertEqual(git(self.root, 'rev-list', '--count', f'{self.tag_commit}..HEAD'), '1')
+        appcast_text = (self.root / 'appcast.xml').read_text()
+        self.assertEqual(appcast_text.count('<sparkle:shortVersionString>1.0.1</sparkle:shortVersionString>'), 1)
 
     def test_annotated_remote_tag_resolves_peeled_commit_sha(self):
         result = self.run_publish({'ANNOTATED_REMOTE_TAG': '1'})
@@ -417,15 +429,91 @@ raise SystemExit(99)
         self.assertNotEqual(res2.returncode, 0)
         self.assertIn(' appcast.xml', res2.stderr)
 
+        # Reset back to tag, then test a TRUE 2-parent merge commit touching ONLY allowed appcast.xml (P3-14).
+        subprocess.run(['git', 'reset', '--hard', self.tag_commit], cwd=self.root, check=True, capture_output=True)
+        subprocess.run(['git', 'checkout', '-b', 'side-merge'], cwd=self.root, check=True, capture_output=True)
+        (self.root / 'appcast.xml').write_text((self.root / 'appcast.xml').read_text() + '\n')
+        subprocess.run(['git', 'add', 'appcast.xml'], cwd=self.root, check=True)
+        subprocess.run(['git', 'commit', '-m', 'side appcast touch'], cwd=self.root, check=True, capture_output=True)
+        subprocess.run(['git', 'checkout', 'master'], cwd=self.root, check=True, capture_output=True)
+        subprocess.run(['git', 'merge', '--no-ff', 'side-merge', '-m', 'merge side'], cwd=self.root, check=True, capture_output=True)
+        res3 = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, capture_output=True, text=True)
+        self.assertNotEqual(res3.returncode, 0)
+        self.assertIn('merge commit', res3.stderr)
+
+    def test_committed_historical_appcast_edit_after_tag_is_rejected(self):
+        # P2-06: Commit an unrelated historical item edit to appcast.xml AFTER tag v1.0.1 -> must be rejected against tag baseline!
+        appcast = self.root / 'appcast.xml'
+        appcast.write_text(appcast.read_text().replace('<title>v1.0.0</title>', '<title>TAMPERED</title>'))
+        subprocess.run(['git', 'add', 'appcast.xml'], cwd=self.root, check=True)
+        subprocess.run(['git', 'commit', '-m', 'tamper historical appcast item'], cwd=self.root, check=True, capture_output=True)
+        result = self.run_publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Unexpected edits to unrelated historical items', result.stderr)
+
+    def test_multiple_origin_push_urls_are_rejected(self):
+        # P2-05: Second remote.origin.pushurl must be rejected even when first matches target repo.
+        subprocess.run(['git', 'config', '--add', 'remote.origin.pushurl', 'https://github.com/xykong/flux-markdown.git'], cwd=self.root, check=True)
+        subprocess.run(['git', 'config', '--add', 'remote.origin.pushurl', 'https://github.com/other/mirror.git'], cwd=self.root, check=True)
+        result = self.run_publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('origin push URL', result.stderr)
+
+    def test_invalid_or_missing_version_file_invalidates_stale_publication_status(self):
+        # P3-13: Shared publication-status.txt must not retain stale success when .version is invalid or missing.
+        status_file = self.root / 'build/artifacts/publication-status.txt'
+        status_file.write_text('github and sparkle complete; homebrew updater completed\n')
+        (self.root / '.version').write_text('bad\n')
+        res = self.run_publish()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('incomplete: preflight', status_file.read_text())
+
+        status_file.write_text('github and sparkle complete; homebrew updater completed\n')
+        (self.root / '.version').unlink()
+        res2 = self.run_publish()
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn('incomplete: preflight', status_file.read_text())
+
     def test_make_rejects_minus_and_invalid_release_goals_before_running_script(self):
         res = subprocess.run(['make', '-n', 'release', 'minus'], cwd=ROOT, capture_output=True, text=True)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('Invalid release goal', res.stderr)
 
     def test_delete_release_uses_immutable_id_and_conditional_ref_deletion(self):
+        # P2-04: Explicitly execute delete, cancel, and parse-failure branches under stock /bin/bash!
         self.seed_mock_release(release_id=888, draft=False, assets=['FluxMarkdown.dmg'])
+
+        # 1. Cancel branch (input 'n') leaves release and tag untouched!
+        cancel_res = subprocess.run(
+            ['/bin/bash', 'scripts/delete_release.sh', '1.0.1'],
+            cwd=self.root, env=self.env, input='n\n', text=True, capture_output=True
+        )
+        self.assertEqual(cancel_res.returncode, 0, cancel_res.stdout + cancel_res.stderr)
+        self.assertIn('Aborted.', cancel_res.stdout)
+        self.assertEqual(git(self.root, 'rev-parse', '--verify', 'refs/tags/v1.0.1'), self.tag_commit)
+
+        # 2. Parse-failure branch (corrupted gh release view payload) fails non-zero cleanly without deleting!
+        bad_bin = self.root / 'bad-gh-bin'
+        bad_bin.mkdir()
+        (bad_bin / 'gh').write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "api" ]; then echo \'{"full_name":"xykong/flux-markdown"}\'; exit 0; fi\n'
+            'if [ "$1" = "release" ] && [ "$2" = "view" ]; then echo "{not-json"; exit 0; fi\n'
+            'exit 1\n',
+            encoding='utf-8',
+        )
+        (bad_bin / 'gh').chmod(0o755)
+        bad_env = dict(self.env, PATH=f"{bad_bin}:{self.env['PATH']}")
+        parse_res = subprocess.run(
+            ['/bin/bash', 'scripts/delete_release.sh', '1.0.1'],
+            cwd=self.root, env=bad_env, input='y\n', text=True, capture_output=True
+        )
+        self.assertNotEqual(parse_res.returncode, 0, 'Malformed GitHub release JSON must abort delete_release.sh')
+        self.assertEqual(git(self.root, 'rev-parse', '--verify', 'refs/tags/v1.0.1'), self.tag_commit)
+
+        # 3. Confirmed delete branch deletes immutable release ID 888 and remote/local tag!
         res = subprocess.run(
-            ['bash', 'scripts/delete_release.sh', '1.0.1'],
+            ['/bin/bash', 'scripts/delete_release.sh', '1.0.1'],
             cwd=self.root, env=self.env, input='y\n', text=True, capture_output=True
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -436,6 +524,31 @@ raise SystemExit(99)
         # Local tag should be gone
         check = subprocess.run(['git', 'rev-parse', '--verify', 'refs/tags/v1.0.1'], cwd=self.root, capture_output=True)
         self.assertNotEqual(check.returncode, 0)
+
+    def test_release_manifest_verifies_macports_portfile_version_size_and_sha256(self):
+        # P2-11: Manifest verification must fail if macports/Portfile disagrees with tarball version/size/sha256.
+        import hashlib
+        tar_path = self.root / 'build/artifacts/FluxMarkdown-1.0.1-macports-source.tar.gz'
+        tar_bytes = tar_path.read_bytes()
+        tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+        pf_dir = self.root / 'macports'
+        pf_dir.mkdir(exist_ok=True)
+        pf = pf_dir / 'Portfile'
+        pf.write_text(
+            f'github.setup xykong flux-markdown 1.0.1 v\n'
+            f'checksums rmd160 {"a" * 40} \\\n'
+            f'          sha256 {tar_sha} \\\n'
+            f'          size {len(tar_bytes)}\n',
+            encoding='utf-8',
+        )
+        ok = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+        # Mismatched sha256 in Portfile MUST be rejected by release-manifest.py!
+        pf.write_text(pf.read_text().replace(tar_sha, 'f' * 64), encoding='utf-8')
+        bad = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn('sha256 mismatch', bad.stderr)
 
 
 if __name__ == '__main__':

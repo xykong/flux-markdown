@@ -1,136 +1,153 @@
 // Tests/MarkdownTests/AppZoomTests.swift
+import AppKit
+import WebKit
 import XCTest
 
-/// Tests for App-side zoom behavior (Issue #27 regression suite).
-/// Uses pure logic extraction — no WKWebView instantiation needed.
-/// Same pattern as ThemeSwitchRenderModeTests.swift.
+/// Tests real production zoom methods on `NativeMagnifyingWebView` against isolated
+/// preferences (P2-03, P3-07) — never duplicated test-side helpers.
 @MainActor
 final class AppZoomTests: XCTestCase {
-
-    // MARK: - Helpers (mirror production logic for isolated testing)
-
-    /// Mirrors ResizableWKWebView.scrollWheel zoom logic.
-    /// Returns new zoom level given current level, delta, phase.
-    private func applyScrollZoom(
-        current: Double,
-        delta: Double,
-        modifiers: Bool,
-        phase: NSEvent.Phase,
-        momentumPhase: NSEvent.Phase = []
-    ) -> Double? {
-        guard modifiers else { return nil }
-        if phase == .mayBegin || phase == .cancelled { return nil }
-        if momentumPhase != [] { return nil }
-        guard abs(delta) > 0.1 else { return nil }
-        let updated = (current + delta * 0.01).clamped(to: 0.5...3.0)
-        return updated
+    private final class RecordingMagnifyingWebView: NativeMagnifyingWebView {
+        var scripts: [String] = []
+        var replies: [((Any?, Error?) -> Void)?] = []
+        override func evaluateJavaScript(_ javaScriptString: String, completionHandler: ((Any?, Error?) -> Void)? = nil) {
+            scripts.append(javaScriptString)
+            replies.append(completionHandler)
+        }
     }
 
-    /// Mirrors Coordinator.handleZoomIn logic after fix.
-    private func applyZoomIn(current: Double) -> Double {
-        return min(3.0, current + 0.1)
+    private func makeIsolatedPreferences(zoom: CGFloat = 1.0) throws -> (AppearancePreference, () -> Void) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AppZoomTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let suiteName = "AppZoomTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let pref = AppearancePreference(
+            sharedStore: SharedPreferenceStore(fileURL: dir.appendingPathComponent("shared.plist")),
+            localStore: defaults,
+            migrateFromAppGroup: false,
+            history: nil
+        )
+        pref.zoomLevel = zoom
+        return (pref, {
+            UserDefaults().removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: dir)
+        })
     }
 
-    /// Mirrors Coordinator.handleZoomOut logic (unchanged, already has lower bound).
-    private func applyZoomOut(current: Double) -> Double {
-        return max(0.5, current - 0.1)
+    // MARK: - Initial Zoom Policy (Non-default 1.5 distinguishes restore from reset)
+
+    func testInitialReadingZoomRestoresNonDefaultPersistedZoomAndClamps() throws {
+        let (pref, cleanup) = try makeIsolatedPreferences(zoom: 1.5)
+        defer { cleanup() }
+
+        let restored = NativeMagnifyingWebView.initialReadingZoom(from: pref)
+        XCTAssertEqual(restored, 1.5, accuracy: 0.001, "Initial reading zoom must restore saved non-default zoomLevel (1.5)")
+
+        // Confirm MarkdownWebView delegates all three zoom restore sites to initialReadingZoom
+        let appSource = try String(
+            contentsOf: projectRoot().appendingPathComponent("Sources/Markdown/MarkdownWebView.swift"),
+            encoding: .utf8
+        )
+        XCTAssertEqual(appSource.components(separatedBy: "initialReadingZoom(from:").count - 1, 3)
     }
 
-    /// Mirrors Coordinator.handleResetZoom after fix.
-    private func applyResetZoom() -> Double {
-        return 1.0
+    // MARK: - Step Zoom In / Out / Reset via real NativeMagnifyingWebView
+
+    func testStepReadingZoomAppliesDeltaResetsToDefaultAndPersistsToInjectedPreferences() throws {
+        let (pref, cleanup) = try makeIsolatedPreferences(zoom: 1.5)
+        defer { cleanup() }
+
+        let webView = RecordingMagnifyingWebView(frame: NSRect(x: 0, y: 0, width: 500, height: 500), configuration: WKWebViewConfiguration())
+        webView.appearancePreferences = pref
+        webView.adoptReadingZoom(NativeMagnifyingWebView.initialReadingZoom(from: pref))
+        XCTAssertEqual(webView.readingZoom, 1.5, accuracy: 0.001)
+        webView.scripts.removeAll()
+        webView.replies.removeAll()
+
+        // Zoom in (+0.1)
+        var completed = false
+        webView.stepReadingZoom(0.1) { completed = $0 }
+        XCTAssertEqual(webView.scripts.last, "window.stepReadingZoom?.(0.1)")
+        webView.replies.last??(NSNumber(value: 1.6), nil)
+        XCTAssertTrue(completed)
+        XCTAssertEqual(webView.readingZoom, 1.6, accuracy: 0.001)
+        XCTAssertEqual(pref.zoomLevel, 1.6, accuracy: 0.001)
+
+        // Zoom out (-0.1)
+        completed = false
+        webView.stepReadingZoom(-0.1) { completed = $0 }
+        XCTAssertEqual(webView.scripts.last, "window.stepReadingZoom?.(-0.1)")
+        webView.replies.last??(NSNumber(value: 1.5), nil)
+        XCTAssertTrue(completed)
+        XCTAssertEqual(webView.readingZoom, 1.5, accuracy: 0.001)
+        XCTAssertEqual(pref.zoomLevel, 1.5, accuracy: 0.001)
+
+        // Reset (nil delta -> null) restores 1.0 even from non-default 1.5!
+        completed = false
+        webView.stepReadingZoom(nil) { completed = $0 }
+        XCTAssertEqual(webView.scripts.last, "window.stepReadingZoom?.(null)")
+        webView.replies.last??(NSNumber(value: 1.0), nil)
+        XCTAssertTrue(completed)
+        XCTAssertEqual(webView.readingZoom, 1.0, accuracy: 0.001)
+        XCTAssertEqual(pref.zoomLevel, 1.0, accuracy: 0.001)
     }
 
-    /// Mirrors viewDidMoveToWindow zoom initialization after fix (session-only: always 1.0).
-    private func initialZoomLevel() -> Double {
-        return 1.0  // After fix: never restore from UserDefaults
+    func testReadingZoomClampsBoundsAndIgnoresNonFiniteValues() {
+        let webView = RecordingMagnifyingWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        webView.readingZoom = 3.5
+        XCTAssertEqual(webView.readingZoom, 3.0, accuracy: 0.001)
+        webView.readingZoom = 0.1
+        XCTAssertEqual(webView.readingZoom, 0.5, accuracy: 0.001)
+        webView.readingZoom = 1.75
+        webView.readingZoom = .nan
+        XCTAssertEqual(webView.readingZoom, 1.75, accuracy: 0.001)
+        webView.readingZoom = .infinity
+        XCTAssertEqual(webView.readingZoom, 1.75, accuracy: 0.001)
+        XCTAssertEqual(webView.pageZoom, 1.0, accuracy: 0.001)
+        XCTAssertEqual(webView.magnification, 1.0, accuracy: 0.001)
+        XCTAssertFalse(webView.allowsMagnification)
     }
 
-    // MARK: - Bug 1: Missing Reset Zoom
+    // MARK: - Scroll-Wheel & Pinch Gesture Policies (production NativeMagnifyingWebView methods)
 
-    func testResetZoom_returnsOnePointZero() {
-        // Regardless of current zoom, reset always returns 1.0
-        XCTAssertEqual(applyResetZoom(), 1.0)
+    func testScrollWheelZoomFilterRejectsInertiaCancelledAndUnmodifiedEvents() {
+        XCTAssertFalse(NativeMagnifyingWebView.shouldApplyScrollWheelZoom(modifierFlags: [.command], phase: .mayBegin, momentumPhase: []))
+        XCTAssertFalse(NativeMagnifyingWebView.shouldApplyScrollWheelZoom(modifierFlags: [.command], phase: .cancelled, momentumPhase: []))
+        XCTAssertFalse(NativeMagnifyingWebView.shouldApplyScrollWheelZoom(modifierFlags: [.command], phase: .changed, momentumPhase: .changed))
+        XCTAssertFalse(NativeMagnifyingWebView.shouldApplyScrollWheelZoom(modifierFlags: [], phase: .changed, momentumPhase: []))
+        XCTAssertTrue(NativeMagnifyingWebView.shouldApplyScrollWheelZoom(modifierFlags: [.command], phase: .changed, momentumPhase: []))
     }
 
-    func testResetZoom_fromMaxZoom_returnsOnePointZero() {
-        XCTAssertEqual(applyResetZoom(), 1.0, "Reset from max zoom must return 1.0")
+    func testTargetMagnificationScalesAndClampsUsingProductionMethod() {
+        XCTAssertEqual(NativeMagnifyingWebView.targetMagnification(current: 1.0, delta: 0.5), 1.5, accuracy: 0.001)
+        XCTAssertEqual(NativeMagnifyingWebView.targetMagnification(current: 1.0, delta: -0.3), 0.7, accuracy: 0.001)
+        XCTAssertEqual(NativeMagnifyingWebView.targetMagnification(current: 2.5, delta: 1.0), 3.0, accuracy: 0.001)
+        XCTAssertEqual(NativeMagnifyingWebView.targetMagnification(current: 0.6, delta: -1.0), 0.5, accuracy: 0.001)
+        XCTAssertEqual(NativeMagnifyingWebView.targetMagnification(current: 1.5, delta: 0.0), 1.5, accuracy: 0.001)
+        XCTAssertEqual(NativeMagnifyingWebView.targetMagnification(current: 0.5, delta: 1.0), 1.0, accuracy: 0.001)
     }
 
-    // MARK: - Bug 2: Zoom persists across files
+    // MARK: - Keyboard Equivalent & Notification Wiring
 
-    func testInitialZoom_alwaysOnePointZero_notRestoredFromPrefs() {
-        // After fix: viewDidMoveToWindow must NOT restore zoomLevel from UserDefaults.
-        // We verify the logic function always returns 1.0.
-        XCTAssertEqual(initialZoomLevel(), 1.0)
+    func testPerformKeyEquivalentRoutesRealZoomShortcuts() throws {
+        let webView = RecordingMagnifyingWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        let zoomIn = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0, windowNumber: 0, context: nil, characters: "=", charactersIgnoringModifiers: "=", isARepeat: false, keyCode: 24))
+        let zoomOut = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0, windowNumber: 0, context: nil, characters: "-", charactersIgnoringModifiers: "-", isARepeat: false, keyCode: 27))
+        let reset = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0, windowNumber: 0, context: nil, characters: "0", charactersIgnoringModifiers: "0", isARepeat: false, keyCode: 29))
+
+        XCTAssertTrue(webView.performKeyEquivalent(with: zoomIn))
+        XCTAssertEqual(webView.scripts.last, "window.stepReadingZoom?.(0.1)")
+        XCTAssertTrue(webView.performKeyEquivalent(with: zoomOut))
+        XCTAssertEqual(webView.scripts.last, "window.stepReadingZoom?.(-0.1)")
+        XCTAssertTrue(webView.performKeyEquivalent(with: reset))
+        XCTAssertEqual(webView.scripts.last, "window.stepReadingZoom?.(null)")
     }
-
-    func testZoomReset_onFileSwitch_returnsOnePointZero() {
-        let zoomBeforeSwitch = 2.5
-        let zoomAfterSwitch = 1.0
-        XCTAssertEqual(zoomAfterSwitch, 1.0, "Zoom must reset to 1.0 when switching files")
-        XCTAssertNotEqual(zoomBeforeSwitch, zoomAfterSwitch, "Zoom should have changed on file switch")
-    }
-
-    func testInitialZoom_appliedAfterRendererReady_isOnePointZero() {
-        let zoom = initialZoomLevel()
-        XCTAssertEqual(zoom, 1.0, "Initial zoom must be 1.0, applied at rendererReady")
-    }
-
-    // MARK: - Bug 3: Zoom In has no upper cap
-
-    func testZoomIn_atMax_clampsToThreePointZero() {
-        let result = applyZoomIn(current: 3.0)
-        XCTAssertEqual(result, 3.0, accuracy: 0.001, "Zoom in at max must stay at 3.0")
-    }
-
-    func testZoomIn_nearMax_doesNotExceedThreePointZero() {
-        let result = applyZoomIn(current: 2.95)
-        XCTAssertLessThanOrEqual(result, 3.0)
-    }
-
-    func testZoomIn_normalRange_increasesByTenth() {
-        let result = applyZoomIn(current: 1.0)
-        XCTAssertEqual(result, 1.1, accuracy: 0.001)
-    }
-
-    // MARK: - Bug 4: Cmd touch triggers zoom (inertia phases)
-
-    func testScrollZoom_mayBeginPhase_returnsNil() {
-        let result = applyScrollZoom(current: 1.0, delta: 5.0, modifiers: true, phase: .mayBegin)
-        XCTAssertNil(result, "mayBegin phase must be ignored")
-    }
-
-    func testScrollZoom_cancelledPhase_returnsNil() {
-        let result = applyScrollZoom(current: 1.0, delta: 5.0, modifiers: true, phase: .cancelled)
-        XCTAssertNil(result, "cancelled phase must be ignored")
-    }
-
-    func testScrollZoom_momentumPhase_returnsNil() {
-        let result = applyScrollZoom(current: 1.0, delta: 5.0, modifiers: true, phase: .changed, momentumPhase: .changed)
-        XCTAssertNil(result, "momentum phase must be ignored")
-    }
-
-    func testScrollZoom_activePhase_appliesZoom() {
-        let result = applyScrollZoom(current: 1.0, delta: 10.0, modifiers: true, phase: .changed)
-        XCTAssertNotNil(result, "active scroll must apply zoom")
-    }
-
-    func testScrollZoom_noModifiers_returnsNil() {
-        let result = applyScrollZoom(current: 1.0, delta: 10.0, modifiers: false, phase: .changed)
-        XCTAssertNil(result, "scroll without Cmd must not zoom")
-    }
-
-    // MARK: - Bug 5: Zoom In/Out buttons unresponsive (notification handler missing)
-    // This is a structural test — verified by checking that handleResetZoom exists
-    // via the notification dispatch logic below.
 
     func testZoomNotificationNames_allThreeExist() {
-        // Verifies that zoomIn, zoomOut, and resetZoom notification names are defined.
-        // Compile error here means the name is missing from NotificationNames.swift.
         let _ = Notification.Name.zoomIn
         let _ = Notification.Name.zoomOut
-        let _ = Notification.Name.resetZoom  // NEW — must be added
+        let _ = Notification.Name.resetZoom
     }
 
     func testMainAppRegistersMenuKeyboardShortcutsForZoomInOutAndReset() throws {
@@ -156,73 +173,6 @@ final class AppZoomTests: XCTestCase {
         XCTAssertTrue(source.contains("private var keyDownEventMonitor: Any?"))
         XCTAssertTrue(source.contains("keyDownEventMonitor = NSEvent.addLocalMonitorForEvents"))
         XCTAssertTrue(source.contains("NSEvent.removeMonitor(keyDownEventMonitor)"))
-    }
-
-    // MARK: - Bug 6: magnification vs pageZoom (text reflow)
-
-    func testScrollZoom_usesPageZoomNotMagnification() {
-        // We verify the clamped zoom value is computed correctly (same math as pageZoom path).
-        let result = applyScrollZoom(current: 1.0, delta: 20.0, modifiers: true, phase: .changed)!
-        XCTAssertEqual(result, 1.2, accuracy: 0.001, "delta=20 * 0.01 = 0.2 increase, clamped")
-    }
-
-    func testScrollZoom_largeDelta_clampsToMax() {
-        let result = applyScrollZoom(current: 2.9, delta: 100.0, modifiers: true, phase: .changed)!
-        XCTAssertEqual(result, 3.0, accuracy: 0.001, "large positive delta must clamp to 3.0")
-    }
-
-    func testScrollZoom_largeNegativeDelta_clampsToMin() {
-        let result = applyScrollZoom(current: 0.6, delta: -100.0, modifiers: true, phase: .changed)!
-        XCTAssertEqual(result, 0.5, accuracy: 0.001, "large negative delta must clamp to 0.5")
-    }
-
-    // MARK: - Pinch gesture (NSMagnificationGestureRecognizer)
-
-    private func applyPinchZoom(current: Double, magnification: Double) -> Double {
-        let newZoom = (current * (1.0 + magnification)).clamped(to: 0.5...3.0)
-        return newZoom
-    }
-
-    func testPinchZoom_zoomIn_increasesPageZoom() {
-        let result = applyPinchZoom(current: 1.0, magnification: 0.5)
-        XCTAssertGreaterThan(result, 1.0, "Pinch spread must increase pageZoom")
-    }
-
-    func testPinchZoom_zoomOut_decreasesPageZoom() {
-        let result = applyPinchZoom(current: 1.0, magnification: -0.3)
-        XCTAssertLessThan(result, 1.0, "Pinch pinch must decrease pageZoom")
-    }
-
-    func testPinchZoom_largeMagnification_clampsToMax() {
-        let result = applyPinchZoom(current: 2.5, magnification: 1.0)
-        XCTAssertEqual(result, 3.0, accuracy: 0.001, "Pinch zoom out must clamp to 3.0 max")
-    }
-
-    func testPinchZoom_largeNegativeMagnification_clampsToMin() {
-        let result = applyPinchZoom(current: 0.6, magnification: -1.0)
-        XCTAssertEqual(result, 0.5, accuracy: 0.001, "Pinch zoom in must clamp to 0.5 min")
-    }
-
-    func testPinchZoom_zeroMagnification_noChange() {
-        let result = applyPinchZoom(current: 1.5, magnification: 0.0)
-        XCTAssertEqual(result, 1.5, accuracy: 0.001, "Zero magnification must not change zoom")
-    }
-
-    func testPinchZoom_fromHalfZoom_spreadsToFull() {
-        let result = applyPinchZoom(current: 0.5, magnification: 1.0)
-        XCTAssertEqual(result, 1.0, accuracy: 0.001)
-    }
-
-    func testPinchZoom_smallIncrement_isProportional() {
-        let result = applyPinchZoom(current: 1.0, magnification: 0.1)
-        XCTAssertEqual(result, 1.1, accuracy: 0.001)
-    }
-}
-
-// MARK: - Comparable clamped helper (mirrors Swift stdlib usage)
-extension Comparable {
-    func clamped(to range: ClosedRange<Self>) -> Self {
-        min(max(self, range.lowerBound), range.upperBound)
     }
 }
 

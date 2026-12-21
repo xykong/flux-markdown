@@ -92,7 +92,41 @@ jobs:
               }
 
               const data = await response.json();
-              const content = data.output[0].content[0].text.trim();
+              if (data.status && data.status !== 'completed') {
+                throw new Error(`Responses API returned non-completed status: ${data.status}`);
+              }
+              // Extract assistant output_text across multi-item Responses payloads (e.g. leading
+              // reasoning items without `content`), explicitly rejecting refusals or missing text (P2-15).
+              const outputItems = Array.isArray(data.output) ? data.output : [];
+              const textChunks = [];
+              const refusals = [];
+              for (const item of outputItems) {
+                if (!item || typeof item !== 'object') continue;
+                if (item.type && item.type !== 'message') continue;
+                if (item.role && item.role !== 'assistant') continue;
+                if (item.status && item.status !== 'completed') {
+                  throw new Error(`Assistant message item has non-completed status: ${item.status}`);
+                }
+                if (!Array.isArray(item.content)) continue;
+                for (const part of item.content) {
+                  if (!part || typeof part !== 'object') continue;
+                  if (part.type === 'refusal') {
+                    refusals.push(String(part.refusal || 'refused'));
+                  } else if ((!part.type || part.type === 'output_text') && typeof part.text === 'string' && part.text.trim()) {
+                    textChunks.push(part.text.trim());
+                  }
+                }
+              }
+              if (textChunks.length === 0 && typeof data.output_text === 'string' && data.output_text.trim()) {
+                textChunks.push(data.output_text.trim());
+              }
+              if (textChunks.length === 0) {
+                if (refusals.length > 0) {
+                  throw new Error(`AI refused classification: ${refusals.join('; ')}`);
+                }
+                throw new Error('No assistant output_text found in Responses API payload');
+              }
+              const content = textChunks.join('\n').trim();
               console.log('AI response:', content);
 
               const jsonMatch = content.match(/\{[\s\S]*\}/);
@@ -103,7 +137,16 @@ jobs:
               return;
             }
 
-            // Re-read the CURRENT live issue right before applying labels so an intervening
+            // Paginate ALL repository labels BEFORE the final live-issue read so no slow paginated
+            // fetch sits between checking live title/body/labels and calling addLabels (P3-15).
+            const allRepoLabels = await github.paginate(github.rest.issues.listLabelsForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              per_page: 100
+            });
+            const validLabelNames = new Set(allRepoLabels.map(l => l.name));
+
+            // Re-read the CURRENT live issue immediately before applying labels so an intervening
             // edit or manual label change cannot be clobbered by a stale classification.
             const { data: liveIssue } = await github.rest.issues.get({
               owner: context.repo.owner,
@@ -134,14 +177,6 @@ jobs:
                 if (typeof p === 'string' && ALLOWED_PLATFORMS.has(p)) candidates.push(p);
               }
             }
-
-            // Paginate ALL repository labels (not just the first 100).
-            const allRepoLabels = await github.paginate(github.rest.issues.listLabelsForRepo, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              per_page: 100
-            });
-            const validLabelNames = new Set(allRepoLabels.map(l => l.name));
 
             const newLabels = [...new Set(candidates)].filter(l =>
               !FORBIDDEN_LIFECYCLE.has(l) && validLabelNames.has(l) && !currentLabels.includes(l)

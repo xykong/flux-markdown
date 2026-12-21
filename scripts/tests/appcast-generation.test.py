@@ -57,10 +57,16 @@ class AppcastTests(unittest.TestCase):
 ''')
 
     def generate(self, answer='', extra_args=None, extra_env=None):
-        env = dict(os.environ)
-        env.pop('SPARKLE_ACCOUNT', None)
-        env.pop('SPARKLE_SKIP_KEY_VERIFY', None)
-        env.pop('APPCAST_REQUIRE_PACKAGED_KEY', None)
+        # Use a clean minimal environment so ambient maintainer vars (e.g. SPARKLE_SIGN_UPDATE) never leak (P3-10).
+        env = {
+            'PATH': os.environ.get('PATH', '/usr/bin:/bin:/usr/sbin:/sbin'),
+            'HOME': str(self.root),
+            'TMPDIR': str(self.root),
+            'LANG': 'C',
+            'LC_ALL': 'C',
+        }
+        if 'FLUX_OPENSSL_BIN' in os.environ:
+            env['FLUX_OPENSSL_BIN'] = os.environ['FLUX_OPENSSL_BIN']
         if extra_env:
             env.update(extra_env)
         cmd = [BASH_BIN, 'scripts/generate-appcast.sh', *(extra_args or []), 'test.dmg']
@@ -91,6 +97,16 @@ class AppcastTests(unittest.TestCase):
             capture_output=True, text=True
         )
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+        # P3-09: Broken DEVELOPER_DIR with --backend cryptokit must exit 2 (tool error), NEVER VERIFICATION_RESULT=INVALID!
+        if sys.platform == 'darwin':
+            broken_env = dict(os.environ, DEVELOPER_DIR=str(self.root / 'nonexistent-dev-dir'))
+            tool_err = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/verify-ed25519.py'), '--backend', 'cryptokit', str(payload), sig_b64, pub_b64],
+                env=broken_env, capture_output=True, text=True
+            )
+            self.assertEqual(tool_err.returncode, 2, tool_err.stdout + tool_err.stderr)
+            self.assertNotIn('VERIFICATION_RESULT=INVALID', tool_err.stderr)
 
         # Mutated payload -> exit code 1 (signature mismatch, NOT tool error)
         payload.write_bytes(b'X')

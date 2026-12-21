@@ -1,6 +1,45 @@
 import XCTest
 
 final class ErrorIncidentTests: XCTestCase {
+    private var isolatedPrefDir: URL!
+    private var isolatedPrefSuite: String!
+    private var previousPreferenceProvider: (() -> AppearancePreference)?
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        // P2-03: Inject an isolated temporary AppearancePreference before any ErrorFeedback.capture call
+        // so XCTests never instantiate AppearancePreference.shared or trigger real-home migration.
+        isolatedPrefDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ErrorIncidentTests-pref-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: isolatedPrefDir, withIntermediateDirectories: true)
+        isolatedPrefSuite = "ErrorIncidentTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: isolatedPrefSuite))
+        let pref = AppearancePreference(
+            sharedStore: SharedPreferenceStore(fileURL: isolatedPrefDir.appendingPathComponent("shared.plist")),
+            localStore: defaults,
+            migrateFromAppGroup: false,
+            history: nil
+        )
+        previousPreferenceProvider = ErrorFeedback.preferenceProvider
+        ErrorFeedback.preferenceProvider = { pref }
+    }
+
+    override func tearDownWithError() throws {
+        if let prev = previousPreferenceProvider {
+            ErrorFeedback.preferenceProvider = prev
+            previousPreferenceProvider = nil
+        }
+        if let suite = isolatedPrefSuite {
+            UserDefaults().removePersistentDomain(forName: suite)
+            isolatedPrefSuite = nil
+        }
+        if let dir = isolatedPrefDir {
+            try? FileManager.default.removeItem(at: dir)
+            isolatedPrefDir = nil
+        }
+        try super.tearDownWithError()
+    }
+
     func testSafeSnapshotRoundTripAndPrivateValuesExcluded() throws {
         let error = NSError(domain: "SUSparkleErrorDomain", code: 4005, userInfo: [NSLocalizedDescriptionKey: "secret /Users/name/private.md", NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: 13)])
         let incident = ErrorIncident(kind: .update, source: .app, error: error,

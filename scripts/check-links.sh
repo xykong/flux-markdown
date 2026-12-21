@@ -148,38 +148,29 @@ def parse_destination(text: str, start: int, stop_at_rparen: bool) -> tuple[str 
     return ''.join(chars), i
 
 
-def extract_markdown_links(text: str) -> list[str]:
-    """Extract inline link destinations and reference link definitions outside code blocks/spans."""
-    cleaned = strip_fenced_code_blocks(text)
-    destinations: list[str] = []
-
-    # 1. Extract reference definitions at line start: [label]: destination "optional title"
-    ref_def_re = re.compile(r'^[ ]{0,3}\[(?!\^)([^\]\n]+)\]:[ \t]*(?:\r?\n[ \t]*)?', re.MULTILINE)
-    for m in ref_def_re.finditer(cleaned):
-        dest, _ = parse_destination(cleaned, m.end(), stop_at_rparen=False)
-        if dest:
-            destinations.append(dest)
-
-    # 2. Scan inline links while skipping multi-backtick inline code spans and images (![...](...))
-    n = len(cleaned)
+def mask_inline_code_spans_in_paragraph(paragraph: str) -> str:
+    """Mask CommonMark inline code spans within a single paragraph (never crossing blank lines),
+    preserving newline positions so line-start reference definitions inside code spans are suppressed
+    while unmatched orphan backticks in other paragraphs cannot swallow links (P3-18)."""
+    out = list(paragraph)
+    n = len(paragraph)
     i = 0
     while i < n:
-        ch = cleaned[i]
+        ch = paragraph[i]
         if ch == '\\' and i + 1 < n:
             i += 2
             continue
-        # Skip inline code span with matching backtick count
         if ch == '`':
             tick_end = i
-            while tick_end < n and cleaned[tick_end] == '`':
+            while tick_end < n and paragraph[tick_end] == '`':
                 tick_end += 1
             tick_len = tick_end - i
             j = tick_end
             matched = -1
             while j < n:
-                if cleaned[j] == '`':
+                if paragraph[j] == '`':
                     k = j
-                    while k < n and cleaned[k] == '`':
+                    while k < n and paragraph[k] == '`':
                         k += 1
                     if k - j == tick_len:
                         matched = k
@@ -187,87 +178,90 @@ def extract_markdown_links(text: str) -> list[str]:
                     j = k
                 else:
                     j += 1
-            i = matched if matched != -1 else tick_end
-            continue
-
-        if ch == '[':
-            is_image = i > 0 and cleaned[i - 1] == '!' and (i < 2 or cleaned[i - 2] != '\\')
-            # Find matching ']' allowing nested brackets and inline code inside link text
-            j = i + 1
-            bracket_depth = 1
-            while j < n and bracket_depth > 0:
-                cj = cleaned[j]
-                if cj == '\\' and j + 1 < n:
-                    j += 2
-                    continue
-                if cj == '`':
-                    t_end = j
-                    while t_end < n and cleaned[t_end] == '`':
-                        t_end += 1
-                    t_len = t_end - j
-                    s = t_end
-                    closed = False
-                    while s < n:
-                        if cleaned[s] == '`':
-                            e = s
-                            while e < n and cleaned[e] == '`':
-                                e += 1
-                            if e - s == t_len:
-                                j = e
-                                closed = True
-                                break
-                            s = e
-                        else:
-                            s += 1
-                    if not closed:
-                        j = t_end
-                    continue
-                if cj == '[':
-                    bracket_depth += 1
-                elif cj == ']':
-                    bracket_depth -= 1
-                j += 1
-            if bracket_depth == 0 and j < n and cleaned[j] == '(' and not is_image:
-                dest, after = parse_destination(cleaned, j + 1, stop_at_rparen=True)
-                # Confirm a closing ')' exists on the inline link (possibly after optional title), without crossing a blank line.
-                k, ws_ok = skip_single_line_whitespace(cleaned, after)
-                if dest is not None and ws_ok:
-                    # Skip optional title if quoted (CommonMark forbids blank lines inside link titles)
-                    title_ok = True
-                    if k < n and cleaned[k] in ('"', "'", '('):
-                        quote = ')' if cleaned[k] == '(' else cleaned[k]
-                        k += 1
-                        closed_title = False
-                        while k < n:
-                            if cleaned[k] == '\\' and k + 1 < n:
-                                k += 2
-                                continue
-                            if cleaned[k] in '\r\n':
-                                next_k = k + 2 if (cleaned[k] == '\r' and k + 1 < n and cleaned[k + 1] == '\n') else k + 1
-                                probe = next_k
-                                while probe < n and cleaned[probe] in ' \t':
-                                    probe += 1
-                                if probe < n and cleaned[probe] in '\r\n':
-                                    title_ok = False
-                                    break
-                                k = next_k
-                                continue
-                            if cleaned[k] == quote:
-                                k += 1
-                                closed_title = True
-                                break
-                            k += 1
-                        if not closed_title:
-                            title_ok = False
-                        else:
-                            k, title_ok = skip_single_line_whitespace(cleaned, k)
-                    if title_ok and k < n and cleaned[k] == ')':
-                        destinations.append(dest)
-                        i = k + 1
-                        continue
-            i += 1
+            if matched != -1:
+                for idx in range(i, matched):
+                    if out[idx] not in '\r\n':
+                        out[idx] = ' '
+                i = matched
+            else:
+                i = tick_end
             continue
         i += 1
+    return ''.join(out)
+
+
+def extract_markdown_links(text: str) -> list[str]:
+    """Extract inline link destinations and reference link definitions outside code blocks/spans."""
+    cleaned = strip_fenced_code_blocks(text)
+    destinations: list[str] = []
+    ref_def_re = re.compile(r'^[ ]{0,3}\[(?!\^)([^\]\n]+)\]:[ \t]*(?:\r?\n[ \t]*)?', re.MULTILINE)
+
+    # Split into blank-line-delimited paragraphs so inline code spans and bracket matching
+    # are strictly paragraph-scoped (matching CommonMark / markdown-it) (P3-18).
+    paragraphs = re.split(r'(?:\r?\n[ \t]*){2,}', cleaned)
+    for raw_para in paragraphs:
+        if not raw_para.strip():
+            continue
+        para = mask_inline_code_spans_in_paragraph(raw_para)
+
+        # 1. Extract reference definitions at line start from code-masked paragraph:
+        #    [label]: destination "optional title"
+        for m in ref_def_re.finditer(para):
+            dest, _ = parse_destination(para, m.end(), stop_at_rparen=False)
+            if dest:
+                destinations.append(dest)
+
+        # 2. Scan inline links in the code-masked paragraph (skipping images ![...](...))
+        n = len(para)
+        i = 0
+        while i < n:
+            ch = para[i]
+            if ch == '\\' and i + 1 < n:
+                i += 2
+                continue
+            if ch == '[':
+                is_image = i > 0 and para[i - 1] == '!' and (i < 2 or para[i - 2] != '\\')
+                j = i + 1
+                bracket_depth = 1
+                while j < n and bracket_depth > 0:
+                    cj = para[j]
+                    if cj == '\\' and j + 1 < n:
+                        j += 2
+                        continue
+                    if cj == '[':
+                        bracket_depth += 1
+                    elif cj == ']':
+                        bracket_depth -= 1
+                    j += 1
+                if bracket_depth == 0 and j < n and para[j] == '(' and not is_image:
+                    dest, after = parse_destination(para, j + 1, stop_at_rparen=True)
+                    k, ws_ok = skip_single_line_whitespace(para, after)
+                    if dest is not None and ws_ok:
+                        title_ok = True
+                        if k < n and para[k] in ('"', "'", '('):
+                            quote = ')' if para[k] == '(' else para[k]
+                            k += 1
+                            closed_title = False
+                            while k < n:
+                                if para[k] == '\\' and k + 1 < n:
+                                    k += 2
+                                    continue
+                                if para[k] == quote:
+                                    k += 1
+                                    closed_title = True
+                                    break
+                                k += 1
+                            if not closed_title:
+                                title_ok = False
+                            else:
+                                k, title_ok = skip_single_line_whitespace(para, k)
+                        if title_ok and k < n and para[k] == ')':
+                            destinations.append(dest)
+                            i = k + 1
+                            continue
+                i += 1
+                continue
+            i += 1
 
     return destinations
 

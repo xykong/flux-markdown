@@ -215,24 +215,85 @@ lock_path = final_tarball.parent / ".macports-export.lock"
 with open(lock_path, "w", encoding="utf-8") as lock_file:
     fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
     try:
-        # Copy into destination directory temp file then atomically os.replace onto final_tarball
-        fd, tmp_tar = tempfile.mkstemp(prefix=f".{final_tarball.name}.", suffix=".tmp", dir=str(final_tarball.parent))
-        os.close(fd)
-        try:
-            shutil.copyfile(staged_tarball, tmp_tar)
-            os.replace(tmp_tar, final_tarball)
-        except BaseException:
-            try:
-                os.unlink(tmp_tar)
-            except OSError:
-                pass
-            raise
-
-        data = final_tarball.read_bytes()
+        # Compute ALL digests on the staged tarball BEFORE touching the final tarball or Portfile (P2-11).
+        data = staged_tarball.read_bytes()
         sha256 = hashlib.sha256(data).hexdigest()
         size = len(data)
-        rmd_proc = subprocess.run(["openssl", "dgst", "-rmd160", str(final_tarball)], capture_output=True, text=True, check=True)
+        rmd_proc = subprocess.run(["openssl", "dgst", "-rmd160", str(staged_tarball)], capture_output=True, text=True, check=True)
         rmd160 = rmd_proc.stdout.strip().split()[-1]
+        if not re.fullmatch(r"[0-9a-f]{40}", rmd160):
+            sys.exit(f"❌ Unexpected rmd160 digest from openssl: {rmd160!r}")
+
+        # Prepare and verify updated Portfile in memory + temp file BEFORE replacing final tarball (P2-11).
+        ptmp = None
+        if portfile.is_file():
+            orig_pf = portfile.read_text(encoding="utf-8")
+            text = orig_pf
+            checks = [
+                ("github.setup", r"^([ \t]*github\.setup[ \t]+xykong[ \t]+flux-markdown[ \t]+)\S+([ \t]+v\b)", rf"\g<1>{version}\g<2>"),
+                ("rmd160", r"(\brmd160[ \t]+)[0-9a-f]+", rf"\g<1>{rmd160}"),
+                ("sha256", r"(\bsha256[ \t]+)[0-9a-f]+", rf"\g<1>{sha256}"),
+                ("size", r"(\bsize[ \t]+)[0-9]+", rf"\g<1>{size}"),
+            ]
+            for field_name, pattern, repl in checks:
+                text, count = re.subn(pattern, repl, text, flags=re.M)
+                if count != 1:
+                    sys.exit(f"❌ macports/Portfile expected exactly 1 replacement for {field_name} (got {count}); aborting before replacing tarball")
+            # Readback check on rendered Portfile text.
+            if not (
+                re.search(rf"^\s*github\.setup\s+xykong\s+flux-markdown\s+{re.escape(version)}\s+v\b", text, re.M)
+                and re.search(rf"\brmd160\s+{rmd160}\b", text)
+                and re.search(rf"\bsha256\s+{sha256}\b", text)
+                and re.search(rf"\bsize\s+{size}\b", text)
+            ):
+                sys.exit("❌ Rendered macports/Portfile failed post-substitution verification")
+            pfd, ptmp = tempfile.mkstemp(prefix=".Portfile.", suffix=".tmp", dir=str(portfile.parent))
+            try:
+                with os.fdopen(pfd, "w", encoding="utf-8") as handle:
+                    handle.write(text)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except BaseException:
+                try:
+                    os.unlink(ptmp)
+                except OSError:
+                    pass
+                raise
+
+        # Stage final tarball copy in destination directory, keep rollback backup of existing tarball, then swap both.
+        fd, tmp_tar = tempfile.mkstemp(prefix=f".{final_tarball.name}.", suffix=".tmp", dir=str(final_tarball.parent))
+        os.close(fd)
+        tar_backup = None
+        tar_replaced = False
+        try:
+            shutil.copyfile(staged_tarball, tmp_tar)
+            with open(tmp_tar, "rb") as tf:
+                os.fsync(tf.fileno())
+            if final_tarball.is_file():
+                bfd, tar_backup = tempfile.mkstemp(prefix=f".{final_tarball.name}.bak.", dir=str(final_tarball.parent))
+                os.close(bfd)
+                shutil.copyfile(final_tarball, tar_backup)
+            os.replace(tmp_tar, final_tarball)
+            tmp_tar = None
+            tar_replaced = True
+            if ptmp is not None:
+                os.replace(ptmp, portfile)
+                ptmp = None
+        except BaseException:
+            if tar_replaced and tar_backup is not None and os.path.exists(tar_backup):
+                try:
+                    os.replace(tar_backup, final_tarball)
+                    tar_backup = None
+                except OSError:
+                    pass
+            raise
+        finally:
+            for leftover in (tmp_tar, ptmp, tar_backup):
+                if leftover is not None and os.path.exists(leftover):
+                    try:
+                        os.unlink(leftover)
+                    except OSError:
+                        pass
 
         print("")
         print(f"✅ Created: {final_tarball}")
@@ -242,28 +303,7 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
         print(f"   sha256  {sha256}")
         print(f"   rmd160  {rmd160}")
         print(f"   size    {size}")
-
         if portfile.is_file():
-            print("")
-            print("📝 Updating macports/Portfile checksums and version...")
-            text = portfile.read_text(encoding="utf-8")
-            text = re.sub(r"github\.setup        xykong flux-markdown [^ ]* v", f"github.setup        xykong flux-markdown {version} v", text, count=1)
-            text = re.sub(r"rmd160  [0-9a-f]*", f"rmd160  {rmd160}", text, count=1)
-            text = re.sub(r"sha256  [0-9a-f]*", f"sha256  {sha256}", text, count=1)
-            text = re.sub(r"size    [0-9]*", f"size    {size}", text, count=1)
-            pfd, ptmp = tempfile.mkstemp(prefix=".Portfile.", suffix=".tmp", dir=str(portfile.parent))
-            try:
-                with os.fdopen(pfd, "w", encoding="utf-8") as handle:
-                    handle.write(text)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(ptmp, portfile)
-            except BaseException:
-                try:
-                    os.unlink(ptmp)
-                except OSError:
-                    pass
-                raise
             print("  ✅ macports/Portfile updated")
     finally:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)

@@ -538,17 +538,32 @@ final class WindowSizePersistenceTests: XCTestCase {
 
     // MARK: - Auto-Clear Integration Tests
 
-    func testAutoClearIntegration_InvalidPersistedSizeClearedOnViewControllerLoad() {
-        let originalSize = AppearancePreference.shared.quickLookSize
-        defer {
-            AppearancePreference.shared.quickLookSize = originalSize
-        }
+    private func makeIsolatedPreferences() throws -> (AppearancePreference, () -> Void) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WindowSizePersistenceTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let suiteName = "WindowSizePersistenceTests.\(UUID().uuidString)"
+        let localDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let sharedStore = SharedPreferenceStore(fileURL: dir.appendingPathComponent("shared.plist"))
+        let pref = AppearancePreference(sharedStore: sharedStore, localStore: localDefaults, migrateFromAppGroup: false, history: nil)
+        let previousProvider = PreviewViewController.defaultAppearancePreferencesProvider
+        PreviewViewController.defaultAppearancePreferencesProvider = { pref }
+        return (pref, {
+            PreviewViewController.defaultAppearancePreferencesProvider = previousProvider
+            UserDefaults().removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: dir)
+        })
+    }
+
+    func testAutoClearIntegration_InvalidPersistedSizeClearedOnViewControllerLoad() throws {
+        let (preferences, cleanup) = try makeIsolatedPreferences()
+        defer { cleanup() }
 
         let invalidSize = CGSize(width: 203, height: 269)
-        AppearancePreference.shared.quickLookSize = invalidSize
+        preferences.quickLookSize = invalidSize
 
         XCTAssertEqual(
-            AppearancePreference.shared.quickLookSize,
+            preferences.quickLookSize,
             invalidSize,
             "Invalid size should be persisted before controller load"
         )
@@ -557,22 +572,20 @@ final class WindowSizePersistenceTests: XCTestCase {
         controller.loadView()
 
         XCTAssertNil(
-            AppearancePreference.shared.quickLookSize,
+            preferences.quickLookSize,
             "Invalid persisted size should be auto-cleared to nil after controller load"
         )
     }
 
-    func testAutoClearIntegration_ValidPersistedSizeNotClearedOnViewControllerLoad() {
-        let originalSize = AppearancePreference.shared.quickLookSize
-        defer {
-            AppearancePreference.shared.quickLookSize = originalSize
-        }
+    func testAutoClearIntegration_ValidPersistedSizeNotClearedOnViewControllerLoad() throws {
+        let (preferences, cleanup) = try makeIsolatedPreferences()
+        defer { cleanup() }
 
         let validSize = CGSize(width: 800, height: 600)
-        AppearancePreference.shared.quickLookSize = validSize
+        preferences.quickLookSize = validSize
 
         XCTAssertEqual(
-            AppearancePreference.shared.quickLookSize,
+            preferences.quickLookSize,
             validSize,
             "Valid size should be persisted before controller load"
         )
@@ -581,7 +594,7 @@ final class WindowSizePersistenceTests: XCTestCase {
         controller.loadView()
 
         XCTAssertEqual(
-            AppearancePreference.shared.quickLookSize,
+            preferences.quickLookSize,
             validSize,
             "Valid persisted size should NOT be cleared after controller load"
         )

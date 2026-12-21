@@ -809,7 +809,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 }
                 currentFileURL = fileURL
                 startFileMonitoring()
-                (webView as? NativeMagnifyingWebView)?.readingZoom = AppearancePreference.shared.zoomLevel
+                (webView as? NativeMagnifyingWebView)?.readingZoom = NativeMagnifyingWebView.initialReadingZoom(from: .shared)
             }
 
             let request = PendingRenderRequest(
@@ -1257,7 +1257,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         if !hasAppliedInitialZoomReset {
                             hasAppliedInitialZoomReset = true
                             if let webView = message.webView as? NativeMagnifyingWebView {
-                                webView.readingZoom = AppearancePreference.shared.zoomLevel
+                                webView.readingZoom = NativeMagnifyingWebView.initialReadingZoom(from: .shared)
                                 os_log("🔵 Initial readingZoom restored to %.2f at rendererReady", log: logger, type: .debug, webView.readingZoom)
                             }
                         }
@@ -1891,7 +1891,7 @@ class ResizableWKWebView: NativeMagnifyingWebView {
         self.window?.minSize = WindowAccessor.minimumRestorableWindowSize
         hasSetInitialSize = true
 
-        self.readingZoom = AppearancePreference.shared.zoomLevel
+        self.readingZoom = Self.initialReadingZoom(from: resolvedAppearancePreferences)
     }
 }
 

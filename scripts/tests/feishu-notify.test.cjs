@@ -237,4 +237,42 @@ test('dismissed PR review labels review author separately and only shows authori
   const msgWithActor = buildMessage(resolvedWithActor.eventName, resolvedWithActor.payload).content.text;
   assert.match(msgWithActor, /审核作者：review-author/);
   assert.match(msgWithActor, /操作者：maintainer-dismisser/);
+
+  // 3. P3-17: Dismissed review returning 404 must NEVER fabricate `审核作者：GitHub`.
+  const githubDismissed404NoTimeline = {
+    rest: {
+      pulls: {
+        get: async () => ({ data: { number: 22, title: 'PR 22', html_url: `${repository.html_url}/pull/22` } }),
+        getReview: async () => {
+          const err = new Error('Not Found');
+          err.status = 404;
+          throw err;
+        },
+      },
+    },
+  };
+  const resolved404NoTimeline = await resolveTrustedReviewEvent({ run, event, expectedRepo: 'xykong/flux-markdown', github: githubDismissed404NoTimeline });
+  const msg404NoTimeline = buildMessage(resolved404NoTimeline.eventName, resolved404NoTimeline.payload).content.text;
+  assert.match(msg404NoTimeline, /审核 unverified/);
+  assert.doesNotMatch(msg404NoTimeline, /审核作者：GitHub/);
+  assert.match(msg404NoTimeline, /审核作者：未核实/);
+  assert.doesNotMatch(msg404NoTimeline, /操作者：/);
+
+  // 4. P3-17: Dismissed review returning 404 WITH matching timeline event lists authoritative dismissal actor without fabricating author.
+  const githubDismissed404WithTimeline = {
+    rest: {
+      ...githubDismissed404NoTimeline.rest,
+      issues: {
+        listEventsForTimeline: async () => ({
+          data: [
+            { event: 'review_dismissed', actor: { login: 'maintainer-dismisser' }, dismissed_review: { review_id: 88 } },
+          ],
+        }),
+      },
+    },
+  };
+  const resolved404WithTimeline = await resolveTrustedReviewEvent({ run, event, expectedRepo: 'xykong/flux-markdown', github: githubDismissed404WithTimeline });
+  const msg404WithTimeline = buildMessage(resolved404WithTimeline.eventName, resolved404WithTimeline.payload).content.text;
+  assert.doesNotMatch(msg404WithTimeline, /审核作者：GitHub/);
+  assert.match(msg404WithTimeline, /操作者：maintainer-dismisser/);
 });

@@ -39,7 +39,7 @@ guard args.count == 4 else {
 let payloadURL = URL(fileURLWithPath: args[1])
 guard let sigData = Data(base64Encoded: args[2]), sigData.count == 64,
       let pubData = Data(base64Encoded: args[3]), pubData.count == 32 else {
-    fputs("Invalid base64 signature or public key\n", stderr)
+    fputs("CRYPTOKIT_RESULT=INVALID\nInvalid base64 signature or public key\n", stderr)
     exit(1)
 }
 let payloadData: Data
@@ -51,9 +51,15 @@ do {
 }
 do {
     let publicKey = try Curve25519.Signing.PublicKey(rawRepresentation: pubData)
-    exit(publicKey.isValidSignature(sigData, for: payloadData) ? 0 : 1)
+    if publicKey.isValidSignature(sigData, for: payloadData) {
+        print("CRYPTOKIT_RESULT=VALID")
+        exit(0)
+    } else {
+        fputs("CRYPTOKIT_RESULT=INVALID\n", stderr)
+        exit(1)
+    }
 } catch {
-    fputs("Invalid Ed25519 public key: \(error)\n", stderr)
+    fputs("CRYPTOKIT_RESULT=INVALID\nInvalid Ed25519 public key: \(error)\n", stderr)
     exit(1)
 }
 """
@@ -144,12 +150,12 @@ def _verify_with_cryptokit(payload_path: Path, sig_b64: str, pub_b64: str) -> in
             capture_output=True,
             text=True,
         )
-        if res.returncode == 0:
+        if res.returncode == 0 and "CRYPTOKIT_RESULT=VALID" in res.stdout:
             return 0
-        if res.returncode == 1:
+        if res.returncode == 1 and "CRYPTOKIT_RESULT=INVALID" in res.stderr:
             sys.stderr.write("VERIFICATION_RESULT=INVALID\n")
             return 1
-        sys.stderr.write(f"CryptoKit verifier error: {res.stderr.strip()}\n")
+        sys.stderr.write(f"CryptoKit verifier tool error (rc={res.returncode}): {res.stderr.strip()}\n")
         return 2
 
 

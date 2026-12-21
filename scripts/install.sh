@@ -28,6 +28,9 @@ STAGED_OBJECT_ID=""
 PLACED=false
 QL_PREFS_SNAPSHOT=""
 QL_PREFS_MODIFIED=false
+INSTALL_COMPLETED=false
+SIGNAL_EXIT=0
+KEEP_STAGE_ON_EXIT=false
 
 # OS-managed exclusive flock(2) on inherited FD 9 (shared with install-flux-markdown.sh).
 acquire_install_lock() {
@@ -39,15 +42,24 @@ acquire_install_lock() {
     exec 9<>"$LOCK_FILE"
     if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=time,sleep -e '
         my $timeout = shift @ARGV;
+        my $contention_file = $ENV{FLUX_LOCK_CONTENTION_FILE} // "";
         open(my $fh, "+<&=", 9) or die "fdopen 9 failed: $!\n";
         my $deadline = time() + $timeout;
+        my $marked = 0;
         while (1) {
             exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+            if (!$marked && length($contention_file)) {
+                if (open(my $cf, ">", $contention_file)) {
+                    print $cf "contended\n";
+                    close($cf);
+                }
+                $marked = 1;
+            }
             exit 11 if time() >= $deadline;
-            sleep 0.1;
+            sleep 0.05;
         }
     ' "$LOCK_TIMEOUT"; then
-        exec 9>&- 2>/dev/null || true
+        { exec 9>&-; } 2>/dev/null || true
         echo "❌ Timed out waiting for concurrent installer lock: $LOCK_FILE" >&2
         return 1
     fi
@@ -58,7 +70,7 @@ acquire_install_lock() {
 release_install_lock() {
     if [ "$LOCK_ACQUIRED" = true ]; then
         /usr/bin/perl -MFcntl=:flock -e 'open(my $fh, "+<&=", 9) && flock($fh, LOCK_UN);' 2>/dev/null || true
-        exec 9>&- 2>/dev/null || true
+        { exec 9>&-; } 2>/dev/null || true
         LOCK_ACQUIRED=false
     fi
 }
@@ -87,12 +99,29 @@ if res.returncode == 0:
     if not isinstance(data, dict):
         sys.stderr.write("❌ Exported Quick Look preferences root is not a dictionary.\n")
         raise SystemExit(1)
+    # Require lossless round-trip types (strict string list and strict bool) before touching target app or prefs (P2-02).
+    has_order = "displayOrder" in data
+    display_order = None
+    if has_order:
+        raw_order = data["displayOrder"]
+        if not isinstance(raw_order, list) or not all(isinstance(x, str) for x in raw_order):
+            sys.stderr.write("❌ Quick Look displayOrder is not a strict string array; refusing lossy snapshot.\n")
+            raise SystemExit(1)
+        display_order = raw_order
+    has_flag = "userHasOrdered" in data
+    user_has_ordered = None
+    if has_flag:
+        raw_flag = data["userHasOrdered"]
+        if type(raw_flag) is not bool:
+            sys.stderr.write("❌ Quick Look userHasOrdered is not a boolean; refusing lossy snapshot.\n")
+            raise SystemExit(1)
+        user_has_ordered = raw_flag
     snapshot = {
         "state": "ok",
-        "hasDisplayOrder": "displayOrder" in data,
-        "displayOrder": data.get("displayOrder") if isinstance(data.get("displayOrder"), list) else None,
-        "hasUserHasOrdered": "userHasOrdered" in data,
-        "userHasOrdered": data.get("userHasOrdered") if isinstance(data.get("userHasOrdered"), bool) else None,
+        "hasDisplayOrder": has_order,
+        "displayOrder": display_order,
+        "hasUserHasOrdered": has_flag,
+        "userHasOrdered": user_has_ordered,
     }
     Path(out_path).write_text(json.dumps(snapshot), encoding="utf-8")
     raise SystemExit(0)
@@ -123,7 +152,7 @@ restore_ql_keys() {
     python3 - "$DEFAULTS_BIN" "$snap_json" <<'PY'
 from __future__ import annotations
 
-import json, subprocess, sys
+import json, plistlib, subprocess, sys
 from pathlib import Path
 
 defaults_bin, snap_path = sys.argv[1:3]
@@ -135,25 +164,64 @@ if snap.get("state") not in ("ok", "absent"):
 
 errors = []
 
-if snap.get("hasDisplayOrder") and isinstance(snap.get("displayOrder"), list):
-    items = [x for x in snap["displayOrder"] if isinstance(x, str)]
-    r = subprocess.run([defaults_bin, "write", domain, "displayOrder", "-array", *items], capture_output=True, text=True)
-    if r.returncode != 0:
-        errors.append(f"displayOrder restore failed: {r.stderr.strip()}")
-elif not snap.get("hasDisplayOrder"):
+if snap.get("hasDisplayOrder"):
+    raw = snap.get("displayOrder")
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        errors.append("snapshot displayOrder is not a strict string list")
+    else:
+        r = subprocess.run([defaults_bin, "write", domain, "displayOrder", "-array", *raw], capture_output=True, text=True)
+        if r.returncode != 0:
+            errors.append(f"displayOrder restore failed: {r.stderr.strip()}")
+else:
     r = subprocess.run([defaults_bin, "delete", domain, "displayOrder"], capture_output=True, text=True)
     if r.returncode != 0 and "does not exist" not in (r.stderr + r.stdout).lower():
         errors.append(f"displayOrder delete failed: {r.stderr.strip()}")
 
-if snap.get("hasUserHasOrdered") and isinstance(snap.get("userHasOrdered"), bool):
-    val = "true" if snap["userHasOrdered"] else "false"
-    r = subprocess.run([defaults_bin, "write", domain, "userHasOrdered", "-bool", val], capture_output=True, text=True)
-    if r.returncode != 0:
-        errors.append(f"userHasOrdered restore failed: {r.stderr.strip()}")
-elif not snap.get("hasUserHasOrdered"):
+if snap.get("hasUserHasOrdered"):
+    raw_flag = snap.get("userHasOrdered")
+    if type(raw_flag) is not bool:
+        errors.append("snapshot userHasOrdered is not a bool")
+    else:
+        val = "true" if raw_flag else "false"
+        r = subprocess.run([defaults_bin, "write", domain, "userHasOrdered", "-bool", val], capture_output=True, text=True)
+        if r.returncode != 0:
+            errors.append(f"userHasOrdered restore failed: {r.stderr.strip()}")
+else:
     r = subprocess.run([defaults_bin, "delete", domain, "userHasOrdered"], capture_output=True, text=True)
     if r.returncode != 0 and "does not exist" not in (r.stderr + r.stdout).lower():
         errors.append(f"userHasOrdered delete failed: {r.stderr.strip()}")
+
+# Verify round-trip readback after restoration (P2-01, P2-02).
+if not errors:
+    verify = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True)
+    if verify.returncode == 0 and verify.stdout:
+        try:
+            after = plistlib.loads(verify.stdout)
+        except Exception as exc:
+            errors.append(f"verify parse failed: {exc}")
+            after = None
+        if isinstance(after, dict):
+            if snap.get("hasDisplayOrder"):
+                if after.get("displayOrder") != snap.get("displayOrder"):
+                    errors.append("displayOrder readback mismatch")
+            elif "displayOrder" in after:
+                errors.append("displayOrder still present after delete")
+            if snap.get("hasUserHasOrdered"):
+                if type(after.get("userHasOrdered")) is not bool or after.get("userHasOrdered") != snap.get("userHasOrdered"):
+                    errors.append("userHasOrdered readback mismatch")
+            elif "userHasOrdered" in after:
+                errors.append("userHasOrdered still present after delete")
+        elif after is not None:
+            errors.append("verify root is not a dictionary")
+    else:
+        err_text = (verify.stderr.decode("utf-8", "replace") + verify.stdout.decode("utf-8", "replace")).lower()
+        dom = subprocess.run([defaults_bin, "domains"], capture_output=True, text=True)
+        listed = {item.strip() for item in dom.stdout.split(",") if item.strip()} if dom.returncode == 0 else None
+        if "does not exist" in err_text and listed is not None and domain not in listed:
+            if snap.get("hasDisplayOrder") or snap.get("hasUserHasOrdered"):
+                errors.append("domain unexpectedly absent after restore")
+        else:
+            errors.append("verify export failed")
 
 if errors:
     sys.stderr.write("⚠️  Quick Look preference rollback warning: " + "; ".join(errors) + "\n")
@@ -161,10 +229,23 @@ if errors:
 PY
 }
 
+on_signal() {
+    local sig="$1"
+    SIGNAL_EXIT=$((128 + sig))
+    exit "$SIGNAL_EXIT"
+}
+
 cleanup() {
     local status=$?
+    # Shield rollback against a second signal and prevent re-entrant EXIT dispatch (P1-01).
+    trap '' HUP INT TERM
     trap - EXIT
-    local keep_stage=false
+    if [ "$SIGNAL_EXIT" -ne 0 ]; then
+        status="$SIGNAL_EXIT"
+    elif [ "$INSTALL_COMPLETED" != true ] && [ "$status" -eq 0 ]; then
+        status=1
+    fi
+    local keep_stage="$KEEP_STAGE_ON_EXIT"
     if [ -n "$TEMP_QUICKLOOK_ENTITLEMENTS" ] && [ -f "$TEMP_QUICKLOOK_ENTITLEMENTS" ]; then
         rm -f "$TEMP_QUICKLOOK_ENTITLEMENTS"
     fi
@@ -172,13 +253,14 @@ cleanup() {
         rm -rf "$SWIFT_TMP_DIR"
     fi
     if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
-        if [ "$status" -ne 0 ]; then
-            if [ "$PLACED" = true ] && { [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; }; then
+        if [ "$status" -ne 0 ] || [ "$INSTALL_COMPLETED" != true ]; then
+            if { [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; } && [ -n "$STAGED_OBJECT_ID" ]; then
                 local current_id
                 current_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
-                if [ -n "$STAGED_OBJECT_ID" ] && [ "$current_id" = "$STAGED_OBJECT_ID" ]; then
+                if [ "$current_id" = "$STAGED_OBJECT_ID" ]; then
                     rm -rf "$TARGET_APP"
-                else
+                    PLACED=true
+                elif [ "$PLACED" = true ]; then
                     keep_stage=true
                     echo "⚠️  $TARGET_APP ownership changed during rollback; leaving current target untouched and preserving backup at $STAGE_DIR/previous.app" >&2
                 fi
@@ -210,6 +292,9 @@ cleanup() {
     release_install_lock
     exit "$status"
 }
+trap 'on_signal 1' HUP
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
 trap cleanup EXIT
 
 echo "════════════════════════════════════════════════════════════════"
@@ -328,27 +413,59 @@ defaults_bin, snap_path = sys.argv[1:3]
 domain = "com.apple.preferences.extensions.QuickLook"
 target = "com.xykong.Markdown.QuickLook"
 snap = json.loads(Path(snap_path).read_text(encoding="utf-8"))
+
+# Classify the second export cleanly into ok / absent / failed (never treat arbitrary failure as empty domain) (P2-01).
 res = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True)
-if res.returncode == 0 and res.stdout:
+if res.returncode == 0:
+    if not res.stdout:
+        sys.exit("Second Quick Look export succeeded with empty output")
     data = plistlib.loads(res.stdout)
-elif snap.get("state") == "absent":
-    data = {}
+    if not isinstance(data, dict):
+        sys.exit("Second Quick Look export root is not a dictionary")
 else:
-    sys.exit("Failed to read current Quick Look displayOrder before updating")
+    err_text = (res.stderr.decode("utf-8", "replace") + "\n" + res.stdout.decode("utf-8", "replace")).lower()
+    if "does not exist" in err_text:
+        dom = subprocess.run([defaults_bin, "domains"], capture_output=True, text=True)
+        if dom.returncode == 0:
+            listed = {item.strip() for item in dom.stdout.split(",") if item.strip()}
+            if domain not in listed:
+                data = {}
+            else:
+                sys.exit("Failed to read current Quick Look preferences (domain still listed)")
+        else:
+            sys.exit("Failed to verify Quick Look domain absence")
+    else:
+        sys.exit("Failed to read current Quick Look displayOrder before updating")
+
 current = data.get("displayOrder")
-order = [item for item in (current if isinstance(current, list) else []) if isinstance(item, str) and item != target]
+if current is not None and (not isinstance(current, list) or not all(isinstance(x, str) for x in current)):
+    sys.exit("Current Quick Look displayOrder is not a strict string list")
+order = [item for item in (current or []) if item != target]
 new_order = [target] + order
 subprocess.run([defaults_bin, "write", domain, "displayOrder", "-array", *new_order], check=True)
 subprocess.run([defaults_bin, "write", domain, "userHasOrdered", "-bool", "true"], check=True)
 verify = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True, check=True)
-updated = plistlib.loads(verify.stdout).get("displayOrder")
-if not isinstance(updated, list) or not updated or updated[0] != target:
+updated_data = plistlib.loads(verify.stdout)
+if not isinstance(updated_data, dict):
+    sys.exit("Quick Look readback root is not a dictionary")
+updated_order = updated_data.get("displayOrder")
+updated_flag = updated_data.get("userHasOrdered")
+if not isinstance(updated_order, list) or updated_order != new_order:
     sys.exit("displayOrder verification failed")
+if type(updated_flag) is not bool or updated_flag is not True:
+    sys.exit("userHasOrdered verification failed")
 PY
 then
     PRIORITY_OK=true
 else
-    echo "   ⚠️  Failed to verify QuickLook displayOrder priority." >&2
+    echo "   ⚠️  Failed to verify QuickLook displayOrder priority; restoring prior Quick Look preference keys..." >&2
+    if restore_ql_keys "$QL_PREFS_SNAPSHOT"; then
+        QL_PREFS_MODIFIED=false
+    else
+        KEEP_STAGE_ON_EXIT=true
+        echo "❌ Quick Look preference rollback failed; snapshot preserved at $QL_PREFS_SNAPSHOT" >&2
+        exit 1
+    fi
 fi
 qlmanage -r cache
 
@@ -408,6 +525,8 @@ EOF
         echo "   📝 You can set it manually or install duti: brew install duti" >&2
     fi
 fi
+
+INSTALL_COMPLETED=true
 
 echo ""
 echo "════════════════════════════════════════════════════════════════"

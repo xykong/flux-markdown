@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end regression suite for Wave R2-5 release, entitlement, asset-closure, Homebrew, link, PR, and probe fixes."""
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -287,6 +288,23 @@ class Round2ScriptsHardeningTests(unittest.TestCase):
             self.assertNotEqual(bad_wrap.returncode, 0)
             self.assertIn('missing-wrapped-target.md', bad_wrap.stderr)
 
+            # P3-18 (direction 1): Orphan backticks in paragraphs 1 & 3 must NOT mask a real broken link in paragraph 2!
+            (tmp / 'orphan-backticks.md').write_text(
+                '`quote\n\n[example](missing-between-orphans.md)\n\n`quote\n',
+                encoding='utf-8',
+            )
+            bad_orphan = subprocess.run(['/bin/bash', str(ROOT / 'scripts/check-links.sh'), str(tmp / 'orphan-backticks.md')], env=env, capture_output=True, text=True)
+            self.assertNotEqual(bad_orphan.returncode, 0, 'Orphan backticks in other paragraphs must not hide broken link')
+            self.assertIn('missing-between-orphans.md', bad_orphan.stderr)
+
+            # P3-18 (direction 2): Reference definition inside a single-paragraph multiline inline code span must be IGNORED!
+            (tmp / 'ref-in-codespan.md').write_text(
+                '`inline code line 1\n[r]: missing-inside-codespan.md\nend`\n',
+                encoding='utf-8',
+            )
+            ok_ref_code = subprocess.run(['/bin/bash', str(ROOT / 'scripts/check-links.sh'), str(tmp / 'ref-in-codespan.md')], env=env, capture_output=True, text=True)
+            self.assertEqual(ok_ref_code.returncode, 0, ok_ref_code.stdout + ok_ref_code.stderr)
+
     # ------------------------------------------------------------------
     # R2-48: analyze-pr.sh aborts when PR head SHA changes between view and diff
     # ------------------------------------------------------------------
@@ -475,13 +493,27 @@ exit 99
             subprocess.run(['git', 'commit', '-m', 'init'], cwd=tap, check=True, capture_output=True)
             subprocess.run(['git', 'push', '-u', 'origin', 'master'], cwd=tap, check=True, capture_output=True)
 
-            # 1. Noninteractive render with matching explicit version updates BOTH casks and exits 2 with prepared diff!
+            # P3-11: Explicit empty version argument ("") must be rejected (not silently fall back to .version).
             env = dict(os.environ, HOMEBREW_TAP_DIR=str(tap), CI='1')
+            r_empty = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', ''], cwd=repo, env=env, capture_output=True, text=True)
+            self.assertNotEqual(r_empty.returncode, 0)
+            r_dup_empty = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '', '1.2.3'], cwd=repo, env=env, capture_output=True, text=True)
+            self.assertNotEqual(r_dup_empty.returncode, 0)
+
+            # 1. Noninteractive render with matching explicit version updates BOTH casks and exits 2 with prepared diff!
+            expected_sha = hashlib.sha256((repo / 'build/artifacts/FluxMarkdown.dmg').read_bytes()).hexdigest()
             r1 = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.3'], cwd=repo, env=env, capture_output=True, text=True)
             self.assertEqual(r1.returncode, 2, r1.stdout + r1.stderr)
-            self.assertIn('version "1.2.3"', (tap / 'Casks/flux-markdown.rb').read_text())
-            self.assertIn('appcast.xml', (tap / 'Casks/flux-markdown.rb').read_text())
-            self.assertIn('version "1.2.3"', (tap / 'Drafts/flux-markdown-official.rb').read_text())
+            tap_text = (tap / 'Casks/flux-markdown.rb').read_text()
+            official_text = (tap / 'Drafts/flux-markdown-official.rb').read_text()
+            # P3-12: Verify real computed DMG sha256, download URL, and preserved livecheck block in both casks!
+            self.assertIn('version "1.2.3"', tap_text)
+            self.assertIn(f'sha256 "{expected_sha}"', tap_text)
+            self.assertIn('appcast.xml', tap_text)
+            self.assertIn('version "1.2.3"', official_text)
+            self.assertIn(f'sha256 "{expected_sha}"', official_text)
+            self.assertIn('url "https://github.com/xykong/flux-markdown/releases/download/v#{version}/FluxMarkdown.dmg"', official_text)
+            self.assertIn('url :stable', official_text)
 
             # 2. Commit and push prepared diff; second render is idempotent and exits 0!
             subprocess.run(['git', 'add', 'Casks/flux-markdown.rb', 'Drafts/flux-markdown-official.rb'], cwd=tap, check=True)
@@ -490,6 +522,63 @@ exit 99
             r2 = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.3'], cwd=repo, env=env, capture_output=True, text=True)
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
             self.assertIn('Both cask files match the published tap', r2.stdout)
+
+            # P2-10: Inject failure on 2nd os.replace -> 1st cask (tap) MUST roll back to original content!
+            (repo / '.version').write_text('1.2.4\n')
+            (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+                'CFBundleIdentifier': 'com.xykong.Markdown',
+                'CFBundleShortVersionString': '1.2.4',
+                'CFBundleVersion': '4',
+                'CFBundleExecutable': 'FluxMarkdown',
+            }))
+            subprocess.run(
+                ['/usr/bin/hdiutil', 'create', '-volname', 'FluxMarkdown', '-srcfolder', str(dmg_src), '-ov', '-format', 'UDZO', str(dmg_path)],
+                check=True, capture_output=True
+            )
+            orig_tap_before_fail = (tap / 'Casks/flux-markdown.rb').read_text()
+            orig_off_before_fail = (tap / 'Drafts/flux-markdown-official.rb').read_text()
+            fault_dir = tmp / 'pyfault'
+            fault_dir.mkdir()
+            (fault_dir / 'sitecustomize.py').write_text(
+                'import os\n'
+                '_orig_replace = os.replace\n'
+                '_seen = 0\n'
+                'def _fault_replace(src, dst):\n'
+                '    global _seen\n'
+                '    if str(dst).endswith("flux-markdown-official.rb"):\n'
+                '        raise OSError("injected second replace failure")\n'
+                '    return _orig_replace(src, dst)\n'
+                'os.replace = _fault_replace\n',
+                encoding='utf-8',
+            )
+            r_fail = subprocess.run(
+                ['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.4'],
+                cwd=repo,
+                env=dict(env, PYTHONPATH=str(fault_dir)),
+                capture_output=True, text=True
+            )
+            self.assertNotEqual(r_fail.returncode, 0)
+            self.assertEqual((tap / 'Casks/flux-markdown.rb').read_text(), orig_tap_before_fail, 'Tap cask must roll back when official replace fails')
+            self.assertEqual((tap / 'Drafts/flux-markdown-official.rb').read_text(), orig_off_before_fail)
+
+            # P2-10: If a hard crash left ONLY tap cask matching target 1.2.4 (and official untouched),
+            # a normal retry (without --allow-dirty) resumes and completes official draft, while unrelated edits are still rejected!
+            sha_124 = hashlib.sha256(dmg_path.read_bytes()).hexdigest()
+            (tap / 'Casks/flux-markdown.rb').write_text(
+                (ROOT / 'scripts/homebrew/flux-markdown-installer.rb.in').read_text(encoding='utf-8')
+                .replace('@VERSION@', '1.2.4')
+                .replace('@SHA256@', sha_124)
+            )
+            r_resume = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.4'], cwd=repo, env=env, capture_output=True, text=True)
+            self.assertEqual(r_resume.returncode, 2, r_resume.stdout + r_resume.stderr)
+            self.assertIn('version "1.2.4"', (tap / 'Drafts/flux-markdown-official.rb').read_text())
+            self.assertIn(f'sha256 "{sha_124}"', (tap / 'Drafts/flux-markdown-official.rb').read_text())
+            # Unrelated edit to tap cask must STILL be rejected!
+            subprocess.run(['git', 'checkout', '--', '.'], cwd=tap, check=True)
+            (tap / 'Casks/flux-markdown.rb').write_text(orig_tap_before_fail + '# unrelated local edit\n')
+            r_dirty = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.4'], cwd=repo, env=env, capture_output=True, text=True)
+            self.assertNotEqual(r_dirty.returncode, 0)
+            self.assertIn('pre-existing local tracked changes', r_dirty.stderr)
 
     # ------------------------------------------------------------------
     # R2-19, P2-15: generate-sparkle-keys.sh capability check, staging & backup on rotation
@@ -525,14 +614,47 @@ exit 99
             self.assertNotEqual(r2.returncode, 0)
             self.assertEqual((tmp / '.sparkle-keys/sparkle_public_key.txt').read_text().strip(), first_pub)
 
-            # Rotation with --rotate backs up prior pair and replaces atomically
+            # Rotation with --rotate backs up prior pair in unique dirs even across back-to-back same-second rotations (P2-08, P2-09).
             r3 = subprocess.run(['/bin/bash', 'scripts/generate-sparkle-keys.sh', '--rotate'], cwd=tmp, input='y\n', capture_output=True, text=True)
             self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
             second_pub = (tmp / '.sparkle-keys/sparkle_public_key.txt').read_text().strip()
             self.assertNotEqual(first_pub, second_pub)
-            backups = list((tmp / '.sparkle-keys/backups').glob('*/sparkle_public_key.txt'))
-            self.assertEqual(len(backups), 1)
-            self.assertEqual(backups[0].read_text().strip(), first_pub)
+            r4 = subprocess.run(['/bin/bash', 'scripts/generate-sparkle-keys.sh', '--rotate'], cwd=tmp, input='y\n', capture_output=True, text=True)
+            self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
+            third_pub = (tmp / '.sparkle-keys/sparkle_public_key.txt').read_text().strip()
+            self.assertNotEqual(second_pub, third_pub)
+            backups = sorted((tmp / '.sparkle-keys/backups').glob('*/sparkle_public_key.txt'))
+            self.assertEqual(len(backups), 2, 'Two back-to-back rotations must preserve BOTH backup generations')
+            self.assertEqual({b.read_text().strip() for b in backups}, {first_pub, second_pub})
+            readme_text = (tmp / '.sparkle-keys/README.md').read_text()
+            self.assertNotIn('keep both old and new keys in `SUPublicEDKeyChain`', readme_text)
+
+            # P2-09: Injected failure on the 2nd mv during --rotate MUST roll back the 1st mv so active pair stays matched!
+            shim_bin = tmp / 'mvshim'
+            shim_bin.mkdir()
+            (shim_bin / 'mv').write_text(
+                '#!/bin/bash\n'
+                'for arg in "$@"; do\n'
+                '  case "$arg" in\n'
+                '    */sparkle_public_key.txt) exit 41 ;;\n'
+                '  esac\n'
+                'done\n'
+                'exec /bin/mv "$@"\n',
+                encoding='utf-8',
+            )
+            (shim_bin / 'mv').chmod(0o755)
+            priv_before = (tmp / '.sparkle-keys/sparkle_private_key.pem').read_text()
+            pub_before = (tmp / '.sparkle-keys/sparkle_public_key.txt').read_text()
+            r_mv_fail = subprocess.run(
+                ['/bin/bash', 'scripts/generate-sparkle-keys.sh', '--rotate'],
+                cwd=tmp,
+                input='y\n',
+                env=dict(os.environ, PATH=f"{shim_bin}:{os.environ['PATH']}"),
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r_mv_fail.returncode, 0)
+            self.assertEqual((tmp / '.sparkle-keys/sparkle_private_key.pem').read_text(), priv_before, 'First mv must roll back when second mv fails')
+            self.assertEqual((tmp / '.sparkle-keys/sparkle_public_key.txt').read_text(), pub_before)
 
     # ------------------------------------------------------------------
     # P2-04, P2-16: Old-version release naming boundary + special-char local update appcast
@@ -606,24 +728,32 @@ exit 99
 
             res = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/test-update-locally.sh'), str(app)],
-                env=dict(os.environ, TMPDIR=str(special_tmp), LC_ALL='zh_CN.UTF-8', LANG='zh_CN.UTF-8'),
+                env=dict(
+                    os.environ,
+                    TMPDIR=str(special_tmp),
+                    LC_ALL='zh_CN.UTF-8',
+                    LANG='zh_CN.UTF-8',
+                    FLUX_LOCAL_UPDATE_SUBDIR='R&D #1',
+                    FLUX_LOCAL_UPDATE_STOP_SERVER='1',
+                ),
                 capture_output=True, text=True
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             work_dir = next(special_tmp.glob('flux-sparkle-local-test.*'))
-            parsed = ET.fromstring((work_dir / 'appcast.xml').read_bytes())
+            parsed = ET.fromstring((work_dir / 'www/appcast.xml').read_bytes())
             enc_url = parsed.find('./channel/item/enclosure').get('url')
-            self.assertIn('%23', enc_url)
-            self.assertIn('%20', enc_url)
-            self.assertTrue(enc_url.startswith('file:///'))
+            # P2-07: Sparkle 2.9.3 SUAppcastItem requires http:// or https:// (rejects file:///)
+            # AND special characters ('&', ' ', '#') in the HTTP path are percent-encoded & fetched cleanly!
+            self.assertTrue(enc_url.startswith('http://127.0.0.1:'), f'Expected loopback HTTP URL, got {enc_url}')
+            self.assertTrue(enc_url.endswith('/R%26D%20%231/FluxMarkdown-update.zip'), f'Expected encoded path, got {enc_url}')
             pub_date = parsed.findtext('./channel/item/pubDate')
             self.assertRegex(
                 pub_date,
                 r'^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} \+0000$'
             )
             old_info = plistlib.loads((work_dir / 'FluxMarkdown-old.app/Contents/Info.plist').read_bytes())
-            self.assertIn('%23', old_info['SUFeedURL'])
-            self.assertIn('%20', old_info['SUFeedURL'])
+            self.assertTrue(old_info['SUFeedURL'].startswith('http://127.0.0.1:'))
+            self.assertTrue(old_info['SUFeedURL'].endswith('/appcast.xml'))
 
     # ------------------------------------------------------------------
     # P2-12, P3-03, P3-04: Issue 64 stage check, monitor-memory exit status, and fixture path integrity
@@ -693,6 +823,62 @@ exit 99
             samples = json.loads((out / 'samples.json').read_text(encoding='utf-8'))
             self.assertEqual(samples['exit'], 7)
             self.assertEqual(samples['webpid'], 999999)
+
+            # P3-21: Reusing an output directory containing pre-existing process-identity.json MUST be refused!
+            res_reuse = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/research/issue64-math/monitor-memory.py'), str(fake_probe), str(out)],
+                env=env, capture_output=True, text=True
+            )
+            self.assertNotEqual(res_reuse.returncode, 0)
+            self.assertIn('Refusing to mix evidence', res_reuse.stderr)
+
+            # P3-22: Zero-sleep fast-failing probe exiting 7 preserves exit 7 AND writes samples.json!
+            fast_out = tmp / 'fast-out'
+            fast_probe = tmp / 'fast-probe'
+            fast_probe.write_text('#!/bin/bash\necho "PROBE_WEB_CONTENT_PID 999999" >&2\nexit 7\n')
+            fast_probe.chmod(0o755)
+            res_fast = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/research/issue64-math/monitor-memory.py'), str(fast_probe), str(fast_out)],
+                env=env, capture_output=True, text=True
+            )
+            self.assertEqual(res_fast.returncode, 7, res_fast.stdout + res_fast.stderr)
+            fast_samples = json.loads((fast_out / 'samples.json').read_text(encoding='utf-8'))
+            self.assertEqual(fast_samples['exit'], 7)
+            self.assertEqual(fast_samples['webpid'], 999999)
+
+    def test_issue64_python_verifiers_resist_pythonoptimize_and_no_rg_and_focus_classifier(self):
+        # P3-23: verify-oracle.py MUST fail even under `python3 -O` / PYTHONOPTIMIZE=1!
+        with tempfile.TemporaryDirectory(prefix='flux-opt-') as d:
+            tmp = Path(d)
+            for name in ('reference', 'identities'):
+                (tmp / f'{name}.aux').write_text('', encoding='utf-8')
+                (tmp / f'{name}.log').write_text('LaTeX Warning: bad\n', encoding='utf-8')
+            res_opt = subprocess.run(
+                [sys.executable, '-O', str(ROOT / 'scripts/research/issue64-math/verify-oracle.py'), str(tmp)],
+                env=dict(os.environ, PYTHONOPTIMIZE='1'),
+                capture_output=True, text=True
+            )
+            self.assertNotEqual(res_opt.returncode, 0, 'verify-oracle.py must fail under python3 -O')
+
+        # P3-23 & P3-24: test-issue64-math.sh and verify-math-resource-http.py contain no acceptance `assert` or `rg`.
+        math_sh = (ROOT / 'scripts/test-issue64-math.sh').read_text(encoding='utf-8')
+        http_py = (ROOT / 'scripts/issue64/verify-math-resource-http.py').read_text(encoding='utf-8')
+        self.assertNotIn('assert ', math_sh)
+        self.assertNotIn('assert ', http_py)
+        self.assertNotRegex(math_sh, r'\brg\s+-')
+
+        # P3-25: Real native probe focus-loss message classifies as blocked-environment!
+        import re
+        m = re.search(r"python3 - \"\$ISSUE64_RUN\" \"\$ISSUE64_NATIVE_STATUS\" <<'PYNATIVE'\n(.*?)\nPYNATIVE", math_sh, re.S)
+        self.assertIsNotNone(m)
+        with tempfile.TemporaryDirectory(prefix='flux-focus-') as d:
+            run_dir = Path(d)
+            (run_dir / 'report.json').write_text(json.dumps({'nativeInteractiveSuite': 'pending'}), encoding='utf-8')
+            (run_dir / 'native-suite.log').write_text('Error: Foreground WebKit document did not receive focus\n', encoding='utf-8')
+            r = subprocess.run([sys.executable, '-c', m.group(1), str(run_dir), 'failed'], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            report = json.loads((run_dir / 'report.json').read_text(encoding='utf-8'))
+            self.assertEqual(report['nativeInteractiveSuite'], 'blocked-environment')
 
     def test_positive_fixture_image_paths_resolve_from_containing_documents(self):
         # P3-04: Positive image references in debug-paths.md and parent-link-test.md must resolve on disk.

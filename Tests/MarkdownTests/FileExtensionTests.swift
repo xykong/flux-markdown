@@ -12,12 +12,10 @@ final class FileExtensionTests: XCTestCase {
             .appendingPathComponent("fixtures")
     }
 
-    private func applyContentPreprocessing(content: String, fileExtension: String) -> String {
-        let ext = fileExtension.lowercased()
-        if ext == "mmd" {
-            return "```mermaid\n\(content)\n```"
-        }
-        return content
+    /// Calls the real production `WebRendererHost.prepareRenderContent` entry point (P3-07).
+    private func prepareProductionContent(_ content: String, fileExtension: String, isSourceView: Bool = false) -> String {
+        let url = URL(fileURLWithPath: "/tmp/sample.\(fileExtension)")
+        return WebRendererHost.prepareRenderContent(content, for: url, isSourceView: isSourceView)
     }
 
     // MARK: - Fixture Existence Tests
@@ -134,27 +132,32 @@ final class FileExtensionTests: XCTestCase {
                       ".mdc fixture must contain valid Markdown rules content")
     }
 
-    // MARK: - .mmd Content Wrapping Logic Tests
+    // MARK: - .mmd Content Wrapping Logic Tests (real WebRendererHost.prepareRenderContent)
 
     func testMmdWrapping_addsCorrectFencedBlock() {
         let raw = "graph TD\n    A --> B"
-        let processed = applyContentPreprocessing(content: raw, fileExtension: "mmd")
+        let processed = prepareProductionContent(raw, fileExtension: "mmd")
         XCTAssertTrue(processed.hasPrefix("```mermaid\n"),
                       "Wrapped .mmd must start with ```mermaid newline")
         XCTAssertTrue(processed.hasSuffix("\n```"),
                       "Wrapped .mmd must end with newline ```")
+        XCTAssertEqual(
+            prepareProductionContent(raw, fileExtension: "mmd", isSourceView: true),
+            raw,
+            "Source View must preserve raw .mmd content without adding a Mermaid fence"
+        )
     }
 
     func testMmdWrapping_preservesOriginalContent() {
         let raw = "graph LR\n    A[Start] --> B[End]"
-        let processed = applyContentPreprocessing(content: raw, fileExtension: "mmd")
+        let processed = prepareProductionContent(raw, fileExtension: "mmd")
         XCTAssertTrue(processed.contains(raw),
                       "Wrapped .mmd must contain the original raw content verbatim")
     }
 
     func testMmdWrapping_exactFormat() {
         let raw = "graph TD\n    A --> B"
-        let processed = applyContentPreprocessing(content: raw, fileExtension: "mmd")
+        let processed = prepareProductionContent(raw, fileExtension: "mmd")
         let expected = "```mermaid\ngraph TD\n    A --> B\n```"
         XCTAssertEqual(processed, expected,
                        "Wrapped .mmd output format must be exactly ```mermaid\\n<content>\\n```")
@@ -162,14 +165,15 @@ final class FileExtensionTests: XCTestCase {
 
     func testMmdWrapping_caseInsensitiveExtension() {
         let raw = "graph TD\n    A --> B"
-        let processed = applyContentPreprocessing(content: raw, fileExtension: "MMD")
+        let processed = prepareProductionContent(raw, fileExtension: "MMD")
         XCTAssertTrue(processed.hasPrefix("```mermaid"),
                       "Wrapping must work for uppercase .MMD extension")
+        XCTAssertEqual(prepareProductionContent(raw, fileExtension: "MMD", isSourceView: true), raw)
     }
 
     func testMmdWrapping_emptyContent() {
         let raw = ""
-        let processed = applyContentPreprocessing(content: raw, fileExtension: "mmd")
+        let processed = prepareProductionContent(raw, fileExtension: "mmd")
         XCTAssertEqual(processed, "```mermaid\n\n```",
                        "Empty .mmd file must still produce a valid (empty) fenced block")
     }
@@ -177,7 +181,7 @@ final class FileExtensionTests: XCTestCase {
     func testMmdWrapping_multiLineDiagram() throws {
         let url = fixturesURL.appendingPathComponent("test-mermaid-sequence.mmd")
         let raw = try String(contentsOf: url, encoding: .utf8)
-        let processed = applyContentPreprocessing(content: raw, fileExtension: "mmd")
+        let processed = WebRendererHost.prepareRenderContent(raw, for: url, isSourceView: false)
 
         XCTAssertTrue(processed.hasPrefix("```mermaid\n"),
                       "Multi-line .mmd must start with ```mermaid")
@@ -185,11 +189,12 @@ final class FileExtensionTests: XCTestCase {
                       "Multi-line .mmd must end with newline ```")
         XCTAssertTrue(processed.contains("sequenceDiagram"),
                       "Wrapped content must contain the diagram type keyword")
+        XCTAssertEqual(WebRendererHost.prepareRenderContent(raw, for: url, isSourceView: true), raw)
     }
 
     func testMmdWrapping_alwaysWrapsRawContent() {
         let raw = "graph TD\n    A --> B"
-        let processed = applyContentPreprocessing(content: raw, fileExtension: "mmd")
+        let processed = prepareProductionContent(raw, fileExtension: "mmd")
         let fenceCount = processed.components(separatedBy: "```mermaid").count - 1
         XCTAssertEqual(fenceCount, 1,
                        "Raw .mmd content must be wrapped in exactly one ```mermaid fence")
@@ -199,37 +204,37 @@ final class FileExtensionTests: XCTestCase {
 
     func testNoWrapping_mdExtension() {
         let raw = "# Hello\n\nSome content"
-        let processed = applyContentPreprocessing(content: raw, fileExtension: "md")
+        let processed = prepareProductionContent(raw, fileExtension: "md")
         XCTAssertEqual(processed, raw, ".md content must not be wrapped")
     }
 
     func testNoWrapping_mdwnExtension() {
         let raw = "# Wiki page\n\nContent"
-        let processed = applyContentPreprocessing(content: raw, fileExtension: "mdwn")
+        let processed = prepareProductionContent(raw, fileExtension: "mdwn")
         XCTAssertEqual(processed, raw, ".mdwn content must not be wrapped")
     }
 
     func testNoWrapping_livemdExtension() {
         let raw = "# Livebook\n\n```elixir\nIO.puts(\"hi\")\n```"
-        let processed = applyContentPreprocessing(content: raw, fileExtension: "livemd")
+        let processed = prepareProductionContent(raw, fileExtension: "livemd")
         XCTAssertEqual(processed, raw, ".livemd content must not be wrapped")
     }
 
     func testNoWrapping_mdxExtension() {
         let raw = "# MDX\n\n<MyComponent />"
-        let processed = applyContentPreprocessing(content: raw, fileExtension: "mdx")
+        let processed = prepareProductionContent(raw, fileExtension: "mdx")
         XCTAssertEqual(processed, raw, ".mdx content must not be wrapped")
     }
 
     func testNoWrapping_mdcExtension() {
         let raw = "# Rules\n\nCursor rules"
-        let processed = applyContentPreprocessing(content: raw, fileExtension: "mdc")
+        let processed = prepareProductionContent(raw, fileExtension: "mdc")
         XCTAssertEqual(processed, raw, ".mdc content must not be wrapped")
     }
 
     func testNoWrapping_qmdExtension() {
         let raw = "---\ntitle: Quarto\n---\n\n# Hello"
-        let processed = applyContentPreprocessing(content: raw, fileExtension: "qmd")
+        let processed = prepareProductionContent(raw, fileExtension: "qmd")
         XCTAssertEqual(processed, raw, ".qmd content must not be wrapped")
     }
 
@@ -439,7 +444,8 @@ final class FileExtensionTests: XCTestCase {
         for filename in mmdFiles {
             let url = fixturesURL.appendingPathComponent(filename)
             let raw = try String(contentsOf: url, encoding: .utf8)
-            let processed = applyContentPreprocessing(content: raw, fileExtension: "mmd")
+            let processed = WebRendererHost.prepareRenderContent(raw, for: url, isSourceView: false)
+            XCTAssertEqual(WebRendererHost.prepareRenderContent(raw, for: url, isSourceView: true), raw)
 
             XCTAssertTrue(processed.hasPrefix("```mermaid\n"),
                           "\(filename): wrapped output must start with ```mermaid\\n")

@@ -40,10 +40,22 @@ final class AuditEpic4Tests: XCTestCase {
         let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
         try png.write(to: imgURL)
         let docURL = dir.appendingPathComponent("doc.md")
-        let md = #"![pic](my\ image\ \(1\).png)"#
+        let expected: Set<URL> = [imgURL.resolvingSymlinksInPath().standardizedFileURL]
 
-        let refs = MarkdownImageDataCollector.referencedLocalImageURLs(from: docURL, content: md)
-        XCTAssertEqual(refs, [imgURL.resolvingSymlinksInPath().standardizedFileURL])
+        // CommonMark / markdown-it 14.3.3 accepts angle-bracketed spaces and %20 + escaped parens,
+        // and does NOT parse backslash-escaped spaces in bare destinations as images (S2-09).
+        XCTAssertEqual(
+            MarkdownImageDataCollector.referencedLocalImageURLs(from: docURL, content: #"![pic](<my image \(1\).png>)"#),
+            expected
+        )
+        XCTAssertEqual(
+            MarkdownImageDataCollector.referencedLocalImageURLs(from: docURL, content: #"![pic](my%20image%20\(1\).png)"#),
+            expected
+        )
+        XCTAssertEqual(
+            MarkdownImageDataCollector.referencedLocalImageURLs(from: docURL, content: #"![pic](my\ image\ \(1\).png)"#),
+            []
+        )
     }
 
     func testIncrementalTailScanMatchesFullScanAndReducesBytesScanned() throws {
@@ -187,7 +199,25 @@ final class AuditEpic4Tests: XCTestCase {
         XCTAssertEqual(WebRendererHost.resolvedTheme(for: darkView), "dark")
     }
 
-    func testErrorFeedbackReportDispatchesSafelyOffMainThread() {
+    func testErrorFeedbackReportDispatchesSafelyOffMainThread() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("audit4-pref-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let suite = "AuditEpic4Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let pref = AppearancePreference(
+            sharedStore: SharedPreferenceStore(fileURL: dir.appendingPathComponent("shared.plist")),
+            localStore: defaults,
+            migrateFromAppGroup: false,
+            history: nil
+        )
+        let prev = ErrorFeedback.preferenceProvider
+        ErrorFeedback.preferenceProvider = { pref }
+        defer {
+            ErrorFeedback.preferenceProvider = prev
+            UserDefaults().removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
         let exp = expectation(description: "off-main report dispatches to main")
         let incident = ErrorFeedback.capture(.reload)
         let draft = IncidentDraft(incident)

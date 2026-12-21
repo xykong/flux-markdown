@@ -19,9 +19,9 @@ try:
   (out/(name+'.json')).write_text(json.dumps(data))
   result=subprocess.run([str(probe),'flux-renderer://bundle/index.html',str(bundle),str(script),str(out/(name+'.json')),'45'],capture_output=True,text=True,timeout=50)
   (out/(name+'-result.json')).write_text(result.stdout);(out/(name+'.log')).write_text(result.stderr)
-  assert result.returncode==0,(name,str(out))
- assert '/control.svg' in requests,requests
- assert not any('forbidden-math-glyph' in path for path in requests),requests
+  if result.returncode!=0:raise SystemExit(f'HTTP math resource probe failed for {name} (exit {result.returncode}): {out}')
+ if '/control.svg' not in requests:raise SystemExit(f'Expected control image request /control.svg, got: {requests!r}')
+ if any('forbidden-math-glyph' in path for path in requests):raise SystemExit(f'Forbidden mathematical image request observed: {requests!r}')
  print('PASS HTTP control loaded; zero mathematical image requests:',out)
  (out/'requests.json').write_text(json.dumps(requests))
  (out/'report.json').write_text(json.dumps({'ordinaryImageLoaded':True,'ordinaryImageRequests':requests.count('/control.svg'),'mathematicalImageRequests':sum('forbidden-math-glyph' in path for path in requests),'mathCases':json.loads((out/'math-result.json').read_text()),'transport':'HTTP on 127.0.0.1 only'},indent=2)+'\n')

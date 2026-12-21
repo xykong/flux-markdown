@@ -23,25 +23,28 @@
 
 2. **点击本地相对链接**（如指向同目录 `linked.md` 的链接）：
    - ✅ 不会静默无反应，也不会弹出阻断式旧弹窗
-   - ✅ 显示内联提示 / Toast，说明 QuickLook 限制并提供 **「在 FluxMarkdown 中打开」** 操作按钮
-   - ✅ 点击 **「在 FluxMarkdown 中打开」** 后，主应用启动并打开目标/当前文档
+   - ✅ 显示内联提示 / Toast，说明 QuickLook 限制并提供 **「在 FluxMarkdown 中打开」** 操作按钮以及问题反馈入口
+   - ✅ 点击 **「在 FluxMarkdown 中打开」** 后，主应用启动并打开当前源文档（`currentURL`），用户可在主应用中继续点击该本地链接跳转
 
 3. **单独验证外部网页链接**：
-   - 使用包含 `https://` 链接的 Markdown 文件（如 `Tests/fixtures/feature-validation.md`）在 QuickLook 中点击外部链接
-   - ✅ 外部链接按外部链接路径独立处理，若系统拦截则给出可复制链接的恢复提示
+   - 使用包含真实 `https://` 链接的夹具 `Tests/fixtures/selection-copy.md` 在 QuickLook 中点击外部链接：
+     ```bash
+     qlmanage -p Tests/fixtures/selection-copy.md
+     ```
+   - ✅ 外部链接先尝试交由系统打开；若系统拦截或打开失败，则显示内联恢复提示（提供 **「在 FluxMarkdown 中打开」** 以在主应用中打开当前源文档，以及上下文问题反馈入口），不混同于静默失败
 
 ---
 
 ### 测试 2: 主应用模式
 
-1. **用主应用打开测试夹具**
+1. **用主应用打开本测试指南自身**（本文档包含同目录本地链接、宽表格文档链接与外部链接）：
    ```bash
-   open -a "FluxMarkdown" Tests/fixtures/reading-workflow/origin.md
+   open -a "FluxMarkdown" Tests/TEST_LINK_ALERT.md
    ```
 
 2. **分别验证以下链接**：
-   - 同目录本地链接：[linked.md](fixtures/reading-workflow/linked.md) — 应在主应用中直接打开并支持返回/前进历史
-   - 同目录宽表格文档：[wide.md](fixtures/reading-workflow/wide.md) — 应在主应用中直接打开
+   - 本地阅读流链接：[linked.md](fixtures/reading-workflow/linked.md) — 应在主应用中直接打开并支持返回/前进历史
+   - 本地图片测试文档：[images-test.md](fixtures/images-test.md) — 应在主应用中直接打开
    - 外部链接：[FluxMarkdown 仓库](https://github.com/xykong/flux-markdown) — 应在默认浏览器中打开
 
 3. **期望行为**：

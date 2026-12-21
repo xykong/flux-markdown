@@ -6,26 +6,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/release-repo-guard.sh
 source "$SCRIPT_DIR/release-repo-guard.sh"
 
-NEW_FULL_VERSION=$(tr -d '[:space:]' < .version)
-if ! [[ "$NEW_FULL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "❌ Invalid version in .version: '$NEW_FULL_VERSION'" >&2
-    exit 1
-fi
-
-TAG="v$NEW_FULL_VERSION"
-DMG_PATH="build/artifacts/FluxMarkdown.dmg"
-MACPORTS_TARBALL="build/artifacts/FluxMarkdown-${NEW_FULL_VERSION}-macports-source.tar.gz"
-RELEASE_NOTES_FILE="release_notes_tmp.md"
 mkdir -p build/artifacts
-VERSIONED_STATE_FILE="build/artifacts/publication-status-v${NEW_FULL_VERSION}.txt"
 STATE_FILE="build/artifacts/publication-status.txt"
+VERSIONED_STATE_FILE=""
 STAGE=preflight
 VERIFY_DIR=""
 TMP_BASELINE=""
 COMPLETED=0
+NEW_FULL_VERSION="unknown"
 
 record() {
-    printf '%s\n' "$1" > "$VERSIONED_STATE_FILE"
+    if [ -n "$VERSIONED_STATE_FILE" ]; then
+        printf '%s\n' "$1" > "$VERSIONED_STATE_FILE"
+    fi
     printf '%s\n' "$1" > "$STATE_FILE"
 }
 
@@ -50,7 +43,24 @@ on_exit() {
 }
 trap on_exit EXIT
 
-# Immediately invalidate any stale prior success before preflight begins.
+# Immediately invalidate any stale prior success BEFORE reading/validating .version (P3-13).
+record "in-progress: $STAGE"
+
+if [ ! -f .version ]; then
+    echo "❌ Missing .version file" >&2
+    exit 1
+fi
+NEW_FULL_VERSION=$(tr -d '[:space:]' < .version)
+if ! [[ "$NEW_FULL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "❌ Invalid version in .version: '$NEW_FULL_VERSION'" >&2
+    exit 1
+fi
+
+TAG="v$NEW_FULL_VERSION"
+DMG_PATH="build/artifacts/FluxMarkdown.dmg"
+MACPORTS_TARBALL="build/artifacts/FluxMarkdown-${NEW_FULL_VERSION}-macports-source.tar.gz"
+RELEASE_NOTES_FILE="release_notes_tmp.md"
+VERSIONED_STATE_FILE="build/artifacts/publication-status-v${NEW_FULL_VERSION}.txt"
 record "in-progress: $STAGE (v$NEW_FULL_VERSION)"
 
 resolve_canonical_release_repo
@@ -77,9 +87,10 @@ if [ -n "$UNSTAGED_NON_APPCAST" ]; then
     exit 1
 fi
 
-# Verify appcast.xml baseline against HEAD before generating (rejects unrelated edits to older entries).
+# Verify appcast.xml baseline against the verified release tag (NOT mutable HEAD) so committed edits
+# to unrelated historical items after the tag are rejected (P2-06).
 TMP_BASELINE=$(mktemp)
-git show HEAD:appcast.xml > "$TMP_BASELINE"
+git show "refs/tags/${TAG}:appcast.xml" > "$TMP_BASELINE"
 python3 "$SCRIPT_DIR/write-appcast-item.py" --verify-baseline "$TMP_BASELINE" appcast.xml "$NEW_FULL_VERSION"
 
 python3 "$SCRIPT_DIR/release-manifest.py" verify
@@ -133,7 +144,7 @@ verify_github_repo_access
 # Fail before making a release public if signing key/packaged key/tag changelog or appcast conflicts occur.
 APPCAST_REQUIRE_PACKAGED_KEY=1 APPCAST_REQUIRE_TAG_CHANGELOG=1 \
     ./scripts/generate-appcast.sh --from-tag --require-packaged-key "$DMG_PATH"
-python3 "$SCRIPT_DIR/write-appcast-item.py" --verify-baseline "$TMP_BASELINE" appcast.xml "$NEW_FULL_VERSION"
+python3 "$SCRIPT_DIR/write-appcast-item.py" --verify-baseline "$TMP_BASELINE" --require-target appcast.xml "$NEW_FULL_VERSION"
 
 STAGE=github
 ASSETS=("$DMG_PATH" "$MACPORTS_TARBALL")
@@ -290,7 +301,7 @@ fi
 record "github complete; sparkle and homebrew pending (v$NEW_FULL_VERSION)"
 
 STAGE=sparkle
-python3 "$SCRIPT_DIR/write-appcast-item.py" --verify-baseline "$TMP_BASELINE" appcast.xml "$NEW_FULL_VERSION"
+python3 "$SCRIPT_DIR/write-appcast-item.py" --verify-baseline "$TMP_BASELINE" --require-target appcast.xml "$NEW_FULL_VERSION"
 # Commit only appcast.xml whether modified in worktree or already staged.
 if ! git diff --quiet -- appcast.xml || ! git diff --cached --quiet -- appcast.xml; then
     git add -- appcast.xml

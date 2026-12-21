@@ -77,6 +77,25 @@ class EvidenceTests(unittest.TestCase):
     def test_ndjson_corruption_and_file_limit(self):
         x=self.summarize('not-json\n'+json.dumps(event('prepared'))+'\n'+json.dumps(event('rendered'))+'\n')
         self.assertEqual(x['finder']['status'],'rendered');self.assertEqual(x['capture']['invalidRecords'],1)
+        # P2-14: Truncated JSON tail after a full rendered attempt retains DOM stage ('rendered')
+        # while refusing visual correlation / mismatch!
+        trunc=self.summarize(json.dumps(event('rendered',context='quicklook'))+'\n{"subsystem":"com.markdownquicklook.app",',observed='blank',stream='stopped')
+        self.assertEqual(trunc['finder']['status'],'rendered')
+        self.assertEqual(trunc['capture']['invalidRecords'],1)
+        self.assertFalse(trunc['visibleOutcomeMismatch'])
+        self.assertEqual(trunc['visibleOutcomeCorrelation'],'uncorrelated-incomplete-capture')
+        # P2-14: Known leading macOS `log stream` filter header is ignored cleanly and does NOT break valid correlation.
+        with_hdr=self.summarize('Filtering the log data using "subsystem == \\"com.markdownquicklook.app\\""\n'+json.dumps(event('rendered',context='quicklook'))+'\n',observed='blank',stream='stopped')
+        self.assertEqual(with_hdr['capture']['ignoredHeaderLines'],1)
+        self.assertEqual(with_hdr['capture']['invalidRecords'],0)
+        self.assertTrue(with_hdr['visibleOutcomeMismatch'])
+        self.assertEqual(with_hdr['visibleOutcomeCorrelation'],'correlated-mismatch')
+        # P2-14: Unobserved outcomes ('not-checked', 'not-reported') must NEVER be labeled 'correlated'!
+        for unobs in ('not-checked','not-reported'):
+            u=self.summarize([event('rendered',context='quicklook')],observed=unobs,stream='stopped')
+            self.assertEqual(u['finder']['status'],'rendered')
+            self.assertFalse(u['visibleOutcomeMismatch'])
+            self.assertEqual(u['visibleOutcomeCorrelation'],'uncorrelated-unobserved')
         # Single NDJSON object must be retained as 1 record (not discarded as non-array).
         single=self.summarize(json.dumps(event('rendererFailed',error='NSCocoaErrorDomain',code='513'))+'\n')
         self.assertEqual(single['finder']['lastStage'],'rendererFailed')

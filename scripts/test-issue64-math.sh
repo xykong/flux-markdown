@@ -14,7 +14,8 @@ root=Path.cwd(); out=Path(sys.argv[1]); fixture=root/'Tests/fixtures/issues/64'
 manifest=json.loads((root/'docs/research/issue64/manifest.json').read_text())
 for entry in manifest['files']:
     data=(fixture/entry['path']).read_bytes()
-    assert len(data)==entry['bytes'] and hashlib.sha256(data).hexdigest()==entry['sha256'],entry['path']
+    if len(data)!=entry['bytes'] or hashlib.sha256(data).hexdigest()!=entry['sha256']:
+        raise SystemExit(f"Fixture checksum/size mismatch: {entry['path']}")
 original=(fixture/'markdown-preview-test.md').read_text()
 cases=json.loads((root/'docs/research/issue64/math-cases.json').read_text())
 section=original[original.index('## 10 ·'):original.index('<a id="diagrams">')]
@@ -36,10 +37,15 @@ removed=next(i for i,line in enumerate(lines) if 'COMPAT_APIS_REMOVED_AT_DOCUMEN
 ready=next(i for i,line in enumerate(lines) if 'COMPAT_BOOTSTRAP_READY_BEFORE_FIRST_MATH' in line)
 engine=[i for i,line in enumerate(lines) if line.startswith('RESOURCE_REQUEST math-engine-')]
 glyph=[i for i,line in enumerate(lines) if line.startswith('RESOURCE_REQUEST double-struck-')]
-assert engine and glyph and removed<ready<min(engine) and ready<min(glyph),'Compatibility/import ordering not proven'
+if not (engine and glyph and removed<ready<min(engine) and ready<min(glyph)):
+    raise SystemExit('Compatibility/import ordering not proven')
 PYCOMPAT
 "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$PROJECT_ROOT/web-renderer/dist" "$PROJECT_ROOT/scripts/issue64/math-resource-boundary.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/math-resource-boundary.json" 2> "$ISSUE64_RUN/math-resource-boundary.log"
-if rg -q 'FORBIDDEN_MATH_RESOURCE_REQUEST' "$ISSUE64_RUN/math-resource-boundary.log"; then
+if [ ! -r "$ISSUE64_RUN/math-resource-boundary.log" ]; then
+    printf 'Missing math-resource-boundary.log\n' >&2
+    exit 1
+fi
+if grep -Fq 'FORBIDDEN_MATH_RESOURCE_REQUEST' "$ISSUE64_RUN/math-resource-boundary.log"; then
     printf 'Unsupported mathematical image initiated a resource request\n' >&2
     exit 1
 fi
@@ -62,14 +68,15 @@ modules=json.loads((out/'asset-closure.json').read_text())['modules']
 missing=next(name for name in modules if Path(name).name.startswith('double-struck-'))
 (fault/missing).unlink()
 result=subprocess.run([sys.executable,'scripts/issue64/asset-closure.py',str(fault)],capture_output=True,text=True)
-assert result.returncode and 'Missing or escaping bundled resource' in result.stderr,'Missing glyph escaped static verification'
+if not (result.returncode and 'Missing or escaping bundled resource' in result.stderr):
+    raise SystemExit('Missing glyph escaped static verification')
 (out/'asset-fault-static.log').write_text(result.stderr)
 PY
 if "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$ISSUE64_RUN/missing-glyph-bundle" "$PROJECT_ROOT/scripts/issue64/asset-closure.js" "$ISSUE64_RUN/asset-closure.json" 30 > "$ISSUE64_RUN/asset-fault-runtime.json" 2> "$ISSUE64_RUN/asset-fault-runtime.log"; then
     printf 'Missing glyph escaped native module verification\n' >&2
     exit 1
 fi
-if ! rg -qi 'Importing a module script failed|Failed to fetch dynamically imported module|error loading dynamically imported module' "$ISSUE64_RUN/asset-fault-runtime.log"; then
+if [ ! -r "$ISSUE64_RUN/asset-fault-runtime.log" ] || ! grep -Eqi 'Importing a module script failed|Failed to fetch dynamically imported module|error loading dynamically imported module' "$ISSUE64_RUN/asset-fault-runtime.log"; then
     printf 'Native glyph fault failed for an unexpected reason\n' >&2
     exit 1
 fi
@@ -80,7 +87,8 @@ python3 - "$ISSUE64_RUN" <<'PY'
 from pathlib import Path
 import json,sys
 out=Path(sys.argv[1]);result=json.loads((out/'production.json').read_text());html=result.pop('html');(out/'export.html').write_text(html)
-assert '<head>' in html
+if '<head>' not in html:
+    raise SystemExit('Exported HTML missing <head>')
 csp='<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; font-src \'none\'">'
 (out/'offline.html').write_text(html.replace('<head>','<head>'+csp,1))
 (out/'production-summary.json').write_text(json.dumps(result,indent=2)+'\n')
@@ -89,7 +97,9 @@ PY
 python3 - "$ISSUE64_RUN" <<'PY'
 from pathlib import Path
 import json,sys,subprocess,hashlib
-out=Path(sys.argv[1]);assert 'CSP ' not in (out/'offline.log').read_text(),'Offline export requested blocked resources'
+out=Path(sys.argv[1])
+if 'CSP ' in (out/'offline.log').read_text():
+    raise SystemExit('Offline export requested blocked resources')
 report={'sourceCommit':subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),'platform':subprocess.check_output(['sw_vers','-productVersion'],text=True).strip(),'architecture':subprocess.check_output(['uname','-m'],text=True).strip(),'bundleIndexSha256':hashlib.sha256(Path('web-renderer/dist/index.html').read_bytes()).hexdigest(),'production':json.loads((out/'production-summary.json').read_text()),'offline':json.loads((out/'offline.json').read_text()),'notCovered':['actual selected App/QuickLook/Finder UI','VoiceOver speech','PDF visual inspection','memory acceptance','independent reviewer sign-off']}
 report['assetClosure']={'static':json.loads((out/'asset-closure.json').read_text()),'native':json.loads((out/'asset-runtime.json').read_text()),'missingGlyphDetected':{'static':True,'native':True}}
 report['resourceFailure']=json.loads((out/'resource-failure.json').read_text())
@@ -125,6 +135,7 @@ if status=='failed' and any(reason in (out/'native-suite.log').read_text() for r
     'Environment: foreground test interaction is disabled by window policy',
     'Environment: required test display is unavailable or too small',
     'Environment: test window could not acquire focus',
+    'Foreground WebKit document did not receive focus',
     'window did not become key/active',
 ]):status='blocked-environment'
 report['nativeInteractiveSuite']=status

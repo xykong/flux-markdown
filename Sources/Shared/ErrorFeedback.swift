@@ -184,12 +184,16 @@ enum ErrorFeedback {
     static func text(_ key: String) -> String { NSLocalizedString(key, comment: "Error guidance and contextual feedback") }
     static var disclosure: String { text("Opens GitHub with this error and system information. You confirm publication there.") + " " + text("FluxMarkdown can check this public Issue for replies while running. Manage reminders in My Feedback.") }
 
+    /// Test-injectable preference provider so error-capture tests never touch live user preferences (P2-03).
+    static var preferenceProvider: () -> AppearancePreference = { .shared }
+
     @discardableResult static func capture(_ kind: FailureKind, error: Error? = nil,
                                           phase: IncidentPhase = .failed, scope: UUID? = nil, reason: IncidentReason? = nil, targetVersion: String? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil) -> ErrorIncident {
         let source: IncidentSource = Bundle.main.bundleIdentifier == "com.xykong.Markdown.QuickLook" ? .quicklook : .app
         var environment = DiagnosticEnvironment.current()
         if let targetVersion { environment["targetVersion"] = targetVersion }
-        let allSettings = DiagnosticSettings.sanitize(AppearancePreference.shared.diagnosticSettings)
+        let preferences = preferenceProvider()
+        let allSettings = DiagnosticSettings.sanitize(preferences.diagnosticSettings)
         let settings = [.attribution, .update, .browser, .link, .fileRead, .fileTooLarge].contains(kind)
             ? allSettings.filter { $0.key == "uiLanguage" } : allSettings
         var incident = ErrorIncident(kind: kind, source: source, phase: phase, scope: scope, error: error,
@@ -201,7 +205,7 @@ enum ErrorFeedback {
         incident.renderingBlocker = renderingBlocker
         incident.historyUnavailable = store.unavailable
         let contextKeys = Set(incident.settings.keys)
-        incident.settingChanges = AppearancePreference.shared.history?.snapshot().events.filter { contextKeys.contains($0.key) }.suffix(5).compactMap {
+        incident.settingChanges = preferences.history?.snapshot().events.filter { contextKeys.contains($0.key) }.suffix(5).compactMap {
             let change = IncidentSettingChange(key: $0.key, before: $0.oldValue, after: $0.newValue, date: $0.date)
             return change.isValid ? change : nil
         } ?? []

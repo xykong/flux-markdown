@@ -20,7 +20,7 @@ function canonical(p){return typeof p==='string' && p.charAt(0)==='/' ? ObjC.unw
 function choice(x,values,fallback){return values.indexOf(x)>=0?x:fallback;}
 function run(args){
     var configRead=readLimited(args[1]), cfg=JSON.parse(configRead.text);
-    var input=readLimited(args[0]), records=[], invalid=0;
+    var input=readLimited(args[0]), records=[], invalid=0, ignoredHeaderLines=0;
     var trimmed=input.text.trim();
     if (trimmed.length>0) {
         try {
@@ -30,8 +30,16 @@ function run(args){
             else invalid++;
         }
         catch(e){
+            var seenRecordOrInvalid=false;
             input.text.split('\n').forEach(function(line){
-                if(!line.trim())return;
+                var t=line.trim();
+                if(!t)return;
+                // macOS `log stream --style ndjson` prints a leading filter banner line before NDJSON events.
+                if(!seenRecordOrInvalid && /^Filtering the log data using\b/.test(t)){
+                    ignoredHeaderLines++;
+                    return;
+                }
+                seenRecordOrInvalid=true;
                 try{
                     var obj=JSON.parse(line);
                     if (obj && typeof obj==='object' && !Array.isArray(obj)) records.push(obj);
@@ -43,7 +51,7 @@ function run(args){
     var uuid=/^[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/;
     if(!uuid.test(cfg.selfToken)||!uuid.test(cfg.finderToken)||cfg.selfToken===cfg.finderToken||!canonical(cfg.expectedExecutable))throw Error('Invalid session identity');
     function empty(){return {status:'unconfirmed',lastStage:null,identityMismatches:0,actualHost:'not-verified',attempts:[],events:[]};}
-    var out={schema:1,selfTest:empty(),finder:empty(),observed:choice(cfg.observed,['rendered','plain-text','blank','error','not-checked'],'not-reported'),capture:{stream:choice(cfg.stream,['completed','stopped','unavailable','exited-early','output-limit'],'unknown'),logRead:input.state,invalidRecords:invalid,eventLimitReached:records.length>1000,selfTestCommand:choice(cfg.selfTest,['rendered','unconfirmed','failed','timed-out','skipped'],'unknown')},visibleOutcomeMismatch:false,visibleOutcomeCorrelation:'uncorrelated-no-rendered-full-attempt',absenceIsNotProof:true,systemCandidateRecords:0};
+    var out={schema:1,selfTest:empty(),finder:empty(),observed:choice(cfg.observed,['rendered','plain-text','blank','error','not-checked'],'not-reported'),capture:{stream:choice(cfg.stream,['completed','stopped','unavailable','exited-early','output-limit'],'unknown'),logRead:input.state,invalidRecords:invalid,ignoredHeaderLines:ignoredHeaderLines,eventLimitReached:records.length>1000,selfTestCommand:choice(cfg.selfTest,['rendered','unconfirmed','failed','timed-out','skipped'],'unknown')},visibleOutcomeMismatch:false,visibleOutcomeCorrelation:'uncorrelated-no-rendered-full-attempt',absenceIsNotProof:true,systemCandidateRecords:0};
     var stages=['prepared','fileRead','fileReadFailed','handshake','handshakeTimeout','renderStarted','rendered','rendererFailed','renderUnverified','sourceMode'];
     var re=/^FluxQuickLookStage schema=2 token=([A-F0-9-]{36}) version=([A-Za-z0-9._-]{1,64}) build=([A-Za-z0-9._-]{1,32}) attempt=([A-F0-9-]{36}) context=(compact|quicklook|unknown) stage=([A-Za-z]+) error=(none|NSCocoaErrorDomain|NSPOSIXErrorDomain|NSURLErrorDomain|WKErrorDomain|other) code=(-?\d{1,10})$/;
     records.slice(0,1000).forEach(function(e){
@@ -63,15 +71,22 @@ function run(args){
         else out.capture.eventLimitReached=true;
     });
     [out.selfTest,out.finder].forEach(function(t){if(t.attempts.length>1)t.status='multiple-attempts';});
-    var captureComplete=!out.capture.eventLimitReached&&input.state==='read'&&(out.capture.stream==='completed'||out.capture.stream==='stopped');
-    if(!captureComplete){
+    var streamComplete=!out.capture.eventLimitReached&&input.state==='read'&&(out.capture.stream==='completed'||out.capture.stream==='stopped');
+    if(!streamComplete){
         [out.selfTest,out.finder].forEach(function(t){if(t.status==='rendered')t.status='unconfirmed-incomplete-capture';});
     }
+    // Preserve parsed DOM stages above, while separately requiring zero corrupt/truncated records and
+    // an actual visual observation (rendered/plain-text/blank/error) before correlating outcome (P2-14).
+    var correlationCaptureComplete=streamComplete && out.capture.invalidRecords===0;
+    var visualObservationPresent=['rendered','plain-text','blank','error'].indexOf(out.observed)>=0;
     var negativeObserved=['plain-text','blank','error'].indexOf(out.observed)>=0;
     var fullAttempts=out.finder.attempts.filter(function(a){return a.context==='quicklook';});
     var compactAttempts=out.finder.attempts.filter(function(a){return a.context==='compact';});
-    if(!captureComplete){
+    if(!correlationCaptureComplete){
         out.visibleOutcomeCorrelation='uncorrelated-incomplete-capture';
+        out.visibleOutcomeMismatch=false;
+    }else if(!visualObservationPresent){
+        out.visibleOutcomeCorrelation='uncorrelated-unobserved';
         out.visibleOutcomeMismatch=false;
     }else if(out.finder.identityMismatches>0){
         out.visibleOutcomeCorrelation='uncorrelated-identity-mismatch';

@@ -39,10 +39,19 @@ final class SharedPreferenceStoreTests: XCTestCase {
     }
 
     func testBoolRoundTrip() {
+        // P3-08: Verify explicit false is actually persisted (distinguishable from missing key),
+        // and verify overwriting true -> false persists on disk via a fresh reader.
+        store.set(true, forKey: "enableMermaid")
+        XCTAssertTrue(store.synchronize())
+        let afterTrue = SharedPreferenceStore(fileURL: tempFile)
+        XCTAssertEqual(afterTrue.object(forKey: "enableMermaid") as? Bool, true)
+
         store.set(false, forKey: "enableMermaid")
-        store.synchronize()
+        XCTAssertTrue(store.synchronize())
 
         let reloaded = SharedPreferenceStore(fileURL: tempFile)
+        XCTAssertNotNil(reloaded.object(forKey: "enableMermaid"), "Explicit false must exist on disk, not appear missing")
+        XCTAssertEqual(reloaded.object(forKey: "enableMermaid") as? Bool, false)
         XCTAssertEqual(reloaded.bool(forKey: "enableMermaid"), false)
     }
 
@@ -56,18 +65,27 @@ final class SharedPreferenceStoreTests: XCTestCase {
     }
 
     func testRemoveObject() {
+        // P3-08: First persist non-nil value to disk and confirm via fresh reader before removing!
         store.set("value", forKey: "key")
+        XCTAssertTrue(store.synchronize())
+        XCTAssertEqual(SharedPreferenceStore(fileURL: tempFile).string(forKey: "key"), "value")
+
         store.removeObject(forKey: "key")
-        store.synchronize()
+        XCTAssertTrue(store.synchronize())
 
         let reloaded = SharedPreferenceStore(fileURL: tempFile)
+        XCTAssertNil(reloaded.object(forKey: "key"))
         XCTAssertNil(reloaded.string(forKey: "key"))
     }
 
     func testSetNilRemovesKey() {
+        // P3-08: First persist non-nil value to disk and confirm via fresh reader before setting nil!
         store.set("value", forKey: "key")
+        XCTAssertTrue(store.synchronize())
+        XCTAssertEqual(SharedPreferenceStore(fileURL: tempFile).string(forKey: "key"), "value")
+
         store.setNil(forKey: "key")
-        store.synchronize()
+        XCTAssertTrue(store.synchronize())
 
         let reloaded = SharedPreferenceStore(fileURL: tempFile)
         XCTAssertNil(reloaded.object(forKey: "key"))

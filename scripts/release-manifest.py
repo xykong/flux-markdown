@@ -80,11 +80,30 @@ def build_manifest(version: str) -> dict:
     tag_changelog_bytes = git_bytes('show', f'refs/tags/{tag}:CHANGELOG.md')
     tag_changelog_sha256 = hashlib.sha256(tag_changelog_bytes).hexdigest()
 
+    tarball_path = f'build/artifacts/FluxMarkdown-{version}-macports-source.tar.gz'
     paths = [
         'build/artifacts/FluxMarkdown.dmg',
-        f'build/artifacts/FluxMarkdown-{version}-macports-source.tar.gz',
+        tarball_path,
         'release_notes_tmp.md',
     ]
+    tarball_bytes = Path(tarball_path).read_bytes()
+    tarball_sha256 = hashlib.sha256(tarball_bytes).hexdigest()
+    tarball_size = len(tarball_bytes)
+
+    # Verify macports/Portfile matches the prepared tarball version, size, and SHA-256 (P2-11).
+    portfile = Path('macports/Portfile')
+    if portfile.is_file():
+        pf_text = portfile.read_text(encoding='utf-8')
+        m_ver = re.search(r'^\s*github\.setup\s+xykong\s+flux-markdown\s+(\S+)\s+v\b', pf_text, re.M)
+        m_sha = re.search(r'\bsha256\s+([0-9a-f]{64})\b', pf_text)
+        m_size = re.search(r'\bsize\s+(\d+)\b', pf_text)
+        if not m_ver or m_ver.group(1) != version:
+            sys.exit(f'macports/Portfile version mismatch: expected {version}, found {m_ver.group(1) if m_ver else None!r}')
+        if not m_sha or m_sha.group(1) != tarball_sha256:
+            sys.exit(f'macports/Portfile sha256 mismatch: expected {tarball_sha256}, found {m_sha.group(1) if m_sha else None!r}')
+        if not m_size or int(m_size.group(1)) != tarball_size:
+            sys.exit(f'macports/Portfile size mismatch: expected {tarball_size}, found {m_size.group(1) if m_size else None!r}')
+
     manifest = {
         'version': version,
         'tag': tag,

@@ -29,13 +29,41 @@ jobs:
             }
 
             const targetLabel = 'pending-release';
-            const prBody = pr.body || '';
+            const prBody = (pr.body || '').replace(/\r\n?/g, '\n');
             const prNumber = pr.number;
 
-            // Strip fenced code blocks, HTML comments, inline code spans, and blockquotes so
-            // documentation examples or quoted text cannot trigger false issue labeling.
-            const strippedBody = prBody
-              .replace(/(^|\n)[ ]{0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ ]{0,3}\2[ \t]*(?=\n|$)|$)/g, '\n')
+            // Strip fenced code blocks line-by-line (supporting CRLF normalized above and CommonMark
+            // closing fences of >= opening length), then HTML comments, inline code spans, and blockquotes (P3-16).
+            const stripFences = (text) => {
+              const out = [];
+              let inFence = false;
+              let fenceChar = '';
+              let fenceLen = 0;
+              for (const line of text.split('\n')) {
+                if (!inFence) {
+                  const open = line.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
+                  if (open && (open[1][0] === '~' || !open[2].includes('`'))) {
+                    inFence = true;
+                    fenceChar = open[1][0];
+                    fenceLen = open[1].length;
+                    out.push('');
+                    continue;
+                  }
+                  out.push(line);
+                } else {
+                  const closeRe = new RegExp(`^[ ]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
+                  if (closeRe.test(line)) {
+                    inFence = false;
+                    fenceChar = '';
+                    fenceLen = 0;
+                  }
+                  out.push('');
+                }
+              }
+              return out.join('\n');
+            };
+
+            const strippedBody = stripFences(prBody)
               .replace(/<!--[\s\S]*?-->/g, ' ')
               .replace(/`+[^`\n]*`+/g, ' ')
               .replace(/^[ ]{0,3}>.*$/gm, '');

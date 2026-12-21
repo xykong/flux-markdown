@@ -8,16 +8,35 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 SOURCE_APP="${1:-}"
 WORK_DIR=""
+HTTP_PID=""
 SUCCESS=0
 
+SIGNAL_EXIT=0
 cleanup() {
     local code=$?
-    if [ "$SUCCESS" -ne 1 ] && [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
-        rm -rf "$WORK_DIR"
+    trap '' HUP INT TERM
+    if [ "$SIGNAL_EXIT" -ne 0 ]; then
+        code="$SIGNAL_EXIT"
+    fi
+    if [ "$SUCCESS" -ne 1 ]; then
+        if [ -n "$HTTP_PID" ]; then
+            kill "$HTTP_PID" >/dev/null 2>&1 || true
+            wait "$HTTP_PID" 2>/dev/null || true
+        fi
+        if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+            rm -rf "$WORK_DIR"
+        fi
     fi
     exit "$code"
 }
+on_signal() {
+    SIGNAL_EXIT=$((128 + $1))
+    exit "$SIGNAL_EXIT"
+}
 trap cleanup EXIT
+trap 'on_signal 1' HUP
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
 
 if [ -z "$SOURCE_APP" ]; then
     if [ -d "/Applications/FluxMarkdown.app" ]; then
@@ -110,20 +129,70 @@ SIG_BIN="$WORK_DIR/update.sig"
 UPDATE_SIG=$(python3 -c 'import base64, pathlib, sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii"))' "$SIG_BIN")
 python3 "$SCRIPT_DIR/verify-ed25519.py" "$UPDATE_ZIP" "$UPDATE_SIG" "$EPHEMERAL_PUBKEY"
 
-# Write disposable local appcast.xml with RFC-compliant file:// URIs, proper XML serialization,
-# locale-independent English RFC-2822 pubDate, and post-write XML parse verification.
-APPCAST_PATH="$WORK_DIR/appcast.xml"
+# Start a loopback-only (127.0.0.1) ephemeral HTTP server because Sparkle 2.9.3's SUAppcastItem
+# rejects file:/// enclosure URLs and requires HTTP or HTTPS (P2-07).
+SERVE_DIR="$WORK_DIR/www"
+FEED_SUBDIR="${FLUX_LOCAL_UPDATE_SUBDIR:-}"
+ZIP_BASENAME="FluxMarkdown-update.zip"
+if [ -n "$FEED_SUBDIR" ]; then
+    mkdir -p "$SERVE_DIR/$FEED_SUBDIR"
+    ZIP_REL_PATH="$FEED_SUBDIR/$ZIP_BASENAME"
+else
+    mkdir -p "$SERVE_DIR"
+    ZIP_REL_PATH="$ZIP_BASENAME"
+fi
+ln -sf "$UPDATE_ZIP" "$SERVE_DIR/$ZIP_REL_PATH"
+APPCAST_PATH="$SERVE_DIR/appcast.xml"
+SERVER_INFO="$WORK_DIR/server.json"
+SERVER_PID_FILE="$WORK_DIR/server.pid"
+
+python3 -c '
+import functools, http.server, json, os, pathlib, socketserver, sys
+serve_dir, info_path, pid_path = sys.argv[1:4]
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=serve_dir)
+class QuietServer(socketserver.TCPServer):
+    allow_reuse_address = True
+with QuietServer(("127.0.0.1", 0), handler) as httpd:
+    port = httpd.server_address[1]
+    pathlib.Path(pid_path).write_text(str(os.getpid()), encoding="utf-8")
+    pathlib.Path(info_path).write_text(json.dumps({"host": "127.0.0.1", "port": port}), encoding="utf-8")
+    httpd.serve_forever()
+' "$SERVE_DIR" "$SERVER_INFO" "$SERVER_PID_FILE" >/dev/null 2>&1 &
+HTTP_PID=$!
+
+PORT=""
+for _ in $(seq 1 50); do
+    if [ -s "$SERVER_INFO" ]; then
+        PORT=$(python3 -c 'import json, pathlib, sys; print(json.loads(pathlib.Path(sys.argv[1]).read_text())["port"])' "$SERVER_INFO")
+        break
+    fi
+    sleep 0.05
+done
+if [ -z "$PORT" ]; then
+    echo "❌ Failed to start loopback HTTP server for local Sparkle feed." >&2
+    exit 1
+fi
+
 PUB_DATE=$(LC_ALL=C date -u +"%a, %d %b %Y %H:%M:%S +0000")
-APPCAST_FEED_URI=$(python3 - "$APPCAST_PATH" "$UPDATE_ZIP" "$ORIG_VERSION" "$ORIG_BUILD" "$PUB_DATE" "$UPDATE_SIG" "$UPDATE_SIZE" <<'PY'
+APPCAST_FEED_URI=$(python3 - "$APPCAST_PATH" "$PORT" "$ZIP_REL_PATH" "$ORIG_VERSION" "$ORIG_BUILD" "$OLD_BUILD" "$PUB_DATE" "$UPDATE_SIG" "$UPDATE_SIZE" "$EPHEMERAL_PUBKEY" "$SCRIPT_DIR/verify-ed25519.py" "$WORK_DIR/fetched-update.zip" <<'PY'
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 import sys
+import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
 
 appcast_path = Path(sys.argv[1]).resolve()
-update_zip_path = Path(sys.argv[2]).resolve()
-orig_version, orig_build, pub_date, update_sig, update_size = sys.argv[3:8]
+port = int(sys.argv[2])
+zip_rel_path = sys.argv[3]
+orig_version, orig_build, old_build, pub_date, update_sig, update_size, pubkey, verify_script, fetched_zip = sys.argv[4:13]
+
+base_url = f"http://127.0.0.1:{port}"
+encoded_rel = "/".join(urllib.parse.quote(seg, safe="") for seg in zip_rel_path.split("/") if seg)
+enclosure_url = f"{base_url}/{encoded_rel}"
+feed_url = f"{base_url}/appcast.xml"
 
 SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 ET.register_namespace("sparkle", SPARKLE_NS)
@@ -141,7 +210,7 @@ ET.SubElement(
     item,
     "enclosure",
     {
-        "url": update_zip_path.as_uri(),
+        "url": enclosure_url,
         f"{{{SPARKLE_NS}}}edSignature": update_sig,
         "length": update_size,
         "type": "application/octet-stream",
@@ -152,16 +221,107 @@ ET.SubElement(item, "description").text = "<h2>Isolated Local Update Fixture</h2
 xml_bytes = ET.tostring(rss, encoding="utf-8", xml_declaration=True)
 appcast_path.write_bytes(xml_bytes)
 
-# Validate round-trip XML parse and enclosure URL before succeeding.
-parsed = ET.fromstring(appcast_path.read_bytes())
-enc = parsed.find("./channel/item/enclosure")
-if enc is None or enc.get("url") != update_zip_path.as_uri():
-    sys.exit("❌ Generated local appcast.xml failed XML validation")
-print(appcast_path.as_uri())
+# Validate round-trip HTTP fetch, Sparkle SUAppcastItem invariants (HTTP/HTTPS scheme, version ordering,
+# single enclosure, matching length), and Ed25519 signature over the HTTP-downloaded archive (P2-07).
+with urllib.request.urlopen(feed_url, timeout=5) as resp:
+    fetched_xml = resp.read()
+parsed = ET.fromstring(fetched_xml)
+items = parsed.findall("./channel/item")
+if len(items) != 1:
+    sys.exit("❌ Generated local appcast.xml must contain exactly 1 item")
+parsed_item = items[0]
+enclosures = parsed_item.findall("enclosure")
+if len(enclosures) != 1:
+    sys.exit("❌ Generated local appcast.xml must contain exactly 1 enclosure")
+enc = enclosures[0]
+enc_url = enc.get("url") or ""
+parsed_url = urllib.parse.urlsplit(enc_url)
+if parsed_url.scheme not in ("http", "https") or parsed_url.hostname != "127.0.0.1" or enc_url != enclosure_url:
+    sys.exit(f"❌ Enclosure URL failed Sparkle HTTP/HTTPS loopback validation: {enc_url!r}")
+if int(parsed_item.findtext(f"{{{SPARKLE_NS}}}version") or "0") <= int(old_build):
+    sys.exit("❌ Candidate build does not exceed old app build")
+with urllib.request.urlopen(enc_url, timeout=5) as zresp:
+    downloaded = zresp.read()
+if len(downloaded) != int(update_size):
+    sys.exit("❌ Loopback HTTP server enclosure size mismatch")
+fetched_path = Path(fetched_zip)
+fetched_path.write_bytes(downloaded)
+subprocess.run(
+    [sys.executable, verify_script, str(fetched_path), enc.get(f"{{{SPARKLE_NS}}}edSignature") or "", pubkey],
+    check=True,
+    stdout=subprocess.DEVNULL,
+)
+fetched_path.unlink(missing_ok=True)
+print(feed_url)
 PY
 )
 
-# Configure disposable old app copy with lower version, ephemeral key, and encoded local feed URL, then re-sign ad-hoc.
+# If the source bundle includes Sparkle.framework, run an in-process Objective-C check against
+# Sparkle's own SUAppcastItem / SUStandardVersionComparator so we verify the real framework accepts
+# this HTTP feed and considers the candidate newer than the disposable old app (P2-07).
+SPARKLE_FW="$SOURCE_APP/Contents/Frameworks/Sparkle.framework"
+if [ -d "$SPARKLE_FW" ] && [ -x /usr/bin/clang ]; then
+    SPARKLE_PROBE_SRC="$WORK_DIR/sparkle_probe.m"
+    SPARKLE_PROBE_BIN="$WORK_DIR/sparkle_probe"
+    cat > "$SPARKLE_PROBE_SRC" <<'OBJC'
+#import <Foundation/Foundation.h>
+#import <Sparkle/Sparkle.h>
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        if (argc < 4) return 2;
+        NSString *feedURLStr = [NSString stringWithUTF8String:argv[1]];
+        NSString *oldBuild = [NSString stringWithUTF8String:argv[2]];
+        NSString *expectedVersion = [NSString stringWithUTF8String:argv[3]];
+        NSData *xmlData = [NSData dataWithContentsOfURL:[NSURL URLWithString:feedURLStr]];
+        if (!xmlData) { fprintf(stderr, "Failed to fetch loopback appcast\n"); return 1; }
+        NSXMLDocument *doc = [[NSXMLDocument alloc] initWithData:xmlData options:0 error:nil];
+        NSArray<NSXMLElement *> *items = [doc nodesForXPath:@"/rss/channel/item" error:nil];
+        if (items.count != 1) { fprintf(stderr, "Expected 1 item\n"); return 1; }
+        NSXMLElement *item = items[0];
+        NSXMLElement *enc = [[item elementsForName:@"enclosure"] firstObject];
+        NSString *encURLStr = [[enc attributeForName:@"url"] stringValue];
+        NSString *verStr = [[[item elementsForName:@"sparkle:version"] firstObject] stringValue];
+        NSString *shortVer = [[[item elementsForName:@"sparkle:shortVersionString"] firstObject] stringValue];
+        NSString *edSig = [[enc attributeForName:@"sparkle:edSignature"] stringValue];
+        NSString *length = [[enc attributeForName:@"length"] stringValue];
+        NSDictionary *dict = @{
+            @"title": [[[item elementsForName:@"title"] firstObject] stringValue] ?: @"",
+            @"enclosure": @{
+                @"url": encURLStr ?: @"",
+                @"sparkle:version": verStr ?: @"",
+                @"sparkle:shortVersionString": shortVer ?: @"",
+                @"sparkle:edSignature": edSig ?: @"",
+                @"length": length ?: @"",
+                @"type": @"application/octet-stream",
+            },
+        };
+        NSString *errMsg = nil;
+        SUAppcastItem *parsed = [[SUAppcastItem alloc] initWithDictionary:dict relativeToURL:[NSURL URLWithString:feedURLStr] failureReason:&errMsg];
+        if (!parsed) {
+            fprintf(stderr, "Sparkle SUAppcastItem rejected local feed: %s\n", [errMsg UTF8String]);
+            return 1;
+        }
+        if (![parsed.displayVersionString isEqualToString:expectedVersion]) {
+            fprintf(stderr, "Sparkle displayVersionString mismatch: %s\n", [parsed.displayVersionString UTF8String]);
+            return 1;
+        }
+        NSComparisonResult cmp = [[SUStandardVersionComparator defaultComparator] compareVersion:oldBuild toVersion:parsed.versionString];
+        if (cmp != NSOrderedAscending) {
+            fprintf(stderr, "Sparkle did not consider candidate newer than old build\n");
+            return 1;
+        }
+        return 0;
+    }
+}
+OBJC
+    if /usr/bin/clang -fobjc-arc -framework Foundation -F "$SOURCE_APP/Contents/Frameworks" -framework Sparkle -Wl,-rpath,"$SOURCE_APP/Contents/Frameworks" "$SPARKLE_PROBE_SRC" -o "$SPARKLE_PROBE_BIN" 2>/dev/null; then
+        "$SPARKLE_PROBE_BIN" "$APPCAST_FEED_URI" "$OLD_BUILD" "$ORIG_VERSION"
+        echo "✅ Real Sparkle.framework SUAppcastItem parsed loopback HTTP feed and selected v$ORIG_VERSION"
+    fi
+    rm -f "$SPARKLE_PROBE_SRC" "$SPARKLE_PROBE_BIN"
+fi
+
+# Configure disposable old app copy with lower version, ephemeral key, and loopback HTTP feed URL, then re-sign ad-hoc.
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $OLD_VERSION" "$OLD_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $OLD_BUILD" "$OLD_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $EPHEMERAL_PUBKEY" "$OLD_APP/Contents/Info.plist" 2>/dev/null || \
@@ -171,15 +331,29 @@ PY
 /usr/bin/codesign --force --deep --sign - "$OLD_APP" >/dev/null 2>&1
 /usr/bin/codesign --verify --deep --strict "$OLD_APP"
 
+if [ "${FLUX_LOCAL_UPDATE_STOP_SERVER:-0}" = "1" ]; then
+    kill "$HTTP_PID" >/dev/null 2>&1 || true
+    wait "$HTTP_PID" 2>/dev/null || true
+    HTTP_PID=""
+fi
+
 SUCCESS=1
 echo "✅ Isolated local update fixture prepared (zero mutations to repo or /Applications)."
 echo ""
 echo "   Disposable old app: $OLD_APP (v$OLD_VERSION, build $OLD_BUILD)"
 echo "   Signed update zip:  $UPDATE_ZIP (v$ORIG_VERSION, build $ORIG_BUILD, $UPDATE_SIZE bytes)"
 echo "   Local appcast:      $APPCAST_PATH"
+echo "   Loopback feed URL:  $APPCAST_FEED_URI"
+if [ -n "$HTTP_PID" ]; then
+    echo "   Loopback server PID: $HTTP_PID"
+fi
 echo ""
 echo "🧪 To run manually:"
 echo "   open '$OLD_APP'"
 echo ""
 echo "🗑️  Cleanup when finished:"
-echo "   rm -rf '$WORK_DIR'"
+if [ -n "$HTTP_PID" ]; then
+    echo "   kill $HTTP_PID 2>/dev/null || true; rm -rf '$WORK_DIR'"
+else
+    echo "   rm -rf '$WORK_DIR'"
+fi

@@ -33,6 +33,8 @@ work=""
 placed=false
 staged_object_id=""
 repair_started=false
+install_completed=false
+signal_exit=0
 ql_domain="com.apple.preferences.extensions.QuickLook"
 ql_snap_plist=""
 ql_snapshot_state="failed"
@@ -52,15 +54,24 @@ acquire_lock() {
     exec 9<>"$lock_file"
     if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=time,sleep -e '
         my $timeout = shift @ARGV;
+        my $contention_file = $ENV{FLUX_LOCK_CONTENTION_FILE} // "";
         open(my $fh, "+<&=", 9) or die "fdopen 9 failed: $!\n";
         my $deadline = time() + $timeout;
+        my $marked = 0;
         while (1) {
             exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+            if (!$marked && length($contention_file)) {
+                if (open(my $cf, ">", $contention_file)) {
+                    print $cf "contended\n";
+                    close($cf);
+                }
+                $marked = 1;
+            }
             exit 11 if time() >= $deadline;
-            sleep 0.1;
+            sleep 0.05;
         }
     ' "$lock_timeout"; then
-        exec 9>&- 2>/dev/null || true
+        { exec 9>&-; } 2>/dev/null || true
         printf 'Timed out waiting for concurrent FluxMarkdown installer lock: %s\n' "$lock_file" >&2
         return 1
     fi
@@ -71,7 +82,7 @@ acquire_lock() {
 release_lock() {
     if [ "$lock_acquired" = true ]; then
         /usr/bin/perl -MFcntl=:flock -e 'open(my $fh, "+<&=", 9) && flock($fh, LOCK_UN);' 2>/dev/null || true
-        exec 9>&- 2>/dev/null || true
+        { exec 9>&-; } 2>/dev/null || true
         lock_acquired=false
     fi
 }
@@ -100,22 +111,51 @@ snapshot_ql_keys() {
             printf 'Quick Look preference snapshot produced an invalid or empty plist.\n' >&2
             return 1
         fi
+        local root_xml=""
+        root_xml=$(/usr/libexec/PlistBuddy -x -c 'Print' "$ql_snap_plist" 2>/dev/null) || {
+            printf 'Failed to serialize Quick Look preference root dictionary.\n' >&2
+            return 1
+        }
+        if ! /usr/bin/perl -0777 -ne 'exit((/<plist\b[^>]*>\s*<dict(?:\s*\/>|>)/s) ? 0 : 1)' <<<"$root_xml"; then
+            printf 'Quick Look preference snapshot root is not a dictionary; refusing lossy rollback.\n' >&2
+            return 1
+        fi
         if /usr/libexec/PlistBuddy -c 'Print :displayOrder' "$ql_snap_plist" >/dev/null 2>&1; then
             ql_orig_display_order_xml=$(/usr/libexec/PlistBuddy -x -c 'Print :displayOrder' "$ql_snap_plist" 2>/dev/null) || {
                 printf 'Failed to serialize Quick Look displayOrder snapshot.\n' >&2
                 return 1
             }
+            # Require displayOrder to be a strict array of strings so rollback is guaranteed lossless (P2-02).
+            if ! /usr/bin/perl -0777 -ne '
+                if (m{<plist\b[^>]*>\s*<array\s*/>\s*</plist>}s) { exit 0; }
+                if (m{<plist\b[^>]*>\s*<array>(.*)</array>\s*</plist>}s) {
+                    my $inner = $1;
+                    $inner =~ s{<string>[^<]*</string>}{}gs;
+                    exit($inner =~ /^\s*$/s ? 0 : 1);
+                }
+                exit 1;
+            ' <<<"$ql_orig_display_order_xml"; then
+                printf 'Quick Look displayOrder has non-string-array value; refusing lossy snapshot.\n' >&2
+                return 1
+            fi
             ql_has_display_order=true
         fi
         if /usr/libexec/PlistBuddy -c 'Print :userHasOrdered' "$ql_snap_plist" >/dev/null 2>&1; then
-            ql_orig_user_has_ordered=$(/usr/libexec/PlistBuddy -c 'Print :userHasOrdered' "$ql_snap_plist" 2>/dev/null) || {
-                printf 'Failed to read Quick Look userHasOrdered snapshot.\n' >&2
+            local flag_xml=""
+            flag_xml=$(/usr/libexec/PlistBuddy -x -c 'Print :userHasOrdered' "$ql_snap_plist" 2>/dev/null) || {
+                printf 'Failed to serialize Quick Look userHasOrdered snapshot.\n' >&2
                 return 1
             }
-            case "$ql_orig_user_has_ordered" in
-                true|false) ql_has_user_has_ordered=true ;;
-                *) printf 'Unexpected Quick Look userHasOrdered value in snapshot: %s\n' "$ql_orig_user_has_ordered" >&2; return 1 ;;
-            esac
+            if /usr/bin/perl -0777 -ne 'exit((m{<plist\b[^>]*>\s*<true\s*/>\s*</plist>}s) ? 0 : 1)' <<<"$flag_xml"; then
+                ql_orig_user_has_ordered="true"
+                ql_has_user_has_ordered=true
+            elif /usr/bin/perl -0777 -ne 'exit((m{<plist\b[^>]*>\s*<false\s*/>\s*</plist>}s) ? 0 : 1)' <<<"$flag_xml"; then
+                ql_orig_user_has_ordered="false"
+                ql_has_user_has_ordered=true
+            else
+                printf 'Quick Look userHasOrdered is not a boolean; refusing lossy snapshot.\n' >&2
+                return 1
+            fi
         fi
         ql_snapshot_state="ok"
         return 0
@@ -174,24 +214,34 @@ restore_ql_keys_if_changed() {
     # Only touch displayOrder if it actually changed during repair.
     if [ "$ql_has_display_order" != "$after_has_order" ] || [ "$ql_orig_display_order_xml" != "$after_order_xml" ]; then
         if [ "$ql_has_display_order" = true ]; then
-            local count=0 idx=0 item
+            local expected_count=0 count=0 idx=0 item
+            expected_count=$(/usr/bin/perl -0777 -ne 'my $n = 0; $n++ while m{<string>[^<]*</string>}gs; print $n;' <<<"$ql_orig_display_order_xml")
             local -a items
             items=()
-            while item=$(/usr/libexec/PlistBuddy -c "Print :displayOrder:$idx" "$ql_snap_plist" 2>/dev/null); do
+            while [ "$idx" -lt "$expected_count" ]; do
+                if ! item=$(/usr/libexec/PlistBuddy -c "Print :displayOrder:$idx" "$ql_snap_plist" 2>/dev/null); then
+                    printf 'Warning: failed to read Quick Look displayOrder item %s during rollback.\n' "$idx" >&2
+                    restore_rc=1
+                    break
+                fi
                 items+=("$item")
                 idx=$((idx + 1))
             done
             count=${#items[@]}
-            if [ "$count" -gt 0 ]; then
-                "$defaults_bin" write "$ql_domain" displayOrder -array "${items[@]}" || {
-                    printf '%s\n' 'Warning: failed to restore Quick Look displayOrder preference.' >&2
-                    restore_rc=1
-                }
+            if [ "$restore_rc" -eq 0 ] && [ "$count" -eq "$expected_count" ]; then
+                if [ "$count" -gt 0 ]; then
+                    "$defaults_bin" write "$ql_domain" displayOrder -array "${items[@]}" || {
+                        printf '%s\n' 'Warning: failed to restore Quick Look displayOrder preference.' >&2
+                        restore_rc=1
+                    }
+                else
+                    "$defaults_bin" write "$ql_domain" displayOrder -array || {
+                        printf '%s\n' 'Warning: failed to restore empty Quick Look displayOrder preference.' >&2
+                        restore_rc=1
+                    }
+                fi
             else
-                "$defaults_bin" write "$ql_domain" displayOrder -array || {
-                    printf '%s\n' 'Warning: failed to restore empty Quick Look displayOrder preference.' >&2
-                    restore_rc=1
-                }
+                restore_rc=1
             fi
         elif [ "$after_has_order" = true ]; then
             "$defaults_bin" delete "$ql_domain" displayOrder || {
@@ -216,20 +266,66 @@ restore_ql_keys_if_changed() {
         fi
     fi
 
+    # Verify round-trip readback after restoring keys (P2-02).
+    if [ "$restore_rc" -eq 0 ]; then
+        local verify_plist="$work/ql-domain-verify.plist"
+        local v_err="" v_rc=0 v_has_order=false v_order_xml="" v_has_flag=false v_flag=""
+        v_err=$("$defaults_bin" export "$ql_domain" "$verify_plist" 2>&1) || v_rc=$?
+        if [ "$v_rc" -eq 0 ] && [ -s "$verify_plist" ] && /usr/libexec/PlistBuddy -c 'Print' "$verify_plist" >/dev/null 2>&1; then
+            if /usr/libexec/PlistBuddy -c 'Print :displayOrder' "$verify_plist" >/dev/null 2>&1; then
+                v_has_order=true
+                v_order_xml=$(/usr/libexec/PlistBuddy -x -c 'Print :displayOrder' "$verify_plist" 2>/dev/null || true)
+            fi
+            if /usr/libexec/PlistBuddy -c 'Print :userHasOrdered' "$verify_plist" >/dev/null 2>&1; then
+                v_has_flag=true
+                v_flag=$(/usr/libexec/PlistBuddy -c 'Print :userHasOrdered' "$verify_plist" 2>/dev/null || true)
+            fi
+        elif [ "$v_rc" -ne 0 ] && printf '%s\n' "$v_err" | /usr/bin/grep -qi 'does not exist'; then
+            local listed_rc=0
+            ql_domain_listed || listed_rc=$?
+            if [ "$listed_rc" -ne 1 ]; then
+                restore_rc=1
+            fi
+        else
+            restore_rc=1
+        fi
+        if [ "$restore_rc" -eq 0 ]; then
+            if [ "$ql_has_display_order" != "$v_has_order" ] || [ "$ql_orig_display_order_xml" != "$v_order_xml" ] \
+                || [ "$ql_has_user_has_ordered" != "$v_has_flag" ] || [ "$ql_orig_user_has_ordered" != "$v_flag" ]; then
+                printf '%s\n' 'Warning: restored Quick Look preferences did not match snapshot on readback.' >&2
+                restore_rc=1
+            fi
+        fi
+    fi
+
     return "$restore_rc"
+}
+
+on_signal() {
+    local sig="$1"
+    signal_exit=$((128 + sig))
+    exit "$signal_exit"
 }
 
 cleanup() {
     local status=$?
+    # Shield rollback against a second signal and prevent re-entrant EXIT dispatch (P1-01).
+    trap '' HUP INT TERM
     trap - EXIT
+    if [ "$signal_exit" -ne 0 ]; then
+        status="$signal_exit"
+    elif [ "$install_completed" != true ] && [ "$status" -eq 0 ]; then
+        status=1
+    fi
     local keep_work=false
-    if [ "$status" -ne 0 ] && [ -n "$work" ] && [ -d "$work" ]; then
-        if [ "$placed" = true ] && { [ -e "$target" ] || [ -L "$target" ]; }; then
+    if { [ "$status" -ne 0 ] || [ "$install_completed" != true ]; } && [ -n "$work" ] && [ -d "$work" ]; then
+        if { [ -e "$target" ] || [ -L "$target" ]; } && [ -n "$staged_object_id" ]; then
             local current_id
             current_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
-            if [ -n "$staged_object_id" ] && [ "$current_id" = "$staged_object_id" ]; then
+            if [ "$current_id" = "$staged_object_id" ]; then
                 rm -rf "$target"
-            else
+                placed=true
+            elif [ "$placed" = true ]; then
                 keep_work=true
                 printf 'Target %s ownership changed during rollback; leaving current installation untouched.\n' "$target" >&2
             fi
@@ -268,6 +364,9 @@ cleanup() {
     release_lock
     exit "$status"
 }
+trap 'on_signal 1' HUP
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
 trap cleanup EXIT
 
 acquire_lock
@@ -291,4 +390,5 @@ placed=true
 
 repair_started=true
 "$target/Contents/MacOS/FluxMarkdown" --repair-quicklook --editor-state "$editor_state"
+install_completed=true
 printf '%s\n' 'FluxMarkdown installed and Quick Look registered. Existing editor preferences preserved.'

@@ -122,9 +122,10 @@ elif cmd == "delete":
         (contents / 'Resources' / 'marker').write_text(marker)
         binary = contents / 'MacOS' / 'FluxMarkdown'
         mutate_cmd = (
-            '"$FLUX_DEFAULTS_BIN" write com.apple.preferences.extensions.QuickLook displayOrder -array com.xykong.Markdown.QuickLook com.other.QuickLook\n'
-            '"$FLUX_DEFAULTS_BIN" write com.apple.preferences.extensions.QuickLook userHasOrdered -bool true\n'
-            if mutate_prefs else ''
+            '"$FLUX_DEFAULTS_BIN" write com.apple.preferences.extensions.QuickLook displayOrder -array com.xykong.Markdown.QuickLook com.other.QuickLook || exit 71\n'
+            '"$FLUX_DEFAULTS_BIN" write com.apple.preferences.extensions.QuickLook userHasOrdered -bool true || exit 72\n'
+            'MID_ORDER=$("$FLUX_DEFAULTS_BIN" export com.apple.preferences.extensions.QuickLook - | /usr/bin/python3 -c "import plistlib,sys; d=plistlib.loads(sys.stdin.buffer.read()); print(d.get(\'displayOrder\'), d.get(\'userHasOrdered\'))") || exit 73\n'
+            if mutate_prefs else 'MID_ORDER="none"\n'
         )
         signal_cmd = f'touch "{enter_signal}"\n' if enter_signal else ''
         wait_cmd = f'while [ ! -f "{wait_release}" ]; do sleep 0.05; done\n' if wait_release else ''
@@ -138,7 +139,7 @@ elif cmd == "delete":
             f'{wait_cmd}'
             f'{sleep_cmd}'
             f'{mutate_cmd}'
-            'printf \'%s\\n\' "$*" > "$FLUX_TEST_RECEIPT"\n'
+            'printf \'%s\\nMID=%s\\n\' "$*" "$MID_ORDER" > "$FLUX_TEST_RECEIPT"\n'
             f'exit {"42" if failure else "0"};;\n'
             '*) exit 2;;\n'
             'esac\n'
@@ -174,10 +175,11 @@ elif cmd == "delete":
         self.app(self.apps, 'old')
         source = self.app(self.base / 'source', 'new', failure=True, mutate_prefs=True)
         res = self.invoke(source)
-        # Must fail specifically at repair exit 42 with a written repair receipt proving repair ran & mutated prefs!
+        # Must fail specifically at repair exit 42 with a written repair receipt proving repair ran & mutated BOTH keys (P3-02)!
         self.assertEqual(res.returncode, 42, res.stdout + res.stderr)
         receipt = (self.base / 'receipt').read_text()
         self.assertIn('--repair-quicklook', receipt)
+        self.assertIn("MID=['com.xykong.Markdown.QuickLook', 'com.other.QuickLook'] True", receipt)
         self.assertEqual((self.apps / 'FluxMarkdown.app/Contents/Resources/marker').read_text(), 'old')
         prefs = plistlib.loads(self.prefs_file.read_bytes())
         self.assertEqual(prefs['displayOrder'], ['com.other.QuickLook'])
@@ -223,8 +225,17 @@ elif cmd == "delete":
         self.app(self.apps, 'old')
         src = self.app(self.base / 'dev-src', 'new', with_nested_bundle=True)
         self.fail_first_export_flag.write_text('fail-once')
+        # Block and record any system integration tool calls (qlmanage, open, duti, swift) (P3-03).
+        blocked_dir = self.base / 'blocked-tools'
+        blocked_dir.mkdir()
+        blocked_log = self.base / 'blocked-calls.log'
+        for tool in ('qlmanage', 'open', 'duti', 'swift'):
+            stub = blocked_dir / tool
+            stub.write_text(f'#!/bin/bash\nprintf "%s\\n" "{tool}" >> "{blocked_log}"\nexit 99\n')
+            stub.chmod(0o755)
         env = dict(
             os.environ,
+            PATH=f'{blocked_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
             FLUX_INSTALL_APPDIR=str(self.apps),
             FLUX_DEFAULTS_BIN=str(self.defaults_shim),
             FLUX_LSREGISTER_BIN=str(self.noop_shim),
@@ -235,6 +246,9 @@ elif cmd == "delete":
             cwd=ROOT, env=env, capture_output=True, text=True
         )
         self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(self.fail_first_export_flag.exists(), 'One-shot snapshot failure flag must have been consumed')
+        self.assertIn('Failed to snapshot Quick Look preferences', res.stderr)
+        self.assertFalse(blocked_log.exists(), 'No system integration commands may run after snapshot failure')
         self.assertEqual((self.apps / 'FluxMarkdown.app/Contents/Resources/marker').read_text(), 'old')
         prefs = plistlib.loads(self.prefs_file.read_bytes())
         self.assertEqual(prefs['displayOrder'], ['com.other.QuickLook'])
@@ -266,16 +280,22 @@ elif cmd == "delete":
                                          enter_signal=entered, wait_release=release)
                     second_src = self.app(self.base / f's2-{order}', 'bad', failure=True, mutate_prefs=True)
 
+                contention = self.base / f'contended-{order}'
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     f1 = pool.submit(self.invoke, first_src, f'r1-{order}')
                     deadline = time.time() + 10
                     while not entered.exists() and time.time() < deadline:
                         time.sleep(0.02)
                     self.assertTrue(entered.exists(), 'First installer did not enter locked repair section')
-                    # Launch second installer while first holds the OS flock; then release first.
-                    f2 = pool.submit(self.invoke, second_src, f'r2-{order}')
-                    time.sleep(0.15)
-                    release.write_text('go')
+                    # Launch second installer and wait deterministically for it to observe lock contention (P3-06).
+                    f2 = pool.submit(self.invoke, second_src, f'r2-{order}', {'FLUX_LOCK_CONTENTION_FILE': str(contention)})
+                    c_deadline = time.time() + 10
+                    try:
+                        while not contention.exists() and time.time() < c_deadline:
+                            time.sleep(0.02)
+                        self.assertTrue(contention.exists(), 'Second installer did not observe lock contention before release')
+                    finally:
+                        release.write_text('go')
                     r1, r2 = f1.result(), f2.result()
 
                 if order == 'fail-then-good':
@@ -345,6 +365,193 @@ elif cmd == "delete":
         self.app(self.apps, 'old')
         self.assertNotEqual(self.invoke(self.base / 'missing.app').returncode, 0)
         self.assertEqual((self.apps / 'FluxMarkdown.app/Contents/Resources/marker').read_text(), 'old')
+
+    # MARK: - P1-01: SIGTERM at swap / placement / preference boundaries restores old app instead of deleting backup
+
+    def test_sigterm_at_all_three_boundaries_restores_previous_app_for_both_installers(self):
+        for installer in ('vendor', 'dev'):
+            for boundary in ('after-move-old', 'after-place-new', 'during-prefs'):
+                with self.subTest(installer=installer, boundary=boundary):
+                    target = self.apps / 'FluxMarkdown.app'
+                    if target.exists():
+                        subprocess.run(['/bin/rm', '-rf', str(target)], check=True)
+                    self.app(self.apps, 'old', with_nested_bundle=(installer == 'dev'))
+                    self.prefs_file.write_bytes(plistlib.dumps({
+                        'unrelatedSetting': 'preserve-me',
+                        'displayOrder': ['com.other.QuickLook'],
+                        'userHasOrdered': False,
+                    }))
+
+                    sig_dir = self.base / f'sig-{installer}-{boundary}'
+                    sig_dir.mkdir(exist_ok=True)
+                    # Wrap `mv` to send SIGTERM to its parent shell right after the target boundary move!
+                    if boundary in ('after-move-old', 'after-place-new'):
+                        mv_shim = sig_dir / 'mv'
+                        match_pattern = 'previous.app' if boundary == 'after-move-old' else '/FluxMarkdown.app'
+                        fired_flag = sig_dir / 'fired'
+                        mv_shim.write_text(
+                            f'#!/bin/bash\n'
+                            f'/bin/mv "$@"\n'
+                            f'rc=$?\n'
+                            f'if [ "$rc" -eq 0 ] && [ ! -f "{fired_flag}" ] && printf "%s" "$2" | grep -Fq "{match_pattern}"; then\n'
+                            f'  touch "{fired_flag}"\n'
+                            f'  kill -TERM "$PPID"\n'
+                            f'fi\n'
+                            f'exit "$rc"\n'
+                        )
+                        mv_shim.chmod(0o755)
+
+                    # Stubs for dev installer system tools so no live host integration runs.
+                    for tool in ('qlmanage', 'open', 'duti'):
+                        t = sig_dir / tool
+                        t.write_text('#!/bin/bash\nexit 0\n')
+                        t.chmod(0o755)
+
+                    # For during-prefs boundary, send SIGTERM to parent/grandparent right after writing displayOrder.
+                    defaults_used = self.defaults_shim
+                    if boundary == 'during-prefs':
+                        term_defaults = sig_dir / 'defaults'
+                        fired_flag = sig_dir / 'fired-prefs'
+                        pid_file = sig_dir / 'installer.pid'
+                        term_defaults.write_text(
+                            f'#!/usr/bin/env python3\n'
+                            f'import os, pathlib, signal, subprocess, sys\n'
+                            f'res = subprocess.run([{str(self.defaults_shim)!r}] + sys.argv[1:])\n'
+                            f'fired = pathlib.Path({str(fired_flag)!r})\n'
+                            f'if res.returncode == 0 and len(sys.argv) > 3 and sys.argv[1] == "write" and sys.argv[3] == "displayOrder" and not fired.exists():\n'
+                            f'    fired.write_text("1")\n'
+                            f'    os.kill(int(pathlib.Path({str(pid_file)!r}).read_text().strip()), signal.SIGTERM)\n'
+                            f'sys.exit(res.returncode)\n'
+                        )
+                        term_defaults.chmod(0o755)
+                        defaults_used = term_defaults
+
+                    src = self.app(
+                        self.base / f'src-{installer}-{boundary}',
+                        'new',
+                        mutate_prefs=True,
+                        with_nested_bundle=(installer == 'dev'),
+                    )
+                    env = dict(
+                        os.environ,
+                        PATH=f'{sig_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
+                        FLUX_TEST_RECEIPT=str(sig_dir / 'receipt'),
+                        FLUX_INSTALL_APPDIR=str(self.apps),
+                        FLUX_DEFAULTS_BIN=str(defaults_used),
+                        FLUX_LSREGISTER_BIN=str(self.noop_shim),
+                        FLUX_PLUGINKIT_BIN=str(self.noop_shim),
+                    )
+                    cmd = (
+                        ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src), '--appdir', str(self.apps)]
+                        if installer == 'vendor'
+                        else ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(src)]
+                    )
+                    proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    if boundary == 'during-prefs':
+                        (sig_dir / 'installer.pid').write_text(str(proc.pid))
+                    out, err = proc.communicate(timeout=15)
+                    self.assertNotEqual(proc.returncode, 0, f'{installer}/{boundary} unexpectedly returned 0: {out}{err}')
+                    self.assertTrue(target.is_dir(), f'{installer}/{boundary} deleted target without restoring old app! stderr={err}')
+                    self.assertEqual((target / 'Contents/Resources/marker').read_text(), 'old', f'{installer}/{boundary} did not restore old app')
+                    prefs = plistlib.loads(self.prefs_file.read_bytes())
+                    self.assertEqual(prefs['displayOrder'], ['com.other.QuickLook'])
+                    self.assertIs(prefs['userHasOrdered'], False)
+
+    # MARK: - P2-01: Dev installer partial Quick Look write failure rolls back immediately
+
+    def test_dev_installer_rolls_back_partial_ql_preference_write(self):
+        self.app(self.apps, 'old', with_nested_bundle=True)
+        src = self.app(self.base / 'dev-partial-src', 'new', with_nested_bundle=True)
+        tool_dir = self.base / 'dev-partial-tools'
+        tool_dir.mkdir()
+        for tool in ('qlmanage', 'open', 'duti'):
+            s = tool_dir / tool
+            s.write_text('#!/bin/bash\nexit 0\n')
+            s.chmod(0o755)
+        # Fail ONLY the write of userHasOrdered=true with exit 17 after displayOrder succeeds!
+        fail_flag = tool_dir / 'fail-user-ordered'
+        fail_flag.write_text('1')
+        partial_defaults = tool_dir / 'defaults'
+        partial_defaults.write_text(
+            f'#!/usr/bin/env python3\n'
+            f'import pathlib, subprocess, sys\n'
+            f'ff = pathlib.Path({str(fail_flag)!r})\n'
+            f'if len(sys.argv) > 5 and sys.argv[1] == "write" and sys.argv[3] == "userHasOrdered" and sys.argv[5] == "true" and ff.exists():\n'
+            f'    ff.unlink()\n'
+            f'    sys.stderr.write("Simulated partial userHasOrdered write error\\n")\n'
+            f'    sys.exit(17)\n'
+            f'res = subprocess.run([{str(self.defaults_shim)!r}] + sys.argv[1:])\n'
+            f'sys.exit(res.returncode)\n'
+        )
+        partial_defaults.chmod(0o755)
+        env = dict(
+            os.environ,
+            PATH=f'{tool_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
+            FLUX_INSTALL_APPDIR=str(self.apps),
+            FLUX_DEFAULTS_BIN=str(partial_defaults),
+            FLUX_LSREGISTER_BIN=str(self.noop_shim),
+            FLUX_PLUGINKIT_BIN=str(self.noop_shim),
+        )
+        res = subprocess.run(
+            ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(src)],
+            cwd=ROOT, env=env, capture_output=True, text=True
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn('could not be confirmed', res.stdout)
+        # displayOrder MUST be restored back to ['com.other.QuickLook'] (not left half-written)!
+        prefs = plistlib.loads(self.prefs_file.read_bytes())
+        self.assertEqual(prefs['displayOrder'], ['com.other.QuickLook'])
+        self.assertIs(prefs['userHasOrdered'], False)
+
+    # MARK: - P2-02: Lossy Quick Look preference types rejected before modifying app or preferences
+
+    def test_both_installers_reject_non_lossless_ql_preference_types_before_swapping(self):
+        bad_payloads = [
+            ('string-order', {'displayOrder': 'legacy', 'userHasOrdered': False}),
+            ('mixed-array', {'displayOrder': ['other', 17], 'userHasOrdered': False}),
+            ('int-bool', {'displayOrder': ['other'], 'userHasOrdered': 1}),
+        ]
+        for label, payload in bad_payloads:
+            for installer in ('vendor', 'dev'):
+                with self.subTest(label=label, installer=installer):
+                    target = self.apps / 'FluxMarkdown.app'
+                    if target.exists():
+                        subprocess.run(['/bin/rm', '-rf', str(target)], check=True)
+                    self.app(self.apps, 'old', with_nested_bundle=(installer == 'dev'))
+                    self.prefs_file.write_bytes(plistlib.dumps(payload))
+                    src = self.app(self.base / f'lossy-{label}-{installer}', 'new', failure=True, mutate_prefs=True, with_nested_bundle=(installer == 'dev'))
+                    if installer == 'vendor':
+                        res = self.invoke(src, f'receipt-{label}')
+                    else:
+                        env = dict(
+                            os.environ,
+                            FLUX_INSTALL_APPDIR=str(self.apps),
+                            FLUX_DEFAULTS_BIN=str(self.defaults_shim),
+                            FLUX_LSREGISTER_BIN=str(self.noop_shim),
+                            FLUX_PLUGINKIT_BIN=str(self.noop_shim),
+                        )
+                        res = subprocess.run(
+                            ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(src)],
+                            cwd=ROOT, env=env, capture_output=True, text=True
+                        )
+                    self.assertNotEqual(res.returncode, 0, f'{installer}/{label} must reject non-lossless snapshot')
+                    self.assertEqual((target / 'Contents/Resources/marker').read_text(), 'old')
+                    self.assertEqual(plistlib.loads(self.prefs_file.read_bytes()), payload, f'{installer}/{label} clobbered original prefs')
+
+    # MARK: - P3-01: Lock timeout prints visible error message on stderr (not silenced by exec 9>&- 2>/dev/null)
+
+    def test_lock_timeout_prints_visible_error_to_stderr(self):
+        import fcntl
+        lock_path = self.apps / '.flux-install.flock'
+        with open(lock_path, 'a+') as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                src = self.app(self.base / 'lock-timeout-src', 'new')
+                res = self.invoke(src, extra_env={'FLUX_INSTALL_LOCK_TIMEOUT': '0'})
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn('Timed out waiting for concurrent FluxMarkdown installer lock', res.stderr)
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
 if __name__ == '__main__':

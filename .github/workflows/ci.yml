@@ -110,6 +110,7 @@ jobs:
           /usr/bin/python3 scripts/verify-ed25519.py --help >/dev/null
           PATH="/usr/bin:/bin" /bin/bash scripts/check-links.sh CHANGELOG.md
           /usr/bin/python3 scripts/tests/appcast-generation.test.py
+          PATH="/usr/bin:/bin:$PATH" /usr/bin/python3 scripts/tests/release-publication.test.py
           python3 scripts/tests/macports-export.test.py
           python3 scripts/tests/quicklook-session.test.py
           python3 scripts/tests/update-diagnostics.test.py

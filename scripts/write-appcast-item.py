@@ -62,19 +62,27 @@ def _extract_item_blocks(xml_text: str):
     return skeleton, items
 
 
-def verify_baseline_diff(current_path: Path, baseline_path: Path, target_version: str, max_items: int = DEFAULT_MAX_ITEMS) -> None:
+def verify_baseline_diff(
+    current_path: Path,
+    baseline_path: Path,
+    target_version: str,
+    max_items: int = DEFAULT_MAX_ITEMS,
+    require_target: bool = False,
+) -> None:
     """Verify current_path differs from baseline_path ONLY by target_version and optional retention pruning."""
     base_text = baseline_path.read_text(encoding='utf-8')
     curr_text = current_path.read_text(encoding='utf-8')
-    if base_text == curr_text:
-        return
     base_skel, base_items = _extract_item_blocks(base_text)
     curr_skel, curr_items = _extract_item_blocks(curr_text)
+    curr_targets = [raw for ver, raw in curr_items if ver == target_version]
+    if require_target and len(curr_targets) != 1:
+        raise ValueError(f'Expected exactly 1 appcast item for target version {target_version} (found {len(curr_targets)})')
+    if base_text == curr_text:
+        return
     if base_skel != curr_skel:
         raise ValueError('Unexpected edits outside <item> entries in appcast.xml')
 
     base_others = [raw for ver, raw in base_items if ver != target_version]
-    curr_targets = [raw for ver, raw in curr_items if ver == target_version]
     curr_others = [raw for ver, raw in curr_items if ver != target_version]
 
     if len(curr_targets) > 1:
@@ -91,8 +99,9 @@ def verify_baseline_diff(current_path: Path, baseline_path: Path, target_version
 
 def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS):
     original = path.read_text(encoding='utf-8')
+    item_clean = item.strip('\r\n')
     root = ET.fromstring(original)
-    incoming = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{item}</rss>')
+    incoming = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{item_clean}</rss>')
     if len(incoming) != 1 or incoming[0].tag != 'item':
         raise ValueError('Expected exactly one release item')
     version_tag = f'{{{SPARKLE}}}shortVersionString'
@@ -102,14 +111,16 @@ def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS):
     if len(blocks) != len(root.findall('./channel/item')):
         raise ValueError('Ambiguous appcast item boundaries')
 
-    # Preserve all unrelated bytes, including older signatures and descriptions.
+    # Preserve all unrelated bytes, including older signatures and descriptions,
+    # while removing any existing item for `version` together with its separating
+    # blank lines so rewriting the same version is byte-for-byte idempotent.
     def keep_other(match):
         node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{match[0]}</rss>')[0]
         return '' if node.findtext(version_tag) == version else match[0]
 
-    updated = re.sub(r'<item\b[^>]*>.*?</item>', keep_other, original, flags=re.S)
+    updated = re.sub(r'(?:[ \t]*\n)*[ \t]*<item\b[^>]*>.*?</item>', keep_other, original, flags=re.S)
     updated, count = re.subn(r'(<language>.*?</language>)',
-                            lambda match: match[0] + '\n\n' + item,
+                            lambda match: match[0] + '\n\n' + item_clean,
                             updated, count=1, flags=re.S)
     if count != 1:
         raise ValueError('Missing appcast language insertion point')
@@ -136,11 +147,19 @@ def main(argv=None):
                         help='Only prune existing items to --max-items without inserting a new item')
     parser.add_argument('--verify-baseline', type=Path, default=None,
                         help='Verify path differs from baseline XML only by version insert/replace and retention pruning')
+    parser.add_argument('--require-target', action='store_true',
+                        help='Require target version to appear uniquely in path during --verify-baseline')
     args = parser.parse_args(argv)
     if args.verify_baseline is not None:
         if not args.version:
             parser.error('version is required with --verify-baseline')
-        verify_baseline_diff(args.path, args.verify_baseline, args.version, max_items=args.max_items)
+        verify_baseline_diff(
+            args.path,
+            args.verify_baseline,
+            args.version,
+            max_items=args.max_items,
+            require_target=args.require_target,
+        )
     elif args.prune_only:
         prune_file(args.path, max_items=args.max_items)
     else:

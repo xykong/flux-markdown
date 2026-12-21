@@ -11,6 +11,14 @@ class NativeMagnifyingWebView: WKWebView {
         return children
     }
 
+    /// Test-injectable default preference provider (defaults to `AppearancePreference.shared`).
+    internal static var defaultAppearancePreferencesProvider: () -> AppearancePreference = { .shared }
+    /// Per-instance preference override for isolated tests (P2-03).
+    internal var appearancePreferences: AppearancePreference?
+    internal var resolvedAppearancePreferences: AppearancePreference {
+        appearancePreferences ?? Self.defaultAppearancePreferencesProvider()
+    }
+
     private var magnificationGestureRecognizer: NSMagnificationGestureRecognizer?
     private var magnificationBase: CGFloat = 1.0
     private var gestureAnchor: CGPoint?
@@ -47,7 +55,7 @@ class NativeMagnifyingWebView: WKWebView {
                 return
             }
             self.adoptReadingZoom(CGFloat(level.doubleValue))
-            AppearancePreference.shared.zoomLevel = self.readingZoom
+            self.resolvedAppearancePreferences.zoomLevel = self.readingZoom
             completion?(true)
         }
     }
@@ -70,6 +78,12 @@ class NativeMagnifyingWebView: WKWebView {
         configureNativeMagnification()
     }
 
+    static func initialReadingZoom(from preferences: AppearancePreference) -> CGFloat {
+        let level = preferences.zoomLevel
+        guard level.isFinite else { return 1.0 }
+        return min(3.0, max(0.5, level))
+    }
+
     static func targetMagnification(current: CGFloat, delta: CGFloat) -> CGFloat {
         min(3.0, max(0.5, current * (1.0 + delta)))
     }
@@ -78,9 +92,22 @@ class NativeMagnifyingWebView: WKWebView {
         modifierFlags.contains(.control) && !modifierFlags.contains(.command)
     }
 
+    static func shouldApplyScrollWheelZoom(
+        modifierFlags: NSEvent.ModifierFlags,
+        phase: NSEvent.Phase,
+        momentumPhase: NSEvent.Phase
+    ) -> Bool {
+        guard modifierFlags.contains(.command) else { return false }
+        return momentumPhase == [] && phase != .cancelled && phase != .mayBegin
+    }
+
     override func scrollWheel(with event: NSEvent) {
         if event.modifierFlags.contains(.command) {
-            guard event.momentumPhase == [], event.phase != .cancelled, event.phase != .mayBegin else { return }
+            guard Self.shouldApplyScrollWheelZoom(
+                modifierFlags: event.modifierFlags,
+                phase: event.phase,
+                momentumPhase: event.momentumPhase
+            ) else { return }
             stepReadingZoom(event.scrollingDeltaY * 0.01)
             return
         }
@@ -146,7 +173,7 @@ class NativeMagnifyingWebView: WKWebView {
             self.syncingPinchResult = true
             self.readingZoom = CGFloat(level.doubleValue)
             self.syncingPinchResult = false
-            AppearancePreference.shared.zoomLevel = self.readingZoom
+            self.resolvedAppearancePreferences.zoomLevel = self.readingZoom
         }
     }
 
@@ -202,7 +229,7 @@ class NativeMagnifyingWebView: WKWebView {
             self.syncingPinchResult = true
             self.readingZoom = min(3, max(0.5, CGFloat(level.doubleValue)))
             self.syncingPinchResult = false
-            if finished { AppearancePreference.shared.zoomLevel = self.readingZoom }
+            if finished { self.resolvedAppearancePreferences.zoomLevel = self.readingZoom }
         }
     }
 }

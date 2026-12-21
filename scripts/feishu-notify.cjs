@@ -119,15 +119,42 @@ async function resolveTrustedReviewEvent({ run, event, expectedRepo, github }) {
       };
     } catch (err) {
       if (err?.status !== 404) throw err;
+      const isDismissed = action === 'dismissed';
+      let dismissalActor = null;
+      if (isDismissed && typeof github.rest.issues?.listEventsForTimeline === 'function') {
+        try {
+          const { data: timeline } = await github.rest.issues.listEventsForTimeline({
+            owner,
+            repo,
+            issue_number: prNumber,
+            per_page: 100,
+          });
+          if (Array.isArray(timeline)) {
+            const match = [...timeline].reverse().find(
+              ev => ev?.event === 'review_dismissed' && ev?.dismissed_review?.review_id === reviewId && ev?.actor?.login
+            );
+            if (match?.actor?.login) {
+              dismissalActor = match.actor.login;
+            }
+          }
+        } catch {
+          // Leave dismissalActor unset when authoritative timeline lookup is unavailable.
+        }
+      }
       return {
         eventName: 'pull_request_review',
         payload: {
           action: action || 'submitted',
           repository: trustedRepo,
-          sender: { login: 'unverified (review unavailable)' },
+          sender: isDismissed
+            ? (dismissalActor ? { login: dismissalActor } : undefined)
+            : { login: 'unverified (review unavailable)' },
           pull_request: trustedPR,
           review: {
             state: 'unverified',
+            author: null,
+            dismissalActor,
+            unverified: true,
             body: `审核 #${reviewId} 已不可用或已删除（未转发未经核验的 artifact 内容）`,
             html_url: trustedPR.html_url,
           },
@@ -207,7 +234,8 @@ function buildMessage(event, payload, mention = '') {
     detail = payload.review.body;
     link = payload.review.html_url || link;
     const isDismissed = payload.action === 'dismissed' || String(payload.review.state || '').toUpperCase() === 'DISMISSED';
-    const reviewAuthor = payload.review.author || payload.review.user?.login || (!isDismissed ? payload.sender?.login : '');
+    const isUnverified = Boolean(payload.review.unverified) || String(payload.review.state || '').toLowerCase() === 'unverified';
+    const reviewAuthor = payload.review.author || payload.review.user?.login || (!isDismissed && !isUnverified ? payload.sender?.login : '');
     const dismissalActor = payload.review.dismissalActor || (isDismissed && payload.review.author && payload.sender?.login ? payload.sender.login : '');
     actorLines = [];
     if (reviewAuthor) {
@@ -217,7 +245,7 @@ function buildMessage(event, payload, mention = '') {
       actorLines.push(`操作者：${clean(dismissalActor, 100)}`);
     }
     if (actorLines.length === 0) {
-      actorLines.push('审核作者：GitHub');
+      actorLines.push('审核作者：未核实');
     }
   }
   const lines = [

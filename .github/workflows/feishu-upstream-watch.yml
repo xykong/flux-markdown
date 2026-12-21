@@ -22,6 +22,10 @@ on:
           - delivered
           - retry
           - reprepare
+      legacy_cursor:
+        description: Required when resolving a legacy URL-only pending record as delivered (e.g. comment:<id>:<updated_at>, deleted:<id>, or metadata:<json>)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -58,6 +62,7 @@ jobs:
           UPSTREAM_CACHE_MATCHED_KEY: ${{ steps.restore-state.outputs.cache-matched-key }}
           UPSTREAM_ALLOW_BASELINE_INIT: ${{ github.event.inputs.initialize_baseline || 'false' }}
           UPSTREAM_RESOLVE_PENDING: ${{ github.event.inputs.resolve_pending || 'none' }}
+          UPSTREAM_LEGACY_CURSOR: ${{ github.event.inputs.legacy_cursor || '' }}
         with:
           script: |
             await require(`${process.env.GITHUB_WORKSPACE}/scripts/feishu-upstream-watch.cjs`).runPrepare({ github, context, core });
@@ -69,9 +74,43 @@ jobs:
         with:
           path: .upstream-watch/state.json
           key: upstream-5412-v2-${{ github.run_id }}-${{ github.run_attempt }}-pending
+      # actions/cache/save may log a warning and exit 0 on transient save failures (returning -1).
+      # Snapshot the local file, delete it, and perform an exact-key restore (NO restore-keys) to
+      # prove the pending checkpoint is actually stored remotely before sending any webhook (P2-12).
+      - name: Snapshot pending state for exact remote readback check
+        if: steps.prepare.outputs.has_pending == 'true'
+        run: |
+          cp .upstream-watch/state.json .upstream-watch-expected-pending.json
+          rm -f .upstream-watch/state.json
+      - id: verify-pending-save
+        name: Read back pending checkpoint by exact key (no prefix fallback)
+        if: steps.prepare.outputs.has_pending == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .upstream-watch/state.json
+          key: upstream-5412-v2-${{ github.run_id }}-${{ github.run_attempt }}-pending
+      - id: confirm-pending-save
+        name: Confirm pending checkpoint exact hit and byte equality before delivery
+        if: steps.prepare.outputs.has_pending == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          UPSTREAM_VERIFY_HIT: ${{ steps.verify-pending-save.outputs.cache-hit }}
+          UPSTREAM_VERIFY_MATCHED_KEY: ${{ steps.verify-pending-save.outputs.cache-matched-key }}
+          UPSTREAM_VERIFY_EXPECTED_KEY: upstream-5412-v2-${{ github.run_id }}-${{ github.run_attempt }}-pending
+        with:
+          script: |
+            require(`${process.env.GITHUB_WORKSPACE}/scripts/feishu-upstream-watch.cjs`).verifyRemoteCheckpoint({
+              phase: 'pending',
+              expectedFile: '.upstream-watch-expected-pending.json',
+              restoredFile: '.upstream-watch/state.json',
+              cacheHit: process.env.UPSTREAM_VERIFY_HIT,
+              matchedKey: process.env.UPSTREAM_VERIFY_MATCHED_KEY,
+              expectedKey: process.env.UPSTREAM_VERIFY_EXPECTED_KEY,
+              core,
+            });
       - id: deliver
         name: Deliver remotely-checkpointed Feishu notification
-        if: steps.prepare.outputs.has_pending == 'true'
+        if: steps.prepare.outputs.has_pending == 'true' && steps.confirm-pending-save.outcome == 'success'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
@@ -81,9 +120,40 @@ jobs:
           script: |
             await require(`${process.env.GITHUB_WORKSPACE}/scripts/feishu-upstream-watch.cjs`).runDeliver({ core });
       # Persist committed cursor (or baseline/migrated/resolved state) after delivery succeeds or on baseline init/v1 migration.
-      - name: Persist committed upstream cursor
+      - id: save-committed
+        name: Persist committed upstream cursor
         if: (steps.prepare.outputs.has_pending == 'true' && steps.deliver.outcome == 'success') || (steps.prepare.outputs.has_pending == 'false' && (steps.prepare.outputs.state_status == 'baseline-initialized' || steps.prepare.outputs.state_status == 'migrated-v1')) || (github.event.inputs.resolve_pending && github.event.inputs.resolve_pending != 'none' && steps.prepare.outcome == 'success' && (steps.prepare.outputs.has_pending != 'true' || steps.deliver.outcome == 'success'))
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .upstream-watch/state.json
           key: upstream-5412-v2-${{ github.run_id }}-${{ github.run_attempt }}-committed
+      - name: Snapshot committed state for exact remote readback check
+        if: steps.save-committed.outcome == 'success'
+        run: |
+          cp .upstream-watch/state.json .upstream-watch-expected-committed.json
+          rm -f .upstream-watch/state.json
+      - id: verify-committed-save
+        name: Read back committed cursor by exact key (no prefix fallback)
+        if: steps.save-committed.outcome == 'success'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .upstream-watch/state.json
+          key: upstream-5412-v2-${{ github.run_id }}-${{ github.run_attempt }}-committed
+      - name: Confirm committed cursor persistence (report manual verification needed if unconfirmed)
+        if: steps.save-committed.outcome == 'success'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          UPSTREAM_VERIFY_HIT: ${{ steps.verify-committed-save.outputs.cache-hit }}
+          UPSTREAM_VERIFY_MATCHED_KEY: ${{ steps.verify-committed-save.outputs.cache-matched-key }}
+          UPSTREAM_VERIFY_EXPECTED_KEY: upstream-5412-v2-${{ github.run_id }}-${{ github.run_attempt }}-committed
+        with:
+          script: |
+            require(`${process.env.GITHUB_WORKSPACE}/scripts/feishu-upstream-watch.cjs`).verifyRemoteCheckpoint({
+              phase: 'committed',
+              expectedFile: '.upstream-watch-expected-committed.json',
+              restoredFile: '.upstream-watch/state.json',
+              cacheHit: process.env.UPSTREAM_VERIFY_HIT,
+              matchedKey: process.env.UPSTREAM_VERIFY_MATCHED_KEY,
+              expectedKey: process.env.UPSTREAM_VERIFY_EXPECTED_KEY,
+              core,
+            });

@@ -1,6 +1,9 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { prepareNextDelivery, deliverPending, reconcile } = require('../feishu-upstream-watch.cjs');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { prepareNextDelivery, deliverPending, verifyRemoteCheckpoint, reconcile } = require('../feishu-upstream-watch.cjs');
 
 const issue = {
   number: 5412,
@@ -193,16 +196,156 @@ test('v1 state migration preserves cursor for new comments, checkpoints clean v1
   assert.equal(migNew.hasPending, true);
   assert.equal(migNew.url, comment.html_url);
 
-  // Legacy v1 string-only pending record rejects retry (no saved payload) and allows explicit reprepare.
+  // Legacy v1 string-only pending record rejects retry (no saved payload) without falsely advising bare delivered,
+  // refuses bare delivered (never clears + auto-resends), and handles all 4 explicit cursor scenarios (P2-13).
   const v1LegacyPending = { ...structuredClone(v1Clean), pending: comment.html_url };
   assert.throws(
     () => prepareNextDelivery(v1LegacyPending, issue, [comment], () => {}, { allowBaselineInit: false, resolvePending: 'retry' }),
-    /no saved message payload/i
+    /legacy_cursor/i
   );
+  // Bare delivered on legacy URL-only comment MUST fail closed and NOT clear/resend!
+  assert.throws(
+    () => prepareNextDelivery(v1LegacyPending, issue, [comment], () => {}, { allowBaselineInit: false, resolvePending: 'delivered' }),
+    /refusing to clear and re-prepare/i
+  );
+  assert.equal(v1LegacyPending.pending, comment.html_url, 'legacy pending must stay intact when bare delivered is rejected');
+
+  // 1) Legacy delivered with exact cursor (unchanged comment) -> advances cursor, returns up-to-date, NO resend!
+  const v1DeliveredUnchanged = structuredClone(v1LegacyPending);
+  const resUnchanged = prepareNextDelivery(v1DeliveredUnchanged, issue, [comment], () => {}, {
+    allowBaselineInit: false,
+    resolvePending: 'delivered',
+    legacyCursor: `comment:${comment.id}:${comment.updated_at}`,
+  });
+  assert.equal(resUnchanged.status, 'up-to-date');
+  assert.equal(resUnchanged.hasPending, false);
+  assert.equal(v1DeliveredUnchanged.comments[String(comment.id)], comment.updated_at);
+
+  // 2) Legacy delivered at v1 timestamp, then comment subsequently edited to v2 -> advances cursor to v1 and prepares ONLY the v2 edit!
+  const v1DeliveredEdited = structuredClone(v1LegacyPending);
+  const editedComment = { ...comment, body: 'Edited body v2', updated_at: '2026-11-12T05:00:00Z' };
+  const resEdited = prepareNextDelivery(v1DeliveredEdited, issue, [editedComment], () => {}, {
+    allowBaselineInit: false,
+    resolvePending: 'delivered',
+    legacyCursor: `comment:${comment.id}:${comment.updated_at}`,
+  });
+  assert.equal(resEdited.status, 'pending-prepared');
+  assert.equal(resEdited.hasPending, true);
+  assert.match(v1DeliveredEdited.pending.text, /评论已编辑/);
+  assert.match(v1DeliveredEdited.pending.text, /Edited body v2/);
+
+  // 3) Legacy delivered, comment deleted upstream -> rejects deleted:<id> if still exists, accepts when absent!
+  assert.throws(
+    () => prepareNextDelivery(structuredClone(v1LegacyPending), issue, [comment], () => {}, {
+      allowBaselineInit: false,
+      resolvePending: 'delivered',
+      legacyCursor: `deleted:${comment.id}`,
+    }),
+    /still exists upstream/i
+  );
+  const v1DeliveredDeleted = structuredClone(v1LegacyPending);
+  const resDeleted = prepareNextDelivery(v1DeliveredDeleted, issue, [], () => {}, {
+    allowBaselineInit: false,
+    resolvePending: 'delivered',
+    legacyCursor: `deleted:${comment.id}`,
+  });
+  assert.equal(resDeleted.status, 'up-to-date');
+  assert.equal(resDeleted.hasPending, false);
+  assert.equal(v1DeliveredDeleted.pending, undefined);
+
+  // 4) Legacy metadata URL-only pending -> bare delivered rejected, explicit metadata:<json> advances cursor without resending!
+  const updatedIssue = { ...issue, state: 'closed', labels: [] };
+  const v1LegacyMeta = { ...structuredClone(v1Clean), pending: issue.html_url };
+  assert.throws(
+    () => prepareNextDelivery(v1LegacyMeta, updatedIssue, [], () => {}, { allowBaselineInit: false, resolvePending: 'delivered' }),
+    /refusing to clear and re-prepare/i
+  );
+  const targetMetaJson = JSON.stringify([updatedIssue.title, updatedIssue.state, updatedIssue.state_reason, []]);
+  const resMeta = prepareNextDelivery(v1LegacyMeta, updatedIssue, [], () => {}, {
+    allowBaselineInit: false,
+    resolvePending: 'delivered',
+    legacyCursor: `metadata:${targetMetaJson}`,
+  });
+  assert.equal(resMeta.status, 'up-to-date');
+  assert.equal(resMeta.hasPending, false);
+  assert.equal(v1LegacyMeta.metadata, targetMetaJson);
+
+  // Explicit reprepare still clears legacy pending and prepares fresh structured delivery.
   const reprepared = prepareNextDelivery(v1LegacyPending, issue, [comment], () => {}, {
     allowBaselineInit: false,
     resolvePending: 'reprepare',
   });
   assert.equal(reprepared.hasPending, true);
   assert.equal(reprepared.url, comment.html_url);
+});
+
+test('verifyRemoteCheckpoint refuses unconfirmed pending/committed cache save or byte mismatch (P2-12)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flux-watch-ckpt-'));
+  try {
+    const exp = path.join(dir, 'expected.json');
+    const res = path.join(dir, 'restored.json');
+    const payload = JSON.stringify({ version: 1, pending: { url: comment.html_url, text: 'hi' } });
+
+    // 1. Exact hit + identical bytes passes!
+    fs.writeFileSync(exp, payload);
+    fs.writeFileSync(res, payload);
+    const ok = verifyRemoteCheckpoint({
+      phase: 'pending',
+      expectedFile: exp,
+      restoredFile: res,
+      cacheHit: 'true',
+      matchedKey: 'upstream-5412-v2-10-1-pending',
+      expectedKey: 'upstream-5412-v2-10-1-pending',
+    });
+    assert.equal(ok.verified, true);
+    assert.equal(fs.existsSync(exp), false, 'temporary expected snapshot should be cleaned up');
+
+    // 2. Silent actions/cache/save failure (cache-hit=false) MUST fail and refuse webhook send!
+    const failedMessages = [];
+    fs.writeFileSync(exp, payload);
+    assert.throws(
+      () => verifyRemoteCheckpoint({
+        phase: 'pending',
+        expectedFile: exp,
+        restoredFile: res,
+        cacheHit: 'false',
+        matchedKey: '',
+        expectedKey: 'upstream-5412-v2-10-1-pending',
+        core: { setFailed: (m) => failedMessages.push(m) },
+      }),
+      /refusing to send Feishu webhook/i
+    );
+    assert.equal(failedMessages.length, 1);
+
+    // 3. Committed cursor save unconfirmed MUST report manual verification required!
+    fs.writeFileSync(exp, payload);
+    assert.throws(
+      () => verifyRemoteCheckpoint({
+        phase: 'committed',
+        expectedFile: exp,
+        restoredFile: res,
+        cacheHit: 'false',
+        matchedKey: '',
+        expectedKey: 'upstream-5412-v2-10-1-committed',
+      }),
+      /manual verification required/i
+    );
+
+    // 4. Restored content mismatch MUST fail!
+    fs.writeFileSync(exp, payload);
+    fs.writeFileSync(res, JSON.stringify({ version: 1, stale: true }));
+    assert.throws(
+      () => verifyRemoteCheckpoint({
+        phase: 'pending',
+        expectedFile: exp,
+        restoredFile: res,
+        cacheHit: 'true',
+        matchedKey: 'upstream-5412-v2-10-1-pending',
+        expectedKey: 'upstream-5412-v2-10-1-pending',
+      }),
+      /content mismatch/i
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

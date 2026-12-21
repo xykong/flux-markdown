@@ -35,11 +35,12 @@ bash scripts/diagnose-quicklook-session.sh
 - 同目录下的图片 (`./test-image.png`)
 - 子目录下的图片 (`./images/test-image.png`, `./images/logo.png`)
 - 含空格路径（使用尖括号包裹 `<./test images/test image.png>`）与百分比编码路径 (`./test-images/image%20(1).png`)
-- 上级目录图片（在 `Tests/fixtures/images/parent-link-test.md` 中引用 `../test-image.png`；在沙箱化 Quick Look 中受文档目录边界限制，可在宿主 App 中查看或授权父目录）
+- 位于当前用户主目录（Home）内可读的上级目录相对图片（例如在用户主目录下的本仓库中打开 `Tests/fixtures/images/parent-link-test.md`，其 `../test-image.png` 与文档共享可读公共祖先目录，在 Quick Look 与宿主 App 中均属于正常显示的正例）
 - Base64 内嵌图片 (`data:image/png;base64,...`)
 - 网络图片 (HTTPS，在开启外部图片加载时)
 
 ⚠️ **刻意拒绝或预期失败的用例（安全边界 / 负向测试）：**
+- 越出用户主目录（Home）可读边界的上级目录相对路径（例如位于 `/tmp` 或跨出用户主目录的 `../...` 引用）：受可读边界限制，需在宿主 App 中查看或授权对应目录
 - 绝对文件系统路径（如 `/Users/Shared/test-image.png` 或 `file:///Users/Shared/test-image.png`）：默认受文档目录边界拒绝
 - 系统目录图片（如 `/System/...`）：拒绝访问
 - 不存在的相对路径 (`./does-not-exist.png`)：显示错误占位符与上下文反馈入口

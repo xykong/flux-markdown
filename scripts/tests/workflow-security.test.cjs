@@ -462,6 +462,11 @@ test('merged PR labeler behavior: restricts release branch, strips code/comments
   // Merge into non-release branch must label nothing
   const nonRelease = await runWithBody('Fix #12', { baseRef: 'feature/experimental', defaultBranch: 'master' });
   assert.deepEqual(nonRelease.labeled, []);
+
+  // P3-16: CRLF fenced code blocks (~~~ and longer closing fences) must NOT swallow real issue refs after the fence!
+  const crlfRes = await runWithBody('~~~js\r\nFix #123\r\n~~~\r\nFix #456\r\n```md\r\nCloses #789\r\n````\r\nResolves #457\r\n');
+  assert.deepEqual(crlfRes.failed, []);
+  assert.deepEqual(crlfRes.labeled.map(([n]) => n), [456, 457]);
 });
 
 test('issue classifier behavior: re-reads live labels, paginates repo labels, and blocks lifecycle labels in all fields', async () => {
@@ -610,4 +615,102 @@ test('issue classifier behavior: re-reads live labels, paginates repo labels, an
     ['feature-request', 'renderer'],
     'Edited event matching live content must apply feature-request cleanly'
   );
+
+  // Case 4 (P2-15): Real Responses API payload starting with a `reasoning` item (no `content`) followed by
+  // a completed `message` item with `output_text` MUST be parsed and applied cleanly, while refusal/incomplete fail closed!
+  const reasoningState = { title: 'Crash on math', body: 'Repro', labels: [] };
+  const reasoningGithub = {
+    rest: {
+      issues: {
+        get: async () => ({ data: structuredClone(reasoningState) }),
+        listLabelsForRepo: () => {},
+        addLabels: async ({ labels }) => {
+          for (const l of labels) reasoningState.labels.push({ name: l });
+        },
+      },
+    },
+    paginate: async () => [{ name: 'bug' }, { name: 'renderer' }],
+  };
+  const reasoningProcess = {
+    env: {
+      AZURE_OPENAI_ENDPOINT: 'https://example.invalid/responses',
+      AZURE_OPENAI_API_KEY: 'test-key',
+      ISSUE_TITLE: 'Crash on math',
+      ISSUE_BODY: 'Repro',
+    },
+  };
+  const fakeFetchReasoning = async () => ({
+    ok: true,
+    json: async () => ({
+      status: 'completed',
+      output: [
+        { id: 'rs_1', type: 'reasoning', summary: [{ type: 'summary_text', text: 'Analyzing crash' }] },
+        {
+          id: 'msg_1',
+          type: 'message',
+          role: 'assistant',
+          status: 'completed',
+          content: [{ type: 'output_text', text: JSON.stringify({ type: 'bug', components: ['renderer'], platforms: [] }) }],
+        },
+      ],
+    }),
+  });
+  await runScript(reasoningGithub, context, {}, fakeFetchReasoning, reasoningProcess);
+  assert.deepEqual(reasoningState.labels.map(l => l.name), ['bug', 'renderer'], 'Leading reasoning item must not break Responses parsing');
+
+  // Case 5 (P3-15): Issue edited DURING repository label pagination MUST be caught by the final live-issue check!
+  const raceState = {
+    title: 'Crash on open',
+    body: 'App crashes',
+    labels: [],
+  };
+  const raceGithub = {
+    rest: {
+      issues: {
+        get: async () => ({ data: structuredClone(raceState) }),
+        listLabelsForRepo: () => {},
+        addLabels: async ({ labels }) => {
+          for (const l of labels) raceState.labels.push({ name: l });
+        },
+      },
+    },
+    paginate: async () => {
+      // Simulate user editing the issue from bug -> feature request while labels are paginating!
+      raceState.title = 'Feature: add dark theme toggle';
+      raceState.body = 'Please add a dark theme toggle.';
+      return [{ name: 'bug' }, { name: 'feature-request' }, { name: 'renderer' }];
+    },
+  };
+  const raceProcess = {
+    env: {
+      AZURE_OPENAI_ENDPOINT: 'https://example.invalid/responses',
+      AZURE_OPENAI_API_KEY: 'test-key',
+      ISSUE_TITLE: 'Crash on open',
+      ISSUE_BODY: 'App crashes',
+    },
+  };
+  await runScript(raceGithub, context, {}, fakeFetchBug, raceProcess);
+  assert.deepEqual(
+    raceState.labels.map(l => l.name),
+    [],
+    'Issue edit occurring during label pagination must prevent stale bug label from being applied'
+  );
+});
+
+test('feishu-upstream-watch workflow verifies exact-key pending & committed cache readback with no restore-keys (P2-12)', () => {
+  const wf = parseWorkflowYaml('feishu-upstream-watch.yml');
+  const steps = wf.jobs.watch.steps;
+  const verifyPending = steps.find(s => s.id === 'verify-pending-save');
+  const confirmPending = steps.find(s => s.id === 'confirm-pending-save');
+  const deliver = steps.find(s => s.id === 'deliver');
+  const verifyCommitted = steps.find(s => s.id === 'verify-committed-save');
+
+  assert.ok(verifyPending, 'must have exact-key verify-pending-save restore step');
+  assert.equal(verifyPending.with['restore-keys'], undefined, 'verify-pending-save must NOT use restore-keys');
+  assert.match(String(verifyPending.with.key), /-pending$/);
+  assert.ok(confirmPending, 'must have confirm-pending-save step');
+  assert.match(String(deliver.if || ''), /steps\.confirm-pending-save\.outcome\s*==\s*'success'/);
+  assert.ok(verifyCommitted, 'must have exact-key verify-committed-save restore step');
+  assert.equal(verifyCommitted.with['restore-keys'], undefined, 'verify-committed-save must NOT use restore-keys');
+  assert.match(String(verifyCommitted.with.key), /-committed$/);
 });

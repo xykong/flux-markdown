@@ -152,8 +152,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var lastCommittedWindowStartByte: UInt64 = 0
     private var rendererNeedsReload = false
     private var currentURLOriginallySymlink = false
-    /// Test-injectable preference instance (defaults to `AppearancePreference.shared`).
-    internal var appearancePreferences: AppearancePreference = .shared
+    /// Test-injectable default preference provider used during initialization (defaults to `AppearancePreference.shared`).
+    internal static var defaultAppearancePreferencesProvider: () -> AppearancePreference = { .shared }
+    /// Test-injectable preference instance (initialized from `defaultAppearancePreferencesProvider`).
+    internal var appearancePreferences: AppearancePreference = PreviewViewController.defaultAppearancePreferencesProvider()
     /// Test-injectable opener for "Open in FluxMarkdown" reading handoffs (defaults to `SearchLaunchClient.openForReading`).
     internal var readingDocumentOpener: (URL, @escaping (Bool) -> Void) -> Void = SearchLaunchClient.openForReading
     /// Test-injectable runner for `callAsyncJavaScript` in `renderPendingMarkdown`.
@@ -466,13 +468,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     public override init(nibName nibNameOrNil: NSNib.Name?, bundle nibBundleOrNil: Bundle?) {
         super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
         os_log("🔵 init(nibName:bundle:) called", log: logger, type: .debug)
-        LocalizationManager.bootstrap(initialPreference: AppearancePreference.shared.uiLanguage)
+        LocalizationManager.bootstrap(initialPreference: appearancePreferences.uiLanguage)
     }
 
     public required init?(coder: NSCoder) {
         super.init(coder: coder)
         os_log("🔵 init(coder:) called", log: logger, type: .debug)
-        LocalizationManager.bootstrap(initialPreference: AppearancePreference.shared.uiLanguage)
+        LocalizationManager.bootstrap(initialPreference: appearancePreferences.uiLanguage)
     }
     
     private var themeButton: CircularToolbarButton!
@@ -626,15 +628,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
         logScreenEnvironment(context: "loadView-BEFORE")
 
-        if Self.shouldClearInvalidPersistedSize(AppearancePreference.shared.quickLookSize) {
+        if Self.shouldClearInvalidPersistedSize(appearancePreferences.quickLookSize) {
             os_log("🔵 Auto-clearing invalid persisted size: %.0f x %.0f",
                    log: logger, type: .default,
-                   AppearancePreference.shared.quickLookSize?.width ?? 0,
-                   AppearancePreference.shared.quickLookSize?.height ?? 0)
-            AppearancePreference.shared.quickLookSize = nil
+                   appearancePreferences.quickLookSize?.width ?? 0,
+                   appearancePreferences.quickLookSize?.height ?? 0)
+            appearancePreferences.quickLookSize = nil
         }
 
-        if let clampedSize = Self.clampPersistedSizeForRestore(AppearancePreference.shared.quickLookSize) {
+        if let clampedSize = Self.clampPersistedSizeForRestore(appearancePreferences.quickLookSize) {
             let targetScreen = getTargetScreen()
             let constrainedSize = constrainSizeToScreen(clampedSize, screen: targetScreen)
             os_log("🔵 Restoring saved size: %.0f x %.0f (constrained to %.0f x %.0f)",
@@ -939,7 +941,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
            let size = self.currentSize,
            Self.isSizeValidForPersistence(size) {
             os_log("📊 [viewWillDisappear] Saving final size after user resize: %.0fx%.0f", log: logger, type: .default, size.width, size.height)
-            AppearancePreference.shared.quickLookSize = size
+            appearancePreferences.quickLookSize = size
         } else {
             os_log("📊 [viewWillDisappear] Skipping save - no user resize detected or size too small", log: logger, type: .default)
         }
@@ -947,9 +949,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         // An offset in a tail window means nothing for the beginning shown next time.
         if let url = currentURL, !showsTailWindow {
             let log = self.logger
+            let preferences = self.appearancePreferences
             webView?.evaluateJavaScript("window.scrollY || document.documentElement.scrollTop") { result, error in
                 if let scrollY = result as? Double, scrollY >= 0 {
-                    AppearancePreference.shared.setScrollPosition(for: url.path, value: scrollY)
+                    preferences.setScrollPosition(for: url.path, value: scrollY)
                     os_log("📊 [viewWillDisappear] Saved scroll position: %.0f for %{private}@",
                            log: log, type: .debug, scrollY, url.lastPathComponent)
                 } else if let error = error {
@@ -2386,7 +2389,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             )
             return
         }
-        if message.name == "blockCopy" { blockCopyBridge.handle(message, generation: errorRegistry.scope.uuidString, enabled: AppearancePreference.shared.showCopyButtons && currentPreviewMode != .compact); return }
+        if message.name == "blockCopy" { blockCopyBridge.handle(message, generation: errorRegistry.scope.uuidString, enabled: appearancePreferences.showCopyButtons && currentPreviewMode != .compact); return }
         if message.name == "errorFeedback" { errorRegistry.handle(message.body); return }
         if message.name == "logger", let body = message.body as? String {
             os_log("🟢 JS Log: %{private}@", log: logger, type: .debug, body)
@@ -2613,7 +2616,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         didUserResizeSinceOpen = true
         if let size = self.currentSize, Self.isSizeValidForPersistence(size) {
             os_log("📊 [windowDidEndLiveResize] Saving size: %.0fx%.0f", log: logger, type: .default, size.width, size.height)
-            AppearancePreference.shared.quickLookSize = size
+            appearancePreferences.quickLookSize = size
         } else {
             os_log("📊 [windowDidEndLiveResize] Skipping save - size too small or nil", log: logger, type: .default)
         }

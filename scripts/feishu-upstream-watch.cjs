@@ -16,36 +16,109 @@ function writeFileAtomic(file, content) {
 /**
  * Resolve an existing pending record explicitly via operator action ('delivered', 'retry', or 'reprepare'),
  * or fail closed if an unresolved pending delivery exists from an interrupted prior run.
+ * For legacy URL-only pending records lacking `nextState`, `delivered` NEVER silently clears and
+ * falls through to auto-resend; the operator must supply `legacyCursor` identifying the exact
+ * delivered comment timestamp (`comment:<id>:<updated_at>`), deleted comment (`deleted:<id>`),
+ * or metadata JSON (`metadata:<json>`) (P2-13).
  * Returns:
  *   'none'     - no pending record existed
  *   'cleared'  - pending record was resolved and removed
  *   'replay'   - structured pending record is preserved intact for verbatim retry delivery
  */
-function resolvePendingIfRequested(state, save, resolvePending) {
+function resolvePendingIfRequested(state, issue, comments, save, resolvePending, legacyCursor = '') {
   if (!state.pending) return 'none';
   const action = String(resolvePending || '').trim().toLowerCase();
   const isStructured = typeof state.pending === 'object' && typeof state.pending.text === 'string' && state.pending.text.length > 0;
+  const hasNextState = typeof state.pending === 'object' && state.pending.nextState && typeof state.pending.nextState === 'object';
+  const target = typeof state.pending === 'string' ? state.pending : (state.pending?.url || 'unknown');
   if (!action || action === 'none') {
-    const target = typeof state.pending === 'string' ? state.pending : state.pending.url;
     throw new Error(`Delivery pending manual verification: ${target}`);
   }
   if (action === 'delivered') {
-    if (typeof state.pending === 'object' && state.pending.nextState) {
+    if (hasNextState) {
       if (state.pending.nextState.metadata !== undefined) state.metadata = state.pending.nextState.metadata;
       if (state.pending.nextState.commentId !== undefined) {
         state.comments[state.pending.nextState.commentId] = state.pending.nextState.updatedAt;
       }
+      delete state.pending;
+      save();
+      return 'cleared';
     }
+    // Legacy URL-only pending record (lacking nextState): require explicit cursor confirmation
+    // so marking delivered can NEVER silently clear and re-send the same item (P2-13).
+    const cursor = String(legacyCursor || '').trim();
+    const commentMatch = String(target).match(/#issuecomment-(\d+)$/);
+    if (commentMatch) {
+      const commentId = commentMatch[1];
+      const liveComment = (comments || []).find(c => String(c.id) === commentId);
+      if (!cursor) {
+        const hint = liveComment
+          ? `comment:${commentId}:${liveComment.updated_at}`
+          : `deleted:${commentId}`;
+        throw new Error(
+          `Legacy pending record (${target}) has no saved cursor transition (nextState); ` +
+          `refusing to clear and re-prepare automatically. Verify what Feishu received and re-run with ` +
+          `resolve_pending=delivered and legacy_cursor=${hint} (or the exact delivered updated_at).`
+        );
+      }
+      if (cursor === `deleted:${commentId}`) {
+        if (liveComment) {
+          throw new Error(
+            `Legacy cursor ${cursor} rejected because comment #${commentId} still exists upstream ` +
+            `(updated_at=${liveComment.updated_at}); confirm exact delivered timestamp instead.`
+          );
+        }
+        delete state.pending;
+        save();
+        return 'cleared';
+      }
+      const prefix = `comment:${commentId}:`;
+      if (!cursor.startsWith(prefix) || cursor.length <= prefix.length) {
+        throw new Error(
+          `Invalid legacy_cursor for ${target}: expected '${prefix}<updated_at>' or 'deleted:${commentId}'.`
+        );
+      }
+      const confirmedUpdatedAt = cursor.slice(prefix.length).trim();
+      if (!confirmedUpdatedAt) {
+        throw new Error(`Empty updated_at in legacy_cursor for ${target}.`);
+      }
+      if (!state.comments || typeof state.comments !== 'object') state.comments = {};
+      state.comments[commentId] = confirmedUpdatedAt;
+      delete state.pending;
+      save();
+      return 'cleared';
+    }
+
+    // Legacy issue-level metadata pending record
+    const currentMeta = issue ? metadata(issue) : '';
+    if (!cursor) {
+      throw new Error(
+        `Legacy metadata pending record (${target}) has no saved cursor transition (nextState); ` +
+        `refusing to clear and re-prepare automatically. Verify what Feishu received and re-run with ` +
+        `resolve_pending=delivered and legacy_cursor=metadata:${currentMeta}`
+      );
+    }
+    const metaPrefix = 'metadata:';
+    if (!cursor.startsWith(metaPrefix) || cursor.length <= metaPrefix.length) {
+      throw new Error(`Invalid legacy_cursor for metadata record ${target}: expected 'metadata:<json>'.`);
+    }
+    const confirmedMeta = cursor.slice(metaPrefix.length);
+    try {
+      JSON.parse(confirmedMeta);
+    } catch {
+      throw new Error(`Invalid JSON in metadata legacy_cursor for ${target}.`);
+    }
+    state.metadata = confirmedMeta;
     delete state.pending;
     save();
     return 'cleared';
   }
   if (action === 'retry') {
     if (!isStructured) {
-      const target = typeof state.pending === 'string' ? state.pending : (state.pending?.url || 'unknown');
       throw new Error(
-        `Legacy pending record (${target}) has no saved message payload to replay verbatim; ` +
-        `verify Feishu and re-run with resolve_pending=delivered or resolve_pending=reprepare.`
+        `Legacy pending record (${target}) has no saved message payload or cursor transition to replay verbatim; ` +
+        `if not delivered, re-run with resolve_pending=reprepare; if already delivered, re-run with ` +
+        `resolve_pending=delivered AND explicit legacy_cursor confirmation.`
       );
     }
     // Keep the stored pending object (original text + exact cursor transition) intact so retry
@@ -62,15 +135,65 @@ function resolvePendingIfRequested(state, save, resolvePending) {
 }
 
 /**
+ * Verify that an actions/cache/save actually persisted remotely via exact-key readback (no restore-keys)
+ * and byte-for-byte comparison against the expected local snapshot (P2-12).
+ */
+function verifyRemoteCheckpoint({ phase, expectedFile, restoredFile, cacheHit, matchedKey, expectedKey, core }) {
+  const hit = String(cacheHit || '').trim().toLowerCase() === 'true';
+  const matched = String(matchedKey || '').trim();
+  const expected = String(expectedKey || '').trim();
+  const cleanupExpected = () => {
+    try { fs.unlinkSync(expectedFile); } catch {}
+  };
+  if (!expected) {
+    cleanupExpected();
+    throw new Error(`Remote ${phase} checkpoint verification missing expectedKey`);
+  }
+  if (!hit || matched !== expected) {
+    cleanupExpected();
+    const detail = phase === 'pending'
+      ? `Remote pending checkpoint save was NOT confirmed (cache-hit=${cacheHit}, matched=${matched || 'none'}, expected=${expected}); refusing to send Feishu webhook.`
+      : `Remote committed cursor save was NOT confirmed (cache-hit=${cacheHit}, matched=${matched || 'none'}, expected=${expected}); manual verification required because delivery may already have occurred.`;
+    if (core && typeof core.setFailed === 'function') core.setFailed(detail);
+    throw new Error(detail);
+  }
+  if (!fs.existsSync(expectedFile) || !fs.existsSync(restoredFile)) {
+    cleanupExpected();
+    const detail = `Remote ${phase} checkpoint readback file missing (expected=${fs.existsSync(expectedFile)}, restored=${fs.existsSync(restoredFile)}).`;
+    if (core && typeof core.setFailed === 'function') core.setFailed(detail);
+    throw new Error(detail);
+  }
+  const expectedBytes = fs.readFileSync(expectedFile);
+  const restoredBytes = fs.readFileSync(restoredFile);
+  cleanupExpected();
+  if (!expectedBytes.equals(restoredBytes)) {
+    const detail = `Remote ${phase} checkpoint readback content mismatch for key ${expected}; refusing to proceed.`;
+    if (core && typeof core.setFailed === 'function') core.setFailed(detail);
+    throw new Error(detail);
+  }
+  if (core && typeof core.info === 'function') {
+    core.info(`Verified remote ${phase} checkpoint persistence (${expected}, ${restoredBytes.length} bytes).`);
+  }
+  return { verified: true, phase, key: expected, bytes: restoredBytes.length };
+}
+
+/**
  * Phase 1 (Prepare): Inspect upstream state and queue at most ONE pending delivery into `state.pending`
  * WITHOUT sending any network notification. The workflow commits this state to remote durable cache
- * BEFORE Phase 2 (`deliverPending`) sends the webhook, so runner loss after webhook acceptance
- * still restores `state.pending` on the next run and never double-sends.
+ * and verifies exact-key readback BEFORE Phase 2 (`deliverPending`) sends the webhook, so runner loss
+ * after webhook acceptance still restores `state.pending` on the next run and never double-sends.
  */
 function prepareNextDelivery(state, issue, comments, save, options = {}) {
   const allowBaselineInit = options.allowBaselineInit !== undefined ? Boolean(options.allowBaselineInit) : true;
   const restoredFromV1 = Boolean(options.restoredFromV1);
-  const pendingAction = resolvePendingIfRequested(state, save, options.resolvePending);
+  const pendingAction = resolvePendingIfRequested(
+    state,
+    issue,
+    comments,
+    save,
+    options.resolvePending,
+    options.legacyCursor
+  );
 
   if (pendingAction === 'replay') {
     return { status: 'pending-retrying', hasPending: true, url: state.pending.url };
@@ -185,6 +308,7 @@ async function runPrepare({ github, context, core }) {
   const state = exists ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
   const allowBaselineInit = context.payload.inputs?.initialize_baseline === 'true' || process.env.UPSTREAM_ALLOW_BASELINE_INIT === 'true';
   const resolvePending = context.payload.inputs?.resolve_pending || process.env.UPSTREAM_RESOLVE_PENDING || 'none';
+  const legacyCursor = context.payload.inputs?.legacy_cursor || process.env.UPSTREAM_LEGACY_CURSOR || '';
   const matchedKey = String(process.env.UPSTREAM_CACHE_MATCHED_KEY || '');
   const restoredFromV1 = matchedKey.startsWith('upstream-5412-v1-');
   const save = () => writeFileAtomic(file, JSON.stringify(state));
@@ -194,7 +318,7 @@ async function runPrepare({ github, context, core }) {
     await send(`Parameter Foundry 上游通知连接测试：仅监控 #5412，新评论和状态变化将转发到本群。\n${issue.html_url}`);
   }
 
-  const result = prepareNextDelivery(state, issue, comments, save, { allowBaselineInit, resolvePending, restoredFromV1 });
+  const result = prepareNextDelivery(state, issue, comments, save, { allowBaselineInit, resolvePending, legacyCursor, restoredFromV1 });
   core.setOutput('has_pending', result.hasPending ? 'true' : 'false');
   core.setOutput('state_status', result.status);
   core.info(`Upstream watch prepare completed: ${result.status}`);
@@ -221,6 +345,7 @@ async function run(ctx) {
 module.exports = {
   prepareNextDelivery,
   deliverPending,
+  verifyRemoteCheckpoint,
   reconcile,
   runPrepare,
   runDeliver,
