@@ -257,21 +257,46 @@ PY
 )
 
 # If the source bundle includes Sparkle.framework, run an in-process Objective-C check against
-# Sparkle's own SUAppcastItem / SUStandardVersionComparator so we verify the real framework accepts
-# this HTTP feed and considers the candidate newer than the disposable old app (P2-07).
-SPARKLE_FW="$SOURCE_APP/Contents/Frameworks/Sparkle.framework"
-if [ -d "$SPARKLE_FW" ] && [ -x /usr/bin/clang ]; then
+# Sparkle's own SUAppcastItem / SUStandardVersionComparator via dlopen (no Headers required) so we
+# prove the bundled Sparkle.framework itself parses the HTTP feed and selects the candidate (P2-07).
+SPARKLE_BIN="$SOURCE_APP/Contents/Frameworks/Sparkle.framework/Sparkle"
+if [ -f "$SPARKLE_BIN" ] && [ -x /usr/bin/clang ]; then
     SPARKLE_PROBE_SRC="$WORK_DIR/sparkle_probe.m"
     SPARKLE_PROBE_BIN="$WORK_DIR/sparkle_probe"
     cat > "$SPARKLE_PROBE_SRC" <<'OBJC'
 #import <Foundation/Foundation.h>
-#import <Sparkle/Sparkle.h>
+#import <dlfcn.h>
+
+@protocol FluxSUAppcastItem <NSObject>
+@property (nonatomic, copy, readonly) NSString *versionString;
+@property (nonatomic, copy, readonly) NSString *displayVersionString;
+@property (nonatomic, readonly, nullable) NSURL *fileURL;
+- (nullable instancetype)initWithDictionary:(NSDictionary *)dict
+                              relativeToURL:(nullable NSURL *)appcastURL
+                              failureReason:(NSString * _Nullable __autoreleasing * _Nullable)error;
+@end
+
+@protocol FluxSUVersionComparator <NSObject>
++ (id<FluxSUVersionComparator>)defaultComparator;
+- (NSComparisonResult)compareVersion:(NSString *)versionA toVersion:(NSString *)versionB;
+@end
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc < 4) return 2;
-        NSString *feedURLStr = [NSString stringWithUTF8String:argv[1]];
-        NSString *oldBuild = [NSString stringWithUTF8String:argv[2]];
-        NSString *expectedVersion = [NSString stringWithUTF8String:argv[3]];
+        if (argc < 5) return 2;
+        if (!dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL)) {
+            fprintf(stderr, "Failed to load Sparkle.framework: %s\n", dlerror());
+            return 1;
+        }
+        Class itemCls = NSClassFromString(@"SUAppcastItem");
+        Class cmpCls = NSClassFromString(@"SUStandardVersionComparator");
+        if (!itemCls || !cmpCls) {
+            fprintf(stderr, "Missing SUAppcastItem or SUStandardVersionComparator in Sparkle.framework\n");
+            return 1;
+        }
+        NSString *feedURLStr = [NSString stringWithUTF8String:argv[2]];
+        NSString *oldBuild = [NSString stringWithUTF8String:argv[3]];
+        NSString *expectedVersion = [NSString stringWithUTF8String:argv[4]];
         NSData *xmlData = [NSData dataWithContentsOfURL:[NSURL URLWithString:feedURLStr]];
         if (!xmlData) { fprintf(stderr, "Failed to fetch loopback appcast\n"); return 1; }
         NSXMLDocument *doc = [[NSXMLDocument alloc] initWithData:xmlData options:0 error:nil];
@@ -286,6 +311,8 @@ int main(int argc, const char *argv[]) {
         NSString *length = [[enc attributeForName:@"length"] stringValue];
         NSDictionary *dict = @{
             @"title": [[[item elementsForName:@"title"] firstObject] stringValue] ?: @"",
+            @"sparkle:version": verStr ?: @"",
+            @"sparkle:shortVersionString": shortVer ?: @"",
             @"enclosure": @{
                 @"url": encURLStr ?: @"",
                 @"sparkle:version": verStr ?: @"",
@@ -296,8 +323,10 @@ int main(int argc, const char *argv[]) {
             },
         };
         NSString *errMsg = nil;
-        SUAppcastItem *parsed = [[SUAppcastItem alloc] initWithDictionary:dict relativeToURL:[NSURL URLWithString:feedURLStr] failureReason:&errMsg];
-        if (!parsed) {
+        id<FluxSUAppcastItem> parsed = [[itemCls alloc] initWithDictionary:dict
+                                                             relativeToURL:[NSURL URLWithString:feedURLStr]
+                                                             failureReason:&errMsg];
+        if (!parsed || !parsed.fileURL) {
             fprintf(stderr, "Sparkle SUAppcastItem rejected local feed: %s\n", [errMsg UTF8String]);
             return 1;
         }
@@ -305,8 +334,8 @@ int main(int argc, const char *argv[]) {
             fprintf(stderr, "Sparkle displayVersionString mismatch: %s\n", [parsed.displayVersionString UTF8String]);
             return 1;
         }
-        NSComparisonResult cmp = [[SUStandardVersionComparator defaultComparator] compareVersion:oldBuild toVersion:parsed.versionString];
-        if (cmp != NSOrderedAscending) {
+        id<FluxSUVersionComparator> cmp = [(id)cmpCls defaultComparator];
+        if ([cmp compareVersion:oldBuild toVersion:parsed.versionString] != NSOrderedAscending) {
             fprintf(stderr, "Sparkle did not consider candidate newer than old build\n");
             return 1;
         }
@@ -314,10 +343,9 @@ int main(int argc, const char *argv[]) {
     }
 }
 OBJC
-    if /usr/bin/clang -fobjc-arc -framework Foundation -F "$SOURCE_APP/Contents/Frameworks" -framework Sparkle -Wl,-rpath,"$SOURCE_APP/Contents/Frameworks" "$SPARKLE_PROBE_SRC" -o "$SPARKLE_PROBE_BIN" 2>/dev/null; then
-        "$SPARKLE_PROBE_BIN" "$APPCAST_FEED_URI" "$OLD_BUILD" "$ORIG_VERSION"
-        echo "✅ Real Sparkle.framework SUAppcastItem parsed loopback HTTP feed and selected v$ORIG_VERSION"
-    fi
+    /usr/bin/clang -fobjc-arc -framework Foundation "$SPARKLE_PROBE_SRC" -o "$SPARKLE_PROBE_BIN"
+    "$SPARKLE_PROBE_BIN" "$SPARKLE_BIN" "$APPCAST_FEED_URI" "$OLD_BUILD" "$ORIG_VERSION"
+    echo "✅ Real Sparkle.framework SUAppcastItem parsed loopback HTTP feed and selected v$ORIG_VERSION"
     rm -f "$SPARKLE_PROBE_SRC" "$SPARKLE_PROBE_BIN"
 fi
 
