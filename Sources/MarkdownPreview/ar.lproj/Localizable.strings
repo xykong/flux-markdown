@@ -50,6 +50,9 @@
 "Check the search expression, or open the document in FluxMarkdown and press Command-F." = "تحقق من تعبير البحث، أو افتح المستند في FluxMarkdown واضغط Command-F.";
 "Open the document in FluxMarkdown. You can also run Repair Quick Look from the Help menu." = "افتح المستند في FluxMarkdown. يمكنك أيضًا تشغيل «إصلاح نظرة سريعة» من قائمة المساعدة.";
 "Open the document in FluxMarkdown to read beyond the preview limits." = "افتح المستند في FluxMarkdown لتقرأ ما يتجاوز حدود المعاينة.";
+"Quick Look can only read images inside your home folder. Open the document in FluxMarkdown to see them." = "لا تستطيع نظرة سريعة قراءة الصور إلا داخل مجلد المستخدم الرئيسي. افتح المستند في FluxMarkdown لرؤيتها.";
+"Quick Look only shows images whose path is relative to the document. Open the document in FluxMarkdown to see the others." = "تعرض نظرة سريعة فقط الصور التي يكون مسارها نسبيًا إلى المستند. افتح المستند في FluxMarkdown لرؤية بقية الصور.";
+"An image file was not found. Open the document in FluxMarkdown to see which one, then correct its path in your editor." = "لم يُعثر على ملف صورة. افتح المستند في FluxMarkdown لمعرفة أيّ ملف، ثم صحّح مساره في محررك.";
 "Only the first 2 MB is shown. Click Follow Changes to see the end, or open the document in FluxMarkdown to read all of it." = "تُعرض أول 2 MB فقط. انقر «متابعة التغييرات» لرؤية النهاية، أو افتح المستند في FluxMarkdown لقراءته كاملًا.";
 "Only the first 2 MB is shown. Click Follow Changes to see the end. The file is too large to open in FluxMarkdown." = "تُعرض أول 2 MB فقط. انقر «متابعة التغييرات» لرؤية النهاية. الملف أكبر من أن يُفتح في FluxMarkdown.";
 "Open the destination in your browser or editor. You can copy a report if this keeps happening." = "افتح الوجهة في متصفحك أو محررك. يمكنك نسخ تقرير إذا استمر حدوث ذلك.";
