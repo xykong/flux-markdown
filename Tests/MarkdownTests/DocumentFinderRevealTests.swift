@@ -190,11 +190,11 @@ final class DocumentFinderRevealTests: XCTestCase {
 
         DocumentFinderReveal.revealAsync(
             fileURL,
-            inspect: { _ in
+            inspector: { _ in
                 inspectedOffMain = !Thread.isMainThread
                 enteredInspect.fulfill()
                 _ = gate.wait(timeout: .now() + 3)
-                return .ready(fileURL)
+                return .exists
             },
             activateFileViewer: { _ in },
             completion: { outcome in

@@ -46,8 +46,8 @@ jobs:
             CONFIGURATION_BUILD_DIR="$PWD/build/release" CODE_SIGN_IDENTITY=- -quiet
           scripts/verify-release-entitlements.sh --expected-version "$(cat .version)" build/release/FluxMarkdown.app
           python3 scripts/issue64/asset-closure.py \
-            build/release/FluxMarkdown.app/Contents/Resources/WebRenderer \
-            --extension-bundle build/release/FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex/Contents/Resources/WebRenderer
+            build/release/FluxMarkdown.app/Contents/Resources/dist \
+            --extension-bundle build/release/FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex/Contents/Resources/dist
       - name: Package signed bundle and provenance
         run: |
           mkdir -p build/artifacts

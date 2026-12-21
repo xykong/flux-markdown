@@ -22,7 +22,7 @@ enum DocumentFinderReveal {
         let recoveryAction: () -> Void
     }
 
-    private enum Inspection {
+    enum Inspection {
         case exists
         case invalidURL
         case missingFile(parentDirectory: URL?, error: NSError)
@@ -51,6 +51,7 @@ enum DocumentFinderReveal {
 
     static func revealAsync(
         _ url: URL,
+        inspector: @escaping (URL) -> Inspection = { inspect($0) },
         activateFileViewer: @escaping ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) },
         completion: @escaping (Outcome) -> Void = { _ in }
     ) {
@@ -59,7 +60,7 @@ enum DocumentFinderReveal {
             return
         }
         ioQueue.async {
-            let inspection = inspect(url)
+            let inspection = inspector(url)
             DispatchQueue.main.async {
                 switch inspection {
                 case .exists:

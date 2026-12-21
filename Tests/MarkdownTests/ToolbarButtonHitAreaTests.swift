@@ -264,9 +264,9 @@ final class ToolbarButtonHitAreaTests: XCTestCase {
             "Main document windows should show the existing native toast feedback for reload success/failure and reset zoom."
         )
         XCTAssertTrue(
-            mainWebViewSource.contains("private func reloadFromDisk(url: URL, force: Bool = false, completion: ((Bool) -> Void)? = nil)")
-                && mainWebViewSource.contains("NotificationCenter.default.post(name: success ? .reloadFileSucceeded : .reloadFileFailed, object: window)")
-                && mainWebViewSource.contains("reloadFromDisk(url: url, force: true) { success in")
+            mainWebViewSource.contains("private func reloadFromDisk(url: URL, force: Bool = false, completion: ((Bool?) -> Void)? = nil)")
+                && mainWebViewSource.contains("NotificationCenter.default.post(name: succeeded ? .reloadFileSucceeded : .reloadFileFailed, object: window)")
+                && mainWebViewSource.contains("reloadFromDisk(url: url, force: true) { [weak window] outcome in")
                 && mainWebViewSource.contains("NotificationCenter.default.post(name: .resetZoomCompleted, object: window)"),
             "Main WebView toolbar commands should report visible feedback through window-scoped notifications."
         )

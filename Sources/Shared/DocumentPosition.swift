@@ -28,7 +28,7 @@ struct DocumentOpenRequest {
         if let placement { components.queryItems?.append(contentsOf: placement.queryItems) }
         return components.url
     }
-    private static let allowedQueryNames: Set<String> = ["path", "find", "line", "x", "y", "w", "h", "d"]
+    private static let allowedQueryNames: Set<String> = ["path", "find", "line", "frame", "screen"]
     private static let maxURLLengthBytes = 8192
 
     init?(url: URL) {
