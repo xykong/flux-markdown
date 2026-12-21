@@ -7,3 +7,30 @@ struct RenderFeatureConfiguration: Equatable {
     var typst: Bool
     var codeTheme: String
 }
+
+/// Decides whether a preview render can safely take the theme-only fast path
+/// (`window.updateTheme`) instead of performing a full render that rebuilds
+/// local image allowlists, inline SVG data, and cache-busted resource URLs.
+enum RenderExecutionPolicy {
+    static func shouldUseThemeOnlyFastPath(
+        forceFullRender: Bool,
+        isPreviewMode: Bool,
+        wasPreviewMode: Bool,
+        renderingPositionContent: Bool,
+        contentUnchanged: Bool,
+        fileURLUnchanged: Bool,
+        truncatedUnchanged: Bool,
+        featuresUnchanged: Bool,
+        presentationUnchanged: Bool
+    ) -> Bool {
+        !forceFullRender
+            && truncatedUnchanged
+            && !renderingPositionContent
+            && featuresUnchanged
+            && fileURLUnchanged
+            && contentUnchanged
+            && isPreviewMode
+            && wasPreviewMode
+            && presentationUnchanged
+    }
+}

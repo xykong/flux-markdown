@@ -213,7 +213,7 @@ struct MarkdownWebView: NSViewRepresentable {
                                        appearanceMode: self.lastAppearanceMode, baseFontSize: self.lastBaseFontSize, enableMermaid: self.lastEnableMermaid,
                                        enableKatex: self.lastEnableKatex, enableEmoji: self.lastEnableEmoji, enableTypst: self.lastEnableTypst,
                                        codeHighlightTheme: self.lastCodeHighlightTheme, collapseBlockquotesByDefault: self.lastCollapseBlockquotesByDefault,
-                                       showLineNumbers: self.lastShowLineNumbers, showCopyButtons: self.lastShowCopyButtons)
+                                       showLineNumbers: self.lastShowLineNumbers, showCopyButtons: self.lastShowCopyButtons, forceFullRender: true)
                 }
             }
             armRendererTimeout(); webView.reload()
@@ -568,9 +568,21 @@ struct MarkdownWebView: NSViewRepresentable {
             }
         }
 
-        private func executeRender(webView: WKWebView, content: String, fileURL: URL?, viewMode: ViewMode, appearanceMode: AppearanceMode, baseFontSize: Double, enableMermaid: Bool, enableKatex: Bool, enableEmoji: Bool, enableTypst: Bool, codeHighlightTheme: String, collapseBlockquotesByDefault: Bool, showLineNumbers: Bool = false, showCopyButtons: Bool = true) {
+        private func executeRender(webView: WKWebView, content: String, fileURL: URL?, viewMode: ViewMode, appearanceMode: AppearanceMode, baseFontSize: Double, enableMermaid: Bool, enableKatex: Bool, enableEmoji: Bool, enableTypst: Bool, codeHighlightTheme: String, collapseBlockquotesByDefault: Bool, showLineNumbers: Bool = false, showCopyButtons: Bool = true, forceFullRender: Bool = false) {
             let features = RenderFeatureConfiguration(fontSize: baseFontSize, mermaid: enableMermaid, katex: enableKatex, emoji: enableEmoji, typst: enableTypst, codeTheme: codeHighlightTheme)
-            let onlyThemeChanged = lastRenderedTruncated == (diskIsTruncated ?? modelIsTruncated) && !renderingPositionContent && lastRenderedFeatures == features && (fileURL == lastRenderedFileURL) && (content == lastRenderedContent) && (viewMode == .preview) && (viewMode == lastViewMode) && (collapseBlockquotesByDefault == lastCollapseBlockquotesByDefault) && (showLineNumbers == lastShowLineNumbers) && (showCopyButtons == lastShowCopyButtons)
+            let onlyThemeChanged = RenderExecutionPolicy.shouldUseThemeOnlyFastPath(
+                forceFullRender: forceFullRender,
+                isPreviewMode: viewMode == .preview,
+                wasPreviewMode: lastViewMode == .preview,
+                renderingPositionContent: renderingPositionContent,
+                contentUnchanged: content == lastRenderedContent,
+                fileURLUnchanged: fileURL == lastRenderedFileURL,
+                truncatedUnchanged: lastRenderedTruncated == (diskIsTruncated ?? modelIsTruncated),
+                featuresUnchanged: lastRenderedFeatures == features,
+                presentationUnchanged: collapseBlockquotesByDefault == lastCollapseBlockquotesByDefault
+                    && showLineNumbers == lastShowLineNumbers
+                    && showCopyButtons == lastShowCopyButtons
+            )
             if onlyThemeChanged {
                 os_log("🔵 FAST PATH: only theme changed, viewMode=%{public}@ lastViewMode=%{public}@", log: logger, type: .debug, String(describing: viewMode), String(describing: lastViewMode))
                 let theme: String
@@ -1027,21 +1039,31 @@ struct MarkdownWebView: NSViewRepresentable {
                         self.lastKnownFileSize = attrs[.size] as? UInt64 ?? 0
                         self.lastKnownFileModificationDate = attrs[.modificationDate] as? Date
                         guard let webView = self.currentWebView else { completion?(false); return }
-                self.executeRender(
-                    webView: webView,
-                    content: newContent,
-                    fileURL: url,
-                    viewMode: self.lastViewMode,
-                    appearanceMode: self.lastAppearanceMode,
-                    baseFontSize: self.lastBaseFontSize,
-                    enableMermaid: self.lastEnableMermaid,
-                    enableKatex: self.lastEnableKatex,
-                    enableEmoji: self.lastEnableEmoji,
-                    enableTypst: self.lastEnableTypst,
-                    codeHighlightTheme: self.lastCodeHighlightTheme,
-                    collapseBlockquotesByDefault: self.lastCollapseBlockquotesByDefault,
-                    showLineNumbers: self.lastShowLineNumbers, showCopyButtons: self.lastShowCopyButtons
-                )
+                        let runReloadRender = { [weak self, weak webView] in
+                            guard let self, let webView else { return }
+                            self.executeRender(
+                                webView: webView,
+                                content: newContent,
+                                fileURL: url,
+                                viewMode: self.lastViewMode,
+                                appearanceMode: self.lastAppearanceMode,
+                                baseFontSize: self.lastBaseFontSize,
+                                enableMermaid: self.lastEnableMermaid,
+                                enableKatex: self.lastEnableKatex,
+                                enableEmoji: self.lastEnableEmoji,
+                                enableTypst: self.lastEnableTypst,
+                                codeHighlightTheme: self.lastCodeHighlightTheme,
+                                collapseBlockquotesByDefault: self.lastCollapseBlockquotesByDefault,
+                                showLineNumbers: self.lastShowLineNumbers,
+                                showCopyButtons: self.lastShowCopyButtons,
+                                forceFullRender: true
+                            )
+                        }
+                        if self.isWebViewLoaded {
+                            runReloadRender()
+                        } else {
+                            self.pendingRender = runReloadRender
+                        }
                         completion?(true)
                     } catch {
                         os_log("Reload failed: %{public}@", log: self.logger, type: .error, error.localizedDescription)
