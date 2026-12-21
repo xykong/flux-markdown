@@ -15,14 +15,27 @@ function stripHyphensAndUnderscores(text: string): string {
 }
 
 /**
- * Multi-level anchor matching with an O(1) getElementById fast path before
- * scanning `[id]` nodes (avoids scanning thousands of MathJax SVG ids on exact hits).
+ * Preview-scoped multi-level anchor matching.
+ * Restricts lookups to `#markdown-preview` when present so ordinary document headings
+ * (such as "Search Container" or "Reading Controls") never collide with application chrome IDs.
  */
 export function findElementByAnchor(anchorId: string): HTMLElement | null {
-    const exactMatch = document.getElementById(anchorId);
-    if (exactMatch) return exactMatch;
+    if (!anchorId) return null;
+    const previewRoot = document.getElementById('markdown-preview');
+    const scope: ParentNode = previewRoot ?? document;
 
-    const allElementsWithId = Array.from(document.querySelectorAll<HTMLElement>('[id]'));
+    // Fast path: check exact ID inside preview scope first.
+    const exactMatch = document.getElementById(anchorId);
+    if (exactMatch && (!previewRoot || previewRoot.contains(exactMatch))) {
+        return exactMatch;
+    }
+
+    const allElementsWithId = Array.from(scope.querySelectorAll<HTMLElement>('[id]'));
+
+    // Exact match within preview (handles duplicate IDs where an earlier chrome node stole getElementById).
+    for (const element of allElementsWithId) {
+        if (element.getAttribute('id') === anchorId) return element;
+    }
 
     const level2Target = compressMultipleHyphens(anchorId);
     for (const element of allElementsWithId) {

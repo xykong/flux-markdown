@@ -3,6 +3,8 @@ import { escapeHtml } from './frontmatter';
 import { preprocessMermaidGanttTaskColons, preprocessMermaidNewlines } from './mermaid-preprocess';
 import { rendererLabels } from './renderer-strings';
 import { sanitizeDiagramHTML } from './safe-html';
+import { markRendererOwned } from './renderer-owned';
+import { rememberDiagramSource } from './diagram-source-store';
 
 let mermaidInstance: typeof import('mermaid')['default'] | null = null;
 let mermaidCurrentTheme: string | null = null;
@@ -44,7 +46,9 @@ export async function renderMermaidDiagrams(
         }
 
         for (const div of mermaidDivs) {
-            const code = div.textContent || '';
+            if (!isCurrent()) return;
+            const code = div.getAttribute('data-mermaid-source') ?? (div.textContent || '');
+            div.setAttribute('data-mermaid-source', code);
             const processedCode = preprocessMermaidNewlines(
                 preprocessMermaidGanttTaskColons(code)
             );
@@ -57,19 +61,24 @@ export async function renderMermaidDiagrams(
             } catch (renderErr: unknown) {
                 if (!isCurrent()) return;
                 const errorMessage = renderErr instanceof Error ? renderErr.message : String(renderErr);
-                logToSwift(`JS Mermaid render error for ${id}: ${errorMessage}`);
+                logToSwift('JS Mermaid render error');
                 div.innerHTML = `<div class="mermaid-error">
                     <div class="mermaid-error-title">${rendererLabels().mermaidSyntaxError}</div>
                     <pre class="mermaid-error-message">${escapeHtml(errorMessage)}</pre>
                     <details class="mermaid-error-details"><summary>${rendererLabels().showSourceCode}</summary>
                     <pre class="mermaid-error-source">${escapeHtml(code)}</pre></details>
                 </div>`;
+                const errNode = div.querySelector('.mermaid-error');
+                if (errNode) markRendererOwned(errNode, 'error-node');
             }
         }
-    } catch (err) {
-        logToSwift('JS Error loading/running mermaid: ' + err);
+    } catch {
+        logToSwift('JS Error loading/running mermaid');
         if (isCurrent()) {
-            outputDiv.querySelectorAll('.mermaid').forEach(block => block.classList.add('mermaid-error', 'module-load-error'));
+            outputDiv.querySelectorAll('.mermaid').forEach(block => {
+                block.classList.add('mermaid-error', 'module-load-error');
+                markRendererOwned(block, 'error-node');
+            });
         }
     }
 }
@@ -78,7 +87,9 @@ export async function renderVegaDiagrams(
     roots: readonly Element[],
     theme: string,
     isCurrent: () => boolean,
-    logToSwift: (msg: string) => void
+    logToSwift: (msg: string) => void,
+    outputDiv?: HTMLElement,
+    protectSelection = false
 ): Promise<void> {
     const vegaBlocks = queryRoots(roots, 'pre.hljs code.language-vega, pre.hljs code.language-vega-lite');
     if (vegaBlocks.length === 0) return;
@@ -86,24 +97,49 @@ export async function renderVegaDiagrams(
     const needsVegaLite = vegaBlocks.some(block => block.classList.contains('language-vega-lite'));
     let vegaModule: typeof import('vega') | null = null;
     let vegaLiteModule: typeof import('vega-lite') | null = null;
+
+    // Load plain Vega independently from Vega-Lite so a Vega-Lite failure never blocks plain Vega charts.
     try {
-        if (needsVegaLite) {
-            [vegaModule, vegaLiteModule] = await Promise.all([import('vega'), import('vega-lite')]);
-        } else {
-            vegaModule = await import('vega');
-        }
+        vegaModule = await import('vega');
         if (!isCurrent()) return;
-    } catch (err) {
-        logToSwift('[Vega] Failed to load modules: ' + err);
-        if (isCurrent()) vegaBlocks.forEach(block => block.parentElement?.classList.add('vega-error', 'module-load-error'));
+    } catch {
+        logToSwift('[Vega] Failed to load vega module');
+        if (isCurrent()) {
+            vegaBlocks.forEach(block => {
+                const pre = block.parentElement;
+                if (pre) {
+                    pre.classList.add('vega-error', 'module-load-error');
+                    markRendererOwned(pre, 'error-node');
+                }
+            });
+        }
         return;
     }
 
+    if (needsVegaLite) {
+        try {
+            vegaLiteModule = await import('vega-lite');
+            if (!isCurrent()) return;
+        } catch {
+            logToSwift('[Vega] Failed to load vega-lite module');
+            if (!isCurrent()) return;
+            vegaBlocks.forEach(block => {
+                if (block.classList.contains('language-vega-lite') && block.parentElement) {
+                    block.parentElement.classList.add('vega-error', 'module-load-error');
+                    markRendererOwned(block.parentElement, 'error-node');
+                }
+            });
+        }
+    }
+
     for (const block of vegaBlocks) {
+        if (!isCurrent()) return;
         const pre = block.parentElement;
-        if (!pre) continue;
+        if (!pre || !pre.isConnected) continue;
         const isVegaLite = block.classList.contains('language-vega-lite');
+        if (isVegaLite && !vegaLiteModule) continue;
         const src = block.textContent || '';
+        let view: InstanceType<(typeof import('vega'))['View']> | null = null;
         try {
             const rawSpec = JSON.parse(src);
             const vegaSpec = isVegaLite ? vegaLiteModule!.compile(rawSpec).spec : rawSpec;
@@ -111,22 +147,100 @@ export async function renderVegaDiagrams(
             if (!vegaSpec.config) vegaSpec.config = {};
             vegaSpec.config.background = isDark ? '#0d1117' : '#ffffff';
             const runtime = vegaModule!.parse(vegaSpec);
-            const view = new vegaModule!.View(runtime, { renderer: 'svg' });
-            let svgStr: string;
-            try { svgStr = await view.toSVG(); } finally { view.finalize(); }
+            view = new vegaModule!.View(runtime, { renderer: 'svg' });
+            const svgStr = await view.toSVG();
             if (!isCurrent()) return;
+            if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+            if (!pre.isConnected) continue;
             const wrapper = document.createElement('div');
             wrapper.className = 'vega-diagram';
+            wrapper.setAttribute('data-vega-kind', isVegaLite ? 'vega-lite' : 'vega');
+            wrapper.setAttribute('data-vega-source', src);
+            rememberDiagramSource(wrapper, isVegaLite ? 'vega-lite' : 'vega', src);
             wrapper.innerHTML = sanitizeDiagramHTML(svgStr);
             copySourceRange(pre, wrapper);
             pre.replaceWith(wrapper);
         } catch (err: unknown) {
+            if (!isCurrent()) return;
+            if (!pre.isConnected) continue;
             const msg = err instanceof Error ? err.message : String(err);
-            logToSwift(`[Vega] Render error: ${msg}`);
+            logToSwift('[Vega] Render error');
             const errDiv = document.createElement('div');
             errDiv.className = 'vega-error';
-            errDiv.textContent = `Vega error: ${msg}`;
+            errDiv.textContent = `${rendererLabels().vegaError}: ${msg}`;
+            markRendererOwned(errDiv, 'error-node');
             pre.insertAdjacentElement('afterend', errDiv);
+        } finally {
+            try { view?.finalize(); } catch { /* ignore */ }
+        }
+    }
+}
+
+/** Re-renders already-mounted Mermaid and Vega diagrams when switching themes via the fast path. */
+export async function refreshThemeDependentDiagrams(
+    outputDiv: HTMLElement,
+    theme: string,
+    isCurrent: () => boolean,
+    logToSwift: (msg: string) => void
+): Promise<void> {
+    const mermaidTheme: 'dark' | 'default' = theme === 'dark' ? 'dark' : 'default';
+    const mermaidDivs = Array.from(outputDiv.querySelectorAll<HTMLElement>('.mermaid[data-mermaid-source]'))
+        .filter(div => !div.querySelector('.mermaid-error'));
+    if (mermaidDivs.length > 0 && mermaidInstance) {
+        if (mermaidCurrentTheme !== mermaidTheme) {
+            mermaidInstance.initialize({ startOnLoad: false, theme: mermaidTheme, suppressErrorRendering: true });
+            mermaidCurrentTheme = mermaidTheme;
+        }
+        for (const div of mermaidDivs) {
+            if (!isCurrent() || !div.isConnected) return;
+            const code = div.getAttribute('data-mermaid-source') || '';
+            const processedCode = preprocessMermaidNewlines(preprocessMermaidGanttTaskColons(code));
+            const id = div.id || `mermaid-theme-${Date.now()}`;
+            try {
+                const { svg } = await mermaidInstance.render(id + '-svg', processedCode);
+                if (!isCurrent() || !div.isConnected) return;
+                const viewport = div.querySelector('.mermaid-viewport');
+                const sanitized = sanitizeDiagramHTML(svg);
+                if (viewport) viewport.innerHTML = sanitized;
+                else div.innerHTML = sanitized;
+            } catch {
+                // Keep existing diagram on theme refresh failure.
+            }
+        }
+    }
+
+    const vegaDivs = Array.from(outputDiv.querySelectorAll<HTMLElement>('.vega-diagram[data-vega-source]'));
+    if (vegaDivs.length > 0) {
+        try {
+            const vegaModule = await import('vega');
+            if (!isCurrent()) return;
+            const needsVL = vegaDivs.some(d => d.getAttribute('data-vega-kind') === 'vega-lite');
+            const vegaLiteModule = needsVL ? await import('vega-lite') : null;
+            if (!isCurrent()) return;
+            const isDark = theme === 'dark';
+            for (const div of vegaDivs) {
+                if (!isCurrent() || !div.isConnected) return;
+                const src = div.getAttribute('data-vega-source') || '';
+                const isVL = div.getAttribute('data-vega-kind') === 'vega-lite';
+                let view: InstanceType<(typeof import('vega'))['View']> | null = null;
+                try {
+                    const rawSpec = JSON.parse(src);
+                    const vegaSpec = isVL && vegaLiteModule ? vegaLiteModule.compile(rawSpec).spec : rawSpec;
+                    if (!vegaSpec.config) vegaSpec.config = {};
+                    vegaSpec.config.background = isDark ? '#0d1117' : '#ffffff';
+                    const runtime = vegaModule.parse(vegaSpec);
+                    view = new vegaModule.View(runtime, { renderer: 'svg' });
+                    const svgStr = await view.toSVG();
+                    if (!isCurrent() || !div.isConnected) return;
+                    div.innerHTML = sanitizeDiagramHTML(svgStr);
+                } catch {
+                    logToSwift('[Vega] Theme refresh skipped');
+                } finally {
+                    try { view?.finalize(); } catch { /* ignore */ }
+                }
+            }
+        } catch {
+            // Keep existing Vega output if module unavailable.
         }
     }
 }
@@ -134,7 +248,9 @@ export async function renderVegaDiagrams(
 export async function renderGraphvizDiagrams(
     roots: readonly Element[],
     isCurrent: () => boolean,
-    logToSwift: (msg: string) => void
+    logToSwift: (msg: string) => void,
+    outputDiv?: HTMLElement,
+    protectSelection = false
 ): Promise<void> {
     const dotBlocks = queryRoots(roots, 'pre.hljs code.language-dot, pre.hljs code.language-graphviz');
     if (dotBlocks.length === 0) return;
@@ -145,37 +261,52 @@ export async function renderGraphvizDiagrams(
             if (!isCurrent()) return;
             graphvizInstance = await Graphviz.load() as unknown as { dot: (src: string) => string };
             if (!isCurrent()) return;
-        } catch (err) {
-            logToSwift('[Graphviz] Failed to load module: ' + err);
-            if (isCurrent()) dotBlocks.forEach(block => block.parentElement?.classList.add('graphviz-error', 'module-load-error'));
+        } catch {
+            logToSwift('[Graphviz] Failed to load module');
+            if (isCurrent()) {
+                dotBlocks.forEach(block => {
+                    if (block.parentElement) {
+                        block.parentElement.classList.add('graphviz-error', 'module-load-error');
+                        markRendererOwned(block.parentElement, 'error-node');
+                    }
+                });
+            }
             return;
         }
     }
 
     for (const block of dotBlocks) {
+        if (!isCurrent()) return;
         const pre = block.parentElement;
-        if (!pre) continue;
+        if (!pre || !pre.isConnected) continue;
         const src = (block.textContent || '').trim();
         if (!src) {
             const errDiv = document.createElement('div');
             errDiv.className = 'graphviz-error';
             errDiv.textContent = `${rendererLabels().graphvizError}: ${rendererLabels().emptyGraphvizSource}`;
+            markRendererOwned(errDiv, 'error-node');
             pre.insertAdjacentElement('afterend', errDiv);
             continue;
         }
         try {
             const svgStr = graphvizInstance.dot(src);
+            if (!isCurrent()) return;
+            if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+            if (!pre.isConnected) continue;
             const wrapper = document.createElement('div');
             wrapper.className = 'graphviz-diagram';
             wrapper.innerHTML = sanitizeDiagramHTML(svgStr);
             copySourceRange(pre, wrapper);
             pre.replaceWith(wrapper);
         } catch (err: unknown) {
+            if (!isCurrent()) return;
+            if (!pre.isConnected) continue;
             const msg = err instanceof Error ? err.message : String(err);
-            logToSwift(`[Graphviz] Render error: ${msg}`);
+            logToSwift('[Graphviz] Render error');
             const errDiv = document.createElement('div');
             errDiv.className = 'graphviz-error';
             errDiv.textContent = `${rendererLabels().graphvizError}: ${msg}`;
+            markRendererOwned(errDiv, 'error-node');
             pre.insertAdjacentElement('afterend', errDiv);
         }
     }
@@ -196,7 +327,7 @@ export async function renderTypstDiagrams(
         const { renderTypstBlock } = await import('./typst-renderer');
         if (!isCurrent()) return;
         for (const placeholder of typstPlaceholders) {
-            // HTML parser already decodes attribute entities; do not double-decode.
+            if (!isCurrent()) return;
             const source = placeholder.getAttribute('data-typst-source') || '';
             try {
                 const rendered = await renderTypstBlock(source, context, outputDiv, isCurrent);
@@ -204,6 +335,7 @@ export async function renderTypstDiagrams(
                 const block = document.createElement('div');
                 if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
                 block.innerHTML = rendered;
+                block.querySelectorAll('.typst-error').forEach(el => markRendererOwned(el, 'error-node'));
                 const fence = placeholder.closest('pre');
                 if (fence) {
                     copySourceRange(fence, block);
@@ -211,19 +343,24 @@ export async function renderTypstDiagrams(
                 } else {
                     placeholder.replaceWith(block);
                 }
-            } catch (err) {
+            } catch {
                 if (!isCurrent()) return;
-                logToSwift(`JS Typst render error: ${err}`);
+                logToSwift('JS Typst render error');
                 placeholder.innerHTML = `<div class="typst-math-block typst-error">
                     <div class="typst-error-title">${rendererLabels().typstRenderError}</div>
                     <pre class="typst-error-source">${escapeHtml(source)}</pre>
                 </div>`;
+                const errNode = placeholder.querySelector('.typst-error');
+                if (errNode) markRendererOwned(errNode, 'error-node');
             }
         }
-    } catch (err) {
-        logToSwift('JS Error loading typst-renderer: ' + err);
+    } catch {
+        logToSwift('JS Error loading typst-renderer');
         if (isCurrent()) {
-            outputDiv.querySelectorAll('.typst-placeholder').forEach(block => block.classList.add('typst-error', 'module-load-error'));
+            outputDiv.querySelectorAll('.typst-placeholder').forEach(block => {
+                block.classList.add('typst-error', 'module-load-error');
+                markRendererOwned(block, 'error-node');
+            });
         }
     }
 }

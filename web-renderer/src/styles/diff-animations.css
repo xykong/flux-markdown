@@ -235,6 +235,11 @@
    ══════════════════════════════════════ */
 @media (prefers-reduced-motion: reduce) {
   .source-diff-line.diff-exiting,
+  .source-diff-line-num.diff-exiting {
+    display: none !important;
+  }
+
+  .source-diff-line.diff-exiting,
   .source-diff-line.diff-entering,
   .source-diff-line-num.diff-exiting,
   .source-diff-line-num.diff-entering,

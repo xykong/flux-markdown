@@ -22,6 +22,7 @@ export class SearchUI {
 	private searchEngine: SearchEngine;
 	private isVisible: boolean = false;
 
+	private toolbarEl!: HTMLDivElement;
 	private searchInput!: HTMLInputElement;
 	private caseSensitiveCheckbox!: HTMLInputElement;
 	private wholeWordCheckbox!: HTMLInputElement;
@@ -47,6 +48,7 @@ export class SearchUI {
 	private createUI(): void {
 		const labels = localizedSearchLabels();
 		const toolbar = document.createElement("div");
+		this.toolbarEl = toolbar;
 		toolbar.className = "search-toolbar";
 		toolbar.setAttribute("role", "search");
 		toolbar.setAttribute("aria-label", labels.find);
@@ -275,7 +277,27 @@ export class SearchUI {
 		this.searchInput.classList.remove("search-input-error");
 	}
 
+	public refreshLabels(): void {
+		const labels = localizedSearchLabels();
+		this.toolbarEl.setAttribute("aria-label", labels.find);
+		this.searchInput.placeholder = labels.find;
+		this.searchInput.setAttribute("aria-label", labels.query);
+		this.prevButton.setAttribute("aria-label", labels.previous);
+		this.nextButton.setAttribute("aria-label", labels.next);
+		this.closeButton.setAttribute("aria-label", labels.close);
+		this.caseSensitiveCheckbox.setAttribute("aria-label", labels.case);
+		if (this.caseSensitiveCheckbox.parentElement) this.caseSensitiveCheckbox.parentElement.title = labels.case;
+		this.wholeWordCheckbox.setAttribute("aria-label", labels.word);
+		if (this.wholeWordCheckbox.parentElement) this.wholeWordCheckbox.parentElement.title = labels.word;
+		this.regexCheckbox.setAttribute("aria-label", labels.regex);
+		if (this.regexCheckbox.parentElement) this.regexCheckbox.parentElement.title = labels.regex;
+		if (this.errorMessage.style.display !== "none") {
+			this.errorMessage.textContent = labels.invalidRegex;
+		}
+	}
+
 	public refresh(): void {
+		this.refreshLabels();
 		if (this.isVisible) this.performSearch();
 	}
 

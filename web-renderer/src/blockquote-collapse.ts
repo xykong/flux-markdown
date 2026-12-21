@@ -1,4 +1,15 @@
 import { readingLabels, updateReadingControlsLayout } from './reading-controls';
+import { currentRendererLanguage, type SupportedLanguage } from './renderer-strings';
+import { markRendererOwned } from './renderer-owned';
+
+const expandOneLabels: Record<SupportedLanguage, string> = {
+    en: 'Expand quote',
+    zh: '展开引用块',
+    de: 'Zitat ausklappen',
+    fr: 'Déplier la citation',
+    es: 'Expandir cita',
+    ar: 'توسيع الاقتباس',
+};
 
 export class BlockquoteCollapse {
     private container: HTMLElement;
@@ -49,6 +60,24 @@ export class BlockquoteCollapse {
         return this.preview.querySelectorAll<HTMLElement>('blockquote, .markdown-alert');
     }
 
+    private syncAggregateButtonState(): void {
+        const remainingPlaceholders = this.preview.querySelectorAll('.blockquote-placeholder').length;
+        const labels = readingLabels();
+        if (remainingPlaceholders === 0) {
+            this.collapsed = false;
+            this.button.setAttribute('aria-label', labels.collapse);
+            this.button.textContent = labels.collapse;
+            this.button.classList.remove('active');
+            this.button.setAttribute('aria-expanded', 'true');
+        } else {
+            this.collapsed = true;
+            this.button.setAttribute('aria-label', labels.expand);
+            this.button.textContent = labels.expand;
+            this.button.classList.add('active');
+            this.button.setAttribute('aria-expanded', 'false');
+        }
+    }
+
     private collapseAll(): void {
         this.targets().forEach(el => {
             if (el.previousElementSibling?.classList.contains('blockquote-placeholder')) return;
@@ -56,8 +85,9 @@ export class BlockquoteCollapse {
             el.before(placeholder);
             el.style.display = 'none';
         });
-        this.button.setAttribute('aria-label', readingLabels().expand);
-        this.button.textContent = readingLabels().expand;
+        const labels = readingLabels();
+        this.button.setAttribute('aria-label', labels.expand);
+        this.button.textContent = labels.expand;
         this.button.classList.add('active');
     }
 
@@ -66,17 +96,27 @@ export class BlockquoteCollapse {
         this.targets().forEach(el => {
             el.style.display = '';
         });
-        this.button.setAttribute('aria-label', readingLabels().collapse);
-        this.button.textContent = readingLabels().collapse;
+        const labels = readingLabels();
+        this.button.setAttribute('aria-label', labels.collapse);
+        this.button.textContent = labels.collapse;
         this.button.classList.remove('active');
     }
 
-    private createPlaceholder(target: HTMLElement): HTMLElement {
-        const ph = document.createElement('div');
+    private createPlaceholder(target: HTMLElement): HTMLButtonElement {
+        const ph = document.createElement('button');
+        ph.type = 'button';
         ph.className = 'blockquote-placeholder';
+        const label = expandOneLabels[currentRendererLanguage()];
+        ph.setAttribute('aria-label', label);
+        ph.setAttribute('aria-expanded', 'false');
+        ph.title = label;
+        markRendererOwned(ph, 'blockquote-placeholder');
         ph.addEventListener('click', () => {
             target.style.display = '';
             ph.remove();
+            this.syncAggregateButtonState();
+            if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
+            target.focus({ preventScroll: true });
         });
         return ph;
     }

@@ -1,5 +1,6 @@
 /** Plain-text copying. Document contents stay in memory, never in diagnostic messages. */
 import { originalMathSource } from './math-source-store';
+import { markRendererOwned } from './renderer-owned';
 export interface CopyRequest { id: string; generation: string; text: string }
 export interface CopyController {
     copy(block: HTMLElement): Promise<void>;
@@ -29,6 +30,14 @@ export function blockPlainText(element: Element): string {
         if (node.tagName === 'IMG') return node.getAttribute('alt') || '';
         if (node.tagName === 'BR') return '\n';
         if (node.tagName === 'UL' || node.tagName === 'OL') return Array.from(node.children).map(read).join('\n');
+        if (node.tagName === 'TABLE') {
+            return Array.from(node.querySelectorAll('tr')).map(row =>
+                Array.from(row.children).map(cell => read(cell)).join('\t')
+            ).join('\n');
+        }
+        if (node.tagName === 'THEAD' || node.tagName === 'TBODY' || node.tagName === 'TFOOT') {
+            return Array.from(node.children).map(read).filter(Boolean).join('\n');
+        }
         if (node.tagName === 'TR') return Array.from(node.children).map(read).join('\t');
         let result = '', previousBlock = false;
         for (const child of Array.from(node.childNodes)) {
@@ -147,6 +156,7 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
         if (block.tagName === 'PRE' && (!block.querySelector('code') || block.querySelector('.typst-placeholder, .language-vega, .language-vega-lite, .language-dot, .language-graphviz'))) return;
         const inlineMath = math !== undefined && block.tagName === 'SPAN';
         const tools = document.createElement(inlineMath ? 'span' : 'div'); tools.className = 'block-copy-tools';
+        markRendererOwned(tools, 'ui-control');
         const button = document.createElement('button'); button.type = 'button'; button.textContent = '⧉';
         button.title = strings[0]; button.setAttribute('aria-label', strings[0]);
         const status = document.createElement('span'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
@@ -154,6 +164,7 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
         let wrapper: HTMLElement | undefined;
         if (block.tagName === 'PRE' || math !== undefined) {
             wrapper = document.createElement(inlineMath ? 'span' : 'div'); wrapper.className = 'block-copy-host';
+            markRendererOwned(wrapper, 'ui-wrapper');
             if (math !== undefined) wrapper.classList.add('math-copy-host');
             if (inlineMath) wrapper.classList.add('math-copy-inline');
             block.before(wrapper);

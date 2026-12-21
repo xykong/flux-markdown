@@ -1,5 +1,10 @@
 import * as jsyaml from 'js-yaml';
 
+const MAX_YAML_DEPTH = 16;
+const MAX_YAML_NODES = 2000;
+const MAX_YAML_HTML_CHARS = 256 * 1024;
+const MAX_FALLBACK_YAML_CHARS = 64 * 1024;
+
 export function escapeHtml(text: string): string {
     const map: Record<string, string> = {
         '&': '&amp;',
@@ -11,48 +16,108 @@ export function escapeHtml(text: string): string {
     return text.replace(/[&<>"']/g, (char) => map[char]);
 }
 
+/**
+ * Extracts YAML frontmatter delimited by exact standalone `---` lines (with optional trailing
+ * horizontal whitespace and `\r?\n`). Never splits thematic breaks (`----`), trailing text
+ * (`---foo`), or indented markers.
+ */
 export function extractFrontMatter(text: string): { yaml: string | null; body: string } {
-    if (!text.startsWith('---')) {
+    const openMatch = /^---[ \t]*\r?\n/.exec(text);
+    if (!openMatch) {
         return { yaml: null, body: text };
     }
-    const endIndex = text.indexOf('\n---', 3);
-    if (endIndex === -1) {
-        return { yaml: null, body: text };
+    let pos = openMatch[0].length;
+    const len = text.length;
+    while (pos < len) {
+        let lineEnd = text.indexOf('\n', pos);
+        const hasNewline = lineEnd >= 0;
+        const nextPos = hasNewline ? lineEnd + 1 : len;
+        if (!hasNewline) lineEnd = len;
+        const rawLine = text.slice(pos, lineEnd).replace(/\r$/, '');
+        if (/^---[ \t]*$/.test(rawLine)) {
+            const yaml = text.slice(openMatch[0].length, pos).replace(/\r?\n$/, '').trim();
+            const body = text.slice(nextPos).replace(/^(?:[ \t]*\r?\n)+/, '');
+            return { yaml, body };
+        }
+        pos = nextPos;
     }
-    const yaml = text.slice(3, endIndex).trim();
-    const body = text.slice(endIndex + 4).replace(/^(?:[ \t]*\r?\n)+/, '');
-    return { yaml, body };
+    return { yaml: null, body: text };
 }
 
-function yamlValueToHtml(value: unknown): string {
+class YamlRenderBudgetExceeded extends Error {}
+
+interface RenderBudget {
+    nodes: number;
+    chars: number;
+    ancestors: Set<object>;
+}
+
+function yamlValueToHtml(value: unknown, depth: number, budget: RenderBudget): string {
     if (value === null || value === undefined) return '';
-    if (value instanceof Date) {
-        return escapeHtml(value.toISOString().slice(0, 10));
+    budget.nodes++;
+    if (budget.nodes > MAX_YAML_NODES || depth > MAX_YAML_DEPTH) {
+        throw new YamlRenderBudgetExceeded();
     }
-    if (Array.isArray(value)) {
-        return '<ul>' + value.map(v => `<li>${yamlValueToHtml(v)}</li>`).join('') + '</ul>';
+    if (value instanceof Date) {
+        const text = escapeHtml(value.toISOString().slice(0, 10));
+        budget.chars += text.length;
+        if (budget.chars > MAX_YAML_HTML_CHARS) throw new YamlRenderBudgetExceeded();
+        return text;
     }
     if (typeof value === 'object') {
-        return yamlObjectToTable(value as Record<string, unknown>);
+        const obj = value as object;
+        if (budget.ancestors.has(obj)) {
+            throw new YamlRenderBudgetExceeded();
+        }
+        budget.ancestors.add(obj);
+        try {
+            if (Array.isArray(value)) {
+                const items = value.map(v => `<li>${yamlValueToHtml(v, depth + 1, budget)}</li>`).join('');
+                const html = `<ul>${items}</ul>`;
+                budget.chars += 9;
+                if (budget.chars > MAX_YAML_HTML_CHARS) throw new YamlRenderBudgetExceeded();
+                return html;
+            }
+            return yamlObjectToTable(value as Record<string, unknown>, depth + 1, budget);
+        } finally {
+            budget.ancestors.delete(obj);
+        }
     }
-    return escapeHtml(String(value));
+    const escaped = escapeHtml(String(value));
+    budget.chars += escaped.length;
+    if (budget.chars > MAX_YAML_HTML_CHARS) throw new YamlRenderBudgetExceeded();
+    return escaped;
 }
 
-function yamlObjectToTable(obj: Record<string, unknown>): string {
+function yamlObjectToTable(obj: Record<string, unknown>, depth: number, budget: RenderBudget): string {
     const rows = Object.entries(obj).map(([k, v]) => {
-        return `<tr><th>${escapeHtml(k)}</th><td>${yamlValueToHtml(v)}</td></tr>`;
+        const keyHtml = escapeHtml(k);
+        const valHtml = yamlValueToHtml(v, depth, budget);
+        budget.chars += keyHtml.length + 28;
+        if (budget.chars > MAX_YAML_HTML_CHARS) throw new YamlRenderBudgetExceeded();
+        return `<tr><th>${keyHtml}</th><td>${valHtml}</td></tr>`;
     }).join('');
     return `<table class="yaml-frontmatter"><tbody>${rows}</tbody></table>`;
 }
 
+function boundedYamlFallback(yamlStr: string): string {
+    const truncated = yamlStr.length > MAX_FALLBACK_YAML_CHARS
+        ? yamlStr.slice(0, MAX_FALLBACK_YAML_CHARS) + '\n…'
+        : yamlStr;
+    return `<pre class="hljs"><code class="language-yaml">${escapeHtml(truncated)}</code></pre>`;
+}
+
 export function renderFrontMatterHtml(yamlStr: string): string {
     try {
-        const parsed = jsyaml.load(yamlStr);
+        // Use JSON_SCHEMA so ISO timestamps keep their exact calendar day and timezone offset
+        // instead of being coerced to UTC Date objects and losing local date offsets.
+        const parsed = jsyaml.load(yamlStr, { schema: jsyaml.JSON_SCHEMA });
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            return `<pre class="hljs"><code class="language-yaml">${escapeHtml(yamlStr)}</code></pre>`;
+            return boundedYamlFallback(yamlStr);
         }
-        return yamlObjectToTable(parsed as Record<string, unknown>);
+        const budget: RenderBudget = { nodes: 0, chars: 0, ancestors: new Set<object>([parsed as object]) };
+        return yamlObjectToTable(parsed as Record<string, unknown>, 0, budget);
     } catch {
-        return `<pre class="hljs"><code class="language-yaml">${escapeHtml(yamlStr)}</code></pre>`;
+        return boundedYamlFallback(yamlStr);
     }
 }

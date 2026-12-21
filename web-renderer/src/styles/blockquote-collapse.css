@@ -2,16 +2,31 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    width: 100%;
+    text-align: start;
+    border: 0;
+    border-left: 3px solid #d0d7de;
     padding: 6px 12px;
     margin: 4px 0;
-    border-left: 3px solid #d0d7de;
     border-radius: 0 4px 4px 0;
     background-color: #f6f8fa;
     color: #57606a;
+    font: inherit;
     font-size: 0.85em;
     cursor: pointer;
     user-select: none;
     transition: background-color 0.15s ease;
+}
+
+.blockquote-placeholder:focus {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+}
+
+@supports selector(:focus-visible) {
+    .blockquote-placeholder:focus:not(:focus-visible) {
+        outline: none;
+    }
 }
 
 .blockquote-placeholder:hover {

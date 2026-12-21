@@ -1,7 +1,7 @@
 /* The error surface has one entry. All interaction lives in a native dialog. */
 .error-feedback-region { position: relative; min-height: 26px; padding-top: 28px; }
 .error-feedback-region-inline { display: inline-block; max-width: 100%; vertical-align: baseline; }
-.error-feedback-controls { position: absolute; top: 0; right: 0; z-index: 20; font: 13px/1.5 system-ui; text-align: start; }
+.error-feedback-controls { position: absolute; top: 0; right: 0; z-index: 20; font: 13px/1.5 system-ui; text-align: start; display: inline-flex; align-items: center; gap: 4px; }
 .error-feedback-controls > .error-feedback-trigger {
     -webkit-appearance: none; appearance: none;
     display: inline-flex; align-items: center; justify-content: center; gap: 3px;
@@ -12,9 +12,22 @@
 }
 .error-feedback-trigger > span { display: inline; font: inherit; line-height: inherit; }
 .error-feedback-controls > .error-feedback-trigger:hover { background: rgba(200,40,40,.07); }
-/* Draw the keyboard ring inside the actual button, never a native anonymous box. */
-.error-feedback-controls > .error-feedback-trigger:focus { outline: none; }
-.error-feedback-controls > .error-feedback-trigger:focus-visible { box-shadow: inset 0 0 0 2px currentColor; }
-@media (prefers-color-scheme: dark) { :root:not([data-theme="default"]) .error-feedback-controls > .error-feedback-trigger { color: #ff7777; } }
-[data-theme="dark"] .error-feedback-controls > .error-feedback-trigger { color: #ff7777; }
-[data-theme="default"] .error-feedback-controls > .error-feedback-trigger { color: #bd2424; }
+/* Safari 14 fallback: keep visible keyboard focus ring when :focus-visible is unsupported. */
+.error-feedback-controls > .error-feedback-trigger:focus { outline: none; box-shadow: inset 0 0 0 2px currentColor; }
+@supports selector(:focus-visible) {
+    .error-feedback-controls > .error-feedback-trigger:focus:not(:focus-visible) { box-shadow: none; }
+    .error-feedback-controls > .error-feedback-trigger:focus-visible { box-shadow: inset 0 0 0 2px currentColor; }
+}
+.error-feedback-fallback {
+    display: inline-block; padding: 2px 6px; border-radius: 4px;
+    background: rgba(189, 36, 36, 0.1); color: #bd2424; font: 500 11px/16px system-ui;
+    white-space: normal; max-width: 280px;
+}
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="default"]) .error-feedback-controls > .error-feedback-trigger,
+    :root:not([data-theme="default"]) .error-feedback-fallback { color: #ff7777; }
+}
+[data-theme="dark"] .error-feedback-controls > .error-feedback-trigger,
+[data-theme="dark"] .error-feedback-fallback { color: #ff7777; }
+[data-theme="default"] .error-feedback-controls > .error-feedback-trigger,
+[data-theme="default"] .error-feedback-fallback { color: #bd2424; }

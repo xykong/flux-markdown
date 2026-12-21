@@ -83,12 +83,14 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             pre.append(code); return pre;
         }
         if (!source && format === 'markdown' && node.tagName === 'IMG') {
-            // A relative path from the file always wins. Without one, long embedded data and the
-            // preview's internal address are left out; web addresses and short data stay.
+            // A relative path from the file always wins. Without one, long embedded data
+            // (whether base64 or percent-encoded UTF-8 SVG) and internal preview URLs are
+            // omitted; web addresses and short data URIs stay.
             const src = node.getAttribute('src') || '';
             const relative = relativeImageSource(node.getAttribute('data-original-image-source'));
-            const base64 = /^data:image\/[^,]*;base64,/i.exec(src);
-            if (relative || /^local-md:/i.test(src) || (base64 && src.length - base64[0].length > 200)) {
+            const dataHeader = /^data:image\/[^,]*,/i.exec(src);
+            const isOversizedDataURI = !!dataHeader && (src.length - dataHeader[0].length > 200);
+            if (relative || /^local-md:/i.test(src) || isOversizedDataURI) {
                 if (!relative) return null;
                 const image = node.cloneNode(false) as Element;
                 image.setAttribute('src', relative);

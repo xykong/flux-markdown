@@ -1,3 +1,5 @@
+import { isRendererOwned } from './renderer-owned';
+
 export class MathematicalExportError extends Error {}
 export type ExportPreparation = { status: 'ready' } | { status: 'mathematics' };
 
@@ -9,19 +11,54 @@ export async function prepareExport(wait: () => Promise<void>): Promise<ExportPr
     }
 }
 
+function hasFailureMatch(root: HTMLElement, selector: string, requireOwned: boolean): boolean {
+    const matches = root.querySelectorAll(selector);
+    if (!matches.length) return false;
+    if (!requireOwned) return true;
+    for (const el of Array.from(matches)) {
+        if (isRendererOwned(el, 'error-node')) return true;
+    }
+    return false;
+}
+
 /** Rendering is awaited by the caller; then fonts/images must settle before print. */
-export async function waitForExportReady(timeoutMs = 15000, checkCurrent: () => void = () => {}): Promise<void> {
+export async function waitForExportReady(
+    timeoutMs = 15000,
+    checkCurrent: () => void = () => {},
+    requireOwnedErrors = false
+): Promise<void> {
     checkCurrent();
     const root = document.getElementById('markdown-preview');
-    if (root?.querySelector('.math-error, .katex-error')) {
+    if (!root || !root.isConnected) {
+        throw new Error('Cannot export: preview root is missing');
+    }
+    if (hasFailureMatch(root, '.render-error, .source-render-error', requireOwnedErrors)) {
+        throw new Error('Cannot export: document rendering failed');
+    }
+    if (hasFailureMatch(root, '.math-error, .katex-error', requireOwnedErrors)) {
         throw new MathematicalExportError('Cannot export: mathematics or an equation reference failed to render');
     }
-    if (root?.querySelector('.mermaid-error, .vega-error, .graphviz-error, .typst-error')) {
+    if (hasFailureMatch(root, '.mermaid-error, .vega-error, .graphviz-error, .typst-error', requireOwnedErrors)) {
         throw new Error('Cannot export: a diagram failed to render');
     }
+
     const cleanup: Array<() => void> = [];
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const images = Array.from(root?.querySelectorAll('img') || []).map(img => {
+
+    // Promote offscreen lazy images to eager for export so they do not stall until timeout,
+    // and restore their original author attributes during cleanup.
+    const imgs = Array.from(root.querySelectorAll('img'));
+    for (const img of imgs) {
+        const originalLoading = img.getAttribute('loading');
+        if (originalLoading && originalLoading.toLowerCase() === 'lazy') {
+            img.setAttribute('loading', 'eager');
+            cleanup.push(() => {
+                if (img.isConnected) img.setAttribute('loading', originalLoading);
+            });
+        }
+    }
+
+    const images = imgs.map(img => {
         const check = () => { if (img.naturalWidth === 0) throw new Error('Cannot export: an image failed to load'); };
         if (img.complete) return Promise.resolve().then(check);
         return new Promise<void>((resolve, reject) => {
@@ -32,15 +69,16 @@ export async function waitForExportReady(timeoutMs = 15000, checkCurrent: () => 
             cleanup.push(() => { img.removeEventListener('load', loaded); img.removeEventListener('error', failed); });
         });
     });
+
     const fontsReady = async () => {
         // Font requests can start only after the new mathematics participates in
         // layout. Recheck after each ready promise rather than trusting an old one.
         for (let pass = 0; pass < 6; pass++) {
             checkCurrent();
-            root?.getBoundingClientRect();
+            root.getBoundingClientRect();
             await document.fonts?.ready;
             checkCurrent();
-            root?.getBoundingClientRect();
+            root.getBoundingClientRect();
             if (!document.fonts || document.fonts.status === 'loaded') return;
         }
         throw new Error('Export fonts did not settle');

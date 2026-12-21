@@ -1,6 +1,13 @@
 import { originalMathSource } from './math-source-store';
+import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
+
 /**
- * Search engine for finding and highlighting text in the rendered markdown content
+ * Search engine for finding and highlighting text in the rendered markdown content.
+ * - Groups multiple matches per Text node so every match gets its own connected highlight span.
+ * - Highlights SVG `<text>` elements in-place without inserting invalid HTML `<span>` inside SVG.
+ * - Excludes hidden/deleted/gutter/toolbar chrome and reveals collapsed blockquotes on navigation.
+ * - Supports Unicode-aware whole-word matching across Latin, Arabic, CJK, and accented scripts.
+ * - Tracks all renderer-owned highlight elements so document-authored classes are never modified.
  */
 
 export interface SearchOptions {
@@ -11,11 +18,129 @@ export interface SearchOptions {
 
 export interface SearchMatch {
     mathematical?: boolean;
-    element: HTMLElement;
+    svgText?: boolean;
+    element: Element;
     textNode: Text;
     startOffset: number;
     endOffset: number;
     index: number; // Global match index
+}
+
+const SKIP_ANCESTOR_SELECTOR = [
+    '.diagram-tools',
+    '.mermaid-tools',
+    '.block-copy-tools',
+    '.selection-copy-tools',
+    '.flux-math-source',
+    'mjx-assistive-mml',
+    '.error-feedback-controls',
+    '.source-diff-gutter',
+    '.source-diff-line.diff-exiting',
+    '.diff-char-removed',
+    '.blockquote-placeholder',
+    '.render-diff-deleted-marker',
+    '[hidden]',
+].join(', ');
+
+const UNICODE_WORD_CHAR_RE = /[\p{L}\p{N}\p{M}_]/u;
+const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+function isWordChar(ch: string | undefined): boolean {
+    if (!ch) return false;
+    try {
+        return UNICODE_WORD_CHAR_RE.test(ch);
+    } catch {
+        return /[A-Za-z0-9_\u00C0-\u024F\u0400-\u04FF\u0590-\u08FF\u4E00-\u9FFF]/.test(ch);
+    }
+}
+
+function isCJKChar(ch: string | undefined): boolean {
+    if (!ch) return false;
+    try {
+        return CJK_CHAR_RE.test(ch);
+    } catch {
+        return /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/.test(ch);
+    }
+}
+
+function charBefore(text: string, index: number): string | undefined {
+    if (index <= 0) return undefined;
+    const code = text.charCodeAt(index - 1);
+    if (code >= 0xDC00 && code <= 0xDFFF && index >= 2) {
+        return text.slice(index - 2, index);
+    }
+    return text[index - 1];
+}
+
+function charAt(text: string, index: number): string | undefined {
+    if (index < 0 || index >= text.length) return undefined;
+    const code = text.charCodeAt(index);
+    if (code >= 0xD800 && code <= 0xDBFF && index + 1 < text.length) {
+        return text.slice(index, index + 2);
+    }
+    return text[index];
+}
+
+/**
+ * Unicode-aware whole-word boundary check supporting Arabic, accented Latin, Cyrillic,
+ * and CJK (via Intl.Segmenter when available, with a Unicode property fallback).
+ */
+function matchesWholeWordBoundary(text: string, start: number, end: number): boolean {
+    if (start >= end) return false;
+    const matchText = text.slice(start, end);
+    const firstChar = charAt(matchText, 0);
+    const lastChar = charBefore(matchText, matchText.length);
+
+    // If Intl.Segmenter is available and the match contains CJK/script without spaces, use word segments.
+    const IntlWithSegmenter = Intl as typeof Intl & {
+        Segmenter?: new (locale?: string, options?: { granularity: 'word' }) => {
+            segment(input: string): Iterable<{ index: number; segment: string; isWordLike?: boolean }>;
+        };
+    };
+    if (IntlWithSegmenter.Segmenter && (isCJKChar(firstChar) || isCJKChar(lastChar))) {
+        try {
+            const segmenter = new IntlWithSegmenter.Segmenter(undefined, { granularity: 'word' });
+            let startAligned = false;
+            let endAligned = false;
+            for (const seg of segmenter.segment(text)) {
+                const segStart = seg.index;
+                const segEnd = seg.index + seg.segment.length;
+                if (segStart === start) startAligned = true;
+                if (segEnd === end) endAligned = true;
+                if (segStart > end) break;
+            }
+            if (startAligned && endAligned) return true;
+            // Fallback for multi-character Han phrases split into smaller dictionary words.
+            const prev = charBefore(text, start);
+            const next = charAt(text, end);
+            return !isWordChar(prev) && !isWordChar(next);
+        } catch {
+            // Fall through to Unicode property boundary check.
+        }
+    }
+
+    const prev = charBefore(text, start);
+    const next = charAt(text, end);
+    const leftBounded = !isWordChar(firstChar) || !isWordChar(prev);
+    const rightBounded = !isWordChar(lastChar) || !isWordChar(next);
+    return leftBounded && rightBounded;
+}
+
+function isHiddenNode(element: Element, root: HTMLElement): boolean {
+    let cur: Element | null = element;
+    while (cur && cur !== root) {
+        if ((cur as HTMLElement).hidden) return true;
+        const inlineDisplay = (cur as HTMLElement).style?.display;
+        if (inlineDisplay === 'none') {
+            // Allow searching inside collapsed blockquotes (which have a preceding placeholder)
+            // so we can reveal them on navigation; skip genuinely hidden non-collapsible elements.
+            const isCollapsedQuote = cur.matches('blockquote, .markdown-alert')
+                && !!cur.previousElementSibling?.classList.contains('blockquote-placeholder');
+            if (!isCollapsedQuote) return true;
+        }
+        cur = cur.parentElement;
+    }
+    return false;
 }
 
 export class SearchEngine {
@@ -29,17 +154,13 @@ export class SearchEngine {
     };
     private highlightClassName = 'search-highlight';
     private activeHighlightClassName = 'search-highlight-active';
+    private ownedSpans = new Set<HTMLElement>();
+    private ownedClassTargets = new Set<Element>();
+    private activeTarget: Element | null = null;
 
     constructor() {}
 
-    /**
-     * Execute search and highlight all matches
-     * @param query Search query
-     * @param options Search options
-     * @returns Number of matches found, or -1 if regex is invalid
-     */
     public search(query: string, options: SearchOptions): number {
-        // Clear previous search
         this.clear();
 
         if (!query) {
@@ -49,7 +170,6 @@ export class SearchEngine {
         this.searchQuery = query;
         this.options = { ...options };
 
-        // Find all matches
         const contentDiv = document.getElementById('markdown-preview');
         if (!contentDiv) {
             return 0;
@@ -58,7 +178,7 @@ export class SearchEngine {
         try {
             this.matches = this.findMatches(contentDiv, query, options);
             this.highlightMatches();
-            
+
             if (this.matches.length > 0) {
                 this.currentIndex = 0;
                 this.setActiveMatch(0);
@@ -66,50 +186,53 @@ export class SearchEngine {
 
             return this.matches.length;
         } catch (error) {
-            // Invalid regex
             if (error instanceof SyntaxError && options.useRegex) {
-                return -1; // Signal regex error
+                return -1;
             }
             throw error;
         }
     }
 
-    /**
-     * Navigate to next match
-     */
     public next(): void {
         if (this.matches.length === 0) return;
-        
+
         this.currentIndex = (this.currentIndex + 1) % this.matches.length;
         this.setActiveMatch(this.currentIndex);
     }
 
-    /**
-     * Navigate to previous match
-     */
     public previous(): void {
         if (this.matches.length === 0) return;
-        
+
         this.currentIndex = (this.currentIndex - 1 + this.matches.length) % this.matches.length;
         this.setActiveMatch(this.currentIndex);
     }
 
-    /**
-     * Clear all search highlights
-     */
     public clear(): void {
-        document.querySelectorAll('.math-search-highlight').forEach(element => element.classList.remove('math-search-highlight', this.activeHighlightClassName));
-        // Remove all highlight elements and normalize each parent once
-        const highlights = document.querySelectorAll(`.${this.highlightClassName}`);
+        if (this.activeTarget) {
+            this.activeTarget.classList.remove(this.activeHighlightClassName);
+            unmarkRendererOwned(this.activeTarget, 'search-active');
+            this.activeTarget = null;
+        }
+        for (const el of this.ownedClassTargets) {
+            el.classList.remove('math-search-highlight', 'svg-search-highlight', this.activeHighlightClassName);
+            unmarkRendererOwned(el, 'math-search-highlight');
+            unmarkRendererOwned(el, 'search-active');
+        }
+        this.ownedClassTargets.clear();
+
+        // Only unwrap spans created by SearchEngine (never flatten document-authored `.search-highlight`).
         const dirtyParents = new Set<Node>();
-        highlights.forEach(highlight => {
+        for (const highlight of this.ownedSpans) {
+            unmarkRendererOwned(highlight, 'search-highlight');
+            unmarkRendererOwned(highlight, 'search-active');
             const parent = highlight.parentNode;
             if (parent) {
                 const textNode = document.createTextNode(highlight.textContent || '');
                 parent.replaceChild(textNode, highlight);
                 dirtyParents.add(parent);
             }
-        });
+        }
+        this.ownedSpans.clear();
         dirtyParents.forEach(parent => parent.normalize());
 
         this.matches = [];
@@ -117,49 +240,41 @@ export class SearchEngine {
         this.searchQuery = '';
     }
 
-    /**
-     * Get current match index (1-based)
-     */
     public getCurrentIndex(): number {
         return this.matches.length > 0 ? this.currentIndex + 1 : 0;
     }
 
-    /**
-     * Get total number of matches
-     */
     public getMatchCount(): number {
         return this.matches.length;
     }
 
-    /**
-     * Find all text matches in the DOM tree
-     */
     private findMatches(root: HTMLElement, query: string, options: SearchOptions): SearchMatch[] {
         const matches: SearchMatch[] = [];
         const regex = this.buildRegex(query, options);
+        const enforceWholeWord = !options.useRegex && options.wholeWord;
 
-        // Use TreeWalker to traverse text nodes
         const walker = document.createTreeWalker(
             root,
             NodeFilter.SHOW_TEXT,
             {
                 acceptNode: (node) => {
-                    // Skip script, style, and other non-visible elements
                     const parent = node.parentElement;
-                    if (!parent || parent.closest('.diagram-tools, .mermaid-tools, .block-copy-tools, .flux-math-source, mjx-assistive-mml, .error-feedback-controls')) return NodeFilter.FILTER_REJECT;
+                    if (!parent || parent.closest(SKIP_ANCESTOR_SELECTOR)) return NodeFilter.FILTER_REJECT;
 
                     const tagName = parent.tagName.toLowerCase();
-                    if (['script', 'style', 'noscript'].includes(tagName)) {
+                    if (['script', 'style', 'noscript', 'defs', 'title', 'desc'].includes(tagName)) {
                         return NodeFilter.FILTER_REJECT;
                     }
 
-                    // Skip empty text nodes
                     if (!node.textContent || node.textContent.trim() === '') {
                         return NodeFilter.FILTER_REJECT;
                     }
 
-                    // Skip nodes that are already highlights
-                    if (parent.classList.contains(this.highlightClassName)) {
+                    if (isRendererOwned(parent, 'search-highlight')) {
+                        return NodeFilter.FILTER_REJECT;
+                    }
+
+                    if (isHiddenNode(parent, root)) {
                         return NodeFilter.FILTER_REJECT;
                     }
 
@@ -174,36 +289,57 @@ export class SearchEngine {
         while (node) {
             const textNode = node as Text;
             const text = textNode.textContent || '';
-            
+            const parent = textNode.parentElement!;
+            const isSVG = parent.namespaceURI === 'http://www.w3.org/2000/svg' || !!parent.closest('svg');
+            const svgTextOwner = isSVG ? (parent.closest('text') || parent) : null;
+
+            regex.lastIndex = 0;
             let match: RegExpExecArray | null = regex.exec(text);
             while (match) {
-                matches.push({
-                    element: textNode.parentElement!,
-                    textNode: textNode,
-                    startOffset: match.index,
-                    endOffset: match.index + match[0].length,
-                    index: matchIndex++
-                });
+                const startOffset = match.index;
+                const endOffset = match.index + match[0].length;
+                if (!enforceWholeWord || matchesWholeWordBoundary(text, startOffset, endOffset)) {
+                    matches.push({
+                        svgText: isSVG,
+                        element: svgTextOwner || parent,
+                        textNode,
+                        startOffset,
+                        endOffset,
+                        index: matchIndex++
+                    });
+                }
 
-                // Prevent infinite loop for zero-width matches
                 if (match.index === regex.lastIndex) {
                     regex.lastIndex++;
                 }
-                
+
                 match = regex.exec(text);
             }
-            
+
             node = walker.nextNode();
         }
 
         root.querySelectorAll<HTMLElement>('.flux-math-source').forEach(element => {
+            if (isHiddenNode(element, root)) return;
             const source = originalMathSource(element);
             if (source === undefined) return;
             regex.lastIndex = 0;
-            if (!regex.test(source)) return;
-            matches.push({ element, mathematical: true, textNode: document.createTextNode(source), startOffset: 0,
-                endOffset: source.length, index: 0 });
+            let m: RegExpExecArray | null;
+            let matched = false;
+            while ((m = regex.exec(source)) !== null) {
+                if (!enforceWholeWord || matchesWholeWordBoundary(source, m.index, m.index + m[0].length)) {
+                    matched = true;
+                    break;
+                }
+                if (m.index === regex.lastIndex) regex.lastIndex++;
+            }
+            if (!matched) return;
+            matches.push({
+                element, mathematical: true, textNode: document.createTextNode(source), startOffset: 0,
+                endOffset: source.length, index: 0
+            });
         });
+
         matches.sort((a, b) => {
             const left: Node = a.mathematical ? a.element : a.textNode;
             const right: Node = b.mathematical ? b.element : b.textNode;
@@ -214,104 +350,122 @@ export class SearchEngine {
         return matches;
     }
 
-    /**
-     * Build regex based on query and options
-     */
     private buildRegex(query: string, options: SearchOptions): RegExp {
+        const flags = options.caseSensitive ? 'gu' : 'giu';
         if (options.useRegex) {
-            const flags = options.caseSensitive ? 'g' : 'gi';
-            return new RegExp(query, flags);
-        } else {
-            // Escape special regex characters
-            let pattern = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            
-            if (options.wholeWord) {
-                pattern = `\\b${pattern}\\b`;
+            try {
+                return new RegExp(query, flags);
+            } catch {
+                // Fallback without 'u' flag for legacy regexes relying on non-Unicode escapes.
+                return new RegExp(query, options.caseSensitive ? 'g' : 'gi');
             }
-            
-            const flags = options.caseSensitive ? 'g' : 'gi';
-            return new RegExp(pattern, flags);
         }
+        const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(escaped, options.caseSensitive ? 'g' : 'gi');
     }
 
     /**
-     * Wrap all matches with highlight spans
+     * Groups matches by Text node and builds ONE fragment per Text node so multiple
+     * occurrences inside the same node each receive their own connected highlight span.
      */
     private highlightMatches(): void {
-        // Process matches in reverse order to maintain correct offsets
-        for (let i = this.matches.length - 1; i >= 0; i--) {
-            const match = this.matches[i];
-            this.wrapMatch(match);
-        }
-    }
+        const byTextNode = new Map<Text, SearchMatch[]>();
 
-    /**
-     * Wrap a single match with a highlight span
-     */
-    private wrapMatch(match: SearchMatch): void {
-        if (match.mathematical) {
-            match.element.classList.add('math-search-highlight');
-            return;
-        }
-        const textNode = match.textNode;
-        const text = textNode.textContent || '';
-
-        // Split the text node into three parts: before, match, after
-        const before = text.substring(0, match.startOffset);
-        const matchText = text.substring(match.startOffset, match.endOffset);
-        const after = text.substring(match.endOffset);
-
-        // Create highlight span
-        const span = document.createElement('span');
-        span.className = this.highlightClassName;
-        span.textContent = matchText;
-        span.dataset.matchIndex = match.index.toString();
-
-        // Create document fragment with the three parts
-        const fragment = document.createDocumentFragment();
-        
-        if (before) {
-            fragment.appendChild(document.createTextNode(before));
-        }
-        
-        fragment.appendChild(span);
-        
-        if (after) {
-            fragment.appendChild(document.createTextNode(after));
+        for (const match of this.matches) {
+            if (match.mathematical) {
+                match.element.classList.add('math-search-highlight');
+                markRendererOwned(match.element, 'math-search-highlight');
+                this.ownedClassTargets.add(match.element);
+                continue;
+            }
+            if (match.svgText) {
+                // Never insert HTML <span> inside SVG <text> (causes SVG labels to disappear).
+                match.element.classList.add('svg-search-highlight');
+                markRendererOwned(match.element, 'math-search-highlight');
+                this.ownedClassTargets.add(match.element);
+                continue;
+            }
+            let list = byTextNode.get(match.textNode);
+            if (!list) {
+                list = [];
+                byTextNode.set(match.textNode, list);
+            }
+            list.push(match);
         }
 
-        // Replace the text node with the fragment
-        const parent = textNode.parentNode;
-        if (parent) {
+        for (const [textNode, nodeMatches] of byTextNode) {
+            const parent = textNode.parentNode;
+            if (!parent) continue;
+            const text = textNode.textContent || '';
+            nodeMatches.sort((a, b) => a.startOffset - b.startOffset);
+
+            const fragment = document.createDocumentFragment();
+            let cursor = 0;
+
+            for (const match of nodeMatches) {
+                const start = Math.max(cursor, match.startOffset);
+                const end = Math.max(start, match.endOffset);
+                if (start > cursor) {
+                    fragment.appendChild(document.createTextNode(text.slice(cursor, start)));
+                }
+                const span = document.createElement('span');
+                span.className = this.highlightClassName;
+                span.textContent = text.slice(start, end);
+                span.dataset.matchIndex = match.index.toString();
+                markRendererOwned(span, 'search-highlight');
+                this.ownedSpans.add(span);
+                fragment.appendChild(span);
+
+                match.textNode = (span.firstChild as Text) || textNode;
+                match.element = span;
+                cursor = end;
+            }
+
+            if (cursor < text.length) {
+                fragment.appendChild(document.createTextNode(text.slice(cursor)));
+            }
+
             parent.replaceChild(fragment, textNode);
-            
-            // Update the match to point to the new span's text node
-            match.textNode = span.firstChild as Text;
-            match.element = span;
         }
     }
 
-    /**
-     * Set the active match and scroll it into view
-     */
+    private revealIfCollapsed(target: Element): void {
+        let cur: HTMLElement | null = target instanceof HTMLElement ? target : target.parentElement;
+        while (cur && cur.id !== 'markdown-preview') {
+            if (cur.matches('blockquote, .markdown-alert') && cur.style.display === 'none') {
+                const placeholder = cur.previousElementSibling;
+                if (placeholder?.classList.contains('blockquote-placeholder')) {
+                    placeholder.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+                } else {
+                    cur.style.display = '';
+                }
+            }
+            cur = cur.parentElement;
+        }
+    }
+
     private setActiveMatch(index: number): void {
         if (index < 0 || index >= this.matches.length) return;
 
-        const allHighlights = document.querySelectorAll(`.${this.activeHighlightClassName}`);
-        allHighlights.forEach(el => {
-            el.classList.remove(this.activeHighlightClassName);
-        });
+        if (this.activeTarget) {
+            this.activeTarget.classList.remove(this.activeHighlightClassName);
+            unmarkRendererOwned(this.activeTarget, 'search-active');
+            this.activeTarget = null;
+        }
 
-        // Add active class to current match
         const match = this.matches[index];
-        const highlightSpan = match.element;
-        highlightSpan.classList.add(this.activeHighlightClassName);
+        const target = match.element;
+        this.revealIfCollapsed(target);
+        target.classList.add(this.activeHighlightClassName);
+        markRendererOwned(target, 'search-active');
+        this.activeTarget = target;
 
-        // Scroll into view
-        highlightSpan.scrollIntoView({
-            behavior: 'smooth',
-            block: 'center',
-            inline: 'nearest'
-        });
+        if (typeof target.scrollIntoView === 'function') {
+            target.scrollIntoView({
+                behavior: 'smooth',
+                block: 'center',
+                inline: 'nearest'
+            });
+        }
     }
 }

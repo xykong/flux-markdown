@@ -164,6 +164,16 @@ html[data-toc-docked="true"] #search-container {
     color: #000;
 }
 
+svg .svg-search-highlight {
+    fill: #d97706 !important;
+    font-weight: 700;
+    text-decoration: underline;
+}
+
+svg .svg-search-highlight.search-highlight-active {
+    fill: #ea580c !important;
+}
+
 @media (prefers-color-scheme: dark) {
     .search-toolbar {
         background-color: #1c1f24;

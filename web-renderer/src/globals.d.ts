@@ -113,6 +113,9 @@ interface Window {
     setContentsSide: (side: string) => void;
     updateTheme: (theme: string) => void;
     exportHTML: () => string;
+    exportHTMLPackage: () => Promise<import('./render-types').ExportHTMLPackage>;
+    lastRenderStatus: () => import('./render-types').RenderStatusSnapshot;
+    setNativeToolbarWidth: (width: number | null) => void;
     setZoomLevel: (level: number, point?: import('./reading-zoom').ZoomPoint) => void;
     resetZoomAt: (point: import('./reading-zoom').ZoomPoint) => number | null;
     applyPinchZoom: (base: number, delta: number, point: import('./reading-zoom').ZoomPoint) => number | null;

@@ -14,6 +14,8 @@ export interface FollowSnapshot {
     headings: Array<{ line: number; level: number; text: string; id: string }>;
     hasDefinitions: boolean;
     firstMathLine?: number;
+    hasUnresolvedPrefixContext?: boolean;
+    imageSignature?: string;
 }
 
 /** Character index where the given 0-based line starts, or -1. */
@@ -78,15 +80,68 @@ export async function waitForSafeCommit(root: HTMLElement, isCurrent: () => bool
     return isCurrent();
 }
 
+/**
+ * Detects prefix constructs whose interpretation can change retroactively when later text is appended:
+ * - Unmatched display math openers (`$$`, `\[`, `\begin{equation|align|gather}`)
+ * - Lettered typography sequences like `(a)` / `(b)` that protect subsequent `(c)` / `(r)` / `(tm)`
+ */
+export function detectUnresolvedPrefixContext(text: string, restartLine: number | undefined): boolean {
+    if (restartLine === undefined || restartLine <= 0) return false;
+    const lines = text.split('\n');
+    const prefixLines = lines.slice(0, restartLine);
+    let inFence = false;
+    let fenceChar = '';
+    let fenceLen = 0;
+    let openDisplayMath: string | null = null;
+    let hasLetterSequence = false;
+
+    for (const rawLine of prefixLines) {
+        const trimmed = rawLine.trim();
+        const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(rawLine);
+        if (fenceMatch) {
+            const ch = fenceMatch[1][0];
+            const len = fenceMatch[1].length;
+            if (!inFence) {
+                inFence = true;
+                fenceChar = ch;
+                fenceLen = len;
+                continue;
+            } else if (ch === fenceChar && len >= fenceLen && trimmed === fenceMatch[1]) {
+                inFence = false;
+                continue;
+            }
+        }
+        if (inFence) continue;
+
+        if (openDisplayMath) {
+            if (trimmed === openDisplayMath) openDisplayMath = null;
+            continue;
+        }
+        if (trimmed === '$$') {
+            openDisplayMath = '$$';
+        } else if (trimmed === '\\[') {
+            openDisplayMath = '\\]';
+        } else {
+            const env = /^\\begin\{((?:equation|align|gather)\*?)\}$/.exec(trimmed);
+            if (env) openDisplayMath = `\\end{${env[1]}}`;
+        }
+        if (/\([abde-z]\)/i.test(rawLine)) {
+            hasLetterSequence = true;
+        }
+    }
+    return openDisplayMath !== null || hasLetterSequence;
+}
+
 export class FollowFile {
     private active = false;
     private paused = false;
     private observer?: ResizeObserver;
     private restoring = false;
-    private anchor?: {node: Element; line: string | null; tag: string; text: string; top: number; scroll: number};
+    private committing = false;
+    private anchor?: { node: Element; line: number | null; tag: string; text: string; top: number; scroll: number };
     private pause = () => { if (this.active) { this.paused = true; this.captureAnchor(); } };
     private key = (event: KeyboardEvent) => {
-        if (isUnmodifiedKey(event, ['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' ','Tab']) ||
+        if (isUnmodifiedKey(event, ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ', 'Tab']) ||
             (isCommandOrControlOnly(event) && event.key.toLowerCase() === 'f')) this.pause();
     };
     private pointer = (event: Event) => {
@@ -95,67 +150,124 @@ export class FollowFile {
             (target instanceof Element && target.closest('a, button, input, #toc-container, #search-container'))) this.pause();
     };
     private scroll = () => {
-        if (this.restoring) return;
+        if (this.restoring || this.committing) return;
         // Layout, scroll anchoring and our own scrollTo also emit scroll events.
         // Pause on explicit navigation input, not a transient layout coordinate.
         if (this.paused) this.captureAnchor();
     };
     constructor(private root: HTMLElement) {
-        window.addEventListener('wheel',this.pause,{passive:true});
-        window.addEventListener('touchmove',this.pause,{passive:true});
-        window.addEventListener('keydown',this.key);
-        window.addEventListener('scroll',this.scroll);
-        document.addEventListener('pointerdown',this.pointer,true);
+        window.addEventListener('wheel', this.pause, { passive: true });
+        window.addEventListener('touchmove', this.pause, { passive: true });
+        window.addEventListener('keydown', this.key);
+        window.addEventListener('scroll', this.scroll);
+        document.addEventListener('pointerdown', this.pointer, true);
         if (typeof ResizeObserver !== 'undefined') {
-            this.observer = new ResizeObserver(() => this.paused ? this.restoreAnchor() : this.settle());
+            this.observer = new ResizeObserver(() => {
+                if (this.committing) return;
+                if (this.paused) this.restoreAnchor();
+                else this.settle();
+            });
         }
     }
     owns(root: HTMLElement): boolean { return this.root === root; }
     set(active: boolean): void {
-        this.active=active; this.paused=false; this.anchor=undefined;
+        this.active = active; this.paused = false; this.anchor = undefined; this.committing = false;
         if (active) this.observer?.observe(this.root); else this.observer?.disconnect();
         this.settle();
     }
-    status(): {active:boolean;paused:boolean;selected:boolean;copying:boolean} {
-        const selected=documentSelection(this.root);
+    status(): { active: boolean; paused: boolean; selected: boolean; copying: boolean } {
+        const selected = documentSelection(this.root);
         if (selected && !this.paused) this.pause();
-        return {active:this.active,paused:this.paused,selected,copying:copyPending(this.root)};
+        return { active: this.active, paused: this.paused, selected, copying: copyPending(this.root) };
+    }
+    /** Freezes the paused anchor before DOM replacement so synthetic scrolls during commit cannot overwrite it. */
+    beginCommit(): void {
+        if (this.paused && !this.anchor) {
+            this.captureAnchor();
+        }
+        this.committing = true;
+    }
+    endCommit(): void {
+        this.committing = false;
+    }
+    private visualTop(el: Element): number {
+        const zoom = parseFloat(this.root.style.getPropertyValue('zoom') || '') || 1;
+        return el.getBoundingClientRect().top * zoom;
+    }
+    private visualBottom(el: Element): number {
+        const zoom = parseFloat(this.root.style.getPropertyValue('zoom') || '') || 1;
+        return el.getBoundingClientRect().bottom * zoom;
     }
     captureAnchor(): void {
-        if (!this.paused || this.restoring) return;
-        const node=Array.from(this.root.querySelectorAll('[data-source-line]')).find(el=>el.getBoundingClientRect().bottom>0);
-        if (node) this.anchor={node,line:node.getAttribute('data-source-line'),tag:node.tagName,
-            text:this.anchorText(node),top:node.getBoundingClientRect().top,scroll:window.scrollY};
+        if (!this.paused || this.restoring || this.committing) return;
+        const node = Array.from(this.root.querySelectorAll('[data-source-line]')).find(el => this.visualBottom(el) > 0);
+        if (node) {
+            const rawLine = Number(node.getAttribute('data-source-line'));
+            this.anchor = {
+                node,
+                line: Number.isFinite(rawLine) ? rawLine : null,
+                tag: node.tagName,
+                text: this.anchorText(node),
+                top: this.visualTop(node),
+                scroll: window.scrollY,
+            };
+        }
     }
     private anchorText(node: Element): string {
-        const clone=node.cloneNode(true) as Element;
-        clone.querySelectorAll('.block-copy-tools,.selection-copy-tools').forEach(el=>el.remove());
+        const clone = node.cloneNode(true) as Element;
+        clone.querySelectorAll('.block-copy-tools,.selection-copy-tools,.error-feedback-controls').forEach(el => el.remove());
         return clone.textContent || '';
     }
     restoreAnchor(): void {
         if (!this.paused || !this.anchor) return;
-        const saved=this.anchor;
-        const candidates=Array.from(this.root.querySelectorAll('[data-source-line]'));
-        const node=this.root.contains(saved.node) ? saved.node :
-            candidates.find(el=>el.tagName===saved.tag && this.anchorText(el)===saved.text) ||
-            candidates.find(el=>el.getAttribute('data-source-line')===saved.line);
-        this.restoring=true;
-        window.scrollTo(0,node ? window.scrollY + node.getBoundingClientRect().top-saved.top : saved.scroll);
-        this.restoring=false;
+        const saved = this.anchor;
+        const candidates = Array.from(this.root.querySelectorAll('[data-source-line]'));
+        let node: Element | undefined;
+        if (this.root.contains(saved.node)) {
+            node = saved.node;
+        } else {
+            const textMatches = candidates.filter(el => el.tagName === saved.tag && this.anchorText(el) === saved.text);
+            if (textMatches.length === 1) {
+                node = textMatches[0];
+            } else if (textMatches.length > 1 && saved.line !== null) {
+                // Disambiguate repeated text lines by closest original source line.
+                textMatches.sort((a, b) => {
+                    const la = Number(a.getAttribute('data-source-line')) || 0;
+                    const lb = Number(b.getAttribute('data-source-line')) || 0;
+                    return Math.abs(la - saved.line!) - Math.abs(lb - saved.line!);
+                });
+                node = textMatches[0];
+            } else if (saved.line !== null) {
+                node = candidates.find(el => Number(el.getAttribute('data-source-line')) === saved.line);
+            }
+        }
+        this.restoring = true;
+        window.scrollTo(0, node ? window.scrollY + this.visualTop(node) - saved.top : saved.scroll);
+        if (node) {
+            const rawLine = Number(node.getAttribute('data-source-line'));
+            this.anchor = {
+                ...saved,
+                node,
+                line: Number.isFinite(rawLine) ? rawLine : saved.line,
+                top: this.visualTop(node),
+                scroll: window.scrollY,
+            };
+        }
+        this.restoring = false;
     }
     settle(): void {
-        const status=this.status();
+        const status = this.status();
         if (status.active && !status.paused) {
             // Scroll the scrolling element, not the last source node: trailing
             // margins and asynchronously sized content must also be visible.
-            const bottom=Math.max(0,document.documentElement.scrollHeight-window.innerHeight);
-            window.scrollTo(0,bottom);
+            const bottom = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+            window.scrollTo(0, bottom);
         }
     }
     dispose(): void {
-        this.active=false; this.observer?.disconnect();
-        window.removeEventListener('wheel',this.pause); window.removeEventListener('touchmove',this.pause);
-        window.removeEventListener('keydown',this.key); window.removeEventListener('scroll',this.scroll);
-        document.removeEventListener('pointerdown',this.pointer,true);
+        this.active = false; this.committing = false; this.observer?.disconnect();
+        window.removeEventListener('wheel', this.pause); window.removeEventListener('touchmove', this.pause);
+        window.removeEventListener('keydown', this.key); window.removeEventListener('scroll', this.scroll);
+        document.removeEventListener('pointerdown', this.pointer, true);
     }
 }

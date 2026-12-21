@@ -80,9 +80,9 @@ export async function renderTypstBlock(
     if (context === 'app') {
         try {
             return await renderTypstViaNative(typstCode);
-        } catch (err) {
+        } catch {
             // Fallback to transpilation if WASM fails to load
-            window.webkit?.messageHandlers.logger?.postMessage('Typst native fallback: ' + String(err));
+            window.webkit?.messageHandlers.logger?.postMessage('Typst native fallback');
         }
     }
     try {

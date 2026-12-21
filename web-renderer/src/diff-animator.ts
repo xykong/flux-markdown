@@ -1,5 +1,6 @@
 import { LineDiff, computeCharDiff } from './diff-engine';
 import { rendererLabels } from './renderer-strings';
+import { markRendererOwned } from './renderer-owned';
 
 function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -25,6 +26,24 @@ function freezeBackgroundOnAnimationEnd(el: HTMLElement, color: string, animatio
     el.style.animation = 'none';
   };
   el.addEventListener('animationend', handler);
+}
+
+/** Builds clean static source HTML for exports/printing with zero diff history or deleted rows. */
+export function buildCleanStaticSourceHTML(text: string, theme: string): string {
+  const themeClass = theme === 'dark' ? 'source-view-dark' : 'source-view-light';
+  const lines = text.split('\n');
+  let gutterHtml = '';
+  let contentHtml = '';
+  for (let i = 0; i < lines.length; i++) {
+    const lineNum = i + 1;
+    const escaped = escapeHtml(lines[i]);
+    gutterHtml += `<span class="source-diff-line-num">${lineNum}</span>`;
+    contentHtml += `<div class="source-diff-line" data-source-line="${lineNum}" data-source-line-end="${lineNum}">${escaped || '\n'}</div>`;
+  }
+  return `<div class="source-diff-wrap ${themeClass}">` +
+    `<div class="source-diff-gutter">${gutterHtml}</div>` +
+    `<div class="source-diff-content">${contentHtml}</div>` +
+    `</div>`;
 }
 
 export class DiffAnimator {
@@ -85,12 +104,37 @@ export class DiffAnimator {
   }
 
   attachSourceMarkListeners(container: HTMLElement): void {
+    const reducedMotion = typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const exiting = Array.from(
+      container.querySelectorAll<HTMLElement>('.source-diff-line.diff-exiting, .source-diff-line-num.diff-exiting')
+    );
+    for (const el of exiting) {
+      if (reducedMotion) {
+        el.remove();
+      } else {
+        let removed = false;
+        const removeNow = () => {
+          if (removed) return;
+          removed = true;
+          el.removeEventListener('animationend', removeNow);
+          el.remove();
+        };
+        el.addEventListener('animationend', removeNow);
+        setTimeout(removeNow, 450);
+      }
+    }
+
     const addBg  = getComputedStyle(document.documentElement).getPropertyValue('--diff-add-bg').trim();
     const modBg  = getComputedStyle(document.documentElement).getPropertyValue('--diff-mod-bg').trim();
     for (const el of container.querySelectorAll<HTMLElement>('.source-diff-line.diff-entering')) {
       const color = el.classList.contains('diff-modified') ? modBg : addBg;
-      // diff-entering fires 2 animations: diff-line-enter + diff-add-pulse
-      freezeBackgroundOnAnimationEnd(el, color, 2);
+      if (reducedMotion) {
+        el.style.backgroundColor = color;
+      } else {
+        // diff-entering fires 2 animations: diff-line-enter + diff-add-pulse
+        freezeBackgroundOnAnimationEnd(el, color, 2);
+      }
     }
   }
 
@@ -152,6 +196,7 @@ export class DiffAnimator {
         const marker = document.createElement('div');
         marker.className = 'render-diff-deleted-marker';
         marker.setAttribute('data-deleted-label', rendererLabels().diffDeleted);
+        markRendererOwned(marker, 'diff-marker');
         el.parentNode?.insertBefore(marker, el);
       }
 

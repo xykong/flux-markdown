@@ -1,6 +1,7 @@
 import { selectedContent, CopyFormat } from './selection-content';
 import { cancelNativeCopy, nativeCopy, nextCopyID } from './block-copy';
 import { isAltOnly } from './keyboard-shortcuts';
+import { markRendererOwned } from './renderer-owned';
 
 const labels: Record<string, string[]> = {
     en: ['Copy as Plain Text', 'Copy as Markdown', 'Copied', 'Copy was not confirmed. Press Command-C to copy the selected text.', 'Retry'],
@@ -33,6 +34,7 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
     const strings = labels[language] || labels.en;
     let feedbackTimer: ReturnType<typeof setTimeout> | undefined;
     const tools = document.createElement('div'); tools.className = 'selection-copy-tools'; tools.hidden = true;
+    markRendererOwned(tools, 'ui-control');
     tools.setAttribute('role', 'group'); tools.setAttribute('aria-label', strings[0]);
     const status = document.createElement('span'); status.setAttribute('role', 'status');
     let snapshot: Range | null = null, busy = false, disposed = false, dragging = false, revision = 0;

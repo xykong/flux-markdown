@@ -1,5 +1,7 @@
 import { readingRect } from './reading-geometry';
 import { createDiagramZoomControls, registerDiagramZoom } from './diagram-zoom-controls';
+import { canExportDiagramHost } from './diagram-actions';
+import { markRendererOwned } from './renderer-owned';
 
 /** Image isolation and the original link remain intact while only its viewport scrolls. */
 export function installSVGZoom(root: HTMLElement): () => void {
@@ -15,6 +17,7 @@ export function installSVGZoom(root: HTMLElement): () => void {
         const viewport = document.createElement('span'); viewport.className = 'svg-image-viewport';
         viewport.tabIndex = 0; viewport.setAttribute('role', 'region'); viewport.setAttribute('aria-label', img.alt || 'SVG');
         const controls = createDiagramZoomControls('svg-image-tools', layout);
+        markRendererOwned(controls.element, 'ui-control');
         registerDiagramZoom(host, controls);
         content.before(host); host.append(controls.element, viewport); viewport.append(content);
         entries.push({ img, content, host, viewport, controls, style: img.style.cssText });
@@ -26,11 +29,13 @@ export function installSVGZoom(root: HTMLElement): () => void {
             // Measure the same automatic baseline as before controls existed.
             // This also handles explicit icon widths and responsive font limits.
             entry.img.style.cssText = entry.style;
-            const focused=!!entry.host.closest('#diagram-focus');
-            if(focused){entry.img.style.maxWidth='none';entry.img.style.width=entry.img.naturalWidth+'px';}
-            const width = readingRect(entry.img).width / (focused?1:(parseFloat(root.style.getPropertyValue('zoom')) || 1));
+            const focused = !!entry.host.closest('#diagram-focus');
+            if (focused) { entry.img.style.maxWidth = 'none'; entry.img.style.width = entry.img.naturalWidth + 'px'; }
+            const width = readingRect(entry.img).width / (focused ? 1 : (parseFloat(root.style.getPropertyValue('zoom')) || 1));
             const ready = entry.img.naturalWidth > 0 && width > 0;
             entry.controls.setReady(ready);
+            // Determine SVG export availability independently of zoom readiness.
+            entry.controls.setExportAvailable(ready && canExportDiagramHost(entry.host));
             if (!ready || entry.controls.factor === 1) continue;
             entry.img.style.maxWidth = 'none';
             entry.img.style.width = `${width * entry.controls.factor}px`;
@@ -40,7 +45,7 @@ export function installSVGZoom(root: HTMLElement): () => void {
     const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(layout);
     entries.forEach(entry => resize?.observe(entry.viewport));
     const mutation = new MutationObserver(layout);
-    mutation.observe(root, { attributes:true, attributeFilter:['style','class'] });
+    mutation.observe(root, { attributes: true, attributeFilter: ['style', 'class'] });
     window.addEventListener('resize', layout);
     layout();
     return () => {

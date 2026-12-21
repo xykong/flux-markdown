@@ -1,4 +1,4 @@
-import { updateReadingControlsLayout, captureReadingAnchor } from '../src/reading-controls';
+import { setNativeToolbarWidth, updateReadingControlsLayout, captureReadingAnchor } from '../src/reading-controls';
 import { BlockquoteCollapse } from '../src/blockquote-collapse';
 beforeEach(() => {
     document.documentElement.dataset.context = 'app';
@@ -75,7 +75,10 @@ test('Quick Look reserves room for the native Follow button when it is shown', (
     expect(reserve()).toBe('356px');
     document.documentElement.dataset.context = 'app';
     updateReadingControlsLayout();
+    expect(reserve()).toBe('308px');
+    setNativeToolbarWidth(268);
     expect(reserve()).toBe('280px');
+    setNativeToolbarWidth(null);
     delete document.documentElement.dataset.followControl;
 });
 test('a visible scroll bar is included in the room native controls leave for Contents', () => {

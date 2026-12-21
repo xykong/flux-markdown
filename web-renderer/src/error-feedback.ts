@@ -1,94 +1,355 @@
 import './styles/error-feedback.css';
+import { markRendererOwned } from './renderer-owned';
 
 type ErrorKind = 'renderer' | 'source' | 'mermaid' | 'typst' | 'graphviz' | 'vega' | 'math' | 'search' | 'images' | 'copy';
+
+const MAX_DISTINCT_INCIDENTS = 90;
+
 let generation = '';
-export function feedbackGeneration(): string { return generation; }
+let pendingGeneration: string | null = null;
+let renderCommitPending = false;
 let nextID = 0;
+let recordedIDsInGeneration = new Set<string>();
 const groupIDs = new Map<string, string>();
-export function setFeedbackGeneration(value: string): void {
-    if (value !== generation) groupIDs.clear();
+const activeScanners = new Set<() => void>();
+const activeInvalidators = new Set<() => void>();
+const claimedErrorElements = new WeakSet<HTMLElement>();
+
+export function feedbackGeneration(): string { return generation; }
+
+function resetGenerationState(value: string): void {
+    if (value !== generation) {
+        groupIDs.clear();
+        recordedIDsInGeneration.clear();
+    }
     generation = value;
 }
+
+/**
+ * Marks a new document render as pending before its DOM commits so stale controls
+ * from the previous document immediately become inert and cannot record under the new generation.
+ */
+export function beginPendingFeedbackGeneration(value: string): void {
+    renderCommitPending = true;
+    pendingGeneration = value;
+    resetGenerationState('');
+    for (const invalidate of activeInvalidators) invalidate();
+}
+
+/**
+ * Commits the generation once the new document's DOM has been published,
+ * allowing error feedback scanning for the newly committed root.
+ */
+export function commitFeedbackGeneration(value?: string): void {
+    const effective = value ?? pendingGeneration ?? generation;
+    renderCommitPending = false;
+    pendingGeneration = null;
+    if (effective) {
+        resetGenerationState(effective);
+        for (const scan of activeScanners) scan();
+    }
+}
+
+export function setFeedbackGeneration(value: string): void {
+    if (renderCommitPending) {
+        pendingGeneration = value;
+        for (const invalidate of activeInvalidators) invalidate();
+        return;
+    }
+    resetGenerationState(value);
+    for (const scan of activeScanners) scan();
+}
+
 const selectors: Array<[string, ErrorKind]> = [
-    ['.block-copy-error', 'copy'], ['.mermaid-error', 'mermaid'], ['.typst-error', 'typst'], ['.graphviz-error', 'graphviz'], ['.vega-error', 'vega'],
-    ['.math-error', 'math'], ['.katex-error', 'math'], ['.search-error', 'search'], ['.render-error', 'renderer'], ['.source-render-error', 'source'], ['img.image-load-failed', 'images'],
+    ['.block-copy-error', 'copy'],
+    ['.mermaid-error', 'mermaid'],
+    ['.typst-error', 'typst'],
+    ['.graphviz-error', 'graphviz'],
+    ['.vega-error', 'vega'],
+    ['.math-error', 'math'],
+    ['.katex-error', 'math'],
+    ['.search-error', 'search'],
+    ['.render-error', 'renderer'],
+    ['.source-render-error', 'source'],
+    ['img.image-load-failed', 'images'],
 ];
+const combinedSelector = selectors.map(([selector]) => selector).join(',');
+const IGNORED_MUTATION_CONTAINERS = '#reading-status, #reading-controls, #toc-container, #zoom-feedback, .error-feedback-controls';
+
+function isElementHidden(element: HTMLElement): boolean {
+    return element.hidden || element.style.display === 'none';
+}
+
+function isErrorStillActive(element: HTMLElement, kind: ErrorKind): boolean {
+    if (!element.isConnected || isElementHidden(element)) return false;
+    if (kind === 'images') return element.classList.contains('image-load-failed');
+    return true;
+}
+
+/**
+ * Finds the outermost ancestor that must stay intact around `element`:
+ * - Never detach an `<img>` from its `<picture>` parent (avoids WHATWG source-selection reload loop).
+ * - Never insert feedback buttons inside an `<a>` link (prevents activating feedback from navigating the link).
+ */
+function safeAnchorTarget(element: HTMLElement, root: HTMLElement): HTMLElement {
+    let target: HTMLElement = element;
+    if (element.tagName === 'IMG') {
+        const picture = element.closest<HTMLElement>('picture');
+        if (picture && root.contains(picture) && picture !== root) {
+            target = picture;
+        }
+    }
+    const anchor = target.closest<HTMLElement>('a');
+    if (anchor && root.contains(anchor) && anchor !== root) {
+        target = anchor;
+    }
+    return target;
+}
 
 export function installErrorFeedback(root: HTMLElement): () => void {
     const attached = new WeakMap<Element, string>();
-    const externalControls = new Map<HTMLElement, HTMLElement>();
-    function scan(): void {
-        for (const [element, controls] of externalControls) {
-            if (!root.contains(element) || (element.tagName === 'IMG' && !element.classList.contains('image-load-failed'))) {
-                const region = controls.parentElement;
-                controls.remove(); externalControls.delete(element); attached.delete(element);
-                if (region?.classList.contains('error-feedback-region')) region.replaceWith(...Array.from(region.childNodes));
-            }
-        }
-        for (const [selector, kind] of selectors) {
-            root.querySelectorAll<HTMLElement>(selector).forEach(element => {
-                if (!generation || element.style.display === 'none') return;
-                if (element.parentElement?.closest(selectors.map(([selector]) => selector).join(','))) return;
-                if (attached.get(element) === generation && (element.querySelector('.error-feedback-controls') || externalControls.get(element)?.isConnected)) return;
-                attached.set(element, generation);
-                const eventGeneration = generation;
-                // Equivalent module failures in one document share a bounded incident.
-                const mathReasons: Record<string, string> = { syntax: 'mathSyntax', output: 'mathOutput', 'unresolved-reference': 'mathReference', 'input-limit': 'mathLimit' };
-                const mathReason = kind === 'math' ? mathReasons[element.dataset.mathFailure || ''] : undefined;
-                const reason = element.classList.contains('module-load-error') ? 'moduleUnavailable' : kind === 'images' || element.classList.contains('math-resource-unsupported') ? 'resourceUnavailable' : kind === 'search' ? 'invalidInput' : mathReason || 'operationFailed';
-                const group = kind + ':' + reason;
-                const sourceBlock = element.closest<HTMLElement>('[data-source-line]');
-                const first = Number(element.dataset.mathFirst ?? sourceBlock?.dataset.sourceLine);
-                const last = Number(element.dataset.mathLast ?? sourceBlock?.dataset.sourceLineEnd);
-                const sourceRange = Number.isInteger(first) && Number.isInteger(last) && first > 0 && last >= first && last - first < 100 && last <= 1000000 ? {lineStart:first, lineEnd:last} : {};
-                const shareIncident = reason === 'moduleUnavailable' || (kind !== 'math' && sourceRange.lineStart === undefined);
-                const id = (shareIncident ? groupIDs.get(group) : undefined) || String(++nextID);
-                if (shareIncident) groupIDs.set(group, id);
-                const language = (window.__fluxLang || navigator.language).split('-')[0];
-                const labels: Record<string, string> = {en:'Feedback', zh:'反馈', de:'Feedback', fr:'Signaler', es:'Informar', ar:'ملاحظات'};
-                const controls = document.createElement('span'); controls.className = 'error-feedback-controls';
-                const trigger = document.createElement('button'); trigger.type = 'button';
-                trigger.className = 'error-feedback-trigger'; trigger.dataset.feedbackAction = 'inspect';
-                trigger.setAttribute('aria-haspopup', 'dialog');
-                const icon = document.createElement('span'); icon.textContent = '!'; icon.setAttribute('aria-hidden','true');
-                const label = document.createElement('span'); label.textContent = labels[language] || labels.en;
-                trigger.append(icon, document.createTextNode(' '), label);
-                const post = (action: 'record' | 'inspect' | 'recover'): void => {
-                    if (generation !== eventGeneration || !root.contains(element)) return;
-                    const bridge = window.webkit?.messageHandlers.errorFeedback;
-                    if (bridge) bridge.postMessage({action, kind, generation:eventGeneration, id, reason, ...sourceRange});
-                    else if (action === 'inspect') {
-                        const fallback: Record<string,string> = {en:'Open FluxMarkdown → Help → Report an Issue.', zh:'请打开 FluxMarkdown → 帮助 → 报告问题。', de:'Öffne FluxMarkdown → Hilfe → Problem melden.', fr:'Ouvrez FluxMarkdown → Aide → Signaler un problème.', es:'Abre FluxMarkdown → Ayuda → Informar de un problema.', ar:'افتح FluxMarkdown ← مساعدة ← الإبلاغ عن مشكلة.'};
-                        trigger.title = fallback[language] || fallback.en;
-                        trigger.setAttribute('aria-description',trigger.title);
-                    }
-                };
-                trigger.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();post('inspect');});
-                if (kind === 'images' && element.dataset.chooseImageFolder === 'true') {
-                    const titles: Record<string, string> = {en:'Choose Image Folder…', zh:'选择图片文件夹…', de:'Bildordner auswählen…', fr:'Choisir le dossier des images…', es:'Elegir carpeta de imágenes…', ar:'اختيار مجلد الصور…'};
-                    const choose = document.createElement('button');
-                    choose.type = 'button';
-                    choose.dataset.feedbackAction = 'recover';
-                    choose.textContent = titles[language] || titles.en;
-                    choose.addEventListener('click', event => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        post('recover');
-                    });
-                    controls.append(choose);
-                }
-                controls.append(trigger);
-                const inline = element.tagName === 'IMG' || element.tagName === 'SPAN';
-                const region = document.createElement(inline ? 'span' : 'div');
-                region.className = 'error-feedback-region' + (inline ? ' error-feedback-region-inline' : '');
-                element.before(region); region.append(element, controls);
-                externalControls.set(element,controls);
-                post('record');
-            });
+    const externalControls = new Map<HTMLElement, { controls: HTMLElement; region: HTMLElement; kind: ErrorKind; eventGeneration: string }>();
+
+    function removeEntry(element: HTMLElement): void {
+        const entry = externalControls.get(element);
+        if (!entry) return;
+        const { controls, region } = entry;
+        controls.remove();
+        externalControls.delete(element);
+        attached.delete(element);
+        claimedErrorElements.delete(element);
+        if (region.isConnected && region.classList.contains('error-feedback-region') && !region.querySelector('.error-feedback-controls')) {
+            region.replaceWith(...Array.from(region.childNodes));
         }
     }
-    const observer = new MutationObserver(scan);
-    observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] });
-    scan();
-    return () => observer.disconnect();
+
+    function invalidateStaleControls(): void {
+        for (const [element, entry] of Array.from(externalControls.entries())) {
+            if (!generation || entry.eventGeneration !== generation) {
+                removeEntry(element);
+            }
+        }
+    }
+
+    function processElement(element: HTMLElement, kind: ErrorKind): void {
+        if (!generation || renderCommitPending || isElementHidden(element)) return;
+        if (element.parentElement?.closest(combinedSelector)) return;
+        const existing = externalControls.get(element);
+        if (attached.get(element) === generation && existing && existing.controls.isConnected) return;
+        if (!existing && claimedErrorElements.has(element)) return;
+        if (existing) removeEntry(element);
+
+        attached.set(element, generation);
+        claimedErrorElements.add(element);
+        const eventGeneration = generation;
+
+        const mathReasons: Record<string, string> = {
+            syntax: 'mathSyntax',
+            output: 'mathOutput',
+            'unresolved-reference': 'mathReference',
+            'input-limit': 'mathLimit',
+        };
+        const mathReason = kind === 'math' ? mathReasons[element.dataset.mathFailure || ''] : undefined;
+        const reason = element.classList.contains('module-load-error')
+            ? 'moduleUnavailable'
+            : kind === 'images' || element.classList.contains('math-resource-unsupported')
+                ? 'resourceUnavailable'
+                : kind === 'search'
+                    ? 'invalidInput'
+                    : mathReason || 'operationFailed';
+
+        const group = kind + ':' + reason;
+        const sourceBlock = element.closest<HTMLElement>('[data-source-line]');
+        const first = Number(element.dataset.mathFirst ?? sourceBlock?.dataset.sourceLine);
+        const last = Number(element.dataset.mathLast ?? sourceBlock?.dataset.sourceLineEnd);
+        const sourceRange = Number.isInteger(first) && Number.isInteger(last) && first > 0 && last >= first && last - first < 100 && last <= 1000000
+            ? { lineStart: first, lineEnd: last }
+            : {};
+
+        // Bound distinct incidents within native registry limits using a category overflow bucket
+        // so the 101st failure remains actionable instead of silently becoming a dead button.
+        const isOverflow = recordedIDsInGeneration.size >= MAX_DISTINCT_INCIDENTS;
+        const shareIncident = isOverflow || reason === 'moduleUnavailable' || (kind !== 'math' && sourceRange.lineStart === undefined);
+        const groupKey = isOverflow ? `overflow:${group}` : group;
+        const id = (shareIncident ? groupIDs.get(groupKey) : undefined) || String(++nextID);
+        if (shareIncident) groupIDs.set(groupKey, id);
+        const isFirstRecordForID = !recordedIDsInGeneration.has(id);
+        recordedIDsInGeneration.add(id);
+
+        const effectiveRange = isOverflow ? {} : sourceRange;
+        const language = (window.__fluxLang || navigator.language).split('-')[0];
+        const labels: Record<string, string> = { en: 'Feedback', zh: '反馈', de: 'Feedback', fr: 'Signaler', es: 'Informar', ar: 'ملاحظات' };
+        const fallbackGuidance: Record<string, string> = {
+            en: 'Open FluxMarkdown → Help → Report an Issue.',
+            zh: '请打开 FluxMarkdown → 帮助 → 报告问题。',
+            de: 'Öffne FluxMarkdown → Hilfe → Problem melden.',
+            fr: 'Ouvrez FluxMarkdown → Aide → Signaler un problème.',
+            es: 'Abre FluxMarkdown → Ayuda → Informar de un problema.',
+            ar: 'افتح FluxMarkdown ← مساعدة ← الإبلاغ عن مشكلة.',
+        };
+
+        const controls = document.createElement('span');
+        controls.className = 'error-feedback-controls';
+        markRendererOwned(controls, 'ui-control');
+
+        const trigger = document.createElement('button');
+        trigger.type = 'button';
+        trigger.className = 'error-feedback-trigger';
+        trigger.dataset.feedbackAction = 'inspect';
+        trigger.setAttribute('aria-haspopup', 'dialog');
+        const icon = document.createElement('span');
+        icon.textContent = '!';
+        icon.setAttribute('aria-hidden', 'true');
+        const label = document.createElement('span');
+        label.textContent = labels[language] || labels.en;
+        trigger.append(icon, document.createTextNode(' '), label);
+
+        const showAccessibleFallback = (): void => {
+            const text = fallbackGuidance[language] || fallbackGuidance.en;
+            trigger.title = text;
+            trigger.setAttribute('aria-description', text);
+            let status = controls.querySelector<HTMLElement>('.error-feedback-fallback');
+            if (!status) {
+                status = document.createElement('span');
+                status.className = 'error-feedback-fallback';
+                status.setAttribute('role', 'status');
+                status.setAttribute('aria-live', 'polite');
+                controls.append(status);
+            }
+            status.textContent = text;
+        };
+
+        const post = (action: 'record' | 'inspect' | 'recover'): void => {
+            if (generation !== eventGeneration || renderCommitPending || !root.contains(element)) return;
+            const bridge = window.webkit?.messageHandlers.errorFeedback;
+            if (bridge) {
+                try {
+                    bridge.postMessage({ action, kind, generation: eventGeneration, id, reason, ...effectiveRange });
+                } catch {
+                    if (action !== 'record') showAccessibleFallback();
+                }
+            } else if (action !== 'record') {
+                showAccessibleFallback();
+            }
+        };
+
+        trigger.addEventListener('click', event => {
+            event.preventDefault();
+            event.stopPropagation();
+            post('inspect');
+        });
+
+        if (kind === 'images' && element.dataset.chooseImageFolder === 'true') {
+            const titles: Record<string, string> = {
+                en: 'Choose Image Folder…',
+                zh: '选择图片文件夹…',
+                de: 'Bildordner auswählen…',
+                fr: 'Choisir le dossier des images…',
+                es: 'Elegir carpeta de imágenes…',
+                ar: 'اختيار مجلد الصور…',
+            };
+            const choose = document.createElement('button');
+            choose.type = 'button';
+            choose.dataset.feedbackAction = 'recover';
+            choose.textContent = titles[language] || titles.en;
+            choose.addEventListener('click', event => {
+                event.preventDefault();
+                event.stopPropagation();
+                post('recover');
+            });
+            controls.append(choose);
+        }
+        controls.append(trigger);
+
+        const anchorTarget = safeAnchorTarget(element, root);
+        const inline = anchorTarget.tagName === 'IMG' || anchorTarget.tagName === 'SPAN' || anchorTarget.tagName === 'A' || anchorTarget.tagName === 'PICTURE';
+        let region: HTMLElement;
+        if (anchorTarget.parentElement?.classList.contains('error-feedback-region')) {
+            region = anchorTarget.parentElement;
+            region.append(controls);
+        } else {
+            region = document.createElement(inline ? 'span' : 'div');
+            region.className = 'error-feedback-region' + (inline ? ' error-feedback-region-inline' : '');
+            markRendererOwned(region, 'ui-wrapper');
+            anchorTarget.before(region);
+            region.append(anchorTarget, controls);
+        }
+
+        externalControls.set(element, { controls, region, kind, eventGeneration });
+        if (isFirstRecordForID) {
+            post('record');
+        }
+    }
+
+    function pruneResolved(): void {
+        for (const [element, entry] of Array.from(externalControls.entries())) {
+            if (!root.contains(element) || !isErrorStillActive(element, entry.kind)) {
+                removeEntry(element);
+            }
+        }
+    }
+
+    function scanSubtree(scope: Element): void {
+        if (!generation || renderCommitPending) return;
+        for (const [selector, kind] of selectors) {
+            if (scope.matches(selector)) {
+                processElement(scope as HTMLElement, kind);
+            }
+            scope.querySelectorAll<HTMLElement>(selector).forEach(el => processElement(el, kind));
+        }
+    }
+
+    function fullScan(): void {
+        pruneResolved();
+        scanSubtree(root);
+    }
+
+    function handleMutations(records: MutationRecord[]): void {
+        const dirtyScopes = new Set<Element>();
+        let needsPrune = false;
+
+        for (const record of records) {
+            const targetEl = record.target instanceof Element ? record.target : record.target.parentElement;
+            if (!targetEl) continue;
+            // Ignore scroll-driven chrome mutations (reading status, TOC, zoom toast) to avoid full-document scans.
+            if (targetEl.closest(IGNORED_MUTATION_CONTAINERS)) continue;
+
+            if (record.type === 'attributes') {
+                needsPrune = true;
+                dirtyScopes.add(targetEl);
+            } else if (record.type === 'childList') {
+                if (record.removedNodes.length > 0) needsPrune = true;
+                for (const node of Array.from(record.addedNodes)) {
+                    if (node instanceof Element && !node.closest(IGNORED_MUTATION_CONTAINERS)) {
+                        dirtyScopes.add(node);
+                    }
+                }
+            }
+        }
+
+        if (needsPrune) pruneResolved();
+        if (!dirtyScopes.size || !generation || renderCommitPending) return;
+
+        for (const scope of dirtyScopes) {
+            if (scope.isConnected && root.contains(scope)) {
+                scanSubtree(scope);
+            }
+        }
+    }
+
+    const observer = new MutationObserver(handleMutations);
+    observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
+    activeScanners.add(fullScan);
+    activeInvalidators.add(invalidateStaleControls);
+    fullScan();
+
+    return () => {
+        observer.disconnect();
+        activeScanners.delete(fullScan);
+        activeInvalidators.delete(invalidateStaleControls);
+        for (const el of externalControls.keys()) {
+            claimedErrorElements.delete(el);
+        }
+        externalControls.clear();
+    };
 }

@@ -7,6 +7,9 @@ export interface RenderOptions {
     canChooseImageFolder?: boolean;
     theme?: string;
     imageData?: Record<string, string>;
+    imageAssets?: Record<string, string>;
+    imageAliases?: Record<string, string>;
+    nativeToolbarWidth?: number;
     fontSize?: number;
     codeHighlightTheme?: string;
     documentId?: string;
@@ -35,3 +38,32 @@ export interface RenderOptions {
 }
 
 export type RenderResult = void | { needsFullRender: true };
+
+export type RenderLifecycleStatus = 'idle' | 'pending' | 'completed' | 'failed' | 'invalidated';
+
+export interface RenderStatusSnapshot {
+    status: RenderLifecycleStatus;
+    generation: number;
+    mode: 'preview' | 'source';
+}
+
+export interface ExportImageCandidate {
+    url: string;
+    descriptor?: string;
+    isLocal: boolean;
+    fragment?: string;
+}
+
+export interface ExportImageSlot {
+    token: string;
+    attribute: 'src' | 'srcset';
+    required: boolean;
+    candidates: ExportImageCandidate[];
+}
+
+export interface ExportHTMLPackage {
+    html: string;
+    slots: ExportImageSlot[];
+    status: 'ok' | 'failed';
+    error?: string;
+}

@@ -1,13 +1,51 @@
-import { FollowFile, type FollowSnapshot, blockElement, lastBlockLine, lineStart, queryRoots, uniqueHeadingSlug, waitForSafeCommit } from './follow-file';
+import {
+    FollowFile,
+    type FollowSnapshot,
+    blockElement,
+    detectUnresolvedPrefixContext,
+    lastBlockLine,
+    lineStart,
+    queryRoots,
+    uniqueHeadingSlug,
+    waitForSafeCommit,
+} from './follow-file';
 import { isCommandOrControlOnly } from './keyboard-shortcuts';
 import { installSelectionCopy } from './selection-copy';
 import { copySelectionWithFormat, type DefaultCopyFormat, rememberRenderedSource } from './selection-content';
-import { filePathToBaseHref, isAbsoluteLocalImageSource, isRemoteImageSource, relativeImageSource, resolveImageSource, rewriteSrcset } from './image-source';
+import {
+    filePathToBaseHref,
+    isAbsoluteLocalImageSource,
+    isLocalFileURL,
+    isRemoteImageSource,
+    parseSrcset,
+    relativeImageSource,
+    resolveImageSource,
+    rewriteSrcset,
+} from './image-source';
 import './styles/selection-copy.css';
 import { diagramActionResult, pruneDiagramActions } from './diagram-actions';
-import { beginReadingRender, finishReadingRender, abortReadingRender, captureReadingState, restoreReadingState, resyncScrollPosition, navigateReadingHistory, updateNavigation, jumpToReadingTarget, saveReadingState } from './reading-state';
+import {
+    beginReadingRender,
+    finishReadingRender,
+    abortReadingRender,
+    captureReadingState,
+    restoreReadingState,
+    resyncScrollPosition,
+    navigateReadingHistory,
+    updateNavigation,
+    jumpToReadingTarget,
+    saveReadingState,
+} from './reading-state';
 import { closeDiagramFocus, stepFocusedDiagram, scrollReadingSurface } from './diagram-focus';
-import { setReadingZoom, requestReadingZoom, applyPinchZoom, requestPinchZoom, resetZoomAt, type ZoomPoint } from './reading-zoom';
+import {
+    getCurrentReadingZoom,
+    setReadingZoom,
+    requestReadingZoom,
+    applyPinchZoom,
+    requestPinchZoom,
+    resetZoomAt,
+    type ZoomPoint,
+} from './reading-zoom';
 import './math-compat';
 import { installSVGZoom } from './svg-zoom';
 import { constrainSVGImage } from './svg-image-layout';
@@ -16,7 +54,12 @@ import './styles/mermaid-layout.css';
 import { preserveLetterSequences } from './typography';
 import { installBlockCopy, blockCopyResult, type CopyController } from './block-copy';
 import './styles/block-copy.css';
-import { installErrorFeedback, setFeedbackGeneration, feedbackGeneration } from './error-feedback';
+import {
+    installErrorFeedback,
+    beginPendingFeedbackGeneration,
+    commitFeedbackGeneration,
+    feedbackGeneration,
+} from './error-feedback';
 import { waitForExportReady, prepareExport } from './export-readiness';
 import { sanitizeDocumentFragment } from './safe-html';
 import { renderTSVTable } from './tsv';
@@ -26,6 +69,7 @@ import { rememberDiagramSource } from './diagram-source-store';
 import { prepareMathPrint } from './math-print';
 import { separateMathLinks } from './math-reference-links';
 import { installMathLayout } from './math-layout';
+import { markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 import './styles/math.css';
 import './styles/tsv.css';
 import 'github-markdown-css/github-markdown.css';
@@ -64,7 +108,13 @@ import { findSourceLineTarget, type DocumentPosition } from './position-navigati
 import { extractHeadings, buildHeadingTree, headingSlug, type HeadingNode } from './outline';
 import { TableOfContents } from './table-of-contents';
 import { ReadingStatus } from './reading-status';
-import { ReadingControls, updateReadingControlsLayout, captureReadingAnchor, restoreReadingAnchor } from './reading-controls';
+import {
+    ReadingControls,
+    setNativeToolbarWidth,
+    updateReadingControlsLayout,
+    captureReadingAnchor,
+    restoreReadingAnchor,
+} from './reading-controls';
 import { SearchEngine } from './search';
 import { SearchUI } from './search-ui';
 import { HelpOverlay } from './help-overlay';
@@ -77,9 +127,16 @@ import { hljs, resolveLanguage, applyCodeTheme, addLineNumbersToCodeBlocks } fro
 import { escapeHtml, extractFrontMatter, renderFrontMatterHtml } from './frontmatter';
 import { findElementByAnchor } from './anchor-navigation';
 import { installLinkStatusBar } from './link-status-bar';
-import { exportDocumentHTML } from './html-export';
-import { renderMermaidDiagrams, renderVegaDiagrams, renderGraphvizDiagrams, renderTypstDiagrams, copySourceRange } from './diagram-engines';
-import type { RenderOptions, RenderResult } from './render-types';
+import { exportDocumentHTML, exportDocumentHTMLPackage, setActiveSourceSnapshot } from './html-export';
+import {
+    renderMermaidDiagrams,
+    renderVegaDiagrams,
+    renderGraphvizDiagrams,
+    renderTypstDiagrams,
+    refreshThemeDependentDiagrams,
+    copySourceRange,
+} from './diagram-engines';
+import type { RenderLifecycleStatus, RenderOptions, RenderResult, RenderStatusSnapshot } from './render-types';
 
 export { preprocessMermaidGanttTaskColons, preprocessMermaidNewlines } from './mermaid-preprocess';
 
@@ -102,13 +159,13 @@ function logToSwift(message: string): void {
         } else {
             console.log('Swift logger not found: ' + message);
         }
-    } catch (e) {
-        console.log('Failed to log to Swift:', e);
+    } catch {
+        // Ignore bridge delivery failures in logging.
     }
 }
 
-window.onerror = function (message, source, lineno) {
-    logToSwift(`JS Error: ${message} at ${source}:${lineno}`);
+window.onerror = function (_message, _source, lineno) {
+    logToSwift(`JS Error at line=${lineno ?? 0}`);
 };
 
 logToSwift('JS: index.ts loaded, starting execution...');
@@ -146,13 +203,15 @@ function buildMd(enableTypst = true): MarkdownIt {
                     '"><div class="typst-loading">' + rendererLabels().typstLoading + '</div></div>';
             }
 
-            if (resolvedLang && hljs.getLanguage(resolvedLang)) {
+            if (resolvedLang) {
                 try {
-                    return '<pre class="hljs"><code>' +
-                        hljs.highlight(str, { language: resolvedLang, ignoreIllegals: true }).value +
-                        '</code></pre>';
+                    if (hljs.getLanguage(resolvedLang)) {
+                        return '<pre class="hljs"><code>' +
+                            hljs.highlight(str, { language: resolvedLang, ignoreIllegals: true }).value +
+                            '</code></pre>';
+                    }
                 } catch {
-                    // Fallback to unhighlighted code block if highlight.js fails on input.
+                    // Fallback to unhighlighted code block if highlight.js lookup or highlight fails.
                 }
             }
             const codeClass = lang ? 'language-' + escapeHtml(lang) : '';
@@ -162,8 +221,11 @@ function buildMd(enableTypst = true): MarkdownIt {
 
     const originalValidateLink = instance.validateLink.bind(instance);
     instance.validateLink = function (url: string): boolean {
-        if (url.startsWith('data:') || url.startsWith('local-md://') || url.startsWith('file://')) {
+        if (url.startsWith('data:') || url.startsWith('local-md://')) {
             return true;
+        }
+        if (/^file:/i.test(url)) {
+            return isLocalFileURL(url);
         }
         return originalValidateLink(url);
     };
@@ -236,24 +298,53 @@ function getSourceParser(): MarkdownIt {
 
 let renderGeneration = 0;
 let completedRenderGeneration = -1;
+let renderStatus: RenderLifecycleStatus = 'idle';
+let renderMode: 'preview' | 'source' = 'preview';
 let followFile: FollowFile | undefined;
 let renderedDocumentIdentity: string | undefined;
 let followSnapshot: FollowSnapshot | undefined;
+
+function computeImageSignature(options: RenderOptions): string {
+    const parts: string[] = [];
+    if (options.imageAssets && options.imageAliases) {
+        for (const key of Object.keys(options.imageAliases).sort()) {
+            const id = options.imageAliases[key];
+            const val = id ? options.imageAssets[id] || '' : '';
+            parts.push(`${key}=${val.length}:${val.slice(0, 32)}:${val.slice(-16)}`);
+        }
+    } else if (options.imageData) {
+        for (const key of Object.keys(options.imageData).sort()) {
+            const val = options.imageData[key] || '';
+            parts.push(`${key}=${val.length}:${val.slice(0, 32)}:${val.slice(-16)}`);
+        }
+    }
+    return parts.join('|');
+}
 
 function followKey(options: RenderOptions): string {
     const config: RenderOptions = { ...options };
     delete config.renderVersion;
     delete config.prevContent;
     delete config.imageData;
+    delete config.imageAssets;
+    delete config.imageAliases;
     delete config.followAppendBase;
     delete config.readingState;
     return JSON.stringify(config, Object.keys(config).sort());
 }
 
-function reusableSnapshot(text: string, key: string, prefix: string, root: HTMLElement): (FollowSnapshot & { restart: NonNullable<FollowSnapshot['restart']> }) | undefined {
+function reusableSnapshot(
+    text: string,
+    key: string,
+    prefix: string,
+    imageSig: string,
+    root: HTMLElement
+): (FollowSnapshot & { restart: NonNullable<FollowSnapshot['restart']> }) | undefined {
     const snapshot = followSnapshot;
     const restart = snapshot?.restart;
-    if (!snapshot || !restart || snapshot.key !== key || snapshot.hasDefinitions || snapshot.prefix !== prefix || !text.startsWith(snapshot.text)) return undefined;
+    if (!snapshot || !restart || snapshot.key !== key || snapshot.hasDefinitions || snapshot.hasUnresolvedPrefixContext || snapshot.prefix !== prefix || !text.startsWith(snapshot.text)) return undefined;
+    // If image assets/bytes changed (e.g., an SVG was edited or recovered), fall back to a full render.
+    if ((snapshot.imageSignature ?? '') !== imageSig) return undefined;
     if (snapshot.firstMathLine !== undefined && snapshot.firstMathLine <= restart.line) return undefined;
     return blockElement(root, restart.line + 1) ? { ...snapshot, restart } : undefined;
 }
@@ -264,6 +355,7 @@ function hasDefinitions(environment: { references: Record<string, unknown>; abbr
 }
 
 function progressiveSlices(nodes: ChildNode[], fromEnd: boolean, firstChars = 24_000, sliceChars = 96_000): ChildNode[][] {
+    if (nodes.length === 0) return [[]];
     const slices: ChildNode[][] = [];
     let current: ChildNode[] = [];
     let size = 0;
@@ -277,7 +369,7 @@ function progressiveSlices(nodes: ChildNode[], fromEnd: boolean, firstChars = 24
         }
     }
     if (current.length) slices.push(fromEnd ? current.reverse() : current);
-    return slices;
+    return slices.length ? slices : [[]];
 }
 
 const LARGE_DOCUMENT_CHARS = 400_000;
@@ -288,19 +380,32 @@ const nextTask = () => new Promise<void>(resolve => {
     channel.port2.postMessage(null);
 });
 
+let desiredQuickLookFollow: boolean | null = null;
 Object.assign(window, {
-    setQuickLookFollow: (enabled: boolean) => { readingStatus?.waiting(false); followFile?.set(enabled); },
+    setQuickLookFollow: (enabled: boolean) => {
+        desiredQuickLookFollow = enabled;
+        readingStatus?.waiting(false);
+        followFile?.set(enabled);
+    },
     quickLookFollowWaiting: (on: boolean) => readingStatus?.waiting(on),
-    quickLookFollowStatus: () => followFile?.status() ?? { active: false, paused: false, selected: false },
+    quickLookFollowStatus: () => followFile?.status() ?? { active: desiredQuickLookFollow === true, paused: false, selected: false },
 });
 
 let currentRender: Promise<RenderResult> = Promise.resolve();
+window.lastRenderStatus = (): RenderStatusSnapshot => ({
+    status: renderStatus,
+    generation: renderGeneration,
+    mode: renderMode,
+});
+
 window.waitForExportReady = async (timeoutMs = 15000) => {
     const generation = renderGeneration;
     const started = Date.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const checkCurrent = () => {
-        if (generation !== renderGeneration) throw new Error('Document changed during export');
+        if (generation !== renderGeneration || renderStatus === 'invalidated') {
+            throw new Error('Document changed during export');
+        }
     };
     try {
         await Promise.race([
@@ -308,7 +413,14 @@ window.waitForExportReady = async (timeoutMs = 15000) => {
             new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Export rendering timed out')), timeoutMs); }),
         ]);
         checkCurrent();
-        await waitForExportReady(Math.max(1, timeoutMs - (Date.now() - started)), checkCurrent);
+        if (renderStatus === 'failed') {
+            throw new Error('Cannot export: document rendering failed');
+        }
+        if (renderStatus === 'pending') {
+            throw new Error('Cannot export: document rendering did not complete');
+        }
+        const requireOwned = renderStatus === 'completed';
+        await waitForExportReady(Math.max(1, timeoutMs - (Date.now() - started)), checkCurrent, requireOwned);
         checkCurrent();
     } finally {
         if (timer !== undefined) clearTimeout(timer);
@@ -318,12 +430,20 @@ window.prepareExport = () => { closeDiagramFocus(); return prepareExport(() => w
 window.waitForRenderComplete = async () => {
     const generation = renderGeneration;
     await currentRender;
-    if (generation !== renderGeneration) throw new Error('Document changed during export');
+    if (generation !== renderGeneration || renderStatus === 'invalidated') {
+        throw new Error('Document changed during export');
+    }
+    if (renderStatus === 'failed') {
+        throw new Error('Document rendering failed');
+    }
 };
 window.invalidateRender = () => {
     disposeBlockCopy();
     pruneDiagramActions();
     renderedDocumentIdentity = undefined;
+    setActiveSourceSnapshot(null);
+    beginPendingFeedbackGeneration('');
+    renderStatus = 'invalidated';
     ++renderGeneration;
 };
 
@@ -353,54 +473,94 @@ function clearMathStyles(): void {
 }
 
 function setViewModeAttribute(mode: 'preview' | 'source'): void {
+    renderMode = mode;
     document.documentElement.setAttribute('data-view-mode', mode);
     document.body?.classList.toggle('source-mode-active', mode === 'source');
 }
 
 function prepareRenderedImages(roots: readonly Element[], options: RenderOptions): void {
+    // Capture original srcset candidates on <picture> > <source> before rewriting so
+    // images without `src` still know whether their preferred candidate is local or remote.
+    const pictureOriginalCandidates = new WeakMap<Element, string[]>();
+
     (queryRoots(roots, 'source[srcset]') as HTMLSourceElement[]).forEach(sourceEl => {
         const srcset = sourceEl.getAttribute('srcset');
         if (!srcset) return;
+        const picture = sourceEl.closest('picture');
+        if (picture) {
+            const list = pictureOriginalCandidates.get(picture) ?? [];
+            list.push(...parseSrcset(srcset).map(c => c.url));
+            pictureOriginalCandidates.set(picture, list);
+        }
         const rewritten = rewriteSrcset(srcset, options);
         if (rewritten !== srcset) sourceEl.setAttribute('srcset', rewritten);
     });
 
-    (queryRoots(roots, 'img[src], img[srcset]') as HTMLImageElement[]).forEach(img => {
+    (queryRoots(roots, 'img[src], img[srcset], picture img') as HTMLImageElement[]).forEach(img => {
         const markFailed = () => {
             img.setAttribute('data-missing-label', rendererLabels().imageNotFound);
             img.classList.add('image-load-failed');
+            markRendererOwned(img, 'error-node');
         };
         const markLoaded = () => {
             img.removeAttribute('data-missing-label');
             img.classList.remove('image-load-failed');
+            unmarkRendererOwned(img, 'error-node');
         };
         img.addEventListener('error', markFailed);
         img.addEventListener('load', markLoaded);
 
-        const srcset = img.getAttribute('srcset');
-        if (srcset) {
-            const rewrittenSrcset = rewriteSrcset(srcset, options);
-            if (rewrittenSrcset !== srcset) img.setAttribute('srcset', rewrittenSrcset);
+        const originalSrc = img.getAttribute('src');
+        const originalSrcset = img.getAttribute('srcset');
+        const originalCandidates: string[] = [];
+        if (originalSrc) originalCandidates.push(originalSrc);
+        if (originalSrcset) originalCandidates.push(...parseSrcset(originalSrcset).map(c => c.url));
+        const picture = img.closest('picture');
+        if (picture) {
+            const picCands = pictureOriginalCandidates.get(picture);
+            if (picCands) originalCandidates.push(...picCands);
         }
 
-        const source = img.getAttribute('src');
-        if (!source) return;
-        if (!options.canChooseImageFolder) delete img.dataset.chooseImageFolder;
-        else if (isAbsoluteLocalImageSource(source)) img.dataset.chooseImageFolder = 'true';
-        if (isRemoteImageSource(source)) img.referrerPolicy = 'no-referrer';
-        if (relativeImageSource(source)) img.setAttribute('data-original-image-source', source);
-        const resolvedSource = constrainSVGImage(img, resolveImageSource(source, options));
-        if (resolvedSource !== source) {
-            img.setAttribute('src', resolvedSource);
-        } else if (img.complete && img.naturalWidth === 0) {
-            // Catch fast-failing loads that errored during async phases (e.g., MathJax or progressive slices)
-            // before listeners were attached.
+        const hasAbsoluteLocal = originalCandidates.some(c => isAbsoluteLocalImageSource(c));
+        const hasRemote = originalCandidates.some(c => isRemoteImageSource(c));
+        if (!options.canChooseImageFolder) {
+            delete img.dataset.chooseImageFolder;
+        } else if (hasAbsoluteLocal) {
+            img.dataset.chooseImageFolder = 'true';
+        }
+        if (hasRemote) {
+            img.referrerPolicy = 'no-referrer';
+        }
+
+        let attributeChanged = false;
+        if (originalSrcset) {
+            const rewrittenSrcset = rewriteSrcset(originalSrcset, options);
+            if (rewrittenSrcset !== originalSrcset) {
+                img.setAttribute('srcset', rewrittenSrcset);
+                attributeChanged = true;
+            }
+        }
+
+        if (originalSrc) {
+            if (relativeImageSource(originalSrc)) img.setAttribute('data-original-image-source', originalSrc);
+            const resolvedSource = constrainSVGImage(img, resolveImageSource(originalSrc, options));
+            if (resolvedSource !== originalSrc) {
+                img.setAttribute('src', resolvedSource);
+                attributeChanged = true;
+            }
+        }
+
+        // Catch fast-failing loads (including srcset-only and <picture> images) that errored
+        // before listeners attached and did not trigger a fresh fetch via attribute rewrite.
+        if (!attributeChanged && (originalSrc || originalSrcset || picture) && img.complete && img.naturalWidth === 0) {
             markFailed();
         }
     });
 }
 
 window.exportHTML = exportDocumentHTML;
+window.exportHTMLPackage = exportDocumentHTMLPackage;
+window.setNativeToolbarWidth = setNativeToolbarWidth;
 
 window.setContentsSide = function (side: string) {
     const normalized = side === 'left' ? 'left' : 'right';
@@ -421,9 +581,75 @@ function applyInterfaceDirection(language?: string): boolean {
     return isRtl;
 }
 
+/** Shared shell initialization for both Preview and Source View so direct Source opens stay consistent. */
+function initializeShell(options: RenderOptions, outputDiv: HTMLElement): boolean {
+    if (options.fontSize) {
+        outputDiv.style.fontSize = options.fontSize + 'px';
+    }
+    if (options.nativeToolbarWidth !== undefined) {
+        setNativeToolbarWidth(options.nativeToolbarWidth);
+    }
+
+    currentContext = options.context ?? currentContext ?? 'app';
+    window.__fluxContext = currentContext;
+    document.documentElement.setAttribute('data-context', currentContext);
+
+    if (options.contentsSide !== undefined) window.setContentsSide(options.contentsSide);
+
+    if (options.uiLanguage !== undefined) {
+        window.__fluxLang = options.uiLanguage === 'system' ? undefined : options.uiLanguage;
+    }
+    const interfaceIsRtl = applyInterfaceDirection();
+
+    const controlsElement = document.getElementById('reading-controls');
+    if (controlsElement && !readingControls?.isMounted()) {
+        readingControls?.dispose();
+        readingControls = new ReadingControls(controlsElement);
+    }
+    const statusElement = document.getElementById('reading-status');
+    if (statusElement && !readingStatus?.isMounted()) {
+        readingStatus?.dispose();
+        readingStatus = new ReadingStatus(statusElement);
+    }
+    if (!toc || !toc.isMounted()) {
+        toc?.dispose();
+        try { toc = new TableOfContents('toc-container'); } catch {
+            logToSwift('JS Warning: TOC initialization failed');
+        }
+    }
+    if (!searchEngine || !searchUI) {
+        try {
+            searchEngine = new SearchEngine();
+            searchUI = new SearchUI('search-container', searchEngine);
+        } catch {
+            logToSwift('JS Warning: Search initialization failed');
+        }
+    } else {
+        searchUI.refreshLabels();
+    }
+    if (!helpOverlay) {
+        try {
+            helpOverlay = new HelpOverlay();
+        } catch {
+            logToSwift('JS Warning: HelpOverlay initialization failed');
+        }
+    } else {
+        helpOverlay.refreshLanguage();
+    }
+    if (!blockquoteCollapse || !document.getElementById('collapse-btn-container')?.contains(document.querySelector('.blockquote-collapse-toggle'))) {
+        blockquoteCollapse = null;
+        try {
+            blockquoteCollapse = new BlockquoteCollapse('collapse-btn-container', 'markdown-preview');
+        } catch {
+            logToSwift('JS Warning: BlockquoteCollapse initialization failed');
+        }
+    }
+    return interfaceIsRtl;
+}
+
 window.verifyQuickLookProbe = (heading, boldText) => {
     const root = document.getElementById('markdown-preview');
-    if (completedRenderGeneration !== renderGeneration || !root?.isConnected ||
+    if (renderStatus !== 'completed' || completedRenderGeneration !== renderGeneration || !root?.isConnected ||
         root.classList.contains('source-mode') || root.querySelector('.render-error')) return false;
     const title = root.querySelector('h1');
     const strong = root.querySelector('p strong');
@@ -454,8 +680,12 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
     }
     if (options.followAppendBase !== undefined) {
         const base = followSnapshot;
+        const imgSig = computeImageSignature(options);
         if (!followCapable || followFile?.status().active !== true || !base ||
-            base.text.length !== options.followAppendBase || base.key !== followKey(options)) return { needsFullRender: true };
+            base.text.length !== options.followAppendBase || base.key !== followKey(options) ||
+            (base.imageSignature ?? '') !== imgSig || base.hasUnresolvedPrefixContext) {
+            return { needsFullRender: true };
+        }
         text = base.text + text;
         options = { ...options, prevContent: base.text, followAppendBase: undefined };
     }
@@ -464,8 +694,18 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
     const followingAtStart = followCapable && followFile?.status().active === true;
     const preservedReading = followingAtStart ? undefined : beginReadingRender(options.documentId);
     const callId = ++renderGeneration;
+    renderStatus = 'pending';
+    setActiveSourceSnapshot(null);
     const isCurrent = () => callId === renderGeneration;
-    pruneDiagramActions(feedbackGeneration());
+
+    // Hold new feedback generation pending until the new DOM commits so old errors cannot
+    // be attributed to the next document during async MathJax/module imports.
+    const targetFeedbackGen = options.documentGeneration ?? feedbackGeneration();
+    if (options.documentGeneration && options.documentGeneration !== feedbackGeneration()) {
+        beginPendingFeedbackGeneration(options.documentGeneration);
+    }
+
+    pruneDiagramActions(targetFeedbackGen);
     if (protectSelection && outputRoot && !await waitForSafeCommit(outputRoot, isCurrent)) return;
     if (!protectSelection) {
         disposeBlockCopy();
@@ -479,6 +719,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
     if (loadingDiv) loadingDiv.style.display = 'none';
 
     if (!outputDiv) {
+        renderStatus = 'failed';
         abortReadingRender();
         logToSwift('JS Error: markdown-preview element not found');
         return;
@@ -488,10 +729,6 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
     setViewModeAttribute('preview');
     window.setDefaultCopyFormat(options.defaultCopyFormat ?? 'rich-text');
     document.documentElement.setAttribute('data-document-format', 'markdown');
-
-    if (options.fontSize) {
-        outputDiv.style.fontSize = options.fontSize + 'px';
-    }
 
     applyCodeTheme(options.codeHighlightTheme || 'default');
 
@@ -508,16 +745,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         existingBase.setAttribute('href', filePathToBaseHref(options.baseUrl));
     }
 
-    currentContext = options.context ?? 'app';
-    window.__fluxContext = currentContext;
-    document.documentElement.setAttribute('data-context', currentContext);
-
-    if (options.contentsSide !== undefined) window.setContentsSide(options.contentsSide);
-
-    if (options.uiLanguage) {
-        window.__fluxLang = options.uiLanguage === 'system' ? undefined : options.uiLanguage;
-    }
-    const interfaceIsRtl = applyInterfaceDirection();
+    const interfaceIsRtl = initializeShell(options, outputDiv);
 
     let currentTheme = options.theme || 'default';
     if (currentTheme === 'system') {
@@ -528,46 +756,8 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
     const mermaidTheme: 'dark' | 'default' = currentTheme === 'dark' ? 'dark' : 'default';
     document.documentElement.setAttribute('data-theme', currentTheme);
 
+    let commitInFlight = false;
     try {
-        const controlsElement = document.getElementById('reading-controls');
-        if (controlsElement && !readingControls?.isMounted()) {
-            readingControls?.dispose();
-            readingControls = new ReadingControls(controlsElement);
-        }
-        const statusElement = document.getElementById('reading-status');
-        if (statusElement && !readingStatus?.isMounted()) {
-            readingStatus?.dispose();
-            readingStatus = new ReadingStatus(statusElement);
-        }
-        if (!toc || !toc.isMounted()) {
-            toc?.dispose();
-            try { toc = new TableOfContents('toc-container'); } catch (e) {
-                logToSwift('JS Warning: TOC initialization failed: ' + e);
-            }
-        }
-        if (!searchEngine || !searchUI) {
-            try {
-                searchEngine = new SearchEngine();
-                searchUI = new SearchUI('search-container', searchEngine);
-            } catch (e) {
-                logToSwift('JS Warning: Search initialization failed: ' + e);
-            }
-        }
-        if (!helpOverlay) {
-            try {
-                helpOverlay = new HelpOverlay();
-            } catch (e) {
-                logToSwift('JS Warning: HelpOverlay initialization failed: ' + e);
-            }
-        }
-        if (!blockquoteCollapse || !document.getElementById('collapse-btn-container')?.contains(document.querySelector('.blockquote-collapse-toggle'))) {
-            blockquoteCollapse = null;
-            try {
-                blockquoteCollapse = new BlockquoteCollapse('collapse-btn-container', 'markdown-preview');
-            } catch (e) {
-                logToSwift('JS Warning: BlockquoteCollapse initialization failed: ' + e);
-            }
-        }
         document.documentElement.dataset.largeDocument = String(options.format !== 'tsv' && text.length > LARGE_DOCUMENT_CHARS);
         if (options.format === 'tsv') {
             disposeMathLayout?.(); disposeMathLayout = undefined;
@@ -579,6 +769,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             outputDiv.innerHTML = '';
             outputDiv.appendChild(rendered.element);
             outputDiv.setAttribute('dir', 'ltr');
+            commitFeedbackGeneration(targetFeedbackGen || undefined);
             blockquoteCollapse?.setInitialState(false);
             searchUI?.refresh();
             readingStatus?.render(text, options.filename);
@@ -586,6 +777,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             toc?.render([]);
             finishReadingRender(options.readingState, preservedReading);
             completedRenderGeneration = callId;
+            renderStatus = 'completed';
             logToSwift(`[renderMarkdown:${callId}] TSV rendered rows=${rendered.result.rows.length} columns=${rendered.result.columns}`);
             return;
         }
@@ -610,10 +802,13 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         installSourceRuleWrappers(parser);
         const prefix = text.slice(0, text.length - body.length);
         const key = followKey(options);
+        const imageSig = computeImageSignature(options);
         const parseEnvironment = (lineOffset: number, seed?: FollowSnapshot) => ({
             baseUrl: options.baseUrl,
             canChooseImageFolder: options.canChooseImageFolder,
             imageData: options.imageData,
+            imageAssets: options.imageAssets,
+            imageAliases: options.imageAliases,
             renderVersion: options.renderVersion,
             sourceLineOffset: lineOffset,
             references: {} as Record<string, unknown>,
@@ -621,7 +816,9 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             headingSlugs: new Set(seed?.headings.filter(heading => heading.line < lineOffset).map(heading => heading.id)),
             footnotes: undefined as unknown,
         });
-        let previous = followCapable && followFile?.status().active === true ? reusableSnapshot(text, key, prefix, outputDiv) : undefined;
+        let previous = followCapable && followFile?.status().active === true
+            ? reusableSnapshot(text, key, prefix, imageSig, outputDiv)
+            : undefined;
         let tailSource = '';
         let environment = parseEnvironment(sourceLineOffset);
         let tokens: ReturnType<typeof parser.parse> = [];
@@ -639,9 +836,13 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         for (const token of tokens) {
             if (token.type === 'heading_open') headingLines.push(token.map?.[0] ?? 0);
         }
-        const parsedHeadings = extractHeadings(tokens).map((heading, index) => ({ line: headingLines[index], level: heading.level, text: heading.text, id: heading.id }));
+        const parsedHeadings = extractHeadings(tokens).map((heading, index) => ({
+            line: headingLines[index], level: heading.level, text: heading.text, id: heading.id,
+        }));
         const restartLine = previous?.restart.line;
-        const headings = previous ? [...previous.headings.filter(heading => heading.line < restartLine!), ...parsedHeadings] : parsedHeadings;
+        const headings = previous
+            ? [...previous.headings.filter(heading => heading.line < restartLine!), ...parsedHeadings]
+            : parsedHeadings;
         const tempDiv = document.createElement('div');
         const following = followCapable && followFile?.status().active === true;
         const canBatch = largePreview &&
@@ -698,6 +899,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
                     const failure = errorById.get(item.id);
                     if (failure) {
                         target.classList.add('math-error');
+                        markRendererOwned(target, 'error-node');
                         target.setAttribute('data-math-failure', failure.code);
                         const failedSource = sourceById.get(item.id);
                         if (failedSource) {
@@ -708,10 +910,15 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
                         if (failure.code === 'unsupported-resource') target.classList.add('math-resource-unsupported');
                     }
                 }
-            } catch (error) {
+            } catch {
                 if (!isCurrent()) return;
-                logToSwift('Math module/render failed: ' + String(error));
-                for (const target of placeholders.values()) target?.classList.add('math-error', 'module-load-error');
+                logToSwift('Math module/render failed');
+                for (const target of placeholders.values()) {
+                    if (target) {
+                        target.classList.add('math-error', 'module-load-error');
+                        markRendererOwned(target, 'error-node');
+                    }
+                }
             }
         } else if (!previous) {
             clearMathStyles();
@@ -738,8 +945,13 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         logToSwift(`[renderMarkdown:${callId}] UPDATING DOM innerHTML`);
         if (!isCurrent()) return;
         if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+
+        // Freeze paused Follow anchor across DOM replacement so synthetic scroll events
+        // emitted during commit cannot overwrite the reader's saved anchor.
         followFile?.status();
-        followFile?.captureAnchor();
+        followFile?.beginCommit();
+        commitInFlight = true;
+
         rememberRenderedSource(outputDiv, text, windowLine, Object.keys(environment.references).length > 0);
         if (previous && blockCopy) { disposeSelectionCopy?.(); disposeSelectionCopy = undefined; }
         else disposeBlockCopy();
@@ -754,6 +966,8 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         if (previous) {
             const cut = blockElement(outputDiv, previous.restart.line + 1);
             if (!cut) {
+                followFile?.endCommit();
+                commitInFlight = false;
                 followSnapshot = undefined;
                 return window.renderMarkdown(text, options);
             }
@@ -774,7 +988,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         } else {
             slices = !batches.length && options.progressive !== false && mathSources.length === 0 && !(following && wasFollowing)
                 ? progressiveSlices(Array.from(tempDiv.childNodes), following) : [Array.from(tempDiv.childNodes)];
-            outputDiv.replaceChildren(...slices[0]);
+            outputDiv.replaceChildren(...(slices[0] ?? []));
         }
         if (following) {
             const restartOffset = newRestartLine === undefined ? -1 : previous
@@ -784,13 +998,22 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             followSnapshot = {
                 text, key, prefix, headings,
                 restart: newRestartLine !== undefined && restartHtml !== undefined && restartOffset >= 0 ? { line: newRestartLine, offset: restartOffset, html: restartHtml } : undefined,
-                hasDefinitions: hasDefinitions(environment), firstMathLine,
+                hasDefinitions: hasDefinitions(environment),
+                firstMathLine,
+                hasUnresolvedPrefixContext: detectUnresolvedPrefixContext(text, newRestartLine !== undefined ? newRestartLine - windowLine : undefined),
+                imageSignature: imageSig,
             };
         } else {
             followSnapshot = undefined;
         }
         renderedDocumentIdentity = documentIdentity;
-        if (followCapable && !followFile) followFile = new FollowFile(outputDiv);
+        if (followCapable && !followFile) {
+            followFile = new FollowFile(outputDiv);
+            // Apply any early Follow toggle requested before FollowFile was created.
+            if (desiredQuickLookFollow !== null) {
+                followFile.set(desiredQuickLookFollow);
+            }
+        }
         disposeMathLayout?.();
         const sourceTargets = uniqueMathTargets(outputDiv, mathSources.map(source => source.id));
         for (const source of mathSources) {
@@ -798,9 +1021,10 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             if (target) rememberMathSource(target, source.raw);
         }
         disposeMathLayout = mathSources.length ? installMathLayout(outputDiv) : undefined;
+
         const batchCount = Math.max(batches.length, slices.length);
         if (toc && batchCount > 1) {
-            const committed = new Set(slices[0].flatMap(node => node instanceof Element
+            const committed = new Set((slices[0] ?? []).flatMap(node => node instanceof Element
                 ? [...(node.matches('h1, h2, h3, h4, h5, h6') ? [node] : []), ...Array.from(node.querySelectorAll('h1, h2, h3, h4, h5, h6'))].map(heading => heading.id) : []));
             let shown = headings.filter(heading => committed.has(heading.id));
             if (!shown.length && headings.length) shown = [following ? headings[headings.length - 1] : headings[0]];
@@ -809,6 +1033,8 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             toc.render(buildHeadingTree(headings.map(({ level, text, id }): HeadingNode => ({ level, text, id, children: [] }))));
         }
         prepareRenderedImages(roots, options);
+        // Commit feedback generation ONLY now that the new DOM is published.
+        commitFeedbackGeneration(targetFeedbackGen || undefined);
         disposeSVGZoom = installSVGZoom(outputDiv);
         disposeSelectionCopy = installSelectionCopy(outputDiv, feedbackGeneration(), options);
         logToSwift(`[renderMarkdown:${callId}] DOM UPDATED successfully`);
@@ -872,16 +1098,14 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             await renderMermaidDiagrams(roots, outputDiv, mermaidTheme, protectSelection, isCurrent, logToSwift);
             if (!isCurrent()) return;
         }
-        // Always restore Mermaid layout controls if any Mermaid diagram remains in the document
-        // (e.g., incremental Follow append that adds plain prose below an existing Mermaid block).
         if (outputDiv.querySelector('.mermaid')) {
             disposeMermaidLayout = installMermaidLayout(outputDiv);
         }
 
         if (!isCurrent()) return;
-        await renderVegaDiagrams(roots, currentTheme, isCurrent, logToSwift);
+        await renderVegaDiagrams(roots, currentTheme, isCurrent, logToSwift, outputDiv, protectSelection);
         if (!isCurrent()) return;
-        await renderGraphvizDiagrams(roots, isCurrent, logToSwift);
+        await renderGraphvizDiagrams(roots, isCurrent, logToSwift, outputDiv, protectSelection);
         if (!isCurrent()) return;
 
         if (enableTypst) {
@@ -891,17 +1115,32 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
 
         searchUI?.refresh();
         readingStatus?.render(text, options.filename, options.prevContent);
+        followFile?.restoreAnchor();
+        followFile?.endCommit();
+        commitInFlight = false;
         window.dispatchEvent(new Event('scroll'));
         finishReadingRender(followingAtStart ? undefined : options.readingState, preservedReading);
-        followFile?.restoreAnchor();
         followFile?.settle();
         completedRenderGeneration = callId;
+        renderStatus = 'completed';
         logToSwift(`[renderMarkdown:${callId}] COMPLETE`);
     } catch (e) {
+        if (commitInFlight) {
+            followFile?.endCommit();
+            commitInFlight = false;
+        }
         if (!isCurrent()) return;
+        renderStatus = 'failed';
         abortReadingRender();
-        logToSwift(`[renderMarkdown:${callId}] ERROR: ` + e);
+        logToSwift(`[renderMarkdown:${callId}] ERROR`);
         outputDiv.innerHTML = `<div class="render-error"><h3>${rendererLabels().renderingError}</h3><pre>${escapeHtml(String(e))}</pre></div>`;
+        const errNode = outputDiv.querySelector('.render-error');
+        if (errNode) markRendererOwned(errNode, 'error-node');
+        commitFeedbackGeneration(targetFeedbackGen || undefined);
+    } finally {
+        if (commitInFlight) {
+            followFile?.endCommit();
+        }
     }
 }
 
@@ -916,17 +1155,24 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
     const preservedReading = beginReadingRender(options.documentId);
     disposeMathLayout?.(); disposeMathLayout = undefined;
     clearMathStyles();
-    pruneDiagramActions(feedbackGeneration());
-    window.__fluxLang = options.uiLanguage === 'system' ? undefined : options.uiLanguage ?? window.__fluxLang;
-    applyInterfaceDirection();
+    const targetFeedbackGen = options.documentGeneration ?? feedbackGeneration();
+    if (options.documentGeneration && options.documentGeneration !== feedbackGeneration()) {
+        beginPendingFeedbackGeneration(options.documentGeneration);
+    }
+    pruneDiagramActions(targetFeedbackGen);
     disposeBlockCopy();
     disposeMermaidLayout?.(); disposeMermaidLayout = undefined;
     disposeSVGZoom?.(); disposeSVGZoom = undefined;
     currentRender = Promise.resolve();
-    ++renderGeneration;
+    const callId = ++renderGeneration;
+    renderStatus = 'pending';
     searchEngine?.clear();
-    logToSwift(`[renderSource] START textLen=${text.length} theme=${theme}`);
-    document.documentElement.setAttribute('data-line-numbers', lastShowLineNumbers ? 'true' : 'false');
+    logToSwift(`[renderSource:${callId}] START textLen=${text.length}`);
+
+    const showLineNumbers = options.showLineNumbers !== undefined ? options.showLineNumbers : lastShowLineNumbers;
+    lastShowLineNumbers = showLineNumbers;
+    document.documentElement.setAttribute('data-line-numbers', showLineNumbers ? 'true' : 'false');
+
     const normalizedTheme = (theme === 'light') ? 'default' : theme;
     document.documentElement.setAttribute('data-theme', normalizedTheme);
     const outputDiv = document.getElementById('markdown-preview');
@@ -935,14 +1181,25 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
     if (loadingDiv) loadingDiv.style.display = 'none';
 
     if (!outputDiv) {
+        renderStatus = 'failed';
         abortReadingRender();
         logToSwift('JS Error: markdown-preview element not found');
         return;
     }
 
-    document.documentElement.dataset.documentFormat = options.format || 'markdown';
+    initializeShell(options, outputDiv);
+
+    const docFormat = options.format === 'tsv' ? 'tsv' : 'markdown';
+    document.documentElement.dataset.documentFormat = docFormat;
     setViewModeAttribute('source');
-    if (options.format === 'tsv') {
+    setActiveSourceSnapshot({
+        text,
+        theme: normalizedTheme,
+        format: docFormat,
+        isTruncated: options.isTruncated === true,
+    });
+
+    if (docFormat === 'tsv') {
         outputDiv.classList.add('source-mode');
         outputDiv.setAttribute('dir', 'ltr');
         const preview = renderTSVTable(text, options.isTruncated === true);
@@ -952,10 +1209,13 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         const pre = document.createElement('pre');
         pre.textContent = text;
         outputDiv.appendChild(pre);
+        commitFeedbackGeneration(targetFeedbackGen || undefined);
         toc?.render([]);
         searchUI?.refresh();
         readingStatus?.render(text, options.filename);
         finishReadingRender(options.readingState, preservedReading);
+        completedRenderGeneration = callId;
+        renderStatus = 'completed';
         return;
     }
     outputDiv.classList.add('source-mode');
@@ -967,6 +1227,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         const diffs = computeLineDiff(oldText, text, { sourceView: true });
         outputDiv.innerHTML = diffAnimator.buildSourceHTML(diffs, theme);
         diffAnimator.attachSourceMarkListeners(outputDiv);
+        commitFeedbackGeneration(targetFeedbackGen || undefined);
         blockquoteCollapse?.setInitialState(false);
         updateReadingControlsLayout();
         const prefix = extractFrontMatter(text);
@@ -981,11 +1242,17 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         searchUI?.refresh();
         disposeSelectionCopy = installSelectionCopy(outputDiv, feedbackGeneration(), options);
         finishReadingRender(options.readingState, preservedReading);
-        logToSwift(`[Source View] Rendered ${text.length} characters with theme: ${theme}`);
+        completedRenderGeneration = callId;
+        renderStatus = 'completed';
+        logToSwift(`[Source View] Rendered ${text.length} characters`);
     } catch (e) {
+        renderStatus = 'failed';
         abortReadingRender();
-        logToSwift('JS Error during source rendering: ' + e);
+        logToSwift('JS Error during source rendering');
         outputDiv.innerHTML = `<div class="source-render-error"><h3>${rendererLabels().sourceRenderingError}</h3><pre>${escapeHtml(String(e))}</pre></div>`;
+        const errNode = outputDiv.querySelector('.source-render-error');
+        if (errNode) markRendererOwned(errNode, 'error-node');
+        commitFeedbackGeneration(targetFeedbackGen || undefined);
     }
 };
 
@@ -993,6 +1260,7 @@ window.clearDiffMarks = function () {
     const outputDiv = document.getElementById('markdown-preview');
     if (!outputDiv) return;
     outputDiv.querySelectorAll<HTMLElement>('.render-diff-deleted-marker').forEach(el => el.remove());
+    outputDiv.querySelectorAll<HTMLElement>('.source-diff-line.diff-exiting, .source-diff-line-num.diff-exiting').forEach(el => el.remove());
     const animClasses = ['diff-entering', 'diff-exiting', 'diff-modified', 'render-diff-block-enter', 'render-diff-block-modified'];
     for (const cls of animClasses) {
         outputDiv.querySelectorAll<HTMLElement>(`.${cls}`).forEach(el => {
@@ -1016,21 +1284,39 @@ window.updateTheme = function (theme: string) {
         normalizedTheme = 'default';
     }
     document.documentElement.setAttribute('data-theme', normalizedTheme);
+    const outputDiv = document.getElementById('markdown-preview');
+    if (outputDiv) {
+        const gen = renderGeneration;
+        void refreshThemeDependentDiagrams(outputDiv, normalizedTheme, () => gen === renderGeneration, logToSwift);
+    }
 };
+
+function classifyClickScheme(href: string): string {
+    if (href.startsWith('#')) return 'anchor';
+    if (/^https:/i.test(href)) return 'https';
+    if (/^http:/i.test(href)) return 'http';
+    if (/^mailto:/i.test(href)) return 'mailto';
+    if (/^file:/i.test(href)) return 'file';
+    if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return 'other-scheme';
+    return 'relative';
+}
 
 function handleAnchorClick(e: Event): void {
     const target = e.target as HTMLElement | null;
+    // Never intercept renderer-owned feedback/recovery controls inside or adjacent to links.
+    if (target?.closest('.error-feedback-controls')) return;
     const anchorEl = target?.closest('a');
     if (!anchorEl || anchorEl.closest('#toc-container .toc-nav')) return;
     const href = anchorEl.getAttribute('href');
     if (!href) return;
 
-    logToSwift(`[Click] href="${href}"`);
+    logToSwift(`[Click] kind=${classifyClickScheme(href)}`);
 
     if (href.startsWith('#')) {
         e.preventDefault();
         e.stopPropagation();
-        const targetId = decodeURIComponent(href.substring(1));
+        let targetId = href.substring(1);
+        try { targetId = decodeURIComponent(targetId); } catch { /* keep literal */ }
         const targetElement = findElementByAnchor(targetId);
         if (targetElement) {
             const scrollTarget = anchorEl.classList.contains('math-reference-link')
@@ -1049,54 +1335,44 @@ function handleAnchorClick(e: Event): void {
             saveReadingState();
             window.webkit.messageHandlers.linkClicked.postMessage(href);
         }
-    } catch (error) {
-        logToSwift(`[Click] ERROR: ${error}`);
+    } catch {
+        logToSwift('[Click] bridge error');
     }
 }
 
 document.addEventListener('click', handleAnchorClick, { capture: true, passive: false });
 installLinkStatusBar();
 
-let currentZoomLevel = 1.0;
-
 window.setZoomLevel = function (level: number, point?: ZoomPoint) {
     if (!Number.isFinite(level)) return;
-    currentZoomLevel = Math.max(0.5, Math.min(3.0, level));
-    setReadingZoom(currentZoomLevel, point);
+    setReadingZoom(level, point);
 };
 window.requestZoomLevel = function (level: number, point?: ZoomPoint) {
     if (!Number.isFinite(level)) return;
-    currentZoomLevel = Math.max(0.5, Math.min(3.0, level));
-    requestReadingZoom(currentZoomLevel, point);
+    requestReadingZoom(level, point);
 };
 
 window.resetZoomAt = point => {
-    const level = resetZoomAt(point);
-    if (level !== null) currentZoomLevel = level;
-    return level;
+    return resetZoomAt(point);
 };
 
 window.applyPinchZoom = (base, delta, point) => {
-    const level = applyPinchZoom(base, delta, point);
-    if (level !== null) currentZoomLevel = level;
-    return level;
+    return applyPinchZoom(base, delta, point);
 };
-window.requestPinchZoom = (_base, delta, point) => {
-    const level = requestPinchZoom(currentZoomLevel, delta, point);
-    if (level !== null) currentZoomLevel = level;
-    return level;
+window.requestPinchZoom = (base, delta, point) => {
+    const effectiveBase = Number.isFinite(base) && base > 0 ? base : getCurrentReadingZoom();
+    return requestPinchZoom(effectiveBase, delta, point);
 };
 
 function applyZoomLevel(level: number): void {
-    currentZoomLevel = Math.max(0.5, Math.min(3.0, level));
-    window.setZoomLevel(currentZoomLevel);
+    window.setZoomLevel(Math.max(0.5, Math.min(3.0, level)));
 }
 
 document.addEventListener('keydown', (e: KeyboardEvent) => {
     if (isCommandOrControlOnly(e) && e.key.toLowerCase() === 'f') { e.preventDefault(); window.showSearch(); }
     else if (isCommandOrControlOnly(e) && e.key === '0') { e.preventDefault(); applyZoomLevel(1.0); }
-    else if (isCommandOrControlOnly(e, { allowShift: true }) && (e.key === '+' || e.key === '=')) { e.preventDefault(); applyZoomLevel(currentZoomLevel + 0.1); }
-    else if (isCommandOrControlOnly(e, { allowShift: true }) && (e.key === '-' || e.key === '_')) { e.preventDefault(); applyZoomLevel(currentZoomLevel - 0.1); }
+    else if (isCommandOrControlOnly(e, { allowShift: true }) && (e.key === '+' || e.key === '=')) { e.preventDefault(); applyZoomLevel(getCurrentReadingZoom() + 0.1); }
+    else if (isCommandOrControlOnly(e, { allowShift: true }) && (e.key === '-' || e.key === '_')) { e.preventDefault(); applyZoomLevel(getCurrentReadingZoom() - 0.1); }
 });
 
 let currentDefaultCopyFormat: DefaultCopyFormat = 'rich-text';
@@ -1112,7 +1388,7 @@ document.addEventListener('copy', (e: ClipboardEvent) => {
 
 window.setFontSize = function (px: number) {
     const outputDiv = document.getElementById('markdown-preview');
-    if (outputDiv) {
+    if (outputDiv && Number.isFinite(px)) {
         const clamped = Math.max(8, Math.min(48, px));
         outputDiv.style.fontSize = clamped + 'px';
     }
@@ -1120,7 +1396,7 @@ window.setFontSize = function (px: number) {
 
 window.adjustFontSize = function (delta: number) {
     const outputDiv = document.getElementById('markdown-preview');
-    if (outputDiv) {
+    if (outputDiv && Number.isFinite(delta)) {
         const current = parseFloat(getComputedStyle(outputDiv).fontSize) || 16;
         const newSize = Math.max(8, Math.min(48, current + delta));
         outputDiv.style.fontSize = newSize + 'px';
@@ -1137,9 +1413,19 @@ window.showSearch = function () {
 window.hideSearch = function () { if (searchUI) searchUI.hide(); };
 window.toggleSearch = function () { if (searchUI) searchUI.toggle(); };
 
-window.showHelp = function () { if (helpOverlay) helpOverlay.show(); };
+window.showHelp = function () {
+    if (!helpOverlay) {
+        try { helpOverlay = new HelpOverlay(); } catch { return; }
+    }
+    helpOverlay.show();
+};
 window.hideHelp = function () { if (helpOverlay) helpOverlay.hide(); };
-window.toggleHelp = function () { if (helpOverlay) helpOverlay.toggle(); };
+window.toggleHelp = function () {
+    if (!helpOverlay) {
+        try { helpOverlay = new HelpOverlay(); } catch { return; }
+    }
+    helpOverlay.toggle();
+};
 
 window.addEventListener('afterprint', () => {
     document.documentElement.style.removeProperty('--print-font-size');
@@ -1160,7 +1446,7 @@ window.navigateDocumentPosition = function (position: DocumentPosition): boolean
 Object.assign(window, {
     stepReadingZoom: (delta: number | null) => {
         if (stepFocusedDiagram(delta)) return null;
-        const level = delta === null ? 1 : Math.max(0.5, Math.min(3, currentZoomLevel + delta));
+        const level = delta === null ? 1 : Math.max(0.5, Math.min(3, getCurrentReadingZoom() + delta));
         window.requestZoomLevel(level);
         return level;
     },
@@ -1174,8 +1460,11 @@ Object.assign(window, {
     updateReadingNavigation: updateNavigation,
     blockCopyResult,
     setFeedbackGeneration: (value: string) => {
-        if (value !== feedbackGeneration()) disposeBlockCopy();
-        setFeedbackGeneration(value);
+        if (value !== feedbackGeneration()) {
+            disposeBlockCopy();
+            pruneDiagramActions();
+            beginPendingFeedbackGeneration(value);
+        }
     },
 });
 

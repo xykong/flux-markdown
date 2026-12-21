@@ -11,16 +11,20 @@ interface ReadingAnchor {
     gesture?: number;
 }
 let gestureAnchor: ReadingAnchor | undefined;
+let appliedZoomLevel = 1.0;
+
+export function getCurrentReadingZoom(): number {
+    return appliedZoomLevel;
+}
 
 function captureAnchor(root: HTMLElement, point?: ZoomPoint): ReadingAnchor {
-
     const bounds = readingRect(root);
     const x = point?.x ?? Math.max(0, bounds.left) + Math.min(bounds.width, innerWidth - Math.max(0, bounds.left)) / 2;
     const y = point?.y ?? innerHeight / 2;
     // Ignore chrome hit targets: fall back to a visible point inside the reading column.
     const hitX = Math.max(bounds.left + 2, Math.min(bounds.right - 2, x));
     const hitY = Math.max(2, Math.min(innerHeight - 2, y));
-    const hit = document.elementFromPoint(hitX, hitY);
+    const hit = typeof document.elementFromPoint === 'function' ? document.elementFromPoint(hitX, hitY) : null;
     const caret = (document as Document & { caretRangeFromPoint?: (x: number, y: number) => Range | null })
         .caretRangeFromPoint?.(hitX, hitY);
     let anchor: Range | undefined;
@@ -36,16 +40,19 @@ function captureAnchor(root: HTMLElement, point?: ZoomPoint): ReadingAnchor {
     const element = hit && root.contains(hit) ? hit : root;
     const before = readingRect(anchor ?? element);
     const fraction = anchor ? 0 : Math.max(0, Math.min(1, (hitY - before.top) / Math.max(1, before.height)));
-    return { root, target: anchor ?? element, fraction,
-        viewportY: before.top + before.height * fraction, gesture: point?.gesture };
+    return {
+        root, target: anchor ?? element, fraction,
+        viewportY: before.top + before.height * fraction, gesture: point?.gesture
+    };
 }
 
-export function setReadingZoom(level: number, point?: ZoomPoint): void {
-    if (!Number.isFinite(level)) return;
+export function setReadingZoom(level: number, point?: ZoomPoint): number {
+    if (!Number.isFinite(level)) return appliedZoomLevel;
     pending = undefined;
-    const root = document.getElementById('markdown-preview');
-    if (!root) return;
     const zoom = Math.max(0.5, Math.min(3, level));
+    appliedZoomLevel = zoom;
+    const root = document.getElementById('markdown-preview');
+    if (!root) return zoom;
     const targetConnected = gestureAnchor?.target instanceof Range
         ? gestureAnchor.target.startContainer.isConnected : gestureAnchor?.target.isConnected;
     const anchor = point?.gesture !== undefined && gestureAnchor?.gesture === point.gesture
@@ -61,9 +68,10 @@ export function setReadingZoom(level: number, point?: ZoomPoint): void {
     if (zoom === 1) document.documentElement.style.removeProperty('--zoom-scale');
     else document.documentElement.style.setProperty('--zoom-scale', String(zoom));
     showZoomFeedback(zoom, 'document');
-    window.dispatchEvent(new Event('readingZoomChanged'));
+    window.dispatchEvent(new CustomEvent('readingZoomChanged', { detail: zoom }));
     const after = readingRect(anchor.target);
-    window.scrollBy({top: after.top + after.height * anchor.fraction - anchor.viewportY, left: 0, behavior: 'instant' as ScrollBehavior});
+    window.scrollBy({ top: after.top + after.height * anchor.fraction - anchor.viewportY, left: 0, behavior: 'instant' as ScrollBehavior });
+    return zoom;
 }
 
 let pending: (() => void) | undefined;
@@ -81,7 +89,9 @@ function queueZoom(action: () => void): void {
 }
 /** Coalesce native gesture samples to one layout/anchor correction per frame. */
 export function requestReadingZoom(level: number, point?: ZoomPoint): void {
-    if (Number.isFinite(level)) queueZoom(() => setReadingZoom(level, point));
+    if (!Number.isFinite(level)) return;
+    appliedZoomLevel = Math.max(0.5, Math.min(3, level));
+    queueZoom(() => setReadingZoom(level, point));
 }
 
 type DiagramTarget = NonNullable<ReturnType<typeof diagramZoomAt>>;
@@ -99,31 +109,37 @@ let pinch: PinchSession | undefined;
 
 function preparePinch(base: number, delta: number, point: ZoomPoint): { level: number | null; apply: () => void } {
     const gestureId = point.gesture ?? -1;
+    const effectiveBase = Number.isFinite(base) && base > 0 ? base : appliedZoomLevel;
     if (!pinch || pinch.id !== gestureId || (pinch.diagram && !pinch.diagram.host.isConnected)) {
         const diagram = diagramZoomAt(point);
         const rect = diagram && readingRect(diagram.drawing);
-        pinch = { id: gestureId, diagram, base, factor: diagram?.controls.factor ?? 1,
+        pinch = {
+            id: gestureId, diagram, base: effectiveBase, factor: diagram?.controls.factor ?? 1,
             x: point.x, y: point.y,
             fractionX: rect ? (point.x - rect.left) / rect.width : 0,
-            fractionY: rect ? (point.y - rect.top) / rect.height : 0 };
+            fractionY: rect ? (point.y - rect.top) / rect.height : 0
+        };
     }
     const session: PinchSession = pinch;
     if (point.finished) pinch = undefined;
     const ratio = Math.max(0.01, 1 + delta);
     const level = session.diagram ? null : Math.max(0.5, Math.min(3, session.base * ratio));
-    return { level, apply: () => {
-        if (level !== null) { setReadingZoom(level, point); return; }
-        const { diagram } = session;
-        if (!diagram?.host.isConnected) return;
-        diagram.controls.setFactor(session.factor * ratio);
-        const rect = readingRect(diagram.drawing);
-        const viewport = diagram.viewport;
-        const scale = readingRect(viewport).width / Math.max(1, viewport.offsetWidth);
-        viewport.scrollLeft += (rect.left + rect.width * session.fractionX - session.x) / scale;
-        const deltaY=rect.top + rect.height * session.fractionY - session.y;
-        if(viewport.classList.contains('focus-stage'))viewport.scrollTop+=deltaY/scale;
-        else window.scrollBy({top:deltaY,left:0,behavior:'instant' as ScrollBehavior});
-    } };
+    if (level !== null) appliedZoomLevel = level;
+    return {
+        level, apply: () => {
+            if (level !== null) { setReadingZoom(level, point); return; }
+            const { diagram } = session;
+            if (!diagram?.host.isConnected) return;
+            diagram.controls.setFactor(session.factor * ratio);
+            const rect = readingRect(diagram.drawing);
+            const viewport = diagram.viewport;
+            const scale = readingRect(viewport).width / Math.max(1, viewport.offsetWidth);
+            viewport.scrollLeft += (rect.left + rect.width * session.fractionX - session.x) / scale;
+            const deltaY = rect.top + rect.height * session.fractionY - session.y;
+            if (viewport.classList.contains('focus-stage')) viewport.scrollTop += deltaY / scale;
+            else window.scrollBy({ top: deltaY, left: 0, behavior: 'instant' as ScrollBehavior });
+        }
+    };
 }
 
 export function applyPinchZoom(base: number, delta: number, point: ZoomPoint): number | null {

@@ -1,6 +1,8 @@
 import type { RenderOptions } from './render-types';
 
 const KNOWN_IMAGE_EXTENSION_RE = /\.(?:png|apng|jpe?g|jfif|gif|svg|webp|avif|heic|heif|bmp|ico|tiff?)$/i;
+const SVG_EXTENSION_RE = /\.svg$/i;
+const GITHUB_THEME_FRAGMENT_RE = /^#gh-(?:dark|light)-mode-only$/i;
 
 /** Only a document-relative source is suitable for replacing an embedded image. */
 export function relativeImageSource(source: string | null): string | undefined {
@@ -8,9 +10,15 @@ export function relativeImageSource(source: string | null): string | undefined {
     return source;
 }
 
-/** True when a source names an absolute local filesystem image (`/path` or `file:///path`). */
+/** True only for local `file:` URLs with empty authority (`file:///...`) or `localhost` (`file://localhost/...`). */
+export function isLocalFileURL(source: string): boolean {
+    if (!/^file:/i.test(source)) return false;
+    return /^file:\/\/(?:localhost)?\//i.test(source);
+}
+
+/** True when a source names an absolute local filesystem image (`/path` or local `file:///path`). */
 export function isAbsoluteLocalImageSource(source: string): boolean {
-    return /^\/(?!\/)/.test(source) || /^file:\/\//i.test(source);
+    return /^\/(?!\/)/.test(source) || isLocalFileURL(source);
 }
 
 /** True when a source targets a remote HTTP(S) or protocol-relative resource. */
@@ -35,8 +43,8 @@ export function filePathToBaseHref(basePath: string): string {
 
 /**
  * Distinguishes trailing URL query/fragment suffixes (`plain.png?raw=true`,
- * `icon.svg#gh-dark-mode-only`) from literal `#` or `?` characters inside filenames
- * (`screenshot #1.png`, `C# notes/icon.svg#gh-dark-mode-only`).
+ * `icon.svg#gh-dark-mode-only`, `graphic.svg#detail`) from literal `#` or `?` characters
+ * inside filenames (`screenshot #1.png`, `C# notes/icon.svg#gh-dark-mode-only`).
  */
 export function splitLocalImageSuffix(source: string): { path: string; suffix: string } {
     for (let i = 0; i < source.length; i++) {
@@ -51,6 +59,20 @@ export function splitLocalImageSuffix(source: string): { path: string; suffix: s
     return { path: source, suffix: '' };
 }
 
+/**
+ * Extracts a meaningful SVG view fragment (such as `#detail` or `#svgView(viewBox(...))`)
+ * while discarding GitHub display markers (`#gh-dark-mode-only` / `#gh-light-mode-only`)
+ * and non-SVG fragments.
+ */
+export function preservedSVGFragment(path: string, suffix: string): string {
+    if (!suffix || !SVG_EXTENSION_RE.test(path)) return '';
+    const hashIdx = suffix.indexOf('#');
+    if (hashIdx < 0) return '';
+    const fragment = suffix.slice(hashIdx);
+    if (fragment.length <= 1 || GITHUB_THEME_FRAGMENT_RE.test(fragment)) return '';
+    return fragment;
+}
+
 function encodeLiteralPathDelimiters(path: string): string {
     return path
         .replace(/%(?![0-9A-Fa-f]{2})/g, '%25')
@@ -60,15 +82,47 @@ function encodeLiteralPathDelimiters(path: string): string {
 
 function safeDecodeURIComponent(value: string): string | undefined {
     try {
-        const decoded = decodeURIComponent(value);
+        const normalized = value.replace(/%(?![0-9A-Fa-f]{2})/g, '%25');
+        const decoded = decodeURIComponent(normalized);
         return decoded !== value ? decoded : undefined;
     } catch {
         return undefined;
     }
 }
 
-export function imageDataForSource(source: string, imageData?: Record<string, string>): string | undefined {
-    if (!imageData) return undefined;
+function lookupInlineMap(
+    candidates: Set<string>,
+    imageData?: Record<string, string>,
+    imageAssets?: Record<string, string>,
+    imageAliases?: Record<string, string>
+): string | undefined {
+    if (imageAssets && imageAliases) {
+        for (const key of candidates) {
+            if (Object.prototype.hasOwnProperty.call(imageAliases, key)) {
+                const assetID = imageAliases[key];
+                if (assetID && Object.prototype.hasOwnProperty.call(imageAssets, assetID) && imageAssets[assetID]) {
+                    return imageAssets[assetID];
+                }
+            }
+        }
+    }
+    if (imageData) {
+        for (const key of candidates) {
+            if (Object.prototype.hasOwnProperty.call(imageData, key) && imageData[key]) {
+                return imageData[key];
+            }
+        }
+    }
+    return undefined;
+}
+
+export function imageDataForSource(
+    source: string,
+    imageData?: Record<string, string>,
+    imageAssets?: Record<string, string>,
+    imageAliases?: Record<string, string>
+): string | undefined {
+    if (!imageData && !(imageAssets && imageAliases)) return undefined;
 
     const candidates = new Set<string>();
     const addVariants = (raw: string): void => {
@@ -90,49 +144,115 @@ export function imageDataForSource(source: string, imageData?: Record<string, st
     const decodedStripped = safeDecodeURIComponent(stripped);
     if (decodedStripped) addVariants(decodedStripped);
 
-    for (const key of candidates) {
-        if (Object.prototype.hasOwnProperty.call(imageData, key) && imageData[key]) {
-            return imageData[key];
-        }
-    }
-    return undefined;
+    return lookupInlineMap(candidates, imageData, imageAssets, imageAliases);
 }
 
 export function resolveImageSource(source: string, options: RenderOptions): string {
-    const inlinedSource = imageDataForSource(source, options.imageData);
-    if (inlinedSource) return inlinedSource;
+    const { path: splitPath, suffix: splitSuffix } = splitLocalImageSuffix(source);
+    const svgFragment = preservedSVGFragment(splitPath, splitSuffix);
+
+    const inlinedSource = imageDataForSource(source, options.imageData, options.imageAssets, options.imageAliases);
+    if (inlinedSource) {
+        return svgFragment && !inlinedSource.includes('#') ? `${inlinedSource}${svgFragment}` : inlinedSource;
+    }
 
     if (source.startsWith('//')) {
         return `https:${source}`;
     }
 
     const isRemoteOrEmbedded = /^(?:https?:|data:|blob:|local-md:)/i.test(source);
-    const hasUnsupportedScheme = /^[a-z][a-z0-9+.-]*:/i.test(source) && !/^file:/i.test(source);
+    const isFileScheme = /^file:/i.test(source);
+    const hasUnsupportedScheme = /^[a-z][a-z0-9+.-]*:/i.test(source) && !isFileScheme;
     if (isRemoteOrEmbedded || hasUnsupportedScheme) return source;
 
-    const isFileScheme = /^file:/i.test(source);
+    // Reject nonlocal `file://host/...` authorities so they never rewrite into local filesystem paths.
+    if (isFileScheme && !isLocalFileURL(source)) return source;
     if (!isFileScheme && !options.baseUrl) return source;
 
     try {
         const cacheBust = options.renderVersion != null ? `?v=${options.renderVersion}` : '';
         if (isFileScheme) {
-            const { path } = splitLocalImageSuffix(source);
-            const prefixMatch = path.match(/^(file:\/\/(?:localhost)?)(.*)$/i);
+            const prefixMatch = splitPath.match(/^(file:\/\/(?:localhost)?)(.*)$/i);
             const safeFileURL = prefixMatch
                 ? `${prefixMatch[1]}${encodeLiteralPathDelimiters(prefixMatch[2])}`
-                : path;
+                : splitPath;
             const fileURL = new URL(safeFileURL);
-            return `local-md://${fileURL.pathname}${cacheBust}`;
+            return `local-md://${fileURL.pathname}${cacheBust}${svgFragment}`;
         }
 
-        const { path } = splitLocalImageSuffix(source);
-        const safePath = encodeLiteralPathDelimiters(path);
+        const safePath = encodeLiteralPathDelimiters(splitPath);
         const baseHref = filePathToBaseHref(options.baseUrl!);
         const fileURL = new URL(safePath, baseHref);
-        return `local-md://${fileURL.pathname}${cacheBust}`;
+        return `local-md://${fileURL.pathname}${cacheBust}${svgFragment}`;
     } catch {
         return source;
     }
+}
+
+export interface SrcsetCandidate {
+    url: string;
+    descriptor: string;
+}
+
+function isASCIIWhitespace(ch: string): boolean {
+    return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+}
+
+/**
+ * Implements the WHATWG HTML `srcset` parsing algorithm:
+ * https://html.spec.whatwg.org/multipage/images.html#parse-a-srcset-attribute
+ * Preserves internal commas in URLs (`low,fi.png 1x, hi.png 2x`) and handles
+ * descriptorless `data:` URIs followed by `, next.png 2x`.
+ */
+export function parseSrcset(srcset: string): SrcsetCandidate[] {
+    const candidates: SrcsetCandidate[] = [];
+    const len = srcset.length;
+    let i = 0;
+
+    while (i < len) {
+        // 1. Skip leading ASCII whitespace and commas.
+        while (i < len && (isASCIIWhitespace(srcset[i]) || srcset[i] === ',')) {
+            i++;
+        }
+        if (i >= len) break;
+
+        // 2. Collect non-ASCII-whitespace characters as URL.
+        const urlStart = i;
+        while (i < len && !isASCIIWhitespace(srcset[i])) {
+            i++;
+        }
+        let rawUrl = srcset.slice(urlStart, i);
+
+        // 3. If URL ends with comma(s), strip all trailing commas; descriptors are empty.
+        if (rawUrl.endsWith(',')) {
+            rawUrl = rawUrl.replace(/,+$/, '');
+            if (rawUrl) candidates.push({ url: rawUrl, descriptor: '' });
+            continue;
+        }
+
+        // 4. Parse descriptors (tracking parentheses) until unparenthesized comma or EOF.
+        while (i < len && isASCIIWhitespace(srcset[i])) i++;
+        const descStart = i;
+        let inParens = false;
+        while (i < len) {
+            const ch = srcset[i];
+            if (!inParens) {
+                if (ch === ',') break;
+                if (ch === '(') inParens = true;
+            } else if (ch === ')') {
+                inParens = false;
+            }
+            i++;
+        }
+        const descriptor = srcset.slice(descStart, i).trim();
+        if (i < len && srcset[i] === ',') i++;
+
+        if (rawUrl) {
+            candidates.push({ url: rawUrl, descriptor });
+        }
+    }
+
+    return candidates;
 }
 
 /**
@@ -140,52 +260,10 @@ export function resolveImageSource(source: string, options: RenderOptions): stri
  * while preserving width (`480w`) and pixel-density (`2x`) descriptors and leaving `data:` URIs intact.
  */
 export function rewriteSrcset(srcset: string, options: RenderOptions): string {
-    const entries: string[] = [];
-    let i = 0;
-    const len = srcset.length;
-
-    while (i < len) {
-        while (i < len && (srcset[i] === ' ' || srcset[i] === '\t' || srcset[i] === '\n' || srcset[i] === '\r' || srcset[i] === ',')) {
-            i++;
-        }
-        if (i >= len) break;
-
-        const urlStart = i;
-        while (i < len && srcset[i] !== ' ' && srcset[i] !== '\t' && srcset[i] !== '\n' && srcset[i] !== '\r') {
-            if (srcset[i] === ',') {
-                // Allow commas inside `data:...` URIs; otherwise comma terminates a descriptorless URL.
-                if (!/^data:/i.test(srcset.slice(urlStart, i + 1))) break;
-            }
-            i++;
-        }
-        let rawUrl = srcset.slice(urlStart, i);
-        let descriptor = '';
-
-        if (i < len && srcset[i] === ',') {
-            i++;
-        } else {
-            while (i < len && (srcset[i] === ' ' || srcset[i] === '\t' || srcset[i] === '\n' || srcset[i] === '\r')) {
-                i++;
-            }
-            const descStart = i;
-            let parenDepth = 0;
-            while (i < len) {
-                const ch = srcset[i];
-                if (ch === '(') parenDepth++;
-                else if (ch === ')' && parenDepth > 0) parenDepth--;
-                else if (ch === ',' && parenDepth === 0) break;
-                i++;
-            }
-            descriptor = srcset.slice(descStart, i).trim();
-            if (i < len && srcset[i] === ',') i++;
-        }
-
-        if (!rawUrl) continue;
-        // Strip trailing commas if a malformed candidate ended with one.
-        if (!/^data:/i.test(rawUrl)) rawUrl = rawUrl.replace(/,+$/, '');
-        const resolved = resolveImageSource(rawUrl, options);
-        entries.push(descriptor ? `${resolved} ${descriptor}` : resolved);
-    }
-
-    return entries.join(', ');
+    return parseSrcset(srcset)
+        .map(({ url, descriptor }) => {
+            const resolved = resolveImageSource(url, options);
+            return descriptor ? `${resolved} ${descriptor}` : resolved;
+        })
+        .join(', ');
 }

@@ -320,6 +320,8 @@ export class HelpOverlay {
     private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
     private keyupHandler: ((e: KeyboardEvent) => void) | null = null;
     private blurHandler: (() => void) | null = null;
+    private previousFocus: HTMLElement | null = null;
+    private shieldedSiblings: Array<{ el: Element; prevAriaHidden: string | null }> = [];
 
     private isCmdHoldEnabled(): boolean {
         try {
@@ -462,8 +464,32 @@ export class HelpOverlay {
                 return;
             }
 
+            if (e.key === 'Tab' && this.isVisible && this.overlayEl) {
+                const focusables = this.getFocusableElements();
+                if (focusables.length === 0) {
+                    e.preventDefault();
+                    return;
+                }
+                const first = focusables[0];
+                const last = focusables[focusables.length - 1];
+                const active = document.activeElement as HTMLElement | null;
+                if (e.shiftKey) {
+                    if (!active || !this.overlayEl.contains(active) || active === first) {
+                        e.preventDefault();
+                        last.focus();
+                    }
+                } else {
+                    if (!active || !this.overlayEl.contains(active) || active === last) {
+                        e.preventDefault();
+                        first.focus();
+                    }
+                }
+                return;
+            }
+
             if (e.key === 'Escape' && this.isVisible) {
                 e.preventDefault();
+                e.stopPropagation();
                 this.hide();
                 return;
             }
@@ -536,7 +562,46 @@ export class HelpOverlay {
         }, 400));
     }
 
+    private getFocusableElements(): HTMLElement[] {
+        if (!this.overlayEl) return [];
+        const candidates = Array.from(
+            this.overlayEl.querySelectorAll<HTMLElement>('button:not([disabled]), a[href], input:not([disabled]), [tabindex]:not([tabindex="-1"])')
+        );
+        return candidates.filter(el => !el.hidden && el.getAttribute('aria-hidden') !== 'true');
+    }
+
+    private shieldBackground(): void {
+        if (!this.overlayEl) return;
+        this.unshieldBackground();
+        for (const sibling of Array.from(document.body.children)) {
+            if (sibling === this.overlayEl) continue;
+            this.shieldedSiblings.push({ el: sibling, prevAriaHidden: sibling.getAttribute('aria-hidden') });
+            sibling.setAttribute('aria-hidden', 'true');
+        }
+    }
+
+    private unshieldBackground(): void {
+        for (const { el, prevAriaHidden } of this.shieldedSiblings) {
+            if (prevAriaHidden === null) el.removeAttribute('aria-hidden');
+            else el.setAttribute('aria-hidden', prevAriaHidden);
+        }
+        this.shieldedSiblings = [];
+    }
+
+    public refreshLanguage(): void {
+        if (!this.overlayEl) return;
+        const strings = STRINGS[detectLang()];
+        this.overlayEl.setAttribute('aria-label', strings.title);
+        if (this.isVisible) {
+            this.overlayEl.innerHTML = this.buildOverlayHTML();
+            this.overlayEl.querySelector('#help-overlay-close')?.addEventListener('click', () => this.hide());
+            const checkbox = this.overlayEl.querySelector<HTMLInputElement>('#help-cmd-hold-checkbox');
+            checkbox?.addEventListener('change', () => this.setCmdHoldEnabled(checkbox.checked));
+        }
+    }
+
     public dispose(): void {
+        this.unshieldBackground();
         this.cancelCmdHold();
         for (const timer of this.toastTimers) clearTimeout(timer);
         this.toastTimers = [];
@@ -550,12 +615,16 @@ export class HelpOverlay {
         this.overlayEl = null;
         this.toastEl?.remove();
         this.toastEl = null;
+        this.previousFocus = null;
         this.isVisible = false;
     }
 
     public show(): void {
         if (this.isVisible || !this.overlayEl) return;
+        this.previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         this.isVisible = true;
+        const strings = STRINGS[detectLang()];
+        this.overlayEl.setAttribute('aria-label', strings.title);
         this.overlayEl.innerHTML = this.buildOverlayHTML();
         this.overlayEl.querySelector('#help-overlay-close')?.addEventListener('click', () => this.hide());
 
@@ -563,13 +632,23 @@ export class HelpOverlay {
         checkbox?.addEventListener('change', () => this.setCmdHoldEnabled(checkbox.checked));
 
         this.overlayEl.classList.add('help-overlay-visible');
+        this.shieldBackground();
         this.dismissToast();
+
+        const closeBtn = this.overlayEl.querySelector<HTMLElement>('#help-overlay-close');
+        closeBtn?.focus();
     }
 
     public hide(): void {
         if (!this.isVisible || !this.overlayEl) return;
         this.isVisible = false;
         this.overlayEl.classList.remove('help-overlay-visible');
+        this.unshieldBackground();
+        const toRestore = this.previousFocus;
+        this.previousFocus = null;
+        if (toRestore && toRestore.isConnected && typeof toRestore.focus === 'function') {
+            toRestore.focus();
+        }
     }
 
     public toggle(): void {

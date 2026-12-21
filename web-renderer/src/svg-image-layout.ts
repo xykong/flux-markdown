@@ -7,13 +7,26 @@ function pixels(value: string | null): number | undefined {
     return Number.isFinite(number) && number > 0 ? number : undefined;
 }
 
+function splitDataURLFragment(source: string): { base: string; fragment: string } {
+    if (!/^data:image\/svg\+xml[;,]/i.test(source)) return { base: source, fragment: '' };
+    const comma = source.indexOf(',');
+    if (comma < 0) return { base: source, fragment: '' };
+    const payload = source.slice(comma + 1);
+    // In a base64 or URI-encoded SVG data URL, `#` cannot legally appear in base64 or encoded UTF-8 payload,
+    // so a trailing `#...` is an SVG fragment identifier (e.g. `#detail` or `#svgView(...)`).
+    const hash = payload.indexOf('#');
+    if (hash < 0) return { base: source, fragment: '' };
+    return { base: source.slice(0, comma + 1 + hash), fragment: payload.slice(hash) };
+}
+
 /** Read geometry only. The parsed document is never mounted or executed. */
 function readSVG(source: string): SVGSVGElement | undefined {
-    if (!/^data:image\/svg\+xml[;,]/i.test(source) || source.length > 12 * 1024 * 1024) return undefined;
+    const { base } = splitDataURLFragment(source);
+    if (!/^data:image\/svg\+xml[;,]/i.test(base) || base.length > 12 * 1024 * 1024) return undefined;
     try {
-        const comma = source.indexOf(',');
-        const header = source.slice(0, comma);
-        const payload = source.slice(comma + 1);
+        const comma = base.indexOf(',');
+        const header = base.slice(0, comma);
+        const payload = base.slice(comma + 1);
         const xml = /;base64$/i.test(header)
             ? new TextDecoder().decode(Uint8Array.from(atob(payload), c => c.charCodeAt(0)))
             : decodeURIComponent(payload);
@@ -74,6 +87,7 @@ function centerStandaloneSVG(img: HTMLImageElement): void {
 }
 
 export function constrainSVGImage(img: HTMLImageElement, source: string): string {
+    const { fragment } = splitDataURLFragment(source);
     const svg = readSVG(source);
     const metrics = svg ? metricsForSVG(svg) : undefined;
     if (metrics && svg) {
@@ -93,7 +107,8 @@ export function constrainSVGImage(img: HTMLImageElement, source: string): string
             svg.setAttribute('height', String(height));
             svg.style.setProperty('width', `${width}px`, 'important');
             svg.style.setProperty('height', `${height}px`, 'important');
-            return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(svg));
+            // Preserve meaningful SVG view fragments (e.g. `#detail`) on normalized data URLs.
+            return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(svg)) + fragment;
         }
         return source;
     }
@@ -105,7 +120,7 @@ export function constrainSVGImage(img: HTMLImageElement, source: string): string
     const size = () => {
         if (img.naturalWidth > 0 && !img.style.maxWidth) img.style.maxWidth = `min(100%, ${img.naturalWidth}px)`;
     };
-    img.addEventListener('load', size, { once:true });
+    img.addEventListener('load', size, { once: true });
     if (img.complete) size();
     return source;
 }

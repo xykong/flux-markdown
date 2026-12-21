@@ -14,6 +14,21 @@ export function readingLabels() {
 }
 
 const sentLayout = new WeakMap<HTMLElement, string>();
+let reportedNativeToolbarWidth: number | null = null;
+
+export function setNativeToolbarWidth(width: number | null): void {
+    if (width === null) {
+        if (reportedNativeToolbarWidth === null) return;
+        reportedNativeToolbarWidth = null;
+        updateReadingControlsLayout();
+        return;
+    }
+    if (!Number.isFinite(width) || width < 0) return;
+    const rounded = Math.ceil(width);
+    if (reportedNativeToolbarWidth === rounded) return;
+    reportedNativeToolbarWidth = rounded;
+    updateReadingControlsLayout();
+}
 
 export function updateReadingControlsLayout(): void {
     const root = document.documentElement;
@@ -21,8 +36,10 @@ export function updateReadingControlsLayout(): void {
     if (!controls) return;
     const compact = root.dataset.context === 'finder';
     const toolbar = document.getElementById('reading-toolbar');
-    // Native buttons on the right; Quick Look adds the Follow button (30 px + 8 px gap) when offered.
-    const nativeBase = (root.dataset.context === 'app' ? 268 : 306) + (root.dataset.context === 'quicklook' && root.dataset.followControl === 'true' ? 38 : 0);
+    // Native buttons on the right: Host App now has 8 buttons (296 px) when Reveal in Finder is shown
+    // (or dynamically reported via nativeToolbarWidth); Quick Look adds the Follow button (38 px) when offered.
+    const defaultNativeBase = (root.dataset.context === 'app' ? 296 : 306) + (root.dataset.context === 'quicklook' && root.dataset.followControl === 'true' ? 38 : 0);
+    const nativeBase = reportedNativeToolbarWidth !== null ? reportedNativeToolbarWidth : defaultNativeBase;
     const status = document.getElementById('reading-status');
     const hasStatus = !!status && !status.hidden && window.innerWidth >= nativeBase + 156;
     const hasTools = ['toc-button-container', 'collapse-btn-container'].some(id => {

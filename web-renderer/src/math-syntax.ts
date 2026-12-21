@@ -17,39 +17,77 @@ function escaped(source: string, position: number): boolean {
     return slashes % 2 === 1;
 }
 
+const PROTECTED_HTML_TAG_RE = /^<\s*(\/?)\s*(code|pre|script|style|textarea)\b[^>]*>/i;
+
 /** Recognize math before Markdown escapes, leaving TeX interpretation to the engine. */
 export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSource[] {
     const sources: MathSource[] = [];
     let originalLines: string[] = [];
+
+    // Incremental O(1)-amortized protected-tag state per inline parse state so dense
+    // emphasis/inline-token paragraphs never rescale quadratically.
+    const protectedStateByInline = new WeakMap<object, { scannedCount: number; stack: string[] }>();
+    function isInsideProtectedHTMLTag(state: { tokens: Array<{ type: string; content: string }> }): boolean {
+        let tracker = protectedStateByInline.get(state);
+        if (!tracker || state.tokens.length < tracker.scannedCount) {
+            tracker = { scannedCount: 0, stack: [] };
+            protectedStateByInline.set(state, tracker);
+        }
+        const tokens = state.tokens;
+        while (tracker.scannedCount < tokens.length) {
+            const token = tokens[tracker.scannedCount++];
+            if (token.type !== 'html_inline') continue;
+            const tag = PROTECTED_HTML_TAG_RE.exec(token.content);
+            if (!tag) continue;
+            const name = tag[2].toLowerCase();
+            if (tag[1]) {
+                const index = tracker.stack.lastIndexOf(name);
+                if (index >= 0) tracker.stack.splice(index);
+            } else if (!/\/\s*>$/.test(tag[0])) {
+                tracker.stack.push(name);
+            }
+        }
+        return tracker.stack.length > 0;
+    }
+
     md.core.ruler.before('normalize', 'flux_math_original_lines', state => {
         originalLines = state.src.match(/[^\r\n]*(?:\r\n|\r|\n|$)/g) || [];
     });
+
     md.inline.ruler.before('escape', 'flux_math_inline', (state, silent) => {
         const start = state.pos;
-        // Raw HTML code containers are separate html_inline tokens. Respect
-        // their boundaries before accepting delimiters inside their text.
-        const protectedTags: string[] = [];
-        for (const token of state.tokens) {
-            if (token.type !== 'html_inline') continue;
-            const tag = /^<\s*(\/?)\s*(code|pre|script|style|textarea)\b[^>]*>/i.exec(token.content);
-            if (!tag) continue;
-            const name = tag[2].toLowerCase();
-            if (tag[1]) { const index = protectedTags.lastIndexOf(name); if (index >= 0) protectedTags.splice(index); }
-            else if (!/\/\s*>$/.test(tag[0])) protectedTags.push(name);
+        const ch = state.src[start];
+        // Fast bail-out BEFORE touching token history or slicing when current char cannot start math.
+        if (ch !== '$' && ch !== '\\') return false;
+
+        if (ch === '\\') {
+            const next = state.src[start + 1];
+            if (next !== '(' && next !== 'e' && next !== 'r') return false;
         }
-        if (protectedTags.length) return false;
-        const reference = /^\\(?:eqref|ref)\{[^{}\n]+\}/.exec(state.src.slice(start));
-        if (reference) {
-            if (!silent) {
-                const token = state.push('flux_math_inline', 'math', 0);
-                token.content = reference[0];
-                token.meta = { raw: reference[0], payload: reference[0], display: false, localOffset: start,
-                    localLine: state.src.slice(0, start).split('\n').length - 1 } satisfies MathMeta;
+
+        if (isInsideProtectedHTMLTag(state)) return false;
+
+        if (ch === '\\' && (state.src.startsWith('\\ref{', start) || state.src.startsWith('\\eqref{', start))) {
+            const closeBrace = state.src.indexOf('}', start + 5);
+            if (closeBrace > start) {
+                const candidate = state.src.slice(start, closeBrace + 1);
+                const reference = /^\\(?:eqref|ref)\{[^{}\n]+\}$/.exec(candidate);
+                if (reference) {
+                    if (!silent) {
+                        const token = state.push('flux_math_inline', 'math', 0);
+                        token.content = reference[0];
+                        token.meta = {
+                            raw: reference[0], payload: reference[0], display: false, localOffset: start,
+                            localLine: countNewlines(state.src, start)
+                        } satisfies MathMeta;
+                    }
+                    state.pos += reference[0].length;
+                    return true;
+                }
             }
-            state.pos += reference[0].length;
-            return true;
         }
-        const open = state.src.startsWith('\\(', start) ? '\\(' : state.src[start] === '$' ? '$' : '';
+
+        const open = state.src.startsWith('\\(', start) ? '\\(' : ch === '$' ? '$' : '';
         if (!open || (open === '$' && (state.src[start - 1] === '$' || state.src[start + 1] === '$' || /\s/.test(state.src[start + 1] || ' ')))) return false;
         const close = open === '$' ? '$' : '\\)';
         let end = start + open.length;
@@ -63,8 +101,10 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         if (!silent) {
             const token = state.push('flux_math_inline', 'math', 0);
             token.content = payload;
-            token.meta = { raw: state.src.slice(start, end + close.length), payload, display: false, localOffset: start,
-                localLine: state.src.slice(0, start).split('\n').length - 1 } satisfies MathMeta;
+            token.meta = {
+                raw: state.src.slice(start, end + close.length), payload, display: false, localOffset: start,
+                localLine: countNewlines(state.src, start)
+            } satisfies MathMeta;
         }
         state.pos = end + close.length;
         return true;
@@ -112,12 +152,12 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         for (const token of state.tokens) {
             if (token.type === 'tr_open') {
                 const original = originalLines[token.map?.[0] ?? -1] || '';
-                table = {original, normalized:'', offsets:[], cursor:0};
-                for (let index=0; index<original.length; index++) {
+                table = { original, normalized: '', offsets: [], cursor: 0 };
+                for (let index = 0; index < original.length; index++) {
                     // Match the table parser's escape transformation and retain
                     // offsets into the original row, once per row rather than cell.
-                    if (original[index] === '\\' && original[index+1] === '|') continue;
-                    table.offsets.push(index);table.normalized += original[index];
+                    if (original[index] === '\\' && original[index + 1] === '|') continue;
+                    table.offsets.push(index); table.normalized += original[index];
                 }
             }
             if (token.type === 'tr_close') table = null;
@@ -131,8 +171,12 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             }
             if (token.type === 'fence' && token.info.trim().split(/\s+/)[0] === 'math') {
                 token.type = 'flux_math_block';
-                const range = token.map!;
-                token.meta = { payload: token.content, raw: state.src.split('\n').slice(range[0], range[1]).join('\n'), display: true } satisfies MathMeta;
+                // Reuse pre-indexed `originalLines` instead of splitting the entire document on every fence.
+                const range = token.map;
+                const raw = range
+                    ? originalLines.slice(range[0], range[1]).join('').replace(/(?:\r\n|\r|\n)$/, '')
+                    : token.content;
+                token.meta = { payload: token.content, raw, display: true } satisfies MathMeta;
             }
             for (const child of token.type === 'inline' ? token.children || [] : [token]) {
                 if (!child.type.startsWith('flux_math_')) continue;
@@ -153,8 +197,10 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                         originalLines[first + index]?.match(/(\r\n|\r|\n)$/)?.[0] || '\n')).join('');
                 }
                 const firstLine = (sourceRange?.[0] || 0) + (meta.localLine || 0) + 1 + Number(state.env.sourceLineOffset || 0);
-                const source: MathSource = { id: `${namespace}-${sources.length}`, raw: meta.raw, payload: meta.payload,
-                    display: meta.display, firstLine, lastLine: firstLine + meta.raw.split(/\r\n|\r|\n/).length - 1 };
+                const source: MathSource = {
+                    id: `${namespace}-${sources.length}`, raw: meta.raw, payload: meta.payload,
+                    display: meta.display, firstLine, lastLine: firstLine + meta.raw.split(/\r\n|\r|\n/).length - 1
+                };
                 meta.source = source;
                 sources.push(source);
             }
@@ -168,4 +214,12 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
     md.renderer.rules.flux_math_inline = render;
     md.renderer.rules.flux_math_block = render;
     return sources;
+}
+
+function countNewlines(text: string, endExclusive: number): number {
+    let count = 0;
+    for (let i = 0; i < endExclusive; i++) {
+        if (text.charCodeAt(i) === 10) count++;
+    }
+    return count;
 }

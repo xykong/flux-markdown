@@ -128,7 +128,10 @@ export function updateNavigation(back?: boolean, forward?: boolean): void {
 function installNavigation(): void {
     if(document.documentElement.dataset.context!=='app')return;
     let nav=document.getElementById('reading-navigation');
-    if(!nav){nav=document.createElement('span');nav.id='reading-navigation';const s=workflowLabels();nav.append(workflowButton('←',()=>navigateReadingHistory(-1)),workflowButton('→',()=>navigateReadingHistory(1)));const buttons=nav.querySelectorAll('button');buttons[0].title=s.back;buttons[0].setAttribute('aria-label',s.back);buttons[1].title=s.forward;buttons[1].setAttribute('aria-label',s.forward);document.getElementById('reading-toolbar')?.prepend(nav);if(!nav.isConnected)document.getElementById('reading-controls')?.prepend(nav);}
+    const s=workflowLabels();
+    if(!nav){nav=document.createElement('span');nav.id='reading-navigation';nav.append(workflowButton('←',()=>navigateReadingHistory(-1)),workflowButton('→',()=>navigateReadingHistory(1)));document.getElementById('reading-toolbar')?.prepend(nav);if(!nav.isConnected)document.getElementById('reading-controls')?.prepend(nav);}
+    const buttons=nav.querySelectorAll('button');
+    if(buttons.length>=2){buttons[0].title=s.back;buttons[0].setAttribute('aria-label',s.back);buttons[1].title=s.forward;buttons[1].setAttribute('aria-label',s.forward);}
     if(!nativeHistory)updateNavigation();post('availability');
 }
 document.addEventListener('keydown',event=>{

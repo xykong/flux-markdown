@@ -1,32 +1,49 @@
 import { showZoomFeedback, workflowButton, workflowLabels } from './reading-workflow-ui';
-const labels: Record<string, [string, string, string]> = {
-    en: ['Zoom out diagram', 'Reset diagram zoom', 'Zoom in diagram'],
-    zh: ['缩小图表', '还原图表缩放', '放大图表'],
-    de: ['Diagramm verkleinern', 'Diagrammzoom zurücksetzen', 'Diagramm vergrößern'],
-    fr: ['Réduire le diagramme', 'Réinitialiser le zoom du diagramme', 'Agrandir le diagramme'],
-    es: ['Alejar diagrama', 'Restablecer zoom del diagrama', 'Acercar diagrama'],
-    ar: ['تصغير المخطط', 'إعادة تعيين تكبير المخطط', 'تكبير المخطط'],
-};
+import { markRendererOwned } from './renderer-owned';
 
+const labels: Record<string, [string, string, string, string]> = {
+    en: ['Zoom out diagram', 'Reset diagram zoom', 'Zoom in diagram', 'Export is unavailable for external SVG images'],
+    zh: ['缩小图表', '还原图表缩放', '放大图表', '外部 SVG 图片暂不支持直接复制或保存'],
+    de: ['Diagramm verkleinern', 'Diagrammzoom zurücksetzen', 'Diagramm vergrößern', 'Export ist für externe SVG-Bilder nicht verfügbar'],
+    fr: ['Réduire le diagramme', 'Réinitialiser le zoom du diagramme', 'Agrandir le diagramme', 'L’exportation n’est pas disponible pour les images SVG externes'],
+    es: ['Alejar diagrama', 'Restablecer zoom del diagrama', 'Acercar diagrama', 'La exportación no está disponible para imágenes SVG externas'],
+    ar: ['تصغير المخطط', 'إعادة تعيين تكبير المخطط', 'تكبير المخطط', 'التصدير غير متاح لصور SVG الخارجية'],
+};
 
 /** Shared interaction, bounds and labels for rendered and referenced diagrams. */
 export function createDiagramZoomControls(className: string, changed: () => void) {
     const strings = labels[(window.__fluxLang || navigator.language).split('-')[0]] || labels.en;
     const element = document.createElement('span'); element.className = `diagram-tools ${className}`;
-    let factor = 1, ready = true, disposed = false;
+    markRendererOwned(element, 'ui-control');
+    let factor = 1, ready = true, exportAvailable = true, disposed = false;
     const minimum = Math.pow(1.25, -8), maximum = Math.pow(1.25, 8);
-    const buttons = strings.map((label, index) => {
+    const buttons = strings.slice(0, 3).map((label, index) => {
         const button = document.createElement('button'); button.type = 'button';
         button.title = label; button.setAttribute('aria-label', label);
-        button.dataset.diagramZoom = ['out','reset','in'][index];
+        button.dataset.diagramZoom = ['out', 'reset', 'in'][index];
         button.textContent = ['−', '100%', '+'][index]; element.append(button); return button;
     });
-    const currentMinimum=()=>element.closest('#diagram-focus') ? 0.001 : minimum;
+    const exportButtons: HTMLButtonElement[] = [];
+    const currentMinimum = () => element.closest('#diagram-focus') ? 0.001 : minimum;
+    function updateExportButtons(): void {
+        const unavailableHint = strings[3];
+        for (const button of exportButtons) {
+            button.disabled = !exportAvailable;
+            if (!exportAvailable) {
+                button.title = unavailableHint;
+                button.setAttribute('aria-description', unavailableHint);
+            } else {
+                button.removeAttribute('title');
+                button.removeAttribute('aria-description');
+            }
+        }
+    }
     function update(): void {
         buttons[0].disabled = !ready || factor <= currentMinimum() + 1e-8;
         buttons[1].disabled = !ready;
         buttons[2].disabled = !ready || factor >= maximum - 1e-8;
         buttons[1].textContent = `${Math.round(factor * 100)}%`;
+        updateExportButtons();
     }
     function setFactor(value: number): void {
         if (!Number.isFinite(value) || !ready || disposed) return;
@@ -44,6 +61,8 @@ export function createDiagramZoomControls(className: string, changed: () => void
         get factor(): number { return factor; },
         setFactor,
         setReady(value: boolean): void { ready = value; update(); },
+        setExportAvailable(value: boolean): void { exportAvailable = value; updateExportButtons(); },
+        registerExportButton(button: HTMLButtonElement): void { exportButtons.push(button); updateExportButtons(); },
         dispose(): void {
             disposed = true;
             buttons.forEach((button, index) => button.removeEventListener('click', handlers[index]));
@@ -56,23 +75,30 @@ export type DiagramZoomControls = ReturnType<typeof createDiagramZoomControls>;
 const diagramControls = new WeakMap<Element, DiagramZoomControls>();
 export function registerDiagramZoom(host: Element, controls: DiagramZoomControls): void {
     diagramControls.set(host, controls);
-    const s=workflowLabels();
-    const focus=workflowButton('⛶',()=>window.dispatchEvent(new CustomEvent('focusDiagram',{detail:{host}})));
-    focus.title=s.focus;focus.setAttribute('aria-label',s.focus);focus.dataset.diagramAction='focus';
-    const menu=document.createElement('details');menu.className='diagram-export-menu';
-    const summary=document.createElement('summary');summary.textContent='⋯';summary.setAttribute('aria-label',s.copy+' / '+s.png+' / '+s.svg);const options=document.createElement('div');options.className='diagram-export-options';menu.append(summary,options);
-    for(const [action,label] of [['copy',s.copy],['png',s.png],['svg',s.svg]]) {
-        const button=workflowButton(label,()=>{menu.open=false;window.dispatchEvent(new CustomEvent('diagramAction',{detail:{host,action}}));});
-        button.dataset.diagramAction=action;options.append(button);
+    const s = workflowLabels();
+    const focus = workflowButton('⛶', () => window.dispatchEvent(new CustomEvent('focusDiagram', { detail: { host } })));
+    focus.title = s.focus; focus.setAttribute('aria-label', s.focus); focus.dataset.diagramAction = 'focus';
+    const menu = document.createElement('details'); menu.className = 'diagram-export-menu';
+    const summary = document.createElement('summary'); summary.textContent = '⋯'; summary.setAttribute('aria-label', s.copy + ' / ' + s.png + ' / ' + s.svg);
+    const options = document.createElement('div'); options.className = 'diagram-export-options'; menu.append(summary, options);
+    for (const [action, label] of [['copy', s.copy], ['png', s.png], ['svg', s.svg]]) {
+        const button = workflowButton(label, () => {
+            if (button.disabled) return;
+            menu.open = false;
+            window.dispatchEvent(new CustomEvent('diagramAction', { detail: { host, action } }));
+        });
+        button.dataset.diagramAction = action;
+        controls.registerExportButton(button);
+        options.append(button);
     }
-    controls.element.append(focus,menu);
+    controls.element.append(focus, menu);
 }
 export function diagramForHost(host: Element | null) {
-    const controls=host && diagramControls.get(host);
-    const drawing=host?.querySelector('svg, img');
-    const viewport=host?.closest<HTMLElement>('.focus-stage') || host?.querySelector<HTMLElement>('.mermaid-viewport, .svg-image-viewport');
-    return controls && drawing && viewport ? {host,controls,drawing,viewport} : undefined;
+    const controls = host && diagramControls.get(host);
+    const drawing = host?.querySelector('svg, img');
+    const viewport = host?.closest<HTMLElement>('.focus-stage') || host?.querySelector<HTMLElement>('.mermaid-viewport, .svg-image-viewport');
+    return controls && drawing && viewport ? { host, controls, drawing, viewport } : undefined;
 }
 export function diagramZoomAt(point: { x: number; y: number }) {
-    return diagramForHost(document.elementFromPoint(point.x,point.y)?.closest('.mermaid,.svg-image-diagram') || null);
+    return diagramForHost(document.elementFromPoint(point.x, point.y)?.closest('.mermaid,.svg-image-diagram') || null);
 }

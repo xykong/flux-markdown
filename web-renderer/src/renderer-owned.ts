@@ -1,0 +1,56 @@
+export type OwnedNodeCategory =
+    | 'search-highlight'
+    | 'math-search-highlight'
+    | 'search-active'
+    | 'error-node'
+    | 'ui-control'
+    | 'ui-wrapper'
+    | 'blockquote-placeholder'
+    | 'diff-marker';
+
+const registries: Record<OwnedNodeCategory, WeakSet<Element>> = {
+    'search-highlight': new WeakSet(),
+    'math-search-highlight': new WeakSet(),
+    'search-active': new WeakSet(),
+    'error-node': new WeakSet(),
+    'ui-control': new WeakSet(),
+    'ui-wrapper': new WeakSet(),
+    'blockquote-placeholder': new WeakSet(),
+    'diff-marker': new WeakSet(),
+};
+
+export function markRendererOwned(element: Element, category: OwnedNodeCategory): void {
+    registries[category].add(element);
+}
+
+export function unmarkRendererOwned(element: Element, category: OwnedNodeCategory): void {
+    registries[category].delete(element);
+}
+
+export function isRendererOwned(element: Element, category: OwnedNodeCategory): boolean {
+    return registries[category].has(element);
+}
+
+/**
+ * Clones `source` and returns a map from every cloned Element back to its original Element
+ * so export cleanup can inspect WeakSet ownership without relying on document-controllable classes.
+ */
+export function cloneWithOriginMap(source: HTMLElement): { clone: HTMLElement; origins: WeakMap<Element, Element> } {
+    const clone = source.cloneNode(true) as HTMLElement;
+    const origins = new WeakMap<Element, Element>();
+    const origStack: Element[] = [source];
+    const cloneStack: Element[] = [clone];
+    while (origStack.length && cloneStack.length) {
+        const origEl = origStack.pop()!;
+        const cloneEl = cloneStack.pop()!;
+        origins.set(cloneEl, origEl);
+        const origChildren = origEl.children;
+        const cloneChildren = cloneEl.children;
+        const len = Math.min(origChildren.length, cloneChildren.length);
+        for (let i = len - 1; i >= 0; i--) {
+            origStack.push(origChildren[i]);
+            cloneStack.push(cloneChildren[i]);
+        }
+    }
+    return { clone, origins };
+}

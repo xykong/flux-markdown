@@ -13,6 +13,7 @@ export type RendererLabels = {
     mermaidSyntaxError: string;
     showSourceCode: string;
     graphvizError: string;
+    vegaError: string;
     emptyGraphvizSource: string;
     renderingError: string;
     sourceRenderingError: string;
@@ -33,6 +34,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mermaidSyntaxError: '⚠️ Mermaid Syntax Error',
         showSourceCode: 'Show source code',
         graphvizError: 'GraphViz error',
+        vegaError: 'Vega error',
         emptyGraphvizSource: 'empty diagram source',
         renderingError: 'Rendering Error',
         sourceRenderingError: 'Source Rendering Error',
@@ -49,6 +51,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mermaidSyntaxError: '⚠️ Mermaid 语法错误',
         showSourceCode: '显示源代码',
         graphvizError: 'GraphViz 错误',
+        vegaError: 'Vega 错误',
         emptyGraphvizSource: '图表源为空',
         renderingError: '渲染错误',
         sourceRenderingError: '源码渲染错误',
@@ -65,6 +68,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mermaidSyntaxError: '⚠️ Mermaid-Syntaxfehler',
         showSourceCode: 'Quellcode anzeigen',
         graphvizError: 'GraphViz-Fehler',
+        vegaError: 'Vega-Fehler',
         emptyGraphvizSource: 'leere Diagrammquelle',
         renderingError: 'Renderfehler',
         sourceRenderingError: 'Quellcode-Renderfehler',
@@ -81,6 +85,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mermaidSyntaxError: '⚠️ Erreur de syntaxe Mermaid',
         showSourceCode: 'Afficher le code source',
         graphvizError: 'Erreur GraphViz',
+        vegaError: 'Erreur Vega',
         emptyGraphvizSource: 'source de diagramme vide',
         renderingError: 'Erreur de rendu',
         sourceRenderingError: 'Erreur de rendu du code source',
@@ -97,6 +102,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mermaidSyntaxError: '⚠️ Error de sintaxis de Mermaid',
         showSourceCode: 'Mostrar código fuente',
         graphvizError: 'Error de GraphViz',
+        vegaError: 'Error de Vega',
         emptyGraphvizSource: 'fuente de diagrama vacía',
         renderingError: 'Error de renderizado',
         sourceRenderingError: 'Error de renderizado del código fuente',
@@ -113,6 +119,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mermaidSyntaxError: '⚠️ خطأ في صياغة Mermaid',
         showSourceCode: 'عرض الشيفرة المصدرية',
         graphvizError: 'خطأ GraphViz',
+        vegaError: 'خطأ Vega',
         emptyGraphvizSource: 'مصدر المخطط فارغ',
         renderingError: 'خطأ في العرض',
         sourceRenderingError: 'خطأ في عرض الشيفرة المصدرية',

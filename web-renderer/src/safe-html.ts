@@ -1,4 +1,5 @@
 import DOMPurify from 'dompurify';
+import { isLocalFileURL, parseSrcset } from './image-source';
 
 export function sanitizeMathHTML(html: string): string {
     return sanitizeMathOutput(html).html;
@@ -49,24 +50,85 @@ export function sanitizeMathOutput(html: string): { html: string; ids: string[];
     return { html: container.innerHTML, ids, links, paths, formulas, blockedResources };
 }
 
+const ALLOWED_DOCUMENT_URI_RE = /^(?:(?:https?|mailto|local-md|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$)|(?!javascript:|vbscript:|data:)[a-z0-9+.\-_/\\.]+:\d{1,7}(?::\d{1,7})?$)/i;
+const SAFE_DATA_IMAGE_URI_RE = /^data:image\/(?:png|apng|jpe?g|jfif|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon|svg\+xml)(?:;[a-z0-9=+-]+)*,/i;
+const VALID_SRCSET_DESCRIPTOR_RE = /^(?:[1-9]\d*w|(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?x)$/i;
+
+function isSafeSrcsetCandidateURL(url: string): boolean {
+    if (!url || /[\u0000-\u001F\u007F]/.test(url)) return false;
+    if (/^data:/i.test(url)) return SAFE_DATA_IMAGE_URI_RE.test(url);
+    if (/^file:/i.test(url)) return isLocalFileURL(url);
+    if (/^(?:javascript|vbscript|mailto):/i.test(url)) return false;
+    return ALLOWED_DOCUMENT_URI_RE.test(url);
+}
+
+function isValidSrcsetDescriptor(descriptor: string): boolean {
+    if (!descriptor) return true;
+    const tokens = descriptor.split(/[ \t\n\r\f]+/).filter(Boolean);
+    return tokens.length === 1 && VALID_SRCSET_DESCRIPTOR_RE.test(tokens[0]);
+}
+
+export function sanitizeSrcsetValue(raw: string): string | null {
+    const accepted: string[] = [];
+    for (const { url, descriptor } of parseSrcset(raw)) {
+        if (!isSafeSrcsetCandidateURL(url)) continue;
+        if (!isValidSrcsetDescriptor(descriptor)) continue;
+        accepted.push(descriptor ? `${url} ${descriptor}` : url);
+    }
+    return accepted.length > 0 ? accepted.join(', ') : null;
+}
+
 const documentPolicy = {
-        USE_PROFILES: { html: true, svg: true, mathMl: true },
-        FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form', 'button', 'textarea', 'select', 'base', 'link', 'meta', 'foreignObject'],
-        FORBID_ATTR: ['srcdoc', 'name', 'autofocus'],
-        ADD_URI_SAFE_ATTR: ['data-source-line', 'data-source-line-end'],
-        // `notes.md:12` is an editor-style line reference, not a scheme. Keep relative
-        // references clickable while still rejecting script-capable schemes.
-        ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|local-md|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$)|(?!javascript:|vbscript:|data:)[a-z0-9+.\-_/\\.]+:\d{1,7}(?::\d{1,7})?$)/i,
+    USE_PROFILES: { html: true, svg: true, mathMl: true },
+    FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form', 'button', 'textarea', 'select', 'base', 'link', 'meta', 'foreignObject'],
+    FORBID_ATTR: ['srcdoc', 'name', 'autofocus'],
+    ADD_URI_SAFE_ATTR: ['data-source-line', 'data-source-line-end'],
+    // `notes.md:12` is an editor-style line reference, not a scheme. Keep relative
+    // references clickable while still rejecting script-capable schemes.
+    ALLOWED_URI_REGEXP: ALLOWED_DOCUMENT_URI_RE,
 };
+
+let documentSrcsetHookDepth = 0;
+let documentSrcsetHookInstalled = false;
+
+function ensureDocumentSrcsetHook(): void {
+    if (documentSrcsetHookInstalled) return;
+    documentSrcsetHookInstalled = true;
+    DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+        if (documentSrcsetHookDepth <= 0) return;
+        if (data.attrName !== 'srcset') return;
+        const tag = node.tagName?.toLowerCase();
+        if (tag !== 'img' && tag !== 'source') return;
+        const sanitized = sanitizeSrcsetValue(data.attrValue || '');
+        if (sanitized !== null) {
+            data.attrValue = sanitized;
+            data.forceKeepAttr = true;
+        } else {
+            data.keepAttr = false;
+        }
+    });
+}
 
 /** Documents may contain presentation HTML, never executable page content. */
 export function sanitizeDocumentHTML(html: string): string {
-    return DOMPurify.sanitize(html, documentPolicy);
+    ensureDocumentSrcsetHook();
+    documentSrcsetHookDepth++;
+    try {
+        return DOMPurify.sanitize(html, documentPolicy);
+    } finally {
+        documentSrcsetHookDepth--;
+    }
 }
 
 /** Keep nodes inert until mathematical inputs have been extracted. */
 export function sanitizeDocumentFragment(html: string): DocumentFragment {
-    return DOMPurify.sanitize(html, { ...documentPolicy, RETURN_DOM_FRAGMENT: true }) ?? document.createDocumentFragment();
+    ensureDocumentSrcsetHook();
+    documentSrcsetHookDepth++;
+    try {
+        return DOMPurify.sanitize(html, { ...documentPolicy, RETURN_DOM_FRAGMENT: true }) ?? document.createDocumentFragment();
+    } finally {
+        documentSrcsetHookDepth--;
+    }
 }
 
 /** Diagram engines also embed user-provided links; sanitize their SVG output. */
