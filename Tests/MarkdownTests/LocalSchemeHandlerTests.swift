@@ -107,16 +107,28 @@ final class LocalSchemeHandlerTests: XCTestCase {
         try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
+        let insideImage = notes.appendingPathComponent("inside.png")
         let outsideImage = outside.appendingPathComponent("secret.png")
+        try Data([0x89, 0x50]).write(to: insideImage)
         try Data([0x89, 0x50]).write(to: outsideImage)
+        let linkedURL = notes.appendingPathComponent("linked.png")
         try FileManager.default.createSymbolicLink(
-            at: notes.appendingPathComponent("linked.png"),
+            at: linkedURL,
             withDestinationURL: outsideImage
         )
 
         let handler = LocalSchemeHandler()
         handler.baseDirectory = notes
+        handler.allowedFileURLs = [insideImage, linkedURL]
 
+        // Positive control: legitimate inside image resolves cleanly.
+        let validURL = URL(string: "local-md://\(insideImage.path)")!
+        XCTAssertEqual(
+            handler.resolveContainedFileURL(from: validURL)?.standardizedFileURL,
+            insideImage.resolvingSymlinksInPath().standardizedFileURL
+        )
+
+        // Symlink pointing outside baseDirectory is rejected even when listed.
         let url = URL(string: "local-md://\(notes.path)/linked.png")!
         XCTAssertNil(handler.resolveContainedFileURL(from: url))
     }

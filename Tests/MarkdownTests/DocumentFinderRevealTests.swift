@@ -180,6 +180,39 @@ final class DocumentFinderRevealTests: XCTestCase {
         XCTAssertEqual(revealedURLs, [fileURL])
     }
 
+    func testRevealAsyncDoesNotBlockMainThreadWhileInspectRuns() throws {
+        let fileURL = URL(fileURLWithPath: "/tmp/non-blocking-probe-\(UUID().uuidString).md")
+        let enteredInspect = expectation(description: "inspect started on background queue")
+        let mainThreadResponsive = expectation(description: "main thread stayed responsive")
+        let done = expectation(description: "revealAsync completed")
+        let gate = DispatchSemaphore(value: 0)
+        var inspectedOffMain = false
+
+        DocumentFinderReveal.revealAsync(
+            fileURL,
+            inspect: { _ in
+                inspectedOffMain = !Thread.isMainThread
+                enteredInspect.fulfill()
+                _ = gate.wait(timeout: .now() + 3)
+                return .ready(fileURL)
+            },
+            activateFileViewer: { _ in },
+            completion: { outcome in
+                XCTAssertEqual(outcome, .revealed)
+                done.fulfill()
+            }
+        )
+
+        wait(for: [enteredInspect], timeout: 3)
+        // Main thread must remain free to dispatch work while inspect is blocked on background queue.
+        DispatchQueue.main.async {
+            mainThreadResponsive.fulfill()
+            gate.signal()
+        }
+        wait(for: [mainThreadResponsive, done], timeout: 3)
+        XCTAssertTrue(inspectedOffMain, "Filesystem inspection must execute off the main thread")
+    }
+
     func testRevealInFinderStringsExistInAllSixHostLanguages() throws {
         var root = URL(fileURLWithPath: #filePath)
         while root.path != "/" && !FileManager.default.fileExists(atPath: root.appendingPathComponent("project.yml").path) {

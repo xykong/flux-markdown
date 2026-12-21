@@ -94,7 +94,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         while (imgs.some(i => !i.complete) && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
         if (imgs.length !== 1 || imgs[0].naturalWidth !== 1) throw new Error('Folder with # and % failed: ' + imgs[0]?.src);
 
-        const md = [
+        let specialMD = [
           '![hash](<screenshot #1.png>)',
           '![query](pixel.png?raw=true)',
           '![ghfrag](plugin/assets/plugin.svg#gh-dark-mode-only)',
@@ -104,20 +104,26 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
           '<img src="a&amp;b.png">',
           '<picture><source media="(min-width: 1px)" srcset="dark.png"><img src="light.png"></picture>',
           '![bmp](sample.bmp)',
+          '<img srcset="fig,blue.png 1x, dark.png 2x" src="light.png">',
           '![proto](//cdn.example.com/a.png)'
         ].join('\\n\\n');
-        await window.renderMarkdown(md, {context:'app', baseUrl:absoluteImageBase, canChooseImageFolder:true, renderVersion:12});
+        await window.renderMarkdown(specialMD, {context:'app', baseUrl:absoluteImageBase, canChooseImageFolder:true, renderVersion:12});
         imgs = [...root.querySelectorAll('img')];
         deadline = Date.now() + 5000;
-        while (imgs.slice(0, 9).some(i => !i.complete) && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
-        if (imgs.length !== 10) throw new Error('Expected 10 images, got ' + imgs.length);
-        for (let i = 0; i < 9; i++) {
+        while (imgs.slice(0, 10).some(i => !i.complete) && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
+        if (imgs.length !== 11) throw new Error('Expected 11 images, got ' + imgs.length);
+        for (let i = 0; i < 10; i++) {
           if (imgs[i].naturalWidth <= 0) throw new Error('Image #' + i + ' failed to decode: ' + imgs[i].getAttribute('src'));
         }
+        // Verify <picture> actually selected dark.png (2x1) rather than light.png (1x1).
+        if (imgs[7].naturalWidth !== 2) throw new Error('Expected <picture> source dark.png (width=2), got width=' + imgs[7].naturalWidth + ' currentSrc=' + imgs[7].currentSrc);
         const sourceSrcset = root.querySelector('picture source')?.getAttribute('srcset') || '';
         if (!sourceSrcset.startsWith('local-md://')) throw new Error('picture source srcset not rewritten: ' + sourceSrcset);
-        if (imgs[9].getAttribute('src') !== 'https://cdn.example.com/a.png') throw new Error('Protocol-relative URL not rewritten: ' + imgs[9].getAttribute('src'));
-        if (imgs[9].referrerPolicy !== 'no-referrer') throw new Error('Remote image missing no-referrer policy');
+        // Verify comma inside filename in srcset was NOT split at comma.
+        const commaSrcset = imgs[9].getAttribute('srcset') || '';
+        if (!commaSrcset.includes('fig,blue.png')) throw new Error('Comma filename in srcset was split: ' + commaSrcset);
+        if (imgs[10].getAttribute('src') !== 'https://cdn.example.com/a.png') throw new Error('Protocol-relative URL not rewritten: ' + imgs[10].getAttribute('src'));
+        if (imgs[10].referrerPolicy !== 'no-referrer') throw new Error('Remote image missing no-referrer policy');
         return true;
         """),
         ("absolute app PNG and folder recovery", """
@@ -132,20 +138,36 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         return images.length===2 && images[0].naturalWidth===1 && images[1].naturalWidth===0 &&
           !!images[1].parentElement.querySelector('[data-feedback-action="recover"]');
         """),
-        ("production image count boundaries", """
-        for(const context of ['app','quicklook']) for(const count of [31,32,33]) {
+        ("production image count boundaries (quicklook 32 vs app >32)", """
+        // Quick Look enforces 32-image ceiling (31/32 pass, 33rd fails).
+        for(const count of [31,32,33]) {
           const markdown=Array.from({length:count},(_,i)=>`![Image ${i+1}](boundary-${i+1}.png)`).join('\\n\\n')+'\\n\\nIMAGE-BOUNDARY-END';
-          await window.renderMarkdown(markdown,{context,baseUrl:imageBase});
+          await window.renderMarkdown(markdown,{context:'quicklook',baseUrl:imageBase});
           const images=[...document.querySelectorAll('#markdown-preview img')];
           const deadline=Date.now()+5000;
           while(images.some(i=>!i.complete) && Date.now()<deadline)await new Promise(r=>setTimeout(r,20));
-          if(images.length!==count)throw new Error('Image element count changed');
+          if(images.length!==count)throw new Error('QuickLook image element count changed');
           for(let i=0;i<count;i++) {
             const expected=i<32?1:0;
-            if(images[i].naturalWidth!==expected || images[i].naturalHeight!==expected)throw new Error(JSON.stringify({context,count,index:i+1,width:images[i].naturalWidth,height:images[i].naturalHeight}));
+            if(images[i].naturalWidth!==expected || images[i].naturalHeight!==expected)throw new Error(JSON.stringify({context:'quicklook',count,index:i+1,width:images[i].naturalWidth,height:images[i].naturalHeight}));
           }
           if(!document.getElementById('markdown-preview').textContent.includes('IMAGE-BOUNDARY-END'))throw new Error('Final content lost');
         }
+        return true;
+        """),
+        ("app image count exceeds quicklook limit", """
+        // Host App enforces 256-image limit; 36 distinct local images must ALL load in app context.
+        const count = 36;
+        const markdown = Array.from({length:count},(_,i)=>`![App Image ${i+1}](boundary-${i+1}.png)`).join('\\n\\n')+'\\n\\nAPP-IMAGE-LIMIT-END';
+        await window.renderMarkdown(markdown,{context:'app',baseUrl:imageBase});
+        const images=[...document.querySelectorAll('#markdown-preview img')];
+        const deadline=Date.now()+5000;
+        while(images.some(i=>!i.complete) && Date.now()<deadline)await new Promise(r=>setTimeout(r,20));
+        if(images.length!==count)throw new Error('App image element count changed: '+images.length);
+        for(let i=0;i<count;i++) {
+          if(images[i].naturalWidth!==1 || images[i].naturalHeight!==1)throw new Error(JSON.stringify({context:'app',index:i+1,width:images[i].naturalWidth}));
+        }
+        if(!document.getElementById('markdown-preview').textContent.includes('APP-IMAGE-LIMIT-END'))throw new Error('Final app content lost');
         return true;
         """),
         ("production image alias and invalid decode partitions", """
@@ -1174,19 +1196,40 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         return true;
         """),
         ("editor-style line references", """
-        const original=window.webkit.messageHandlers.linkClicked;
-        const sent=[];
-        window.webkit.messageHandlers.linkClicked={postMessage:href=>{sent.push(href)}};
-        try {
-          await window.renderMarkdown('[rel](notes.md:12)\\n\\n[abs](/tmp/文件.java:57)\\n\\n[col](src/Foo.java:57:4)\\n\\n[anchor](#section)\\n\\n<a href="javascript:1">unsafe</a>',{context:'app'});
-          const links=[...document.querySelectorAll('#markdown-preview a')];
-          const hrefs=links.map(a=>a.getAttribute('href'));
-          if(links.length!==5) throw new Error('unexpected link count '+links.length+' '+JSON.stringify(hrefs));
-          if(hrefs[0]!=='notes.md:12' || hrefs[1]!=='/tmp/%E6%96%87%E4%BB%B6.java:57' || hrefs[2]!=='src/Foo.java:57:4' || hrefs[3]!=='#section') throw new Error('hrefs '+JSON.stringify(hrefs));
-          if(hrefs[4]!==null || document.querySelector('a[href^="javascript"]')) throw new Error('unsafe href survived '+JSON.stringify(hrefs));
-          links[0].click(); links[2].click();
-          if(sent.length!==2 || sent[0]!=='notes.md:12' || sent[1]!=='src/Foo.java:57:4') throw new Error('linkClicked payload '+JSON.stringify(sent));
-        } finally { window.webkit.messageHandlers.linkClicked=original; }
+        await window.renderMarkdown('[rel](notes.md:12)\\n\\n[abs](/tmp/文件.java:57)\\n\\n[col](src/Foo.java:57:4)\\n\\n[anchor](#section)\\n\\n<a href="javascript:1">unsafe</a>',{context:'app'});
+        const links=[...document.querySelectorAll('#markdown-preview a')];
+        const hrefs=links.map(a=>a.getAttribute('href'));
+        if(links.length!==5) throw new Error('unexpected link count '+links.length+' '+JSON.stringify(hrefs));
+        if(hrefs[0]!=='notes.md:12' || hrefs[1]!=='/tmp/%E6%96%87%E4%BB%B6.java:57' || hrefs[2]!=='src/Foo.java:57:4' || hrefs[3]!=='#section') throw new Error('hrefs '+JSON.stringify(hrefs));
+        if(hrefs[4]!==null || document.querySelector('a[href^="javascript"]')) throw new Error('unsafe href survived '+JSON.stringify(hrefs));
+        links[0].click();
+        links[2].click();
+        // Wait for the real native WKScriptMessageHandler to acknowledge both linkClicked messages.
+        const deadline = Date.now() + 2000;
+        while ((window.__nativeLinksReceived || 0) < 2 && Date.now() < deadline) {
+          await new Promise(r => setTimeout(r, 20));
+        }
+        if ((window.__nativeLinksReceived || 0) !== 2) {
+          throw new Error('Native linkClicked bridge did not receive both clicks: count=' + (window.__nativeLinksReceived || 0) + ' hrefs=' + JSON.stringify(hrefs));
+        }
+        return true;
+        """),
+        ("source line numbers toggle, static source export, and CSP meta", """
+        window.renderSource('line 1\\nline 2\\nline 3', 'light', 'line 0\\nline 1\\nline 2\\nline 3', { format: 'markdown', context: 'app', showLineNumbers: true });
+        if (document.documentElement.getAttribute('data-line-numbers') !== 'true') {
+          throw new Error('renderSource did not enable data-line-numbers=true');
+        }
+        const exportedSource = window.exportHTML();
+        if (!exportedSource.includes('line 1') || exportedSource.includes('line 0')) {
+          throw new Error('Source export must include current text and exclude deleted diff lines');
+        }
+        if (!exportedSource.includes('no-referrer') || !exportedSource.includes('Content-Security-Policy')) {
+          throw new Error('Standalone HTML export missing no-referrer or static CSP meta tags');
+        }
+        window.renderSource('line 1\\nline 2\\nline 3', 'light', undefined, { format: 'markdown', context: 'app', showLineNumbers: false });
+        if (document.documentElement.getAttribute('data-line-numbers') !== 'false') {
+          throw new Error('renderSource did not disable data-line-numbers=false');
+        }
         return true;
         """),
         ("math and emoji", "await window.renderMarkdown('$x$ :smile:'); await window.renderMarkdown(':smile:',{enableKatex:false}); return !document.getElementById('markdown-preview').textContent.includes(':smile:');"),
@@ -1299,6 +1342,11 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
     """
     var svgImageData: [String: String] = [:]
     var sizingSVGData = ""
+    private var receivedLinks: [String] = []
+    private var defaultAllowedURLs: Set<URL> = []
+    private var appBoundaryAllowedURLs: Set<URL> = []
+    private var quickLookBoundaryAllowedURLs: Set<URL> = []
+    private var imageDirectoryURL: URL!
 
     func run() {
         if let filter = ProcessInfo.processInfo.environment["FLUX_WEBKIT_CASE_FILTER"] {
@@ -1324,10 +1372,14 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         config.userContentController.add(self, name: "diagramAction")
         config.userContentController.add(self, name: "nativeMathKey")
         config.userContentController.add(self, name: "errorFeedback")
+        config.userContentController.add(self, name: "linkClicked")
         config.setURLSchemeHandler(RendererBundleSchemeHandler(rootDirectory: URL(fileURLWithPath: CommandLine.arguments[1])), forURLScheme: RendererBundleSchemeHandler.scheme)
         let imageDirectory = URL(fileURLWithPath: CommandLine.arguments[2])
+        imageDirectoryURL = imageDirectory
         let imageURL = imageDirectory.appendingPathComponent("pixel.png")
-        try! Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==")!.write(to: imageURL)
+        let png1x1 = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==")!
+        let png2x1 = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")!
+        try! png1x1.write(to: imageURL)
         let images = LocalSchemeHandler()
         imageScheme = images
         images.baseDirectory = imageDirectory
@@ -1337,28 +1389,30 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         let markdownURL = imageDirectory.appendingPathComponent("issue63.md")
         svgImageData = MarkdownImageDataCollector.collectImageData(from: markdownURL, content: svgMarkdown)
         guard svgImageData["plugin/assets/plugin.svg"] != nil else { fatalError("SVG collector failed") }
-        images.allowedFileURLs = MarkdownImageDataCollector.referencedLocalImageURLs(from: markdownURL, content: svgMarkdown).union([imageURL])
-        for index in 1...33 {
-            try! Data(contentsOf: imageURL).write(to: imageDirectory.appendingPathComponent("boundary-\(index).png"))
+        var allowed = MarkdownImageDataCollector.referencedLocalImageURLs(from: markdownURL, content: svgMarkdown).union([imageURL])
+        for index in 1...36 {
+            try! png1x1.write(to: imageDirectory.appendingPathComponent("boundary-\(index).png"))
         }
-        let boundaryMarkdown = (1...33).map { "![Image \($0)](boundary-\($0).png)" }.joined(separator: "\n")
-        images.allowedFileURLs.formUnion(MarkdownImageDataCollector.referencedLocalImageURLs(from: markdownURL, content: boundaryMarkdown))
+        let boundaryMarkdown33 = (1...33).map { "![Image \($0)](boundary-\($0).png)" }.joined(separator: "\n")
+        quickLookBoundaryAllowedURLs = MarkdownImageDataCollector.referencedLocalImageURLs(from: markdownURL, content: boundaryMarkdown33, limits: .default)
+        let boundaryMarkdown36 = (1...36).map { "![App Image \($0)](boundary-\($0).png)" }.joined(separator: "\n")
+        appBoundaryAllowedURLs = MarkdownImageDataCollector.referencedLocalImageURLs(from: markdownURL, content: boundaryMarkdown36, limits: .hostApp)
         let absolutePNG = imageDirectory.resolvingSymlinksInPath().appendingPathComponent("issue81.png")
-        try! Data(contentsOf: imageURL).write(to: absolutePNG)
-        images.allowedFileURLs.formUnion(MarkdownImageDataCollector.referencedLocalImageURLs(
+        try! png1x1.write(to: absolutePNG)
+        allowed.formUnion(MarkdownImageDataCollector.referencedLocalImageURLs(
             from: markdownURL, content: "![ok](<\(absolutePNG.path)>)", absoluteImageFolders: [imageDirectory]))
         let invalidImage = imageDirectory.appendingPathComponent("invalid.png")
         try! Data("invalid image bytes".utf8).write(to: invalidImage)
-        images.allowedFileURLs.insert(invalidImage)
-        // Special-path, query/fragment, HTML entity, <picture>, and BMP image fixtures.
+        allowed.insert(invalidImage)
+        // Special-path, query/fragment, HTML entity, <picture> (distinct 2x1 dark vs 1x1 light), srcset-comma, and BMP fixtures.
         let specialDir = imageDirectory.appendingPathComponent("C# 100% notes", isDirectory: true)
         try! FileManager.default.createDirectory(at: specialDir, withIntermediateDirectories: true)
         let specialPNG = specialDir.appendingPathComponent("inside.png")
-        try! Data(contentsOf: imageURL).write(to: specialPNG)
-        let specialNames = ["screenshot #1.png", "a&b.png", "dark.png", "light.png"]
-        for name in specialNames {
-            try! Data(contentsOf: imageURL).write(to: imageDirectory.appendingPathComponent(name))
+        try! png1x1.write(to: specialPNG)
+        for name in ["screenshot #1.png", "a&b.png", "light.png", "fig,blue.png"] {
+            try! png1x1.write(to: imageDirectory.appendingPathComponent(name))
         }
+        try! png2x1.write(to: imageDirectory.appendingPathComponent("dark.png"))
         let sampleBMP = Data([
             0x42,0x4D,0x3A,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x36,0x00,0x00,0x00,0x28,0x00,
             0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x00,0x18,0x00,0x00,0x00,
@@ -1371,11 +1425,14 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         ![hash](<screenshot #1.png>)
         <img src="a&amp;b.png">
         <picture><source srcset="dark.png"><img src="light.png"></picture>
+        <img srcset="fig,blue.png 1x, dark.png 2x" src="light.png">
         ![bmp](sample.bmp)
         """
-        images.allowedFileURLs.formUnion(MarkdownImageDataCollector.referencedLocalImageURLs(from: markdownURL, content: specialMD))
-        images.allowedFileURLs.formUnion(MarkdownImageDataCollector.referencedLocalImageURLs(
+        allowed.formUnion(MarkdownImageDataCollector.referencedLocalImageURLs(from: markdownURL, content: specialMD))
+        allowed.formUnion(MarkdownImageDataCollector.referencedLocalImageURLs(
             from: specialDir.appendingPathComponent("doc.md"), content: "![inside](inside.png)"))
+        defaultAllowedURLs = allowed
+        images.allowedFileURLs = allowed
         config.setURLSchemeHandler(images, forURLScheme: "local-md")
         webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600), configuration: config)
         webView.load(URLRequest(url: RendererBundleSchemeHandler.rendererURL()))
@@ -1455,6 +1512,11 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
             }
             return
         }
+        if message.name == "linkClicked", let href = message.body as? String {
+            receivedLinks.append(href)
+            webView.evaluateJavaScript("window.__nativeLinksReceived = \(receivedLinks.count);", completionHandler: nil)
+            return
+        }
         if message.name == "errorFeedback", let body = message.body as? [String: Any] { feedbackEvents.append(body); return }
         guard let text = message.body as? String else { return }
         if text.contains("Error") || text.contains("fallback") || text.hasPrefix("TSV 20,000") || text.hasPrefix("COPY performance") || text.hasPrefix("ZOOM metrics") { print(text) }
@@ -1463,8 +1525,21 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
     private func next() {
         if index == cases.count { print("PASS all \(cases.count) real WebKit cases"); exit(0) }
         let (name, js) = cases[index]
-        // Each case represents a new document and gets a fresh resource-byte budget.
-        imageScheme.allowedFileURLs = imageScheme.allowedFileURLs
+        // Configure per-case image allowlist and resource ceiling to reflect real app vs Quick Look boundaries.
+        if name == "production image count boundaries (quicklook 32 vs app >32)" {
+            imageScheme.limits = .default
+            imageScheme.allowedFileURLs = quickLookBoundaryAllowedURLs
+        } else if name == "app image count exceeds quicklook limit" {
+            imageScheme.limits = .hostApp
+            imageScheme.allowedFileURLs = appBoundaryAllowedURLs
+        } else {
+            imageScheme.limits = .hostApp
+            imageScheme.allowedFileURLs = defaultAllowedURLs
+        }
+        if name == "editor-style line references" {
+            receivedLinks.removeAll()
+            webView.evaluateJavaScript("window.__nativeLinksReceived = 0;", completionHandler: nil)
+        }
         // Send one resize per case so WebKit cannot lay out an intermediate viewport.
         let size: NSSize
         if name.hasPrefix("Reading zoom") || name.hasPrefix("Reading workflow") {
@@ -1538,6 +1613,11 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                 if name == "math native keyboard copy and reference" {
                     guard self.mathPasteboard.string(forType: .string) == #"\(\frac{x}{2}\)"# else { print("FAIL mathematical clipboard source"); exit(1) }
                     self.mathPasteboard.releaseGlobally()
+                }
+                if name == "editor-style line references" {
+                    guard self.receivedLinks == ["notes.md:12", "src/Foo.java:57:4"] else {
+                        print("FAIL real native linkClicked bridge mismatch: \(self.receivedLinks)"); exit(1)
+                    }
                 }
                 if name == "contextual feedback bridge" {
                     let reports = self.feedbackEvents.filter { $0["action"] as? String == "inspect" }

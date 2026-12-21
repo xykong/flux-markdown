@@ -1028,7 +1028,7 @@ enum MarkdownImageDataCollector {
             }
 
             var p = afterName
-            var tagLimit = min(len, tagLocation + maxCandidateUnits * 4)
+            let tagLimit = min(len, tagLocation + maxCandidateUnits * 4)
             var foundSrc: String? = nil
             var foundSrcset: String? = nil
             var closed = false
