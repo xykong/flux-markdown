@@ -99,7 +99,7 @@ final class LocalSchemeHandlerTests: XCTestCase {
     }
 
     func testResolveContainedFileURLRejectsSymlinkEscape() throws {
-        let root = FileManager.default.temporaryDirectory
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         let notes = root.appendingPathComponent("notes", isDirectory: true)
         let outside = root.appendingPathComponent("outside", isDirectory: true)
@@ -111,26 +111,38 @@ final class LocalSchemeHandlerTests: XCTestCase {
         let outsideImage = outside.appendingPathComponent("secret.png")
         try Data([0x89, 0x50]).write(to: insideImage)
         try Data([0x89, 0x50]).write(to: outsideImage)
-        let linkedURL = notes.appendingPathComponent("linked.png")
-        try FileManager.default.createSymbolicLink(
-            at: linkedURL,
-            withDestinationURL: outsideImage
+        // Test BOTH distinct leaf name AND identical leaf name symlinks through the production analyze + setAuthorizedResources path.
+        let distinctLink = notes.appendingPathComponent("linked.png")
+        let sameNameLink = notes.appendingPathComponent("secret.png")
+        try FileManager.default.createSymbolicLink(at: distinctLink, withDestinationURL: outsideImage)
+        try FileManager.default.createSymbolicLink(at: sameNameLink, withDestinationURL: outsideImage)
+
+        let docURL = notes.appendingPathComponent("doc.md")
+        let analysis = MarkdownImageDataCollector.analyze(
+            from: docURL,
+            content: "![ok](inside.png)\n![a](linked.png)\n![b](secret.png)",
+            includeInlinePayload: false
         )
+        XCTAssertEqual(analysis.authorizedResources.map(\.canonicalURL), [insideImage.standardizedFileURL])
 
         let handler = LocalSchemeHandler()
-        handler.baseDirectory = notes
-        handler.allowedFileURLs = [insideImage, linkedURL]
+        handler.setAuthorizedResources(
+            analysis.authorizedResources,
+            baseDirectory: analysis.canonicalBaseDirectory,
+            prefixAliases: analysis.prefixAliases
+        )
 
         // Positive control: legitimate inside image resolves cleanly.
         let validURL = URL(string: "local-md://\(insideImage.path)")!
         XCTAssertEqual(
             handler.resolveContainedFileURL(from: validURL)?.standardizedFileURL,
-            insideImage.resolvingSymlinksInPath().standardizedFileURL
+            insideImage.standardizedFileURL
         )
 
-        // Symlink pointing outside baseDirectory is rejected even when listed.
-        let url = URL(string: "local-md://\(notes.path)/linked.png")!
-        XCTAssertNil(handler.resolveContainedFileURL(from: url))
+        // Both symlink escapes (different and matching leaf names) are rejected.
+        XCTAssertNil(handler.resolveContainedFileURL(from: URL(string: "local-md://\(notes.path)/linked.png")!))
+        XCTAssertNil(handler.resolveContainedFileURL(from: URL(string: "local-md://\(notes.path)/secret.png")!))
+        XCTAssertNil(handler.resolveContainedFileURL(from: URL(string: "local-md://\(outsideImage.path)")!))
     }
 
     func testBuildResponseIncludesCacheControlHeader() {

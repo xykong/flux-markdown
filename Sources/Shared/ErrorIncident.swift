@@ -504,18 +504,50 @@ struct IncidentDocumentTransfer: Codable {
         }
     }
 
+    /// Opens a private regular file under the directory lock, validates owner/mode/TTL via `fstat`,
+    /// unlinks the directory entry immediately while holding the open descriptor, and returns the
+    /// owned descriptor and stat so no concurrent sweep can delete a live claimed transfer.
+    fileprivate static func openAndUnlinkPrivateFileLocked(
+        _ file: URL,
+        maxAge: TimeInterval,
+        now: Date
+    ) throws -> (fd: Int32, stat: stat) {
+        let fd: Int32 = file.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { errno = EINVAL; return -1 }
+            return Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
+        guard fd >= 0 else { throw CocoaError(.fileReadNoSuchFile) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == getuid(),
+              (st.st_mode & 0o777) == 0o600 else {
+            Darwin.close(fd)
+            throw CocoaError(.fileReadNoPermission)
+        }
+        // Unlink under the lock before releasing it so this token is strictly single-use and
+        // immune to concurrent sweeps regardless of how long reading/decoding takes.
+        _ = file.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return Darwin.unlink(path)
+        }
+        let mtime = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0)
+        guard mtime > now.addingTimeInterval(-maxAge) else {
+            Darwin.close(fd)
+            throw CocoaError(.fileReadNoPermission)
+        }
+        return (fd, st)
+    }
+
     static func consume(token: UUID, in directory: URL = Self.directory, now: Date = Date()) throws -> Self {
-        let (claimed, mtime): (URL, Date) = try withDirectoryLock(in: directory) {
+        let (fd, st): (Int32, stat) = try withDirectoryLock(in: directory) {
             sweepExpiredUnlocked(in: directory, now: now)
             let file = directory.appendingPathComponent(token.uuidString + ".json")
-            let mtime = try verifyPrivateRegularFile(file)
-            let target = directory.appendingPathComponent("claimed-\(token.uuidString)-\(UUID().uuidString).json")
-            try FileManager.default.moveItem(at: file, to: target)
-            return (target, mtime)
+            return try openAndUnlinkPrivateFileLocked(file, maxAge: ttl, now: now)
         }
-        defer { try? FileManager.default.removeItem(at: claimed) }
-        guard mtime > now.addingTimeInterval(-ttl) else { throw CocoaError(.fileReadNoPermission) }
-        guard let value = decode(try BoundedFileReader.read(claimed, maxBytes: maxBytes, rejectSymlink: true)) else {
+        defer { Darwin.close(fd) }
+        let raw = try BoundedFileReader.read(fromFileDescriptor: fd, stat: st, maxBytes: maxBytes)
+        guard let value = decode(raw) else {
             throw CocoaError(.fileReadCorruptFile)
         }
         return value
@@ -576,17 +608,13 @@ struct IncidentFeedbackHandoff: Codable {
     }
 
     static func consume(token: UUID, in directory: URL = IncidentDocumentTransfer.directory, now: Date = Date()) throws -> IncidentFeedbackRequest {
-        let (claimed, mtime): (URL, Date) = try IncidentDocumentTransfer.withDirectoryLock(in: directory) {
+        let (fd, st): (Int32, stat) = try IncidentDocumentTransfer.withDirectoryLock(in: directory) {
             IncidentDocumentTransfer.sweepExpiredUnlocked(in: directory, now: now)
             let file = directory.appendingPathComponent(prefix + token.uuidString + ".json")
-            let mtime = try IncidentDocumentTransfer.verifyPrivateRegularFile(file)
-            let target = directory.appendingPathComponent("claimed-handoff-\(token.uuidString)-\(UUID().uuidString).json")
-            try FileManager.default.moveItem(at: file, to: target)
-            return (target, mtime)
+            return try IncidentDocumentTransfer.openAndUnlinkPrivateFileLocked(file, maxAge: ttl, now: now)
         }
-        defer { try? FileManager.default.removeItem(at: claimed) }
-        guard mtime > now.addingTimeInterval(-ttl) else { throw CocoaError(.fileReadNoPermission) }
-        let raw = try BoundedFileReader.read(claimed, maxBytes: maxBytes, rejectSymlink: true)
+        defer { Darwin.close(fd) }
+        let raw = try BoundedFileReader.read(fromFileDescriptor: fd, stat: st, maxBytes: maxBytes)
         guard let handoff = try? JSONDecoder().decode(Self.self, from: raw),
               handoff.createdAt > now.addingTimeInterval(-ttl),
               handoff.createdAt <= now.addingTimeInterval(60),

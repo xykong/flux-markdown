@@ -8,8 +8,10 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     private var prefixAliases: [(rawPrefix: String, canonicalPrefix: String)] = []
     private var activeLimits: MarkdownImageDataCollector.Limits = .default
     private let resourceQueue = DispatchQueue(label: "com.xykong.Markdown.images", qos: .userInitiated)
-    private var activeTasks: [ObjectIdentifier: (token: UUID, generation: Int)] = [:]
-    private var loadedBytes: [String: Int] = [:]
+    private var activeTasks: [ObjectIdentifier: (token: UUID, generation: Int, canonicalPath: String)] = [:]
+    private var committedBytesByPath: [String: Int] = [:]
+    private var reservedBytesByPath: [String: Int] = [:]
+    private var inFlightTasksByPath: [String: [(task: WKURLSchemeTask, key: ObjectIdentifier, token: UUID, url: URL)]] = [:]
     private var resourceGeneration = 0
     private var _baseDirectory: URL?
 
@@ -20,6 +22,11 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
 
     /// Test hook for deterministic async cancellation and I/O boundary testing.
     var readResourceOverride: ((AuthorizedLocalResource, Int, @escaping () -> Bool) throws -> Data)?
+
+    /// Test hook: drains the background resource queue barrier deterministically.
+    func waitForResourceQueueForTesting() {
+        resourceQueue.sync {}
+    }
 
     var baseDirectory: URL? {
         get {
@@ -52,7 +59,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     func invalidateResources() {
         stateLock.lock()
         resourceGeneration += 1
-        loadedBytes.removeAll()
+        committedBytesByPath.removeAll()
+        reservedBytesByPath.removeAll()
+        inFlightTasksByPath.removeAll()
         authorizedResourcesByPath.removeAll()
         prefixAliases.removeAll()
         _baseDirectory = nil
@@ -75,7 +84,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         stateLock.lock()
         resourceGeneration += 1
         let assigned = resourceGeneration
-        loadedBytes.removeAll()
+        committedBytesByPath.removeAll()
+        reservedBytesByPath.removeAll()
+        inFlightTasksByPath.removeAll()
         _baseDirectory = baseDirectory
         authorizedResourcesByPath = map
         self.prefixAliases = prefixAliases
@@ -164,10 +175,13 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                     trustedRootURL: parent,
                     relativeComponents: [leaf],
                     identity: statInfo.identity,
+                    rootIdentity: statInfo.rootIdentity,
                     size: statInfo.size,
                     mimeType: mime,
                     modifiedSec: statInfo.stat.st_mtimespec.tv_sec,
-                    modifiedNsec: statInfo.stat.st_mtimespec.tv_nsec
+                    modifiedNsec: statInfo.stat.st_mtimespec.tv_nsec,
+                    changedSec: statInfo.stat.st_ctimespec.tv_sec,
+                    changedNsec: statInfo.stat.st_ctimespec.tv_nsec
                 )
                 map[canonical.path] = resource
                 let rawParent = standardizedRaw.deletingLastPathComponent().path
@@ -177,11 +191,25 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             }
             stateLock.lock()
             resourceGeneration += 1
-            loadedBytes.removeAll()
+            committedBytesByPath.removeAll()
+            reservedBytesByPath.removeAll()
+            inFlightTasksByPath.removeAll()
             authorizedResourcesByPath = map
             prefixAliases = aliases
             stateLock.unlock()
         }
+    }
+
+    /// Computes aggregate distinct count and reserved+committed bytes under `stateLock`.
+    private func aggregateUsageLocked(excluding path: String? = nil) -> (distinctCount: Int, totalBytes: Int) {
+        var combined: [String: Int] = committedBytesByPath
+        for (p, rBytes) in reservedBytesByPath {
+            combined[p] = max(combined[p] ?? 0, rBytes)
+        }
+        if let path {
+            combined.removeValue(forKey: path)
+        }
+        return (combined.count, combined.values.reduce(0, +))
     }
 
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
@@ -213,8 +241,53 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
 
         let key = ObjectIdentifier(urlSchemeTask)
         let token = UUID()
+        let canonicalPath = resource.canonicalPath
+        let perImageLimit = Int(min(readLimits.maxImageBytes, UInt64(Int.max)))
+        let totalLimit = Int(min(readLimits.maxTotalBytes, UInt64(Int.max)))
+
         stateLock.lock()
-        activeTasks[key] = (token: token, generation: generation)
+        guard self.resourceGeneration == generation else {
+            stateLock.unlock()
+            urlSchemeTask.didFailWithError(CocoaError(.userCancelled))
+            return
+        }
+
+        // Deduplicate concurrent reads of the exact same authorized file within the same generation
+        // so repeated requests share one reserved buffer rather than amplifying retained memory.
+        if var existingWaiters = inFlightTasksByPath[canonicalPath] {
+            activeTasks[key] = (token: token, generation: generation, canonicalPath: canonicalPath)
+            existingWaiters.append((task: urlSchemeTask, key: key, token: token, url: url))
+            inFlightTasksByPath[canonicalPath] = existingWaiters
+            stateLock.unlock()
+            return
+        }
+
+        // Reserve count and bytes BEFORE dispatching to resourceQueue so queued/in-flight reads
+        // cannot outrun main-queue delivery and exceed the aggregate memory budget.
+        let usageWithoutPath = aggregateUsageLocked(excluding: canonicalPath)
+        if usageWithoutPath.distinctCount >= readLimits.maxImageCount {
+            stateLock.unlock()
+            LocalResourceDiagnostics.log(CocoaError(.fileReadTooLarge), operation: "scheme-budget-count")
+            onReadFailure?()
+            onReadFailureWithGeneration?(generation)
+            urlSchemeTask.didFailWithError(CocoaError(.fileReadTooLarge))
+            return
+        }
+        let estimatedBytes = Int(min(resource.size, UInt64(Int.max)))
+        if estimatedBytes > perImageLimit || usageWithoutPath.totalBytes > totalLimit || estimatedBytes > (totalLimit - usageWithoutPath.totalBytes) {
+            stateLock.unlock()
+            LocalResourceDiagnostics.log(CocoaError(.fileReadTooLarge), operation: "scheme-budget-bytes")
+            onReadFailure?()
+            onReadFailureWithGeneration?(generation)
+            urlSchemeTask.didFailWithError(CocoaError(.fileReadTooLarge))
+            return
+        }
+
+        let maxReadBytes = min(perImageLimit, totalLimit - usageWithoutPath.totalBytes)
+        let reserved = max(estimatedBytes, committedBytesByPath[canonicalPath] ?? 0)
+        reservedBytesByPath[canonicalPath] = reserved
+        activeTasks[key] = (token: token, generation: generation, canonicalPath: canonicalPath)
+        inFlightTasksByPath[canonicalPath] = [(task: urlSchemeTask, key: key, token: token, url: url)]
         stateLock.unlock()
 
         let readOverride = self.readResourceOverride
@@ -227,154 +300,174 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                 self.stateLock.lock()
                 defer { self.stateLock.unlock() }
                 guard self.resourceGeneration == generation,
-                      let active = self.activeTasks[key],
-                      active.token == token else {
+                      let waiters = self.inFlightTasksByPath[canonicalPath],
+                      !waiters.isEmpty else {
                     return true
                 }
                 return false
             }
 
-            // Skip opening or reading if task was already stopped or document generation changed.
             if isCancelled() {
                 DispatchQueue.main.async {
-                    self.finishIfSuperseded(task: urlSchemeTask, key: key, token: token, generation: generation)
+                    self.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation)
                 }
                 return
             }
 
-            // Compute remaining aggregate budget before reading so an oversized or growing file cannot overrun it.
-            let maxReadBytes: Int
-            do {
-                self.stateLock.lock()
-                let currentGen = self.resourceGeneration
-                let alreadyCount = self.loadedBytes.count
-                let alreadyBytes = self.loadedBytes.values.reduce(0, +)
-                let alreadyHasKey = self.loadedBytes[resource.canonicalPath] != nil
-                let currentLimits = self.activeLimits
-                self.stateLock.unlock()
+            // Recompute tight remaining read ceiling accounting for all active reservations and committed entries.
+            self.stateLock.lock()
+            let stillCurrent = self.resourceGeneration == generation
+            let currentUsage = self.aggregateUsageLocked(excluding: canonicalPath)
+            let currentLimits = self.activeLimits
+            self.stateLock.unlock()
 
-                guard currentGen == generation else {
-                    DispatchQueue.main.async {
-                        self.finishIfSuperseded(task: urlSchemeTask, key: key, token: token, generation: generation)
+            guard stillCurrent else {
+                DispatchQueue.main.async {
+                    self.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation)
+                }
+                return
+            }
+
+            let curTotalLimit = Int(min(currentLimits.maxTotalBytes, UInt64(Int.max)))
+            let curPerImageLimit = Int(min(currentLimits.maxImageBytes, UInt64(Int.max)))
+            let effectiveMaxBytes: Int
+            if currentUsage.distinctCount >= currentLimits.maxImageCount || currentUsage.totalBytes > curTotalLimit {
+                effectiveMaxBytes = -1
+            } else {
+                effectiveMaxBytes = min(maxReadBytes, min(curPerImageLimit, curTotalLimit - currentUsage.totalBytes))
+            }
+
+            let result: Result<Data, Error>
+            if effectiveMaxBytes < 0 {
+                result = .failure(CocoaError(.fileReadTooLarge))
+            } else {
+                result = Result<Data, Error> {
+                    if let readOverride {
+                        return try readOverride(resource, effectiveMaxBytes, isCancelled)
                     }
-                    return
+                    return try resource.readBounded(maxBytes: effectiveMaxBytes, shouldCancel: isCancelled)
                 }
-                if !alreadyHasKey && alreadyCount >= currentLimits.maxImageCount {
-                    throw CocoaError(.fileReadTooLarge)
-                }
-                let existingSize = self.existingLoadedSize(for: resource.canonicalPath, generation: generation)
-                let adjustedUsed = max(0, alreadyBytes - existingSize)
-                let totalLimit = Int(min(currentLimits.maxTotalBytes, UInt64(Int.max)))
-                guard adjustedUsed <= totalLimit else {
-                    throw CocoaError(.fileReadTooLarge)
-                }
-                let remainingTotal = totalLimit - adjustedUsed
-                let perImageLimit = Int(min(readLimits.maxImageBytes, UInt64(Int.max)))
-                maxReadBytes = min(perImageLimit, remainingTotal)
-            } catch {
-                DispatchQueue.main.async {
-                    self.completeTask(urlSchemeTask, key: key, token: token, generation: generation, url: url, resource: resource, result: .failure(error))
-                }
-                return
             }
 
-            let result = Result<Data, Error> {
-                if let readOverride {
-                    return try readOverride(resource, maxReadBytes, isCancelled)
-                }
-                return try resource.readBounded(maxBytes: maxReadBytes, shouldCancel: isCancelled)
-            }
-
-            // Re-check cancellation before hopping to main thread.
+            // Immediately drop data buffer if all waiters were cancelled before hopping to main queue.
             if isCancelled() {
                 DispatchQueue.main.async {
-                    self.finishIfSuperseded(task: urlSchemeTask, key: key, token: token, generation: generation)
+                    self.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation)
                 }
                 return
+            }
+
+            // Reserve actual read byte size before enqueueing onto main so subsequent worker tasks
+            // see the exact retained buffer footprint while main queue drains.
+            if case .success(let data) = result {
+                self.stateLock.lock()
+                if self.resourceGeneration == generation, self.inFlightTasksByPath[canonicalPath] != nil {
+                    self.reservedBytesByPath[canonicalPath] = max(self.reservedBytesByPath[canonicalPath] ?? 0, data.count)
+                }
+                self.stateLock.unlock()
             }
 
             DispatchQueue.main.async {
-                self.completeTask(urlSchemeTask, key: key, token: token, generation: generation, url: url, resource: resource, result: result)
+                self.completeInFlight(canonicalPath: canonicalPath, generation: generation, resource: resource, result: result)
             }
         }
     }
 
-    private func existingLoadedSize(for path: String, generation: Int) -> Int {
+    private func releaseInFlightIfCancelled(canonicalPath: String, generation: Int) {
         stateLock.lock()
-        defer { stateLock.unlock() }
-        guard resourceGeneration == generation else { return 0 }
-        return loadedBytes[path] ?? 0
-    }
-
-    private func finishIfSuperseded(task: WKURLSchemeTask, key: ObjectIdentifier, token: UUID, generation: Int) {
-        stateLock.lock()
-        guard let active = activeTasks[key], active.token == token else {
+        guard resourceGeneration == generation else {
             stateLock.unlock()
             return
         }
-        activeTasks.removeValue(forKey: key)
-        let currentGen = resourceGeneration
+        let waiters = inFlightTasksByPath.removeValue(forKey: canonicalPath) ?? []
+        reservedBytesByPath.removeValue(forKey: canonicalPath)
+        var stillActiveWaiters: [WKURLSchemeTask] = []
+        for entry in waiters {
+            if let active = activeTasks[entry.key], active.token == entry.token {
+                activeTasks.removeValue(forKey: entry.key)
+                stillActiveWaiters.append(entry.task)
+            }
+        }
         stateLock.unlock()
-        if currentGen != generation {
+        for task in stillActiveWaiters {
             task.didFailWithError(CocoaError(.userCancelled))
         }
     }
 
-    private func completeTask(
-        _ urlSchemeTask: WKURLSchemeTask,
-        key: ObjectIdentifier,
-        token: UUID,
+    private func completeInFlight(
+        canonicalPath: String,
         generation: Int,
-        url: URL,
         resource: AuthorizedLocalResource,
         result: Result<Data, Error>
     ) {
         stateLock.lock()
-        guard let active = activeTasks[key], active.token == token else {
-            stateLock.unlock()
-            return
-        }
-        activeTasks.removeValue(forKey: key)
         let currentGeneration = resourceGeneration
-        var budget = loadedBytes
+        let waiters = (currentGeneration == generation) ? (inFlightTasksByPath.removeValue(forKey: canonicalPath) ?? []) : []
+        if currentGeneration == generation {
+            reservedBytesByPath.removeValue(forKey: canonicalPath)
+        }
+        var liveWaiters: [(task: WKURLSchemeTask, url: URL)] = []
+        for entry in waiters {
+            if let active = activeTasks[entry.key], active.token == entry.token {
+                activeTasks.removeValue(forKey: entry.key)
+                liveWaiters.append((entry.task, entry.url))
+            }
+        }
         let currentLimits = activeLimits
+        let usageWithoutPath = aggregateUsageLocked(excluding: canonicalPath)
         stateLock.unlock()
 
+        guard !liveWaiters.isEmpty else { return }
         guard currentGeneration == generation else {
-            urlSchemeTask.didFailWithError(CocoaError(.userCancelled))
+            for waiter in liveWaiters {
+                waiter.task.didFailWithError(CocoaError(.userCancelled))
+            }
             return
         }
 
         do {
             let data = try result.get()
-            budget[resource.canonicalPath] = data.count
-            guard budget.count <= currentLimits.maxImageCount,
-                  UInt64(budget.values.reduce(0, +)) <= currentLimits.maxTotalBytes else {
+            guard usageWithoutPath.distinctCount < currentLimits.maxImageCount,
+                  UInt64(usageWithoutPath.totalBytes) + UInt64(data.count) <= currentLimits.maxTotalBytes else {
                 throw CocoaError(.fileReadTooLarge)
             }
             stateLock.lock()
             if resourceGeneration == generation {
-                loadedBytes = budget
+                committedBytesByPath[canonicalPath] = data.count
             }
             stateLock.unlock()
-            urlSchemeTask.didReceive(buildResponse(for: url, data: data))
-            urlSchemeTask.didReceive(data)
-            urlSchemeTask.didFinish()
-        } catch {
-            if (error as NSError).domain == NSCocoaErrorDomain && (error as NSError).code == CocoaError.userCancelled.rawValue {
-                urlSchemeTask.didFailWithError(error)
-                return
+            for waiter in liveWaiters {
+                waiter.task.didReceive(buildResponse(for: waiter.url, data: data))
+                waiter.task.didReceive(data)
+                waiter.task.didFinish()
             }
-            LocalResourceDiagnostics.log(error, operation: "scheme-read")
-            onReadFailure?()
-            onReadFailureWithGeneration?(generation)
-            urlSchemeTask.didFailWithError(error)
+        } catch {
+            let isCancel = (error as NSError).domain == NSCocoaErrorDomain && (error as NSError).code == CocoaError.userCancelled.rawValue
+            if !isCancel {
+                LocalResourceDiagnostics.log(error, operation: "scheme-read")
+                onReadFailure?()
+                onReadFailureWithGeneration?(generation)
+            }
+            for waiter in liveWaiters {
+                waiter.task.didFailWithError(error)
+            }
         }
     }
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        let key = ObjectIdentifier(urlSchemeTask)
         stateLock.lock()
-        activeTasks.removeValue(forKey: ObjectIdentifier(urlSchemeTask))
+        if let stopped = activeTasks.removeValue(forKey: key), stopped.generation == resourceGeneration {
+            if var waiters = inFlightTasksByPath[stopped.canonicalPath] {
+                waiters.removeAll { $0.key == key && $0.token == stopped.token }
+                if waiters.isEmpty {
+                    inFlightTasksByPath.removeValue(forKey: stopped.canonicalPath)
+                    reservedBytesByPath.removeValue(forKey: stopped.canonicalPath)
+                } else {
+                    inFlightTasksByPath[stopped.canonicalPath] = waiters
+                }
+            }
+        }
         stateLock.unlock()
     }
 

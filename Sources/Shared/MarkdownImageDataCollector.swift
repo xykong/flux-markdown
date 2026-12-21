@@ -27,10 +27,39 @@ struct AuthorizedLocalResource: Equatable, Hashable, Sendable {
     let trustedRootURL: URL
     let relativeComponents: [String]
     let identity: FileIdentity
+    let rootIdentity: FileIdentity?
     let size: UInt64
     let mimeType: String
     let modifiedSec: Int
     let modifiedNsec: Int
+    let changedSec: Int
+    let changedNsec: Int
+
+    init(
+        canonicalURL: URL,
+        trustedRootURL: URL,
+        relativeComponents: [String],
+        identity: FileIdentity,
+        rootIdentity: FileIdentity? = nil,
+        size: UInt64,
+        mimeType: String,
+        modifiedSec: Int,
+        modifiedNsec: Int,
+        changedSec: Int = 0,
+        changedNsec: Int = 0
+    ) {
+        self.canonicalURL = canonicalURL
+        self.trustedRootURL = trustedRootURL
+        self.relativeComponents = relativeComponents
+        self.identity = identity
+        self.rootIdentity = rootIdentity
+        self.size = size
+        self.mimeType = mimeType
+        self.modifiedSec = modifiedSec
+        self.modifiedNsec = modifiedNsec
+        self.changedSec = changedSec
+        self.changedNsec = changedNsec
+    }
 
     var canonicalPath: String { canonicalURL.path }
 
@@ -44,14 +73,23 @@ struct AuthorizedLocalResource: Equatable, Hashable, Sendable {
             relativeComponents: relativeComponents,
             maxBytes: maxBytes,
             expectedIdentity: identity,
+            expectedRootIdentity: rootIdentity,
             shouldCancel: shouldCancel
         )
         if verifyRevision {
-            let actualSize = result.stat.st_size >= 0 ? UInt64(result.stat.st_size) : UInt64.max
-            guard actualSize == size,
+            let preSize = result.stat.st_size >= 0 ? UInt64(result.stat.st_size) : UInt64.max
+            let postSize = result.postStat.st_size >= 0 ? UInt64(result.postStat.st_size) : UInt64.max
+            guard preSize == size,
+                  postSize == size,
                   UInt64(result.data.count) == size,
+                  FileIdentity(result.postStat) == identity,
                   result.stat.st_mtimespec.tv_sec == modifiedSec,
-                  result.stat.st_mtimespec.tv_nsec == modifiedNsec else {
+                  result.stat.st_mtimespec.tv_nsec == modifiedNsec,
+                  result.postStat.st_mtimespec.tv_sec == modifiedSec,
+                  result.postStat.st_mtimespec.tv_nsec == modifiedNsec,
+                  result.postStat.st_ctimespec.tv_sec == result.stat.st_ctimespec.tv_sec,
+                  result.postStat.st_ctimespec.tv_nsec == result.stat.st_ctimespec.tv_nsec,
+                  (changedSec == 0 && changedNsec == 0) || (result.stat.st_ctimespec.tv_sec == changedSec && result.stat.st_ctimespec.tv_nsec == changedNsec) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
         }
@@ -407,7 +445,8 @@ enum MarkdownImageDataCollector {
 
                 let dataURL = "data:\(resource.mimeType);base64,\(data.base64EncodedString())"
                 let candidateID = "a\(collectedImageCount)"
-                let assetSerializedCost = UInt64(candidateID.utf8.count + dataURL.utf8.count + 6)
+                // Exact JSON-escaped UTF-8 byte cost including quotes, escaped slashes/quotes/controls, colon, comma.
+                let assetSerializedCost = Self.jsonEscapedUTF8ByteCount(candidateID) + Self.jsonEscapedUTF8ByteCount(dataURL) + 2
                 guard serializedIPCBytes <= limits.maxSerializedIPCBytes,
                       assetSerializedCost <= limits.maxSerializedIPCBytes - serializedIPCBytes else {
                     LocalResourceDiagnostics.log(CocoaError(.fileReadTooLarge), operation: "inline-ipc-budget")
@@ -435,7 +474,7 @@ enum MarkdownImageDataCollector {
                     variants.append("./\(key)")
                 }
                 for variant in variants where aliases[variant] == nil {
-                    let aliasCost = UInt64(variant.utf8.count + assetID.utf8.count + 6)
+                    let aliasCost = Self.jsonEscapedUTF8ByteCount(variant) + Self.jsonEscapedUTF8ByteCount(assetID) + 2
                     if serializedIPCBytes <= limits.maxSerializedIPCBytes,
                        aliasCost <= limits.maxSerializedIPCBytes - serializedIPCBytes {
                         aliases[variant] = assetID
@@ -445,7 +484,54 @@ enum MarkdownImageDataCollector {
             }
         }
 
+        // Verify actual serialized JSON size fits inside `limits.maxSerializedIPCBytes` (accounting for
+        // outer wrapper keys and Foundation JSONSerialization escaping), trimming trailing entries if ever over.
+        let wrapperOverhead: UInt64 = 48
+        if serializedIPCBytes + wrapperOverhead > limits.maxSerializedIPCBytes || !assets.isEmpty {
+            let probe: [String: Any] = ["imageAssets": assets, "imageAliases": aliases]
+            if let encoded = try? JSONSerialization.data(withJSONObject: probe),
+               UInt64(encoded.count) > limits.maxSerializedIPCBytes {
+                // Trim aliases first (longest first) and then assets if needed so IPC strictly obeys budget.
+                let sortedAliases = aliases.keys.sorted { $0.utf8.count > $1.utf8.count }
+                for k in sortedAliases {
+                    aliases.removeValue(forKey: k)
+                    if let d = try? JSONSerialization.data(withJSONObject: ["imageAssets": assets, "imageAliases": aliases]),
+                       UInt64(d.count) <= limits.maxSerializedIPCBytes {
+                        break
+                    }
+                }
+                if let d = try? JSONSerialization.data(withJSONObject: ["imageAssets": assets, "imageAliases": aliases]),
+                   UInt64(d.count) > limits.maxSerializedIPCBytes {
+                    let sortedAssets = assets.keys.sorted { (assets[$0]?.utf8.count ?? 0) > (assets[$1]?.utf8.count ?? 0) }
+                    for assetKey in sortedAssets {
+                        assets.removeValue(forKey: assetKey)
+                        aliases = aliases.filter { $0.value != assetKey }
+                        if let d2 = try? JSONSerialization.data(withJSONObject: ["imageAssets": assets, "imageAliases": aliases]),
+                           UInt64(d2.count) <= limits.maxSerializedIPCBytes {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
         return InlineImagePayload(assets: assets, aliases: aliases)
+    }
+
+    /// Upper-bound exact UTF-8 byte count produced by Foundation's `JSONSerialization` for a JSON string literal.
+    private static func jsonEscapedUTF8ByteCount(_ string: String) -> UInt64 {
+        var bytes: UInt64 = 2 // enclosing quotes
+        for b in string.utf8 {
+            switch b {
+            case 0x22, 0x5C, 0x2F, 0x08, 0x0C, 0x0A, 0x0D, 0x09:
+                bytes += 2 // escaped as \" \\ \/ \b \f \n \r \t
+            case 0x00..<0x20:
+                bytes += 6 // escaped as \u00XX
+            default:
+                bytes += 1
+            }
+        }
+        return bytes
     }
 
     /// Replaces fenced code blocks, indented code blocks, inline code spans, and HTML comments
@@ -991,7 +1077,7 @@ enum MarkdownImageDataCollector {
             !isASCIIWS(u) && u != eq && u != gt && u != slash && u != dQuote && u != sQuote && u != lt
         }
         func matchTagName(at pos: Int) -> (kind: Int, next: Int)? {
-            // 1 = img, 2 = source
+            // 1 = img, 2 = source, 3 = image (SVG <image href / xlink:href>)
             if pos + 3 <= len
                 && lowerASCII(units[pos]) == 0x69
                 && lowerASCII(units[pos + 1]) == 0x6D
@@ -999,6 +1085,17 @@ enum MarkdownImageDataCollector {
                 let next = pos + 3
                 if next < len && (isASCIIWS(units[next]) || units[next] == slash || units[next] == gt) {
                     return (1, next)
+                }
+            }
+            if pos + 5 <= len
+                && lowerASCII(units[pos]) == 0x69
+                && lowerASCII(units[pos + 1]) == 0x6D
+                && lowerASCII(units[pos + 2]) == 0x61
+                && lowerASCII(units[pos + 3]) == 0x67
+                && lowerASCII(units[pos + 4]) == 0x65 {
+                let next = pos + 5
+                if next < len && (isASCIIWS(units[next]) || units[next] == slash || units[next] == gt) {
+                    return (3, next)
                 }
             }
             if pos + 6 <= len
@@ -1016,6 +1113,26 @@ enum MarkdownImageDataCollector {
             return nil
         }
 
+        // Monotonic next-`>` cursor guarantees O(N) total work even on adversarial inputs
+        // with thousands of unterminated `<img ` / `<source ` / `<image ` openers.
+        var cachedGT = -1
+        func findNextGT(from start: Int) -> Int {
+            if cachedGT >= start { return cachedGT }
+            var k = max(start, cachedGT + 1)
+            while k < len {
+                ops += 1
+                if (ops & 0x3FFF) == 0, shouldCancel?() == true { return len }
+                if units[k] == gt {
+                    cachedGT = k
+                    return k
+                }
+                k += 1
+            }
+            cachedGT = len
+            return len
+        }
+
+        let maxTagSpan = maxCandidateUnits * 4
         var i = 0
         while i < len {
             if (ops & 0x3FFF) == 0, shouldCancel?() == true { break }
@@ -1027,39 +1144,62 @@ enum MarkdownImageDataCollector {
                 continue
             }
 
+            let nearestGT = findNextGT(from: afterName)
+            if nearestGT >= len {
+                // No closing `>` remains anywhere in the document.
+                break
+            }
+            if nearestGT - tagLocation >= maxTagSpan {
+                // Cannot close within tag budget; skip in O(1) without rescanning.
+                i = afterName
+                continue
+            }
+
             var p = afterName
-            let tagLimit = min(len, tagLocation + maxCandidateUnits * 4)
+            let tagLimit = min(len, tagLocation + maxTagSpan)
             var foundSrc: String? = nil
             var foundSrcset: String? = nil
+            var foundHref: String? = nil
             var closed = false
+            var restartedAtLT: Int? = nil
 
             while p < tagLimit {
+                if (ops & 0x3FFF) == 0, shouldCancel?() == true { break }
                 ops += 1
-                while p < tagLimit && (isASCIIWS(units[p]) || units[p] == slash) { p += 1 }
+                while p < tagLimit && (isASCIIWS(units[p]) || units[p] == slash) { p += 1; ops += 1 }
                 guard p < tagLimit else { break }
                 if units[p] == gt {
                     closed = true
                     p += 1
                     break
                 }
+                if units[p] == lt {
+                    // Encountered a new unquoted tag start: abort this malformed tag and restart monotonically at `p`.
+                    restartedAtLT = p
+                    break
+                }
 
                 // Read attribute name.
                 let nameStart = p
-                while p < tagLimit && isAttrNameChar(units[p]) { p += 1 }
+                while p < tagLimit && isAttrNameChar(units[p]) { p += 1; ops += 1 }
                 let nameEnd = p
                 if nameEnd == nameStart {
                     p += 1
                     continue
                 }
 
-                while p < tagLimit && isASCIIWS(units[p]) { p += 1 }
+                while p < tagLimit && isASCIIWS(units[p]) { p += 1; ops += 1 }
                 guard p < tagLimit && units[p] == eq else {
                     // Boolean attribute without value.
                     continue
                 }
                 p += 1 // skip '='
-                while p < tagLimit && isASCIIWS(units[p]) { p += 1 }
+                while p < tagLimit && isASCIIWS(units[p]) { p += 1; ops += 1 }
                 guard p < tagLimit else { break }
+                if units[p] == lt {
+                    restartedAtLT = p
+                    break
+                }
 
                 let valStart: Int
                 let valEnd: Int
@@ -1067,12 +1207,20 @@ enum MarkdownImageDataCollector {
                     let quote = units[p]
                     p += 1
                     valStart = p
-                    while p < tagLimit && units[p] != quote { p += 1; ops += 1 }
+                    while p < tagLimit && units[p] != quote {
+                        if (ops & 0x3FFF) == 0, shouldCancel?() == true { break }
+                        p += 1
+                        ops += 1
+                    }
                     valEnd = p
                     if p < tagLimit && units[p] == quote { p += 1 }
                 } else {
                     valStart = p
-                    while p < tagLimit && !isASCIIWS(units[p]) && units[p] != gt { p += 1; ops += 1 }
+                    while p < tagLimit && !isASCIIWS(units[p]) && units[p] != gt && units[p] != lt {
+                        if (ops & 0x3FFF) == 0, shouldCancel?() == true { break }
+                        p += 1
+                        ops += 1
+                    }
                     valEnd = p
                 }
 
@@ -1093,13 +1241,32 @@ enum MarkdownImageDataCollector {
                         && lowerASCII(units[nameStart + 3]) == 0x73
                         && lowerASCII(units[nameStart + 4]) == 0x65
                         && lowerASCII(units[nameStart + 5]) == 0x74 {
-                        if foundSrcset == nil {
+                        if (tagKind == 1 || tagKind == 2) && foundSrcset == nil {
                             foundSrcset = String(utf16CodeUnits: Array(units[valStart..<valEnd]), count: valLen)
+                        }
+                    } else if tagKind == 3 && foundHref == nil {
+                        let isHref = nameLen == 4
+                            && lowerASCII(units[nameStart]) == 0x68
+                            && lowerASCII(units[nameStart + 1]) == 0x72
+                            && lowerASCII(units[nameStart + 2]) == 0x65
+                            && lowerASCII(units[nameStart + 3]) == 0x66
+                        let isXlinkHref = nameLen == 10
+                            && lowerASCII(units[nameStart]) == 0x78
+                            && lowerASCII(units[nameStart + 1]) == 0x6C
+                            && lowerASCII(units[nameStart + 2]) == 0x69
+                            && lowerASCII(units[nameStart + 3]) == 0x6E
+                            && lowerASCII(units[nameStart + 4]) == 0x6B
+                            && units[nameStart + 5] == 0x3A
+                            && lowerASCII(units[nameStart + 6]) == 0x68
+                            && lowerASCII(units[nameStart + 7]) == 0x72
+                            && lowerASCII(units[nameStart + 8]) == 0x65
+                            && lowerASCII(units[nameStart + 9]) == 0x66
+                        if isHref || isXlinkHref {
+                            foundHref = String(utf16CodeUnits: Array(units[valStart..<valEnd]), count: valLen)
                         }
                     }
                 }
-                // Extend tagLimit slightly only if still within safe bounded tag size.
-                if tagLimit < len && p >= tagLimit { break }
+                if p >= tagLimit { break }
             }
 
             if closed {
@@ -1115,9 +1282,18 @@ enum MarkdownImageDataCollector {
                         matches.append((tagLocation, candidate))
                     }
                 }
+                if let rawHref = foundHref {
+                    let decoded = decodeHTMLEntities(rawHref).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !decoded.isEmpty {
+                        matches.append((tagLocation, decoded))
+                    }
+                }
                 i = p
+            } else if let restart = restartedAtLT {
+                i = restart
             } else {
-                i = afterName
+                // Advance monotonically past the scanned invalid span so characters are never revisited.
+                i = max(afterName, p)
             }
         }
     }
@@ -1464,8 +1640,8 @@ enum MarkdownImageDataCollector {
                 continue
             }
 
-            // Descriptor-safe stat with O_NOFOLLOW on every relative component.
-            let statInfo: (identity: FileIdentity, size: UInt64, stat: stat)
+            // Descriptor-safe stat with O_NOFOLLOW from `/` through trusted root and every relative component.
+            let statInfo: (identity: FileIdentity, size: UInt64, stat: stat, rootIdentity: FileIdentity)
             do {
                 statInfo = try BoundedFileReader.statSecureNoFollow(
                     relativeTo: trustedRoot,
@@ -1490,10 +1666,13 @@ enum MarkdownImageDataCollector {
                 trustedRootURL: trustedRoot,
                 relativeComponents: relComponents,
                 identity: statInfo.identity,
+                rootIdentity: statInfo.rootIdentity,
                 size: bytes,
                 mimeType: mime,
                 modifiedSec: statInfo.stat.st_mtimespec.tv_sec,
-                modifiedNsec: statInfo.stat.st_mtimespec.tv_nsec
+                modifiedNsec: statInfo.stat.st_mtimespec.tv_nsec,
+                changedSec: statInfo.stat.st_ctimespec.tv_sec,
+                changedNsec: statInfo.stat.st_ctimespec.tv_nsec
             )
             authorizedByCanonicalURL[canonicalURL] = resource
             totalBytes += bytes

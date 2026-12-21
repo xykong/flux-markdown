@@ -76,23 +76,65 @@ struct UsageTelemetryState: Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decode(Bool.self, forKey: .enabled)
         disclosed = try c.decode(Bool.self, forKey: .disclosed)
-        installationID = try c.decode(String.self, forKey: .installationID)
-        buckets = try c.decode([UsageSnapshot].self, forKey: .buckets)
-        activityEnd = try c.decode([String: Date].self, forKey: .activityEnd)
-        nextAttempt = try c.decode(Date.self, forKey: .nextAttempt)
+        let rawID = try c.decode(String.self, forKey: .installationID)
+        guard !rawID.isEmpty, rawID.utf8.count <= 128 else {
+            throw DecodingError.dataCorruptedError(forKey: .installationID, in: c, debugDescription: "Invalid installationID")
+        }
+        installationID = rawID
+        let rawBuckets = try c.decode([UsageSnapshot].self, forKey: .buckets)
+        guard rawBuckets.count <= 2000 else {
+            throw DecodingError.dataCorruptedError(forKey: .buckets, in: c, debugDescription: "Too many buckets")
+        }
+        for bucket in rawBuckets {
+            guard Self.dayStartTimestamp(bucket.day) != nil,
+                  bucket.sequence >= 0,
+                  bucket.acknowledged >= 0,
+                  bucket.acknowledged <= bucket.sequence,
+                  bucket.active_seconds >= 0,
+                  bucket.documents_viewed >= 0 else {
+                throw DecodingError.dataCorruptedError(forKey: .buckets, in: c, debugDescription: "Invalid bucket counters")
+            }
+        }
+        buckets = rawBuckets
+        let rawActivity = try c.decode([String: Date].self, forKey: .activityEnd)
+        for (_, ts) in rawActivity {
+            guard ts.timeIntervalSince1970.isFinite else {
+                throw DecodingError.dataCorruptedError(forKey: .activityEnd, in: c, debugDescription: "Non-finite activityEnd")
+            }
+        }
+        activityEnd = rawActivity
+        let rawNext = try c.decode(Date.self, forKey: .nextAttempt)
+        guard rawNext.timeIntervalSince1970.isFinite else {
+            throw DecodingError.dataCorruptedError(forKey: .nextAttempt, in: c, debugDescription: "Non-finite nextAttempt")
+        }
+        nextAttempt = rawNext
         lifecycle = try c.decodeIfPresent(UsageLifecycle.self, forKey: .lifecycle)
         identityOrigin = try c.decodeIfPresent(String.self, forKey: .identityOrigin) ?? "upgraded_state"
         lifecycleAcknowledged = try c.decodeIfPresent(Bool.self, forKey: .lifecycleAcknowledged) ?? false
         lifecycleRejection = try c.decodeIfPresent(String.self, forKey: .lifecycleRejection)
-        v4RetryAfter = try c.decodeIfPresent(Date.self, forKey: .v4RetryAfter) ?? .distantPast
+        let rawRetry = try c.decodeIfPresent(Date.self, forKey: .v4RetryAfter) ?? .distantPast
+        guard rawRetry.timeIntervalSince1970.isFinite else {
+            throw DecodingError.dataCorruptedError(forKey: .v4RetryAfter, in: c, debugDescription: "Non-finite v4RetryAfter")
+        }
+        v4RetryAfter = rawRetry
     }
     var hasPendingLifecycle: Bool { lifecycle != nil && !lifecycleAcknowledged }
+    static let retentionWindowSeconds: Int64 = 90 * 86400
+
+    /// Strict 90-day local retention predicate: a UTC day bucket is eligible only while its
+    /// UTC day start is within `now - 90 days` (never admitting an extra partial UTC day).
+    static func isDayWithinRetention(_ day: String, at now: Date) -> Bool {
+        guard let start = dayStartTimestamp(day) else { return false }
+        let cutoff = Int64(now.timeIntervalSince1970.rounded(.down)) - retentionWindowSeconds
+        return start >= cutoff
+    }
+
     func hasPendingUpload(at now: Date) -> Bool {
-        let cutoff = Self.day(now.addingTimeInterval(-90 * 86400))
-        let activeBuckets = buckets.filter { $0.day >= cutoff }
+        let activeBuckets = buckets.filter { Self.isDayWithinRetention($0.day, at: now) }
         if activeBuckets.contains(where: { $0.sequence > $0.acknowledged }) { return true }
+        let cutoff = Int64(now.timeIntervalSince1970.rounded(.down)) - Self.retentionWindowSeconds
         let lifecycleActive = lifecycle.map {
-            !lifecycleAcknowledged && $0.first_effective_at >= Int64(now.timeIntervalSince1970) - 90 * 86400
+            !lifecycleAcknowledged && $0.first_effective_at >= cutoff
         } ?? false
         return lifecycleActive && now >= v4RetryAfter && !activeBuckets.isEmpty
     }
@@ -109,12 +151,15 @@ struct UsageTelemetryState: Codable {
         guard let date = f.date(from: day), f.string(from: date) == day else { return nil }
         return Int64(date.timeIntervalSince1970)
     }
-    /// Removes buckets and lifecycle event metadata older than the 90-day local retention window.
-    /// Preserves `lifecycleAcknowledged = true` so scrubbing expired lifecycle data never creates a second first-use event.
+    /// Removes buckets, per-source activity timestamps, and lifecycle event metadata older than the
+    /// strict 90-day local retention window. Preserves `lifecycleAcknowledged = true` so scrubbing
+    /// expired lifecycle data never creates a second first-use event.
     mutating func pruneExpired(at now: Date) {
-        let cutoff = Self.day(now.addingTimeInterval(-90 * 86400))
-        buckets.removeAll { $0.day < cutoff }
-        if let existing = lifecycle, existing.first_effective_at < Int64(now.timeIntervalSince1970) - 90 * 86400 {
+        let cutoff = Int64(now.timeIntervalSince1970.rounded(.down)) - Self.retentionWindowSeconds
+        buckets.removeAll { !Self.isDayWithinRetention($0.day, at: now) }
+        let cutoffDate = Date(timeIntervalSince1970: TimeInterval(cutoff))
+        activityEnd = activityEnd.filter { $0.value >= cutoffDate }
+        if let existing = lifecycle, existing.first_effective_at < cutoff {
             lifecycle = nil
             lifecycleAcknowledged = true
             lifecycleRejection = "expired_local"
@@ -124,18 +169,26 @@ struct UsageTelemetryState: Codable {
         guard value != enabled else { return }
         self = UsageTelemetryState(); enabled = value; identityOrigin = "opt_in_reset"
     }
+    private static func saturatingAdd(_ a: Int, _ b: Int) -> Int {
+        guard b > 0 else { return a }
+        let (sum, overflow) = a.addingReportingOverflow(b)
+        return overflow ? Int.max : sum
+    }
     mutating func record(source: String, version: String, os: String, at date: Date, seconds: Int, views: Int) {
         guard enabled, seconds > 0 || views > 0 else { return }
         pruneExpired(at: date)
         let day = Self.day(date)
         if let index = buckets.firstIndex(where: { $0.day == day && $0.source == source && $0.app_version == version && $0.os_version == os }) {
-            buckets[index].active_seconds += seconds; buckets[index].documents_viewed += views
-            buckets[index].sequence += 1
+            buckets[index].active_seconds = Self.saturatingAdd(buckets[index].active_seconds, seconds)
+            buckets[index].documents_viewed = Self.saturatingAdd(buckets[index].documents_viewed, views)
+            if buckets[index].sequence < Int.max {
+                buckets[index].sequence += 1
+            }
         } else {
             guard buckets.count < 720 else { return }
             buckets.append(UsageSnapshot(bucket_id: UUID().uuidString.lowercased(), day: day,
                 app_version: version, os_version: os, source: source, sequence: 1,
-                active_seconds: seconds, documents_viewed: views))
+                active_seconds: max(0, seconds), documents_viewed: max(0, views)))
         }
         if lifecycle == nil && !lifecycleAcknowledged && ["fresh_state", "opt_in_reset"].contains(identityOrigin) {
             lifecycle = UsageLifecycle(event_id: UUID().uuidString.lowercased(), first_effective_at: Int64(date.timeIntervalSince1970.rounded(.down)), first_effective_source: source, identity_origin: identityOrigin)

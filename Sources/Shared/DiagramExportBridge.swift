@@ -7,18 +7,35 @@ final class DiagramExportBridge {
     private var lastRequest: UInt64 = 0
     private var latestCopyRequest: UInt64 = 0
     private var scope = ""
+    private var activeNotices: [WeakNoticeBox] = []
+
+    private final class WeakNoticeBox {
+        weak var notice: IncidentNotice?
+        init(_ notice: IncidentNotice) { self.notice = notice }
+    }
 
     init(service: DiagramExportService = DiagramExportService(), pasteboard: NSPasteboard = .general) {
         self.service = service
         self.pasteboard = pasteboard
     }
 
-    /// Cancels all in-flight rasterizations and invalidates any pending copy/save completions.
+    /// Cancels all in-flight rasterizations, removes tracked notices, and invalidates pending completions.
     func cancelAll() {
         scope = ""
         lastRequest = 0
         latestCopyRequest = 0
+        for box in activeNotices {
+            box.notice?.removeFromSuperview()
+        }
+        activeNotices.removeAll()
         service.cancelAll()
+    }
+
+    private func trackNotice(_ notice: IncidentNotice?) {
+        activeNotices.removeAll { $0.notice == nil }
+        if let notice {
+            activeNotices.append(WeakNoticeBox(notice))
+        }
     }
 
     static func failureRecoveryTitle(for error: Error, action: String) -> String {
@@ -40,11 +57,15 @@ final class DiagramExportBridge {
             scope = generation
             lastRequest = 0
             latestCopyRequest = 0
+            for box in activeNotices {
+                box.notice?.removeFromSuperview()
+            }
+            activeNotices.removeAll()
         }
-        guard let sequence = UInt64(request.id), sequence > lastRequest else { return }
-        lastRequest = sequence
+        guard let initialSequence = UInt64(request.id), initialSequence > lastRequest else { return }
+        lastRequest = initialSequence
         if request.action == "copy" {
-            latestCopyRequest = sequence
+            latestCopyRequest = initialSequence
         }
         weak var notice: IncidentNotice?
         let reply: (String) -> Void = { [weak webView] status in
@@ -59,35 +80,39 @@ final class DiagramExportBridge {
         if quickLook && request.action != "copy" {
             guard let fileURL else { reply("failed"); return }
             func openApp() {
-                SearchLaunchClient.openForReading(fileURL) { [weak webView] success in
-                    guard isCurrent(), self.scope == generation else { return }
+                guard isCurrent(), self.scope == generation else { reply("cancelled"); return }
+                SearchLaunchClient.openForReading(fileURL) { [weak self, weak webView] success in
+                    guard let self, isCurrent(), self.scope == generation else { return }
                     if success {
                         reply("openApp")
                     } else if let view = webView {
                         reply("failed")
                         IncidentNotice.attach(to: view, incident: ErrorFeedback.capture(.link, scope: UUID(uuidString: generation)), recoveryTitle: "Open in FluxMarkdown", recovery: openApp)
+                        let attached = view.subviews.compactMap { $0 as? IncidentNotice }.last
+                        notice = attached
+                        self.trackNotice(attached)
                     }
                 }
             }
             openApp()
             return
         }
-        func chooseDestination() {
+        func chooseDestination(attemptSequence: UInt64) {
             guard isCurrent(), self.scope == generation else { reply("cancelled"); return }
             let panel = NSSavePanel()
             panel.nameFieldStringValue = "Diagram." + request.action
             panel.allowedFileTypes = [request.action]
             if let window = webView.window {
                 panel.beginSheetModal(for: window) { result in
-                    if result == .OK { run(panel.url) } else { reply("cancelled") }
+                    if result == .OK { run(panel.url, attemptSequence: attemptSequence) } else { reply("cancelled") }
                 }
             } else if panel.runModal() == .OK {
-                run(panel.url)
+                run(panel.url, attemptSequence: attemptSequence)
             } else {
                 reply("cancelled")
             }
         }
-        func run(_ destination: URL?) {
+        func run(_ destination: URL?, attemptSequence: UInt64) {
             guard isCurrent(), self.scope == generation else { reply("cancelled"); return }
             let initialPasteboardChangeCount = request.action == "copy" ? self.pasteboard.changeCount : nil
             service.prepareData(request) { [weak self, weak webView] result in
@@ -98,7 +123,7 @@ final class DiagramExportBridge {
                     guard stillCurrent else { reply("cancelled"); return }
                     if request.action == "copy" {
                         // Do not let an older diagram copy overwrite a newer diagram copy or external clipboard change.
-                        guard self.latestCopyRequest == sequence else { reply("cancelled"); return }
+                        guard self.latestCopyRequest == attemptSequence else { reply("cancelled"); return }
                         do {
                             let wrote = try DiagramExportService.writeToPasteboard(
                                 data,
@@ -112,7 +137,7 @@ final class DiagramExportBridge {
                                 reply("cancelled")
                             }
                         } catch {
-                            presentFailure(error, in: webView)
+                            presentFailure(error, in: webView, attemptSequence: attemptSequence)
                         }
                     } else if let destination {
                         do {
@@ -120,7 +145,7 @@ final class DiagramExportBridge {
                             notice?.removeFromSuperview()
                             reply("saved")
                         } catch {
-                            presentFailure(error, in: webView)
+                            presentFailure(error, in: webView, attemptSequence: attemptSequence)
                         }
                     } else {
                         reply("cancelled")
@@ -131,22 +156,44 @@ final class DiagramExportBridge {
                         return
                     }
                     guard stillCurrent else { reply("failed"); return }
-                    presentFailure(error, in: webView)
+                    // Drop superseded copy failures so an older diagram never shows a dead retry after a newer copy won.
+                    if request.action == "copy" && self.latestCopyRequest != attemptSequence {
+                        reply("cancelled")
+                        return
+                    }
+                    presentFailure(error, in: webView, attemptSequence: attemptSequence)
                 }
             }
         }
-        func presentFailure(_ error: Error, in view: WKWebView?) {
+        func presentFailure(_ error: Error, in view: WKWebView?, attemptSequence: UInt64) {
+            if request.action == "copy" && self.latestCopyRequest != attemptSequence {
+                reply("cancelled")
+                return
+            }
             reply("failed")
             guard let view, isCurrent(), self.scope == generation else { return }
             let incident = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation))
             let nsError = error as NSError
             let invalid = nsError.domain == "DiagramExport" && nsError.code == 1
             let title = Self.failureRecoveryTitle(for: error, action: request.action)
-            IncidentNotice.attach(to: view, incident: incident, recoveryTitle: title, recovery: {
-                if invalid { reload() } else if request.action == "copy" { run(nil) } else { chooseDestination() }
+            IncidentNotice.attach(to: view, incident: incident, recoveryTitle: title, recovery: { [weak self] in
+                guard let self, isCurrent(), self.scope == generation else { return }
+                if invalid {
+                    reload()
+                } else if request.action == "copy" {
+                    // Allocate a fresh copy sequence for deliberate retry so it is not rejected as stale.
+                    let retrySeq = max(self.lastRequest, self.latestCopyRequest) + 1
+                    self.lastRequest = retrySeq
+                    self.latestCopyRequest = retrySeq
+                    run(nil, attemptSequence: retrySeq)
+                } else {
+                    chooseDestination(attemptSequence: attemptSequence)
+                }
             })
-            notice = view.subviews.compactMap { $0 as? IncidentNotice }.last
+            let attached = view.subviews.compactMap { $0 as? IncidentNotice }.last
+            notice = attached
+            self.trackNotice(attached)
         }
-        if request.action == "copy" { run(nil) } else { chooseDestination() }
+        if request.action == "copy" { run(nil, attemptSequence: initialSequence) } else { chooseDestination(attemptSequence: initialSequence) }
     }
 }

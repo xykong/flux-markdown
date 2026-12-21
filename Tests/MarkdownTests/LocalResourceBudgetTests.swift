@@ -44,10 +44,11 @@ final class LocalResourceBudgetTests: XCTestCase {
         handler.webView(webView, start: task)
         wait(for: [enteredRead], timeout: 2)
 
-        // Cancel deterministically while read is in flight, then unblock reader, wait for background exit, and drain main queue.
+        // Cancel deterministically while read is in flight, then unblock reader, wait for background queue barrier, and drain main queue.
         handler.webView(webView, stop: task)
         releaseRead.signal()
         wait(for: [readCompleted], timeout: 2)
+        handler.waitForResourceQueueForTesting()
 
         let drained = expectation(description: "main queue drained")
         DispatchQueue.main.async { drained.fulfill() }
@@ -55,6 +56,67 @@ final class LocalResourceBudgetTests: XCTestCase {
 
         XCTAssertTrue(sawCancelled, "Background read must observe cancellation immediately")
         XCTAssertEqual(task.callbacks, 0, "Stopped WKURLSchemeTask must receive zero callbacks")
+    }
+
+    func testInFlightReservationsEnforceAggregateBudgetAndDeduplicateConcurrentReads() throws {
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let img1 = directory.appendingPathComponent("a.png")
+        let img2 = directory.appendingPathComponent("b.png")
+        let payload = Data(repeating: 0x5A, count: 600)
+        try payload.write(to: img1)
+        try payload.write(to: img2)
+
+        let doc = directory.appendingPathComponent("doc.md")
+        let analysis = MarkdownImageDataCollector.analyze(
+            from: doc,
+            content: "![a](a.png)\n![b](b.png)",
+            limits: .init(maxImageCount: 4, maxImageBytes: 1000, maxTotalBytes: 2000),
+            includeInlinePayload: false
+        )
+        let handler = LocalSchemeHandler()
+        // Total budget 1000 bytes: img1 (600) fits, duplicate read of img1 shares ONE read, img2 (600) exceeds reserved+committed 1000!
+        handler.limits = .init(maxImageCount: 4, maxImageBytes: 1000, maxTotalBytes: 1000)
+        handler.setAuthorizedResources(analysis.authorizedResources, baseDirectory: analysis.canonicalBaseDirectory)
+
+        var readCalls = 0
+        let entered = expectation(description: "first read entered")
+        let release = DispatchSemaphore(value: 0)
+        handler.readResourceOverride = { resource, maxBytes, isCancelled in
+            readCalls += 1
+            if readCalls == 1 {
+                entered.fulfill()
+                release.wait()
+            }
+            return try resource.readBounded(maxBytes: maxBytes, shouldCancel: isCancelled)
+        }
+
+        let webView = WKWebView()
+        let t1 = ImageTask(URL(string: "local-md://\(img1.path)")!)
+        let t1Dup = ImageTask(URL(string: "local-md://\(img1.path)")!)
+        let t2 = ImageTask(URL(string: "local-md://\(img2.path)")!)
+        let d1 = expectation(description: "t1 done")
+        let d1Dup = expectation(description: "t1Dup done")
+        let d2 = expectation(description: "t2 rejected")
+        t1.finished = { d1.fulfill() }
+        t1Dup.finished = { d1Dup.fulfill() }
+        t2.finished = { d2.fulfill() }
+
+        handler.webView(webView, start: t1)
+        wait(for: [entered], timeout: 2)
+        // While t1 is in flight, duplicate read shares the reservation and t2 is rejected BEFORE allocating.
+        handler.webView(webView, start: t1Dup)
+        handler.webView(webView, start: t2)
+        wait(for: [d2], timeout: 2)
+        XCTAssertNotNil(t2.error, "Second image exceeding reserved aggregate budget must be rejected before reading")
+
+        release.signal()
+        wait(for: [d1, d1Dup], timeout: 2)
+        XCTAssertEqual(readCalls, 1, "Concurrent duplicate requests for the same path must deduplicate into one read")
+        XCTAssertEqual(t1.receivedData, payload)
+        XCTAssertEqual(t1Dup.receivedData, payload)
     }
 
     func testOversizedSchemeReadFails() throws {

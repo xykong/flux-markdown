@@ -43,15 +43,21 @@ final class PromotionClaimClient {
     static let promotionPage = URL(string: "https://t.xykong.cc/promo")!
     private let configuration: URLSessionConfiguration
     private let installation: () -> String?
+    private let authorizeResume: ((String, () -> Void) -> Bool)?
     private let clientVersion: String
     private var operation: ClaimExchange?
     private var operationID: UUID?
+    /// Test hook invoked just before acquiring the locked opt-out gate and resuming the task.
+    var beforeResumeHook: (() -> Void)?
+
     init(configuration: URLSessionConfiguration = .ephemeral,
-         installation: @escaping () -> String?, clientVersion: String) {
+         installation: @escaping () -> String?,
+         authorizeResume: ((String, () -> Void) -> Bool)? = nil,
+         clientVersion: String) {
         let config = configuration.copy() as! URLSessionConfiguration
         config.timeoutIntervalForRequest = 10; config.timeoutIntervalForResource = 15
         config.httpCookieStorage = nil; config.urlCache = nil; config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        self.configuration = config; self.installation = installation; self.clientVersion = clientVersion
+        self.configuration = config; self.installation = installation; self.authorizeResume = authorizeResume; self.clientVersion = clientVersion
     }
     func redeem(_ request: PromotionClaimRequest, installationID: String,
                 completion: @escaping (Result<PromotionClaimAcknowledgement, PromotionClaimError>) -> Void) {
@@ -69,7 +75,8 @@ final class PromotionClaimClient {
         wire.setValue("application/json", forHTTPHeaderField: "Accept")
         let id = UUID(); operationID = id
         let exchange = ClaimExchange(configuration: configuration, wire: wire, claim: request, installationID: installationID,
-                                     currentInstallation: installation) { [weak self] result in
+                                     currentInstallation: installation, authorizeResume: authorizeResume,
+                                     beforeResumeHook: beforeResumeHook) { [weak self] result in
             if self?.operationID == id { self?.operation = nil; self?.operationID = nil }
             completion(result)
         }
@@ -89,6 +96,8 @@ private final class ClaimExchange: NSObject, URLSessionDataDelegate, @unchecked 
     private let claim: PromotionClaimRequest
     private let installationID: String
     private let currentInstallation: () -> String?
+    private let authorizeResume: ((String, () -> Void) -> Bool)?
+    private let beforeResumeHook: (() -> Void)?
     private let completion: (Result<PromotionClaimAcknowledgement, PromotionClaimError>) -> Void
     private let lock = NSLock()
     private var finished = false
@@ -98,16 +107,35 @@ private final class ClaimExchange: NSObject, URLSessionDataDelegate, @unchecked 
     private var status = 0
     init(configuration: URLSessionConfiguration, wire: URLRequest, claim: PromotionClaimRequest,
          installationID: String, currentInstallation: @escaping () -> String?,
+         authorizeResume: ((String, () -> Void) -> Bool)?,
+         beforeResumeHook: (() -> Void)?,
          completion: @escaping (Result<PromotionClaimAcknowledgement, PromotionClaimError>) -> Void) {
         self.configuration=configuration;self.wire=wire;self.claim=claim;self.installationID=installationID
-        self.currentInstallation=currentInstallation;self.completion=completion
+        self.currentInstallation=currentInstallation;self.authorizeResume=authorizeResume;self.beforeResumeHook=beforeResumeHook
+        self.completion=completion
     }
     func start() {
         let queue=OperationQueue();queue.maxConcurrentOperationCount=1;queue.name="FluxMarkdown.promotion.response"
         let session=URLSession(configuration:configuration,delegate:self,delegateQueue:queue)
         let task=session.dataTask(with:wire)
         lock.lock();self.session=session;self.task=task;lock.unlock()
-        task.resume()
+        beforeResumeHook?()
+        if let authorizeResume {
+            let authorized = authorizeResume(installationID) {
+                task.resume()
+            }
+            if !authorized {
+                task.cancel()
+                finish(.failure(.identityChanged))
+            }
+        } else {
+            guard currentInstallation() == installationID else {
+                task.cancel()
+                finish(.failure(.identityChanged))
+                return
+            }
+            task.resume()
+        }
     }
     func cancel() { finish(.failure(.cancelled)) }
     private func finish(_ result: Result<PromotionClaimAcknowledgement, PromotionClaimError>) {

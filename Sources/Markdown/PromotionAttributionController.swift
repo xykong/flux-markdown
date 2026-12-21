@@ -6,16 +6,32 @@ final class PromotionAttributionController {
     private var generation = UUID()
     private weak var confirmation: NSAlert?
     private var observer: NSObjectProtocol?
-    private lazy var client = PromotionClaimClient(installation: Self.currentInstallation,
-        clientVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0")
+    private var distributedObserver: NSObjectProtocol?
+    private lazy var client = PromotionClaimClient(
+        installation: Self.currentInstallation,
+        authorizeResume: { installationID, resume in
+            UsageTelemetry.shared.authorizeAndResume(installationID: installationID, resume: resume)
+        },
+        clientVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
+    )
     private init() {
-        observer = NotificationCenter.default.addObserver(forName: UsageTelemetry.settingsChanged, object: nil, queue: .main) { [weak self] _ in
+        let handleSettingsChange: (Notification) -> Void = { [weak self] _ in
             guard let self, !UsageTelemetry.shared.enabled else { return }
             self.generation = UUID(); self.client.cancel()
             if let alert = self.confirmation, NSApp.modalWindow === alert.window { NSApp.abortModal() }
         }
+        observer = NotificationCenter.default.addObserver(forName: UsageTelemetry.settingsChanged, object: nil, queue: .main, using: handleSettingsChange)
+        distributedObserver = DistributedNotificationCenter.default().addObserver(
+            forName: UsageTelemetry.distributedSettingsChanged,
+            object: nil,
+            queue: .main,
+            using: handleSettingsChange
+        )
     }
-    deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+    deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        if let distributedObserver { DistributedNotificationCenter.default().removeObserver(distributedObserver) }
+    }
     private static func currentInstallation() -> String? {
         UsageTelemetry.shared.transaction { state -> String? in state.enabled ? state.installationID : nil } ?? nil
     }

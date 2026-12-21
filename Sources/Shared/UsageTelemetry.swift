@@ -2,12 +2,70 @@ import Foundation
 import Darwin
 import os.log
 
-private final class TelemetryRedirectBlocker: NSObject, URLSessionTaskDelegate {
+/// Streaming URLSession delegate that blocks redirects and enforces a hard response byte cap
+/// BEFORE buffering into memory (checking both advertised `expectedContentLength` and received bytes).
+private final class BoundedTelemetrySessionDelegate: NSObject, URLSessionDataDelegate {
+    private let maxResponseBytes: Int
+    private let lock = NSLock()
+    private var states: [Int: (data: Data, response: HTTPURLResponse?, exceeded: Bool, completion: (Data?, HTTPURLResponse?, Error?) -> Void)] = [:]
+
+    init(maxResponseBytes: Int = 64 * 1024) {
+        self.maxResponseBytes = maxResponseBytes
+    }
+
+    func register(task: URLSessionDataTask, completion: @escaping (Data?, HTTPURLResponse?, Error?) -> Void) {
+        lock.lock()
+        states[task.taskIdentifier] = (Data(), nil, false, completion)
+        lock.unlock()
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        let http = response as? HTTPURLResponse
+        let tooLarge = response.expectedContentLength > Int64(maxResponseBytes)
+        lock.lock()
+        if var entry = states[dataTask.taskIdentifier] {
+            entry.response = http
+            if tooLarge { entry.exceeded = true }
+            states[dataTask.taskIdentifier] = entry
+        }
+        lock.unlock()
+        completionHandler(tooLarge ? .cancel : .allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        guard var entry = states[dataTask.taskIdentifier] else { lock.unlock(); return }
+        if entry.exceeded || entry.data.count + data.count > maxResponseBytes {
+            entry.exceeded = true
+            entry.data.removeAll(keepingCapacity: false)
+            states[dataTask.taskIdentifier] = entry
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        entry.data.append(data)
+        states[dataTask.taskIdentifier] = entry
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let entry = states.removeValue(forKey: task.taskIdentifier)
+        lock.unlock()
+        guard let entry else { return }
+        if entry.exceeded {
+            entry.completion(nil, entry.response, CocoaError(.fileReadTooLarge))
+        } else {
+            entry.completion(entry.data, entry.response, error)
+        }
     }
 }
 
@@ -21,10 +79,11 @@ final class UsageTelemetry {
 
     static let shared = UsageTelemetry()
     static let settingsChanged = Notification.Name("FluxMarkdown.UsageStatisticsChanged")
+    static let distributedSettingsChanged = Notification.Name("com.xykong.Markdown.UsageStatisticsChanged")
     private let queue = DispatchQueue(label: "com.xykong.Markdown.telemetry", qos: .utility)
     private let directory: URL
     private let session: URLSession
-    private let redirectBlocker = TelemetryRedirectBlocker()
+    private let streamDelegate = BoundedTelemetrySessionDelegate(maxResponseBytes: 64 * 1024)
     private let taskLock = NSLock()
     private var task: URLSessionDataTask?
     private var nextBrokerWake = Date.distantPast
@@ -46,7 +105,7 @@ final class UsageTelemetry {
         let config = configuration ?? URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 10; config.timeoutIntervalForResource = 15
         config.httpCookieStorage = nil; config.urlCache = nil
-        session = URLSession(configuration: config, delegate: redirectBlocker, delegateQueue: nil)
+        session = URLSession(configuration: config, delegate: streamDelegate, delegateQueue: nil)
     }
 
     deinit {
@@ -117,14 +176,36 @@ final class UsageTelemetry {
         }
     }
 
-    /// Marks disclosure immediately in memory and persists asynchronously off the main thread.
-    func markDisclosed() {
+    /// Marks disclosure immediately in memory and persists asynchronously off the main thread,
+    /// bound to `installationID` so a stale task never suppresses disclosure for a reset identity.
+    func markDisclosed(for installationID: String? = nil) {
         cacheLock.lock()
-        cachedSnapshot?.disclosed = true
+        if let expected = installationID {
+            if cachedSnapshot?.enabled == true && cachedSnapshot?.installationID == expected {
+                cachedSnapshot?.disclosed = true
+            }
+        } else if cachedSnapshot?.enabled == true {
+            cachedSnapshot?.disclosed = true
+        }
         cacheLock.unlock()
         queue.async {
-            self.transaction { $0.disclosed = true }
+            self.transaction { state in
+                guard state.enabled else { return }
+                if let expected = installationID, state.installationID != expected { return }
+                state.disclosed = true
+            }
         }
+    }
+
+    /// Atomically verifies `enabled` and `installationID` under the shared cross-process `flock`
+    /// and invokes `resume` while holding the lock so a concurrent opt-out from another process
+    /// cannot race an outbound claim or telemetry request.
+    func authorizeAndResume(installationID: String, resume: () -> Void) -> Bool {
+        return transaction { state -> Bool in
+            guard state.enabled, state.installationID == installationID else { return false }
+            resume()
+            return true
+        } == true
     }
 
     @discardableResult
@@ -173,7 +254,15 @@ final class UsageTelemetry {
             taskLock.unlock()
             active?.cancel()
         }
-        if saved { NotificationCenter.default.post(name: Self.settingsChanged, object: nil) }
+        if saved {
+            NotificationCenter.default.post(name: Self.settingsChanged, object: nil)
+            DistributedNotificationCenter.default().postNotificationName(
+                Self.distributedSettingsChanged,
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+        }
         return saved
     }
     func record(source: String, seconds: Int, views: Int, installationID: String, now: Date = Date()) {
@@ -229,19 +318,19 @@ final class UsageTelemetry {
         var request = URLRequest(url: URL(string: "https://t.xykong.cc/v\(upload.schema_version)/snapshots")!)
         request.httpMethod = "POST"; request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        var createdTask: URLSessionDataTask?
-        createdTask = session.dataTask(with: request) { [weak self] data, response, error in
+        let createdTask = session.dataTask(with: request)
+        streamDelegate.register(task: createdTask) { [weak self] data, response, error in
             guard let self else { finishOnce(false); return }
             self.queue.async {
                 self.taskLock.lock()
                 if self.task === createdTask { self.task = nil }
                 self.taskLock.unlock()
                 if error == nil, upload.schema_version == 4,
-                   [404, 405, 501].contains((response as? HTTPURLResponse)?.statusCode ?? 0) {
+                   [404, 405, 501].contains(response?.statusCode ?? 0) {
                     self.transaction { $0.markV4Unsupported(upload, at: Date()) }
                     finishOnce(false); return
                 }
-                guard error == nil, (response as? HTTPURLResponse)?.statusCode == 200,
+                guard error == nil, response?.statusCode == 200,
                       let data, let ack = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let accepted = ack["accepted"] as? [String: Int],
                       upload.snapshots.allSatisfy({ accepted[$0.bucket_id] == $0.sequence }) else {
@@ -269,11 +358,11 @@ final class UsageTelemetry {
             }
             self.task = createdTask
             self.taskLock.unlock()
-            createdTask?.resume()
+            createdTask.resume()
             return true
         } == true
         if !authorized {
-            createdTask?.cancel()
+            createdTask.cancel()
             finishOnce(false)
         }
     }

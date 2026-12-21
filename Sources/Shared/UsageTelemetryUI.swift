@@ -68,7 +68,7 @@ final class UsageTelemetrySession {
         if generation != state.installationID { pendingSeconds = 0; counted = false; generation = state.installationID }
         guard state.enabled else { pendingSeconds = 0; return }
         if !state.disclosed {
-            telemetry.markDisclosed()
+            telemetry.markDisclosed(for: state.installationID)
             disclose(in: view)
         }
         if UsageTelemetryState.day(now) != UsageTelemetryState.day(pendingDate) { flush() }

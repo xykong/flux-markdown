@@ -112,10 +112,12 @@ public class UpdateRestorationManager {
                   self.isGenerationCurrent(snapshot.generation),
                   LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
 
-            Self.ioQueue.async {
+            Self.ioQueue.async { [weak self] in
+                guard let self else { return }
                 let exists = FileManager.default.fileExists(atPath: snapshot.path)
-                DispatchQueue.main.async {
-                    guard self.isGenerationCurrent(snapshot.generation),
+                DispatchQueue.main.async { [weak self] in
+                    guard let self,
+                          self.isGenerationCurrent(snapshot.generation),
                           LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
                     guard exists else {
                         self.clearLastOpenedFile(ifMatchingPath: snapshot.path)

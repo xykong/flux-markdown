@@ -4,18 +4,26 @@ import AppKit
 final class QuickLookToastPresenter {
     private weak var toastView: NSView?
     private var dismissWorkItem: DispatchWorkItem?
+    private var generation: UInt64 = 0
 
     func dismiss() {
+        generation &+= 1
         dismissWorkItem?.cancel()
         dismissWorkItem = nil
         toastView?.removeFromSuperview()
         toastView = nil
     }
 
-    func show(in containerView: NSView, message: String, hint: String?, iconName: String, duration: TimeInterval = 3) {
+    func show(in containerView: NSView, message: String, hint: String?, iconName: String, duration: TimeInterval = 3, isStillValid: (() -> Bool)? = nil) {
+        generation &+= 1
+        let capturedGen = generation
         DispatchQueue.main.async { [weak self, weak containerView] in
-            guard let self, let containerView else { return }
-            self.dismiss()
+            guard let self, let containerView, self.generation == capturedGen else { return }
+            if let isStillValid, !isStillValid() { return }
+            self.dismissWorkItem?.cancel()
+            self.dismissWorkItem = nil
+            self.toastView?.removeFromSuperview()
+            self.toastView = nil
 
             let toastContainer = NSView()
             toastContainer.wantsLayer = true

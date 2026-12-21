@@ -49,20 +49,33 @@ final class IncidentNotice: NSView {
     private let draft: IncidentDraft
     private let recovery: (() -> Void)?
     private let onDismiss: (() -> Void)?
+    private let dismissesOnRecovery: Bool
     private var buttonStack: NSStackView?
+    /// Test hook for verifying fallback copy failures without mutating system pasteboard behavior.
+    static var copyReportWriter: ((String) -> Bool)?
     override var wantsUpdateLayer: Bool { true }
     /// A CGColor is fixed when it is made; resolve it in this view's appearance, again whenever that changes.
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance { layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor }
     }
-    init(incident: ErrorIncident, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil, onDismiss: (() -> Void)? = nil) {
-        draft = IncidentDraft(incident); self.recovery = recovery; self.onDismiss = onDismiss
+    init(
+        draft: IncidentDraft,
+        guidance: String? = nil,
+        recoveryTitle: String? = nil,
+        recovery: (() -> Void)? = nil,
+        dismissesOnRecovery: Bool = true,
+        onDismiss: (() -> Void)? = nil
+    ) {
+        self.draft = draft
+        self.recovery = recovery
+        self.dismissesOnRecovery = dismissesOnRecovery
+        self.onDismiss = onDismiss
         super.init(frame: .zero)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
-        setAccessibilityLabel(ErrorFeedback.text(incident.kind.title))
+        setAccessibilityLabel(ErrorFeedback.text(draft.incident.kind.title))
         wantsLayer = true; layer?.cornerRadius = 8
-        let message = NSTextField(wrappingLabelWithString: ErrorFeedback.text(incident.kind.title) + ". " + ErrorFeedback.text(guidance ?? incident.guidance))
+        let message = NSTextField(wrappingLabelWithString: ErrorFeedback.text(draft.incident.kind.title) + ". " + ErrorFeedback.text(guidance ?? draft.incident.guidance))
         let buttons = NSStackView(); buttons.orientation = .horizontal; buttons.spacing = 8
         buttonStack = buttons
         if let recoveryTitle, recovery != nil { buttons.addArrangedSubview(NSButton(title: ErrorFeedback.text(recoveryTitle), target: self, action: #selector(recover))) }
@@ -93,13 +106,19 @@ final class IncidentNotice: NSView {
         message.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
         NSLayoutConstraint.activate([content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12), content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12), content.topAnchor.constraint(equalTo: topAnchor, constant: 10), content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10)])
     }
+    convenience init(incident: ErrorIncident, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil, onDismiss: (() -> Void)? = nil) {
+        self.init(draft: IncidentDraft(incident), guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery, dismissesOnRecovery: true, onDismiss: onDismiss)
+    }
     required init?(coder: NSCoder) { nil }
     override func layout() {
         let orientation: NSUserInterfaceLayoutOrientation = bounds.width < 660 ? .vertical : .horizontal
         if buttonStack?.orientation != orientation { buttonStack?.orientation = orientation; buttonStack?.alignment = orientation == .vertical ? .leading : .centerY }
         super.layout()
     }
-    @objc private func recover() { removeFromSuperview(); recovery?() }
+    @objc private func recover() {
+        if dismissesOnRecovery { removeFromSuperview() }
+        recovery?()
+    }
     @objc private func report() { ErrorFeedback.report(draft, failure: { [weak self] draft in self?.showFallback(draft) }) }
     @objc private func review() { ErrorFeedback.report(draft, review: true, failure: { [weak self] draft in self?.showFallback(draft) }) }
     @objc private func prepareMaterials() { ErrorFeedback.prepareMaterials(draft) }
@@ -110,11 +129,59 @@ final class IncidentNotice: NSView {
     }
     static func fallback(in view: NSView, draft: IncidentDraft) {
         let status = NSTextField(wrappingLabelWithString: ErrorFeedback.text("The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown."))
-        let notice = IncidentNotice(incident: draft.incident, recoveryTitle: "Copy Report", recovery: {
-            NSPasteboard.general.clearContents()
-            let copied = NSPasteboard.general.setString(draft.report, forType: .string)
-            status.stringValue = ErrorFeedback.text(copied ? "Report copied." : "Could not copy the report. Select the text or save it instead.")
-        })
+        var selectableBox: NSScrollView?
+        var saveButton: NSButton?
+        weak var mountedNotice: IncidentNotice?
+
+        let notice = IncidentNotice(draft: draft, recoveryTitle: "Copy Report", recovery: {
+            let reportText = draft.report
+            let copied: Bool
+            if let writer = copyReportWriter {
+                copied = writer(reportText)
+            } else {
+                NSPasteboard.general.clearContents()
+                copied = NSPasteboard.general.setString(reportText, forType: .string)
+            }
+            if copied {
+                status.stringValue = ErrorFeedback.text("Report copied.")
+            } else {
+                status.stringValue = ErrorFeedback.text("Could not copy the report. Select the text or save it instead.")
+                if let stack = mountedNotice?.subviews.first as? NSStackView, selectableBox == nil {
+                    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 110))
+                    scroll.hasVerticalScroller = true
+                    scroll.translatesAutoresizingMaskIntoConstraints = false
+                    let textView = NSTextView(frame: scroll.bounds)
+                    textView.isEditable = false
+                    textView.isSelectable = true
+                    textView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+                    textView.string = reportText
+                    scroll.documentView = textView
+                    scroll.heightAnchor.constraint(equalToConstant: 110).isActive = true
+                    stack.addArrangedSubview(scroll)
+                    scroll.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+                    selectableBox = scroll
+
+                    if saveButton == nil {
+                        let btn = ErrorActionButton(title: ErrorFeedback.text("Save Report…")) {
+                            let panel = NSSavePanel()
+                            panel.nameFieldStringValue = "FluxMarkdown-Report.txt"
+                            if panel.runModal() == .OK, let destination = panel.url {
+                                do {
+                                    try reportText.write(to: destination, atomically: true, encoding: .utf8)
+                                    status.stringValue = ErrorFeedback.text("Report saved.")
+                                } catch {
+                                    status.stringValue = ErrorFeedback.text("Could not save the report.")
+                                }
+                            }
+                        }
+                        mountedNotice?.buttonStack?.addArrangedSubview(btn)
+                        saveButton = btn
+                    }
+                }
+            }
+        }, dismissesOnRecovery: false)
+        mountedNotice = notice
+
         for old in view.subviews.compactMap({ $0 as? IncidentNotice }) { old.removeFromSuperview() }
         if let stack = notice.subviews.first as? NSStackView { stack.insertArrangedSubview(status, at: 0) }
         notice.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(notice)

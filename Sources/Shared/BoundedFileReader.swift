@@ -672,38 +672,100 @@ enum BoundedFileReader {
         }
     }
 
-    /// Walks intermediate directories relative to `rootURL` using `openat(..., O_DIRECTORY | O_NOFOLLOW)`
-    /// and returns the owned directory descriptor of the leaf's parent directory plus the leaf name.
-    private static func openParentDirectoryNoFollow(
-        relativeTo rootURL: URL,
-        relativeComponents: [String]
-    ) throws -> (dirFD: Int32, leafName: String) {
-        try validateRelativeComponents(relativeComponents)
-        var currentFD: Int32 = rootURL.withUnsafeFileSystemRepresentation { path -> Int32 in
-            guard let path else { errno = EINVAL; return -1 }
-            return Darwin.open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    /// Normalizes only macOS fixed root-level OS symlinks (`/var`, `/tmp`, `/etc` -> `/private/...`)
+    /// without resolving user-controlled symlinks along the path.
+    private static func normalizeFixedOSRootPrefix(_ path: String) -> String {
+        for prefix in ["/var", "/tmp", "/etc"] {
+            if path == prefix || path.hasPrefix(prefix + "/") {
+                return "/private" + path
+            }
         }
+        return path
+    }
+
+    /// Walks EVERY directory component from `/` down through `rootURL` using
+    /// `openat(..., O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` so neither `rootURL` nor any
+    /// ancestor can be swapped to a symlink after resolution.
+    static func openDirectoryNoFollow(
+        _ rootURL: URL,
+        expectedIdentity: FileIdentity? = nil
+    ) throws -> (dirFD: Int32, identity: FileIdentity) {
+        let stdPath = rootURL.standardizedFileURL.path
+        guard stdPath.hasPrefix("/") else { throw CocoaError(.fileReadNoPermission) }
+        // Do NOT re-run URL.standardizedFileURL after normalizeFixedOSRootPrefix:
+        // Foundation strips `/private` back off `/private/var`, `/private/tmp`, `/private/etc`.
+        let normalizedPath = normalizeFixedOSRootPrefix(stdPath)
+        let components = normalizedPath.split(separator: "/").map(String.init)
+        var currentFD: Int32 = Darwin.open("/", O_SEARCH | O_DIRECTORY | O_CLOEXEC)
         guard currentFD >= 0 else { throw mapPOSIXError(errno) }
 
-        for dirComponent in relativeComponents.dropLast() {
-            let nextFD: Int32 = dirComponent.withCString { cName in
-                Darwin.openat(currentFD, cName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        for component in components {
+            guard !component.isEmpty, component != ".", component != "..", !component.contains("\0") else {
+                Darwin.close(currentFD)
+                throw CocoaError(.fileReadNoPermission)
+            }
+            let nextFD: Int32 = component.withCString { cName in
+                Darwin.openat(currentFD, cName, O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             }
             let savedErrno = errno
             Darwin.close(currentFD)
             guard nextFD >= 0 else { throw mapPOSIXError(savedErrno) }
             currentFD = nextFD
         }
-        return (currentFD, relativeComponents.last!)
+
+        var st = stat()
+        guard Darwin.fstat(currentFD, &st) == 0 else {
+            let savedErrno = errno
+            Darwin.close(currentFD)
+            throw mapPOSIXError(savedErrno)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+            Darwin.close(currentFD)
+            throw CocoaError(.fileReadNoPermission)
+        }
+        let id = FileIdentity(st)
+        if let expectedIdentity, id != expectedIdentity {
+            Darwin.close(currentFD)
+            throw CocoaError(.fileReadNoPermission)
+        }
+        return (currentFD, id)
     }
 
-    /// Securely stats a regular file beneath `rootURL` without following any symlink component.
-    /// Does not require read permission on the leaf file itself (useful for allowlist/stat accounting).
+    /// Walks EVERY directory component from `/` through `rootURL` and intermediate descendants
+    /// using `openat(..., O_SEARCH | O_DIRECTORY | O_NOFOLLOW)` and returns the owned directory descriptor
+    /// of the leaf's parent directory plus the leaf name and verified root identity.
+    private static func openParentDirectoryNoFollow(
+        relativeTo rootURL: URL,
+        relativeComponents: [String],
+        expectedRootIdentity: FileIdentity? = nil
+    ) throws -> (dirFD: Int32, leafName: String, rootIdentity: FileIdentity) {
+        try validateRelativeComponents(relativeComponents)
+        var (currentFD, rootIdentity) = try openDirectoryNoFollow(rootURL, expectedIdentity: expectedRootIdentity)
+
+        for dirComponent in relativeComponents.dropLast() {
+            let nextFD: Int32 = dirComponent.withCString { cName in
+                Darwin.openat(currentFD, cName, O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            }
+            let savedErrno = errno
+            Darwin.close(currentFD)
+            guard nextFD >= 0 else { throw mapPOSIXError(savedErrno) }
+            currentFD = nextFD
+        }
+        return (currentFD, relativeComponents.last!, rootIdentity)
+    }
+
+    /// Securely stats a regular file beneath `rootURL` without following any symlink component
+    /// (including `rootURL` itself and every ancestor).
     static func statSecureNoFollow(
         relativeTo rootURL: URL,
-        relativeComponents: [String]
-    ) throws -> (identity: FileIdentity, size: UInt64, stat: stat) {
-        let (dirFD, leaf) = try openParentDirectoryNoFollow(relativeTo: rootURL, relativeComponents: relativeComponents)
+        relativeComponents: [String],
+        expectedRootIdentity: FileIdentity? = nil
+    ) throws -> (identity: FileIdentity, size: UInt64, stat: stat, rootIdentity: FileIdentity) {
+        let (dirFD, leaf, rootIdentity) = try openParentDirectoryNoFollow(
+            relativeTo: rootURL,
+            relativeComponents: relativeComponents,
+            expectedRootIdentity: expectedRootIdentity
+        )
         defer { Darwin.close(dirFD) }
         var st = stat()
         let rc: Int32 = leaf.withCString { cName in
@@ -716,16 +778,21 @@ enum BoundedFileReader {
                 : CocoaError(.fileReadUnsupportedScheme)
         }
         guard st.st_size >= 0 else { throw CocoaError(.fileReadUnknown) }
-        return (FileIdentity(st), UInt64(st.st_size), st)
+        return (FileIdentity(st), UInt64(st.st_size), st, rootIdentity)
     }
 
     /// Opens a regular file beneath `rootURL` without following any symlink component,
     /// returning an owned descriptor and its `fstat` metadata.
     static func openSecureNoFollow(
         relativeTo rootURL: URL,
-        relativeComponents: [String]
+        relativeComponents: [String],
+        expectedRootIdentity: FileIdentity? = nil
     ) throws -> (fd: Int32, stat: stat) {
-        let (dirFD, leaf) = try openParentDirectoryNoFollow(relativeTo: rootURL, relativeComponents: relativeComponents)
+        let (dirFD, leaf, _) = try openParentDirectoryNoFollow(
+            relativeTo: rootURL,
+            relativeComponents: relativeComponents,
+            expectedRootIdentity: expectedRootIdentity
+        )
         let leafFD: Int32 = leaf.withCString { cName in
             Darwin.openat(dirFD, cName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         }
@@ -800,15 +867,21 @@ enum BoundedFileReader {
         return data
     }
 
-    /// Descriptor-safe read beneath a trusted root directory with zero symlink traversal and optional identity pin.
+    /// Descriptor-safe read beneath a trusted root directory with zero symlink traversal,
+    /// optional root and leaf identity pinning, and post-read `fstat` to detect mid-read writes.
     static func readSecure(
         relativeTo rootURL: URL,
         relativeComponents: [String],
         maxBytes: Int,
         expectedIdentity: FileIdentity? = nil,
+        expectedRootIdentity: FileIdentity? = nil,
         shouldCancel: (() -> Bool)? = nil
-    ) throws -> (data: Data, identity: FileIdentity, stat: stat) {
-        let (fd, st) = try openSecureNoFollow(relativeTo: rootURL, relativeComponents: relativeComponents)
+    ) throws -> (data: Data, identity: FileIdentity, stat: stat, postStat: stat) {
+        let (fd, st) = try openSecureNoFollow(
+            relativeTo: rootURL,
+            relativeComponents: relativeComponents,
+            expectedRootIdentity: expectedRootIdentity
+        )
         defer { Darwin.close(fd) }
         let data = try read(
             fromFileDescriptor: fd,
@@ -817,7 +890,9 @@ enum BoundedFileReader {
             expectedIdentity: expectedIdentity,
             shouldCancel: shouldCancel
         )
-        return (data, FileIdentity(st), st)
+        var post = stat()
+        guard Darwin.fstat(fd, &post) == 0 else { throw mapPOSIXError(errno) }
+        return (data, FileIdentity(st), st, post)
     }
 
     struct FileRevisionSnapshot: Equatable, Hashable, Sendable {
@@ -1093,24 +1168,40 @@ enum PreviewFileReader {
         url.pathExtension.lowercased() == "mmd" ? "```mermaid\n\(content)\n```" : content
     }
 
-    static func revision(at url: URL) throws -> PreviewFileRevision {
+    static func isSymbolicLink(at url: URL) -> Bool {
+        var st = stat()
+        let rc = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return lstat(path, &st)
+        }
+        return rc == 0 && (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    static func revision(at url: URL, rejectSymlink: Bool = false) throws -> PreviewFileRevision {
         var status = stat()
         let result = url.withUnsafeFileSystemRepresentation { path in
             guard let path else { return Int32(-1) }
-            return stat(path, &status)
+            return rejectSymlink ? lstat(path, &status) : stat(path, &status)
         }
         guard result == 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
+        if rejectSymlink && (status.st_mode & S_IFMT) == S_IFLNK {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
         return try PreviewFileRevision(status)
     }
 
-    private static func openRegularFile(_ url: URL) throws -> (file: FileHandle, revision: PreviewFileRevision) {
+    private static func openRegularFile(_ url: URL, rejectSymlink: Bool = false) throws -> (file: FileHandle, revision: PreviewFileRevision) {
+        let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (rejectSymlink ? O_NOFOLLOW : 0)
         let fd: Int32 = url.withUnsafeFileSystemRepresentation { path -> Int32 in
             guard let path else { errno = EINVAL; return -1 }
-            return Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+            return Darwin.open(path, flags)
         }
         guard fd >= 0 else {
+            if rejectSymlink && errno == ELOOP {
+                throw CocoaError(.fileReadUnsupportedScheme)
+            }
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         var status = stat()
@@ -1132,10 +1223,18 @@ enum PreviewFileReader {
     /// Reads the raw decoded head of a document up to `limit` bytes.
     /// Does not inject synthetic wrappers (such as Mermaid fences for `.mmd`); callers
     /// apply preview-only formatting via `WebRendererHost.prepareRenderContent`.
-    static func read(_ url: URL, limit: Int = previewLimit) throws -> Snapshot {
-        let (file, revision) = try openRegularFile(url)
+    static func read(
+        _ url: URL,
+        limit: Int = previewLimit,
+        rejectSymlink: Bool = false,
+        shouldCancel: (() -> Bool)? = nil
+    ) throws -> Snapshot {
+        if shouldCancel?() == true { throw CocoaError(.userCancelled) }
+        let (file, revision) = try openRegularFile(url, rejectSymlink: rejectSymlink)
         defer { try? file.close() }
+        if shouldCancel?() == true { throw CocoaError(.userCancelled) }
         let data = try file.read(upToCount: limit + 1) ?? Data()
+        if shouldCancel?() == true { throw CocoaError(.userCancelled) }
         let truncated = data.count > limit
         let prefix = Data(data.prefix(limit))
         let decoded = try DocumentTextDecoder.decode(prefix, truncated: truncated)
@@ -1168,9 +1267,11 @@ enum PreviewFileReader {
         _ url: URL,
         window: Int,
         previous: Snapshot? = nil,
+        rejectSymlink: Bool = false,
         shouldCancel: (() -> Bool)? = nil
     ) throws -> Snapshot {
-        let (file, revision) = try openRegularFile(url)
+        if shouldCancel?() == true { throw CocoaError(.userCancelled) }
+        let (file, revision) = try openRegularFile(url, rejectSymlink: rejectSymlink)
         defer { try? file.close() }
         let size = revision.size
         let cut = size > UInt64(window) ? size - UInt64(window) : 0
@@ -1198,12 +1299,13 @@ enum PreviewFileReader {
         var lastBeforeCutWasBlank = false
 
         // Sound checkpoint reuse: only when the revision is completely unchanged,
-        // or the file is OS-enforced append-only and strictly grew.
+        // or BOTH the previous checkpoint AND current revision were OS-enforced append-only
+        // (preventing a middle-of-file edit followed by chflags uappend from reusing stale state).
         if cut > 0, let cp = previous?.tailCheckpoint,
            cp.device == revision.device, cp.inode == revision.inode,
            cp.scanner.offset > 0, cp.scanner.offset <= cut {
             let canReuseUnchanged = (cp.revision == revision)
-            let canReuseAppendOnly = revision.isAppendOnly && size > cp.revision.size
+            let canReuseAppendOnly = cp.revision.isAppendOnly && revision.isAppendOnly && size > cp.revision.size
             if canReuseUnchanged || canReuseAppendOnly {
                 scanner = cp.scanner
                 lastBeforeCutScanner = cp.scanner
