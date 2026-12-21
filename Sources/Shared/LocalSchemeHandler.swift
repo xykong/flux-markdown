@@ -5,12 +5,25 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     private let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "LocalSchemeHandler")
     private let allowedFilesLock = NSLock()
     private var allowedFilePaths = Set<String>()
+    private var activeLimits: MarkdownImageDataCollector.Limits = .default
     private let resourceQueue = DispatchQueue(label: "com.xykong.Markdown.images", qos: .userInitiated)
     private var activeTasks: [ObjectIdentifier: UUID] = [:]
     private var loadedBytes: [String: Int] = [:]
     private var resourceGeneration = 0
     var onReadFailure: (() -> Void)?
     var baseDirectory: URL?
+    var limits: MarkdownImageDataCollector.Limits {
+        get {
+            allowedFilesLock.lock()
+            defer { allowedFilesLock.unlock() }
+            return activeLimits
+        }
+        set {
+            allowedFilesLock.lock()
+            activeLimits = newValue
+            allowedFilesLock.unlock()
+        }
+    }
     var allowedFileURLs: Set<URL> {
         get {
             allowedFilesLock.lock()
@@ -21,7 +34,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             allowedFilesLock.lock()
             resourceGeneration += 1
             loadedBytes.removeAll()
-            allowedFilePaths = Set(newValue.map { $0.standardizedFileURL.path })
+            allowedFilePaths = Set(newValue.map { $0.resolvingSymlinksInPath().standardizedFileURL.path })
             allowedFilesLock.unlock()
         }
     }
@@ -50,16 +63,18 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         let token = UUID()
         allowedFilesLock.lock()
         let generation = resourceGeneration
+        let readLimits = activeLimits
         allowedFilesLock.unlock()
         activeTasks[key] = token
         resourceQueue.async {
-            let result = Result { try BoundedFileReader.read(fileUrl, maxBytes: Int(MarkdownImageDataCollector.Limits.default.maxImageBytes)) }
+            let result = Result { try BoundedFileReader.read(fileUrl, maxBytes: Int(readLimits.maxImageBytes)) }
             DispatchQueue.main.async {
                 guard self.activeTasks[key] == token else { return }
                 self.activeTasks.removeValue(forKey: key)
                 self.allowedFilesLock.lock()
                 let currentGeneration = self.resourceGeneration
                 var budget = self.loadedBytes
+                let currentLimits = self.activeLimits
                 self.allowedFilesLock.unlock()
                 guard currentGeneration == generation else {
                     urlSchemeTask.didFailWithError(CocoaError(.userCancelled))
@@ -67,10 +82,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                 }
                 do {
                     let data = try result.get()
-                    budget[fileUrl.standardizedFileURL.path] = data.count
-                    let limits = MarkdownImageDataCollector.Limits.default
-                    guard budget.count <= limits.maxImageCount,
-                          budget.values.reduce(0, +) <= Int(limits.maxTotalBytes) else {
+                    budget[fileUrl.resolvingSymlinksInPath().standardizedFileURL.path] = data.count
+                    guard budget.count <= currentLimits.maxImageCount,
+                          budget.values.reduce(0, +) <= Int(currentLimits.maxTotalBytes) else {
                         throw CocoaError(.fileReadTooLarge)
                     }
                     self.allowedFilesLock.lock()
@@ -95,22 +109,26 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     func resolveFilePath(from url: URL) -> String {
-        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        components?.query = nil
-
-        let cleanURL = components?.url ?? url
-
-        if let host = cleanURL.host, !host.isEmpty {
-            return "/" + host + cleanURL.path
+        if var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            components.query = nil
+            components.fragment = nil
+            if let host = components.host, !host.isEmpty {
+                return "/" + host + components.path
+            }
+            return components.path
         }
-        return cleanURL.path
+
+        if let host = url.host, !host.isEmpty {
+            return "/" + host + url.path
+        }
+        return url.path
     }
 
     func resolveContainedFileURL(from url: URL) -> URL? {
         guard baseDirectory != nil else { return nil }
 
         let fileURL = URL(fileURLWithPath: resolveFilePath(from: url))
-        guard ["png", "jpg", "jpeg", "gif", "svg", "webp"].contains(fileURL.pathExtension.lowercased()) else { return nil }
+        guard MarkdownImageDataCollector.mimeType(for: fileURL) != nil else { return nil }
         if isExplicitlyAllowed(fileURL) {
             return fileURL
         }
@@ -138,17 +156,8 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     }
     
     private func mimeType(for url: URL) -> String {
-        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        components?.query = nil
-        let cleanPath = components?.url?.pathExtension.lowercased() ?? url.pathExtension.lowercased()
-        switch cleanPath {
-        case "png": return "image/png"
-        case "jpg", "jpeg": return "image/jpeg"
-        case "gif": return "image/gif"
-        case "svg": return "image/svg+xml"
-        case "webp": return "image/webp"
-        default: return "application/octet-stream"
-        }
+        let fileURL = URL(fileURLWithPath: resolveFilePath(from: url))
+        return MarkdownImageDataCollector.mimeType(for: fileURL) ?? "application/octet-stream"
     }
 
     private func isExplicitlyAllowed(_ url: URL) -> Bool {

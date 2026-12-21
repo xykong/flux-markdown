@@ -85,6 +85,41 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
           return true;
         } finally {window.blockCopyResult=original;}
         """),
+        ("image pipeline special paths, query/fragment, picture srcset, and file URLs", """
+        const root = document.getElementById('markdown-preview');
+        const specialBase = absoluteImageBase + '/C# 100% notes';
+        await window.renderMarkdown('![inside](inside.png)', {context:'app', baseUrl:specialBase, renderVersion:11});
+        let imgs = [...root.querySelectorAll('img')];
+        let deadline = Date.now() + 5000;
+        while (imgs.some(i => !i.complete) && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
+        if (imgs.length !== 1 || imgs[0].naturalWidth !== 1) throw new Error('Folder with # and % failed: ' + imgs[0]?.src);
+
+        const md = [
+          '![hash](<screenshot #1.png>)',
+          '![query](pixel.png?raw=true)',
+          '![ghfrag](plugin/assets/plugin.svg#gh-dark-mode-only)',
+          '![See [Fig 1]](pixel.png)',
+          '![titled](pixel.png (My Title))',
+          '![fileurl](file://' + absoluteImageBase + '/issue81.png)',
+          '<img src="a&amp;b.png">',
+          '<picture><source media="(min-width: 1px)" srcset="dark.png"><img src="light.png"></picture>',
+          '![bmp](sample.bmp)',
+          '![proto](//cdn.example.com/a.png)'
+        ].join('\\n\\n');
+        await window.renderMarkdown(md, {context:'app', baseUrl:absoluteImageBase, canChooseImageFolder:true, renderVersion:12});
+        imgs = [...root.querySelectorAll('img')];
+        deadline = Date.now() + 5000;
+        while (imgs.slice(0, 9).some(i => !i.complete) && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
+        if (imgs.length !== 10) throw new Error('Expected 10 images, got ' + imgs.length);
+        for (let i = 0; i < 9; i++) {
+          if (imgs[i].naturalWidth <= 0) throw new Error('Image #' + i + ' failed to decode: ' + imgs[i].getAttribute('src'));
+        }
+        const sourceSrcset = root.querySelector('picture source')?.getAttribute('srcset') || '';
+        if (!sourceSrcset.startsWith('local-md://')) throw new Error('picture source srcset not rewritten: ' + sourceSrcset);
+        if (imgs[9].getAttribute('src') !== 'https://cdn.example.com/a.png') throw new Error('Protocol-relative URL not rewritten: ' + imgs[9].getAttribute('src'));
+        if (imgs[9].referrerPolicy !== 'no-referrer') throw new Error('Remote image missing no-referrer policy');
+        return true;
+        """),
         ("absolute app PNG and folder recovery", """
         window.setFeedbackGeneration('absolute-images');
         const base = absoluteImageBase;
@@ -1315,6 +1350,32 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         let invalidImage = imageDirectory.appendingPathComponent("invalid.png")
         try! Data("invalid image bytes".utf8).write(to: invalidImage)
         images.allowedFileURLs.insert(invalidImage)
+        // Special-path, query/fragment, HTML entity, <picture>, and BMP image fixtures.
+        let specialDir = imageDirectory.appendingPathComponent("C# 100% notes", isDirectory: true)
+        try! FileManager.default.createDirectory(at: specialDir, withIntermediateDirectories: true)
+        let specialPNG = specialDir.appendingPathComponent("inside.png")
+        try! Data(contentsOf: imageURL).write(to: specialPNG)
+        let specialNames = ["screenshot #1.png", "a&b.png", "dark.png", "light.png"]
+        for name in specialNames {
+            try! Data(contentsOf: imageURL).write(to: imageDirectory.appendingPathComponent(name))
+        }
+        let sampleBMP = Data([
+            0x42,0x4D,0x3A,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x36,0x00,0x00,0x00,0x28,0x00,
+            0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x00,0x18,0x00,0x00,0x00,
+            0x00,0x00,0x04,0x00,0x00,0x00,0x13,0x0B,0x00,0x00,0x13,0x0B,0x00,0x00,0x00,0x00,
+            0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xFF,0x00
+        ])
+        let bmpURL = imageDirectory.appendingPathComponent("sample.bmp")
+        try! sampleBMP.write(to: bmpURL)
+        let specialMD = """
+        ![hash](<screenshot #1.png>)
+        <img src="a&amp;b.png">
+        <picture><source srcset="dark.png"><img src="light.png"></picture>
+        ![bmp](sample.bmp)
+        """
+        images.allowedFileURLs.formUnion(MarkdownImageDataCollector.referencedLocalImageURLs(from: markdownURL, content: specialMD))
+        images.allowedFileURLs.formUnion(MarkdownImageDataCollector.referencedLocalImageURLs(
+            from: specialDir.appendingPathComponent("doc.md"), content: "![inside](inside.png)"))
         config.setURLSchemeHandler(images, forURLScheme: "local-md")
         webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600), configuration: config)
         webView.load(URLRequest(url: RendererBundleSchemeHandler.rendererURL()))

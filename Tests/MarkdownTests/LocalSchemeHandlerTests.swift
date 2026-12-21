@@ -140,14 +140,45 @@ final class LocalSchemeHandlerTests: XCTestCase {
         let pngURL = URL(string: "local-md:///image.png")!
         let jpgURL = URL(string: "local-md:///photo.jpg")!
         let svgURL = URL(string: "local-md:///icon.svg")!
+        let heicURL = URL(string: "local-md:///photo.heic")!
+        let avifURL = URL(string: "local-md:///modern.avif")!
+        let bmpURL = URL(string: "local-md:///legacy.bmp")!
 
         let pngResp = handler.buildResponse(for: pngURL, data: Data()) as? HTTPURLResponse
         let jpgResp = handler.buildResponse(for: jpgURL, data: Data()) as? HTTPURLResponse
         let svgResp = handler.buildResponse(for: svgURL, data: Data()) as? HTTPURLResponse
+        let heicResp = handler.buildResponse(for: heicURL, data: Data()) as? HTTPURLResponse
+        let avifResp = handler.buildResponse(for: avifURL, data: Data()) as? HTTPURLResponse
+        let bmpResp = handler.buildResponse(for: bmpURL, data: Data()) as? HTTPURLResponse
 
         XCTAssertEqual(pngResp?.mimeType, "image/png")
         XCTAssertEqual(jpgResp?.mimeType, "image/jpeg")
         XCTAssertEqual(svgResp?.mimeType, "image/svg+xml")
+        XCTAssertEqual(heicResp?.mimeType, "image/heic")
+        XCTAssertEqual(avifResp?.mimeType, "image/avif")
+        XCTAssertEqual(bmpResp?.mimeType, "image/bmp")
+    }
+
+    func testResolveFilePathHandlesPercentEncodedHashPercentAndQuery() {
+        let handler = LocalSchemeHandler()
+        let url = URL(string: "local-md:///Users/me/C%23%20100%25%20notes/screenshot%20%231.png?v=7#frag")!
+        XCTAssertEqual(handler.resolveFilePath(from: url), "/Users/me/C# 100% notes/screenshot #1.png")
+    }
+
+    func testAllowedFileURLsCanonicalizesSymlinkedAncestorDirectories() throws {
+        let rawTmp = URL(fileURLWithPath: "/tmp/flux-scheme-symlink-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rawTmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rawTmp) }
+
+        let image = rawTmp.appendingPathComponent("pic.heic")
+        try Data([1, 2, 3]).write(to: image)
+
+        let handler = LocalSchemeHandler()
+        handler.baseDirectory = rawTmp
+        handler.allowedFileURLs = [image]
+
+        let resolved = handler.resolveContainedFileURL(from: URL(string: "local-md://\(image.path)?v=1")!)
+        XCTAssertNotNil(resolved, "allowedFileURLs setter must canonicalize symlinks to match isExplicitlyAllowed")
     }
 }
 

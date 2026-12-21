@@ -66,7 +66,9 @@ struct MarkdownWebView: NSViewRepresentable {
         
         webConfiguration.userContentController = userContentController
 
-        webConfiguration.setURLSchemeHandler(LocalSchemeHandler(), forURLScheme: "local-md")
+        let localSchemeHandler = LocalSchemeHandler()
+        localSchemeHandler.limits = .hostApp
+        webConfiguration.setURLSchemeHandler(localSchemeHandler, forURLScheme: "local-md")
 
         if let rendererHandler = RendererBundleSchemeHandler(bundle: .main) {
             webConfiguration.setURLSchemeHandler(rendererHandler, forURLScheme: RendererBundleSchemeHandler.scheme)
@@ -633,7 +635,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 handler.baseDirectory = fileURL?.deletingLastPathComponent()
                 handler.allowedFileURLs = fileURL.flatMap { url in
                     url.pathExtension.lowercased() == "tsv" ? nil : MarkdownImageDataCollector.referencedLocalImageURLs(
-                        from: url, content: content, absoluteImageFolders: imageFolders)
+                        from: url, content: content, limits: .hostApp, absoluteImageFolders: imageFolders)
                 } ?? []
             }
             let feedbackGeneration = errorRegistry.beginDocument()
@@ -653,7 +655,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     // SVG metadata is needed to choose a readable intrinsic size.
                     // Raster images stay on the existing bounded local scheme.
                     options["imageData"] = MarkdownImageDataCollector.collectImageData(
-                        from: url, content: content, fileExtensions: ["svg"], absoluteImageFolders: imageFolders)
+                        from: url, content: content, limits: .hostApp, fileExtensions: ["svg"], absoluteImageFolders: imageFolders)
                 }
             }
 
@@ -828,35 +830,34 @@ struct MarkdownWebView: NSViewRepresentable {
                     completion(.failure(.mathematics))
                 } else if case .success(let result) = outcome,
                           case .ready(let renderedHTML)? = RendererExportPreparation.decode(result), var html = renderedHTML {
-                    // Convert local file URLs (e.g. file:///... or local-md://...) to base64 inline data URIs
-                    // to ensure images like GIFs are preserved in the offline HTML.
+                    // Convert local file URLs (e.g. file:///... or local-md://...) in src and srcset
+                    // to base64 inline data URIs so exported HTML stays self-contained offline.
                     do {
-                        // Match any src attribute starting with file:// or local-md://
-                        let pattern = "src=\"(?:file|local-md)://([^\"]+)\""
+                        let handler = webView.configuration.urlSchemeHandler(forURLScheme: "local-md") as? LocalSchemeHandler
+                        let maxInlineBytes = Int(handler?.limits.maxImageBytes ?? MarkdownImageDataCollector.Limits.hostApp.maxImageBytes)
+                        func inlineDataURI(for rawTarget: String) -> String? {
+                            guard let handler else { return nil }
+                            let unescaped = rawTarget.replacingOccurrences(of: "&amp;", with: "&")
+                            let resourceURL: URL? = URL(string: "local-md://" + unescaped)
+                                ?? ("local-md://" + unescaped).addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
+                            guard let resourceURL,
+                                  let fileURL = handler.resolveContainedFileURL(from: resourceURL),
+                                  let mimeType = MarkdownImageDataCollector.mimeType(for: fileURL),
+                                  let data = try? BoundedFileReader.read(fileURL, maxBytes: maxInlineBytes) else {
+                                return nil
+                            }
+                            return "data:\(mimeType);base64,\(data.base64EncodedString())"
+                        }
+
+                        // Match any local-md:// or file:// image URI inside src="..." or srcset="..."
+                        let pattern = #"(?:file|local-md)://([^\s"',]+)"#
                         let regex = try NSRegularExpression(pattern: pattern, options: [])
                         let matches = regex.matches(in: html, options: [], range: NSRange(location: 0, length: html.utf16.count))
-                        
                         for match in matches.reversed() {
-                            let range = match.range(at: 1)
-                            if let swiftRange = Range(range, in: html), let fullRange = Range(match.range, in: html) {
-                                let path = String(html[swiftRange])
-                                if let resourceURL = URL(string: "local-md://" + path.replacingOccurrences(of: "&amp;", with: "&")),
-                                   let handler = webView.configuration.urlSchemeHandler(forURLScheme: "local-md") as? LocalSchemeHandler,
-                                   let fileURL = handler.resolveContainedFileURL(from: resourceURL) {
-                                    if let data = try? BoundedFileReader.read(fileURL, maxBytes: Int(MarkdownImageDataCollector.Limits.default.maxImageBytes)) {
-                                        let base64 = data.base64EncodedString()
-                                        
-                                        var mimeType = "image/png"
-                                        let ext = fileURL.pathExtension.lowercased()
-                                        if ext == "gif" { mimeType = "image/gif" }
-                                        else if ext == "jpg" || ext == "jpeg" { mimeType = "image/jpeg" }
-                                        else if ext == "svg" { mimeType = "image/svg+xml" }
-                                        else if ext == "webp" { mimeType = "image/webp" }
-                                        
-                                        html.replaceSubrange(fullRange, with: "src=\"data:\(mimeType);base64,\(base64)\"")
-                                    }
-                                }
-                            }
+                            guard let swiftRange = Range(match.range(at: 1), in: html),
+                                  let fullRange = Range(match.range, in: html),
+                                  let dataURI = inlineDataURI(for: String(html[swiftRange])) else { continue }
+                            html.replaceSubrange(fullRange, with: dataURI)
                         }
                     } catch {
                         os_log("exportHTML regex error: %{public}@", log: self?.logger ?? .default, type: .error, error.localizedDescription)

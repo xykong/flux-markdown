@@ -104,11 +104,15 @@ final class CLIExporter: NSObject {
         config.userContentController = ucc
 
         let handler = LocalSchemeHandler()
-        handler.baseDirectory = inputURL.deletingLastPathComponent()
+        let baseDir = inputURL.deletingLastPathComponent()
+        handler.baseDirectory = baseDir
+        handler.limits = .hostApp
         if inputURL.pathExtension.lowercased() != "tsv" {
             handler.allowedFileURLs = MarkdownImageDataCollector.referencedLocalImageURLs(
                 from: inputURL,
-                content: loadedContent
+                content: loadedContent,
+                limits: .hostApp,
+                absoluteImageFolders: [baseDir]
             )
         }
         config.setURLSchemeHandler(handler, forURLScheme: "local-md")
@@ -175,7 +179,12 @@ final class CLIExporter: NSObject {
             options["isTruncated"] = loadedTruncated
         } else {
             options["imageData"] = MarkdownImageDataCollector.collectImageData(
-                from: inputURL, content: content, fileExtensions: ["svg"])
+                from: inputURL,
+                content: content,
+                limits: .hostApp,
+                fileExtensions: ["svg"],
+                absoluteImageFolders: [inputURL.deletingLastPathComponent()]
+            )
         }
         guard let optData = try? JSONSerialization.data(withJSONObject: options),
               let optJson  = String(data: optData, encoding: .utf8) else {

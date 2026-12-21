@@ -478,3 +478,149 @@ final class LocalResourceDiagnosticsTests: XCTestCase {
         XCTAssertEqual(LocalResourceDiagnostics.category(NSError(domain: NSPOSIXErrorDomain, code: 13)), "permission-denied")
     }
 }
+
+extension MarkdownImageDataCollectorTests {
+    func testCodeBlocksInlineCodeAndHTMLCommentsDoNotConsumeBudgetOrTriggerUnreadableCauses() throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let real = root.appendingPathComponent("real.png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: real)
+        let doc = root.appendingPathComponent("doc.md")
+        let markdown = """
+        ```markdown
+        ![fake abs](/Users/evil/secret.png)
+        ![fake missing](does-not-exist.png)
+        <img src="also-missing.png">
+        ```
+
+        Inline code: `![inline-fake](nope.png)` and `<img src="/abs/nope.png">`
+
+        <!-- ![commented](comment-missing.png) <img src="/abs/comment.png"> -->
+
+        ![real](real.png)
+        """
+
+        XCTAssertNil(
+            MarkdownImageDataCollector.unreadableImageCause(from: doc, content: markdown, readableRoots: [root]),
+            "Example images inside code fences, inline code, or HTML comments must not trigger Quick Look unreadable-image notices"
+        )
+        let urls = MarkdownImageDataCollector.referencedLocalImageURLs(from: doc, content: markdown)
+        XCTAssertEqual(urls, [real])
+    }
+
+    func testNestedAltBracketsParenthesizedTitlesQueryFragmentsAndHTMLSyntax() throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let files = [
+            "nested.png",
+            "titled.png",
+            "query.png",
+            "theme.svg",
+            "screenshot #1.png",
+            "a&b.png",
+            "dark.png",
+            "dark@2x.png",
+            "light.png",
+        ]
+        for name in files {
+            try Data([0x89, 0x50, 0x4E, 0x47]).write(to: root.appendingPathComponent(name))
+        }
+
+        let doc = root.appendingPathComponent("doc.md")
+        let markdown = """
+        ![See [Figure 1]](nested.png)
+        ![Titled](titled.png (My Title))
+        ![Query](query.png?raw=true)
+        ![Theme](theme.svg#gh-dark-mode-only)
+        ![Hash](<screenshot #1.png>)
+        <img src="a&amp;b.png">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="dark.png 1x, dark@2x.png 2x">
+          <img src="light.png">
+        </picture>
+        """
+
+        let urls = MarkdownImageDataCollector.referencedLocalImageURLs(from: doc, content: markdown)
+        for name in files {
+            XCTAssertTrue(
+                urls.contains(root.appendingPathComponent(name).standardizedFileURL),
+                "Expected collector to authorize \(name)"
+            )
+        }
+    }
+
+    func testFileURLsAndAncestorDirectorySymlinksAreAuthorizedWithinAllowedFolders() throws {
+        let rawTmp = URL(fileURLWithPath: "/tmp/flux-audit-symlink-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rawTmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rawTmp) }
+
+        let img1 = rawTmp.appendingPathComponent("one.png")
+        let img2 = rawTmp.appendingPathComponent("two.png")
+        let outsideDir = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outsideDir) }
+        let outsideImg = outsideDir.appendingPathComponent("outside.png")
+        let fileSymlink = rawTmp.appendingPathComponent("escaped.png")
+        try Data([1]).write(to: img1)
+        try Data([1]).write(to: img2)
+        try Data([1]).write(to: outsideImg)
+        try FileManager.default.createSymbolicLink(at: fileSymlink, withDestinationURL: outsideImg)
+
+        let doc = rawTmp.appendingPathComponent("note.md")
+        let markdown = """
+        ![abs via /tmp](\(img1.path))
+        ![file url](file://\(img2.path))
+        ![file url outside](file://\(outsideImg.path))
+        ![file symlink](\(fileSymlink.path))
+        """
+
+        let urls = MarkdownImageDataCollector.referencedLocalImageURLs(
+            from: doc,
+            content: markdown,
+            absoluteImageFolders: [rawTmp]
+        )
+        XCTAssertTrue(urls.contains(img1.resolvingSymlinksInPath().standardizedFileURL), "Ancestor symlink /tmp -> /private/tmp must not block authorized files")
+        XCTAssertTrue(urls.contains(img2.resolvingSymlinksInPath().standardizedFileURL), "file:// URL inside authorized folder must be allowed")
+        XCTAssertFalse(urls.contains(outsideImg.resolvingSymlinksInPath().standardizedFileURL), "file:// URL outside authorized folder must remain blocked")
+        XCTAssertFalse(urls.contains(fileSymlink.resolvingSymlinksInPath().standardizedFileURL), "File-level symlink escape must remain blocked")
+    }
+
+    func testSupportsModernNativeWebKitImageFormatsAndHostAppStreamingBudget() throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let extraFormats = ["a.avif", "b.heic", "c.heif", "d.bmp", "e.ico", "f.tiff", "g.tif", "h.apng", "i.jfif"]
+        for name in extraFormats {
+            try Data([1, 2, 3, 4]).write(to: root.appendingPathComponent(name))
+        }
+        let doc = root.appendingPathComponent("formats.md")
+        let md = extraFormats.map { "![\($0)](\($0))" }.joined(separator: "\n")
+        let urls = MarkdownImageDataCollector.referencedLocalImageURLs(from: doc, content: md)
+        XCTAssertEqual(urls.count, extraFormats.count, "All native WebKit image formats must be supported")
+
+        // Host App streaming limit supports >32 images while Quick Look default remains 32.
+        for i in 1...40 {
+            try Data([1]).write(to: root.appendingPathComponent("shot-\(i).png"))
+        }
+        let manyMD = (1...40).map { "![s\($0)](shot-\($0).png)" }.joined(separator: "\n")
+        let quickLookURLs = MarkdownImageDataCollector.referencedLocalImageURLs(from: doc, content: manyMD, limits: .default)
+        let hostAppURLs = MarkdownImageDataCollector.referencedLocalImageURLs(from: doc, content: manyMD, limits: .hostApp)
+        XCTAssertEqual(quickLookURLs.count, 32)
+        XCTAssertEqual(hostAppURLs.count, 40)
+    }
+
+    func testCLIExporterAuthorizesDocumentFolderAbsoluteImagesAndHostLimits() throws {
+        var root = URL(fileURLWithPath: #filePath)
+        while root.path != "/" && !FileManager.default.fileExists(atPath: root.appendingPathComponent("project.yml").path) {
+            root.deleteLastPathComponent()
+        }
+        let cliSource = try String(contentsOf: root.appendingPathComponent("Sources/Markdown/CLIExporter.swift"), encoding: .utf8)
+        XCTAssertTrue(cliSource.contains("absoluteImageFolders:"), "CLIExporter must authorize absolute images inside the input document's folder")
+        XCTAssertTrue(cliSource.contains(".hostApp"), "CLIExporter must use hostApp streaming image limits")
+    }
+}

@@ -1569,14 +1569,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let theme = currentThemeString()
         
         let capturedURL = self.currentURL
-        
-        if let url = capturedURL {
-            localSchemeHandler?.baseDirectory = url.deletingLastPathComponent()
-            localSchemeHandler?.allowedFileURLs = url.pathExtension.lowercased() == "tsv" ? [] : MarkdownImageDataCollector.referencedLocalImageURLs(
-                from: url,
-                content: content
-            )
-        } else {
+        if capturedURL == nil {
             unreadableImageCause = nil
             localSchemeHandler?.allowedFileURLs = []
         }
@@ -1614,11 +1607,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 options["isTruncated"] = capturedTruncated
             }
             let computedUnreadableImageCause: UnreadableImageCause?
+            let computedAllowedFileURLs: Set<URL>
             if let url = capturedURL {
                 options.merge(ReadingJourneyBridge.options(for:url)){_,new in new}
                 options["filename"] = url.lastPathComponent
                 options["baseUrl"] = url.deletingLastPathComponent().path
                 let isTSV = url.pathExtension.lowercased() == "tsv"
+                computedAllowedFileURLs = isTSV ? [] : MarkdownImageDataCollector.referencedLocalImageURLs(
+                    from: url,
+                    content: content
+                )
                 let imageData = isTSV ? [:] : MarkdownImageDataCollector.collectImageData(from: url, content: content)
                 computedUnreadableImageCause = isTSV ? nil : MarkdownImageDataCollector.unreadableImageCause(
                     from: url,
@@ -1630,6 +1628,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 }
             } else {
                 computedUnreadableImageCause = nil
+                computedAllowedFileURLs = []
             }
             if appended == nil, let prev = capturedPrevMarkdown, !prev.isEmpty {
                 options["prevContent"] = prev
@@ -1653,6 +1652,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             
             await MainActor.run {
                 guard self.renderVersion.isCurrent(capturedRenderVersion), self.currentURL == capturedURL else { return }
+                if let url = capturedURL {
+                    self.localSchemeHandler?.baseDirectory = url.deletingLastPathComponent()
+                    self.localSchemeHandler?.allowedFileURLs = computedAllowedFileURLs
+                }
                 self.unreadableImageCause = computedUnreadableImageCause
                 // One feedback generation per document, not per render: Follow updates of
                 // the same document keep their copy controls and incremental state.
