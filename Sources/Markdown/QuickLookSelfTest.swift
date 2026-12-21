@@ -8,6 +8,8 @@ final class QuickLookSelfTest {
     private var preview: QLPreviewView?
     private var directory: URL?
     private var token = ""
+    private var runID = UUID()
+    private var runStartDate = Date()
     private var generation = UUID()
     private var completion: ((Bool) -> Void)?
     private var attempts = 0
@@ -15,10 +17,17 @@ final class QuickLookSelfTest {
     func start(probeToken: UUID = UUID(), completion: @escaping (Bool) -> Void) {
         guard self.completion == nil else { completion(false); return }
         self.completion = completion
-        generation = UUID(); token = probeToken.uuidString; attempts = 0
+        generation = UUID()
+        runID = UUID()
+        runStartDate = Date()
+        token = probeToken.uuidString
+        attempts = 0
         do {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("FluxMarkdown-QuickLook-\(token)")
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            // Use an exclusive per-run directory keyed by internal runID so concurrent runs
+            // with the same caller-supplied probeToken never share or delete each other's files.
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("FluxMarkdown-QuickLook-\(token)-\(runID.uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             self.directory = directory
             let file = directory.appendingPathComponent("\(QuickLookProbeEvidence.prefix)\(token).md")
             try QuickLookProbeEvidence.fixture.write(to: file, atomically: true, encoding: .utf8)
@@ -40,7 +49,7 @@ final class QuickLookSelfTest {
     }
 
     private func poll() {
-        let generation = self.generation, token = self.token
+        let generation = self.generation, token = self.token, startDate = self.runStartDate
         let extensionURL = Bundle.main.bundleURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
         guard let bundle = Bundle(url: extensionURL), let executableURL = bundle.executableURL,
               let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
@@ -48,10 +57,21 @@ final class QuickLookSelfTest {
             finish(false); return
         }
         attempts += 1
+        let startFormatter = DateFormatter()
+        startFormatter.locale = Locale(identifier: "en_US_POSIX")
+        startFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let startArg = startFormatter.string(from: startDate.addingTimeInterval(-1))
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
-            let result = QuickLookRegistration.run("/usr/bin/log", ["show", "--last", "1m", "--style", "json", "--predicate",
+            let result = QuickLookRegistration.run("/usr/bin/log", ["show", "--start", startArg, "--style", "json", "--predicate",
                 "subsystem == 'com.markdownquicklook.app' AND eventMessage CONTAINS '\(token)'"])
-            let success = result.status == 0 && QuickLookProbeEvidence.rendered(in: result.output, token: token, version: version, build: build, executableURL: executableURL)
+            let success = result.status == 0 && QuickLookProbeEvidence.rendered(
+                in: result.output,
+                token: token,
+                version: version,
+                build: build,
+                executableURL: executableURL,
+                notBefore: startDate
+            )
             DispatchQueue.main.async {
                 guard generation == self.generation, self.completion != nil else { return }
                 if success { self.finish(true) }

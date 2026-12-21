@@ -400,3 +400,4 @@
 /* Reveal in Finder */
 "Reveal in Finder (⌥⌘R)" = "إظهار في فايندر (⌥⌘R)";
 "Open Containing Folder" = "فتح المجلد الحاوي";
+"The document could not be revealed in Finder. Open its containing folder or copy its path to locate it." = "تعذر إظهار المستند في Finder. افتح المجلد الحاوي له أو انسخ مساره لتحديد موقعه.";

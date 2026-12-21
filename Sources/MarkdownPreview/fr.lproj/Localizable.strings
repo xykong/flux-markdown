@@ -243,3 +243,4 @@
 "FluxMarkdown could not relaunch automatically" = "FluxMarkdown n’a pas pu redémarrer automatiquement";
 "Your preference has been saved. Quit FluxMarkdown and open it again to apply the change." = "Votre préférence a été enregistrée. Quittez FluxMarkdown puis rouvrez-le pour appliquer la modification.";
 "Quit FluxMarkdown" = "Quitter FluxMarkdown";
+"The document could not be revealed in Finder. Open its containing folder or copy its path to locate it." = "Impossible d’afficher le document dans le Finder. Ouvrez son dossier parent ou copiez son chemin pour le localiser.";

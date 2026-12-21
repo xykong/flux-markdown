@@ -238,3 +238,4 @@
 "FluxMarkdown could not relaunch automatically" = "تعذر إعادة تشغيل FluxMarkdown تلقائيًا";
 "Your preference has been saved. Quit FluxMarkdown and open it again to apply the change." = "تم حفظ تفضيلك. أنهِ FluxMarkdown ثم افتحه مجددًا لتطبيق التغيير.";
 "Quit FluxMarkdown" = "إنهاء FluxMarkdown";
+"The document could not be revealed in Finder. Open its containing folder or copy its path to locate it." = "تعذر إظهار المستند في Finder. افتح المجلد الحاوي له أو انسخ مساره لتحديد موقعه.";

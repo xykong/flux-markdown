@@ -405,3 +405,4 @@
 /* Reveal in Finder */
 "Reveal in Finder (⌥⌘R)" = "Mostrar en el Finder (⌥⌘R)";
 "Open Containing Folder" = "Abrir carpeta contenedora";
+"The document could not be revealed in Finder. Open its containing folder or copy its path to locate it." = "No se pudo mostrar el documento en el Finder. Abre su carpeta contenedora o copia su ruta para localizarlo.";

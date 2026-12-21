@@ -317,23 +317,53 @@ struct AppearanceSettingsView: View {
         // Force-flush both the shared preference store (0.3s debounced) and the
         // standard user defaults (where AppleLanguages lives) so the spawned
         // instance reads the current picker selection, not a stale value.
-        AppearancePreference.shared.flushSharedPreferences()
+        guard AppearancePreference.shared.flushSharedPreferences() else {
+            let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed)
+            ErrorFeedback.present(incident, recoveryTitle: "Try Again", recovery: {
+                relaunchApp()
+            })
+            return
+        }
         UserDefaults.standard.synchronize()
 
         let bundleURL = Bundle.main.bundleURL
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         task.arguments = ["-n", "-a", bundleURL.path]
+
+        let lock = NSLock()
+        var completed = false
+        func finish(succeeded: Bool, error: Error?) {
+            lock.lock()
+            guard !completed else { lock.unlock(); return }
+            completed = true
+            lock.unlock()
+            DispatchQueue.main.async {
+                if succeeded {
+                    NSApp.terminate(nil)
+                } else {
+                    presentRelaunchFailure(error: error)
+                }
+            }
+        }
+
+        let timeout = DispatchWorkItem {
+            if task.isRunning {
+                task.terminate()
+            }
+            finish(succeeded: false, error: nil)
+        }
+        task.terminationHandler = { process in
+            timeout.cancel()
+            finish(succeeded: process.terminationStatus == 0, error: nil)
+        }
+
         do {
             try task.run()
-            task.waitUntilExit()
-            if task.terminationStatus == 0 {
-                NSApp.terminate(nil)
-            } else {
-                presentRelaunchFailure(error: nil)
-            }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 5, execute: timeout)
         } catch {
-            presentRelaunchFailure(error: error)
+            timeout.cancel()
+            finish(succeeded: false, error: error)
         }
     }
 

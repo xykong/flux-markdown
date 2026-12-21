@@ -7,6 +7,109 @@ struct RegistrationCommandResult {
     let output: String
 }
 
+/// Strictly parses mutually exclusive CLI operating modes before any side effects occur,
+/// supporting `--` to terminate options so filenames matching flags cannot trigger repair modes.
+enum CLIArgumentMode: Equatable {
+    case gui
+    case defaultMDState
+    case repairQuickLook(editorStateJSON: String?)
+    case quickLookDiagnostics
+    case quickLookSelfTest(probeToken: UUID)
+    case exportPDF(inputPath: String, outputPath: String?)
+    case invalid(message: String)
+}
+
+enum CLIArgumentRouter {
+    private static let knownModes: Set<String> = [
+        "--default-md-state",
+        "--repair-quicklook",
+        "--quicklook-diagnostics",
+        "--quicklook-self-test",
+        "--export-pdf",
+    ]
+
+    static func parse(_ arguments: [String]) -> CLIArgumentMode {
+        let rawArgs = Array(arguments.dropFirst())
+        if rawArgs.isEmpty { return .gui }
+
+        // Strip standard macOS LaunchServices/AppKit launch arguments (-psn_*, -AppleLanguages <val>, -NSDocumentRevisionsDebugMode <val>).
+        var filtered: [String] = []
+        var i = 0
+        while i < rawArgs.count {
+            let arg = rawArgs[i]
+            if arg.hasPrefix("-psn_") {
+                i += 1
+                continue
+            }
+            if arg == "-AppleLanguages" || arg == "-NSDocumentRevisionsDebugMode" || arg == "-NSConstraintBasedLayoutVisualizeMutuallyExclusiveConstraints" {
+                i += (i + 1 < rawArgs.count) ? 2 : 1
+                continue
+            }
+            filtered.append(arg)
+            i += 1
+        }
+
+        guard let first = filtered.first else { return .gui }
+        if first == "--register-only" {
+            return filtered.count == 1 ? .gui : .invalid(message: "Unexpected arguments after --register-only")
+        }
+
+        // If the first argument is NOT one of our CLI mode flags, run GUI mode (unless it looks like an unknown `--` flag).
+        guard knownModes.contains(first) else {
+            if first == "--editor-state" || first == "--probe-token" {
+                return .invalid(message: "Option \(first) requires a mode flag")
+            }
+            return .gui
+        }
+
+        let rest = Array(filtered.dropFirst())
+        switch first {
+        case "--default-md-state":
+            guard rest.isEmpty else { return .invalid(message: "Unexpected arguments for --default-md-state") }
+            return .defaultMDState
+        case "--quicklook-diagnostics":
+            guard rest.isEmpty else { return .invalid(message: "Unexpected arguments for --quicklook-diagnostics") }
+            return .quickLookDiagnostics
+        case "--repair-quicklook":
+            if rest.isEmpty { return .repairQuickLook(editorStateJSON: nil) }
+            if rest.count == 2 && rest[0] == "--editor-state" {
+                return .repairQuickLook(editorStateJSON: rest[1])
+            }
+            return .invalid(message: "Usage: FluxMarkdown --repair-quicklook [--editor-state <json>]")
+        case "--quicklook-self-test":
+            if rest.isEmpty { return .quickLookSelfTest(probeToken: UUID()) }
+            if rest.count == 2 && rest[0] == "--probe-token" {
+                guard let token = UUID(uuidString: rest[1]) else {
+                    return .invalid(message: "Invalid --probe-token; use a UUID or omit the option.")
+                }
+                return .quickLookSelfTest(probeToken: token)
+            }
+            return .invalid(message: "Usage: FluxMarkdown --quicklook-self-test [--probe-token <uuid>]")
+        case "--export-pdf":
+            var positional = rest
+            let hadTerminator = positional.first == "--"
+            if hadTerminator { positional.removeFirst() }
+            guard positional.count == 1 || positional.count == 2 else {
+                return .invalid(message: "Usage: FluxMarkdown --export-pdf [--] <input.md> [output.pdf]")
+            }
+            // Reject conflicting CLI mode flags unless explicitly escaped with `--`.
+            if !hadTerminator && positional.contains(where: { knownModes.contains($0) }) {
+                return .invalid(message: "Conflicting CLI flags; use `--` before filenames starting with `--`.")
+            }
+            guard !positional[0].isEmpty else {
+                return .invalid(message: "Input path must not be empty")
+            }
+            let outPath = positional.count == 2 ? positional[1] : nil
+            if let outPath, outPath.isEmpty {
+                return .invalid(message: "Output path must not be empty")
+            }
+            return .exportPDF(inputPath: positional[0], outputPath: outPath)
+        default:
+            return .gui
+        }
+    }
+}
+
 struct QuickLookRepairResult {
     var errors: [String] = []
     var warnings: [String] = []
@@ -73,20 +176,104 @@ enum QuickLookRegistration {
         }
     }
 
+    static let defaultMaxOutputBytes = 2 * 1024 * 1024
+
     static func run(_ executable: String, _ arguments: [String]) -> RegistrationCommandResult {
+        run(executable, arguments, timeout: 15, maxOutputBytes: defaultMaxOutputBytes)
+    }
+
+    static func run(
+        _ executable: String,
+        _ arguments: [String],
+        timeout: TimeInterval,
+        maxOutputBytes: Int = defaultMaxOutputBytes
+    ) -> RegistrationCommandResult {
         let process = Process(), pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
-        process.standardOutput = pipe; process.standardError = pipe
+        process.standardOutput = pipe
+        process.standardError = pipe
+
+        let lock = NSLock()
+        var buffer = Data()
+        var timedOut = false
+        let readHandle = pipe.fileHandleForReading
+        let exited = DispatchSemaphore(value: 0)
+
+        readHandle.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            lock.lock()
+            let remaining = max(0, maxOutputBytes - buffer.count)
+            if remaining > 0 {
+                buffer.append(chunk.prefix(remaining))
+            }
+            let saturated = buffer.count >= maxOutputBytes
+            lock.unlock()
+            if saturated {
+                handle.readabilityHandler = nil
+                try? handle.close()
+            }
+        }
+
+        process.terminationHandler = { _ in
+            exited.signal()
+        }
+
         do {
             try process.run()
-            let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15, execute: timeout)
-            defer { timeout.cancel() }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return RegistrationCommandResult(status: process.terminationStatus, output: String(decoding: data, as: UTF8.self))
-        } catch { return RegistrationCommandResult(status: -1, output: "command-unavailable") }
+            // Close parent's copy of the write end so EOF arrives promptly when the child exits.
+            try? pipe.fileHandleForWriting.close()
+        } catch {
+            readHandle.readabilityHandler = nil
+            try? readHandle.close()
+            return RegistrationCommandResult(status: -1, output: "command-unavailable")
+        }
+
+        let waitResult = exited.wait(timeout: .now() + timeout)
+        if waitResult == .timedOut {
+            lock.lock()
+            timedOut = true
+            lock.unlock()
+            if process.isRunning {
+                process.terminate()
+                if exited.wait(timeout: .now() + 0.5) == .timedOut && process.isRunning {
+                    let pid = process.processIdentifier
+                    if pid > 0 {
+                        _ = Darwin.kill(pid, SIGKILL)
+                    }
+                    _ = exited.wait(timeout: .now() + 0.5)
+                }
+            }
+        }
+
+        readHandle.readabilityHandler = nil
+        if !timedOut {
+            // Drain any remaining buffered bytes up to the cap after normal exit.
+            lock.lock()
+            let remaining = max(0, maxOutputBytes - buffer.count)
+            lock.unlock()
+            if remaining > 0 {
+                let tail = (try? readHandle.read(upToCount: remaining)) ?? Data()
+                if !tail.isEmpty {
+                    lock.lock()
+                    buffer.append(tail)
+                    lock.unlock()
+                }
+            }
+        }
+        try? readHandle.close()
+
+        lock.lock()
+        let finalData = buffer
+        let wasTimedOut = timedOut
+        lock.unlock()
+
+        let status: Int32 = wasTimedOut ? -15 : process.terminationStatus
+        return RegistrationCommandResult(status: status, output: String(decoding: finalData, as: UTF8.self))
     }
 
     /// A host/installer operation, never run by the sandboxed extension.
@@ -139,10 +326,29 @@ enum QuickLookRegistration {
         return result
     }
 
+    /// Extracts the absolute extension path field from a `pluginkit -m -A -D -v` line so matching
+    /// compares exact canonical full paths instead of suffix substrings (avoiding false positives across volumes).
+    private static func extractedPluginKitPath(from line: Substring) -> String? {
+        if let tabSlash = line.range(of: "\t/") {
+            return String(line[line.index(after: tabSlash.lowerBound)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let spaceSlash = line.range(of: " /") {
+            return String(line[line.index(after: spaceSlash.lowerBound)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return nil
+    }
+
     static func registrationSummary(_ output: String, expectedExtension: URL) -> [String: String] {
         let entries = output.split(separator: "\n").filter { $0.contains(identifier + "(") }
-        let expected = expectedExtension.standardizedFileURL.path
-        let matching = entries.filter { $0.hasSuffix(expected) }
+        let expectedStd = expectedExtension.standardizedFileURL.path
+        let expectedCanonical = expectedExtension.resolvingSymlinksInPath().standardizedFileURL.path
+        let matching = entries.filter { line in
+            guard let rawPath = extractedPluginKitPath(from: line) else { return false }
+            let candidateURL = URL(fileURLWithPath: rawPath)
+            let candidateStd = candidateURL.standardizedFileURL.path
+            let candidateCanonical = candidateURL.resolvingSymlinksInPath().standardizedFileURL.path
+            return candidateStd == expectedStd || candidateCanonical == expectedCanonical
+        }
         return ["registeredCopies": String(entries.count),
                 "installedCopyRegistered": String(!matching.isEmpty),
                 "installedCopyEnabled": String(matching.contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("+") }),

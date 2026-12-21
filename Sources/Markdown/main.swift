@@ -1,16 +1,20 @@
 import AppKit
 
-// Headless vendor-installation modes run before AppKit/SwiftUI startup.
-if CommandLine.arguments.contains("--default-md-state") {
+// Strictly route mutually exclusive CLI modes before any side effects occur.
+switch CLIArgumentRouter.parse(CommandLine.arguments) {
+case .invalid(let message):
+    fputs("Error: \(message)\n", stderr)
+    exit(2)
+
+case .defaultMDState:
     let data = try JSONSerialization.data(withJSONObject: QuickLookRegistration.editorState(), options: [.sortedKeys])
     FileHandle.standardOutput.write(data)
     exit(0)
-}
-if CommandLine.arguments.contains("--repair-quicklook") {
+
+case .repairQuickLook(let editorStateJSON):
     var editors: [String: String]?
-    if let index = CommandLine.arguments.firstIndex(of: "--editor-state") {
-        guard CommandLine.arguments.indices.contains(index + 1),
-              let data = CommandLine.arguments[index + 1].data(using: .utf8),
+    if let json = editorStateJSON {
+        guard let data = json.data(using: .utf8),
               let state = try? JSONSerialization.jsonObject(with: data) as? [String: String],
               QuickLookRegistration.validEditorState(state) else { exit(2) }
         editors = state
@@ -19,30 +23,15 @@ if CommandLine.arguments.contains("--repair-quicklook") {
     for error in result.errors { FileHandle.standardError.write(Data((error + "\n").utf8)) }
     for warning in result.warnings { FileHandle.standardError.write(Data((warning + "\n").utf8)) }
     exit(result.succeeded ? 0 : 1)
-}
 
-if CommandLine.arguments.contains("--quicklook-diagnostics") {
+case .quickLookDiagnostics:
     print(QuickLookRegistration.diagnosticSummary())
     exit(0)
-}
 
-let applicationLanguagesBeforeBootstrap = DiagnosticEnvironment.applicationLanguages()
-
-// Install the runtime localization swizzle and apply the persisted language
-// preference before any view, menu or scene is built.
-LocalizationManager.bootstrap(initialPreference: AppearancePreference.shared.uiLanguage)
-
-if CommandLine.arguments.contains("--quicklook-self-test") {
+case .quickLookSelfTest(let probeToken):
+    LocalizationManager.bootstrap(initialPreference: AppearancePreference.shared.uiLanguage)
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
-    var probeToken = UUID()
-    if let index = CommandLine.arguments.firstIndex(of: "--probe-token") {
-        guard CommandLine.arguments.indices.contains(index + 1),
-              let token = UUID(uuidString: CommandLine.arguments[index + 1]) else {
-            fputs("Invalid --probe-token; use a UUID or omit the option.\n", stderr); exit(2)
-        }
-        probeToken = token
-    }
     DispatchQueue.main.async {
         QuickLookSelfTest.shared.start(probeToken: probeToken) { passed in
             print("quicklook_preview=\(passed ? "rendered" : "unconfirmed")")
@@ -50,13 +39,29 @@ if CommandLine.arguments.contains("--quicklook-self-test") {
         }
     }
     app.run()
-} else if CommandLine.arguments.contains("--export-pdf") {
-    let delegate = CLIAppDelegate()
+
+case .exportPDF(let inputPath, let outputPath):
+    LocalizationManager.bootstrap(initialPreference: AppearancePreference.shared.uiLanguage)
+    let rawInputURL = URL(fileURLWithPath: inputPath)
+    let outputURL = outputPath.map { URL(fileURLWithPath: $0).standardizedFileURL }
+        ?? rawInputURL.standardizedFileURL.deletingPathExtension().appendingPathExtension("pdf")
+    let exporter = CLIExporter(rawInputURL: rawInputURL, outputURL: outputURL)
     let app = NSApplication.shared
-    app.delegate = delegate
     app.setActivationPolicy(.accessory)
-    app.run()
-} else {
+    DispatchQueue.main.async {
+        exporter.run()
+    }
+    withExtendedLifetime(exporter) {
+        app.run()
+    }
+
+case .gui:
+    let applicationLanguagesBeforeBootstrap = DiagnosticEnvironment.applicationLanguages()
+
+    // Install the runtime localization swizzle and apply the persisted language
+    // preference before any view, menu or scene is built.
+    LocalizationManager.bootstrap(initialPreference: AppearancePreference.shared.uiLanguage)
+
     // Install the AppKit restore override before SwiftUI creates its application singleton.
     _ = LaunchRestorationApplication.shared
     let preference = AppearancePreference.shared

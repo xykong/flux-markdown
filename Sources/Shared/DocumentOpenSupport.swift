@@ -361,19 +361,45 @@ enum DocumentOpenSupport {
     /// user's external editor; other read failures open the file picker.
     static func recoveryAction(for incident: ErrorIncident, targetURL: URL?, chooseAnotherFile: @escaping () -> Void) -> (title: String, action: () -> Void) {
         if (incident.kind == .fileTooLarge || incident.isEncodingFailure), let targetURL, targetURL.isFileURL {
-            return ("Open in External Editor", { openInExternalEditor(targetURL) })
+            return ("Open in External Editor", {
+                openInExternalEditor(targetURL) { error in
+                    let failureIncident = ErrorFeedback.capture(.link, error: error, scope: incident.scope)
+                    ErrorFeedback.present(failureIncident, recoveryTitle: "Copy Document Path", recovery: {
+                        if !DocumentPathClipboard.copy(targetURL) {
+                            chooseAnotherFile()
+                        }
+                    })
+                }
+            })
         }
         return ("Choose Another File", chooseAnotherFile)
     }
 
-    static func openInExternalEditor(_ url: URL) {
+    static func openInExternalEditor(
+        _ url: URL,
+        executablePath: String = "/usr/bin/open",
+        arguments: [String]? = nil,
+        onFailure: ((Error?) -> Void)? = nil
+    ) {
         let task = Process()
-        task.launchPath = "/usr/bin/open"
-        task.arguments = ["-t", url.path]
+        task.executableURL = URL(fileURLWithPath: executablePath)
+        task.arguments = arguments ?? ["-t", url.path]
+        task.terminationHandler = { process in
+            guard process.terminationStatus != 0 else { return }
+            let exitError = NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(process.terminationStatus)
+            )
+            DispatchQueue.main.async {
+                onFailure?(exitError)
+            }
+        }
         do {
             try task.run()
         } catch {
-            NSWorkspace.shared.open(url)
+            DispatchQueue.main.async {
+                onFailure?(error)
+            }
         }
     }
 

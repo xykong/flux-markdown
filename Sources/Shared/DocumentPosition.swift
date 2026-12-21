@@ -28,17 +28,25 @@ struct DocumentOpenRequest {
         if let placement { components.queryItems?.append(contentsOf: placement.queryItems) }
         return components.url
     }
+    private static let allowedQueryNames: Set<String> = ["path", "find", "line", "x", "y", "w", "h", "d"]
+    private static let maxURLLengthBytes = 8192
+
     init?(url: URL) {
-        guard url.scheme?.lowercased() == "markdownpreview",
-              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
-        let paths = components.queryItems?.filter { $0.name == "path" } ?? []
+        guard url.absoluteString.utf8.count <= Self.maxURLLengthBytes,
+              url.scheme?.lowercased() == "markdownpreview",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.host?.lowercased() == "open",
+              components.path.isEmpty || components.path == "/" else { return nil }
+        let queryItems = components.queryItems ?? []
+        guard queryItems.allSatisfy({ Self.allowedQueryNames.contains($0.name) }) else { return nil }
+        let paths = queryItems.filter { $0.name == "path" }
         guard paths.count == 1, let path = paths.first?.value,
               path.hasPrefix("/"), !path.contains("\0") else { return nil }
         fileURL = URL(fileURLWithPath: path).standardizedFileURL
-        let searches = components.queryItems?.filter { $0.name == "find" } ?? []
+        let searches = queryItems.filter { $0.name == "find" }
         wantsSearch = searches.count == 1 && searches.first?.value == "1"
-        windowPlacement = wantsSearch ? SearchWindowPlacement.decode(components.queryItems ?? []) : nil
-        let lines = components.queryItems?.filter { $0.name == "line" } ?? []
+        windowPlacement = wantsSearch ? SearchWindowPlacement.decode(queryItems) : nil
+        let lines = queryItems.filter { $0.name == "line" }
         if lines.count == 1, let value = lines.first?.value, !value.isEmpty,
            value.utf8.allSatisfy({ (48...57).contains($0) }), let line = Int(value), line > 0 {
             position = .line(line)

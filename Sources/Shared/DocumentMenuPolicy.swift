@@ -205,4 +205,43 @@ enum DocumentMenuPolicy {
             item.keyEquivalent == "}" &&
             item.keyEquivalentModifierMask.intersection(.deviceIndependentFlagsMask) == [.command]
     }
+
+    /// Returns whether Control-Tab / Control-Shift-Tab should still be intercepted by `TabMRUController`.
+    /// Yields to AppKit menu dispatch if the user rebound our MRU menu item to another shortcut
+    /// or assigned Control-Tab / Control-Shift-Tab to another menu command.
+    static func shouldInterceptControlTab(backward: Bool, in mainMenu: NSMenu?) -> Bool {
+        guard let mainMenu else { return true }
+        let expectedAction = backward
+            ? #selector(TabMRUController.selectPreviousRecentTab(_:))
+            : #selector(TabMRUController.selectNextRecentTab(_:))
+        let expectedMods: NSEvent.ModifierFlags = backward ? [.control, .shift] : [.control]
+
+        var sawExpectedItem = false
+        var expectedItemStillBoundToControlTab = false
+        var otherItemClaimsControlTab = false
+
+        func inspect(_ menu: NSMenu) {
+            for item in menu.items {
+                if let sub = item.submenu {
+                    inspect(sub)
+                }
+                let effectiveKey = item.userKeyEquivalent.isEmpty ? item.keyEquivalent : item.userKeyEquivalent
+                let effectiveMods = item.keyEquivalentModifierMask.intersection(.deviceIndependentFlagsMask)
+                let matchesControlTab = effectiveKey == "\t" && effectiveMods == expectedMods
+                if item.action == expectedAction {
+                    sawExpectedItem = true
+                    if matchesControlTab {
+                        expectedItemStillBoundToControlTab = true
+                    }
+                } else if !item.userKeyEquivalent.isEmpty && matchesControlTab {
+                    otherItemClaimsControlTab = true
+                }
+            }
+        }
+        inspect(mainMenu)
+
+        if otherItemClaimsControlTab { return false }
+        if sawExpectedItem && !expectedItemStillBoundToControlTab { return false }
+        return true
+    }
 }

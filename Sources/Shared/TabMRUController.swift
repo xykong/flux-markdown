@@ -302,9 +302,11 @@ final class TabMRUController: NSObject, NSMenuItemValidation {
         case .cancel:
             return cancelActiveSession(in: application)
         case .stepForward:
+            guard DocumentMenuPolicy.shouldInterceptControlTab(backward: false, in: application.mainMenu) else { return false }
             guard let group = eligibleTabGroup(in: application) else { return false }
             return step(in: group, backward: false, holdModifier: event.modifierFlags.contains(.control), application: application)
         case .stepBackward:
+            guard DocumentMenuPolicy.shouldInterceptControlTab(backward: true, in: application.mainMenu) else { return false }
             guard let group = eligibleTabGroup(in: application) else { return false }
             return step(in: group, backward: true, holdModifier: event.modifierFlags.contains(.control), application: application)
         }

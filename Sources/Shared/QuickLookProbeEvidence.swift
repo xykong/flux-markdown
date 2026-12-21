@@ -33,7 +33,22 @@ enum QuickLookProbeEvidence {
     static func marker(token: String, version: String, build: String, stage: String) -> String {
         "FluxQuickLookProbe token=\(token) version=\(version) build=\(build) stage=\(stage)"
     }
-    static func rendered(in json: String, token: String, version: String, build: String, executableURL: URL) -> Bool {
+    private static func parseLogTimestamp(_ raw: String) -> Date? {
+        let formatterWithFrac = DateFormatter()
+        formatterWithFrac.locale = Locale(identifier: "en_US_POSIX")
+        formatterWithFrac.dateFormat = "yyyy-MM-dd HH:mm:ss.SSSSSSZ"
+        if let date = formatterWithFrac.date(from: raw) { return date }
+        let formatterBasic = DateFormatter()
+        formatterBasic.locale = Locale(identifier: "en_US_POSIX")
+        formatterBasic.dateFormat = "yyyy-MM-dd HH:mm:ssZ"
+        if let date = formatterBasic.date(from: raw) { return date }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = iso.date(from: raw) { return date }
+        return ISO8601DateFormatter().date(from: raw)
+    }
+
+    static func rendered(in json: String, token: String, version: String, build: String, executableURL: URL, notBefore: Date? = nil) -> Bool {
         guard executableURL.isFileURL, executableURL.path.hasPrefix("/"),
               !version.isEmpty, version != "unknown", !build.isEmpty, build != "unknown",
               let data = json.data(using: .utf8),
@@ -42,9 +57,18 @@ enum QuickLookProbeEvidence {
         let expectedPath = executableURL.resolvingSymlinksInPath().standardizedFileURL.path
         return entries.contains { entry in
             guard let path = entry["processImagePath"] as? String, path.hasPrefix("/") else { return false }
-            return entry["eventMessage"] as? String == expected &&
-            entry["subsystem"] as? String == "com.markdownquicklook.app" &&
-            URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path == expectedPath
+            guard entry["eventMessage"] as? String == expected,
+                  entry["subsystem"] as? String == "com.markdownquicklook.app",
+                  URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path == expectedPath else {
+                return false
+            }
+            if let notBefore {
+                guard let tsRaw = entry["timestamp"] as? String,
+                      let ts = parseLogTimestamp(tsRaw) else { return false }
+                // Allow tiny clock jitter while strictly rejecting entries from earlier runs.
+                guard ts.timeIntervalSince(notBefore) >= -1.0 else { return false }
+            }
+            return true
         }
     }
 }

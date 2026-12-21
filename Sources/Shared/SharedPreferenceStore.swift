@@ -47,6 +47,8 @@ public class SharedPreferenceStore {
 
     private let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "SharedPreferenceStore")
     private var cache: [String: Any]
+    private var dirtyValues: [String: Any] = [:]
+    private var dirtyRemovals: Set<String> = []
     private let fileURL: URL
     private let canWrite: Bool
     private var lastFingerprint: FileFingerprint?
@@ -97,10 +99,13 @@ public class SharedPreferenceStore {
     public func migrateFromAppGroupIfNeeded(legacyDefaults: UserDefaults? = nil, onMigration: ((String, Any) -> Void)? = nil) {
         queue.sync {
             guard canWrite else { return }
+            reloadIfNeeded()
             guard cache[Self.migrationDoneKey] == nil else { return }
 
             guard let legacyDefaults = legacyDefaults ?? UserDefaults(suiteName: Self.legacyAppGroupIdentifier) else {
                 cache[Self.migrationDoneKey] = true
+                dirtyValues[Self.migrationDoneKey] = true
+                dirtyRemovals.remove(Self.migrationDoneKey)
                 _synchronizeUnsafe()
                 return
             }
@@ -121,12 +126,16 @@ public class SharedPreferenceStore {
             for key in keysToMigrate {
                 if cache[key] == nil, let value = legacyDefaults.object(forKey: key) {
                     cache[key] = value
+                    dirtyValues[key] = value
+                    dirtyRemovals.remove(key)
                     onMigration?(key, value)
                     migrated += 1
                 }
             }
 
             cache[Self.migrationDoneKey] = true
+            dirtyValues[Self.migrationDoneKey] = true
+            dirtyRemovals.remove(Self.migrationDoneKey)
             if _synchronizeUnsafe() && migrated > 0 {
                 os_log("Migrated %{public}d preference(s) from App Group UserDefaults", log: logger, type: .info, migrated)
             }
@@ -177,34 +186,46 @@ public class SharedPreferenceStore {
         }
     }
 
-    // MARK: - Writing (updates in-memory cache; persists to disk only if writable)
+    // MARK: - Writing (updates in-memory cache and tracks dirty keys; persists to disk only if writable)
+
+    private func setDirtyLocked(_ value: Any, forKey key: String) {
+        cache[key] = value
+        dirtyValues[key] = value
+        dirtyRemovals.remove(key)
+    }
+
+    private func removeDirtyLocked(forKey key: String) {
+        _ = cache.removeValue(forKey: key)
+        dirtyValues.removeValue(forKey: key)
+        dirtyRemovals.insert(key)
+    }
 
     public func set(_ value: String, forKey key: String) {
-        queue.sync { cache[key] = value }
+        queue.sync { setDirtyLocked(value, forKey: key) }
     }
 
     public func set(_ value: Bool, forKey key: String) {
-        queue.sync { cache[key] = value }
+        queue.sync { setDirtyLocked(value, forKey: key) }
     }
 
     public func set(_ value: Double, forKey key: String) {
-        queue.sync { cache[key] = value }
+        queue.sync { setDirtyLocked(value, forKey: key) }
     }
 
     public func set(_ value: [String: Any], forKey key: String) {
-        queue.sync { cache[key] = value }
+        queue.sync { setDirtyLocked(value, forKey: key) }
     }
 
     public func set(_ value: [Any], forKey key: String) {
-        queue.sync { cache[key] = value }
+        queue.sync { setDirtyLocked(value, forKey: key) }
     }
 
     public func setNil(forKey key: String) {
-        queue.sync { _ = cache.removeValue(forKey: key) }
+        queue.sync { removeDirtyLocked(forKey: key) }
     }
 
     public func removeObject(forKey key: String) {
-        queue.sync { _ = cache.removeValue(forKey: key) }
+        queue.sync { removeDirtyLocked(forKey: key) }
     }
 
     /// Flush in-memory cache to disk. No-op for the sandboxed extension.
@@ -237,22 +258,46 @@ public class SharedPreferenceStore {
         return realHomeDirectory().appendingPathComponent(relativePath)
     }
 
-    /// Must be called within `queue.sync`. Writes cache to disk.
+    /// Must be called within `queue.sync`. Merges dirty keys with the latest on-disk plist
+    /// and writes atomically. Returns `true` immediately if there are no local pending changes.
     @discardableResult
     private func _synchronizeUnsafe() -> Bool {
         guard canWrite else { return false }
+        if dirtyValues.isEmpty && dirtyRemovals.isEmpty {
+            return true
+        }
+
+        // Re-read the latest on-disk plist before writing so edits from other processes
+        // are preserved when merging our locally modified keys.
+        var merged: [String: Any]
+        if let diskDict = NSDictionary(contentsOf: fileURL) as? [String: Any] {
+            merged = diskDict
+        } else if !FileManager.default.fileExists(atPath: fileURL.path) {
+            merged = [:]
+        } else {
+            merged = cache
+        }
+        for key in dirtyRemovals {
+            merged.removeValue(forKey: key)
+        }
+        for (key, value) in dirtyValues {
+            merged[key] = value
+        }
 
         // Validate that all values are plist-serializable before writing
         guard PropertyListSerialization.propertyList(
-            cache, isValidFor: .xml
+            merged, isValidFor: .xml
         ) else {
             os_log("Cache contains non-plist-serializable values — write skipped. Keys: %{public}@",
-                   log: logger, type: .error, Array(cache.keys).joined(separator: ", "))
+                   log: logger, type: .error, Array(merged.keys).joined(separator: ", "))
             return false
         }
 
-        let success = (cache as NSDictionary).write(to: fileURL, atomically: true)
+        let success = (merged as NSDictionary).write(to: fileURL, atomically: true)
         if success {
+            cache = merged
+            dirtyValues.removeAll()
+            dirtyRemovals.removeAll()
             lastFingerprint = Self.fileFingerprint(of: fileURL)
         } else {
             os_log("Failed to write preferences to %{private}@", log: logger, type: .error, fileURL.path)
@@ -271,16 +316,26 @@ public class SharedPreferenceStore {
         lastFingerprint = current
     }
 
-    /// Must be called within `queue.sync`.
+    /// Must be called within `queue.sync`. Replays any pending local dirty keys on top of
+    /// newly loaded disk contents so external writes never clobber unsaved local edits.
     private func reloadFromDisk() {
+        var loaded: [String: Any]
         if let dict = NSDictionary(contentsOf: fileURL) as? [String: Any] {
-            cache = dict
+            loaded = dict
         } else if FileManager.default.fileExists(atPath: fileURL.path) {
             os_log("WARNING: plist at %{private}@ exists but failed to parse — keeping cached values",
                    log: logger, type: .error, fileURL.path)
+            loaded = cache
         } else {
-            cache = [:]
+            loaded = [:]
         }
+        for key in dirtyRemovals {
+            loaded.removeValue(forKey: key)
+        }
+        for (key, value) in dirtyValues {
+            loaded[key] = value
+        }
+        cache = loaded
     }
 
     private static func fileFingerprint(of url: URL) -> FileFingerprint? {

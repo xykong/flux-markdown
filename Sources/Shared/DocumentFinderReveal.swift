@@ -12,9 +12,12 @@ enum DocumentFinderReveal {
         case unreadable(error: NSError)
     }
 
+    static let finderGuidanceKey = "The document could not be revealed in Finder. Open its containing folder or copy its path to locate it."
+
     struct FailurePresentation {
         let reason: IncidentReason
         let error: Error
+        let guidance: String
         let recoveryTitle: String
         let recoveryAction: () -> Void
     }
@@ -77,7 +80,9 @@ enum DocumentFinderReveal {
         for outcome: Outcome,
         originalURL: URL,
         openFolder: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
-        pasteboard: NSPasteboard = .general
+        pasteboard: NSPasteboard = .general,
+        onFolderOpenFailure: ((URL) -> Void)? = nil,
+        onCopyFailure: ((URL) -> Void)? = nil
     ) -> FailurePresentation? {
         switch outcome {
         case .revealed, .invalidURL:
@@ -87,10 +92,17 @@ enum DocumentFinderReveal {
                 return FailurePresentation(
                     reason: .resourceUnavailable,
                     error: error,
+                    guidance: finderGuidanceKey,
                     recoveryTitle: "Open Containing Folder",
                     recoveryAction: {
                         if !openFolder(parentDirectory) {
-                            _ = DocumentPathClipboard.copy(originalURL, to: pasteboard)
+                            // Never silently overwrite the user's clipboard when opening the folder fails;
+                            // present an explicit user-triggered "Copy Document Path" option instead.
+                            if let onFolderOpenFailure {
+                                onFolderOpenFailure(originalURL)
+                            } else {
+                                presentCopyPathFollowUp(for: originalURL, error: error, pasteboard: pasteboard, onCopyFailure: onCopyFailure)
+                            }
                         }
                     }
                 )
@@ -98,21 +110,70 @@ enum DocumentFinderReveal {
             return FailurePresentation(
                 reason: .resourceUnavailable,
                 error: error,
+                guidance: finderGuidanceKey,
                 recoveryTitle: "Copy Document Path",
                 recoveryAction: {
-                    _ = DocumentPathClipboard.copy(originalURL, to: pasteboard)
+                    if !DocumentPathClipboard.copy(originalURL, to: pasteboard) {
+                        if let onCopyFailure {
+                            onCopyFailure(originalURL)
+                        } else {
+                            presentSelectablePathFallback(for: originalURL)
+                        }
+                    }
                 }
             )
         case .unreadable(let error):
             return FailurePresentation(
                 reason: .operationFailed,
                 error: error,
+                guidance: finderGuidanceKey,
                 recoveryTitle: "Copy Document Path",
                 recoveryAction: {
-                    _ = DocumentPathClipboard.copy(originalURL, to: pasteboard)
+                    if !DocumentPathClipboard.copy(originalURL, to: pasteboard) {
+                        if let onCopyFailure {
+                            onCopyFailure(originalURL)
+                        } else {
+                            presentSelectablePathFallback(for: originalURL)
+                        }
+                    }
                 }
             )
         }
+    }
+
+    private static func presentCopyPathFollowUp(
+        for originalURL: URL,
+        error: Error,
+        pasteboard: NSPasteboard,
+        onCopyFailure: ((URL) -> Void)?
+    ) {
+        let incident = ErrorFeedback.capture(.link, error: error, reason: .resourceUnavailable)
+        ErrorFeedback.present(
+            incident,
+            guidance: finderGuidanceKey,
+            recoveryTitle: "Copy Document Path",
+            recovery: {
+                if !DocumentPathClipboard.copy(originalURL, to: pasteboard) {
+                    if let onCopyFailure {
+                        onCopyFailure(originalURL)
+                    } else {
+                        presentSelectablePathFallback(for: originalURL)
+                    }
+                }
+            }
+        )
+    }
+
+    private static func presentSelectablePathFallback(for originalURL: URL) {
+        let alert = NSAlert()
+        alert.messageText = ErrorFeedback.text("Copy Document Path")
+        alert.informativeText = ErrorFeedback.text(finderGuidanceKey)
+        let field = NSTextField(wrappingLabelWithString: originalURL.path)
+        field.isSelectable = true
+        field.frame = NSRect(x: 0, y: 0, width: 420, height: 48)
+        alert.accessoryView = field
+        alert.addButton(withTitle: ErrorFeedback.text("Close"))
+        alert.runModal()
     }
 
     static func revealWithFeedback(_ url: URL) {
@@ -121,6 +182,7 @@ enum DocumentFinderReveal {
             let incident = ErrorFeedback.capture(.link, error: presentation.error, reason: presentation.reason)
             ErrorFeedback.present(
                 incident,
+                guidance: presentation.guidance,
                 recoveryTitle: presentation.recoveryTitle,
                 recovery: presentation.recoveryAction
             )

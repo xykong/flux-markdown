@@ -1493,73 +1493,78 @@ struct MarkdownWebView: NSViewRepresentable {
             reloadFromDisk(url: url)
         }
 
-        private func showDestinationFailure(_ url: URL) {
+        private func showDestinationFailure(_ text: String) {
             showFailure(.link, recoveryTitle: "Copy Link", recovery: {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(LinkNavigation.clipboardText(for: url), forType: .string)
+                _ = NSPasteboard.general.setString(text, forType: .string)
             })
         }
+
+        private func showDestinationFailure(_ url: URL) {
+            showDestinationFailure(LinkNavigation.clipboardText(for: url))
+        }
+
         private func handleLinkClick(href: String) {
             if href == GitHubStar.repository.absoluteString {
                 GitHubStar.showRepository()
                 return
             }
-            if href.starts(with: "http://") || href.starts(with: "https://") {
-                if let url = URL(string: href) {
-                    os_log("🔵 Opening external URL: %{private}@", log: logger, type: .default, href)
-                    if !NSWorkspace.shared.open(url) { showDestinationFailure(url) }
-                }
-                return
-            }
-            
-            guard let fileURL = currentFileURL else {
-                os_log("🔴 Cannot resolve relative path: no current file URL", log: logger, type: .error)
-                return
-            }
-            
-            // Editor-style `path:line[:column]` targets (issue #71) resolve to their file
-            // plus a source line; plain local links keep their previous behavior.
-            guard let link = LinkNavigation.resolveLocalLink(href: href, relativeTo: fileURL) else { return }
-            let targetURL = link.url
-            let fragment = link.fragment
-            
-            os_log("🔵 Opening local file: %{private}@ anchor: %{private}@ line: %{public}@ (href: %{private}@)",
-                   log: logger, type: .default, targetURL.path, fragment ?? "(none)",
-                   link.line.map(String.init) ?? "(none)", href)
-            
-            switch LinkNavigation.action(for: link) {
-            case .openFluxMarkdown(let position):
-                let originState = ReadingJourneyStore.shared.state(for: fileURL) ?? .initial
-                let expectedScope = errorRegistry.scope
-                let expectedOrigin = fileURL
-                DocumentOpenSupport.resolveForOpeningAsync(targetURL) { [weak self] result in
-                    guard let self,
-                          self.errorRegistry.scope == expectedScope,
-                          self.currentFileURL == expectedOrigin else { return }
-                    switch result {
-                    case .failure(let error):
-                        self.showOpenFailure(error, for: targetURL, expectedScope: expectedScope, expectedOrigin: expectedOrigin)
-                    case .success(let resolvedURL):
-                        let id = position.map { DocumentPositionStore.shared.set($0, for: resolvedURL) }
-                        NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { [weak self] _, _, error in
-                            DispatchQueue.main.async {
-                                if let error {
-                                    if let id { DocumentPositionStore.shared.discard(for: resolvedURL, id: id) }
-                                    self?.showOpenFailure(error, for: resolvedURL, expectedScope: expectedScope, expectedOrigin: expectedOrigin)
-                                } else {
-                                    if let self,
-                                       self.errorRegistry.scope == expectedScope,
-                                       self.currentFileURL == expectedOrigin {
-                                        ReadingJourneyStore.shared.followedLink(from: expectedOrigin, state: originState, to: resolvedURL)
+
+            let expectedScope = errorRegistry.scope
+            let expectedOrigin = currentFileURL
+            LinkNavigation.routeHrefAsync(href, relativeTo: expectedOrigin) { [weak self] route in
+                guard let self,
+                      self.errorRegistry.scope == expectedScope,
+                      self.currentFileURL == expectedOrigin else { return }
+                switch route {
+                case .ignore:
+                    return
+                case .externalURL(let url):
+                    os_log("🔵 Opening external URL: %{private}@", log: self.logger, type: .default, url.absoluteString)
+                    if !NSWorkspace.shared.open(url) { self.showDestinationFailure(url) }
+                case .unsupportedScheme(let raw):
+                    os_log("🔵 Unsupported link scheme blocked", log: self.logger, type: .default)
+                    self.showDestinationFailure(raw)
+                case .localLink(let link):
+                    guard let fileURL = expectedOrigin else { return }
+                    let targetURL = link.url
+                    let fragment = link.fragment
+                    os_log("🔵 Opening local file: %{private}@ anchor: %{private}@ line: %{public}@",
+                           log: self.logger, type: .default, targetURL.lastPathComponent, fragment ?? "(none)",
+                           link.line.map(String.init) ?? "(none)")
+                    switch LinkNavigation.action(for: link) {
+                    case .openFluxMarkdown(let position):
+                        let originState = ReadingJourneyStore.shared.state(for: fileURL) ?? .initial
+                        DocumentOpenSupport.resolveForOpeningAsync(targetURL) { [weak self] result in
+                            guard let self,
+                                  self.errorRegistry.scope == expectedScope,
+                                  self.currentFileURL == fileURL else { return }
+                            switch result {
+                            case .failure(let error):
+                                self.showOpenFailure(error, for: targetURL, expectedScope: expectedScope, expectedOrigin: fileURL)
+                            case .success(let resolvedURL):
+                                let id = position.map { DocumentPositionStore.shared.set($0, for: resolvedURL) }
+                                NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { [weak self] _, _, error in
+                                    DispatchQueue.main.async {
+                                        if let error {
+                                            if let id { DocumentPositionStore.shared.discard(for: resolvedURL, id: id) }
+                                            self?.showOpenFailure(error, for: resolvedURL, expectedScope: expectedScope, expectedOrigin: fileURL)
+                                        } else {
+                                            if let self,
+                                               self.errorRegistry.scope == expectedScope,
+                                               self.currentFileURL == fileURL {
+                                                ReadingJourneyStore.shared.followedLink(from: fileURL, state: originState, to: resolvedURL)
+                                            }
+                                            NotificationCenter.default.post(name: DocumentPositionStore.notification, object: resolvedURL)
+                                        }
                                     }
-                                    NotificationCenter.default.post(name: DocumentPositionStore.notification, object: resolvedURL)
                                 }
                             }
                         }
+                    case .openExternally:
+                        if !NSWorkspace.shared.open(targetURL) { self.showDestinationFailure(targetURL) }
                     }
                 }
-            case .openExternally:
-                if !NSWorkspace.shared.open(targetURL) { showDestinationFailure(targetURL) }
             }
         }
         
@@ -1575,7 +1580,8 @@ struct MarkdownWebView: NSViewRepresentable {
                 return
             }
 
-            if url.scheme == "http" || url.scheme == "https" {
+            let lowerScheme = url.scheme?.lowercased()
+            if lowerScheme == "http" || lowerScheme == "https" || lowerScheme == "mailto" {
                 if !NSWorkspace.shared.open(url) { showDestinationFailure(url) }
                 decisionHandler(.cancel)
             } else if url.isFileURL && (url.pathExtension.lowercased() == "md" || url.pathExtension.lowercased() == "tsv") {

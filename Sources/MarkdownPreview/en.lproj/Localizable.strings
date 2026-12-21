@@ -243,3 +243,4 @@
 "FluxMarkdown could not relaunch automatically" = "FluxMarkdown could not relaunch automatically";
 "Your preference has been saved. Quit FluxMarkdown and open it again to apply the change." = "Your preference has been saved. Quit FluxMarkdown and open it again to apply the change.";
 "Quit FluxMarkdown" = "Quit FluxMarkdown";
+"The document could not be revealed in Finder. Open its containing folder or copy its path to locate it." = "The document could not be revealed in Finder. Open its containing folder or copy its path to locate it.";

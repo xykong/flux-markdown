@@ -7,6 +7,15 @@ struct WindowAccessor: NSViewRepresentable {
     private static let frameVersions = NSMapTable<NSWindow, NSUUID>(keyOptions: .weakMemory, valueOptions: .strongMemory)
     private static let initializedWindows = NSHashTable<NSWindow>.weakObjects()
     private static let preAttachSearchFrames = NSMapTable<NSWindow, NSValue>(keyOptions: .weakMemory, valueOptions: .strongMemory)
+    private static let programmaticFrameWindows = NSHashTable<NSWindow>.weakObjects()
+
+    static func invalidatePendingFrameApplications(for window: NSWindow) {
+        frameVersions.setObject(NSUUID(), forKey: window)
+    }
+
+    static func isProgrammaticFrameChange(for window: NSWindow) -> Bool {
+        programmaticFrameWindows.contains(window)
+    }
     static let minimumRestorableWindowSize = CGSize(width: 320, height: 200)
     private static let initialFrameReapplyDelays: [TimeInterval] = [0.20, 0.80]
     private static let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "WindowAccessor")
@@ -241,6 +250,8 @@ struct WindowAccessor: NSViewRepresentable {
     private static func applyFrame(_ frame: CGRect, to window: NSWindow) {
         guard !isInFullScreenContext(window) else { return }
         guard !framesApproximatelyEqual(window.frame, frame) else { return }
+        programmaticFrameWindows.add(window)
+        defer { programmaticFrameWindows.remove(window) }
         window.setFrame(frame, display: true)
     }
 
@@ -333,13 +344,33 @@ struct WindowAccessor: NSViewRepresentable {
             
             let center = NotificationCenter.default
             
+            observers.append(center.addObserver(forName: NSWindow.willStartLiveResizeNotification, object: window, queue: .main) { [weak self, weak window] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let window else { return }
+                    WindowAccessor.invalidatePendingFrameApplications(for: window)
+                    self.startupPhase = .settled
+                }
+            })
+
+            observers.append(center.addObserver(forName: NSWindow.didEndLiveResizeNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.startupPhase = .settled
+                    self?.saveFrame()
+                }
+            })
+
             observers.append(center.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.saveFrame() }
             })
 
             observers.append(center.addObserver(forName: NSWindow.willMoveNotification, object: window, queue: .main) { [weak self, weak window] _ in
                 MainActor.assumeIsolated {
-                    guard let self, let window, !window.inLiveResize, !WindowAccessor.isInFullScreenContext(window) else { return }
+                    guard let self, let window else { return }
+                    if !WindowAccessor.isProgrammaticFrameChange(for: window) && !self.isRestoringCrossScreenSize {
+                        WindowAccessor.invalidatePendingFrameApplications(for: window)
+                        self.startupPhase = .settled
+                    }
+                    guard !window.inLiveResize, !WindowAccessor.isInFullScreenContext(window) else { return }
                     self.frameBeforeScreenMove = window.frame
                     self.screenBeforeMoveID = self.lastScreenID ?? WindowAccessor.screenIdentifier(for: window.screen)
                 }

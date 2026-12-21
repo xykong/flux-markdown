@@ -39,7 +39,9 @@ final class ReadingJourneyStore:ObservableObject {
     private let key="readingSnapshots.v1"
     private var records: [Entry]=[]
     private(set) var history: [Entry]=[]
-    private(set) var cursor = -1
+    private(set) var committedCursor = -1
+    private var pendingTargetCursor: Int?
+    var cursor: Int { pendingTargetCursor ?? committedCursor }
     private var pending: [String: (token: UInt64, state: ReadingSnapshot)]=[:]
     private var navigationToken: UInt64 = 0
     init(defaults:UserDefaults = .standard) {
@@ -62,46 +64,86 @@ final class ReadingJourneyStore:ObservableObject {
         if let data=try? JSONEncoder().encode(records){defaults.set(data,forKey:key)}
         if history.indices.contains(cursor),history[cursor].path==path{history[cursor].state=state}
     }
-    private func start(_ entry:Entry) {
-        if history.indices.contains(cursor),history[cursor].path==entry.path {history[cursor]=entry}
-        else {history=Array(history.prefix(cursor+1));history.append(entry);cursor=history.count-1}
+    private static let maxHistoryEntries = 100
+
+    private func invalidateInFlightNavigation() {
+        navigationToken &+= 1
+        pendingTargetCursor = nil
+        pending.removeAll()
     }
-    private func append(_ entry:Entry) {
-        history=Array(history.prefix(cursor+1));history.append(entry)
-        if history.count>100{history.removeFirst()};cursor=history.count-1
+
+    private func start(_ entry: Entry) {
+        let base = committedCursor
+        if history.indices.contains(base), history[base].path == entry.path {
+            history[base] = entry
+        } else {
+            history = Array(history.prefix(base + 1))
+            history.append(entry)
+            committedCursor = history.count - 1
+        }
+    }
+
+    private func append(_ entry: Entry) {
+        history = Array(history.prefix(committedCursor + 1))
+        history.append(entry)
+        if history.count > Self.maxHistoryEntries {
+            history = Array(history.suffix(Self.maxHistoryEntries))
+        }
+        committedCursor = history.count - 1
+        pendingTargetCursor = nil
         changed()
     }
-    func jump(in url:URL,from before:ReadingSnapshot,to after:ReadingSnapshot) {
-        start(Entry(path:Self.path(url),state:before));append(Entry(path:Self.path(url),state:after));save(after,for:url)
+
+    func jump(in url: URL, from before: ReadingSnapshot, to after: ReadingSnapshot) {
+        invalidateInFlightNavigation()
+        start(Entry(path: Self.path(url), state: before))
+        append(Entry(path: Self.path(url), state: after))
+        save(after, for: url)
     }
-    func followedLink(from origin:URL,state:ReadingSnapshot,to target:URL) {
-        start(Entry(path:Self.path(origin),state:state));append(Entry(path:Self.path(target),state:self.state(for:target) ?? .initial))
+
+    func followedLink(from origin: URL, state: ReadingSnapshot, to target: URL) {
+        invalidateInFlightNavigation()
+        start(Entry(path: Self.path(origin), state: state))
+        append(Entry(path: Self.path(target), state: self.state(for: target) ?? .initial))
     }
-    func step(_ direction:Int,from url:URL,state:ReadingSnapshot)->Entry? {
-        save(state,for:url)
-        let next=cursor+(direction<0 ? -1:1)
-        guard history.indices.contains(next) else{return nil}
-        cursor=next;let entry=history[next];pending[entry.path]=(navigationToken, entry.state)
-        save(entry.state,for:entry.url)
+
+    func step(_ direction: Int, from url: URL, state: ReadingSnapshot) -> Entry? {
+        invalidateInFlightNavigation()
+        save(state, for: url)
+        let next = committedCursor + (direction < 0 ? -1 : 1)
+        guard history.indices.contains(next) else { return nil }
+        committedCursor = next
+        let entry = history[next]
+        pending[entry.path] = (navigationToken, entry.state)
+        save(entry.state, for: entry.url)
         changed()
         return entry
     }
-    func consumeRestore(for url:URL)->ReadingSnapshot? {pending.removeValue(forKey:Self.path(url))?.state}
-    func navigate(_ direction:Int,from url:URL,state:ReadingSnapshot,controller:DocumentOpening = NSDocumentController.shared) {
-        save(state,for:url)
-        let next=cursor+(direction<0 ? -1:1)
-        guard history.indices.contains(next) else{return}
-        let oldCursor=cursor
-        let entry=history[next]
+
+    func consumeRestore(for url: URL) -> ReadingSnapshot? {
+        let key = Self.path(url)
+        guard let item = pending.removeValue(forKey: key) else { return nil }
+        guard item.token == navigationToken else { return nil }
+        return item.state
+    }
+
+    func navigate(_ direction: Int, from url: URL, state: ReadingSnapshot, controller: DocumentOpening = NSDocumentController.shared) {
+        save(state, for: url)
+        let base = pendingTargetCursor ?? committedCursor
+        let next = base + (direction < 0 ? -1 : 1)
+        guard history.indices.contains(next) else { return }
+        let entry = history[next]
         navigationToken &+= 1
-        let token=navigationToken
-        cursor=next
+        let token = navigationToken
+        pendingTargetCursor = next
+        pending.removeAll()
         changed()
         DocumentOpenSupport.resolveForOpeningAsync(entry.url) { result in
             guard self.navigationToken == token else { return }
             switch result {
             case .failure(let error):
-                self.cursor=oldCursor
+                // Revert cleanly to the last truly committed document (never an unopened intermediate target).
+                self.pendingTargetCursor = nil
                 self.changed()
                 DocumentOpenSupport.captureOpenFailureAsync(error, for: entry.url) { incident in
                     let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: entry.url) { controller.openDocument(nil) }
@@ -110,15 +152,14 @@ final class ReadingJourneyStore:ObservableObject {
             case .success(let resolvedURL):
                 let resolvedKey = Self.path(resolvedURL)
                 self.pending[resolvedKey] = (token, entry.state)
-                self.save(entry.state, for: resolvedURL)
                 controller.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
-                    DispatchQueue.main.async {
+                    let complete = {
                         if let error {
                             if self.pending[resolvedKey]?.token == token {
                                 self.pending.removeValue(forKey: resolvedKey)
                             }
                             guard self.navigationToken == token else { return }
-                            self.cursor = oldCursor
+                            self.pendingTargetCursor = nil
                             self.changed()
                             DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { incident in
                                 let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: resolvedURL) { controller.openDocument(nil) }
@@ -131,9 +172,17 @@ final class ReadingJourneyStore:ObservableObject {
                                 }
                                 return
                             }
+                            if self.history.indices.contains(next) {
+                                self.committedCursor = next
+                            }
+                            self.pendingTargetCursor = nil
+                            self.save(entry.state, for: resolvedURL)
+                            self.changed()
                             NotificationCenter.default.post(name: Self.restore, object: resolvedURL)
                         }
                     }
+                    if Thread.isMainThread { complete() }
+                    else { DispatchQueue.main.async(execute: complete) }
                 }
             }
         }

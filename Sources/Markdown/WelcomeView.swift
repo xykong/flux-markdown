@@ -243,8 +243,11 @@ struct WelcomeView: View {
                 } else {
                     url = nil
                 }
-                if let url {
+                if let url, url.isFileURL {
                     lock.lock(); urls.append(url); lock.unlock()
+                } else {
+                    let invalidError = CocoaError(.fileReadUnsupportedScheme)
+                    lock.lock(); if firstError == nil { firstError = invalidError }; lock.unlock()
                 }
             }
         }

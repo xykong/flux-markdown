@@ -240,13 +240,13 @@ enum ErrorFeedback {
         SearchLaunchClient.reportError(data) { success in if !success { showDraft(IncidentDraft(incident), failed: true) } }
     }
 
-    static func present(_ incident: ErrorIncident, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil) {
+    static func present(_ incident: ErrorIncident, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil) {
         guard Thread.isMainThread else {
-            DispatchQueue.main.async { present(incident, recoveryTitle: recoveryTitle, recovery: recovery) }; return
+            DispatchQueue.main.async { present(incident, guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery) }; return
         }
         let draft = IncidentDraft(incident), alert = NSAlert()
         alert.messageText = text(incident.kind.title)
-        alert.informativeText = text(incident.guidance)
+        alert.informativeText = text(guidance ?? incident.guidance)
         if let recoveryTitle, recovery != nil { alert.addButton(withTitle: text(recoveryTitle)) }
         alert.addButton(withTitle: text("Report This Problem"))
         alert.addButton(withTitle: text("Close"))

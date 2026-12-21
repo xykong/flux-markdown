@@ -109,7 +109,8 @@ public class AppearancePreference: ObservableObject {
 
     private static func numericValue(for key: String, in dict: [String: Any]) -> Double {
         if let value = dict[key] as? NSNumber {
-            return value.doubleValue
+            let d = value.doubleValue
+            return d.isFinite ? d : 0
         }
 
         if let value = dict[key] as? Int {
@@ -117,14 +118,18 @@ public class AppearancePreference: ObservableObject {
         }
 
         if let value = dict[key] as? CGFloat {
-            return Double(value)
+            let d = Double(value)
+            return d.isFinite ? d : 0
         }
 
-        if let value = dict[key] as? String, let number = Double(value) {
+        if let value = dict[key] as? String, let number = Double(value), number.isFinite {
             return number
         }
 
-        return dict[key] as? Double ?? 0
+        if let d = dict[key] as? Double, d.isFinite {
+            return d
+        }
+        return 0
     }
 
     public var quickLookSize: CGSize? {
@@ -151,10 +156,13 @@ public class AppearancePreference: ObservableObject {
     public var zoomLevel: Double {
         get {
             let level = localStore.double(forKey: zoomLevelKey)
-            return level == 0 ? 1.0 : level
+            guard level.isFinite, level >= 0.5, level <= 3.0 else { return 1.0 }
+            return level
         }
         set {
-            localStore.set(newValue, forKey: zoomLevelKey)
+            guard newValue.isFinite else { return }
+            let clamped = min(3.0, max(0.5, newValue))
+            localStore.set(clamped, forKey: zoomLevelKey)
         }
     }
     
@@ -172,15 +180,40 @@ public class AppearancePreference: ObservableObject {
     private let showLineNumbersKey = "showLineNumbers"
     private let finderPaneFontSizeKey = "finderPaneFontSize"
 
+    static let baseFontSizeRange: ClosedRange<Double> = 10...32
+    static let finderPaneFontSizeRange: ClosedRange<Double> = 9...24
+
+    private static func validatedFontSize(_ raw: Any?, range: ClosedRange<Double>, defaultValue: Double) -> Double {
+        let parsed: Double?
+        if let n = raw as? NSNumber {
+            // Reject booleans bridged via NSNumber (`CFBooleanGetTypeID()`).
+            if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                parsed = nil
+            } else {
+                parsed = n.doubleValue
+            }
+        } else if let d = raw as? Double {
+            parsed = d
+        } else if let i = raw as? Int {
+            parsed = Double(i)
+        } else {
+            parsed = nil
+        }
+        guard let value = parsed, value.isFinite, range.contains(value) else {
+            return defaultValue
+        }
+        return value
+    }
+
     public var baseFontSize: Double {
         get {
-            let v = sharedStore.double(forKey: baseFontSizeKey)
-            return v == 0 ? 14 : v
+            Self.validatedFontSize(sharedStore.object(forKey: baseFontSizeKey), range: Self.baseFontSizeRange, defaultValue: 14)
         }
         set {
+            let sanitized = Self.validatedFontSize(newValue, range: Self.baseFontSizeRange, defaultValue: 14)
             objectWillChange.send()
-            recordSetting(key: baseFontSizeKey, newValue: newValue, source: .settings)
-            sharedStore.set(newValue, forKey: baseFontSizeKey)
+            recordSetting(key: baseFontSizeKey, newValue: sanitized, source: .settings)
+            sharedStore.set(sanitized, forKey: baseFontSizeKey)
             scheduleSyncToSharedStore()
         }
     }
@@ -320,13 +353,13 @@ public class AppearancePreference: ObservableObject {
 
     public var finderPaneFontSize: Double {
         get {
-            let v = sharedStore.double(forKey: finderPaneFontSizeKey)
-            return v == 0 ? 13 : v
+            Self.validatedFontSize(sharedStore.object(forKey: finderPaneFontSizeKey), range: Self.finderPaneFontSizeRange, defaultValue: 13)
         }
         set {
+            let sanitized = Self.validatedFontSize(newValue, range: Self.finderPaneFontSizeRange, defaultValue: 13)
             objectWillChange.send()
-            recordSetting(key: finderPaneFontSizeKey, newValue: newValue, source: .settings)
-            sharedStore.set(newValue, forKey: finderPaneFontSizeKey)
+            recordSetting(key: finderPaneFontSizeKey, newValue: sanitized, source: .settings)
+            sharedStore.set(sanitized, forKey: finderPaneFontSizeKey)
             scheduleSyncToSharedStore()
         }
     }
@@ -382,12 +415,14 @@ public class AppearancePreference: ObservableObject {
     }
 
     /// Force-flush any pending shared preference writes to disk immediately.
-    /// Called from applicationWillTerminate to ensure nothing is lost.
-    public func flushSharedPreferences() {
+    /// Returns true if shared preferences were persisted (or there were no pending writes).
+    @discardableResult
+    public func flushSharedPreferences() -> Bool {
         pendingSyncWorkItem?.cancel()
         pendingSyncWorkItem = nil
-        sharedStore.synchronize()
+        let saved = sharedStore.synchronize()
         history?.flush()
+        return saved
     }
     
     /// A snapshot includes only settings, never document state or paths.

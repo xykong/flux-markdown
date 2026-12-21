@@ -27,21 +27,35 @@ final class UpdateErrorUserDriver: SPUStandardUserDriver {
         dismissUpdateInstallation()
         let draft = IncidentDraft(ErrorFeedback.capture(.update, error: error, targetVersion: UpdateDelegate.shared.targetVersion))
         let response = presentRecovery(UpdateRecoveryPanel(draft: draft))
+        var shouldReportAfterAcknowledgement = (response == .alertSecondButtonReturn)
+        let shouldPrepareMaterialsAfterAcknowledgement = (response == UpdateRecoveryPanel.materialsResponse)
         defer {
             acknowledgement()
-            if response == .alertSecondButtonReturn { reportIncident(draft) }
-            if response == UpdateRecoveryPanel.materialsResponse { ErrorFeedback.prepareMaterials(draft) }
+            if shouldReportAfterAcknowledgement { reportIncident(draft) }
+            if shouldPrepareMaterialsAfterAcknowledgement { ErrorFeedback.prepareMaterials(draft) }
         }
         if response == .alertFirstButtonReturn, !openURL(Self.downloadURL) {
+            // Preserve the update incident context and offer contextual reporting right from
+            // the manual-download browser failure dialog, while keeping Sparkle acknowledgement once.
             let fallback = NSAlert()
             fallback.messageText = NSLocalizedString("Could Not Open Download Page", comment: "Browser launch failure")
             fallback.informativeText = NSLocalizedString("Copy the download link and paste it into your browser to download the latest version.", comment: "Manual browser fallback")
             fallback.accessoryView = downloadAddress()
             fallback.addButton(withTitle: NSLocalizedString("Copy Download Link", comment: "Copy official download address"))
             fallback.addButton(withTitle: NSLocalizedString("Close", comment: "Close recovery window"))
-            if presentAlert(fallback) == .alertFirstButtonReturn {
+            fallback.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
+            let fallbackResponse = presentAlert(fallback)
+            if fallbackResponse == .alertFirstButtonReturn {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(Self.downloadURL.absoluteString, forType: .string)
+                if !NSPasteboard.general.setString(Self.downloadURL.absoluteString, forType: .string) {
+                    // Clipboard write failed: re-present selectable URL so the user can copy manually or report.
+                    let retryResponse = presentAlert(fallback)
+                    if retryResponse == .alertThirdButtonReturn {
+                        shouldReportAfterAcknowledgement = true
+                    }
+                }
+            } else if fallbackResponse == .alertThirdButtonReturn {
+                shouldReportAfterAcknowledgement = true
             }
         }
     }
