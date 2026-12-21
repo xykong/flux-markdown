@@ -121,8 +121,9 @@ export and actual QuickLook acceptance evidence.
 
 Issue 64 actual App menu verification found native overlays missing from WebKit's external AX tree and an untranslated editor caption. NativeMagnifyingWebView now exposes IncidentNotice groups alongside its remote document tree; the App reuses the translated Open in External Editor key. Thirty targeted native tests pass, and actual HTML export on invalid math now exposes the translated recovery and contextual report controls in the external AX tree. This is not VoiceOver speech or report-delivery proof.
 
-## Document path clipboard
+## Document path clipboard & Reveal in Finder
 File → Copy Document Path (Command-Option-C) uses the focused saved document. Clipboard rejection captures `.copy` before presenting the shared native `ErrorFeedback` recovery/report surface; Retry retains the original URL and diagnostics contain no path. Unicode, spaces and shell punctuation are tested with an isolated pasteboard. No document/non-file URLs disable the action.
+File → Reveal in Finder (Command-Option-R), the document toolbar folder button, and the WebView context menu use `DocumentFinderReveal` on the active saved document. Filesystem checks run off the main thread; existing files (including inside hidden directories and symlinks) activate Finder via `NSWorkspace.shared.activateFileViewerSelecting`. If the file was moved or deleted while open, `.link` (`resourceUnavailable`) is captured without any file path in diagnostics and presented via shared `ErrorFeedback` with an executable **Open Containing Folder** recovery (or **Copy Document Path** when the parent folder is also unavailable). See [DEBUG_RELOAD_IMAGES_AND_REVEAL_IN_FINDER.md](DEBUG_RELOAD_IMAGES_AND_REVEAL_IN_FINDER.md).
 Recent-document reopening retains unavailable entries. Failed opens capture `.fileRead` and present shared native feedback with “Choose Another File”; the action opens the native file picker. The report excludes the document path.
 
 ## Promotion source association (implementation in progress)

@@ -84,6 +84,13 @@ struct MarkdownWebView: NSViewRepresentable {
         let webView = ResizableWKWebView(frame: .zero, configuration: webConfiguration)
         webView.appearance = NSAppearance(named: .aqua)
         webView.navigationDelegate = coordinator
+        webView.canRevealInFinder = { [weak coordinator] in
+            coordinator?.currentFileURL?.isFileURL == true
+        }
+        webView.revealInFinderHandler = { [weak coordinator] in
+            guard let url = coordinator?.currentFileURL, url.isFileURL else { return }
+            DocumentFinderReveal.revealWithFeedback(url)
+        }
         coordinator.currentWebView = webView
         coordinator.errorRegistry.onRecover = { [weak coordinator] incident in
             guard let coordinator else { return }
@@ -1184,10 +1191,13 @@ class ResizableWKWebView: NativeMagnifyingWebView {
 
     private var hasSetInitialSize = false
     private let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "ResizableWKWebView")
+    var canRevealInFinder: (() -> Bool)?
+    var revealInFinderHandler: (() -> Void)?
     
     override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
         super.willOpenMenu(menu, with: event)
         
+        var insertIndex = 0
         let findMenuItem = NSMenuItem(
             title: NSLocalizedString("Find...", comment: "Context menu search item"),
             action: #selector(triggerSearch),
@@ -1195,13 +1205,30 @@ class ResizableWKWebView: NativeMagnifyingWebView {
         )
         findMenuItem.keyEquivalentModifierMask = .command
         findMenuItem.target = self
+        menu.insertItem(findMenuItem, at: insertIndex)
+        insertIndex += 1
+
+        if canRevealInFinder?() == true, revealInFinderHandler != nil {
+            let revealMenuItem = NSMenuItem(
+                title: NSLocalizedString("Reveal in Finder", comment: "Context menu reveal in Finder item"),
+                action: #selector(triggerRevealInFinder),
+                keyEquivalent: "r"
+            )
+            revealMenuItem.keyEquivalentModifierMask = [.command, .option]
+            revealMenuItem.target = self
+            menu.insertItem(revealMenuItem, at: insertIndex)
+            insertIndex += 1
+        }
         
-        menu.insertItem(findMenuItem, at: 0)
-        menu.insertItem(NSMenuItem.separator(), at: 1)
+        menu.insertItem(NSMenuItem.separator(), at: insertIndex)
     }
     
     @objc func triggerSearch() {
         NotificationCenter.default.post(name: .toggleSearch, object: nil)
+    }
+
+    @objc func triggerRevealInFinder() {
+        revealInFinderHandler?()
     }
     
     override func viewDidMoveToWindow() {

@@ -35,7 +35,7 @@ final class ToolbarButtonHitAreaTests: XCTestCase {
 
         XCTAssertEqual(
             mainAppSource.components(separatedBy: "CircularToolbarIconButton(").count - 1,
-            7,
+            8,
             "Every main app floating toolbar control should use the SwiftUI wrapper for the shared native button."
         )
         XCTAssertFalse(
@@ -72,9 +72,10 @@ final class ToolbarButtonHitAreaTests: XCTestCase {
             "Small AppKit toolbar buttons should explicitly register a full-bounds tooltip rect so hover tips survive SwiftUI/QuickLook embedding."
         )
         XCTAssertTrue(
-            mainAppSource.contains("Reload File (⌘R)")
+            mainAppSource.contains("Reveal in Finder (⌥⌘R)")
+                && mainAppSource.contains("Reload File (⌘R)")
                 && mainAppSource.contains("Reset Zoom (⌘0)"),
-            "Main app refresh and reset zoom controls should keep their user-facing tooltip text."
+            "Main app reveal, refresh, and reset zoom controls should keep their user-facing tooltip text."
         )
         XCTAssertTrue(
             quickLookSource.contains("NSLocalizedString(\"Reload File (⌘R)\"")
@@ -89,7 +90,7 @@ final class ToolbarButtonHitAreaTests: XCTestCase {
         let mainAppSourcePath = root.appendingPathComponent("Sources/Markdown/MarkdownApp.swift").path
         let mainAppSource = try String(contentsOfFile: mainAppSourcePath, encoding: .utf8)
 
-        // WHEN the seven floating toolbar buttons are constructed.
+        // WHEN the eight floating toolbar buttons are constructed.
         let appearanceBindings = mainAppSource
             .components(separatedBy: "appearance: preference.currentMode.nsAppearance")
             .count - 1
@@ -97,7 +98,7 @@ final class ToolbarButtonHitAreaTests: XCTestCase {
         // THEN every button must receive the same explicit appearance as the preview.
         XCTAssertEqual(
             appearanceBindings,
-            7,
+            8,
             "Every main app toolbar button must resolve its native colors against the selected preview appearance, not an unrelated host appearance."
         )
     }

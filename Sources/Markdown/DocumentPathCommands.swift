@@ -13,6 +13,13 @@ struct DocumentPathCommands: Commands {
             }
             .keyboardShortcut("c", modifiers: [.command, .option])
             .disabled(url?.isFileURL != true)
+
+            Button(NSLocalizedString("Reveal in Finder", comment: "Reveal document in Finder")) {
+                guard let url, url.isFileURL else { return }
+                DocumentFinderReveal.revealWithFeedback(url)
+            }
+            .keyboardShortcut("r", modifiers: [.command, .option])
+            .disabled(url?.isFileURL != true)
         }
     }
 

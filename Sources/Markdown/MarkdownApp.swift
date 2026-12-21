@@ -421,6 +421,17 @@ private struct DocumentPreviewScene: View {
             }
 
             HStack(spacing: 8) {
+                if let fileURL = file.fileURL, fileURL.isFileURL {
+                    CircularToolbarIconButton(
+                        systemName: "folder",
+                        foregroundColor: Color(NSColor.labelColor),
+                        helpText: NSLocalizedString("Reveal in Finder (⌥⌘R)", comment: "Reveal in Finder tooltip"),
+                        appearance: preference.currentMode.nsAppearance
+                    ) {
+                        DocumentFinderReveal.revealWithFeedback(fileURL)
+                    }
+                }
+
                 CircularToolbarIconButton(
                     systemName: "arrow.clockwise",
                     foregroundColor: Color(NSColor.labelColor),
