@@ -61,6 +61,13 @@ final class AuditEpic4Tests: XCTestCase {
         XCTAssertNotNil(first.tailCheckpoint)
         XCTAssertGreaterThan(first.bytesScanned, 4096)
 
+        // Unchanged revision reuses checkpoint cleanly, scanning only the tail window instead of the whole prefix.
+        let unchanged = try PreviewFileReader.readTail(url, window: window, previous: first)
+        XCTAssertEqual(unchanged.content, first.content)
+        XCTAssertEqual(unchanged.startByte, first.startByte)
+        XCTAssertEqual(unchanged.startLine, first.startLine)
+        XCTAssertLessThan(unchanged.bytesScanned, first.bytesScanned / 2)
+
         // Append new prose to the same file
         let handle = try FileHandle(forWritingTo: url)
         try handle.seekToEnd()
@@ -73,19 +80,31 @@ final class AuditEpic4Tests: XCTestCase {
         XCTAssertEqual(incremental.content, full.content)
         XCTAssertEqual(incremental.startByte, full.startByte)
         XCTAssertEqual(incremental.startLine, full.startLine)
-        XCTAssertLessThan(incremental.bytesScanned, first.bytesScanned / 2)
 
-        // Rewrite head in-place while also appending -> checkpoint must invalidate and match full scan
-        let rewriter = try FileHandle(forWritingTo: url)
-        try rewriter.seek(toOffset: 0)
-        try rewriter.write(contentsOf: Data("REWRITTEN-HEAD\n\n".utf8))
-        try rewriter.seekToEnd()
-        try rewriter.write(contentsOf: Data("Final append\n\n".utf8))
-        try rewriter.close()
+        // Same-size middle edit that adds a newline between byte 64 and boundary must invalidate checkpoint.
+        let midOffset = UInt64(first.startByte / 2)
+        let midEditor = try FileHandle(forWritingTo: url)
+        try midEditor.seek(toOffset: midOffset)
+        try midEditor.write(contentsOf: Data("\n\n\n".utf8))
+        try midEditor.close()
 
-        let afterRewrite = try PreviewFileReader.readTail(url, window: window, previous: incremental)
+        let afterSameSizeMidEdit = try PreviewFileReader.readTail(url, window: window, previous: incremental)
+        let fullAfterSameSizeMidEdit = try PreviewFileReader.readTail(url, window: window)
+        XCTAssertEqual(afterSameSizeMidEdit.content, fullAfterSameSizeMidEdit.content)
+        XCTAssertEqual(afterSameSizeMidEdit.startLine, fullAfterSameSizeMidEdit.startLine)
+
+        // Growing file with middle-of-prefix edit (opening a fence in the skipped gap) must match full scan.
+        let fenceEditor = try FileHandle(forWritingTo: url)
+        try fenceEditor.seek(toOffset: midOffset)
+        try fenceEditor.write(contentsOf: Data("\n```\n".utf8))
+        try fenceEditor.seekToEnd()
+        try fenceEditor.write(contentsOf: Data("Final append\n\n".utf8))
+        try fenceEditor.close()
+
+        let afterRewrite = try PreviewFileReader.readTail(url, window: window, previous: afterSameSizeMidEdit)
         let fullAfterRewrite = try PreviewFileReader.readTail(url, window: window)
         XCTAssertEqual(afterRewrite.content, fullAfterRewrite.content)
+        XCTAssertEqual(afterRewrite.startByte, fullAfterRewrite.startByte)
         XCTAssertEqual(afterRewrite.startLine, fullAfterRewrite.startLine)
     }
 

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Atomic 0o600 file writes without a 0o644→chmod TOCTOU window.
@@ -35,6 +36,22 @@ enum PrivateFileWriter {
     }
 }
 
+/// Stable kernel-level identity of an opened regular file (device + inode).
+struct FileIdentity: Equatable, Hashable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+
+    init(device: dev_t, inode: ino_t) {
+        self.device = device
+        self.inode = inode
+    }
+
+    init(_ status: stat) {
+        self.device = status.st_dev
+        self.inode = status.st_ino
+    }
+}
+
 /// Safe multi-encoding text decoder for Markdown, plain text, and TSV documents.
 /// Supports UTF-8 (with or without BOM), UTF-16/UTF-32 (with BOM and conservative BOM-less UTF-16),
 /// and common legacy text encodings (GB18030, Big5, Shift-JIS, EUC-JP, EUC-KR, Windows-1252, Windows-1251),
@@ -69,6 +86,10 @@ enum DocumentTextDecoder {
         .windowsCP1252,
         .windowsCP1251,
     ]
+
+    static func isSingleByteLegacyEncoding(_ encoding: String.Encoding) -> Bool {
+        encoding == .windowsCP1252 || encoding == .windowsCP1251
+    }
 
     /// Detects fixed-width UTF-16/UTF-32 from a file header (BOM or conservative BOM-less UTF-16).
     static func detectFixedWidthUTF(_ header: Data) -> FixedWidthUTFInfo? {
@@ -108,6 +129,76 @@ enum DocumentTextDecoder {
         }
     }
 
+    /// Detects a definitive non-ASCII encoding from a prefix sample (returns `nil` for pure ASCII
+    /// or undetectable bytes so callers can defer detection until high bytes are seen).
+    static func detectEncoding(fromSample data: Data, truncated: Bool) -> String.Encoding? {
+        guard !data.isEmpty else { return nil }
+        if data.count >= 3 {
+            let b0 = data[data.startIndex], b1 = data[data.startIndex + 1], b2 = data[data.startIndex + 2]
+            if b0 == 0xEF && b1 == 0xBB && b2 == 0xBF {
+                return .utf8
+            }
+        }
+        guard data.contains(where: { $0 >= 0x80 }) else { return nil }
+        if let decoded = try? decode(data, truncated: truncated) {
+            return decoded.encoding
+        }
+        return nil
+    }
+
+    /// Decodes a byte slice using a known encoding determined earlier in the same document.
+    /// Avoids misinterpreting legacy bytes at a tail boundary as truncated UTF-8.
+    static func decode(
+        _ data: Data,
+        using encoding: String.Encoding,
+        truncatedStart: Bool,
+        truncatedEnd: Bool
+    ) throws -> String {
+        if data.isEmpty { return "" }
+        if encoding == .utf16LittleEndian || encoding == .utf16BigEndian
+            || encoding == .utf32LittleEndian || encoding == .utf32BigEndian {
+            return try decodeFixedWidthUTF(data, encoding: encoding, truncated: truncatedEnd)
+        }
+        guard !containsBinaryASCIIControlByte(data) else {
+            throw CocoaError(.fileReadInapplicableStringEncoding)
+        }
+        if encoding == .utf8 {
+            var slice = data
+            if truncatedStart {
+                let skip = min(3, slice.prefix { $0 >= 0x80 && $0 <= 0xBF }.count)
+                slice = slice.dropFirst(skip)
+            }
+            guard let text = truncatedEnd ? completeUTF8Prefix(slice) : String(data: slice, encoding: .utf8),
+                  !text.unicodeScalars.contains(where: isBinaryScalar) else {
+                throw CocoaError(.fileReadInapplicableStringEncoding)
+            }
+            return text
+        }
+        if isSingleByteLegacyEncoding(encoding) {
+            guard let text = String(data: data, encoding: encoding),
+                  !text.unicodeScalars.contains(where: isBinaryScalar) else {
+                throw CocoaError(.fileReadInapplicableStringEncoding)
+            }
+            return text
+        }
+        // Multi-byte legacy encoding (GB18030, Big5, Shift-JIS, EUC-JP, EUC-KR):
+        // drop the minimal leading/trailing partial-character bytes only when cut mid-character.
+        let maxLeadDrop = truncatedStart ? min(3, data.count) : 0
+        let maxTrailDrop = truncatedEnd ? min(3, data.count) : 0
+        for leadDrop in 0...maxLeadDrop {
+            let leadTrimmed = leadDrop == 0 ? data : data.dropFirst(leadDrop)
+            let localMaxTrail = min(maxTrailDrop, leadTrimmed.count)
+            for trailDrop in 0...localMaxTrail {
+                let slice = trailDrop == 0 ? leadTrimmed : leadTrimmed.dropLast(trailDrop)
+                if let text = String(data: slice, encoding: encoding),
+                   !text.unicodeScalars.contains(where: isBinaryScalar) {
+                    return text
+                }
+            }
+        }
+        throw CocoaError(.fileReadInapplicableStringEncoding)
+    }
+
     static func decode(_ data: Data, truncated: Bool = false) throws -> Decoded {
         if data.isEmpty {
             return Decoded(text: "", encoding: .utf8, hasBOM: false)
@@ -132,7 +223,8 @@ enum DocumentTextDecoder {
             let b0 = data[data.startIndex], b1 = data[data.startIndex + 1], b2 = data[data.startIndex + 2]
             if b0 == 0xEF && b1 == 0xBB && b2 == 0xBF {
                 let payload = data.dropFirst(3)
-                guard let text = truncated ? completeUTF8Prefix(payload) : String(data: payload, encoding: .utf8) else {
+                guard !containsBinaryASCIIControlByte(payload),
+                      let text = truncated ? completeUTF8Prefix(payload) : String(data: payload, encoding: .utf8) else {
                     throw CocoaError(.fileReadInapplicableStringEncoding)
                 }
                 return Decoded(text: text, encoding: .utf8, hasBOM: true)
@@ -159,8 +251,9 @@ enum DocumentTextDecoder {
             return Decoded(text: text, encoding: bomless, hasBOM: false)
         }
 
-        // 5. Fast path: strict UTF-8 (covers ASCII and UTF-8 without BOM).
-        if let text = truncated ? completeUTF8Prefix(data) : String(data: data, encoding: .utf8) {
+        // 5. Fast path: strict UTF-8 (covers ASCII and UTF-8 without BOM), rejecting binary controls.
+        if !containsBinaryASCIIControlByte(data),
+           let text = truncated ? completeUTF8Prefix(data) : String(data: data, encoding: .utf8) {
             return Decoded(text: text, encoding: .utf8, hasBOM: false)
         }
 
@@ -197,7 +290,8 @@ enum DocumentTextDecoder {
             }
         }
 
-        guard let text = decodeStrict(data, encoding: detected, truncated: truncated) else {
+        guard let text = decodeStrict(data, encoding: detected, truncated: truncated),
+              !text.unicodeScalars.contains(where: isBinaryScalar) else {
             throw CocoaError(.fileReadInapplicableStringEncoding)
         }
 
@@ -295,11 +389,58 @@ enum DocumentTextDecoder {
         (byte >= 0x20 && byte <= 0x7E) || byte == 0x09 || byte == 0x0A || byte == 0x0C || byte == 0x0D
     }
 
+    private static func isBinaryASCIIControlByte(_ byte: UInt8) -> Bool {
+        byte == 0x00 || byte == 0x7F || (byte < 0x20 && byte != 0x09 && byte != 0x0A && byte != 0x0C && byte != 0x0D)
+    }
+
+    private static func containsBinaryASCIIControlByte(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            for b in bytes where isBinaryASCIIControlByte(b) {
+                return true
+            }
+            return false
+        }
+    }
+
     private static func isBinaryScalar(_ scalar: Unicode.Scalar) -> Bool {
         let v = scalar.value
         if v == 0 || v == 0x7F { return true }
         if v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0C && v != 0x0D { return true }
         return false
+    }
+
+    /// Returns true only if `tail` is a genuinely completable leading prefix of a valid UTF-8 scalar,
+    /// enforcing lead-specific second-byte bounds (rejecting overlong E0 80, surrogate ED A0, out-of-range F4 90/BF).
+    private static func isValidIncompleteUTF8Tail(_ tail: [UInt8]) -> Bool {
+        guard let lead = tail.first, !tail.isEmpty else { return false }
+        let expected: Int
+        if (0xC2...0xDF).contains(lead) {
+            expected = 2
+        } else if (0xE0...0xEF).contains(lead) {
+            expected = 3
+        } else if (0xF0...0xF4).contains(lead) {
+            expected = 4
+        } else {
+            return false
+        }
+        guard tail.count < expected else { return false }
+        if tail.count >= 2 {
+            let b1 = tail[1]
+            let validSecond: Bool
+            switch lead {
+            case 0xE0: validSecond = (0xA0...0xBF).contains(b1)
+            case 0xED: validSecond = (0x80...0x9F).contains(b1)
+            case 0xF0: validSecond = (0x90...0xBF).contains(b1)
+            case 0xF4: validSecond = (0x80...0x8F).contains(b1)
+            default:   validSecond = (0x80...0xBF).contains(b1)
+            }
+            guard validSecond else { return false }
+        }
+        if tail.count >= 3 {
+            guard (0x80...0xBF).contains(tail[2]) else { return false }
+        }
+        return true
     }
 
     private struct ByteScan {
@@ -323,7 +464,7 @@ enum DocumentTextDecoder {
             while i < count {
                 let b = bytes[i]
                 if b < 0x80 {
-                    if b == 0x00 || b == 0x7F || (b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0C && b != 0x0D) {
+                    if isBinaryASCIIControlByte(b) {
                         result.hasBinaryControlByte = true
                         return result
                     }
@@ -364,11 +505,11 @@ enum DocumentTextDecoder {
                             continue
                         }
                     } else {
-                        let rem = count - i
-                        if rem == 1 || (bytes[i + 1] >= 0x80 && bytes[i + 1] <= 0xBF) {
-                            result.trailingIncompleteUTF8Bytes = rem
+                        let tail = Array(bytes[i..<count])
+                        if isValidIncompleteUTF8Tail(tail) {
+                            result.trailingIncompleteUTF8Bytes = tail.count
                         }
-                        result.invalidNonASCIIBytes += rem
+                        result.invalidNonASCIIBytes += tail.count
                         break
                     }
                 } else if b >= 0xF0 && b <= 0xF4 {
@@ -385,11 +526,11 @@ enum DocumentTextDecoder {
                             continue
                         }
                     } else {
-                        let rem = count - i
-                        var allCont = true
-                        for k in 1..<rem where !(0x80...0xBF).contains(bytes[i + k]) { allCont = false; break }
-                        if allCont { result.trailingIncompleteUTF8Bytes = rem }
-                        result.invalidNonASCIIBytes += rem
+                        let tail = Array(bytes[i..<count])
+                        if isValidIncompleteUTF8Tail(tail) {
+                            result.trailingIncompleteUTF8Bytes = tail.count
+                        }
+                        result.invalidNonASCIIBytes += tail.count
                         break
                     }
                 }
@@ -481,16 +622,16 @@ enum DocumentTextDecoder {
         return nil
     }
 
-    /// Decodes UTF-8, leaving out only an incomplete final character. A valid
-    /// character has at most four bytes; malformed bytes are never concealed.
-    fileprivate static func completeUTF8Prefix(_ data: Data) -> String? {
+    /// Decodes UTF-8, leaving out only a genuinely completable incomplete final character.
+    /// Malformed or impossible UTF-8 prefixes (such as E0 80, ED A0, F4 BF) are never concealed.
+    static func completeUTF8Prefix(_ data: Data) -> String? {
+        guard !containsBinaryASCIIControlByte(data) else { return nil }
         if let text = String(data: data, encoding: .utf8) { return text }
+        guard !data.isEmpty else { return "" }
         for removed in 1...min(3, data.count) {
             let prefix = data.dropLast(removed)
             let tail = Array(data.suffix(removed))
-            let lead = tail.first ?? 0
-            let expected = lead >= 0xC2 && lead <= 0xDF ? 2 : lead >= 0xE0 && lead <= 0xEF ? 3 : lead >= 0xF0 && lead <= 0xF4 ? 4 : 0
-            if expected > removed && tail.dropFirst().allSatisfy({ $0 >= 0x80 && $0 <= 0xBF }),
+            if isValidIncompleteUTF8Tail(tail),
                let text = String(data: prefix, encoding: .utf8) {
                 return text
             }
@@ -499,24 +640,211 @@ enum DocumentTextDecoder {
     }
 }
 
-/// Read at most maxBytes + 1, so a changed file cannot bypass a prior stat limit.
+/// Descriptor-safe bounded regular-file reader (single `open`/`openat` + `fstat` + bounded `read` on the same fd).
 enum BoundedFileReader {
     static let documentLimit = 32 * 1024 * 1024
-    static func read(_ url: URL, maxBytes: Int) throws -> Data {
-        var metadataURL = url
-        metadataURL.removeAllCachedResourceValues()
-        let values = try metadataURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        guard values.isRegularFile == true else {
+
+    private static func mapPOSIXError(_ err: Int32, symlinkAsUnsupportedScheme: Bool = false) -> Error {
+        switch err {
+        case ENOENT, ENOTDIR:
+            return CocoaError(.fileReadNoSuchFile)
+        case ELOOP:
+            return CocoaError(symlinkAsUnsupportedScheme ? .fileReadUnsupportedScheme : .fileReadNoPermission)
+        case EACCES, EPERM:
+            return CocoaError(.fileReadNoPermission)
+        case EISDIR:
+            return CocoaError(.fileReadUnsupportedScheme)
+        default:
+            return NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+    }
+
+    private static func validateRelativeComponents(_ components: [String]) throws {
+        guard !components.isEmpty else { throw CocoaError(.fileReadNoPermission) }
+        for component in components {
+            guard !component.isEmpty,
+                  component != ".",
+                  component != "..",
+                  !component.contains("/"),
+                  !component.contains("\0") else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+        }
+    }
+
+    /// Walks intermediate directories relative to `rootURL` using `openat(..., O_DIRECTORY | O_NOFOLLOW)`
+    /// and returns the owned directory descriptor of the leaf's parent directory plus the leaf name.
+    private static func openParentDirectoryNoFollow(
+        relativeTo rootURL: URL,
+        relativeComponents: [String]
+    ) throws -> (dirFD: Int32, leafName: String) {
+        try validateRelativeComponents(relativeComponents)
+        var currentFD: Int32 = rootURL.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { errno = EINVAL; return -1 }
+            return Darwin.open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        }
+        guard currentFD >= 0 else { throw mapPOSIXError(errno) }
+
+        for dirComponent in relativeComponents.dropLast() {
+            let nextFD: Int32 = dirComponent.withCString { cName in
+                Darwin.openat(currentFD, cName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            }
+            let savedErrno = errno
+            Darwin.close(currentFD)
+            guard nextFD >= 0 else { throw mapPOSIXError(savedErrno) }
+            currentFD = nextFD
+        }
+        return (currentFD, relativeComponents.last!)
+    }
+
+    /// Securely stats a regular file beneath `rootURL` without following any symlink component.
+    /// Does not require read permission on the leaf file itself (useful for allowlist/stat accounting).
+    static func statSecureNoFollow(
+        relativeTo rootURL: URL,
+        relativeComponents: [String]
+    ) throws -> (identity: FileIdentity, size: UInt64, stat: stat) {
+        let (dirFD, leaf) = try openParentDirectoryNoFollow(relativeTo: rootURL, relativeComponents: relativeComponents)
+        defer { Darwin.close(dirFD) }
+        var st = stat()
+        let rc: Int32 = leaf.withCString { cName in
+            Darwin.fstatat(dirFD, cName, &st, AT_SYMLINK_NOFOLLOW)
+        }
+        guard rc == 0 else { throw mapPOSIXError(errno) }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw (st.st_mode & S_IFMT) == S_IFLNK
+                ? CocoaError(.fileReadNoPermission)
+                : CocoaError(.fileReadUnsupportedScheme)
+        }
+        guard st.st_size >= 0 else { throw CocoaError(.fileReadUnknown) }
+        return (FileIdentity(st), UInt64(st.st_size), st)
+    }
+
+    /// Opens a regular file beneath `rootURL` without following any symlink component,
+    /// returning an owned descriptor and its `fstat` metadata.
+    static func openSecureNoFollow(
+        relativeTo rootURL: URL,
+        relativeComponents: [String]
+    ) throws -> (fd: Int32, stat: stat) {
+        let (dirFD, leaf) = try openParentDirectoryNoFollow(relativeTo: rootURL, relativeComponents: relativeComponents)
+        let leafFD: Int32 = leaf.withCString { cName in
+            Darwin.openat(dirFD, cName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
+        let savedErrno = errno
+        Darwin.close(dirFD)
+        guard leafFD >= 0 else { throw mapPOSIXError(savedErrno) }
+
+        var st = stat()
+        guard Darwin.fstat(leafFD, &st) == 0 else {
+            let err = errno
+            Darwin.close(leafFD)
+            throw mapPOSIXError(err)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            Darwin.close(leafFD)
             throw CocoaError(.fileReadUnsupportedScheme)
         }
-        guard (values.fileSize ?? 0) <= maxBytes else {
+        return (leafFD, st)
+    }
+
+    /// Reads at most `maxBytes` from an already-opened regular-file descriptor verified via `fstat`.
+    static func read(
+        fromFileDescriptor fd: Int32,
+        stat: stat,
+        maxBytes: Int,
+        expectedIdentity: FileIdentity? = nil,
+        shouldCancel: (() -> Bool)? = nil
+    ) throws -> Data {
+        guard maxBytes >= 0 else { throw CocoaError(.fileReadTooLarge) }
+        guard (stat.st_mode & S_IFMT) == S_IFREG else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        if let expectedIdentity {
+            guard FileIdentity(stat) == expectedIdentity else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+        }
+        guard stat.st_size >= 0 && UInt64(stat.st_size) <= UInt64(maxBytes) else {
             throw CocoaError(.fileReadTooLarge)
         }
-        let file = try FileHandle(forReadingFrom: url)
-        defer { try? file.close() }
-        let data = try file.read(upToCount: maxBytes + 1) ?? Data()
-        guard data.count <= maxBytes else { throw CocoaError(.fileReadTooLarge) }
+        if shouldCancel?() == true { throw CocoaError(.userCancelled) }
+
+        let initialCapacity = min(Int(stat.st_size), min(maxBytes, 1024 * 1024))
+        var data = Data()
+        data.reserveCapacity(initialCapacity)
+        let chunkSize = 64 * 1024
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+
+        while true {
+            if shouldCancel?() == true { throw CocoaError(.userCancelled) }
+            let remaining = (maxBytes + 1) - data.count
+            if remaining <= 0 {
+                throw CocoaError(.fileReadTooLarge)
+            }
+            let toRead = min(chunkSize, remaining)
+            let bytesRead = buffer.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, toRead)
+            }
+            if bytesRead < 0 {
+                if errno == EINTR { continue }
+                throw mapPOSIXError(errno)
+            }
+            if bytesRead == 0 {
+                break
+            }
+            data.append(buffer, count: bytesRead)
+            if data.count > maxBytes {
+                throw CocoaError(.fileReadTooLarge)
+            }
+        }
         return data
+    }
+
+    /// Descriptor-safe read beneath a trusted root directory with zero symlink traversal and optional identity pin.
+    static func readSecure(
+        relativeTo rootURL: URL,
+        relativeComponents: [String],
+        maxBytes: Int,
+        expectedIdentity: FileIdentity? = nil,
+        shouldCancel: (() -> Bool)? = nil
+    ) throws -> (data: Data, identity: FileIdentity, stat: stat) {
+        let (fd, st) = try openSecureNoFollow(relativeTo: rootURL, relativeComponents: relativeComponents)
+        defer { Darwin.close(fd) }
+        let data = try read(
+            fromFileDescriptor: fd,
+            stat: st,
+            maxBytes: maxBytes,
+            expectedIdentity: expectedIdentity,
+            shouldCancel: shouldCancel
+        )
+        return (data, FileIdentity(st), st)
+    }
+
+    /// Descriptor-safe regular-file read at `url` (single `open` + `fstat` + bounded read on the same fd).
+    static func read(
+        _ url: URL,
+        maxBytes: Int,
+        rejectSymlink: Bool = true,
+        expectedIdentity: FileIdentity? = nil,
+        shouldCancel: (() -> Bool)? = nil
+    ) throws -> Data {
+        let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (rejectSymlink ? O_NOFOLLOW : 0)
+        let fd: Int32 = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { errno = EINVAL; return -1 }
+            return Darwin.open(path, flags)
+        }
+        guard fd >= 0 else { throw mapPOSIXError(errno, symlinkAsUnsupportedScheme: true) }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else { throw mapPOSIXError(errno) }
+        return try read(
+            fromFileDescriptor: fd,
+            stat: st,
+            maxBytes: maxBytes,
+            expectedIdentity: expectedIdentity,
+            shouldCancel: shouldCancel
+        )
     }
 }
 
@@ -527,7 +855,6 @@ enum MarkdownPreviewPolicy {
     static func readLimit(for url: URL) -> Int {
         url.pathExtension.lowercased() == "tsv" ? PreviewFileReader.previewLimit : previewLimit
     }
-
 }
 
 /// Localization keys for the incomplete-preview notice and the tail-window status line.
@@ -640,9 +967,16 @@ struct PreviewFileRevision: Equatable {
     let size: UInt64
     private let modified: timespec
     private let changed: timespec
+    fileprivate let flags: UInt32
+
+    var identity: FileIdentity { FileIdentity(device: device, inode: inode) }
 
     func hasSameIdentity(as other: PreviewFileRevision) -> Bool {
         device == other.device && inode == other.inode
+    }
+
+    var isAppendOnly: Bool {
+        (flags & UInt32(UF_APPEND | SF_APPEND)) != 0
     }
 
     fileprivate init(_ status: stat) throws {
@@ -652,6 +986,7 @@ struct PreviewFileRevision: Equatable {
         size = UInt64(status.st_size)
         modified = status.st_mtimespec
         changed = status.st_ctimespec
+        flags = status.st_flags
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -662,15 +997,16 @@ struct PreviewFileRevision: Equatable {
 }
 
 enum PreviewFileReader {
-    /// Captures scanner state at a line boundary <= cut so append-only Follow polls
-    /// scan only newly appended bytes instead of rescanning from byte 0.
+    /// Captures scanner state at a line boundary <= cut. Only reused when the file revision is
+    /// unchanged or OS-enforced append-only (`UF_APPEND`/`SF_APPEND`) guarantees the skipped prefix
+    /// could not have mutated in-place.
     struct TailScanCheckpoint {
         fileprivate let device: dev_t
         fileprivate let inode: ino_t
         let scanner: MarkdownLineScanner
         let lastLineWasBlank: Bool
-        let headSample: Data
-        let boundarySample: Data
+        let revision: PreviewFileRevision
+        let encoding: String.Encoding?
     }
 
     struct Snapshot {
@@ -684,6 +1020,8 @@ enum PreviewFileReader {
         var tailCheckpoint: TailScanCheckpoint? = nil
         /// Diagnostic metric: bytes scanned while locating the tail window start.
         var bytesScanned: UInt64 = 0
+        /// Detected text encoding of the document.
+        var encoding: String.Encoding = .utf8
     }
     static let previewLimit = 500 * 1024
 
@@ -703,21 +1041,46 @@ enum PreviewFileReader {
         return try PreviewFileRevision(status)
     }
 
-    private static func revision(of file: FileHandle) throws -> PreviewFileRevision {
+    private static func openRegularFile(_ url: URL) throws -> (file: FileHandle, revision: PreviewFileRevision) {
+        let fd: Int32 = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { errno = EINVAL; return -1 }
+            return Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        }
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
         var status = stat()
-        guard fstat(file.fileDescriptor, &status) == 0 else { throw CocoaError(.fileReadUnknown) }
-        return try PreviewFileRevision(status)
+        guard Darwin.fstat(fd, &status) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        do {
+            let revision = try PreviewFileRevision(status)
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            return (handle, revision)
+        } catch {
+            Darwin.close(fd)
+            throw error
+        }
     }
 
+    /// Reads the raw decoded head of a document up to `limit` bytes.
+    /// Does not inject synthetic wrappers (such as Mermaid fences for `.mmd`); callers
+    /// apply preview-only formatting via `WebRendererHost.prepareRenderContent`.
     static func read(_ url: URL, limit: Int = previewLimit) throws -> Snapshot {
-        _ = try revision(at: url)
-        let file = try FileHandle(forReadingFrom: url)
+        let (file, revision) = try openRegularFile(url)
         defer { try? file.close() }
-        let revision = try revision(of: file)
         let data = try file.read(upToCount: limit + 1) ?? Data()
-        let preview = try decode(data, limit: limit)
-        let content = wrapMermaidIfNeeded(preview.content, for: url)
-        return Snapshot(content: content, isTruncated: preview.isTruncated, revision: revision)
+        let truncated = data.count > limit
+        let prefix = Data(data.prefix(limit))
+        let decoded = try DocumentTextDecoder.decode(prefix, truncated: truncated)
+        return Snapshot(
+            content: decoded.text,
+            isTruncated: truncated,
+            revision: revision,
+            encoding: decoded.encoding
+        )
     }
 
     private static func readSample(_ file: FileHandle, at offset: UInt64, length: Int) -> Data {
@@ -734,21 +1097,33 @@ enum PreviewFileReader {
     /// outside a top-level fenced code block and follows a blank line. Without such
     /// a line it starts at the first line outside a fence after the cut, then at the
     /// first line after the cut, then at the first character boundary after it.
-    /// When `previous` carries a valid checkpoint for the same growing file, resumes
-    /// from the checkpoint in O(delta) instead of rescanning from byte 0.
-    static func readTail(_ url: URL, window: Int, previous: Snapshot? = nil) throws -> Snapshot {
-        _ = try revision(at: url)
-        let file = try FileHandle(forReadingFrom: url)
+    /// Reuses a previous checkpoint only when the file revision is identical or the OS
+    /// enforces append-only semantics (`UF_APPEND`/`SF_APPEND`), preventing silent line
+    /// or fence corruption from in-place middle-of-file edits.
+    static func readTail(
+        _ url: URL,
+        window: Int,
+        previous: Snapshot? = nil,
+        shouldCancel: (() -> Bool)? = nil
+    ) throws -> Snapshot {
+        let (file, revision) = try openRegularFile(url)
         defer { try? file.close() }
-        let revision = try revision(of: file)
         let size = revision.size
         let cut = size > UInt64(window) ? size - UInt64(window) : 0
         var headerSample = Data()
+        var detectedEncoding: String.Encoding? = nil
         if cut > 0 {
-            headerSample = readSample(file, at: 0, length: Int(min(4096, size)))
+            headerSample = readSample(file, at: 0, length: Int(min(64 * 1024, size)))
             if let fixedUTF = DocumentTextDecoder.detectFixedWidthUTF(headerSample) {
-                return try readFixedWidthUTFTail(file: file, url: url, revision: revision, cut: cut, info: fixedUTF)
+                return try readFixedWidthUTFTail(
+                    file: file,
+                    revision: revision,
+                    cut: cut,
+                    info: fixedUTF,
+                    shouldCancel: shouldCancel
+                )
             }
+            detectedEncoding = DocumentTextDecoder.detectEncoding(fromSample: headerSample, truncated: size > UInt64(headerSample.count))
             try file.seek(toOffset: 0)
         }
         var finder = WindowStartFinder(cut: cut, size: size)
@@ -758,22 +1133,19 @@ enum PreviewFileReader {
         var lastBeforeCutScanner = scanner
         var lastBeforeCutWasBlank = false
 
-        // Validate incremental checkpoint: same device/inode, non-shrinking, checkpoint <= cut,
-        // non-empty samples, and unchanged head + boundary samples (catches in-place head rewrites).
+        // Sound checkpoint reuse: only when the revision is completely unchanged,
+        // or the file is OS-enforced append-only and strictly grew.
         if cut > 0, let cp = previous?.tailCheckpoint,
            cp.device == revision.device, cp.inode == revision.inode,
-           let prevSize = previous?.revision.size, size >= prevSize,
-           cp.scanner.offset > 0, cp.scanner.offset <= cut,
-           !cp.headSample.isEmpty, !cp.boundarySample.isEmpty {
-            let headCheck = readSample(file, at: 0, length: cp.headSample.count)
-            let boundaryOffset = cp.scanner.offset >= UInt64(cp.boundarySample.count)
-                ? cp.scanner.offset - UInt64(cp.boundarySample.count) : 0
-            let boundaryCheck = readSample(file, at: boundaryOffset, length: cp.boundarySample.count)
-            if headCheck == cp.headSample && boundaryCheck == cp.boundarySample {
+           cp.scanner.offset > 0, cp.scanner.offset <= cut {
+            let canReuseUnchanged = (cp.revision == revision)
+            let canReuseAppendOnly = revision.isAppendOnly && size > cp.revision.size
+            if canReuseUnchanged || canReuseAppendOnly {
                 scanner = cp.scanner
                 lastBeforeCutScanner = cp.scanner
                 lastBeforeCutWasBlank = cp.lastLineWasBlank
                 scanned = cp.scanner.offset
+                if detectedEncoding == nil { detectedEncoding = cp.encoding }
                 finder = WindowStartFinder(cut: cut, size: size)
                 _ = finder.lineEnded(next: cp.scanner.offset, wasBlank: cp.lastLineWasBlank, lines: cp.scanner.line, inFence: cp.scanner.inFence)
                 try file.seek(toOffset: scanned)
@@ -783,9 +1155,17 @@ enum PreviewFileReader {
         }
 
         while cut > 0, finder.safe == nil, scanned < size {
+            if shouldCancel?() == true { throw CocoaError(.userCancelled) }
             // Drain each chunk at once; otherwise a 1 GiB scan holds every chunk until the read returns.
             let more = try autoreleasepool { () throws -> Bool in
                 guard let chunk = try file.read(upToCount: Int(min(4 * 1024 * 1024, size - scanned))), !chunk.isEmpty else { return false }
+                if detectedEncoding == nil, let highIdx = chunk.firstIndex(where: { $0 >= 0x80 }) {
+                    let sampleStart = max(chunk.startIndex, highIdx - 256)
+                    let sampleEnd = min(chunk.endIndex, sampleStart + 64 * 1024)
+                    let slice = Data(chunk[sampleStart..<sampleEnd])
+                    let isTrunc = (scanned + UInt64(sampleEnd - chunk.startIndex)) < size
+                    detectedEncoding = DocumentTextDecoder.detectEncoding(fromSample: slice, truncated: isTrunc)
+                }
                 scanned += UInt64(chunk.count)
                 bytesReadForScan += UInt64(chunk.count)
                 _ = chunk.withUnsafeBytes { bytes in
@@ -803,52 +1183,132 @@ enum PreviewFileReader {
             if !more { break }
         }
         var chosen: (byte: UInt64, line: Int) = cut == 0 ? (0, 0) : finder.start ?? (cut, -1)
-        if chosen.line < 0 {
-            // One line spans the cut: begin at the next UTF-8 character boundary.
-            try file.seek(toOffset: cut)
-            let probe = try file.read(upToCount: 4) ?? Data()
-            let skip = probe.prefix { $0 >= 0x80 && $0 <= 0xBF }.count
-            chosen = (cut + UInt64(skip), finder.linesBeforeCut)
+        let cutMidLine = chosen.line < 0
+        if cutMidLine {
+            if detectedEncoding == nil || detectedEncoding == .utf8 {
+                // One line spans the cut: begin at the next UTF-8 character boundary.
+                try file.seek(toOffset: cut)
+                let probe = try file.read(upToCount: 4) ?? Data()
+                let skip = probe.prefix { $0 >= 0x80 && $0 <= 0xBF }.count
+                chosen = (cut + UInt64(skip), finder.linesBeforeCut)
+            } else {
+                // Legacy encoding: do not strip valid 0x80...0xBF legacy bytes as UTF-8 continuations.
+                chosen = (cut, finder.linesBeforeCut)
+            }
         }
         if chosen.byte > 0 && chosen.byte < 3 && headerSample.starts(with: [0xEF, 0xBB, 0xBF]) {
             chosen.byte = 3
         }
         var checkpoint: TailScanCheckpoint? = nil
         if cut > 0 && lastBeforeCutScanner.offset > 0 {
-            let headSample = readSample(file, at: 0, length: Int(min(64, size)))
-            let boundaryLen = Int(min(64, lastBeforeCutScanner.offset))
-            let boundarySample = readSample(file, at: lastBeforeCutScanner.offset - UInt64(boundaryLen), length: boundaryLen)
-            if !headSample.isEmpty && !boundarySample.isEmpty {
-                checkpoint = TailScanCheckpoint(
-                    device: revision.device,
-                    inode: revision.inode,
-                    scanner: lastBeforeCutScanner,
-                    lastLineWasBlank: lastBeforeCutWasBlank,
-                    headSample: headSample,
-                    boundarySample: boundarySample
-                )
-            }
+            checkpoint = TailScanCheckpoint(
+                device: revision.device,
+                inode: revision.inode,
+                scanner: lastBeforeCutScanner,
+                lastLineWasBlank: lastBeforeCutWasBlank,
+                revision: revision,
+                encoding: detectedEncoding
+            )
         }
         try file.seek(toOffset: chosen.byte)
         let data = try file.read(upToCount: Int(size - chosen.byte)) ?? Data()
-        let decoded = try DocumentTextDecoder.decode(data, truncated: true).text
+
+        let decodedText: String
+        let finalEncoding: String.Encoding
+        if let known = detectedEncoding, known != .utf8 {
+            decodedText = try DocumentTextDecoder.decode(
+                data,
+                using: known,
+                truncatedStart: cutMidLine,
+                truncatedEnd: !DocumentTextDecoder.isSingleByteLegacyEncoding(known)
+            )
+            finalEncoding = known
+        } else if cut == 0 {
+            // Whole file fits inside the window: prefer non-truncated decode first so complete
+            // legacy text (such as Windows-1252 "Café") is not mistaken for a partial UTF-8 scalar,
+            // falling back to truncated UTF-8 only when an incomplete trailing sequence is present.
+            if let complete = try? DocumentTextDecoder.decode(data, truncated: false) {
+                decodedText = complete.text
+                finalEncoding = complete.encoding
+            } else {
+                let partial = try DocumentTextDecoder.decode(data, truncated: true)
+                decodedText = partial.text
+                finalEncoding = partial.encoding
+            }
+        } else {
+            let decoded = try DocumentTextDecoder.decode(data, truncated: true)
+            decodedText = decoded.text
+            finalEncoding = decoded.encoding
+        }
+
         return Snapshot(
-            content: wrapMermaidIfNeeded(decoded, for: url),
+            content: decodedText,
             isTruncated: false,
             revision: revision,
             startByte: chosen.byte,
             startLine: chosen.line,
             tailCheckpoint: checkpoint,
-            bytesScanned: bytesReadForScan
+            bytesScanned: bytesReadForScan,
+            encoding: finalEncoding
         )
+    }
+
+    private static func countFixedWidthLines(
+        file: FileHandle,
+        from startOffset: UInt64,
+        to endOffset: UInt64,
+        info: DocumentTextDecoder.FixedWidthUTFInfo,
+        shouldCancel: (() -> Bool)?
+    ) throws -> (lines: Int, bytesScanned: UInt64) {
+        guard endOffset > startOffset else { return (0, 0) }
+        let unit = info.unitBytes
+        let bigEndian = info.encoding == .utf16BigEndian || info.encoding == .utf32BigEndian
+        let alignedEnd = startOffset + ((endOffset - startOffset) / UInt64(unit)) * UInt64(unit)
+        try file.seek(toOffset: startOffset)
+        var pos = startOffset
+        var lines = 0
+        var scanned: UInt64 = 0
+        let chunkBytes = 1024 * 1024 // multiple of 4
+        while pos < alignedEnd {
+            if shouldCancel?() == true { throw CocoaError(.userCancelled) }
+            let toRead = Int(min(UInt64(chunkBytes), alignedEnd - pos))
+            guard let chunk = try file.read(upToCount: toRead), !chunk.isEmpty else { break }
+            let usable = (chunk.count / unit) * unit
+            chunk.withUnsafeBytes { raw in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                if unit == 2 {
+                    var i = 0
+                    while i + 1 < usable {
+                        let u: UInt16 = bigEndian
+                            ? (UInt16(bytes[i]) << 8) | UInt16(bytes[i + 1])
+                            : (UInt16(bytes[i + 1]) << 8) | UInt16(bytes[i])
+                        if u == 0x000A { lines += 1 }
+                        i += 2
+                    }
+                } else {
+                    var i = 0
+                    while i + 3 < usable {
+                        let u: UInt32 = bigEndian
+                            ? (UInt32(bytes[i]) << 24) | (UInt32(bytes[i + 1]) << 16) | (UInt32(bytes[i + 2]) << 8) | UInt32(bytes[i + 3])
+                            : (UInt32(bytes[i + 3]) << 24) | (UInt32(bytes[i + 2]) << 16) | (UInt32(bytes[i + 1]) << 8) | UInt32(bytes[i])
+                        if u == 0x0000_000A { lines += 1 }
+                        i += 4
+                    }
+                }
+            }
+            pos += UInt64(usable)
+            scanned += UInt64(usable)
+            if usable < toRead { break }
+        }
+        return (lines, scanned)
     }
 
     private static func readFixedWidthUTFTail(
         file: FileHandle,
-        url: URL,
         revision: PreviewFileRevision,
         cut: UInt64,
-        info: DocumentTextDecoder.FixedWidthUTFInfo
+        info: DocumentTextDecoder.FixedWidthUTFInfo,
+        shouldCancel: (() -> Bool)?
     ) throws -> Snapshot {
         let size = revision.size
         let bom = UInt64(info.bomLength)
@@ -859,42 +1319,69 @@ enum PreviewFileReader {
             startByte += unit - rem
         }
         if startByte > size { startByte = size }
+
+        let bigEndian = info.encoding == .utf16BigEndian || info.encoding == .utf32BigEndian
+
+        // Check whether startByte already sits right after a line break (or at BOM).
+        var alreadyAtLineBoundary = (startByte == bom)
+        if !alreadyAtLineBoundary && startByte >= bom + unit {
+            let prevUnitData = readSample(file, at: startByte - unit, length: info.unitBytes)
+            if prevUnitData.count == info.unitBytes {
+                let prevScalar: UInt32 = info.unitBytes == 2
+                    ? UInt32(DocumentTextDecoder.utf16Unit(in: prevUnitData, at: prevUnitData.startIndex, bigEndian: bigEndian))
+                    : DocumentTextDecoder.utf32Scalar(in: prevUnitData, at: prevUnitData.startIndex, bigEndian: bigEndian)
+                if prevScalar == 0x0A {
+                    alreadyAtLineBoundary = true
+                }
+            }
+        }
+
         try file.seek(toOffset: startByte)
         var rawTail = try file.read(upToCount: Int(size - startByte)) ?? Data()
 
-        let bigEndian = info.encoding == .utf16BigEndian || info.encoding == .utf32BigEndian
         if info.unitBytes == 2 && rawTail.count >= 2 {
             let firstUnit = DocumentTextDecoder.utf16Unit(in: rawTail, at: rawTail.startIndex, bigEndian: bigEndian)
             if (0xDC00...0xDFFF).contains(firstUnit) {
                 rawTail = rawTail.dropFirst(2)
                 startByte += 2
+                alreadyAtLineBoundary = false
             }
         }
 
-        // Advance to the start of the first complete line inside the tail window when present.
-        let step = info.unitBytes
-        var offset = 0
-        while offset + step <= rawTail.count {
-            let scalar: UInt32 = step == 2
-                ? UInt32(DocumentTextDecoder.utf16Unit(in: rawTail, at: rawTail.startIndex + offset, bigEndian: bigEndian))
-                : DocumentTextDecoder.utf32Scalar(in: rawTail, at: rawTail.startIndex + offset, bigEndian: bigEndian)
-            offset += step
-            if scalar == 0x0A && offset < rawTail.count {
-                rawTail = rawTail.dropFirst(offset)
-                startByte += UInt64(offset)
-                break
+        // Only advance past a partial line when the cut landed mid-line.
+        if !alreadyAtLineBoundary {
+            let step = info.unitBytes
+            var offset = 0
+            while offset + step <= rawTail.count {
+                let scalar: UInt32 = step == 2
+                    ? UInt32(DocumentTextDecoder.utf16Unit(in: rawTail, at: rawTail.startIndex + offset, bigEndian: bigEndian))
+                    : DocumentTextDecoder.utf32Scalar(in: rawTail, at: rawTail.startIndex + offset, bigEndian: bigEndian)
+                offset += step
+                if scalar == 0x0A && offset < rawTail.count {
+                    rawTail = rawTail.dropFirst(offset)
+                    startByte += UInt64(offset)
+                    break
+                }
             }
         }
 
+        let (startLine, bytesScanned) = try countFixedWidthLines(
+            file: file,
+            from: bom,
+            to: startByte,
+            info: info,
+            shouldCancel: shouldCancel
+        )
         let decoded = try DocumentTextDecoder.decodeFixedWidthUTF(rawTail, encoding: info.encoding, truncated: true)
         return Snapshot(
-            content: wrapMermaidIfNeeded(decoded, for: url),
+            content: decoded,
             isTruncated: false,
             revision: revision,
             startByte: startByte,
-            startLine: 0,
+            startLine: startLine,
             tailCheckpoint: nil,
-            bytesScanned: 0
+            bytesScanned: bytesScanned,
+            encoding: info.encoding
         )
     }
 

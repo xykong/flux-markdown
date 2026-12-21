@@ -1543,7 +1543,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     /// With `appended`, sends only text added to a followed document of `baseLength` UTF-16 units;
     /// the renderer asks for a full render when its retained source differs.
     private func renderPendingMarkdown(appending appended: String? = nil, toLength baseLength: Int = 0) {
-        guard let content = pendingMarkdown else {
+        guard let rawContent = pendingMarkdown else {
             os_log("🟡 renderPendingMarkdown called but pendingMarkdown is nil", log: logger, type: .debug)
             return
         }
@@ -1553,10 +1553,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return
         }
 
+        let capturedURL = self.currentURL
+        let isStandaloneMermaid = capturedURL?.pathExtension.lowercased() == "mmd"
+        let content = WebRendererHost.prepareRenderContent(rawContent, for: capturedURL, isSourceView: false)
+        let effectiveAppended: String? = isStandaloneMermaid ? nil : appended
+
         webView.evaluateJavaScript("window.clearDiffMarks && window.clearDiffMarks();", completionHandler: nil)
         os_log("🔵 renderPendingMarkdown called with content length: %d", log: logger, type: .debug, content.count)
         
-        guard let contentData = try? JSONSerialization.data(withJSONObject: [appended ?? content], options: []),
+        guard let contentData = try? JSONSerialization.data(withJSONObject: [effectiveAppended ?? content], options: []),
               let contentJsonArray = String(data: contentData, encoding: .utf8) else {
             followRenderBusy = false
             stopFollowing()
@@ -1568,13 +1573,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         
         let theme = currentThemeString()
         
-        let capturedURL = self.currentURL
         if capturedURL == nil {
             unreadableImageCause = nil
-            localSchemeHandler?.allowedFileURLs = []
+            localSchemeHandler?.invalidateResources()
         }
 
-        let capturedPrevMarkdown = self.prevMarkdown
+        let capturedPrevMarkdown = self.prevMarkdown.map { WebRendererHost.prepareRenderContent($0, for: capturedURL, isSourceView: false) }
         let capturedPreviewMode = self.currentPreviewMode
         let capturedFontSize: Double = (capturedPreviewMode == .compact)
             ? AppearancePreference.shared.finderPaneFontSize
@@ -1593,44 +1597,64 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self = self else { return }
+            let isObsolete: () -> Bool = { [weak self] in
+                guard let self else { return true }
+                return !self.renderVersion.isCurrent(capturedRenderVersion)
+            }
             
             let contextValue = capturedPreviewMode == .compact ? "finder" : "quicklook"
             var options: [String: Any] = ["theme": theme, "context": contextValue, "renderVersion": capturedRenderVersion]
             WebRendererHost.applyRenderingPreferences(to: &options, preferences: capturedPreferences)
             options["documentGeneration"] = capturedDocumentGeneration
             options["followFile"] = capturedFollowCapability
-            if appended != nil { options["followAppendBase"] = baseLength }
+            if effectiveAppended != nil { options["followAppendBase"] = baseLength }
             if capturedWindowStart > 0 { options["sourceLineStart"] = capturedWindowLine }
             options["selectionCopy"] = SelectionCopyBridge.enabled(expanded: capturedPreviewMode != .compact, visible: true, fileExtension: capturedURL?.pathExtension)
             if capturedURL?.pathExtension.lowercased() == "tsv" {
                 options["format"] = "tsv"
                 options["isTruncated"] = capturedTruncated
             }
-            let computedUnreadableImageCause: UnreadableImageCause?
-            let computedAllowedFileURLs: Set<URL>
+            let imageAnalysis: MarkdownImageDataCollector.AnalysisResult?
             if let url = capturedURL {
                 options.merge(ReadingJourneyBridge.options(for:url)){_,new in new}
                 options["filename"] = url.lastPathComponent
                 options["baseUrl"] = url.deletingLastPathComponent().path
                 let isTSV = url.pathExtension.lowercased() == "tsv"
-                computedAllowedFileURLs = isTSV ? [] : MarkdownImageDataCollector.referencedLocalImageURLs(
-                    from: url,
-                    content: content
-                )
-                let imageData = isTSV ? [:] : MarkdownImageDataCollector.collectImageData(from: url, content: content)
-                computedUnreadableImageCause = isTSV ? nil : MarkdownImageDataCollector.unreadableImageCause(
-                    from: url,
-                    content: content,
-                    readableRoots: MarkdownImageDataCollector.quickLookReadableRoots
-                )
-                if !imageData.isEmpty {
-                    options["imageData"] = imageData
+                if !isTSV {
+                    let analysis = MarkdownImageDataCollector.analyze(
+                        from: url,
+                        content: content,
+                        limits: .default,
+                        includeInlinePayload: true,
+                        readableRoots: MarkdownImageDataCollector.quickLookReadableRoots,
+                        shouldCancel: isObsolete
+                    )
+                    imageAnalysis = analysis
+                    if !analysis.inlinePayload.isEmpty {
+                        // Keep flat imageData for current web-renderer until Wave 2 also enables compact imageAssets/imageAliases;
+                        // collectImageData already enforces maxSerializedIPCBytes.
+                        var flatImageData: [String: String] = [:]
+                        var ipcBytes: UInt64 = 2
+                        let ipcLimit = MarkdownImageDataCollector.Limits.default.maxSerializedIPCBytes
+                        for (alias, assetID) in analysis.inlinePayload.aliases.sorted(by: { $0.key < $1.key }) {
+                            guard let dataURL = analysis.inlinePayload.assets[assetID] else { continue }
+                            let cost = UInt64(alias.utf8.count + dataURL.utf8.count + 6)
+                            guard ipcBytes <= ipcLimit, cost <= ipcLimit - ipcBytes else { continue }
+                            flatImageData[alias] = dataURL
+                            ipcBytes += cost
+                        }
+                        if !flatImageData.isEmpty {
+                            options["imageData"] = flatImageData
+                        }
+                    }
+                } else {
+                    imageAnalysis = nil
                 }
             } else {
-                computedUnreadableImageCause = nil
-                computedAllowedFileURLs = []
+                imageAnalysis = nil
             }
-            if appended == nil, let prev = capturedPrevMarkdown, !prev.isEmpty {
+            if isObsolete() { return }
+            if effectiveAppended == nil, let prev = capturedPrevMarkdown, !prev.isEmpty {
                 options["prevContent"] = prev
             }
             
@@ -1645,7 +1669,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 return
             }
             
-            let probeToken = appended == nil ? capturedURL.flatMap { QuickLookProbeEvidence.token(for: $0) } : nil
+            let probeToken = effectiveAppended == nil ? capturedURL.flatMap { QuickLookProbeEvidence.token(for: $0) } : nil
             let callJs = probeToken == nil
                 ? "return window.renderMarkdown(\(safeContentArg), \(optionsJson));"
                 : "await window.renderMarkdown(\(safeContentArg), \(optionsJson)); return window.verifyQuickLookProbe(probeHeading, probeBoldText);"
@@ -1653,14 +1677,22 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             await MainActor.run {
                 guard self.renderVersion.isCurrent(capturedRenderVersion), self.currentURL == capturedURL else { return }
                 if let url = capturedURL {
-                    self.localSchemeHandler?.baseDirectory = url.deletingLastPathComponent()
-                    self.localSchemeHandler?.allowedFileURLs = computedAllowedFileURLs
+                    if let analysis = imageAnalysis {
+                        self.localSchemeHandler?.setAuthorizedResources(
+                            analysis.authorizedResources,
+                            baseDirectory: analysis.canonicalBaseDirectory,
+                            prefixAliases: analysis.prefixAliases
+                        )
+                        self.unreadableImageCause = analysis.unreadableImageCause
+                    } else {
+                        self.localSchemeHandler?.setAuthorizedResources([], baseDirectory: url.deletingLastPathComponent())
+                        self.unreadableImageCause = nil
+                    }
                 }
-                self.unreadableImageCause = computedUnreadableImageCause
                 // One feedback generation per document, not per render: Follow updates of
                 // the same document keep their copy controls and incremental state.
                 let feedbackGeneration = self.errorRegistry.scope.uuidString
-                self.errorRegistry.sourceContext = { (content, capturedURL) }
+                self.errorRegistry.sourceContext = { (rawContent, capturedURL) }
                 ErrorFeedback.capture(.renderer, phase: .started, scope: self.errorRegistry.scope)
                 self.webView?.evaluateJavaScript("window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)');", completionHandler: nil)
                 self.logDiagnosticStage(.renderStarted)

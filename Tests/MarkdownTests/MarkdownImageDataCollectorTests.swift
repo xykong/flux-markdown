@@ -623,4 +623,171 @@ extension MarkdownImageDataCollectorTests {
         XCTAssertTrue(cliSource.contains("absoluteImageFolders:"), "CLIExporter must authorize absolute images inside the input document's folder")
         XCTAssertTrue(cliSource.contains(".hostApp"), "CLIExporter must use hostApp streaming image limits")
     }
+
+    // MARK: - Wave 1 Regressions (I1, I2, I3, I5, I6, I7, I8, F9, F11)
+
+    func testMalformedInputsScaleLinearlyWithoutQuadraticBlowup() {
+        let sizes = [500, 1000, 2000]
+        var unmatchedBracketOps: [Int] = []
+        var unclosedCommentOps: [Int] = []
+        for n in sizes {
+            let brackets = String(repeating: "![unclosed ", count: n)
+            unmatchedBracketOps.append(MarkdownImageDataCollector.scanImagePathMatchesForTesting(in: brackets).operations)
+
+            let comments = String(repeating: "<!-- unclosed ", count: n)
+            unclosedCommentOps.append(MarkdownImageDataCollector.scanImagePathMatchesForTesting(in: comments).operations)
+        }
+        // 4x input must remain well below 6x operations (quadratic would be ~16x).
+        XCTAssertLessThan(Double(unmatchedBracketOps[2]) / Double(max(1, unmatchedBracketOps[0])), 6.0)
+        XCTAssertLessThan(Double(unclosedCommentOps[2]) / Double(max(1, unclosedCommentOps[0])), 6.0)
+    }
+
+    func testCodeAndCommentMaskingMatchesCommonMarkBoundaries() throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let real1 = root.appendingPathComponent("between-ticks.png")
+        let real2 = root.appendingPathComponent("after-quote.png")
+        let real3 = root.appendingPathComponent("after-comment.png")
+        for url in [real1, real2, real3] { try Data([1, 2, 3]).write(to: url) }
+
+        let doc = root.appendingPathComponent("doc.md")
+        let markdown = """
+        Paragraph with an unmatched ` backtick.
+
+        ![real1](between-ticks.png)
+
+        Another paragraph with an unmatched ` backtick.
+
+        > ```
+        > ![inside-quote-fence](missing-in-quote.png)
+
+        ![real2](after-quote.png)
+
+        <!--
+        ```
+        -->
+
+        ![real3](after-comment.png)
+
+        Example indented code:
+
+            ![indented-example](missing-indented.png)
+        """
+
+        let urls = MarkdownImageDataCollector.referencedLocalImageURLs(from: doc, content: markdown)
+        XCTAssertEqual(urls, Set([real1, real2, real3]))
+        XCTAssertNil(MarkdownImageDataCollector.unreadableImageCause(from: doc, content: markdown, readableRoots: [root]))
+    }
+
+    func testExactHTMLAttributeTokenizationAndSinglePassEntityDecoding() throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let real = root.appendingPathComponent("real.png")
+        let gtAlt = root.appendingPathComponent("gt-alt.png")
+        let ampMd = root.appendingPathComponent("a&b.png")
+        let literalEntity = root.appendingPathComponent("a&#35;b.png")
+        let upperHex = root.appendingPathComponent("hex#1.png")
+        for url in [real, gtAlt, ampMd, literalEntity, upperHex] {
+            try Data([1, 2, 3]).write(to: url)
+        }
+
+        let doc = root.appendingPathComponent("doc.md")
+        let markdown = """
+        <img data-src="placeholder.png" src="real.png">
+        <img alt="a > b" src="gt-alt.png">
+        ![md-amp](a&amp;b.png)
+        <img src="a&amp;#35;b.png">
+        <img src="hex&#X23;1.png">
+        """
+
+        let urls = MarkdownImageDataCollector.referencedLocalImageURLs(from: doc, content: markdown)
+        XCTAssertEqual(urls, Set([real, gtAlt, ampMd, literalEntity, upperHex]))
+        XCTAssertNil(MarkdownImageDataCollector.unreadableImageCause(from: doc, content: markdown, readableRoots: [root]))
+    }
+
+    func testWHATWGSrcsetParsingAndMixedPercentEscapes() throws {
+        XCTAssertEqual(
+            MarkdownImageDataCollector.extractSrcsetURLs(from: "low,fi.png 1x, hi.png 2x"),
+            ["low,fi.png", "hi.png"]
+        )
+        XCTAssertEqual(
+            MarkdownImageDataCollector.extractSrcsetURLs(from: "data:image/gif;base64,R0lGODlh, hi.png 2x"),
+            ["data:image/gif;base64,R0lGODlh", "hi.png"]
+        )
+        XCTAssertEqual(
+            MarkdownImageDataCollector.extractSrcsetURLs(from: "a.png\u{0C}1x,\u{0C}b.png\u{0C}2x"),
+            ["a.png", "b.png"]
+        )
+        XCTAssertEqual(MarkdownImageDataCollector.decodePercentEscapesLenient("a%20b%.png"), "a b%.png")
+
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mixed = root.appendingPathComponent("a b%.png")
+        try Data([1, 2, 3]).write(to: mixed)
+        let doc = root.appendingPathComponent("doc.md")
+        let urls = MarkdownImageDataCollector.referencedLocalImageURLs(from: doc, content: "![mixed](a%20b%.png)")
+        XCTAssertEqual(urls, [mixed])
+    }
+
+    func testInlineAliasDeduplicationAndSerializedIPCBudget() throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let one = root.appendingPathComponent("one.png")
+        let two = root.appendingPathComponent("two.png")
+        try Data([1, 2, 3, 4]).write(to: one)
+        try Data([5, 6, 7, 8]).write(to: two)
+
+        let doc = root.appendingPathComponent("doc.md")
+        // Two spellings of `one.png` plus `two.png` -> must NOT double-charge `one.png` against maxImageCount=2.
+        let md = "![a](one.png)\n![b](./one.png)\n![c](one.png?v=1)\n![d](two.png)"
+        let analysis = MarkdownImageDataCollector.analyze(
+            from: doc,
+            content: md,
+            limits: MarkdownImageDataCollector.Limits(maxImageCount: 2, maxImageBytes: 64, maxTotalBytes: 128)
+        )
+        XCTAssertEqual(analysis.inlinePayload.assets.count, 2, "Canonical assets stored once each")
+        XCTAssertNotNil(analysis.inlinePayload.resolvedDataURL(for: "one.png"))
+        XCTAssertNotNil(analysis.inlinePayload.resolvedDataURL(for: "one.png?v=1"))
+        XCTAssertNotNil(analysis.inlinePayload.resolvedDataURL(for: "two.png"))
+
+        // Tiny serialized IPC budget must stop adding oversized entries cleanly.
+        let capped = MarkdownImageDataCollector.analyze(
+            from: doc,
+            content: md,
+            limits: MarkdownImageDataCollector.Limits(
+                maxImageCount: 2,
+                maxImageBytes: 64,
+                maxTotalBytes: 128,
+                maxInlineTotalBytes: 128,
+                maxSerializedIPCBytes: 85
+            )
+        )
+        XCTAssertLessThan(capped.inlinePayload.assets.count, 2)
+    }
+
+    func testFeedbackReproductionRejectsCaseVariantReservedNamesAndTranslatesTailLineOffset() throws {
+        XCTAssertNil(FeedbackReproduction.relativeName("Document.md"))
+        XCTAssertNil(FeedbackReproduction.relativeName("SAMPLE.MD"))
+        XCTAssertNil(FeedbackReproduction.relativeName("Diagnostics.txt"))
+        XCTAssertNil(FeedbackReproduction.relativeName("Manifest.json"))
+        XCTAssertEqual(FeedbackReproduction.relativeName("assets/pic.png"), "assets/pic.png")
+
+        // Tail-window line offset translation (including document-global lines > 1,000,000).
+        let tailDoc = "tail line 1\nfailing line 2\ntail line 3"
+        let ctx = FeedbackMaterialContext.captured(
+            document: tailDoc,
+            url: nil,
+            first: 1_000_502,
+            last: 1_000_502,
+            startLineOffset: 1_000_500
+        )
+        XCTAssertEqual(ctx.sample, "failing line 2")
+        XCTAssertEqual(ctx.startLineOffset, 1_000_500)
+    }
 }

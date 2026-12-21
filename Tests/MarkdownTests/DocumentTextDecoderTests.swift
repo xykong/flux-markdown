@@ -276,4 +276,93 @@ final class DocumentTextDecoderTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - Wave 1 Regressions (Q6, Q7, Q8, Q10)
+
+    func testUTF8FastPathsRejectBinaryControlBytesAndImpossibleIncompleteUTF8() {
+        // NUL bytes and UTF-8 BOM + binary controls must be rejected.
+        assertEncodingError(try DocumentTextDecoder.decode(Data([0x00, 0x00, 0x00, 0x00])))
+        assertEncodingError(try DocumentTextDecoder.decode(Data([0xEF, 0xBB, 0xBF, 0x00, 0x01])))
+        assertEncodingError(try DocumentTextDecoder.decode(Data([0x41, 0x00, 0x42]), truncated: true))
+
+        // Overlong E0 80, surrogate ED A0, and out-of-range F4 BF cannot complete as valid UTF-8.
+        XCTAssertNil(DocumentTextDecoder.completeUTF8Prefix(Data([0x41, 0xE0, 0x80])))
+        XCTAssertNil(DocumentTextDecoder.completeUTF8Prefix(Data([0x41, 0xED, 0xA0])))
+        XCTAssertNil(DocumentTextDecoder.completeUTF8Prefix(Data([0x41, 0xF0, 0x80])))
+        XCTAssertNil(DocumentTextDecoder.completeUTF8Prefix(Data([0x41, 0xF4, 0xBF])))
+        assertEncodingError(try DocumentTextDecoder.decode(Data([0xEF, 0xBB, 0xBF, 0x41, 0xE0, 0x80]), truncated: true))
+        assertEncodingError(try DocumentTextDecoder.decode(Data([0xEF, 0xBB, 0xBF, 0x41, 0xED, 0xA0]), truncated: true))
+        assertEncodingError(try DocumentTextDecoder.decode(Data([0xEF, 0xBB, 0xBF, 0x41, 0xF0, 0x80]), truncated: true))
+        assertEncodingError(try DocumentTextDecoder.decode(Data([0xEF, 0xBB, 0xBF, 0x41, 0xF4, 0xBF]), truncated: true))
+
+        // Valid incomplete UTF-8 sequences still succeed when truncated=true.
+        XCTAssertEqual(DocumentTextDecoder.completeUTF8Prefix(Data([0x41, 0xE4, 0xB8])), "A")
+        XCTAssertEqual(DocumentTextDecoder.completeUTF8Prefix(Data([0x41, 0xF0, 0x9F])), "A")
+        XCTAssertEqual(try DocumentTextDecoder.decode(Data([0x41, 0xE4, 0xB8]), truncated: true).text, "A")
+        XCTAssertEqual(try DocumentTextDecoder.decode(Data([0x41, 0xF0, 0x9F]), truncated: true).text, "A")
+    }
+
+    func testFixedWidthUTFTailPreservesExactLineBoundaryAndComputesStartLine() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("FixedWidthTail-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // UTF-16 LE with BOM: "A\nB\nC\n" -> B\nC\n is 8 bytes; window=8 puts cut right after "A\n".
+        let text = "A\nB\nC\n"
+        for (name, bom, encoding, unit) in [
+            ("utf16le.md", Data([0xFF, 0xFE]), String.Encoding.utf16LittleEndian, 2),
+            ("utf16be.md", Data([0xFE, 0xFF]), String.Encoding.utf16BigEndian, 2),
+            ("utf32le.md", Data([0xFF, 0xFE, 0x00, 0x00]), String.Encoding.utf32LittleEndian, 4),
+            ("utf32be.md", Data([0x00, 0x00, 0xFE, 0xFF]), String.Encoding.utf32BigEndian, 4),
+        ] {
+            let fileURL = dir.appendingPathComponent(name)
+            let payload = try XCTUnwrap(text.data(using: encoding))
+            try (bom + payload).write(to: fileURL)
+
+            let exactWindow = 4 * unit // exact size of "B\nC\n"
+            let snap = try PreviewFileReader.readTail(fileURL, window: exactWindow)
+            XCTAssertEqual(snap.content, "B\nC\n", "\(name) must not skip B\\n when cut lands on exact line boundary")
+            XCTAssertEqual(snap.startLine, 1, "\(name) must compute exact preceding line count")
+        }
+    }
+
+    func testLegacyTailPreservesWindows1252AndMultibyteEncodingWithoutUTF8Truncation() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("LegacyTail-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Windows-1252 file whose tail ends in "Café" (trailing 0xE9 must NOT be dropped as incomplete UTF-8).
+        let cp1252URL = dir.appendingPathComponent("western.md")
+        let cp1252Text = String(repeating: "Caf\u{00E9} menu\n\n", count: 20) + "Caf\u{00E9}"
+        let cp1252Data = try XCTUnwrap(cp1252Text.data(using: .windowsCP1252))
+        try cp1252Data.write(to: cp1252URL)
+
+        let cpTail = try PreviewFileReader.readTail(cp1252URL, window: 6)
+        XCTAssertEqual(cpTail.content, "Caf\u{00E9}", "Windows-1252 tail must retain trailing 0xE9 instead of truncating to Caf")
+
+        // Shift-JIS single long line with no nearby newline cut mid-line.
+        let sjisURL = dir.appendingPathComponent("sjis.md")
+        let sjisText = "日本語\n" + String(repeating: "あいうえお", count: 40)
+        let sjisData = try XCTUnwrap(sjisText.data(using: .shiftJIS))
+        try sjisData.write(to: sjisURL)
+        let sjisTail = try PreviewFileReader.readTail(sjisURL, window: 31)
+        XCTAssertTrue(sjisTail.content.hasSuffix("あいうえお"))
+    }
+
+    func testPreviewFileReaderKeepsStandaloneMermaidSourceUnwrapped() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("MermaidRaw-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let mmdURL = dir.appendingPathComponent("diagram.mmd")
+        let raw = "graph TD\n  A --> B\n"
+        try Data(raw.utf8).write(to: mmdURL)
+
+        let head = try PreviewFileReader.read(mmdURL)
+        let tail = try PreviewFileReader.readTail(mmdURL, window: 1024)
+        XCTAssertEqual(head.content, raw, "Snapshot must retain raw disk text without synthetic mermaid fences")
+        XCTAssertEqual(tail.content, raw)
+        XCTAssertEqual(WebRendererHost.prepareRenderContent(head.content, for: mmdURL, isSourceView: false), "```mermaid\n\(raw)\n```")
+        XCTAssertEqual(WebRendererHost.prepareRenderContent(head.content, for: mmdURL, isSourceView: true), raw)
+    }
 }
