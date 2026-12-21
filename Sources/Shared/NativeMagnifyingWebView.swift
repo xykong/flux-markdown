@@ -33,14 +33,22 @@ class NativeMagnifyingWebView: WKWebView {
         }
     }
 
-    func stepReadingZoom(_ delta: CGFloat? = nil) {
+    func stepReadingZoom(_ delta: CGFloat? = nil, completion: ((Bool) -> Void)? = nil) {
         pinchSample += 1
-        let sample=pinchSample
-        let argument=delta.map{String(Double($0))} ?? "null"
-        evaluateJavaScript("window.stepReadingZoom?.(\(argument))") { [weak self] value,_ in
-            guard let self,self.pinchSample==sample,let level=value as? NSNumber else{return}
+        let sample = pinchSample
+        let argument = delta.map { String(Double($0)) } ?? "null"
+        evaluateJavaScript("window.stepReadingZoom?.(\(argument))") { [weak self] value, error in
+            guard let self, self.pinchSample == sample else {
+                completion?(false)
+                return
+            }
+            guard error == nil, let level = value as? NSNumber, level.doubleValue.isFinite else {
+                completion?(false)
+                return
+            }
             self.adoptReadingZoom(CGFloat(level.doubleValue))
-            AppearancePreference.shared.zoomLevel=self.readingZoom
+            AppearancePreference.shared.zoomLevel = self.readingZoom
+            completion?(true)
         }
     }
 

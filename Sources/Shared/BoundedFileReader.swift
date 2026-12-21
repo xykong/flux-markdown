@@ -820,6 +820,70 @@ enum BoundedFileReader {
         return (data, FileIdentity(st), st)
     }
 
+    struct FileRevisionSnapshot: Equatable, Hashable, Sendable {
+        let identity: FileIdentity
+        let size: UInt64
+        let modifiedSec: Int
+        let modifiedNsec: Int
+
+        init(_ st: stat) {
+            self.identity = FileIdentity(st)
+            self.size = st.st_size >= 0 ? UInt64(st.st_size) : 0
+            self.modifiedSec = st.st_mtimespec.tv_sec
+            self.modifiedNsec = st.st_mtimespec.tv_nsec
+        }
+
+        var modificationDate: Date {
+            Date(timeIntervalSince1970: TimeInterval(modifiedSec) + TimeInterval(modifiedNsec) / 1_000_000_000.0)
+        }
+    }
+
+    static func revision(at url: URL) -> FileRevisionSnapshot? {
+        var st = stat()
+        let rc = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return stat(path, &st)
+        }
+        guard rc == 0 else { return nil }
+        return FileRevisionSnapshot(st)
+    }
+
+    /// Reads a regular file on a single open descriptor and captures matching pre/post `fstat`
+    /// revision metadata so concurrent writes are detected rather than binding old bytes to new metadata.
+    static func readWithRevision(
+        _ url: URL,
+        maxBytes: Int,
+        rejectSymlink: Bool = true,
+        shouldCancel: (() -> Bool)? = nil
+    ) throws -> (data: Data, revision: FileRevisionSnapshot, changedDuringRead: Bool) {
+        let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (rejectSymlink ? O_NOFOLLOW : 0)
+        let fd: Int32 = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { errno = EINVAL; return -1 }
+            return Darwin.open(path, flags)
+        }
+        guard fd >= 0 else { throw mapPOSIXError(errno, symlinkAsUnsupportedScheme: true) }
+        defer { Darwin.close(fd) }
+
+        var pre = stat()
+        guard Darwin.fstat(fd, &pre) == 0 else { throw mapPOSIXError(errno) }
+        let preRevision = FileRevisionSnapshot(pre)
+        let data = try read(
+            fromFileDescriptor: fd,
+            stat: pre,
+            maxBytes: maxBytes,
+            expectedIdentity: preRevision.identity,
+            shouldCancel: shouldCancel
+        )
+        var post = stat()
+        let postOK = Darwin.fstat(fd, &post) == 0
+        let postRevision = postOK ? FileRevisionSnapshot(post) : preRevision
+        let pathRevision = revision(at: url)
+        let changed = !postOK
+            || postRevision != preRevision
+            || (pathRevision != nil && pathRevision != preRevision)
+        return (data, preRevision, changed)
+    }
+
     /// Descriptor-safe regular-file read at `url` (single `open` + `fstat` + bounded read on the same fd).
     static func read(
         _ url: URL,

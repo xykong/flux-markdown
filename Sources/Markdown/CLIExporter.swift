@@ -1,120 +1,355 @@
 import AppKit
+import Darwin
 import WebKit
 import os.log
+
+enum CLIPathValidationError: Error, Equatable {
+    case emptyPath
+    case outputEqualsInput
+    case outputIsDirectory
+}
+
+enum CLIExportStage: String {
+    case validateArguments = "validate-arguments"
+    case resolveInput = "resolve-input"
+    case readInput = "read-input"
+    case loadRenderer = "load-renderer"
+    case renderDocument = "render-document"
+    case prepareExport = "prepare-export"
+    case printPDF = "print-pdf"
+    case timeout = "timeout"
+}
 
 final class CLIAppDelegate: NSObject, NSApplicationDelegate {
     private var exporter: CLIExporter?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
-        guard let idx = args.firstIndex(of: "--export-pdf"), idx + 1 < args.count else {
+        guard let parsed = CLIExporter.parseArguments(args) else {
             fputs("Usage: FluxMarkdown --export-pdf <input.md> [output.pdf]\n", stderr)
-            CLIErrorGuidance.printReport(); exit(1)
+            CLIErrorGuidance.printReport(kind: .exportPDF, stage: .validateArguments)
+            exit(1)
         }
 
-        let inputPath  = args[idx + 1]
-        let outputPath = args.count > idx + 2 ? args[idx + 2] : nil
-        let rawInputURL = URL(fileURLWithPath: inputPath)
-
-        // Derive the default output path from the requested input location before following symlinks/aliases.
-        let outputURL: URL
-        if let op = outputPath {
-            outputURL = URL(fileURLWithPath: op).standardizedFileURL
-        } else {
-            outputURL = rawInputURL.standardizedFileURL.deletingPathExtension().appendingPathExtension("pdf")
-        }
-
-        let inputURL: URL
-        switch DocumentOpenSupport.resolveForOpening(rawInputURL) {
-        case .success(let resolved):
-            inputURL = resolved
-        case .failure:
-            fputs("Error: file not found: \(rawInputURL.path)\n", stderr)
-            CLIErrorGuidance.printReport(); exit(1)
-        }
-
-        guard FileManager.default.fileExists(atPath: inputURL.path) else {
-            fputs("Error: file not found: \(rawInputURL.path)\n", stderr)
-            CLIErrorGuidance.printReport(); exit(1)
-        }
-
-        exporter = CLIExporter(input: inputURL, output: outputURL)
+        exporter = CLIExporter(rawInputURL: parsed.rawInputURL, outputURL: parsed.outputURL)
         exporter?.run()
     }
 }
 
 final class CLIExporter: NSObject {
+    static let defaultTimeoutSeconds: TimeInterval = 60
 
-    private let inputURL:  URL
+    static func parseArguments(_ args: [String]) -> (rawInputURL: URL, outputURL: URL)? {
+        guard let idx = args.firstIndex(of: "--export-pdf") else { return nil }
+        var tail = Array(args[(idx + 1)...])
+        if tail.first == "--" {
+            tail.removeFirst()
+        }
+        guard !tail.isEmpty, tail.count <= 2 else { return nil }
+        let inputPath = tail[0]
+        guard !inputPath.isEmpty else { return nil }
+        let rawInputURL = URL(fileURLWithPath: inputPath)
+        let outputURL: URL
+        if tail.count == 2 {
+            guard !tail[1].isEmpty else { return nil }
+            outputURL = URL(fileURLWithPath: tail[1]).standardizedFileURL
+        } else {
+            outputURL = rawInputURL.standardizedFileURL.deletingPathExtension().appendingPathExtension("pdf")
+        }
+        return (rawInputURL, outputURL)
+    }
+
+    /// Rejects directory destinations and any destination that aliases the raw or resolved input file.
+    static func validateOutputDestination(
+        rawInputURL: URL,
+        resolvedInputURL: URL?,
+        outputURL: URL
+    ) -> CLIPathValidationError? {
+        guard !outputURL.path.isEmpty else { return .emptyPath }
+        var isDir: ObjCBool = false
+        let outStd = outputURL.standardizedFileURL.path
+        let outResolved = outputURL.resolvingSymlinksInPath().standardizedFileURL.path
+        if FileManager.default.fileExists(atPath: outStd, isDirectory: &isDir), isDir.boolValue {
+            return .outputIsDirectory
+        }
+        if FileManager.default.fileExists(atPath: outResolved, isDirectory: &isDir), isDir.boolValue {
+            return .outputIsDirectory
+        }
+
+        var protectedURLs = [rawInputURL]
+        if let resolvedInputURL {
+            protectedURLs.append(resolvedInputURL)
+        }
+        let inputIdentity = (resolvedInputURL ?? rawInputURL).withUnsafeFileSystemRepresentation { p -> FileIdentity? in
+            guard let p else { return nil }
+            var st = stat()
+            guard stat(p, &st) == 0 else { return nil }
+            return FileIdentity(st)
+        }
+        if WebRendererHost.isProtectedOutputCollision(
+            destinationURL: outputURL,
+            protectedInputURLs: protectedURLs,
+            protectedInputIdentity: inputIdentity
+        ) {
+            return .outputEqualsInput
+        }
+        return nil
+    }
+
+    private let rawInputURL: URL
     private let outputURL: URL
+    private let timeoutSeconds: TimeInterval
+    private let exitHandler: (Int32) -> Void
     private let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "CLIExporter")
 
-    private var webView: WKWebView!
-    private var offscreenWindow: NSWindow!
+    private var resolvedInputURL: URL?
+    private var inputIdentity: FileIdentity?
+    private var webView: WKWebView?
+    private var offscreenWindow: NSWindow?
     private var rendererReady = false
-    private var deadline: DispatchWorkItem?
     private var rendererBundleSchemeHandler: RendererBundleSchemeHandler?
+    private var localSchemeHandler: LocalSchemeHandler?
     private var loadedContent = ""
     private var loadedTruncated = false
+    private var imageAnalysis: MarkdownImageDataCollector.AnalysisResult?
 
-    init(input: URL, output: URL) {
-        self.inputURL  = input
-        self.outputURL = output
+    private let stateLock = NSLock()
+    private var finished = false
+    private var deadlineTimer: DispatchSourceTimer?
+    private var cancelActivePrint: (() -> Void)?
+
+    convenience init(input: URL, output: URL) {
+        self.init(rawInputURL: input, outputURL: output)
+    }
+
+    init(
+        rawInputURL: URL,
+        outputURL: URL,
+        timeoutSeconds: TimeInterval = CLIExporter.defaultTimeoutSeconds,
+        exitHandler: @escaping (Int32) -> Void = { exit($0) }
+    ) {
+        self.rawInputURL = rawInputURL
+        self.outputURL = outputURL
+        self.timeoutSeconds = timeoutSeconds
+        self.exitHandler = exitHandler
+    }
+
+    private func isFinished() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return finished
+    }
+
+    private func finishOnce(
+        exitCode: Int32,
+        message: String? = nil,
+        toStdout: Bool = false,
+        reportKind: FailureKind? = nil,
+        stage: CLIExportStage? = nil,
+        error: Error? = nil,
+        reason: IncidentReason? = nil,
+        renderingBlocker: FailureKind? = nil
+    ) {
+        stateLock.lock()
+        guard !finished else {
+            stateLock.unlock()
+            return
+        }
+        finished = true
+        let timer = deadlineTimer
+        deadlineTimer = nil
+        let cancelPrint = cancelActivePrint
+        cancelActivePrint = nil
+        stateLock.unlock()
+
+        timer?.cancel()
+        if exitCode != 0 {
+            cancelPrint?()
+        }
+        if let message {
+            fputs(message, toStdout ? stdout : stderr)
+        }
+        if exitCode != 0, let reportKind, let stage {
+            CLIErrorGuidance.printReport(
+                kind: reportKind,
+                stage: stage,
+                error: error,
+                reason: reason,
+                renderingBlocker: renderingBlocker
+            )
+        }
+        exitHandler(exitCode)
+    }
+
+    private func armWallClockDeadline() {
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + timeoutSeconds)
+        timer.setEventHandler { [weak self] in
+            self?.finishOnce(
+                exitCode: 1,
+                message: "Error: PDF export timed out\n",
+                reportKind: .exportPDF,
+                stage: .timeout
+            )
+        }
+        stateLock.lock()
+        deadlineTimer = timer
+        stateLock.unlock()
+        timer.resume()
     }
 
     func run() {
-        let timeout = DispatchWorkItem { fputs("Error: PDF export timed out\n", stderr); CLIErrorGuidance.printReport(); exit(1) }
-        deadline = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: timeout)
-        readInputOnce()
-        setupWebView()
-        loadRenderer()
+        // Start wall-clock timeout immediately on an independent queue so slow disk/network I/O cannot bypass it.
+        armWallClockDeadline()
+
+        if let validationError = Self.validateOutputDestination(
+            rawInputURL: rawInputURL,
+            resolvedInputURL: nil,
+            outputURL: outputURL
+        ) {
+            handleValidationFailure(validationError)
+            return
+        }
+
+        let rawInput = rawInputURL
+        let output = outputURL
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self, !self.isFinished() else { return }
+
+            let resolved: URL
+            switch DocumentOpenSupport.resolveForOpening(rawInput) {
+            case .success(let url):
+                resolved = url
+            case .failure(let error):
+                let kind = DocumentOpenSupport.failureKind(for: error)
+                let reason = DocumentOpenSupport.failureReason(for: error, url: rawInput)
+                self.finishOnce(
+                    exitCode: 1,
+                    message: "Error: cannot open input (\(kind.rawValue))\n",
+                    reportKind: kind,
+                    stage: .resolveInput,
+                    error: error,
+                    reason: reason
+                )
+                return
+            }
+
+            if let validationError = Self.validateOutputDestination(
+                rawInputURL: rawInput,
+                resolvedInputURL: resolved,
+                outputURL: output
+            ) {
+                self.handleValidationFailure(validationError)
+                return
+            }
+
+            let content: String
+            let truncated: Bool
+            let identity: FileIdentity?
+            do {
+                let rev = BoundedFileReader.revision(at: resolved)
+                identity = rev?.identity
+                if resolved.pathExtension.lowercased() == "tsv" {
+                    let preview = try PreviewFileReader.read(resolved)
+                    content = preview.content
+                    truncated = preview.isTruncated
+                } else {
+                    let data = try BoundedFileReader.read(resolved, maxBytes: BoundedFileReader.documentLimit)
+                    let text = try DocumentTextDecoder.decode(data).text
+                    content = PreviewFileReader.wrapMermaidIfNeeded(text, for: resolved)
+                    truncated = false
+                }
+            } catch {
+                let kind = DocumentOpenSupport.failureKind(for: error)
+                let reason = DocumentOpenSupport.failureReason(for: error, url: resolved)
+                self.finishOnce(
+                    exitCode: 1,
+                    message: "Error: cannot read input (\(kind.rawValue))\n",
+                    reportKind: kind,
+                    stage: .readInput,
+                    error: error,
+                    reason: reason
+                )
+                return
+            }
+
+            if self.isFinished() { return }
+
+            let analysis: MarkdownImageDataCollector.AnalysisResult?
+            if resolved.pathExtension.lowercased() == "tsv" {
+                analysis = nil
+            } else {
+                analysis = MarkdownImageDataCollector.analyze(
+                    from: resolved,
+                    content: content,
+                    limits: .hostApp,
+                    inlineFileExtensions: ["svg"],
+                    includeInlinePayload: true,
+                    absoluteImageFolders: [resolved.deletingLastPathComponent()],
+                    shouldCancel: { [weak self] in self?.isFinished() ?? true }
+                )
+            }
+
+            if self.isFinished() { return }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isFinished() else { return }
+                self.resolvedInputURL = resolved
+                self.inputIdentity = identity
+                self.loadedContent = content
+                self.loadedTruncated = truncated
+                self.imageAnalysis = analysis
+                self.setupWebView()
+                self.loadRenderer()
+            }
+        }
     }
 
-    private func readInputOnce() {
-        do {
-            if inputURL.pathExtension.lowercased() == "tsv" {
-                let preview = try PreviewFileReader.read(inputURL)
-                loadedContent = preview.content
-                loadedTruncated = preview.isTruncated
-            } else {
-                let data = try BoundedFileReader.read(inputURL, maxBytes: BoundedFileReader.documentLimit)
-                let text = try DocumentTextDecoder.decode(data).text
-                loadedContent = PreviewFileReader.wrapMermaidIfNeeded(text, for: inputURL)
-                loadedTruncated = false
-            }
-        } catch {
-            fputs("Error: cannot read input\n", stderr)
-            CLIErrorGuidance.printReport(); exit(1)
+    private func handleValidationFailure(_ validationError: CLIPathValidationError) {
+        switch validationError {
+        case .outputEqualsInput:
+            finishOnce(
+                exitCode: 1,
+                message: "Error: output path must not overwrite the input file\n",
+                reportKind: .exportPDF,
+                stage: .validateArguments
+            )
+        case .outputIsDirectory:
+            finishOnce(
+                exitCode: 1,
+                message: "Error: output path is a directory\n",
+                reportKind: .exportPDF,
+                stage: .validateArguments
+            )
+        case .emptyPath:
+            finishOnce(
+                exitCode: 1,
+                message: "Error: output path is empty\n",
+                reportKind: .exportPDF,
+                stage: .validateArguments
+            )
         }
     }
 
     private func setupWebView() {
         let config = WKWebViewConfiguration()
-        let ucc    = WKUserContentController()
+        let ucc = WKUserContentController()
         ucc.add(self, name: "logger")
-
-        let debugScript = WKUserScript(source: """
-            window.onerror = function(msg, url, line) {
-                window.webkit.messageHandlers.logger.postMessage("JS Error: " + msg + " at " + line);
-            };
-            """, injectionTime: .atDocumentStart, forMainFrameOnly: true)
-        ucc.addUserScript(debugScript)
-
         config.userContentController = ucc
 
         let handler = LocalSchemeHandler()
-        let baseDir = inputURL.deletingLastPathComponent()
-        handler.baseDirectory = baseDir
         handler.limits = .hostApp
-        if inputURL.pathExtension.lowercased() != "tsv" {
-            handler.allowedFileURLs = MarkdownImageDataCollector.referencedLocalImageURLs(
-                from: inputURL,
-                content: loadedContent,
-                limits: .hostApp,
-                absoluteImageFolders: [baseDir]
+        if let analysis = imageAnalysis {
+            handler.setAuthorizedResources(
+                analysis.authorizedResources,
+                baseDirectory: analysis.canonicalBaseDirectory,
+                prefixAliases: analysis.prefixAliases
             )
+        } else if let inputURL = resolvedInputURL {
+            handler.setAuthorizedResources([], baseDirectory: inputURL.deletingLastPathComponent())
         }
+        localSchemeHandler = handler
         config.setURLSchemeHandler(handler, forURLScheme: "local-md")
 
         if let rendererHandler = RendererBundleSchemeHandler(bundle: .main) {
@@ -122,29 +357,36 @@ final class CLIExporter: NSObject {
             rendererBundleSchemeHandler = rendererHandler
         }
 
-        let renderWidth: CGFloat  = 595.28
+        let renderWidth: CGFloat = 595.28
         let renderHeight: CGFloat = 1200
 
-        webView = WKWebView(frame: CGRect(x: 0, y: 0, width: renderWidth, height: renderHeight),
-                            configuration: config)
-        webView.appearance = NSAppearance(named: .aqua)
-        webView.navigationDelegate = self
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: renderWidth, height: renderHeight),
+                             configuration: config)
+        view.appearance = NSAppearance(named: .aqua)
+        view.navigationDelegate = self
+        webView = view
 
-        offscreenWindow = NSWindow(
+        let window = NSWindow(
             contentRect: NSRect(x: -10000, y: -10000, width: renderWidth, height: renderHeight),
-            styleMask:   [.borderless],
-            backing:     .buffered,
-            defer:       false
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
         )
-        offscreenWindow.isOpaque = false
-        offscreenWindow.contentView = webView
-        offscreenWindow.orderBack(nil)
+        window.isOpaque = false
+        window.contentView = view
+        window.orderBack(nil)
+        offscreenWindow = window
     }
 
     private func loadRenderer() {
-        guard rendererBundleSchemeHandler != nil else {
-            fputs("Error: index.html not found in bundle\n", stderr)
-            CLIErrorGuidance.printReport(); exit(1)
+        guard rendererBundleSchemeHandler != nil, let webView else {
+            finishOnce(
+                exitCode: 1,
+                message: "Error: index.html not found in bundle\n",
+                reportKind: .rendererResources,
+                stage: .loadRenderer
+            )
+            return
         }
         let url = RendererBundleSchemeHandler.rendererURL()
         fputs("Loading renderer from: \(url.absoluteString)\n", stderr)
@@ -152,85 +394,140 @@ final class CLIExporter: NSObject {
     }
 
     private func renderAndExport() {
+        guard let inputURL = resolvedInputURL, let webView else { return }
         let content = loadedContent
         guard let contentData = try? JSONSerialization.data(withJSONObject: [content]),
-              let jsonArray   = String(data: contentData, encoding: .utf8) else {
-            fputs("Error: cannot encode content\n", stderr)
-            CLIErrorGuidance.printReport(); exit(1)
+              let jsonArray = String(data: contentData, encoding: .utf8) else {
+            finishOnce(
+                exitCode: 1,
+                message: "Error: cannot encode content\n",
+                reportKind: .renderer,
+                stage: .renderDocument
+            )
+            return
         }
         let safeArg = String(jsonArray.dropFirst().dropLast())
 
         let pref = AppearancePreference.shared
         let fontSize = pref.baseFontSize
         var options: [String: Any] = [
-            "context":            "app",
-            "baseUrl":            inputURL.deletingLastPathComponent().path,
-            "theme":              "light",
-            "fontSize":           fontSize,
+            "context": "app",
+            "baseUrl": inputURL.deletingLastPathComponent().path,
+            "theme": "light",
+            "fontSize": fontSize,
             "codeHighlightTheme": pref.codeHighlightTheme,
-            "enableMermaid":      pref.enableMermaid,
-            "enableKatex":        pref.enableKatex,
-            "enableEmoji":        pref.enableEmoji,
-            "enableTypst":        pref.enableTypst,
-            "uiLanguage":         pref.uiLanguage,
+            "enableMermaid": pref.enableMermaid,
+            "enableKatex": pref.enableKatex,
+            "enableEmoji": pref.enableEmoji,
+            "enableTypst": pref.enableTypst,
+            "uiLanguage": pref.uiLanguage,
         ]
         if inputURL.pathExtension.lowercased() == "tsv" {
             options["format"] = "tsv"
             options["isTruncated"] = loadedTruncated
-        } else {
-            options["imageData"] = MarkdownImageDataCollector.collectImageData(
-                from: inputURL,
-                content: content,
-                limits: .hostApp,
-                fileExtensions: ["svg"],
-                absoluteImageFolders: [inputURL.deletingLastPathComponent()]
-            )
+        } else if let payload = imageAnalysis?.inlinePayload, !payload.isEmpty {
+            options["imageAssets"] = payload.assets
+            options["imageAliases"] = payload.aliases
         }
         guard let optData = try? JSONSerialization.data(withJSONObject: options),
-              let optJson  = String(data: optData, encoding: .utf8) else {
-            fputs("Error: cannot encode options\n", stderr)
-            CLIErrorGuidance.printReport(); exit(1)
+              let optJson = String(data: optData, encoding: .utf8) else {
+            finishOnce(
+                exitCode: 1,
+                message: "Error: cannot encode options\n",
+                reportKind: .renderer,
+                stage: .renderDocument
+            )
+            return
         }
 
         let js = "await window.renderMarkdown(\(safeArg), \(optJson));\n" + RendererExportPreparation.pdfScript
         webView.callAsyncJavaScript(js, arguments: ["fontSize": fontSize], in: nil, in: .page) { [weak self] result in
+            guard let self, !self.isFinished() else { return }
             switch result {
             case .failure(let error):
-                fputs("Error: export rendering failed: \(error.localizedDescription)\n", stderr)
-                CLIErrorGuidance.printReport(); exit(1)
+                let nsError = error as NSError
+                os_log("CLIExporter render failed (domain=%{public}@ code=%ld)", log: self.logger, type: .error, nsError.domain, nsError.code)
+                self.finishOnce(
+                    exitCode: 1,
+                    message: "Error: export rendering failed\n",
+                    reportKind: .renderer,
+                    stage: .renderDocument,
+                    error: error
+                )
             case .success(let value):
                 switch RendererExportPreparation.decode(value) {
                 case .ready:
                     fputs("Capturing PDF via NSPrintOperation…\n", stderr)
                     DispatchQueue.main.async {
-                        self?.runPrintOperation()
+                        self.runPrintOperation()
                     }
                 case .mathematics:
-                    fputs("Error: export blocked by mathematics rendering error in document\n", stderr)
-                    CLIErrorGuidance.printReport(); exit(1)
-                case .none:
-                    fputs("Error: unexpected export readiness response\n", stderr)
-                    CLIErrorGuidance.printReport(); exit(1)
+                    self.finishOnce(
+                        exitCode: 1,
+                        message: "Error: export blocked by mathematics rendering error in document\n",
+                        reportKind: .exportPDF,
+                        stage: .prepareExport,
+                        renderingBlocker: .math
+                    )
+                case .renderFailed:
+                    self.finishOnce(
+                        exitCode: 1,
+                        message: "Error: document failed to render cleanly and cannot be exported\n",
+                        reportKind: .renderer,
+                        stage: .renderDocument
+                    )
+                case .readyPackage, .none:
+                    self.finishOnce(
+                        exitCode: 1,
+                        message: "Error: unexpected export readiness response\n",
+                        reportKind: .exportPDF,
+                        stage: .prepareExport
+                    )
                 }
             }
         }
     }
 
     private func runPrintOperation() {
+        guard !isFinished(), let webView, let offscreenWindow else { return }
         let a4PaperSize = NSSize(width: 595.0, height: 842.0)
         offscreenWindow.setContentSize(a4PaperSize)
         webView.frame = NSRect(origin: .zero, size: a4PaperSize)
 
+        let protectedURLs = [rawInputURL] + (resolvedInputURL.map { [$0] } ?? [])
         let capturedOutputURL = outputURL
-        WebRendererHost.exportPDF(from: webView, in: offscreenWindow, to: capturedOutputURL, paperSize: a4PaperSize) { [weak self] success in
-            self?.deadline?.cancel()
+        let cancelPrint = WebRendererHost.exportPDF(
+            from: webView,
+            in: offscreenWindow,
+            to: capturedOutputURL,
+            paperSize: a4PaperSize,
+            protectedInputURLs: protectedURLs,
+            protectedInputIdentity: inputIdentity
+        ) { [weak self] success in
+            guard let self else { return }
             if success {
-                fputs("✅ PDF exported to: \(capturedOutputURL.path)\n", stdout)
-                exit(0)
+                self.finishOnce(
+                    exitCode: 0,
+                    message: "✅ PDF exported to: \(capturedOutputURL.path)\n",
+                    toStdout: true
+                )
             } else {
-                fputs("Error: PDF file not created at \(capturedOutputURL.path)\n", stderr)
-                CLIErrorGuidance.printReport(); exit(1)
+                self.finishOnce(
+                    exitCode: 1,
+                    message: "Error: PDF file not created at \(capturedOutputURL.path)\n",
+                    reportKind: .exportPDF,
+                    stage: .printPDF
+                )
             }
+        }
+        stateLock.lock()
+        let alreadyFinished = finished
+        if !alreadyFinished {
+            cancelActivePrint = cancelPrint
+        }
+        stateLock.unlock()
+        if alreadyFinished {
+            cancelPrint()
         }
     }
 }
@@ -252,18 +549,36 @@ extension CLIExporter: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        defer { CLIErrorGuidance.printReport(); exit(1) }
-        fputs("CLIExporter: webView didFail: \(error.localizedDescription)\n", stderr)
+        let nsError = error as NSError
+        os_log("CLIExporter navigation failed (domain=%{public}@ code=%ld)", log: logger, type: .error, nsError.domain, nsError.code)
+        finishOnce(
+            exitCode: 1,
+            message: "CLIExporter: renderer navigation failed\n",
+            reportKind: .renderer,
+            stage: .loadRenderer,
+            error: error
+        )
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation nav: WKNavigation!, withError error: Error) {
-        defer { CLIErrorGuidance.printReport(); exit(1) }
-        fputs("CLIExporter: didFailProvisional: \(error.localizedDescription)\n", stderr)
+        let nsError = error as NSError
+        os_log("CLIExporter provisional navigation failed (domain=%{public}@ code=%ld)", log: logger, type: .error, nsError.domain, nsError.code)
+        finishOnce(
+            exitCode: 1,
+            message: "CLIExporter: renderer provisional navigation failed\n",
+            reportKind: .renderer,
+            stage: .loadRenderer,
+            error: error
+        )
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        fputs("CLIExporter: WebContent process terminated unexpectedly\n", stderr)
-        CLIErrorGuidance.printReport(); exit(1)
+        finishOnce(
+            exitCode: 1,
+            message: "CLIExporter: WebContent process terminated unexpectedly\n",
+            reportKind: .renderer,
+            stage: .renderDocument
+        )
     }
 }
 
@@ -271,7 +586,7 @@ extension CLIExporter: WKScriptMessageHandler {
     func userContentController(_ ucc: WKUserContentController, didReceive message: WKScriptMessage) {
         guard RendererBridgePolicy.accepts(message) else { return }
         guard message.name == "logger", let body = message.body as? String else { return }
-        os_log("CLIExporter JS: %{public}@", log: logger, type: .debug, body)
+        os_log("CLIExporter JS: %{private}@", log: logger, type: .debug, body)
 
         if body == "rendererReady" && !rendererReady {
             rendererReady = true
@@ -280,11 +595,60 @@ extension CLIExporter: WKScriptMessageHandler {
     }
 }
 
-private enum CLIErrorGuidance {
-    static func printReport() {
-        let incident = ErrorIncident(kind: .exportPDF, source: .cli, environment: DiagnosticEnvironment.current())
-        fputs("Try a readable Markdown text file and a writable output folder.\n", stderr)
-        fputs("Report this problem (review before publishing): \(incident.feedbackURL().absoluteString)\n", stderr)
-        fputs("Safe diagnostic summary (no document content or paths):\n\(incident.report)\n", stderr)
+enum CLIErrorGuidance {
+    static func guidanceLine(kind: FailureKind, stage: CLIExportStage, renderingBlocker: FailureKind? = nil) -> String {
+        if renderingBlocker == .math {
+            return "Fix the mathematics syntax error in the Markdown source before exporting to PDF."
+        }
+        switch stage {
+        case .validateArguments:
+            return "Pass a readable Markdown/TSV input file and a distinct non-directory output PDF path."
+        case .resolveInput, .readInput:
+            return "Check that the input file exists, is readable UTF-8/supported text within the 32 MiB limit, and you have permission to read it."
+        case .loadRenderer:
+            return "Reinstall FluxMarkdown from https://github.com/xykong/flux-markdown/releases/latest so bundled renderer assets are intact."
+        case .renderDocument:
+            return "Verify the document opens in FluxMarkdown without top-level rendering errors, then retry export."
+        case .prepareExport:
+            return "Verify all local images, diagrams, and formulas render cleanly before exporting."
+        case .timeout:
+            return "The export exceeded the timeout. Check slow network/external volumes or simplify large diagrams, then retry."
+        case .printPDF:
+            return "Verify the destination folder exists and is writable, and does not match the input file."
+        }
+    }
+
+    static func summary(
+        kind: FailureKind,
+        stage: CLIExportStage,
+        error: Error? = nil,
+        reason: IncidentReason? = nil,
+        renderingBlocker: FailureKind? = nil
+    ) -> String {
+        var incident = ErrorIncident(kind: kind, source: .cli, error: error, environment: DiagnosticEnvironment.current())
+        if let reason {
+            incident.reason = reason
+        }
+        if let renderingBlocker, (kind == .exportPDF || kind == .exportHTML) {
+            incident.renderingBlocker = renderingBlocker
+        }
+        let nextStep = guidanceLine(kind: kind, stage: stage, renderingBlocker: renderingBlocker)
+        return """
+        Stage: \(stage.rawValue)
+        Next step: \(nextStep)
+        Report this problem (review before publishing): \(incident.feedbackURL().absoluteString)
+        Safe diagnostic summary (no document content or paths):
+        \(incident.report)
+        """
+    }
+
+    static func printReport(
+        kind: FailureKind = .exportPDF,
+        stage: CLIExportStage = .printPDF,
+        error: Error? = nil,
+        reason: IncidentReason? = nil,
+        renderingBlocker: FailureKind? = nil
+    ) {
+        fputs(summary(kind: kind, stage: stage, error: error, reason: reason, renderingBlocker: renderingBlocker) + "\n", stderr)
     }
 }

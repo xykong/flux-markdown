@@ -119,25 +119,78 @@ enum WebRendererHost {
         return url.scheme == RendererBundleSchemeHandler.scheme || url.absoluteString == "about:blank"
     }
 
+    /// Validates that an export destination is not a directory and does not alias any protected input file.
+    static func isProtectedOutputCollision(
+        destinationURL: URL,
+        protectedInputURLs: [URL],
+        protectedInputIdentity: FileIdentity?
+    ) -> Bool {
+        let destStd = destinationURL.standardizedFileURL.path
+        let destResolved = destinationURL.resolvingSymlinksInPath().standardizedFileURL.path
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: destStd, isDirectory: &isDir), isDir.boolValue {
+            return true
+        }
+        if FileManager.default.fileExists(atPath: destResolved, isDirectory: &isDir), isDir.boolValue {
+            return true
+        }
+        for input in protectedInputURLs {
+            if destStd == input.standardizedFileURL.path
+                || destResolved == input.resolvingSymlinksInPath().standardizedFileURL.path {
+                return true
+            }
+        }
+        if let expected = protectedInputIdentity {
+            var st = stat()
+            let rcStat = destinationURL.withUnsafeFileSystemRepresentation { p -> Int32 in
+                guard let p else { return -1 }
+                return stat(p, &st)
+            }
+            if rcStat == 0 && FileIdentity(st) == expected {
+                return true
+            }
+            var lst = stat()
+            let rcLstat = destinationURL.withUnsafeFileSystemRepresentation { p -> Int32 in
+                guard let p else { return -1 }
+                return Darwin.lstat(p, &lst)
+            }
+            if rcLstat == 0 && FileIdentity(lst) == expected {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Exports a `WKWebView` to a multi-page A4 PDF using `NSPrintOperation.runModal(for:delegate:didRun:contextInfo:)`
     /// on the main thread. Calling synchronous `NSPrintOperation.run()` on a `WKWebView` blocks/spins
     /// inside `WKPrintingView`, whereas calling it off the main thread violates AppKit threading rules.
     /// Attaches an in-memory CorePrinting generic printer (`PMCreateGenericPrinter`) so PDF export
     /// succeeds even on Macs with zero configured printers (avoiding `-30872 kPMNoDefaultPrinter`).
-    /// Completion always runs on the main queue and verifies that a non-empty PDF file was written.
+    /// Returns a cancellation closure that cleans up any staging PDF file if the caller times out.
+    @discardableResult
     static func exportPDF(from webView: WKWebView,
                           in window: NSWindow,
                           to destinationURL: URL,
                           paperSize: NSSize = NSSize(width: 595.0, height: 842.0),
-                          completion: @escaping (Bool) -> Void) {
+                          protectedInputURLs: [URL] = [],
+                          protectedInputIdentity: FileIdentity? = nil,
+                          completion: @escaping (Bool) -> Void) -> () -> Void {
         dispatchPrecondition(condition: .onQueue(.main))
+        if isProtectedOutputCollision(
+            destinationURL: destinationURL,
+            protectedInputURLs: protectedInputURLs,
+            protectedInputIdentity: protectedInputIdentity
+        ) {
+            DispatchQueue.main.async { completion(false) }
+            return {}
+        }
         let parentDir = destinationURL.deletingLastPathComponent()
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: parentDir.path, isDirectory: &isDir),
               isDir.boolValue,
               FileManager.default.isWritableFile(atPath: parentDir.path) else {
             DispatchQueue.main.async { completion(false) }
-            return
+            return {}
         }
 
         let stagingURL = parentDir
@@ -180,20 +233,39 @@ enum WebRendererHost {
         printOperation.showsProgressPanel = false
         printOperation.view?.frame = NSRect(origin: .zero, size: paperSize)
 
-        let runner = PDFPrintOperationRunner(stagingURL: stagingURL, destinationURL: destinationURL, completion: completion)
+        let runner = PDFPrintOperationRunner(
+            stagingURL: stagingURL,
+            destinationURL: destinationURL,
+            protectedInputURLs: protectedInputURLs,
+            protectedInputIdentity: protectedInputIdentity,
+            completion: completion
+        )
         runner.start(printOperation, for: window)
+        return { runner.cancelAndCleanup() }
     }
 }
 
 private final class PDFPrintOperationRunner: NSObject {
     private static var activeRunners: Set<PDFPrintOperationRunner> = []
+    private let lock = NSLock()
+    private var cancelled = false
     private let stagingURL: URL
     private let destinationURL: URL
+    private let protectedInputURLs: [URL]
+    private let protectedInputIdentity: FileIdentity?
     private let completion: (Bool) -> Void
 
-    init(stagingURL: URL, destinationURL: URL, completion: @escaping (Bool) -> Void) {
+    init(
+        stagingURL: URL,
+        destinationURL: URL,
+        protectedInputURLs: [URL],
+        protectedInputIdentity: FileIdentity?,
+        completion: @escaping (Bool) -> Void
+    ) {
         self.stagingURL = stagingURL
         self.destinationURL = destinationURL
+        self.protectedInputURLs = protectedInputURLs
+        self.protectedInputIdentity = protectedInputIdentity
         self.completion = completion
     }
 
@@ -208,19 +280,42 @@ private final class PDFPrintOperationRunner: NSObject {
         )
     }
 
+    func cancelAndCleanup() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+        try? FileManager.default.removeItem(at: stagingURL)
+    }
+
     @objc private func printOperationDidRun(_ printOperation: NSPrintOperation,
                                             success: Bool,
                                             contextInfo: UnsafeMutableRawPointer?) {
         let staging = stagingURL
         let destination = destinationURL
+        let protectedURLs = protectedInputURLs
+        let protectedIdentity = protectedInputIdentity
         let callback = completion
         DispatchQueue.main.async {
             Self.activeRunners.remove(self)
             let fm = FileManager.default
             defer { try? fm.removeItem(at: staging) }
+            self.lock.lock()
+            let wasCancelled = self.cancelled
+            self.lock.unlock()
+            guard !wasCancelled else { return }
+
             let attrs = try? fm.attributesOfItem(atPath: staging.path)
             let fileSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
             guard success && fileSize > 0 else {
+                callback(false)
+                return
+            }
+            // Re-verify destination is not a directory or a protected input file right before replacing.
+            guard !WebRendererHost.isProtectedOutputCollision(
+                destinationURL: destination,
+                protectedInputURLs: protectedURLs,
+                protectedInputIdentity: protectedIdentity
+            ) else {
                 callback(false)
                 return
             }

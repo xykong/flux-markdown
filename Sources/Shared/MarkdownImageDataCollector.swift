@@ -36,6 +36,7 @@ struct AuthorizedLocalResource: Equatable, Hashable, Sendable {
 
     func readBounded(
         maxBytes: Int,
+        verifyRevision: Bool = false,
         shouldCancel: (() -> Bool)? = nil
     ) throws -> Data {
         let result = try BoundedFileReader.readSecure(
@@ -45,6 +46,15 @@ struct AuthorizedLocalResource: Equatable, Hashable, Sendable {
             expectedIdentity: identity,
             shouldCancel: shouldCancel
         )
+        if verifyRevision {
+            let actualSize = result.stat.st_size >= 0 ? UInt64(result.stat.st_size) : UInt64.max
+            guard actualSize == size,
+                  UInt64(result.data.count) == size,
+                  result.stat.st_mtimespec.tv_sec == modifiedSec,
+                  result.stat.st_mtimespec.tv_nsec == modifiedNsec else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+        }
         return result.data
     }
 }

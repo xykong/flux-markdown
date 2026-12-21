@@ -26,6 +26,7 @@ struct MarkdownWebView: NSViewRepresentable {
     var showCopyButtons: Bool = true
     var defaultCopyFormat: DefaultCopyFormat = .richText
     var contentsSide: ContentsSidebarSide = .right
+    var nativeToolbarWidth: Int = 296
     var starReminder: StarReminderSession? = nil
     
     func makeCoordinator() -> Coordinator {
@@ -100,9 +101,9 @@ struct MarkdownWebView: NSViewRepresentable {
             else if incident.kind == .images { coordinator.chooseImageFolder() }
             else { coordinator.handleOpenInExternalEditor() }
         }
-        coordinator.armRendererTimeout()
         
         if coordinator.rendererBundleSchemeHandler != nil {
+            coordinator.armRendererTimeout()
             let url = RendererBundleSchemeHandler.rendererURL()
             os_log("Loading renderer via custom scheme: %{public}@", log: coordinator.logger, type: .debug, url.absoluteString)
             webView.load(URLRequest(url: url))
@@ -134,7 +135,8 @@ struct MarkdownWebView: NSViewRepresentable {
         starReminder?.attach(webView, url: fileURL, preview: viewMode == .preview)
         context.coordinator.updateContentsSide(webView: webView, side: contentsSide)
         context.coordinator.updateDefaultCopyFormat(webView: webView, format: defaultCopyFormat)
-        context.coordinator.render(webView: webView, content: content, fileURL: fileURL, viewMode: viewMode, appearanceMode: appearanceMode, baseFontSize: baseFontSize, enableMermaid: enableMermaid, enableKatex: enableKatex, enableEmoji: enableEmoji, enableTypst: enableTypst, codeHighlightTheme: codeHighlightTheme, collapseBlockquotesByDefault: collapseBlockquotesByDefault, showLineNumbers: showLineNumbers, showCopyButtons: showCopyButtons)
+        context.coordinator.updateNativeToolbarWidth(webView: webView, width: nativeToolbarWidth)
+        context.coordinator.render(webView: webView, content: content, fileURL: fileURL, viewMode: viewMode, appearanceMode: appearanceMode, baseFontSize: baseFontSize, enableMermaid: enableMermaid, enableKatex: enableKatex, enableEmoji: enableEmoji, enableTypst: enableTypst, codeHighlightTheme: codeHighlightTheme, collapseBlockquotesByDefault: collapseBlockquotesByDefault, showLineNumbers: showLineNumbers, showCopyButtons: showCopyButtons, nativeToolbarWidth: nativeToolbarWidth)
     }
 
     class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
@@ -183,14 +185,21 @@ struct MarkdownWebView: NSViewRepresentable {
             })
         }
         private var rendererTimeout: DispatchWorkItem?
+        private var rendererNavigationGeneration = 0
         func armRendererTimeout() {
             rendererTimeout?.cancel()
+            rendererNavigationGeneration += 1
+            let capturedGen = rendererNavigationGeneration
             let work = DispatchWorkItem { [weak self] in
-                guard let self, !self.isWebViewLoaded else { return }
+                guard let self, !self.isWebViewLoaded, self.rendererNavigationGeneration == capturedGen else { return }
                 self.showFailure(.renderer)
             }
             rendererTimeout = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: work)
+        }
+        private func cancelRendererTimeout() {
+            rendererTimeout?.cancel()
+            rendererTimeout = nil
         }
         private var selectedImageFolders: Set<URL> = []
 
@@ -212,35 +221,112 @@ struct MarkdownWebView: NSViewRepresentable {
         func retryPreview() {
             guard let webView = currentWebView else { return }
             isWebViewLoaded = false
-            if pendingRender == nil {
-                let retained = lastRenderedContent
-                lastRenderedContent = ""; lastRenderedFeatures = nil
-                // Re-render retained disk/model output without feeding it back as a new model edit.
-                pendingRender = { [weak self, weak webView] in
-                    guard let self, let webView else { return }
-                    self.executeRender(webView: webView, content: retained, fileURL: self.currentFileURL, viewMode: self.lastViewMode,
-                                       appearanceMode: self.lastAppearanceMode, baseFontSize: self.lastBaseFontSize, enableMermaid: self.lastEnableMermaid,
-                                       enableKatex: self.lastEnableKatex, enableEmoji: self.lastEnableEmoji, enableTypst: self.lastEnableTypst,
-                                       codeHighlightTheme: self.lastCodeHighlightTheme, collapseBlockquotesByDefault: self.lastCollapseBlockquotesByDefault,
-                                       showLineNumbers: self.lastShowLineNumbers, showCopyButtons: self.lastShowCopyButtons, forceFullRender: true)
-                }
-            }
+            let retained = lastRenderedContent
+            lastRenderedContent = ""; lastRenderedFeatures = nil
+            enqueuePendingRender(PendingRenderRequest(
+                webView: webView,
+                content: retained,
+                fileURL: currentFileURL,
+                viewMode: lastViewMode,
+                appearanceMode: lastAppearanceMode,
+                baseFontSize: lastBaseFontSize,
+                enableMermaid: lastEnableMermaid,
+                enableKatex: lastEnableKatex,
+                enableEmoji: lastEnableEmoji,
+                enableTypst: lastEnableTypst,
+                codeHighlightTheme: lastCodeHighlightTheme,
+                collapseBlockquotesByDefault: lastCollapseBlockquotesByDefault,
+                showLineNumbers: lastShowLineNumbers,
+                showCopyButtons: lastShowCopyButtons,
+                nativeToolbarWidth: lastNativeToolbarWidth,
+                forceFullRender: true,
+                reloadCompletions: []
+            ))
             armRendererTimeout(); webView.reload()
+        }
+        private struct PendingRenderRequest {
+            weak var webView: WKWebView?
+            var content: String
+            var fileURL: URL?
+            var viewMode: ViewMode
+            var appearanceMode: AppearanceMode
+            var baseFontSize: Double
+            var enableMermaid: Bool
+            var enableKatex: Bool
+            var enableEmoji: Bool
+            var enableTypst: Bool
+            var codeHighlightTheme: String
+            var collapseBlockquotesByDefault: Bool
+            var showLineNumbers: Bool
+            var showCopyButtons: Bool
+            var nativeToolbarWidth: Int
+            var forceFullRender: Bool
+            var reloadCompletions: [(Bool?) -> Void]
         }
         weak var starReminder: StarReminderSession?
         var isWebViewLoaded = false
-        var pendingRender: (() -> Void)?
+        private var pendingRenderRequest: PendingRenderRequest?
+        private var deferredRenderAfterPDFExport: PendingRenderRequest?
         weak var currentWebView: NativeMagnifyingWebView?
         var rendererBundleSchemeHandler: RendererBundleSchemeHandler?
         var currentFileURL: URL?
         var pendingAnchor: String?
 
+        private func enqueuePendingRender(_ request: PendingRenderRequest) {
+            if let existing = pendingRenderRequest {
+                var merged = request
+                if existing.fileURL == request.fileURL {
+                    merged.forceFullRender = existing.forceFullRender || request.forceFullRender
+                    merged.reloadCompletions = existing.reloadCompletions + request.reloadCompletions
+                } else {
+                    for cb in existing.reloadCompletions { cb(nil) }
+                }
+                pendingRenderRequest = merged
+            } else {
+                pendingRenderRequest = request
+            }
+        }
+
+        private func flushPendingRender() {
+            guard let request = pendingRenderRequest else { return }
+            pendingRenderRequest = nil
+            guard let webView = request.webView ?? currentWebView else {
+                for cb in request.reloadCompletions { cb(nil) }
+                return
+            }
+            executeRender(
+                webView: webView,
+                content: request.content,
+                fileURL: request.fileURL,
+                viewMode: request.viewMode,
+                appearanceMode: request.appearanceMode,
+                baseFontSize: request.baseFontSize,
+                enableMermaid: request.enableMermaid,
+                enableKatex: request.enableKatex,
+                enableEmoji: request.enableEmoji,
+                enableTypst: request.enableTypst,
+                codeHighlightTheme: request.codeHighlightTheme,
+                collapseBlockquotesByDefault: request.collapseBlockquotesByDefault,
+                showLineNumbers: request.showLineNumbers,
+                showCopyButtons: request.showCopyButtons,
+                nativeToolbarWidth: request.nativeToolbarWidth,
+                forceFullRender: request.forceFullRender,
+                reloadCompletions: request.reloadCompletions
+            )
+        }
+
         // File monitoring
         private let fileReadVersion = RenderVersionCounter()
-        private var fileReadInFlight = false
+        private var activeReadToken: Int?
+        private var isFileReadInFlight: Bool { activeReadToken != nil }
+        private var pendingReloadWhileReading = false
+        private var consecutiveMidWriteRetries = 0
+        private var monitorGeneration = 0
+        private var pendingRenameWorkItem: DispatchWorkItem?
         private var isExportingPDF = false
         private var fileMonitor: DispatchSourceFileSystemObject?
-        private var monitoredFileDescriptor: Int32 = -1
+        private var lastKnownFileRevision: BoundedFileReader.FileRevisionSnapshot?
+        private var lastFailedFileRevision: BoundedFileReader.FileRevisionSnapshot?
         private var lastKnownFileSize: UInt64 = 0
         private var lastKnownFileModificationDate: Date?
         private var lastViewMode: ViewMode = .preview
@@ -258,6 +344,7 @@ struct MarkdownWebView: NSViewRepresentable {
         private var lastShowLineNumbers: Bool = true
         private var lastContentsSide: ContentsSidebarSide?
         private var lastDefaultCopyFormat: DefaultCopyFormat?
+        private var lastNativeToolbarWidth: Int = 296
         private var lastRenderedContent: String = ""
         private var lastRenderedFileURL: URL?
         private var pollingTimer: Timer?
@@ -361,7 +448,8 @@ struct MarkdownWebView: NSViewRepresentable {
                 webView.callAsyncJavaScript("return window.navigateDocumentPosition(target);",
                                            arguments: ["target": position.arguments], in: nil, in: .page) { [weak self] result in
                     if case .failure(let error) = result {
-                        os_log("Position navigation failed: %{public}@", log: self?.logger ?? .default, type: .error, error.localizedDescription)
+                        let nsError = error as NSError
+                        os_log("Position navigation failed (domain=%{public}@ code=%ld)", log: self?.logger ?? .default, type: .error, nsError.domain, nsError.code)
                     }
                     if case .success(let value) = result {
                         os_log("Position navigation found target=%{public}d", log: self?.logger ?? .default, type: .info, (value as? Bool) == true ? 1 : 0)
@@ -372,8 +460,9 @@ struct MarkdownWebView: NSViewRepresentable {
                 webView.window?.makeFirstResponder(webView)
                 webView.evaluateJavaScript("window.showSearch && window.showSearch();") { [weak self] _, error in
                     if let error {
-                        os_log("Document search failed: %{public}@", log: self?.logger ?? .default,
-                               type: .error, error.localizedDescription)
+                        let nsError = error as NSError
+                        os_log("Document search failed (domain=%{public}@ code=%ld)", log: self?.logger ?? .default,
+                               type: .error, nsError.domain, nsError.code)
                     }
                 }
             }
@@ -385,7 +474,8 @@ struct MarkdownWebView: NSViewRepresentable {
             let js = "window.toggleSearch();"
             webView.evaluateJavaScript(js) { [weak self] _, error in
                 if let error = error {
-                    os_log("Failed to toggle search: %{public}@", log: self?.logger ?? .default, type: .error, error.localizedDescription)
+                    let nsError = error as NSError
+                    os_log("Failed to toggle search (domain=%{public}@ code=%ld)", log: self?.logger ?? .default, type: .error, nsError.domain, nsError.code)
                 }
             }
         }
@@ -412,9 +502,11 @@ struct MarkdownWebView: NSViewRepresentable {
             guard let webView = currentWebView,
                   let window = webView.window,
                   window.isKeyWindow || window.windowController?.document === NSDocumentController.shared.currentDocument else { return }
-            webView.stepReadingZoom()
-            NotificationCenter.default.post(name: .resetZoomCompleted, object: window)
-            os_log("🔵 readingZoom reset to 1.0", log: logger, type: .debug)
+            webView.stepReadingZoom { [weak self, weak window] succeeded in
+                guard let self, let window, succeeded else { return }
+                NotificationCenter.default.post(name: .resetZoomCompleted, object: window)
+                os_log("🔵 readingZoom reset to 1.0", log: self.logger, type: .debug)
+            }
         }
 
         @objc func handleReloadFile() {
@@ -424,8 +516,10 @@ struct MarkdownWebView: NSViewRepresentable {
                   let url = currentFileURL else { return }
             os_log("🔄 Manual reload triggered: %{private}@", log: logger, type: .default, url.lastPathComponent)
             webView.evaluateJavaScript("window.clearDiffMarks && window.clearDiffMarks();", completionHandler: nil)
-            reloadFromDisk(url: url, force: true) { success in
-                NotificationCenter.default.post(name: success ? .reloadFileSucceeded : .reloadFileFailed, object: window)
+            reloadFromDisk(url: url, force: true) { [weak window] outcome in
+                // nil indicates a superseded reload; avoid flashing a false failure toast after a newer reload took over.
+                guard let window, let succeeded = outcome else { return }
+                NotificationCenter.default.post(name: succeeded ? .reloadFileSucceeded : .reloadFileFailed, object: window)
             }
         }
 
@@ -446,8 +540,9 @@ struct MarkdownWebView: NSViewRepresentable {
             do {
                 try task.run()
             } catch {
-                os_log("Failed to open in external editor: %{public}@", log: logger, type: .error, error.localizedDescription)
-                        showFailure(.link, error: error, recoveryTitle: "Try Again", recovery: { [weak self] in self?.handleOpenInExternalEditor() })
+                let nsError = error as NSError
+                os_log("Failed to open in external editor (domain=%{public}@ code=%ld)", log: logger, type: .error, nsError.domain, nsError.code)
+                showFailure(.link, error: error, recoveryTitle: "Try Again", recovery: { [weak self] in self?.handleOpenInExternalEditor() })
             }
         }
 
@@ -457,30 +552,58 @@ struct MarkdownWebView: NSViewRepresentable {
                   win.isKeyWindow || win.windowController?.document === NSDocumentController.shared.currentDocument else { return }
             starReminder?.cancelOpportunity()
             let exportScope = errorRegistry.scope
-            exportHTML(webView: webView) { [weak self] result in
+            let exportFileURL = currentFileURL
+            exportHTML(webView: webView, expectedScope: exportScope) { [weak self, weak win] result in
                 DispatchQueue.main.async {
-                    guard self?.errorRegistry.scope == exportScope else { return }
+                    guard let self, let win, win.isVisible else { return }
+                    guard self.currentFileURL == exportFileURL else { return }
                     let htmlString: String
                     switch result {
-                    case .success(let html): htmlString = html
+                    case .success(let html):
+                        if self.errorRegistry.scope != exportScope {
+                            self.showFailure(.exportHTML, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportHTML() })
+                            return
+                        }
+                        htmlString = html
                     case .failure(.mathematics):
-                        self?.showMathematicalExportFailure(.exportHTML, scope: exportScope)
+                        self.showMathematicalExportFailure(.exportHTML, scope: exportScope)
+                        return
+                    case .failure(.documentChanged):
+                        self.showFailure(.exportHTML, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportHTML() })
+                        return
+                    case .failure(.renderFailed):
+                        self.showFailure(.renderer, recoveryTitle: "Reload", recovery: { [weak self] in self?.handleReloadFile() })
+                        return
+                    case .failure(.budgetExceeded):
+                        self.showFailure(.exportHTML, error: CocoaError(.fileReadTooLarge), recoveryTitle: "Export as PDF…", recovery: { [weak self] in self?.handleExportPDF() })
+                        return
+                    case .failure(.resourceModified):
+                        self.showFailure(.exportHTML, error: CocoaError(.fileReadCorruptFile), recoveryTitle: "Reload", recovery: { [weak self] in self?.handleReloadFile() })
+                        return
+                    case .failure(.missingResource):
+                        self.showFailure(.exportHTML, error: CocoaError(.fileReadNoSuchFile), recoveryTitle: "Choose Another Folder", recovery: { [weak self] in self?.chooseImageFolder() })
                         return
                     case .failure(.other(let error)):
-                        self?.showFailure(.exportHTML, error: error, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportHTML() })
+                        self.showFailure(.exportHTML, error: error, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportHTML() })
                         return
                     }
                     let panel = NSSavePanel()
                     panel.allowedContentTypes = [.html]
-                    panel.nameFieldStringValue = self?.defaultExportFilename(extension: "html") ?? "export.html"
-                    panel.begin { response in
-                        guard response == .OK, let url = panel.url else { return }
-                        do {
-                            try htmlString.write(to: url, atomically: true, encoding: .utf8)
-                            os_log("Exported HTML to: %{private}@", log: self?.logger ?? .default, type: .default, url.path)
-                        } catch {
-                            os_log("Failed to write HTML: %{public}@", log: self?.logger ?? .default, type: .error, error.localizedDescription)
-                        self?.showFailure(.exportHTML, error: error, recoveryTitle: "Choose Another Folder", recovery: { [weak self] in self?.handleExportHTML() })
+                    panel.nameFieldStringValue = self.defaultExportFilename(extension: "html")
+                    panel.begin { [weak self] response in
+                        guard let self, response == .OK, let url = panel.url else { return }
+                        let writeLogger = self.logger
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            do {
+                                try htmlString.write(to: url, atomically: true, encoding: .utf8)
+                                os_log("Exported HTML to: %{private}@", log: writeLogger, type: .default, url.lastPathComponent)
+                            } catch {
+                                let nsError = error as NSError
+                                os_log("Failed to write HTML (domain=%{public}@ code=%ld)", log: writeLogger, type: .error, nsError.domain, nsError.code)
+                                DispatchQueue.main.async {
+                                    self.showFailure(.exportHTML, error: error, recoveryTitle: "Choose Another Folder", recovery: { [weak self] in self?.handleExportHTML() })
+                                }
+                            }
                         }
                     }
                 }
@@ -523,7 +646,8 @@ struct MarkdownWebView: NSViewRepresentable {
             guard isWebViewLoaded else { return }
             webView.evaluateJavaScript("window.setContentsSide('\(side.rawValue)');") { [weak self] _, error in
                 if let error {
-                    os_log("Contents side update failed: %{public}@", log: self?.logger ?? .default, type: .error, error.localizedDescription)
+                    let nsError = error as NSError
+                    os_log("Contents side update failed (domain=%{public}@ code=%ld)", log: self?.logger ?? .default, type: .error, nsError.domain, nsError.code)
                 }
             }
         }
@@ -535,18 +659,34 @@ struct MarkdownWebView: NSViewRepresentable {
             webView.evaluateJavaScript("window.setDefaultCopyFormat && window.setDefaultCopyFormat('\(format.rawValue)');", completionHandler: nil)
         }
 
+        func updateNativeToolbarWidth(webView: WKWebView, width: Int) {
+            guard lastNativeToolbarWidth != width else { return }
+            lastNativeToolbarWidth = width
+            guard isWebViewLoaded else { return }
+            webView.evaluateJavaScript("window.setNativeToolbarWidth && window.setNativeToolbarWidth(\(width));", completionHandler: nil)
+        }
+
         func teardown(webView: WKWebView) {
             stopFileMonitoring()
             usage.stop()
-            rendererTimeout?.cancel()
-            rendererTimeout = nil
+            cancelRendererTimeout()
+            diagramExportBridge.cancelAll()
+            (webView.configuration.urlSchemeHandler(forURLScheme: "local-md") as? LocalSchemeHandler)?.invalidateResources()
+            if let pending = pendingRenderRequest {
+                pendingRenderRequest = nil
+                for cb in pending.reloadCompletions { cb(nil) }
+            }
+            if let deferred = deferredRenderAfterPDFExport {
+                deferredRenderAfterPDFExport = nil
+                for cb in deferred.reloadCompletions { cb(nil) }
+            }
             webView.navigationDelegate = nil
             WebRendererHost.removeMessageHandlers(from: webView.configuration.userContentController, names: WebRendererHost.appMessageHandlers)
             NotificationCenter.default.removeObserver(self)
             currentWebView = nil
         }
 
-        func render(webView: WKWebView, content: String, fileURL: URL?, viewMode: ViewMode, appearanceMode: AppearanceMode, baseFontSize: Double, enableMermaid: Bool, enableKatex: Bool, enableEmoji: Bool, enableTypst: Bool, codeHighlightTheme: String, collapseBlockquotesByDefault: Bool, showLineNumbers: Bool = false, showCopyButtons: Bool = true) {
+        func render(webView: WKWebView, content: String, fileURL: URL?, viewMode: ViewMode, appearanceMode: AppearanceMode, baseFontSize: Double, enableMermaid: Bool, enableKatex: Bool, enableEmoji: Bool, enableTypst: Bool, codeHighlightTheme: String, collapseBlockquotesByDefault: Bool, showLineNumbers: Bool = false, showCopyButtons: Bool = true, nativeToolbarWidth: Int = 296) {
             let content = contentState.resolve(modelText: content, fileURL: fileURL)
             lastAppearanceMode = appearanceMode
             lastBaseFontSize = baseFontSize
@@ -555,30 +695,86 @@ struct MarkdownWebView: NSViewRepresentable {
             lastEnableEmoji = enableEmoji
             lastEnableTypst = enableTypst
             lastCodeHighlightTheme = codeHighlightTheme
+            lastNativeToolbarWidth = nativeToolbarWidth
 
             if fileURL != currentFileURL {
                 navigationRenderVersion += 1
                 diskIsTruncated = nil
+                lastFailedFileRevision = nil
                 selectedImageFolders.removeAll()
+                diagramExportBridge.cancelAll()
+                (webView.configuration.urlSchemeHandler(forURLScheme: "local-md") as? LocalSchemeHandler)?.invalidateResources()
+                for notice in webView.subviews.compactMap({ $0 as? IncidentNotice }) { notice.removeFromSuperview() }
                 currentFileURL = fileURL
                 startFileMonitoring()
                 (webView as? NativeMagnifyingWebView)?.readingZoom = AppearancePreference.shared.zoomLevel
             }
 
-            pendingRender = { [weak self] in
-                self?.executeRender(webView: webView, content: content, fileURL: fileURL, viewMode: viewMode, appearanceMode: appearanceMode, baseFontSize: baseFontSize, enableMermaid: enableMermaid, enableKatex: enableKatex, enableEmoji: enableEmoji, enableTypst: enableTypst, codeHighlightTheme: codeHighlightTheme, collapseBlockquotesByDefault: collapseBlockquotesByDefault, showLineNumbers: showLineNumbers, showCopyButtons: showCopyButtons)
-            }
+            let request = PendingRenderRequest(
+                webView: webView,
+                content: content,
+                fileURL: fileURL,
+                viewMode: viewMode,
+                appearanceMode: appearanceMode,
+                baseFontSize: baseFontSize,
+                enableMermaid: enableMermaid,
+                enableKatex: enableKatex,
+                enableEmoji: enableEmoji,
+                enableTypst: enableTypst,
+                codeHighlightTheme: codeHighlightTheme,
+                collapseBlockquotesByDefault: collapseBlockquotesByDefault,
+                showLineNumbers: showLineNumbers,
+                showCopyButtons: showCopyButtons,
+                nativeToolbarWidth: nativeToolbarWidth,
+                forceFullRender: false,
+                reloadCompletions: []
+            )
+            enqueuePendingRender(request)
 
             if isWebViewLoaded {
-                pendingRender?()
-                pendingRender = nil
+                flushPendingRender()
             } else {
                 os_log("Coordinator: WebView not ready, queuing render", log: logger, type: .debug)
             }
         }
 
-        private func executeRender(webView: WKWebView, content: String, fileURL: URL?, viewMode: ViewMode, appearanceMode: AppearanceMode, baseFontSize: Double, enableMermaid: Bool, enableKatex: Bool, enableEmoji: Bool, enableTypst: Bool, codeHighlightTheme: String, collapseBlockquotesByDefault: Bool, showLineNumbers: Bool = false, showCopyButtons: Bool = true, forceFullRender: Bool = false) {
-            let features = RenderFeatureConfiguration(fontSize: baseFontSize, mermaid: enableMermaid, katex: enableKatex, emoji: enableEmoji, typst: enableTypst, codeTheme: codeHighlightTheme)
+        private func executeRender(webView: WKWebView, content: String, fileURL: URL?, viewMode: ViewMode, appearanceMode: AppearanceMode, baseFontSize: Double, enableMermaid: Bool, enableKatex: Bool, enableEmoji: Bool, enableTypst: Bool, codeHighlightTheme: String, collapseBlockquotesByDefault: Bool, showLineNumbers: Bool = false, showCopyButtons: Bool = true, nativeToolbarWidth: Int = 296, forceFullRender: Bool = false, reloadCompletions: [(Bool?) -> Void] = []) {
+            if isExportingPDF {
+                let deferred = PendingRenderRequest(
+                    webView: webView,
+                    content: content,
+                    fileURL: fileURL,
+                    viewMode: viewMode,
+                    appearanceMode: appearanceMode,
+                    baseFontSize: baseFontSize,
+                    enableMermaid: enableMermaid,
+                    enableKatex: enableKatex,
+                    enableEmoji: enableEmoji,
+                    enableTypst: enableTypst,
+                    codeHighlightTheme: codeHighlightTheme,
+                    collapseBlockquotesByDefault: collapseBlockquotesByDefault,
+                    showLineNumbers: showLineNumbers,
+                    showCopyButtons: showCopyButtons,
+                    nativeToolbarWidth: nativeToolbarWidth,
+                    forceFullRender: forceFullRender,
+                    reloadCompletions: reloadCompletions
+                )
+                if let existing = deferredRenderAfterPDFExport, existing.fileURL == deferred.fileURL {
+                    var merged = deferred
+                    merged.forceFullRender = existing.forceFullRender || deferred.forceFullRender
+                    merged.reloadCompletions = existing.reloadCompletions + deferred.reloadCompletions
+                    deferredRenderAfterPDFExport = merged
+                } else {
+                    if let existing = deferredRenderAfterPDFExport {
+                        for cb in existing.reloadCompletions { cb(nil) }
+                    }
+                    deferredRenderAfterPDFExport = deferred
+                }
+                return
+            }
+
+            let currentUILanguage = AppearancePreference.shared.uiLanguage
+            let features = RenderFeatureConfiguration(fontSize: baseFontSize, mermaid: enableMermaid, katex: enableKatex, emoji: enableEmoji, typst: enableTypst, codeTheme: codeHighlightTheme, uiLanguage: currentUILanguage)
             let onlyThemeChanged = RenderExecutionPolicy.shouldUseThemeOnlyFastPath(
                 forceFullRender: forceFullRender,
                 isPreviewMode: viewMode == .preview,
@@ -603,7 +799,11 @@ struct MarkdownWebView: NSViewRepresentable {
                 lastAppearanceMode = appearanceMode
                 webView.evaluateJavaScript("window.updateTheme('\(theme)');") { [weak self] _, error in
                     if let error = error {
-                        os_log("JS updateTheme error: %{public}@", log: self?.logger ?? .default, type: .error, error.localizedDescription)
+                        let nsError = error as NSError
+                        os_log("JS updateTheme error (domain=%{public}@ code=%ld)", log: self?.logger ?? .default, type: .error, nsError.domain, nsError.code)
+                        for cb in reloadCompletions { cb(false) }
+                    } else {
+                        for cb in reloadCompletions { cb(true) }
                     }
                 }
                 return
@@ -620,113 +820,206 @@ struct MarkdownWebView: NSViewRepresentable {
             lastCollapseBlockquotesByDefault = collapseBlockquotesByDefault
             lastShowLineNumbers = showLineNumbers
             lastShowCopyButtons = showCopyButtons
+            lastNativeToolbarWidth = nativeToolbarWidth
 
             let preparedContent = WebRendererHost.prepareRenderContent(content, for: fileURL, isSourceView: viewMode == .source)
             guard let contentData = try? JSONSerialization.data(withJSONObject: [preparedContent], options: []),
                   let contentJsonArray = String(data: contentData, encoding: .utf8) else {
                 os_log("Failed to encode content", log: logger, type: .error)
+                for cb in reloadCompletions { cb(false) }
                 return
             }
-
             let safeContentArg = String(contentJsonArray.dropFirst().dropLast())
 
-            let imageFolders = fileURL.map { [$0.deletingLastPathComponent()] + Array(selectedImageFolders) } ?? []
-            if let handler = webView.configuration.urlSchemeHandler(forURLScheme: "local-md") as? LocalSchemeHandler {
-                handler.baseDirectory = fileURL?.deletingLastPathComponent()
-                handler.allowedFileURLs = fileURL.flatMap { url in
-                    url.pathExtension.lowercased() == "tsv" ? nil : MarkdownImageDataCollector.referencedLocalImageURLs(
-                        from: url, content: content, limits: .hostApp, absoluteImageFolders: imageFolders)
-                } ?? []
-            }
-            let feedbackGeneration = errorRegistry.beginDocument()
-            errorRegistry.sourceContext = { (content, fileURL) }
-            ErrorFeedback.capture(.renderer, phase: .started, scope: errorRegistry.scope)
-            webView.evaluateJavaScript("window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)');", completionHandler: nil)
-            for notice in webView.subviews.compactMap({ $0 as? IncidentNotice }) { notice.removeFromSuperview() }
-            var options: [String: Any] = ["context": "app"]
-
-            if let url = fileURL {
-                let baseUrlString = url.deletingLastPathComponent().path
-                options.merge(ReadingJourneyBridge.options(for:url)){_,new in new}
-                options["filename"] = url.lastPathComponent
-                options["baseUrl"] = baseUrlString
-                options["canChooseImageFolder"] = true
-                if url.pathExtension.lowercased() != "tsv" {
-                    // SVG metadata is needed to choose a readable intrinsic size.
-                    // Raster images stay on the existing bounded local scheme.
-                    options["imageData"] = MarkdownImageDataCollector.collectImageData(
-                        from: url, content: content, limits: .hostApp, fileExtensions: ["svg"], absoluteImageFolders: imageFolders)
-                }
-            }
-
-            let theme = WebRendererHost.resolvedTheme(for: webView)
-            options["theme"] = theme
-
-            options["fontSize"] = baseFontSize
-            options["codeHighlightTheme"] = codeHighlightTheme
-            options["enableMermaid"] = enableMermaid
-            options["enableKatex"] = enableKatex
-            options["enableEmoji"] = enableEmoji
-            options["enableTypst"] = enableTypst
-            options["collapseBlockquotes"] = collapseBlockquotesByDefault
-            options["showLineNumbers"] = showLineNumbers
-            options["showCopyButtons"] = showCopyButtons
-            options["defaultCopyFormat"] = AppearancePreference.shared.defaultCopyFormat.rawValue
-            options["contentsSide"] = AppearancePreference.shared.contentsSide.rawValue
-            options["uiLanguage"] = AppearancePreference.shared.uiLanguage
-            options["renderVersion"] = renderVersion.next()
-            if fileURL?.pathExtension.lowercased() == "tsv" {
-                options["format"] = "tsv"
-                options["isTruncated"] = diskIsTruncated ?? modelIsTruncated
-            }
-
-            if !previousContent.isEmpty && previousContent != content {
-                options["prevContent"] = previousContent
-            }
-            
-            guard let optionsData = try? JSONSerialization.data(withJSONObject: options, options: []),
-                  let optionsJson = String(data: optionsData, encoding: .utf8) else {
-                os_log("Failed to encode options", log: logger, type: .error)
-                return
-            }
-            
-            let js: String
-            if viewMode == .source {
-                let themeStr = theme == "dark" ? "dark" : "light"
-                if !previousContent.isEmpty && previousContent != content,
-                   let prevData = try? JSONSerialization.data(withJSONObject: [previousContent]),
-                   let prevJson = String(data: prevData, encoding: .utf8) {
-                    let safePrevArg = String(prevJson.dropFirst().dropLast())
-                    js = "window.renderSource(\(safeContentArg), \"\(themeStr)\", \(safePrevArg), \(optionsJson));"
-                } else {
-                    js = "window.renderSource(\(safeContentArg), \"\(themeStr)\", undefined, \(optionsJson));"
-                }
-                os_log("🔴 Calling renderSource", log: logger, type: .debug)
-            } else {
-                js = "window.renderMarkdown(\(safeContentArg), \(optionsJson));"
-                os_log("🟢 Calling renderMarkdown", log: logger, type: .debug)
-            }
-            
-            webView.evaluateJavaScript("window.clearDiffMarks && window.clearDiffMarks();", completionHandler: nil)
+            let capturedRenderVersion = renderVersion.next()
             navigationRenderVersion += 1
             let generation = navigationRenderVersion
+            let capturedTheme = WebRendererHost.resolvedTheme(for: webView)
+            let capturedImageFolders = fileURL.map { [$0.deletingLastPathComponent()] + Array(selectedImageFolders) } ?? []
+            let capturedDefaultCopyFormat = AppearancePreference.shared.defaultCopyFormat.rawValue
+            let capturedContentsSide = AppearancePreference.shared.contentsSide.rawValue
+            let capturedTruncated = diskIsTruncated ?? modelIsTruncated
+            let shouldScanImages = viewMode == .preview && fileURL != nil && fileURL?.pathExtension.lowercased() != "tsv"
+
             renderingPositionContent = true
             starReminder?.rendering()
             usage.rendering()
-            webView.callAsyncJavaScript("return " + js, arguments: [:], in: nil, in: .page) { [weak self] result in
-                guard let self, generation == self.navigationRenderVersion,
-                      self.currentFileURL == fileURL else { return }
-                self.renderingPositionContent = false
-                if case .failure(let error) = result {
-                    self.lastRenderedFeatures = nil
-                    os_log("JS render failed: %{public}@", log: self.logger, type: .error, error.localizedDescription)
-                        self.showFailure(.renderer, error: error)
+
+            Task.detached(priority: .userInitiated) { [weak self, weak webView] in
+                guard let self else { return }
+                let isObsolete: () -> Bool = { [weak self] in
+                    guard let self else { return true }
+                    return !self.renderVersion.isCurrent(capturedRenderVersion)
+                }
+
+                let imageAnalysis: MarkdownImageDataCollector.AnalysisResult?
+                if shouldScanImages, let url = fileURL {
+                    imageAnalysis = MarkdownImageDataCollector.analyze(
+                        from: url,
+                        content: preparedContent,
+                        limits: .hostApp,
+                        inlineFileExtensions: ["svg"],
+                        includeInlinePayload: true,
+                        absoluteImageFolders: capturedImageFolders,
+                        shouldCancel: isObsolete
+                    )
+                } else {
+                    imageAnalysis = nil
+                }
+
+                if isObsolete() {
+                    await MainActor.run {
+                        for cb in reloadCompletions { cb(nil) }
+                    }
                     return
                 }
-                self.starReminder?.rendered()
-                self.usage.rendered()
-                if let fileURL { ReadingJourneyBridge.restore(webView,url:fileURL);self.applyPendingPosition(in: webView, for: fileURL) }
-                ReadingJourneyBridge.update(webView)
+
+                var options: [String: Any] = ["context": "app"]
+                if let url = fileURL {
+                    options["filename"] = url.lastPathComponent
+                    options["baseUrl"] = url.deletingLastPathComponent().path
+                    options["canChooseImageFolder"] = true
+                    if let payload = imageAnalysis?.inlinePayload, !payload.isEmpty {
+                        options["imageAssets"] = payload.assets
+                        options["imageAliases"] = payload.aliases
+                    }
+                }
+                options["theme"] = capturedTheme
+                options["fontSize"] = baseFontSize
+                options["codeHighlightTheme"] = codeHighlightTheme
+                options["enableMermaid"] = enableMermaid
+                options["enableKatex"] = enableKatex
+                options["enableEmoji"] = enableEmoji
+                options["enableTypst"] = enableTypst
+                options["collapseBlockquotes"] = collapseBlockquotesByDefault
+                options["showLineNumbers"] = showLineNumbers
+                options["showCopyButtons"] = showCopyButtons
+                options["defaultCopyFormat"] = capturedDefaultCopyFormat
+                options["contentsSide"] = capturedContentsSide
+                options["uiLanguage"] = currentUILanguage
+                options["nativeToolbarWidth"] = nativeToolbarWidth
+                options["renderVersion"] = capturedRenderVersion
+                if fileURL?.pathExtension.lowercased() == "tsv" {
+                    options["format"] = "tsv"
+                    options["isTruncated"] = capturedTruncated
+                }
+                if !previousContent.isEmpty && previousContent != content {
+                    options["prevContent"] = previousContent
+                }
+
+                await MainActor.run {
+                    guard let webView,
+                          self.currentWebView === webView,
+                          generation == self.navigationRenderVersion,
+                          self.renderVersion.isCurrent(capturedRenderVersion),
+                          self.currentFileURL == fileURL else {
+                        for cb in reloadCompletions { cb(nil) }
+                        return
+                    }
+
+                    if let url = fileURL {
+                        options.merge(ReadingJourneyBridge.options(for: url)) { _, new in new }
+                    }
+
+                    guard let optionsData = try? JSONSerialization.data(withJSONObject: options, options: []),
+                          let optionsJson = String(data: optionsData, encoding: .utf8) else {
+                        os_log("Failed to encode options", log: self.logger, type: .error)
+                        self.renderingPositionContent = false
+                        for cb in reloadCompletions { cb(false) }
+                        return
+                    }
+
+                    if let handler = webView.configuration.urlSchemeHandler(forURLScheme: "local-md") as? LocalSchemeHandler {
+                        if let analysis = imageAnalysis {
+                            handler.setAuthorizedResources(
+                                analysis.authorizedResources,
+                                baseDirectory: analysis.canonicalBaseDirectory,
+                                prefixAliases: analysis.prefixAliases
+                            )
+                        } else if let url = fileURL {
+                            handler.setAuthorizedResources([], baseDirectory: url.deletingLastPathComponent())
+                        } else {
+                            handler.invalidateResources()
+                        }
+                    }
+
+                    let feedbackGeneration = self.errorRegistry.beginDocument()
+                    self.errorRegistry.sourceContext = { (content, fileURL) }
+                    ErrorFeedback.capture(.renderer, phase: .started, scope: self.errorRegistry.scope)
+                    webView.evaluateJavaScript("window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)');", completionHandler: nil)
+
+                    let callJs: String
+                    if viewMode == .source {
+                        let themeStr = capturedTheme == "dark" ? "dark" : "light"
+                        let prevArg: String
+                        if !previousContent.isEmpty && previousContent != content,
+                           let prevData = try? JSONSerialization.data(withJSONObject: [previousContent]),
+                           let prevJson = String(data: prevData, encoding: .utf8) {
+                            prevArg = String(prevJson.dropFirst().dropLast())
+                        } else {
+                            prevArg = "undefined"
+                        }
+                        callJs = """
+                        window.renderSource(\(safeContentArg), "\(themeStr)", \(prevArg), \(optionsJson));
+                        return typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : { status: 'completed' };
+                        """
+                        os_log("🔴 Calling renderSource", log: self.logger, type: .debug)
+                    } else {
+                        callJs = """
+                        await window.renderMarkdown(\(safeContentArg), \(optionsJson));
+                        return typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : { status: 'completed' };
+                        """
+                        os_log("🟢 Calling renderMarkdown", log: self.logger, type: .debug)
+                    }
+
+                    webView.evaluateJavaScript("window.clearDiffMarks && window.clearDiffMarks();", completionHandler: nil)
+                    webView.callAsyncJavaScript(callJs, arguments: [:], in: nil, in: .page) { [weak self, weak webView] result in
+                        guard let self else { return }
+                        guard let webView,
+                              self.currentWebView === webView,
+                              generation == self.navigationRenderVersion,
+                              self.renderVersion.isCurrent(capturedRenderVersion),
+                              self.currentFileURL == fileURL else {
+                            for cb in reloadCompletions { cb(nil) }
+                            return
+                        }
+                        self.renderingPositionContent = false
+                        switch result {
+                        case .failure(let error):
+                            let nsError = error as NSError
+                            self.lastRenderedFeatures = nil
+                            os_log("JS render failed (domain=%{public}@ code=%ld)", log: self.logger, type: .error, nsError.domain, nsError.code)
+                            self.showFailure(viewMode == .source ? .source : .renderer, error: error)
+                            for cb in reloadCompletions { cb(false) }
+                        case .success(let value):
+                            let status = (value as? [String: Any])?["status"] as? String
+                            if status == "superseded" {
+                                for cb in reloadCompletions { cb(nil) }
+                                return
+                            }
+                            if status == "failed" {
+                                self.lastRenderedFeatures = nil
+                                os_log("JS renderer reported failed render status", log: self.logger, type: .error)
+                                self.showFailure(viewMode == .source ? .source : .renderer)
+                                for cb in reloadCompletions { cb(false) }
+                                return
+                            }
+                            // Only retire render-scoped notices on a clean render commit; preserve export/link notices.
+                            for notice in webView.subviews.compactMap({ $0 as? IncidentNotice })
+                                where [.renderer, .source, .reload, .images].contains(notice.failureKind) {
+                                notice.removeFromSuperview()
+                            }
+                            self.starReminder?.rendered()
+                            self.usage.rendered()
+                            if let fileURL {
+                                ReadingJourneyBridge.restore(webView, url: fileURL)
+                                self.applyPendingPosition(in: webView, for: fileURL)
+                            }
+                            ReadingJourneyBridge.update(webView)
+                            for cb in reloadCompletions { cb(true) }
+                        }
+                    }
+                }
             }
         }
 
@@ -758,9 +1051,10 @@ struct MarkdownWebView: NSViewRepresentable {
                 """
             webView.evaluateJavaScript(js) { [weak self] _, error in
                 if let error = error {
-                    os_log("🔴 scrollToAnchor failed: %{public}@", log: self?.logger ?? .default, type: .error, error.localizedDescription)
+                    let nsError = error as NSError
+                    os_log("🔴 scrollToAnchor failed (domain=%{public}@ code=%ld)", log: self?.logger ?? .default, type: .error, nsError.domain, nsError.code)
                 } else {
-                    os_log("🟢 scrollToAnchor: %{public}@", log: self?.logger ?? .default, type: .default, anchor)
+                    os_log("🟢 scrollToAnchor: %{private}@", log: self?.logger ?? .default, type: .default, anchor)
                 }
             }
         }
@@ -770,17 +1064,24 @@ struct MarkdownWebView: NSViewRepresentable {
         }
         
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            os_log("WebView didFail navigation: %{public}@", log: logger, type: .error, error.localizedDescription)
-                        showFailure(.renderer, error: error)
+            let nsError = error as NSError
+            cancelRendererTimeout()
+            os_log("WebView didFail navigation (domain=%{public}@ code=%ld)", log: logger, type: .error, nsError.domain, nsError.code)
+            showFailure(.renderer, error: error)
         }
         
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            os_log("WebView didFailProvisionalNavigation: %{public}@", log: logger, type: .error, error.localizedDescription)
-                        showFailure(.renderer, error: error)
+            let nsError = error as NSError
+            cancelRendererTimeout()
+            os_log("WebView didFailProvisionalNavigation (domain=%{public}@ code=%ld)", log: logger, type: .error, nsError.domain, nsError.code)
+            showFailure(.renderer, error: error)
         }
         
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-            os_log("🔴 WebView WebContent process terminated! Attempting reload...", log: logger, type: .error)
+            cancelRendererTimeout()
+            isWebViewLoaded = false
+            usage.stop()
+            os_log("🔴 WebView WebContent process terminated!", log: logger, type: .error)
             showFailure(.renderer)
         }
         
@@ -797,7 +1098,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 os_log("JS Log: %{private}@", log: logger, type: .debug, body)
                 
                 if body == "rendererReady" {
-                    rendererTimeout?.cancel()
+                    cancelRendererTimeout()
                     os_log("Coordinator: Renderer Handshake Received!", log: logger, type: .default)
                     if !isWebViewLoaded {
                         isWebViewLoaded = true
@@ -808,8 +1109,7 @@ struct MarkdownWebView: NSViewRepresentable {
                                 os_log("🔵 Initial readingZoom restored to %.2f at rendererReady", log: logger, type: .debug, webView.readingZoom)
                             }
                         }
-                        pendingRender?()
-                        pendingRender = nil
+                        flushPendingRender()
                     }
                 }
             } else if message.name == "readingToolsLayout" {
@@ -821,51 +1121,62 @@ struct MarkdownWebView: NSViewRepresentable {
             }
         }
         
-        func exportHTML(webView: WKWebView, completion: @escaping (Result<String, RendererExportFailure>) -> Void) {
-            webView.callAsyncJavaScript(RendererExportPreparation.htmlScript, arguments: [:], in: nil, in: .page) { [weak self] outcome in
+        func exportHTML(webView: WKWebView, expectedScope: UUID? = nil, completion: @escaping (Result<String, RendererExportFailure>) -> Void) {
+            let handler = webView.configuration.urlSchemeHandler(forURLScheme: "local-md") as? LocalSchemeHandler
+            let frozenSnapshot = handler?.currentAuthorizedResourcesSnapshot()
+            let capturedScope = expectedScope ?? errorRegistry.scope
+            webView.callAsyncJavaScript(RendererExportPreparation.htmlPackageScript, arguments: [:], in: nil, in: .page) { [weak self] outcome in
+                guard let self else {
+                    completion(.failure(.documentChanged))
+                    return
+                }
+                guard self.errorRegistry.scope == capturedScope else {
+                    completion(.failure(.documentChanged))
+                    return
+                }
                 if case .failure(let error) = outcome {
-                    os_log("exportHTML JS error: %{public}@", log: self?.logger ?? .default, type: .error, error.localizedDescription)
+                    let nsError = error as NSError
+                    os_log("exportHTML JS error (domain=%{public}@ code=%ld)", log: self.logger, type: .error, nsError.domain, nsError.code)
                     completion(.failure(.other(error)))
-                } else if case .success(let result) = outcome, RendererExportPreparation.decode(result) == .mathematics {
-                    completion(.failure(.mathematics))
-                } else if case .success(let result) = outcome,
-                          case .ready(let renderedHTML)? = RendererExportPreparation.decode(result), var html = renderedHTML {
-                    // Convert local file URLs (e.g. file:///... or local-md://...) in src and srcset
-                    // to base64 inline data URIs so exported HTML stays self-contained offline.
-                    do {
-                        let handler = webView.configuration.urlSchemeHandler(forURLScheme: "local-md") as? LocalSchemeHandler
-                        let maxInlineBytes = Int(handler?.limits.maxImageBytes ?? MarkdownImageDataCollector.Limits.hostApp.maxImageBytes)
-                        func inlineDataURI(for rawTarget: String) -> String? {
-                            guard let handler else { return nil }
-                            let unescaped = rawTarget.replacingOccurrences(of: "&amp;", with: "&")
-                            let resourceURL: URL? = URL(string: "local-md://" + unescaped)
-                                ?? ("local-md://" + unescaped).addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
-                            guard let resourceURL,
-                                  let fileURL = handler.resolveContainedFileURL(from: resourceURL),
-                                  let mimeType = MarkdownImageDataCollector.mimeType(for: fileURL),
-                                  let data = try? BoundedFileReader.read(fileURL, maxBytes: maxInlineBytes) else {
-                                return nil
-                            }
-                            return "data:\(mimeType);base64,\(data.base64EncodedString())"
-                        }
-
-                        // Match any local-md:// or file:// image URI inside src="..." or srcset="..."
-                        let pattern = #"(?:file|local-md)://([^\s"',]+)"#
-                        let regex = try NSRegularExpression(pattern: pattern, options: [])
-                        let matches = regex.matches(in: html, options: [], range: NSRange(location: 0, length: html.utf16.count))
-                        for match in matches.reversed() {
-                            guard let swiftRange = Range(match.range(at: 1), in: html),
-                                  let fullRange = Range(match.range, in: html),
-                                  let dataURI = inlineDataURI(for: String(html[swiftRange])) else { continue }
-                            html.replaceSubrange(fullRange, with: dataURI)
-                        }
-                    } catch {
-                        os_log("exportHTML regex error: %{public}@", log: self?.logger ?? .default, type: .error, error.localizedDescription)
-                    }
-                    
-                    completion(.success(html))
-                } else {
+                    return
+                }
+                guard case .success(let result) = outcome,
+                      let decoded = RendererExportPreparation.decode(result) else {
                     completion(.failure(.other(nil)))
+                    return
+                }
+                switch decoded {
+                case .mathematics:
+                    completion(.failure(.mathematics))
+                case .renderFailed:
+                    completion(.failure(.renderFailed))
+                case .ready(let renderedHTML):
+                    guard let html = renderedHTML else {
+                        completion(.failure(.other(nil)))
+                        return
+                    }
+                    completion(.success(html))
+                case .readyPackage(let package):
+                    guard let frozenSnapshot else {
+                        if package.slots.contains(where: { $0.required }) {
+                            completion(.failure(.missingResource))
+                        } else {
+                            completion(.success(package.html))
+                        }
+                        return
+                    }
+                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                        let assembled = HTMLExportAssembler.assemble(
+                            package: package,
+                            snapshot: frozenSnapshot,
+                            shouldCancel: { [weak self] in
+                                guard let self else { return true }
+                                // Check whether the snapshot was replaced/revoked.
+                                return handler?.currentAuthorizedResourcesSnapshot().generation != frozenSnapshot.generation
+                            }
+                        )
+                        completion(assembled)
+                    }
                 }
             }
         }
@@ -880,49 +1191,82 @@ struct MarkdownWebView: NSViewRepresentable {
             isExportingPDF = true
             let resolvedSize = fontSize ?? (AppearancePreference.shared.baseFontSize * ((webView as? NativeMagnifyingWebView)?.readingZoom ?? 1))
             let exportScope = errorRegistry.scope
-            webView.callAsyncJavaScript(RendererExportPreparation.pdfScript, arguments: ["fontSize":resolvedSize], in: nil, in: .page) { [weak self] result in
+            let exportFileURL = currentFileURL
+            webView.callAsyncJavaScript(RendererExportPreparation.pdfScript, arguments: ["fontSize": resolvedSize], in: nil, in: .page) { [weak self, weak webView] result in
                 guard let self else { return }
+                guard let webView, webView.window?.isVisible == true, self.currentFileURL == exportFileURL else {
+                    self.finishPDFExportLifecycle()
+                    return
+                }
                 guard self.errorRegistry.scope == exportScope else {
-                    self.isExportingPDF = false
+                    self.finishPDFExportLifecycle()
+                    self.showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() })
                     return
                 }
                 if case .failure(let error) = result {
-                    self.isExportingPDF = false
-                    os_log("exportPDF: failed to inject font-size variable: %{public}@",
-                           log: self.logger, type: .error, error.localizedDescription)
+                    let nsError = error as NSError
+                    self.finishPDFExportLifecycle()
+                    os_log("exportPDF: failed to prepare print (domain=%{public}@ code=%ld)",
+                           log: self.logger, type: .error, nsError.domain, nsError.code)
                     self.showFailure(.exportPDF, error: error, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() })
                     return
                 }
                 guard case .success(let value) = result, let preparation = RendererExportPreparation.decode(value) else {
-                    self.isExportingPDF = false
+                    self.finishPDFExportLifecycle()
                     self.showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() })
                     return
                 }
-                if preparation == .mathematics {
-                    self.isExportingPDF = false
+                switch preparation {
+                case .mathematics:
+                    self.finishPDFExportLifecycle()
                     self.showMathematicalExportFailure(.exportPDF, scope: exportScope)
-                    return
+                case .renderFailed:
+                    self.finishPDFExportLifecycle()
+                    self.showFailure(.renderer, recoveryTitle: "Reload", recovery: { [weak self] in self?.handleReloadFile() })
+                case .ready, .readyPackage:
+                    self.runPrintOperation(webView: webView, to: destinationURL, expectedFileURL: exportFileURL)
                 }
-                self.runPrintOperation(webView: webView, to: destinationURL)
             }
         }
 
-        private func runPrintOperation(webView: WKWebView, to destinationURL: URL) {
+        private func finishPDFExportLifecycle() {
+            isExportingPDF = false
+            if let deferred = deferredRenderAfterPDFExport {
+                deferredRenderAfterPDFExport = nil
+                enqueuePendingRender(deferred)
+                if isWebViewLoaded {
+                    flushPendingRender()
+                }
+            }
+        }
+
+        private func runPrintOperation(webView: WKWebView, to destinationURL: URL, expectedFileURL: URL?) {
             guard let window = webView.window else {
-                isExportingPDF = false
+                finishPDFExportLifecycle()
                 os_log("exportPDF: webView has no window when starting print operation", log: logger, type: .error)
                 showFailure(.exportPDF, recoveryTitle: "Choose Another Folder", recovery: { [weak self] in self?.handleExportPDF() })
                 return
             }
 
             let log = self.logger
-            WebRendererHost.exportPDF(from: webView, in: window, to: destinationURL) { [weak self] success in
-                self?.isExportingPDF = false
+            let protectedURLs = expectedFileURL.map { [$0] } ?? []
+            let protectedIdentity = expectedFileURL.flatMap { BoundedFileReader.revision(at: $0)?.identity }
+            WebRendererHost.exportPDF(
+                from: webView,
+                in: window,
+                to: destinationURL,
+                protectedInputURLs: protectedURLs,
+                protectedInputIdentity: protectedIdentity
+            ) { [weak self] success in
+                guard let self else { return }
+                self.finishPDFExportLifecycle()
                 if success {
-                    os_log("Exported PDF to: %{private}@", log: log, type: .default, destinationURL.path)
+                    os_log("Exported PDF to: %{private}@", log: log, type: .default, destinationURL.lastPathComponent)
                 } else {
                     os_log("exportPDF: NSPrintOperation failed", log: log, type: .error)
-                    self?.showFailure(.exportPDF, recoveryTitle: "Choose Another Folder", recovery: { [weak self] in self?.handleExportPDF() })
+                    if self.currentFileURL == expectedFileURL {
+                        self.showFailure(.exportPDF, recoveryTitle: "Choose Another Folder", recovery: { [weak self] in self?.handleExportPDF() })
+                    }
                 }
             }
         }
@@ -931,21 +1275,27 @@ struct MarkdownWebView: NSViewRepresentable {
             stopFileMonitoring()
 
             guard let url = currentFileURL else { return }
+            monitorGeneration += 1
+            let capturedMonitorGen = monitorGeneration
 
-            // Seed known file metadata before starting polling so opening a document
+            // Seed known file revision before starting polling so opening a document
             // does not trigger a spurious reload 2 seconds later.
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) {
-                lastKnownFileSize = attrs[.size] as? UInt64 ?? 0
-                lastKnownFileModificationDate = attrs[.modificationDate] as? Date
+            if let rev = BoundedFileReader.revision(at: url) {
+                lastKnownFileRevision = rev
+                lastKnownFileSize = rev.size
+                lastKnownFileModificationDate = rev.modificationDate
+            } else {
+                lastKnownFileRevision = nil
+                lastKnownFileSize = 0
+                lastKnownFileModificationDate = nil
             }
 
             let fd = open(url.path, O_EVTONLY)
             guard fd >= 0 else {
-                os_log("🔴 Cannot open file for monitoring, using polling only: %{private}@", log: logger, type: .error, url.path)
+                os_log("🔴 Cannot open file for monitoring, using polling only: %{private}@", log: logger, type: .error, url.lastPathComponent)
                 startPollingTimer()
                 return
             }
-            monitoredFileDescriptor = fd
 
             let source = DispatchSource.makeFileSystemObjectSource(
                 fileDescriptor: fd,
@@ -954,43 +1304,56 @@ struct MarkdownWebView: NSViewRepresentable {
             )
 
             source.setEventHandler { [weak self] in
-                guard let self else { return }
+                guard let self, self.monitorGeneration == capturedMonitorGen, self.currentFileURL == url else { return }
                 let flags = source.data
                 if flags.contains(.delete) || flags.contains(.rename) {
                     os_log("🟡 File replaced/renamed — restarting monitor: %{private}@",
-                           log: self.logger, type: .debug, url.path)
+                           log: self.logger, type: .debug, url.lastPathComponent)
                     self.stopDispatchMonitor()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                        guard let self else { return }
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self,
+                              self.monitorGeneration == capturedMonitorGen,
+                              self.currentFileURL == url,
+                              self.currentWebView != nil else { return }
+                        self.pendingRenameWorkItem = nil
                         self.startFileMonitoring()
                         self.reloadFromDisk(url: url)
                     }
+                    self.pendingRenameWorkItem?.cancel()
+                    self.pendingRenameWorkItem = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
                     return
                 }
                 self.handleFileChange()
             }
 
-            source.setCancelHandler { [weak self] in
-                guard let self, self.monitoredFileDescriptor >= 0 else { return }
-                close(self.monitoredFileDescriptor)
-                self.monitoredFileDescriptor = -1
+            // Capture this source's immutable descriptor directly so canceling an old source
+            // NEVER closes a newly opened descriptor and never leaks when Coordinator deallocates.
+            let capturedFD = fd
+            source.setCancelHandler {
+                close(capturedFD)
             }
 
             source.resume()
             fileMonitor = source
-            os_log("🟢 File monitoring started: %{private}@", log: logger, type: .default, url.path)
+            os_log("🟢 File monitoring started: %{private}@", log: logger, type: .default, url.lastPathComponent)
 
             startPollingTimer()
         }
 
         private func stopDispatchMonitor() {
+            pendingRenameWorkItem?.cancel()
+            pendingRenameWorkItem = nil
             fileMonitor?.cancel()
             fileMonitor = nil
         }
 
         private func stopFileMonitoring() {
+            monitorGeneration += 1
             fileReadVersion.next()
-            fileReadInFlight = false
+            activeReadToken = nil
+            pendingReloadWhileReading = false
+            consecutiveMidWriteRetries = 0
             stopDispatchMonitor()
             stopPollingTimer()
         }
@@ -1012,69 +1375,112 @@ struct MarkdownWebView: NSViewRepresentable {
 
         private func pollFileForChanges() {
             guard let url = currentFileURL else { return }
-            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return }
-            let newSize = attrs[.size] as? UInt64 ?? 0
-            let newMtime = attrs[.modificationDate] as? Date
-            guard FileMonitorHelpers.shouldReload(
-                newSize: newSize, newMtime: newMtime,
-                knownSize: lastKnownFileSize, knownMtime: lastKnownFileModificationDate
-            ) else { return }
-            os_log("🟢 [poll] File changed, re-rendering: %{private}@", log: logger, type: .default, url.path)
+            guard let rev = BoundedFileReader.revision(at: url) else { return }
+            // Stop re-reading and re-alerting the exact same unreadable revision every 2 seconds.
+            if let failedRev = lastFailedFileRevision, failedRev == rev {
+                return
+            }
+            let changed: Bool
+            if let knownRev = lastKnownFileRevision {
+                changed = rev != knownRev
+            } else {
+                changed = FileMonitorHelpers.shouldReload(
+                    newSize: rev.size, newMtime: rev.modificationDate,
+                    knownSize: lastKnownFileSize, knownMtime: lastKnownFileModificationDate
+                )
+            }
+            guard changed else { return }
+            os_log("🟢 [poll] File changed, re-rendering: %{private}@", log: logger, type: .default, url.lastPathComponent)
             reloadFromDisk(url: url)
         }
 
-        private func reloadFromDisk(url: URL, force: Bool = false, completion: ((Bool) -> Void)? = nil) {
-            if fileReadInFlight && !force { return }
-            fileReadInFlight = true
+        private func reloadFromDisk(url: URL, force: Bool = false, completion: ((Bool?) -> Void)? = nil) {
+            if isFileReadInFlight && !force {
+                // Record dirty event so a coalesced follow-up read runs once the current read finishes.
+                pendingReloadWhileReading = true
+                return
+            }
+            if force {
+                lastFailedFileRevision = nil
+                consecutiveMidWriteRetries = 0
+            }
             let generation = fileReadVersion.next()
+            activeReadToken = generation
+            pendingReloadWhileReading = false
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let result = Result { () -> (String, [FileAttributeKey: Any], Bool) in
+                let result = Result { () -> (String, BoundedFileReader.FileRevisionSnapshot?, Bool, Bool) in
                     if url.pathExtension.lowercased() == "tsv" {
+                        let preRev = BoundedFileReader.revision(at: url)
                         let preview = try PreviewFileReader.read(url)
-                        return (preview.content, try FileManager.default.attributesOfItem(atPath: url.path), preview.isTruncated)
+                        let postRev = BoundedFileReader.revision(at: url)
+                        let changed = preRev != nil && postRev != nil && preRev != postRev
+                        return (preview.content, preRev ?? postRev, preview.isTruncated, changed)
                     }
-                    let data = try BoundedFileReader.read(url, maxBytes: BoundedFileReader.documentLimit)
-                    let text = try DocumentTextDecoder.decode(data).text
-                    return (text, try FileManager.default.attributesOfItem(atPath: url.path), false)
+                    let readResult = try BoundedFileReader.readWithRevision(url, maxBytes: BoundedFileReader.documentLimit)
+                    let text = try DocumentTextDecoder.decode(readResult.data).text
+                    return (text, readResult.revision, false, readResult.changedDuringRead)
                 }
+                let failureRevision: BoundedFileReader.FileRevisionSnapshot? = {
+                    if case .failure = result { return BoundedFileReader.revision(at: url) }
+                    return nil
+                }()
                 DispatchQueue.main.async {
-                    guard let self, self.fileReadVersion.isCurrent(generation), self.currentFileURL == url else { completion?(false); return }
-                    self.fileReadInFlight = false
+                    guard let self else { completion?(nil); return }
+                    if self.activeReadToken == generation { self.activeReadToken = nil }
+                    guard self.fileReadVersion.isCurrent(generation), self.currentFileURL == url else {
+                        completion?(nil)
+                        return
+                    }
                     do {
-                        let (newContent, attrs, truncated) = try result.get()
+                        let (newContent, rev, truncated, changedDuringRead) = try result.get()
+                        self.lastFailedFileRevision = nil
+                        // If a concurrent save occurred mid-read, do not pin old bytes to new metadata;
+                        // coalesce a follow-up read to converge on the latest revision.
+                        if (changedDuringRead || self.pendingReloadWhileReading) && self.consecutiveMidWriteRetries < 3 {
+                            self.consecutiveMidWriteRetries += 1
+                            self.pendingReloadWhileReading = false
+                            self.reloadFromDisk(url: url, force: true, completion: completion)
+                            return
+                        }
+                        self.consecutiveMidWriteRetries = 0
+                        self.pendingReloadWhileReading = false
                         self.diskIsTruncated = truncated
                         self.contentState.receivedDiskText(newContent, for: url)
-                        self.lastKnownFileSize = attrs[.size] as? UInt64 ?? 0
-                        self.lastKnownFileModificationDate = attrs[.modificationDate] as? Date
+                        if let rev {
+                            self.lastKnownFileRevision = rev
+                            self.lastKnownFileSize = rev.size
+                            self.lastKnownFileModificationDate = rev.modificationDate
+                        }
                         guard let webView = self.currentWebView else { completion?(false); return }
-                        let runReloadRender = { [weak self, weak webView] in
-                            guard let self, let webView else { return }
-                            self.executeRender(
-                                webView: webView,
-                                content: newContent,
-                                fileURL: url,
-                                viewMode: self.lastViewMode,
-                                appearanceMode: self.lastAppearanceMode,
-                                baseFontSize: self.lastBaseFontSize,
-                                enableMermaid: self.lastEnableMermaid,
-                                enableKatex: self.lastEnableKatex,
-                                enableEmoji: self.lastEnableEmoji,
-                                enableTypst: self.lastEnableTypst,
-                                codeHighlightTheme: self.lastCodeHighlightTheme,
-                                collapseBlockquotesByDefault: self.lastCollapseBlockquotesByDefault,
-                                showLineNumbers: self.lastShowLineNumbers,
-                                showCopyButtons: self.lastShowCopyButtons,
-                                forceFullRender: true
-                            )
-                        }
+                        let request = PendingRenderRequest(
+                            webView: webView,
+                            content: newContent,
+                            fileURL: url,
+                            viewMode: self.lastViewMode,
+                            appearanceMode: self.lastAppearanceMode,
+                            baseFontSize: self.lastBaseFontSize,
+                            enableMermaid: self.lastEnableMermaid,
+                            enableKatex: self.lastEnableKatex,
+                            enableEmoji: self.lastEnableEmoji,
+                            enableTypst: self.lastEnableTypst,
+                            codeHighlightTheme: self.lastCodeHighlightTheme,
+                            collapseBlockquotesByDefault: self.lastCollapseBlockquotesByDefault,
+                            showLineNumbers: self.lastShowLineNumbers,
+                            showCopyButtons: self.lastShowCopyButtons,
+                            nativeToolbarWidth: self.lastNativeToolbarWidth,
+                            forceFullRender: true,
+                            reloadCompletions: completion.map { [$0] } ?? []
+                        )
+                        self.enqueuePendingRender(request)
                         if self.isWebViewLoaded {
-                            runReloadRender()
-                        } else {
-                            self.pendingRender = runReloadRender
+                            self.flushPendingRender()
                         }
-                        completion?(true)
                     } catch {
-                        os_log("Reload failed: %{public}@", log: self.logger, type: .error, error.localizedDescription)
+                        let nsError = error as NSError
+                        self.lastFailedFileRevision = failureRevision
+                        self.pendingReloadWhileReading = false
+                        self.consecutiveMidWriteRetries = 0
+                        os_log("Reload failed (domain=%{public}@ code=%ld)", log: self.logger, type: .error, nsError.domain, nsError.code)
                         self.showFailure(.reload, error: error, recoveryTitle: "Try Again", recovery: { [weak self] in self?.reloadFromDisk(url: url, force: true) })
                         completion?(false)
                     }

@@ -389,6 +389,13 @@ private struct DocumentPreviewScene: View {
         self.initialContentSize = WindowAccessor.initialDocumentContentSize(savedFrame: savedFrame)
     }
 
+    private var nativeToolbarWidth: Int {
+        // 8 buttons (with Reveal in Finder) = 8*30 + 7*8 = 296pt; 7 buttons (unsaved) = 7*30 + 6*8 = 258pt.
+        let hasFinderButton = file.fileURL?.isFileURL == true
+        let count = hasFinderButton ? 8 : 7
+        return count * 30 + (count - 1) * 8
+    }
+
     var body: some View {
         VStack(spacing: 0) {
         ZStack(alignment: .topTrailing) {
@@ -409,6 +416,7 @@ private struct DocumentPreviewScene: View {
                 showCopyButtons: preference.showCopyButtons,
                 defaultCopyFormat: preference.defaultCopyFormat,
                 contentsSide: preference.contentsSide,
+                nativeToolbarWidth: nativeToolbarWidth,
                 starReminder: starReminder
             )
 

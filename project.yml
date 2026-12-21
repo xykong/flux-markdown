@@ -136,6 +136,7 @@ targets:
     sources:
       - Tests/MarkdownTests
       - Sources/Markdown/MarkdownDocument.swift
+      - Sources/Markdown/CLIExporter.swift
       - Sources/Markdown/FeedbackFollowUpController.swift
       - Sources/Markdown/FeedbackMaterialWindow.swift
       - Sources/Markdown/StarReminder.swift

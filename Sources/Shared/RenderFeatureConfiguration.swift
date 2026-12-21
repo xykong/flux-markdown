@@ -6,6 +6,7 @@ struct RenderFeatureConfiguration: Equatable {
     var emoji: Bool
     var typst: Bool
     var codeTheme: String
+    var uiLanguage: String = "system"
 }
 
 /// Decides whether a preview render can safely take the theme-only fast path

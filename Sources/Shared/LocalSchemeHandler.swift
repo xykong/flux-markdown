@@ -83,11 +83,58 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         return assigned
     }
 
+    struct AuthorizedResourcesSnapshot: Sendable {
+        let generation: Int
+        let resources: [String: AuthorizedLocalResource]
+        let prefixAliases: [(rawPrefix: String, canonicalPrefix: String)]
+        let limits: MarkdownImageDataCollector.Limits
+
+        func resolve(rawTarget: String) -> AuthorizedLocalResource? {
+            let unescaped = rawTarget.replacingOccurrences(of: "&amp;", with: "&")
+            let stripped: String
+            if unescaped.lowercased().hasPrefix("local-md://") {
+                stripped = String(unescaped.dropFirst("local-md://".count))
+            } else if unescaped.lowercased().hasPrefix("file://") {
+                stripped = String(unescaped.dropFirst("file://".count))
+            } else {
+                stripped = unescaped
+            }
+            // Strip query and fragment without losing literal commas/spaces/quotes in filenames.
+            let withoutFragment = stripped.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? stripped
+            let rawPath = withoutFragment.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? withoutFragment
+            let decodedPath = MarkdownImageDataCollector.decodePercentEscapesLenient(rawPath)
+            let normalized = decodedPath.hasPrefix("/") ? decodedPath : "/" + decodedPath
+            let standardized = URL(fileURLWithPath: normalized).standardizedFileURL.path
+            if let direct = resources[standardized] {
+                return direct
+            }
+            for alias in prefixAliases {
+                if standardized == alias.rawPrefix, let hit = resources[alias.canonicalPrefix] {
+                    return hit
+                }
+                let rawWithSlash = alias.rawPrefix.hasSuffix("/") ? alias.rawPrefix : alias.rawPrefix + "/"
+                if standardized.hasPrefix(rawWithSlash) {
+                    let suffix = String(standardized.dropFirst(rawWithSlash.count))
+                    let remapped = (alias.canonicalPrefix.hasSuffix("/") ? alias.canonicalPrefix : alias.canonicalPrefix + "/") + suffix
+                    if let hit = resources[remapped] {
+                        return hit
+                    }
+                }
+            }
+            return nil
+        }
+    }
+
     /// Snapshot of currently authorized resources for revision-consistent exports.
-    func currentAuthorizedResourcesSnapshot() -> (generation: Int, resources: [String: AuthorizedLocalResource]) {
+    func currentAuthorizedResourcesSnapshot() -> AuthorizedResourcesSnapshot {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return (resourceGeneration, authorizedResourcesByPath)
+        return AuthorizedResourcesSnapshot(
+            generation: resourceGeneration,
+            resources: authorizedResourcesByPath,
+            prefixAliases: prefixAliases,
+            limits: activeLimits
+        )
     }
 
     /// Legacy/test convenience property. Prefer `setAuthorizedResources(_:baseDirectory:prefixAliases:)`
