@@ -32,20 +32,23 @@ if ! command -v npm >/dev/null 2>&1; then
     exit 1
 fi
 
-# ── 1. Build web-renderer ─────────────────────────────────────────────────────
-echo "🔨 Building web-renderer..."
-(cd web-renderer && npm install --no-audit --no-fund --loglevel=warn && npm run build)
-
-# ── 2. Prepare staging directory ─────────────────────────────────────────────
-echo "📂 Preparing staging directory..."
+# ── 1. Prepare isolated staging directory from exact git tag ─────────────────
+echo "📂 Preparing isolated staging directory from tag v${VERSION}..."
 rm -rf "build/macports-staging"
 mkdir -p "$STAGING_DIR"
+trap 'rm -rf "build/macports-staging"' EXIT
 
-# Copy entire project (respecting .gitignore is fine; we'll add what's needed)
+# Extract ONLY the exact git tag so working-tree edits or untracked public/ assets never leak in.
 git archive "v$VERSION" | tar -x -C "$STAGING_DIR"
 
-# Overlay pre-built web-renderer/dist (not in git)
-cp -R web-renderer/dist "$STAGING_DIR/web-renderer/dist"
+# ── 2. Build web-renderer inside isolated tag staging using its lockfile ─────
+echo "🔨 Building web-renderer inside isolated tag staging..."
+(
+    cd "$STAGING_DIR/web-renderer"
+    npm ci --no-audit --no-fund --loglevel=warn
+    npm run build
+    rm -rf node_modules
+)
 
 # ── 3. Strip Sparkle from project.yml ────────────────────────────────────────
 echo "🔧 Removing Sparkle from project.yml..."

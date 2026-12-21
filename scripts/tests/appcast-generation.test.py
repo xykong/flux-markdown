@@ -74,6 +74,9 @@ class AppcastTests(unittest.TestCase):
         channel.insert(list(channel).index(items[0]), items[1])
         ET.register_namespace('sparkle', NS['s'])
         root.write(path, encoding='unicode')
+        # Changing the DMG signature causes a conflict; declining or EOF must exit non-zero and preserve bytes.
+        (self.root / 'sign_update').write_text('#!/bin/sh\necho \'sparkle:edSignature="different-sig" length="3"\'\n')
+        (self.root / 'sign_update').chmod(0o755)
         result = self.generate('y\n')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         other = [ET.tostring(i) for i in self.items()
@@ -82,11 +85,33 @@ class AppcastTests(unittest.TestCase):
         for before, after in zip(original, other):
             self.assertEqual(ET.tostring(ET.fromstring(before)), ET.tostring(ET.fromstring(after)))
 
-    def test_declining_existing_item_preserves_bytes(self):
+    def test_identical_existing_item_reuses_idempotently_and_conflict_cancel_exits_nonzero(self):
         self.assertEqual(self.generate().returncode, 0)
         before = (self.root / 'appcast.xml').read_bytes()
+        # Identical signature & length is idempotently reused (exit 0, bytes unchanged).
         self.assertEqual(self.generate('n\n').returncode, 0)
         self.assertEqual(before, (self.root / 'appcast.xml').read_bytes())
+        # Conflicting signature declined ('n') or EOF ('') must fail non-zero and preserve bytes.
+        (self.root / 'sign_update').write_text('#!/bin/sh\necho \'sparkle:edSignature="changed-sig" length="3"\'\n')
+        (self.root / 'sign_update').chmod(0o755)
+        for answer in ('n\n', ''):
+            res = self.generate(answer)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(before, (self.root / 'appcast.xml').read_bytes())
+
+    def test_mismatched_dmg_length_is_rejected(self):
+        (self.root / 'sign_update').write_text('#!/bin/sh\necho \'sparkle:edSignature="fake-signature" length="999"\'\n')
+        (self.root / 'sign_update').chmod(0o755)
+        res = self.generate()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('does not match actual DMG size', res.stderr)
+
+    def test_duplicate_changelog_version_heading_is_rejected(self):
+        changelog = self.root / 'CHANGELOG.md'
+        changelog.write_text(changelog.read_text() + '\n## [1.2.3] - 2026-11-09\n- Duplicate\n')
+        res = self.generate()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('Duplicate CHANGELOG section', res.stderr)
 
     def test_does_not_truncate_credit_after_fifty_lines(self):
         (self.root / 'CHANGELOG.md').write_text('## [1.2.3]\n### Fixed\n' +

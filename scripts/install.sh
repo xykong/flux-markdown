@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Markdown QuickLook Installation Script
-set -e
+set -euo pipefail
 
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 PROJECT_ROOT="$DIR/.."
@@ -10,6 +10,40 @@ cd "$PROJECT_ROOT"
 CONFIGURATION=${1:-Release}
 SKIP_BUILD=${2:-false}
 INSTALL_MODE=${3:-development}
+EXPLICIT_APP_PATH=${4:-${APP_PATH:-}}
+
+TEMP_QUICKLOOK_ENTITLEMENTS=""
+STAGE_DIR=""
+SWIFT_TMP_DIR=""
+TARGET_APP="/Applications/FluxMarkdown.app"
+SWAPPED=false
+
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if [ -n "$TEMP_QUICKLOOK_ENTITLEMENTS" ] && [ -f "$TEMP_QUICKLOOK_ENTITLEMENTS" ]; then
+        rm -f "$TEMP_QUICKLOOK_ENTITLEMENTS"
+    fi
+    if [ -n "$SWIFT_TMP_DIR" ] && [ -d "$SWIFT_TMP_DIR" ]; then
+        rm -rf "$SWIFT_TMP_DIR"
+    fi
+    if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+        if [ "$status" -ne 0 ] && { [ "$SWAPPED" = true ] || [ -e "$STAGE_DIR/previous.app" ]; }; then
+            rm -rf "$TARGET_APP"
+            if [ -e "$STAGE_DIR/previous.app" ]; then
+                if mv "$STAGE_DIR/previous.app" "$TARGET_APP"; then
+                    echo "⚠️  Installation failed; previous /Applications/FluxMarkdown.app restored." >&2
+                else
+                    echo "❌ Installation failed and automatic restore failed; previous app preserved at $STAGE_DIR/previous.app" >&2
+                    exit "$status"
+                fi
+            fi
+        fi
+        rm -rf "$STAGE_DIR"
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
 
 echo "════════════════════════════════════════════════════════════════"
 echo "  🚀 Installing Markdown QuickLook - $CONFIGURATION Configuration"
@@ -24,33 +58,33 @@ else
     echo "📦 Skipping build (already completed)..."
 fi
 
-# 2. Copy to Applications
+# 2. Locate the built application for THIS checkout via Xcode build settings (never glob unrelated checkouts)
 echo "🔍 Locating built application..."
-APP_PATH=""
-
-for path in ~/Library/Developer/Xcode/DerivedData/FluxMarkdown-*/Build/Products/"$CONFIGURATION"/"FluxMarkdown.app"; do
-    if [ -d "$path" ]; then
-        if [ -z "$APP_PATH" ] || [ "$path" -nt "$APP_PATH" ]; then
-            APP_PATH="$path"
-        fi
-    fi
-done
-
+APP_PATH="$EXPLICIT_APP_PATH"
 if [ -z "$APP_PATH" ]; then
-    echo "❌ Error: Could not find built application in DerivedData."
-    echo "   Expected path: .../Build/Products/$CONFIGURATION/FluxMarkdown.app"
-    echo "   Please check if the build succeeded."
+    APP_PATH="$(xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown -configuration "$CONFIGURATION" -showBuildSettings -json 2>/dev/null | python3 -c 'import json,sys; s=next(x["buildSettings"] for x in json.load(sys.stdin) if x["target"]=="Markdown"); print(s["TARGET_BUILD_DIR"]+"/"+s["FULL_PRODUCT_NAME"])')"
+fi
+
+if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+    echo "❌ Error: Could not find built application at expected build path: ${APP_PATH:-<empty>}" >&2
+    echo "   Please check if the build succeeded." >&2
     exit 1
 fi
 
+# Validate required nested components exist before touching /Applications
+[ -x "$APP_PATH/Contents/MacOS/FluxMarkdown" ] || { echo "❌ Missing host binary in $APP_PATH" >&2; exit 1; }
+[ -d "$APP_PATH/Contents/PlugIns/MarkdownPreview.appex" ] || { echo "❌ Missing MarkdownPreview.appex in $APP_PATH" >&2; exit 1; }
+[ -d "$APP_PATH/Contents/PlugIns/MarkdownPreview.appex/Contents/XPCServices/FluxMarkdownSearchLauncher.xpc" ] || { echo "❌ Missing FluxMarkdownSearchLauncher.xpc in $APP_PATH" >&2; exit 1; }
+
 echo "📋 Found app at: $APP_PATH"
 echo "📋 Configuration: $CONFIGURATION"
-echo "📋 Installing to /Applications..."
-rm -rf "/Applications/FluxMarkdown.app"
-cp -R "$APP_PATH" /Applications/
+echo "📋 Staging bundle on target volume before replacing existing installation..."
+
+STAGE_DIR=$(umask 077 && mktemp -d "/Applications/.flux-dev-install.XXXXXX")
+INSTALLED_APP_PATH="$STAGE_DIR/FluxMarkdown.app"
+/usr/bin/ditto "$APP_PATH" "$INSTALLED_APP_PATH"
 
 if [ "$INSTALL_MODE" = "development" ]; then
-    INSTALLED_APP_PATH="/Applications/FluxMarkdown.app"
     APP_ENTITLEMENTS="$PROJECT_ROOT/Sources/Markdown/Markdown.entitlements"
     QUICKLOOK_EXTENSION_PATH="$INSTALLED_APP_PATH/Contents/PlugIns/MarkdownPreview.appex"
     QUICKLOOK_ENTITLEMENTS="$PROJECT_ROOT/Sources/MarkdownPreview/MarkdownPreview.entitlements"
@@ -67,29 +101,33 @@ if [ "$INSTALL_MODE" = "development" ]; then
             /usr/libexec/PlistBuddy -c "Add :FMDisplayVersion string $DISPLAY_VERSION" "$EXTENSION_INFO_PLIST"
     fi
 
-    echo "🔏 Re-signing development install..."
+    echo "🔏 Re-signing staged development install..."
     TEMP_QUICKLOOK_ENTITLEMENTS=$(mktemp)
-    trap 'rm -f "$TEMP_QUICKLOOK_ENTITLEMENTS"' EXIT
     /usr/bin/sed "s|\$HOME|$HOME|g" "$QUICKLOOK_ENTITLEMENTS" > "$TEMP_QUICKLOOK_ENTITLEMENTS"
     SEARCH_LAUNCHER_PATH="$QUICKLOOK_EXTENSION_PATH/Contents/XPCServices/FluxMarkdownSearchLauncher.xpc"
     SEARCH_LAUNCHER_ENTITLEMENTS="$PROJECT_ROOT/Sources/SearchLauncher/SearchLauncher.entitlements"
-    if [ -d "$SEARCH_LAUNCHER_PATH" ]; then
-        /usr/bin/codesign --force --sign - --entitlements "$SEARCH_LAUNCHER_ENTITLEMENTS" "$SEARCH_LAUNCHER_PATH"
-    fi
-    if [ -d "$QUICKLOOK_EXTENSION_PATH" ]; then
-        /usr/bin/codesign --force --sign - --entitlements "$TEMP_QUICKLOOK_ENTITLEMENTS" "$QUICKLOOK_EXTENSION_PATH"
-    fi
+    [ -d "$SEARCH_LAUNCHER_PATH" ] || { echo "❌ Missing SearchLauncher XPC inside staged bundle" >&2; exit 1; }
+    [ -d "$QUICKLOOK_EXTENSION_PATH" ] || { echo "❌ Missing MarkdownPreview.appex inside staged bundle" >&2; exit 1; }
+    /usr/bin/codesign --force --sign - --entitlements "$SEARCH_LAUNCHER_ENTITLEMENTS" "$SEARCH_LAUNCHER_PATH"
+    /usr/bin/codesign --force --sign - --entitlements "$TEMP_QUICKLOOK_ENTITLEMENTS" "$QUICKLOOK_EXTENSION_PATH"
     /usr/bin/codesign --force --sign - --entitlements "$APP_ENTITLEMENTS" "$INSTALLED_APP_PATH"
+    /usr/bin/codesign --verify --strict --deep --verbose=2 "$INSTALLED_APP_PATH"
+else
     /usr/bin/codesign --verify --strict --deep --verbose=2 "$INSTALLED_APP_PATH"
 fi
 
-# 3. Remove quarantine attribute
-echo "🔓 Removing quarantine attribute..."
-/usr/bin/xattr -cr "/Applications/FluxMarkdown.app"
+# 3. Remove quarantine attribute on staged bundle, then swap atomically with backup
+echo "🔓 Removing quarantine attribute and swapping into /Applications..."
+/usr/bin/xattr -cr "$INSTALLED_APP_PATH"
+if [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; then
+    mv "$TARGET_APP" "$STAGE_DIR/previous.app"
+fi
+SWAPPED=true
+mv "$INSTALLED_APP_PATH" "$TARGET_APP"
 
 # 4. Register with LaunchServices
 echo "🔧 Registering with system..."
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/FluxMarkdown.app"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP"
 
 # 5. Reset QuickLook cache (before launching app)
 echo "🔄 Resetting QuickLook cache..."
@@ -99,48 +137,64 @@ qlmanage -r
 echo "🔌 Enabling QuickLook extension..."
 pluginkit -e use -i com.xykong.Markdown.QuickLook
 
-# 5b. Ensure FluxMarkdown is first in the QuickLook extension display order.
-# macOS stores a user-ordered list in this plist; if a previously-installed
-# Markdown previewer (e.g. QLMarkdown) is still in the list but now missing,
-# it silently wins priority over FluxMarkdown, causing fallback to plain-text.
+# 5b. Ensure FluxMarkdown is FIRST in the QuickLook extension display order (even if already present later in the list).
 echo "📋 Setting QuickLook extension priority..."
-CURRENT_ORDER=$(defaults read com.apple.preferences.extensions.QuickLook displayOrder 2>/dev/null | tr -d '(),"' | tr -s ' \n' ' ' | xargs)
-if echo "$CURRENT_ORDER" | grep -qv "com.xykong.Markdown.QuickLook"; then
-    defaults write com.apple.preferences.extensions.QuickLook displayOrder -array \
-        "com.xykong.Markdown.QuickLook" \
-        $(defaults read com.apple.preferences.extensions.QuickLook displayOrder 2>/dev/null | grep -v "com.xykong.Markdown.QuickLook" | grep '"' | sed 's/.*"\(.*\)".*/\1/' | xargs -I{} echo '"{}"' | tr '\n' ' ')
-    defaults write com.apple.preferences.extensions.QuickLook userHasOrdered -bool true
+PRIORITY_OK=false
+if python3 - <<'PY'
+import plistlib, subprocess, sys
+domain = "com.apple.preferences.extensions.QuickLook"
+target = "com.xykong.Markdown.QuickLook"
+res = subprocess.run(["defaults", "export", domain, "-"], capture_output=True)
+data = plistlib.loads(res.stdout) if res.returncode == 0 and res.stdout else {}
+current = data.get("displayOrder")
+order = [item for item in (current if isinstance(current, list) else []) if isinstance(item, str) and item != target]
+new_order = [target] + order
+subprocess.run(["defaults", "write", domain, "displayOrder", "-array", *new_order], check=True)
+subprocess.run(["defaults", "write", domain, "userHasOrdered", "-bool", "true"], check=True)
+verify = subprocess.run(["defaults", "export", domain, "-"], capture_output=True, check=True)
+updated = plistlib.loads(verify.stdout).get("displayOrder")
+if not isinstance(updated, list) or not updated or updated[0] != target:
+    sys.exit("displayOrder verification failed")
+PY
+then
+    PRIORITY_OK=true
+else
+    echo "   ⚠️  Failed to verify QuickLook displayOrder priority." >&2
 fi
 qlmanage -r cache
 
 # 6. Launch app once to complete system registration
 echo "🚀 Launching application to complete registration..."
-open -g "/Applications/FluxMarkdown.app" --args --register-only
+open -g "$TARGET_APP" --args --register-only
 sleep 2
 
-# 7. Set as default handler for .md files
+# 7. Set as default handler for .md files (isolated private temp dir if falling back to Swift)
 echo "🔗 Setting as default handler for Markdown files..."
 BUNDLE_ID="com.xykong.Markdown"
+DEFAULT_HANDLER_OK=true
 
-# Try using duti if available (more reliable)
 if command -v duti >/dev/null 2>&1; then
     echo "   Using duti to set default associations..."
-    duti -s "$BUNDLE_ID" net.daringfireball.markdown all
-    duti -s "$BUNDLE_ID" .md all
-    duti -s "$BUNDLE_ID" .markdown all
-    duti -s "$BUNDLE_ID" .mdown all
-    echo "   ✓ Default associations set via duti"
+    for uti in net.daringfireball.markdown .md .markdown .mdown; do
+        if ! duti -s "$BUNDLE_ID" "$uti" all; then
+            echo "   ⚠️  duti failed for $uti" >&2
+            DEFAULT_HANDLER_OK=false
+        fi
+    done
+    if [ "$DEFAULT_HANDLER_OK" = true ]; then
+        echo "   ✓ Default associations set via duti"
+    fi
 else
-    # Fallback to Swift LaunchServices API
     echo "   Using Swift LaunchServices API (duti not available)..."
-    cat << 'EOF' > /tmp/set_default_handler.swift
+    SWIFT_TMP_DIR=$(umask 077 && mktemp -d)
+    SWIFT_HELPER="$SWIFT_TMP_DIR/set_default_handler.swift"
+    cat << 'EOF' > "$SWIFT_HELPER"
 import Foundation
 import CoreServices
 
 func setDefaultHandler(bundleId: String, contentType: String) -> Bool {
     let cfBundleId = bundleId as CFString
     let cfContentType = contentType as CFString
-    
     let result = LSSetDefaultRoleHandlerForContentType(cfContentType, LSRolesMask.all, cfBundleId)
     return result == noErr
 }
@@ -159,11 +213,11 @@ for type in types {
 }
 exit(allSuccess ? 0 : 1)
 EOF
-    swift /tmp/set_default_handler.swift || {
-        echo "   ⚠️  Automatic default app setting failed."
-        echo "   📝 You can set it manually or install duti: brew install duti"
-    }
-    rm -f /tmp/set_default_handler.swift
+    if ! swift "$SWIFT_HELPER"; then
+        DEFAULT_HANDLER_OK=false
+        echo "   ⚠️  Automatic default app setting failed." >&2
+        echo "   📝 You can set it manually or install duti: brew install duti" >&2
+    fi
 fi
 
 echo ""
@@ -171,22 +225,25 @@ echo "════════════════════════�
 echo "  ✅ Installation Complete - $CONFIGURATION Configuration"
 echo "════════════════════════════════════════════════════════════════"
 echo ""
-echo "🎉 FluxMarkdown has been automatically configured!"
-echo ""
 echo "📋 What was done:"
-echo "   ✓ Application installed to /Applications"
+echo "   ✓ Application staged, verified, and installed to /Applications"
 echo "   ✓ Quarantine attribute removed (xattr -cr)"
 echo "   ✓ Registered with system LaunchServices"
 echo "   ✓ QuickLook extension enabled (pluginkit)"
+if [ "$PRIORITY_OK" = true ]; then
+    echo "   ✓ QuickLook extension prioritized first in displayOrder"
+else
+    echo "   ⚠ QuickLook extension displayOrder could not be confirmed"
+fi
 echo "   ✓ QuickLook cache reset"
 echo "   ✓ Launched once to complete registration"
-echo "   ✓ Set as default handler for .md files"
+if [ "$DEFAULT_HANDLER_OK" = true ]; then
+    echo "   ✓ Set as default handler for .md files"
+else
+    echo "   ⚠ Default handler for .md files was NOT fully applied (see warnings above)"
+fi
 echo ""
 echo "🧪 Test the installation:"
 echo "   qlmanage -p Tests/fixtures/feature-validation.md"
 echo "   Or press Space on any .md file in Finder"
-echo ""
-echo "💡 If QuickLook doesn't work immediately, try:"
-echo "   1. Log out and log back in (OR restart your Mac)"
-echo "   2. Or manually verify in Finder: Right-click .md file → Get Info → Open with"
 echo ""

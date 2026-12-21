@@ -21,8 +21,25 @@ function choice(x,values,fallback){return values.indexOf(x)>=0?x:fallback;}
 function run(args){
     var configRead=readLimited(args[1]), cfg=JSON.parse(configRead.text);
     var input=readLimited(args[0]), records=[], invalid=0;
-    try { records=JSON.parse(input.text); if(!Array.isArray(records))records=[]; }
-    catch(e){input.text.split('\n').forEach(function(line){if(!line.trim())return;try{records.push(JSON.parse(line));}catch(e){invalid++;}});}
+    var trimmed=input.text.trim();
+    if (trimmed.length>0) {
+        try {
+            var parsed=JSON.parse(trimmed);
+            if (Array.isArray(parsed)) records=parsed;
+            else if (parsed && typeof parsed==='object') records=[parsed];
+            else invalid++;
+        }
+        catch(e){
+            input.text.split('\n').forEach(function(line){
+                if(!line.trim())return;
+                try{
+                    var obj=JSON.parse(line);
+                    if (obj && typeof obj==='object' && !Array.isArray(obj)) records.push(obj);
+                    else invalid++;
+                }catch(e){invalid++;}
+            });
+        }
+    }
     var uuid=/^[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/;
     if(!uuid.test(cfg.selfToken)||!uuid.test(cfg.finderToken)||cfg.selfToken===cfg.finderToken||!canonical(cfg.expectedExecutable))throw Error('Invalid session identity');
     function empty(){return {status:'unconfirmed',lastStage:null,identityMismatches:0,actualHost:'not-verified',attempts:[],events:[]};}
@@ -46,7 +63,7 @@ function run(args){
         else out.capture.eventLimitReached=true;
     });
     [out.selfTest,out.finder].forEach(function(t){if(t.attempts.length>1)t.status='multiple-attempts';});
-    if(out.capture.eventLimitReached||input.state!=='read'){
+    if(out.capture.eventLimitReached||input.state!=='read'||out.capture.stream==='output-limit'){
         [out.selfTest,out.finder].forEach(function(t){if(t.status==='rendered')t.status='unconfirmed-incomplete-capture';});
     }
     out.visibleOutcomeMismatch=out.finder.attempts.some(function(a){return a.status==='rendered';})&&['plain-text','blank','error'].indexOf(out.observed)>=0;

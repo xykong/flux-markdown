@@ -7,8 +7,10 @@ const markdown = new MarkdownIt({ html: false, typographer: false });
 function renderReleaseNotes(changelog, version) {
     if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Invalid release version');
     const sections = changelog.split(/(?=^## \[)/m);
-    const section = sections.find(text => text.startsWith(`## [${version}]`));
-    if (!section) throw new Error(`Missing CHANGELOG section for ${version}`);
+    const matches = sections.filter(text => text.startsWith(`## [${version}]`));
+    if (matches.length === 0) throw new Error(`Missing CHANGELOG section for ${version}`);
+    if (matches.length > 1) throw new Error(`Duplicate CHANGELOG section for ${version}`);
+    const section = matches[0];
     const body = section.slice(section.indexOf('\n') + 1);
     return '<h2>更新内容</h2>\n' + markdown.render(body) +
         `<p><a href="https://github.com/xykong/flux-markdown/releases/tag/v${version}">查看完整更新日志</a></p>`;

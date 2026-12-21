@@ -1,92 +1,98 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
-PR_NUMBER=$1
-if [ -z "$PR_NUMBER" ]; then
-    echo "Usage: $0 <PR_NUMBER>"
-    echo "Example: $0 2"
+PR_NUMBER="${1:-}"
+if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || [ "$PR_NUMBER" -le 0 ]; then
+    echo "Usage: $0 <PR_NUMBER>" >&2
+    echo "Example: $0 2" >&2
     exit 1
 fi
 
 if ! command -v gh &> /dev/null; then
-    echo "❌ Error: 'gh' (GitHub CLI) is not installed."
+    echo "❌ Error: 'gh' (GitHub CLI) is not installed." >&2
     exit 1
 fi
 
 if ! command -v jq &> /dev/null; then
-    echo "❌ Error: 'jq' is not installed. Install with: brew install jq"
+    echo "❌ Error: 'jq' is not installed. Install with: brew install jq" >&2
     exit 1
 fi
+
+DIFF_FILE=$(mktemp)
+trap 'rm -f "$DIFF_FILE"' EXIT
 
 echo "📊 Analyzing PR #$PR_NUMBER..."
 echo ""
 
-# 获取 PR 信息
-PR_INFO=$(gh pr view $PR_NUMBER --json title,body,author,files,additions,deletions)
-PR_TITLE=$(echo "$PR_INFO" | jq -r '.title')
-PR_AUTHOR=$(echo "$PR_INFO" | jq -r '.author.login')
-PR_AUTHOR_NAME=$(echo "$PR_INFO" | jq -r '.author.name // .author.login')
-PR_BODY=$(echo "$PR_INFO" | jq -r '.body // "No description provided"')
-PR_ADDITIONS=$(echo "$PR_INFO" | jq -r '.additions')
-PR_DELETIONS=$(echo "$PR_INFO" | jq -r '.deletions')
+# Fetch PR metadata (including headRefOid) and full diff ONCE so both display and line count share one snapshot.
+PR_INFO=$(gh pr view "$PR_NUMBER" --json title,body,author,files,additions,deletions,headRefOid)
+if ! gh pr diff "$PR_NUMBER" > "$DIFF_FILE"; then
+    echo "❌ Error: Failed to fetch diff for PR #$PR_NUMBER" >&2
+    exit 1
+fi
+
+PR_TITLE=$(printf '%s' "$PR_INFO" | jq -r '.title')
+PR_AUTHOR=$(printf '%s' "$PR_INFO" | jq -r '.author.login')
+PR_AUTHOR_NAME=$(printf '%s' "$PR_INFO" | jq -r '.author.name // .author.login')
+PR_BODY=$(printf '%s' "$PR_INFO" | jq -r '.body // "No description provided"')
+PR_ADDITIONS=$(printf '%s' "$PR_INFO" | jq -r '.additions')
+PR_DELETIONS=$(printf '%s' "$PR_INFO" | jq -r '.deletions')
+PR_HEAD_SHA=$(printf '%s' "$PR_INFO" | jq -r '.headRefOid // "unknown"')
 
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo "📋 PR #$PR_NUMBER: $PR_TITLE"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo "👤 Author: @$PR_AUTHOR ($PR_AUTHOR_NAME)"
+echo "🔑 Head SHA: $PR_HEAD_SHA"
 echo "📊 Changes: +$PR_ADDITIONS / -$PR_DELETIONS lines"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo ""
 echo "📝 Description:"
-echo "$PR_BODY"
+printf '%s\n' "$PR_BODY"
 echo ""
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo ""
 
-# 获取修改的文件并推断 Scope
 echo "📁 Modified Files:"
-FILES=$(echo "$PR_INFO" | jq -r '.files[].path')
-echo "$FILES"
+FILES=$(printf '%s' "$PR_INFO" | jq -r '.files[].path')
+printf '%s\n' "$FILES"
 echo ""
 
-# 智能推断 Scope 和 Category
 SCOPE="TODO"
 CATEGORY="TODO"
 
-if echo "$FILES" | grep -q "Sources/MarkdownPreview/"; then
+if printf '%s\n' "$FILES" | grep -q "Sources/MarkdownPreview/"; then
     SCOPE="QuickLook"
 fi
-
-if echo "$FILES" | grep -q "Sources/Markdown/"; then
+if printf '%s\n' "$FILES" | grep -q "Sources/Markdown/"; then
     SCOPE="App"
 fi
-
-if echo "$FILES" | grep -q "web-renderer/"; then
+if printf '%s\n' "$FILES" | grep -q "web-renderer/"; then
     SCOPE="渲染器 (Renderer)"
 fi
-
-if echo "$FILES" | grep -q "Makefile\|project.yml\|scripts/"; then
+if printf '%s\n' "$FILES" | grep -qE "Makefile|project\.yml|scripts/"; then
     SCOPE="构建系统 (Build)"
 fi
 
-if echo "$PR_TITLE" | grep -qi "fix\|bug\|修复"; then
+if printf '%s\n' "$PR_TITLE" | grep -qiE "fix|bug|修复"; then
     CATEGORY="Fixed"
-elif echo "$PR_TITLE" | grep -qi "add\|feat\|新增"; then
+elif printf '%s\n' "$PR_TITLE" | grep -qiE "add|feat|新增"; then
     CATEGORY="Added"
-elif echo "$PR_TITLE" | grep -qi "update\|improve\|优化\|改进"; then
+elif printf '%s\n' "$PR_TITLE" | grep -qiE "update|improve|优化|改进"; then
     CATEGORY="Changed"
-elif echo "$PR_TITLE" | grep -qi "remove\|delete\|删除"; then
+elif printf '%s\n' "$PR_TITLE" | grep -qiE "remove|delete|删除"; then
     CATEGORY="Removed"
 fi
 
+DIFF_LINES=$(wc -l < "$DIFF_FILE" | tr -d ' ')
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "🔍 Code Changes:"
+echo "🔍 Code Changes ($DIFF_LINES total diff lines):"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-gh pr diff $PR_NUMBER | head -n 200
+head -n 200 "$DIFF_FILE"
 echo ""
 
-if [ $(gh pr diff $PR_NUMBER | wc -l) -gt 200 ]; then
-    echo "... (diff truncated, showing first 200 lines)"
+if [ "$DIFF_LINES" -gt 200 ]; then
+    echo "... (diff truncated, showing first 200 of $DIFF_LINES lines)"
     echo ""
 fi
 
@@ -99,18 +105,5 @@ echo "- **$SCOPE**: $PR_TITLE。（感谢 [@$PR_AUTHOR](https://github.com/$PR_A
 echo "  - [TODO: 分析代码变更，填写技术实现细节 1]"
 echo "  - [TODO: 技术实现细节 2]"
 echo "  - [TODO: 技术实现细节 3]"
-echo ""
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo ""
-echo "📋 Next Steps:"
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "1. 根据上述代码变更，完善技术实现细节"
-echo "2. 将生成的条目添加到 CHANGELOG.md 的 [Unreleased] 部分"
-echo "3. 执行以下命令提交："
-echo ""
-echo "   vim CHANGELOG.md"
-echo "   git add CHANGELOG.md"
-echo "   git commit -m 'docs(changelog): add PR #$PR_NUMBER to unreleased section'"
-echo "   git push origin master"
 echo ""
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"

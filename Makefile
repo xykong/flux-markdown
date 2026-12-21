@@ -47,14 +47,24 @@ install-debug:
 dmg:
 	./scripts/create_dmg.sh
 
+RELEASE_ARGS := $(filter-out release,$(MAKECMDGOALS))
+ifeq ($(firstword $(MAKECMDGOALS)),release)
+.PHONY: major minor patch
+major minor patch:
+	@:
+endif
+
 release:
-	./scripts/release.sh $(filter-out $@,$(MAKECMDGOALS))
+	@if [ "$(words $(RELEASE_ARGS))" -gt 1 ]; then \
+		echo "Usage: make release [major|minor|patch]" >&2; exit 2; \
+	fi
+	./scripts/release.sh $(RELEASE_ARGS)
 
 delete-release:
-	./scripts/delete_release.sh $(filter-out $@,$(MAKECMDGOALS))
-
-%:
-	@:
+	@if [ -z "$(VERSION)" ]; then \
+		echo "Usage: make delete-release VERSION=X.Y.Z" >&2; exit 2; \
+	fi
+	./scripts/delete_release.sh "$(VERSION)"
 
 check_toolchain:
 	@./scripts/check-build-toolchain.sh $(or $(LOCAL_DEPLOYMENT_TARGET),11.0)

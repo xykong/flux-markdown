@@ -37,8 +37,11 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((self.apps/'untouched.txt').read_text(),'keep')
     def test_failed_fresh_install_leaves_no_application(self):
         source=self.app(self.base/'source','new',True)
-        self.assertNotEqual(self.invoke(source).returncode,0)
+        res=self.invoke(source)
+        self.assertNotEqual(res.returncode,0)
         self.assertFalse((self.apps/'FluxMarkdown.app').exists())
+        self.assertIn('incomplete installation removed', res.stderr)
+        self.assertNotIn('previous application restored', res.stderr)
     def test_invalid_source_cannot_replace_existing_application(self):
         self.app(self.apps,'old')
         self.assertNotEqual(self.invoke(self.base/'missing.app').returncode,0)

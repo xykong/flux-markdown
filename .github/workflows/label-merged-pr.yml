@@ -15,7 +15,7 @@ jobs:
     if: github.event.pull_request.merged == true
     steps:
       - name: Add pending-release label to linked issues
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             // Per AGENTS.md, the `done` label is applied only after a fix is
@@ -25,24 +25,29 @@ jobs:
             const prBody = context.payload.pull_request.body || '';
             const prNumber = context.payload.pull_request.number;
 
-            const pattern = /(?:closes?|fixes?|resolves?)\s+#(\d+)/gi;
-            const matches = [...prBody.matchAll(pattern)];
+            // Match explicit word-bounded keywords (both non-closing refs/tracks and standard closing forms).
+            const pattern = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\s+(?:(?:https:\/\/github\.com\/xykong\/flux-markdown\/issues\/|xykong\/flux-markdown#)|#)(\d+)\b/gi;
+            const issueNumbers = [...new Set([...prBody.matchAll(pattern)].map(m => parseInt(m[1], 10)).filter(n => n > 0))];
 
-            if (matches.length === 0) {
+            if (issueNumbers.length === 0) {
               console.log(`PR #${prNumber}: no linked issues found.`);
               return;
             }
 
-            for (const match of matches) {
-              const issueNumber = parseInt(match[1], 10);
-              console.log(`Marking issue #${issueNumber} as ${targetLabel}`);
-
+            const failures = [];
+            for (const issueNumber of issueNumbers) {
+              console.log(`Checking issue #${issueNumber} for ${targetLabel}`);
               try {
                 const { data: issue } = await github.rest.issues.get({
                   owner: context.repo.owner,
                   repo: context.repo.repo,
                   issue_number: issueNumber
                 });
+
+                if (issue.pull_request) {
+                  console.log(`#${issueNumber} is a pull request; skipping.`);
+                  continue;
+                }
 
                 if (issue.labels.some(l => l.name === targetLabel || l.name === 'done')) {
                   console.log(`Issue #${issueNumber} already labeled.`);
@@ -59,5 +64,10 @@ jobs:
                 console.log(`Added '${targetLabel}' to issue #${issueNumber}`);
               } catch (err) {
                 console.error(`Failed to label issue #${issueNumber}:`, err.message);
+                failures.push(`#${issueNumber}: ${err.message}`);
               }
+            }
+
+            if (failures.length > 0) {
+              core.setFailed(`Failed to label linked issue(s): ${failures.join('; ')}`);
             }

@@ -1,11 +1,15 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 APP_NAME="FluxMarkdown"
 APP_BUNDLE="${APP_NAME}.app"
-BUILD_DIR="${HOME}/Library/Developer/Xcode/DerivedData/FluxMarkdown-*"
 DMG_NAME="FluxMarkdown.dmg"
 OUTPUT_DIR="build/artifacts"
+
+if [ -n "${LOCAL_DEPLOYMENT_TARGET:-}" ]; then
+    echo "❌ Refusing to package a DMG with LOCAL_DEPLOYMENT_TARGET=${LOCAL_DEPLOYMENT_TARGET} set." >&2
+    exit 1
+fi
 
 echo "🚀 Starting DMG creation for ${APP_NAME}..."
 
@@ -25,7 +29,7 @@ actual_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' 
 if /usr/libexec/PlistBuddy -c 'Print :FMDisplayVersion' "$APP_PATH/Contents/Info.plist" >/dev/null 2>&1; then
     echo 'Refusing to package a development acceptance application' >&2; exit 1
 fi
-./scripts/verify-release-entitlements.sh "$APP_PATH"
+./scripts/verify-release-entitlements.sh --expected-version "$EXPECTED_VERSION" "$APP_PATH"
 
 echo "✅ Found app at: $APP_PATH"
 
@@ -61,7 +65,7 @@ create-dmg \
   "$TMP_DIR/"
 
 echo "🔐 Verifying release entitlements..."
-./scripts/verify-release-entitlements.sh "$OUTPUT_DIR/$DMG_NAME"
+./scripts/verify-release-entitlements.sh --expected-version "$EXPECTED_VERSION" "$OUTPUT_DIR/$DMG_NAME"
 
 # 6. Cleanup
 rm -rf "$TMP_DIR"

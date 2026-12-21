@@ -1,6 +1,16 @@
 #!/bin/bash
 
-set -e
+set -euo pipefail
+
+ROTATE=0
+if [ "${1:-}" = "--rotate" ]; then
+    ROTATE=1
+    shift
+fi
+if [ "$#" -gt 0 ]; then
+    echo "Usage: $0 [--rotate]" >&2
+    exit 2
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -12,17 +22,23 @@ echo "🔐 Sparkle Key Generator"
 echo "======================="
 echo ""
 
-if [ -f "$PUBLIC_KEY_FILE" ] && [ -f "$PRIVATE_KEY_FILE" ]; then
-    echo "⚠️  Keys already exist in $KEYS_DIR"
+if [ -e "$PUBLIC_KEY_FILE" ] || [ -e "$PRIVATE_KEY_FILE" ]; then
+    echo "⚠️  Existing Sparkle key file(s) found in $KEYS_DIR:" >&2
+    [ -e "$PUBLIC_KEY_FILE" ] && echo "   Public key:  $PUBLIC_KEY_FILE" >&2
+    [ -e "$PRIVATE_KEY_FILE" ] && echo "   Private key: $PRIVATE_KEY_FILE" >&2
+    if [ "$ROTATE" -ne 1 ]; then
+        echo "❌ Refusing to overwrite existing key material. Pass --rotate explicitly to rotate keys." >&2
+        exit 1
+    fi
     echo ""
-    echo "Public key:  $PUBLIC_KEY_FILE"
-    echo "Private key: $PRIVATE_KEY_FILE"
-    echo ""
-    read -p "Do you want to regenerate? This will REPLACE existing keys! (y/N): " -n 1 -r
+    REPLY="n"
+    if ! read -p "Do you want to rotate and REPLACE existing keys? (y/N): " -n 1 -r; then
+        REPLY="n"
+    fi
     echo
     if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-        echo "❌ Cancelled. Using existing keys."
-        exit 0
+        echo "❌ Cancelled. Existing keys preserved." >&2
+        exit 1
     fi
     echo ""
 fi

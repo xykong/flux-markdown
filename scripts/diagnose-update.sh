@@ -115,6 +115,25 @@ capture() {
   fi
   return "$status"
 }
+capture_stdout_only() {
+  local label=$1 pid guard status=0 began=$SECONDS
+  shift
+  printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
+  (ulimit -f 32; "$@") <&0 > "$raw/$label.txt" 2> "$raw/$label.stderr" & pid=$!
+  (sleep 5; if kill -0 "$pid" 2>/dev/null; then
+     : > "$raw/$label.timeout"
+     stop_tree "$pid"
+   fi) & guard=$!
+  wait "$pid" 2>/dev/null || status=$?
+  stop_tree "$guard"; wait "$guard" 2>/dev/null || :
+  [ ! -f "$raw/$label.timeout" ] || status=124
+  printf '%s exit=%s elapsed=%s bytes=%s stderrBytes=%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" "$(/usr/bin/stat -f %z "$raw/$label.stderr")" >> "$raw/checks.txt"
+  printf '%s exit=%s elapsed=%s sinceStart=%s\n' "$label" "$status" "$((SECONDS-began))" "$((SECONDS-start))" >> "$safe/checks.txt"
+  if [ "$(/usr/bin/stat -f %z "$raw/$label.txt")" -ge 32768 ]; then
+    printf '%s outputPossiblyTruncated=true\n' "$label" >> "$safe/checks.txt"
+  fi
+  return "$status"
+}
 metadata() {
   local phase=$1 key value
   for key in CFBundleShortVersionString CFBundleVersion; do
@@ -199,8 +218,8 @@ finalize() {
   metadata final
   artifacts_and_crashes
   # JXA is supplied by macOS. Parse the existing incident store through a strict
-  # allowlist, never copy the original report or command stderr to the shareable bundle.
-  if capture incident-summary /usr/bin/osascript -l JavaScript - "$HOME/Library/Application Support/FluxMarkdown/error-incidents.json" "$start_epoch" <<'JXA'
+  # allowlist; keep command stderr in a separate private file and validate stdout JSON before sharing.
+  if capture_stdout_only incident-summary /usr/bin/osascript -l JavaScript - "$HOME/Library/Application Support/FluxMarkdown/error-incidents.json" "$start_epoch" <<'JXA'
 ObjC.import('Foundation');
 function run(args) {
   var path = $(args[0]);
@@ -230,7 +249,21 @@ function run(args) {
   return JSON.stringify({matchingIncidents:result});
 }
 JXA
-  then /bin/cp "$raw/incident-summary.txt" "$safe/incidents.json"; fi
+  then
+    if /usr/bin/osascript -l JavaScript - "$raw/incident-summary.txt" > "$raw/incident-summary.validated.json" 2>> "$raw/incident-summary.stderr" <<'JXA_VALID'
+ObjC.import('Foundation');
+function run(args) {
+  var data = $.NSData.dataWithContentsOfFile($(args[0]));
+  if (!data || Number(data.length) > 32768) throw Error('invalid size');
+  var parsed = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)));
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.matchingIncidents)) throw Error('invalid shape');
+  return JSON.stringify({ matchingIncidents: parsed.matchingIncidents });
+}
+JXA_VALID
+    then
+      /bin/cp "$raw/incident-summary.validated.json" "$safe/incidents.json"
+    fi
+  fi
   capture final-integrity /usr/bin/codesign --verify --deep --strict "$app"
   capture final-processes process_snapshot
   allowed=","

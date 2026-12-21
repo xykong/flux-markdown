@@ -21,31 +21,58 @@ identifier=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$source_app
 editor_state=$("$source_app/Contents/MacOS/FluxMarkdown" --default-md-state)
 mkdir -p "$app_dir"
 target="$app_dir/FluxMarkdown.app"
-work=$(mktemp -d "$app_dir/.flux-install.XXXXXX")
+work=$(umask 077 && mktemp -d "$app_dir/.flux-install.XXXXXX")
+
+# Snapshot Quick Look displayOrder preferences before any registration mutation so partial failures can restore them.
+ql_prefs_backup="$work/ql-prefs.plist"
+ql_prefs_captured=false
+if /usr/bin/defaults export com.apple.preferences.extensions.QuickLook "$ql_prefs_backup" >/dev/null 2>&1; then
+    ql_prefs_captured=true
+fi
+
 placed=false
+had_previous=false
+repair_started=false
+
 cleanup() {
     status=$?
     trap - EXIT
-    if [ "$status" -ne 0 ] && [ "$placed" = true ]; then
+    local keep_work=false
+    if [ "$status" -ne 0 ] && { [ "$placed" = true ] || [ -e "$work/previous.app" ] || [ -L "$work/previous.app" ]; }; then
         rm -rf "$target"
         if [ -e "$work/previous.app" ] || [ -L "$work/previous.app" ]; then
-            mv "$work/previous.app" "$target"
-            if [ -d "$target/Contents/PlugIns/MarkdownPreview.appex" ]; then
-                /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$target" >/dev/null 2>&1 || true
-                /usr/bin/pluginkit -a "$target/Contents/PlugIns/MarkdownPreview.appex" >/dev/null 2>&1 || true
+            if mv "$work/previous.app" "$target"; then
+                if [ -d "$target/Contents/PlugIns/MarkdownPreview.appex" ]; then
+                    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$target" >/dev/null 2>&1 || true
+                    /usr/bin/pluginkit -a "$target/Contents/PlugIns/MarkdownPreview.appex" >/dev/null 2>&1 || true
+                fi
+                printf '%s\n' 'Registration failed; previous application restored.' >&2
+            else
+                keep_work=true
+                printf 'Registration failed and restoring the previous application failed; backup preserved at %s/previous.app\n' "$work" >&2
             fi
+        else
+            printf '%s\n' 'Registration failed; incomplete installation removed.' >&2
         fi
-        printf '%s\n' 'Registration failed; previous application restored.' >&2
+        if [ "$repair_started" = true ] && [ "$ql_prefs_captured" = true ] && [ -f "$ql_prefs_backup" ]; then
+            /usr/bin/defaults import com.apple.preferences.extensions.QuickLook "$ql_prefs_backup" >/dev/null 2>&1 || true
+        fi
     fi
-    rm -rf "$work"
+    if [ "$keep_work" = false ]; then
+        rm -rf "$work"
+    fi
     exit "$status"
 }
 trap cleanup EXIT
+
 /usr/bin/ditto "$source_app" "$work/FluxMarkdown.app"
 /usr/bin/codesign --verify --deep --strict "$work/FluxMarkdown.app"
-if [ -e "$target" ] || [ -L "$target" ]; then mv "$target" "$work/previous.app"; fi
-# Set the flag before rename so a failed placement also restores the old bundle.
+if [ -e "$target" ] || [ -L "$target" ]; then
+    had_previous=true
+    mv "$target" "$work/previous.app"
+fi
 placed=true
 mv "$work/FluxMarkdown.app" "$target"
+repair_started=true
 "$target/Contents/MacOS/FluxMarkdown" --repair-quicklook --editor-state "$editor_state"
 printf '%s\n' 'FluxMarkdown installed and Quick Look registered. Existing editor preferences preserved.'

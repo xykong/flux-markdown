@@ -26,7 +26,7 @@ describe('Epic 2: Typst transpilation via MathJax 4 & bundle optimization', () =
     test('built dist/ does not eagerly modulepreload mermaid or ship legacy KaTeX .ttf/.woff fonts', () => {
         const distDir = path.resolve(__dirname, '../dist');
         const indexPath = path.join(distDir, 'index.html');
-        if (!fs.existsSync(indexPath)) return;
+        expect(fs.existsSync(indexPath)).toBe(true);
         const indexHtml = fs.readFileSync(indexPath, 'utf8');
         expect(indexHtml).not.toMatch(/modulepreload[^>]*mermaid/i);
 

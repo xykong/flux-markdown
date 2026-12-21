@@ -56,6 +56,13 @@ class EvidenceTests(unittest.TestCase):
     def test_ndjson_corruption_and_file_limit(self):
         x=self.summarize('not-json\n'+json.dumps(event('prepared'))+'\n'+json.dumps(event('rendered'))+'\n')
         self.assertEqual(x['finder']['status'],'rendered');self.assertEqual(x['capture']['invalidRecords'],1)
+        # Single NDJSON object must be retained as 1 record (not discarded as non-array).
+        single=self.summarize(json.dumps(event('rendererFailed',error='NSCocoaErrorDomain',code='513'))+'\n')
+        self.assertEqual(single['finder']['lastStage'],'rendererFailed')
+        self.assertEqual(single['capture']['invalidRecords'],0)
+        # Stream hitting output-limit downgrades rendered to unconfirmed-incomplete-capture.
+        limited=self.summarize([event('rendered')],stream='output-limit')
+        self.assertEqual(limited['finder']['status'],'unconfirmed-incomplete-capture')
         x=self.summarize('x'*4194305);self.assertEqual(x['capture']['logRead'],'size-limit');self.assertEqual(x['finder']['status'],'unconfirmed')
     def test_bounds_and_unknown_metadata(self):
         x=self.summarize([event('prepared')]*1100,observed='SECRET',stream='SECRET')

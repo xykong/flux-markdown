@@ -9,6 +9,10 @@ on:
         description: Send a connection test to the existing notification group
         type: boolean
         default: false
+      initialize_baseline:
+        description: Explicitly initialize or reset the baseline cursor after cache eviction
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,7 +30,8 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: restore-state
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .upstream-watch/state.json
           key: upstream-5412-v1-${{ github.run_id }}-${{ github.run_attempt }}
@@ -37,6 +42,8 @@ jobs:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
           FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
           FEISHU_MENTION_OPEN_ID: ${{ vars.FEISHU_MENTION_OPEN_ID }}
+          UPSTREAM_CACHE_HIT: ${{ steps.restore-state.outputs.cache-hit }}
+          UPSTREAM_ALLOW_BASELINE_INIT: ${{ github.event.inputs.initialize_baseline || 'false' }}
         with:
           script: |
             await require(`${process.env.GITHUB_WORKSPACE}/scripts/feishu-upstream-watch.cjs`).run({ github, context, core });

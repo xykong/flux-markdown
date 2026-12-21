@@ -11,8 +11,10 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           cache: npm
@@ -20,13 +22,15 @@ jobs:
       - run: brew install xcodegen
       - name: Verify MacPorts export transforms
         run: python3 scripts/tests/macports-export.test.py
-      - name: Build renderer and generate project
+      - name: Build renderer, verify dist assertions, and generate project
         run: |
           cd web-renderer
           npm ci
-          npm test -- --runInBand
+          npm run typecheck
           npm run build
+          npm test -- --runInBand
           cd ..
+          python3 scripts/issue64/asset-closure.py
           MARKETING_VERSION="$(cat .version)" CURRENT_PROJECT_VERSION="$(cut -d. -f3 .version)" xcodegen generate --quiet
       - name: Test production renderer in WebKit
         run: FLUX_TEST_WINDOW_POLICY=ci-foreground scripts/test-renderer-webkit.sh
@@ -35,26 +39,33 @@ jobs:
           xcodebuild test -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Debug \
             -destination 'platform=macOS' -skip-testing:MarkdownTests/RenderBenchmarkTests \
             CODE_SIGN_IDENTITY=- -resultBundlePath build/native-tests.xcresult
-      - name: Build universal release
+      - name: Build universal release and verify bundles, entitlements, and assets
         run: |
           xcodebuild build -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Release \
             -destination 'generic/platform=macOS' ARCHS='arm64 x86_64' ONLY_ACTIVE_ARCH=NO \
             CONFIGURATION_BUILD_DIR="$PWD/build/release" CODE_SIGN_IDENTITY=- -quiet
-          scripts/verify-release-entitlements.sh build/release/FluxMarkdown.app
-          lipo build/release/FluxMarkdown.app/Contents/MacOS/FluxMarkdown -verify_arch arm64 x86_64
+          scripts/verify-release-entitlements.sh --expected-version "$(cat .version)" build/release/FluxMarkdown.app
+          python3 scripts/issue64/asset-closure.py \
+            build/release/FluxMarkdown.app/Contents/Resources/WebRenderer \
+            --extension-bundle build/release/FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex/Contents/Resources/WebRenderer
       - name: Package signed bundle and provenance
         run: |
           mkdir -p build/artifacts
           ditto -c -k --sequesterRsrc --keepParent build/release/FluxMarkdown.app build/artifacts/FluxMarkdown.app.zip
           git rev-parse HEAD > build/artifacts/commit.txt
           cp .version build/artifacts/version.txt
+          {
+            echo "xcode=$(xcodebuild -version | tr '\n' ' ')"
+            echo "xcodegen=$(xcodegen --version)"
+            echo "node=$(node --version)"
+          } > build/artifacts/toolchain.txt
           shasum -a 256 build/artifacts/FluxMarkdown.app.zip > build/artifacts/SHA256SUMS
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-app
           path: build/artifacts/
           retention-days: 14
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
           name: native-test-results

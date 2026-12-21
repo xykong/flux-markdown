@@ -15,12 +15,12 @@ jobs:
       CI: true
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           cache: npm
@@ -42,12 +42,12 @@ jobs:
         working-directory: web-renderer
         run: npm ci
 
-      - name: Run renderer unit tests
+      - name: Build and test web renderer (build before Jest so dist assertions execute)
         working-directory: web-renderer
         run: |
           npm run typecheck
-          npm test
           npm run build
+          npm test
 
       - name: Verify production renderer asset closure
         run: python3 scripts/issue64/asset-closure.py
@@ -65,12 +65,12 @@ jobs:
       HOMEBREW_NO_INSTALL_CLEANUP: 1
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           cache: npm

@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Classify and label issue
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
           AZURE_OPENAI_ENDPOINT: ${{ vars.AZURE_OPENAI_ENDPOINT }}
@@ -25,6 +25,11 @@ jobs:
             const title = process.env.ISSUE_TITLE || '';
             const body = process.env.ISSUE_BODY || '';
             const currentLabels = context.payload.issue.labels.map(l => l.name);
+
+            // Strict code-enforced allowlists; lifecycle labels (done, pending-release, etc.) are never eligible.
+            const ALLOWED_TYPES = new Set(['bug', 'enhancement', 'feature-request', 'question']);
+            const ALLOWED_COMPONENTS = new Set(['renderer', 'quicklook', 'pdf-export', 'window', 'install', 'app-icon']);
+            const ALLOWED_PLATFORMS = new Set(['platform: macOS Tahoe', 'platform: macOS Sequoia']);
 
             const systemPrompt = [
               'You are a GitHub issue classifier for FluxMarkdown, a macOS QuickLook extension for Markdown files.',
@@ -54,7 +59,7 @@ jobs:
 
             const userPrompt = `Issue title: ${title}\nIssue body: ${body}`;
 
-            let labelsToAdd = [];
+            let candidates = [];
 
             try {
               const endpoint = process.env.AZURE_OPENAI_ENDPOINT;
@@ -90,10 +95,21 @@ jobs:
               if (!jsonMatch) throw new Error('No JSON in response: ' + content);
               const classification = JSON.parse(jsonMatch[0]);
 
-              if (classification.type) labelsToAdd.push(classification.type);
-              if (Array.isArray(classification.components)) labelsToAdd.push(...classification.components);
-              if (Array.isArray(classification.platforms)) labelsToAdd.push(...classification.platforms);
-
+              // Only add a type label if the issue does not already carry one (prevents conflicting types on edit).
+              const hasExistingType = currentLabels.some(l => ALLOWED_TYPES.has(l));
+              if (!hasExistingType && typeof classification.type === 'string' && ALLOWED_TYPES.has(classification.type)) {
+                candidates.push(classification.type);
+              }
+              if (Array.isArray(classification.components)) {
+                for (const c of classification.components) {
+                  if (typeof c === 'string' && ALLOWED_COMPONENTS.has(c)) candidates.push(c);
+                }
+              }
+              if (Array.isArray(classification.platforms)) {
+                for (const p of classification.platforms) {
+                  if (typeof p === 'string' && ALLOWED_PLATFORMS.has(p)) candidates.push(p);
+                }
+              }
             } catch (err) {
               console.error('AI classification failed:', err.message);
               return;
@@ -106,7 +122,7 @@ jobs:
             });
             const validLabelNames = new Set(repoLabels.data.map(l => l.name));
 
-            const newLabels = labelsToAdd.filter(l =>
+            const newLabels = [...new Set(candidates)].filter(l =>
               validLabelNames.has(l) && !currentLabels.includes(l)
             );
 
@@ -122,4 +138,3 @@ jobs:
               issue_number: context.payload.issue.number,
               labels: newLabels
             });
-

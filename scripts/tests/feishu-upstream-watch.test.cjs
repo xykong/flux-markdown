@@ -29,3 +29,11 @@ test('unknown delivery persists pending and blocks automatic resend', async () =
   assert.equal(saved.pending,comment.html_url);
   await assert.rejects(reconcile(state,issue,[comment],async()=>assert.fail('resent'),()=>{}),/pending/);
 });
+
+test('cache eviction without allowBaselineInit fails instead of silently skipping comments', async () => {
+  const state = {};
+  await assert.rejects(
+    reconcile(state, issue, [comment], async () => assert.fail('must not send'), () => {}, { allowBaselineInit: false }),
+    /cache eviction|missing/i
+  );
+});

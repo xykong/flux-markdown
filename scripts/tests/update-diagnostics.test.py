@@ -149,5 +149,42 @@ unknown arbitrary text password=hunter2
             result = subprocess.run(['bash', str(TOOL), *args], capture_output=True)
             self.assertEqual(result.returncode, 2)
 
+    def test_incident_summary_stderr_never_leaks_into_shareable_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            app = root / 'FluxMarkdown.app'
+            (app / 'Contents').mkdir(parents=True)
+            (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+                'CFBundleIdentifier': 'com.xykong.Markdown', 'CFBundleShortVersionString': '1.38.608', 'CFBundleVersion': '608'}))
+            incident = root / 'incidents.json'
+            incident.write_text(json.dumps([{'kind': 'update', 'date': time.time() - 978307200,
+                'environment': {'appVersion': '1.38.608', 'targetVersion': '1.42.645'},
+                'codes': [{'domain': 'SUSparkleErrorDomain', 'code': 4005}]}]))
+            shim = root / 'osascript-shim'
+            shim.write_text(
+                '#!/bin/bash\n'
+                'echo "WARNING /Users/secret-stderr-marker/private.md" >&2\n'
+                'exec /usr/bin/osascript "$@"\n'
+            )
+            shim.chmod(0o700)
+            script = TOOL.read_text().replace('sleep 5;', 'sleep 1;')
+            script = script.replace('$HOME/Library/Application Support/FluxMarkdown/error-incidents.json', str(incident))
+            script = script.replace('/usr/bin/osascript', str(shim))
+            for cmd, body in [('/usr/bin/log', 'exit 77'), ('/bin/launchctl', 'echo "state = waiting"'), ('/usr/bin/codesign', 'exit 0')]:
+                s = root / ('s-' + Path(cmd).name)
+                s.write_text('#!/bin/bash\n' + body + '\n')
+                s.chmod(0o700)
+                script = script.replace(cmd, str(s))
+            tool = root / 'diagnose.sh'
+            tool.write_text(script)
+            r = subprocess.run(['bash', str(tool), '--duration', '1', '--app', str(app), '--output', str(root)], capture_output=True, text=True, timeout=18)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            folder = next(root.glob('flux-update-session.*'))
+            with zipfile.ZipFile(folder / 'shareable.zip') as z:
+                incidents_json = z.read('shareable/incidents.json').decode()
+                self.assertNotIn('secret-stderr-marker', incidents_json)
+                parsed = json.loads(incidents_json)
+                self.assertEqual(len(parsed['matchingIncidents']), 1)
+
 if __name__ == '__main__':
     unittest.main()

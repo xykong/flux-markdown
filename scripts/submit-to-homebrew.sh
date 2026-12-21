@@ -74,31 +74,30 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Freeze an immutable snapshot of the official cask so concurrent edits cannot diverge checked vs submitted content.
+FROZEN_CASK="$WORK_DIR/frozen-flux-markdown.rb"
+cp "$OFFICIAL_CASK_FILE" "$FROZEN_CASK"
+
 echo "🔍 Checking official cask style..."
 mkdir -p "$WORK_DIR/style-check/Casks/f"
-cp "$OFFICIAL_CASK_FILE" "$WORK_DIR/style-check/Casks/f/flux-markdown.rb"
+cp "$FROZEN_CASK" "$WORK_DIR/style-check/Casks/f/flux-markdown.rb"
 brew style "$WORK_DIR/style-check/Casks/f/flux-markdown.rb"
 echo "✅ Cask style check passed"
 
 echo ""
-echo "🔐 Verifying Apple Developer ID signing and notarization for v$CASK_VERSION..."
-DMG_FILE=""
+echo "🔐 Verifying public download URL, SHA256, Apple Developer ID signing, and notarization for v$CASK_VERSION..."
+DMG_FILE="$WORK_DIR/FluxMarkdown.dmg"
+echo "   Downloading public release DMG: $CASK_URL"
+curl -fsSL "$CASK_URL" -o "$DMG_FILE"
+DOWNLOADED_SHA=$(shasum -a 256 "$DMG_FILE" | awk '{print $1}')
+if [ "$DOWNLOADED_SHA" != "$CASK_SHA256" ]; then
+    echo "❌ Error: Downloaded DMG SHA256 ($DOWNLOADED_SHA) does not match cask ($CASK_SHA256)." >&2
+    exit 1
+fi
 if [ -f "$LOCAL_DMG_PATH" ]; then
     LOCAL_SHA=$(shasum -a 256 "$LOCAL_DMG_PATH" | awk '{print $1}')
-    if [ "$LOCAL_SHA" = "$CASK_SHA256" ]; then
-        DMG_FILE="$LOCAL_DMG_PATH"
-        echo "   Using verified local DMG: $DMG_FILE"
-    fi
-fi
-
-if [ -z "$DMG_FILE" ]; then
-    DMG_FILE="$WORK_DIR/FluxMarkdown.dmg"
-    echo "   Downloading release DMG: $CASK_URL"
-    curl -fsSL "$CASK_URL" -o "$DMG_FILE"
-    DOWNLOADED_SHA=$(shasum -a 256 "$DMG_FILE" | awk '{print $1}')
-    if [ "$DOWNLOADED_SHA" != "$CASK_SHA256" ]; then
-        echo "❌ Error: Downloaded DMG SHA256 ($DOWNLOADED_SHA) does not match cask ($CASK_SHA256)." >&2
-        exit 1
+    if [ "$LOCAL_SHA" != "$CASK_SHA256" ]; then
+        echo "⚠️  Note: Local DMG differs from public release DMG; continuing with verified public DMG." >&2
     fi
 fi
 
@@ -173,7 +172,7 @@ BRANCH="add-flux-markdown-${VERSION}"
 git checkout -b "$BRANCH"
 
 mkdir -p Casks/f
-cp "$OLDPWD/$OFFICIAL_CASK_FILE" "Casks/f/flux-markdown.rb"
+cp "$FROZEN_CASK" "Casks/f/flux-markdown.rb"
 
 echo ""
 echo "📄 Cask to be submitted:"
@@ -184,7 +183,14 @@ echo ""
 
 brew style Casks/f/flux-markdown.rb
 echo "✅ Final style check passed"
+brew audit --cask --new --online Casks/f/flux-markdown.rb
+echo "✅ Online cask audit passed"
 echo ""
+
+INSTALL_CHECK_MARK=" "
+if [ "${HOMEBREW_INSTALL_VERIFIED:-0}" = "1" ]; then
+    INSTALL_CHECK_MARK="x"
+fi
 
 git add Casks/f/flux-markdown.rb
 git commit -m "Add flux-markdown"
@@ -208,8 +214,8 @@ PR_URL=$(gh pr create \
 - [x] I have read the [contribution guidelines](https://github.com/Homebrew/homebrew-cask/blob/master/CONTRIBUTING.md)
 - [x] Release bundle is signed with Apple Developer ID and notarized (\`codesign\`, \`spctl\`, and \`xcrun stapler validate\` verified)
 - [x] \`brew style Casks/f/flux-markdown.rb\` passes
-- [x] \`brew audit --cask --new --online flux-markdown\` passes (run locally before submitting)
-- [x] Verified install works cleanly on macOS
+- [x] \`brew audit --cask --new --online Casks/f/flux-markdown.rb\` passes
+- [${INSTALL_CHECK_MARK}] Verified install works cleanly on macOS
 
 **About:**
 FluxMarkdown is a native macOS Markdown Quick Look extension and standalone document viewer supporting GitHub Flavored Markdown, Mermaid, Graphviz, Vega-Lite, Typst, MathJax/KaTeX math, syntax highlighting, table of contents, and PDF/HTML export.")
