@@ -2,7 +2,7 @@ import { FollowFile, type FollowSnapshot, blockElement, lastBlockLine, lineStart
 import { isCommandOrControlOnly } from './keyboard-shortcuts';
 import { installSelectionCopy } from './selection-copy';
 import { copySelectionWithFormat, type DefaultCopyFormat, rememberRenderedSource } from './selection-content';
-import { relativeImageSource } from './image-source';
+import { filePathToBaseHref, isAbsoluteLocalImageSource, isRemoteImageSource, relativeImageSource, resolveImageSource, rewriteSrcset } from './image-source';
 import './styles/selection-copy.css';
 import { diagramActionResult, pruneDiagramActions } from './diagram-actions';
 import { beginReadingRender, finishReadingRender, abortReadingRender, captureReadingState, restoreReadingState, resyncScrollPosition, navigateReadingHistory, updateNavigation, jumpToReadingTarget, saveReadingState } from './reading-state';
@@ -162,7 +162,7 @@ function buildMd(enableTypst = true): MarkdownIt {
 
     const originalValidateLink = instance.validateLink.bind(instance);
     instance.validateLink = function (url: string): boolean {
-        if (url.startsWith('data:') || url.startsWith('local-md://')) {
+        if (url.startsWith('data:') || url.startsWith('local-md://') || url.startsWith('file://')) {
             return true;
         }
         return originalValidateLink(url);
@@ -196,7 +196,8 @@ function buildMd(enableTypst = true): MarkdownIt {
         if (srcIndex >= 0 && token.attrs) {
             const originalSrc = token.attrs[srcIndex][1];
             const renderEnv = env as RenderOptions;
-            if (renderEnv.canChooseImageFolder && /^\/(?!\/)/.test(originalSrc)) token.attrSet('data-choose-image-folder', 'true');
+            if (renderEnv.canChooseImageFolder && isAbsoluteLocalImageSource(originalSrc)) token.attrSet('data-choose-image-folder', 'true');
+            if (isRemoteImageSource(originalSrc)) token.attrSet('referrerpolicy', 'no-referrer');
             if (relativeImageSource(originalSrc)) token.attrSet('data-original-image-source', originalSrc);
             token.attrs[srcIndex][1] = resolveImageSource(originalSrc, renderEnv);
         }
@@ -356,47 +357,46 @@ function setViewModeAttribute(mode: 'preview' | 'source'): void {
     document.body?.classList.toggle('source-mode-active', mode === 'source');
 }
 
-function imageDataForSource(source: string, imageData?: Record<string, string>): string | undefined {
-    const cleanSource = source.startsWith('./') ? source.slice(2) : source;
-    return imageData?.[source] || imageData?.[cleanSource] || imageData?.[`./${cleanSource}`];
-}
-
-function resolveImageSource(source: string, options: RenderOptions): string {
-    const inlinedSource = imageDataForSource(source, options.imageData);
-    if (inlinedSource) return inlinedSource;
-
-    const isRemoteOrEmbedded = /^(?:https?:|data:|blob:|local-md:)/i.test(source) || source.startsWith('//');
-    const hasUnsupportedScheme = /^[a-z][a-z0-9+.-]*:/i.test(source) && !source.startsWith('file:');
-    if (isRemoteOrEmbedded || hasUnsupportedScheme || !options.baseUrl) return source;
-
-    try {
-        const baseHref = `file://${options.baseUrl.replace(/\/$/, '')}/`;
-        const fileURL = source.startsWith('file:') ? new URL(source) : new URL(source, baseHref);
-        const cacheBust = options.renderVersion != null ? `?v=${options.renderVersion}` : '';
-        return `local-md://${fileURL.pathname}${cacheBust}`;
-    } catch {
-        return source;
-    }
-}
-
 function prepareRenderedImages(roots: readonly Element[], options: RenderOptions): void {
-    (queryRoots(roots, 'img[src]') as HTMLImageElement[]).forEach(img => {
-        img.addEventListener('error', () => {
+    (queryRoots(roots, 'source[srcset]') as HTMLSourceElement[]).forEach(sourceEl => {
+        const srcset = sourceEl.getAttribute('srcset');
+        if (!srcset) return;
+        const rewritten = rewriteSrcset(srcset, options);
+        if (rewritten !== srcset) sourceEl.setAttribute('srcset', rewritten);
+    });
+
+    (queryRoots(roots, 'img[src], img[srcset]') as HTMLImageElement[]).forEach(img => {
+        const markFailed = () => {
             img.setAttribute('data-missing-label', rendererLabels().imageNotFound);
             img.classList.add('image-load-failed');
-        });
-        img.addEventListener('load', () => {
+        };
+        const markLoaded = () => {
             img.removeAttribute('data-missing-label');
             img.classList.remove('image-load-failed');
-        });
+        };
+        img.addEventListener('error', markFailed);
+        img.addEventListener('load', markLoaded);
+
+        const srcset = img.getAttribute('srcset');
+        if (srcset) {
+            const rewrittenSrcset = rewriteSrcset(srcset, options);
+            if (rewrittenSrcset !== srcset) img.setAttribute('srcset', rewrittenSrcset);
+        }
 
         const source = img.getAttribute('src');
         if (!source) return;
         if (!options.canChooseImageFolder) delete img.dataset.chooseImageFolder;
-        else if (/^\/(?!\/)/.test(source)) img.dataset.chooseImageFolder = 'true';
+        else if (isAbsoluteLocalImageSource(source)) img.dataset.chooseImageFolder = 'true';
+        if (isRemoteImageSource(source)) img.referrerPolicy = 'no-referrer';
         if (relativeImageSource(source)) img.setAttribute('data-original-image-source', source);
         const resolvedSource = constrainSVGImage(img, resolveImageSource(source, options));
-        if (resolvedSource !== source) img.setAttribute('src', resolvedSource);
+        if (resolvedSource !== source) {
+            img.setAttribute('src', resolvedSource);
+        } else if (img.complete && img.naturalWidth === 0) {
+            // Catch fast-failing loads that errored during async phases (e.g., MathJax or progressive slices)
+            // before listeners were attached.
+            markFailed();
+        }
     });
 }
 
@@ -505,8 +505,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             existingBase = document.createElement('base');
             document.head.insertBefore(existingBase, document.head.firstChild);
         }
-        const baseHref = options.baseUrl.endsWith('/') ? options.baseUrl : options.baseUrl + '/';
-        existingBase.setAttribute('href', 'file://' + baseHref);
+        existingBase.setAttribute('href', filePathToBaseHref(options.baseUrl));
     }
 
     currentContext = options.context ?? 'app';
