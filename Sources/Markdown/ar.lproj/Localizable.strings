@@ -441,3 +441,7 @@
 "Deletion pending confirmation. Retry Delete shortly to confirm removal." = "الحذف بانتظار التأكيد. أعد محاولة الحذف قريباً لتأكيد الإزالة.";
 "Upload status unconfirmed. Continue to verify receipt or Delete to cancel." = "حالة الرفع غير مؤكدة. تابع للتحقق من الإيصال أو احذف للإلغاء.";
 "Legacy restored report: review diagnostic text before continuing." = "تقرير مستعاد من إصدار سابق: راجع نص التشخيص قبل المتابعة.";
+"Choose Image Folder…" = "اختيار مجلد الصور…";
+"Could not start the system code-signature check. Try repairing Quick Look again." = "تعذّر بدء فحص توقيع الشيفرة في النظام. حاول إصلاح المعاينة السريعة مرة أخرى.";
+"collapsed" = "مطوي";
+"expanded" = "موسّع";

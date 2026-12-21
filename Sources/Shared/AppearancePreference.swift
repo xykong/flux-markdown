@@ -73,6 +73,12 @@ public class AppearancePreference: ObservableObject {
     /// Backing store for currentMode — @Published ensures SwiftUI views (including
     /// the Settings scene) reliably re-render when the value changes.
     @Published private var _currentMode: AppearanceMode = .system
+    /// Persistent inline incident surfaced when a routine host preference write fails (H15).
+    @Published private(set) var lastSaveFailureIncident: ErrorIncident? = nil
+    /// Whether this instance runs in the host app (as opposed to the read-only Quick Look extension).
+    private let reportSaveFailures: Bool
+    /// Debounce interval for shared preference flushes (injectable for deterministic testing).
+    var syncDebounceInterval: TimeInterval = 0.3
 
     public var currentMode: AppearanceMode {
         get { _currentMode }
@@ -377,15 +383,17 @@ public class AppearancePreference: ObservableObject {
             sharedStore: SharedPreferenceStore(alwaysReload: isExtension),
             localStore: UserDefaults.standard,
             migrateFromAppGroup: true,
-            history: SettingsHistoryStore.production()
+            history: SettingsHistoryStore.production(),
+            reportSaveFailures: !isExtension
         )
     }
 
     init(sharedStore: SharedPreferenceStore, localStore: UserDefaults, migrateFromAppGroup: Bool,
-         history: SettingsHistoryStore? = nil) {
+         history: SettingsHistoryStore? = nil, reportSaveFailures: Bool = true) {
         self.sharedStore = sharedStore
         self.localStore = localStore
         self.history = history
+        self.reportSaveFailures = reportSaveFailures
 
         // Migrate preferences from pre-Tahoe App Group UserDefaults on first launch.
         // Safe to call from extension too (no-op since canWrite is false).
@@ -404,16 +412,39 @@ public class AppearancePreference: ObservableObject {
         self.lastObservedLanguage = Self.validatedUILanguage(sharedStore.string(forKey: uiLanguageKey))
     }
 
+    private func recordSyncOutcome(_ saved: Bool) {
+        guard reportSaveFailures else { return }
+        let update = { [weak self] in
+            guard let self else { return }
+            if saved {
+                self.lastSaveFailureIncident = nil
+            } else if self.lastSaveFailureIncident == nil {
+                self.lastSaveFailureIncident = ErrorFeedback.capture(
+                    .relaunch,
+                    reason: .operationFailed,
+                    stage: "preference-save"
+                )
+            }
+        }
+        if Thread.isMainThread {
+            update()
+        } else {
+            DispatchQueue.main.async(execute: update)
+        }
+    }
+
     /// Coalesces rapid preference changes into a single disk write.
     /// Writes after a 0.3s debounce, preventing 5+ writes when changing multiple settings.
     private func scheduleSyncToSharedStore() {
         syncObservedBaselinesAfterLocalWrite()
         pendingSyncWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
-            self?.sharedStore.synchronize()
+            guard let self else { return }
+            let saved = self.sharedStore.synchronize()
+            self.recordSyncOutcome(saved)
         }
         pendingSyncWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + syncDebounceInterval, execute: workItem)
     }
 
     /// Force-flush any pending shared preference writes to disk immediately.
@@ -423,8 +454,15 @@ public class AppearancePreference: ObservableObject {
         pendingSyncWorkItem?.cancel()
         pendingSyncWorkItem = nil
         let saved = sharedStore.synchronize()
+        recordSyncOutcome(saved)
         history?.flush()
         return saved
+    }
+
+    /// Retries persisting pending dirty settings without relaunching the application (H15).
+    @discardableResult
+    public func retrySaveSharedPreferences() -> Bool {
+        flushSharedPreferences()
     }
     
     /// A snapshot includes only settings, never document state or paths.

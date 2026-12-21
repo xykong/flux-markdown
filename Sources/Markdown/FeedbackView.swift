@@ -10,11 +10,26 @@ private func feedbackText(_ key: String) -> String {
 @MainActor
 final class GeneralFeedbackDraftStore: ObservableObject {
     static let shared = GeneralFeedbackDraftStore()
-    @Published var includeDiagnostics = true
+    @Published var includeDiagnostics = true {
+        didSet {
+            if oldValue != includeDiagnostics {
+                diagnosticsEditRevision &+= 1
+                explicitDiagnosticsChoice = true
+            }
+        }
+    }
     @Published var trackingIncident = ErrorIncident(kind: .general, source: .app, phase: .started, environment: DiagnosticEnvironment.current())
     @Published var notes = ""
-    @Published var diagnostics = ""
+    @Published var diagnostics = "" {
+        didSet {
+            if oldValue != diagnostics {
+                diagnosticsEditRevision &+= 1
+            }
+        }
+    }
     @Published var status = ""
+    var diagnosticsEditRevision: UInt64 = 0
+    var explicitDiagnosticsChoice = false
 
     var fullReport: String {
         let header = "Incident: \(trackingIncident.id.uuidString)\n"
@@ -26,6 +41,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         incidentDraft.restoreNotes(notes)
         incidentDraft.includeDiagnostics = includeDiagnostics
         incidentDraft.customDiagnostics = diagnostics
+        incidentDraft.diagnosticsEditRevision = diagnosticsEditRevision
+        incidentDraft.explicitDiagnosticsChoice = explicitDiagnosticsChoice
         return incidentDraft
     }
 
@@ -48,6 +65,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         notes = ""
         diagnostics = ""
         status = ""
+        diagnosticsEditRevision = 0
+        explicitDiagnosticsChoice = false
     }
 }
 

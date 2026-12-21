@@ -279,3 +279,7 @@
 "Deletion pending confirmation. Retry Delete shortly to confirm removal." = "Löschung wartet auf Bestätigung. Versuchen Sie das Löschen in Kürze erneut.";
 "Upload status unconfirmed. Continue to verify receipt or Delete to cancel." = "Upload-Status unbestätigt. Fahren Sie fort, um die Quittung zu prüfen, oder löschen Sie zum Abbrechen.";
 "Legacy restored report: review diagnostic text before continuing." = "Wiederhergestellter älterer Bericht: Prüfen Sie den Diagnosetext vor dem Fortfahren.";
+"Choose Image Folder…" = "Bildordner auswählen…";
+"Could not start the system code-signature check. Try repairing Quick Look again." = "Die System-Codesignaturprüfung konnte nicht gestartet werden. Versuchen Sie erneut, Übersicht zu reparieren.";
+"collapsed" = "eingeklappt";
+"expanded" = "ausgeklappt";

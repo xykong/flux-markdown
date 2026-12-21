@@ -105,6 +105,13 @@ struct SettingsView: View {
                 if let tab = selectedTab {
                     ScrollView {
                         VStack(spacing: 20) {
+                            if let incident = preference.lastSaveFailureIncident {
+                                PreferenceSaveFailureBanner(
+                                    incident: incident,
+                                    onRetry: { _ = preference.retrySaveSharedPreferences() },
+                                    onReport: { ErrorFeedback.report(IncidentDraft(incident), review: true) }
+                                )
+                            }
                             switch tab {
                             case .general:
                                 GeneralSettingsView()
@@ -732,16 +739,54 @@ struct SettingsSectionHeader: View {
 }
 
 
+private struct PreferenceSaveFailureBanner: View {
+    let incident: ErrorIncident
+    let onRetry: () -> Void
+    let onReport: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(ErrorFeedback.text(incident.displayTitle))
+                .font(.headline)
+            Text(ErrorFeedback.text(incident.guidance))
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button(ErrorFeedback.text("Try Again"), action: onRetry)
+                Button(ErrorFeedback.text("Report This Problem"), action: onReport)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color(NSColor.controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color(NSColor.separatorColor), lineWidth: 1)
+        )
+    }
+}
+
 struct UsageTelemetrySetting: View {
-    @State private var enabled = UsageTelemetry.shared.enabled
+    let telemetry: UsageTelemetry
+    @State private var enabled: Bool
+
+    init(telemetry: UsageTelemetry = .shared) {
+        self.telemetry = telemetry
+        self._enabled = State(initialValue: telemetry.enabled)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle(NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting"),
                 isOn: Binding(get: { enabled }, set: { newValue in
-                    if UsageTelemetry.shared.setEnabled(newValue) {
+                    if telemetry.setEnabled(newValue) {
                         enabled = newValue
                     } else {
-                        UsageTelemetry.showPreferenceFailure(requestedEnabled: newValue, onSuccess: { persisted in
+                        UsageTelemetry.showPreferenceFailure(requestedEnabled: newValue, telemetry: telemetry, onSuccess: { persisted in
                             enabled = persisted
                         })
                     }
@@ -749,9 +794,15 @@ struct UsageTelemetrySetting: View {
             Text(NSLocalizedString("Share system/app versions, system timezone, daily reading time and view counts. No document names or contents. Uploads occur at most hourly while in use.", comment: "Telemetry disclosure"))
                 .font(.caption).foregroundColor(.secondary)
         }
-        .onAppear { enabled = UsageTelemetry.shared.enabled }
+        .onAppear { enabled = telemetry.enabled }
         .onReceive(NotificationCenter.default.publisher(for: UsageTelemetry.settingsChanged)) { _ in
-            enabled = UsageTelemetry.shared.enabled
+            enabled = telemetry.enabled
+        }
+        .onReceive(DistributedNotificationCenter.default().publisher(for: UsageTelemetry.distributedSettingsChanged)) { _ in
+            enabled = telemetry.enabled
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            enabled = telemetry.enabled
         }
     }
 }

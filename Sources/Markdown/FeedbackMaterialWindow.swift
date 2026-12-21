@@ -155,17 +155,38 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let hasSelection = activeSlot != nil
         saveButton.isEnabled = hasSelection && zipCancelFlag == nil
         openPageButton.isEnabled = hasSelection
-        restoreDocumentButton.isHidden = !(activeModeIndex == 1 && documentSlot == nil && previousDocumentSlot != nil)
+        // Keep Restore Previous Document available whenever a prior edited document is saved,
+        // including across mode switches and cancelled pickers (H09).
+        restoreDocumentButton.isHidden = (previousDocumentSlot == nil)
     }
 
     func textDidChange(_ notification: Notification) {
         resourceSelectionRevision &+= 1
+        // After a failed document replacement (documentSlot == nil), pasting or typing into the
+        // editor routes into an editable sample slot so Save/Open immediately work while preserving
+        // Restore Previous Document (H09).
+        if activeModeIndex == 1 && documentSlot == nil && !source.string.isEmpty {
+            sampleSlot.text = source.string
+            activeModeIndex = 0
+            mode.selectItem(at: 0)
+            status.stringValue = ""
+            updateActionAvailability()
+            updateFiles()
+        }
         invalidatePendingZIP()
     }
 
     @objc private func toggleIncludeDiagnostics() {
         draft.includeDiagnostics = include.state == .on
+        draft.diagnosticsEditRevision &+= 1
+        draft.explicitDiagnosticsChoice = true
         invalidatePendingZIP()
+    }
+
+    /// Exposed internally for testing explicit diagnostics opt-out/opt-in in the materials window (H02).
+    func setIncludeDiagnosticsForTesting(_ enabled: Bool) {
+        include.state = enabled ? .on : .off
+        toggleIncludeDiagnostics()
     }
 
     /// Synchronizes edits and diagnostic privacy selection when re-opening a retained material window.
@@ -173,6 +194,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         draft.notes = incoming.notes
         draft.includeDiagnostics = incoming.includeDiagnostics
         draft.customDiagnostics = incoming.customDiagnostics
+        draft.diagnosticsEditRevision = incoming.diagnosticsEditRevision
+        draft.explicitDiagnosticsChoice = incoming.explicitDiagnosticsChoice
         include.state = incoming.includeDiagnostics ? .on : .off
         invalidatePendingZIP()
     }
@@ -203,8 +226,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 activeModeIndex = 1
                 source.string = doc.text
             } else {
+                // Keep sample mode active with preserved sample text if user cancels the picker,
+                // and keep previousDocumentSlot available for Restore Previous Document (H09).
                 mode.selectItem(at: 0)
                 activeModeIndex = 0
+                source.string = sampleSlot.text
                 chooseDocument()
             }
         } else {
@@ -479,6 +505,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let handoff = IncidentDraft(draft.incident)
         handoff.restoreNotes(draft.notes)
         handoff.textEditRevision = draft.textEditRevision
+        handoff.diagnosticsEditRevision = draft.diagnosticsEditRevision
+        handoff.explicitDiagnosticsChoice = draft.explicitDiagnosticsChoice
         handoff.includeDiagnostics = includeDiag
         handoff.customDiagnostics = draft.customDiagnostics
         handoff.includeDocument = true

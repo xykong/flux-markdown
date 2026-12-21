@@ -128,9 +128,11 @@ final class IncidentNotice: NSView {
         guard let parent = superview else { return }
         Self.fallback(in: parent, draft: draft)
     }
+    static var saveReportDestinationProvider: (() -> URL?)?
     static func fallback(in view: NSView, draft: IncidentDraft) {
         let status = NSTextField(wrappingLabelWithString: ErrorFeedback.text("The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown."))
         var selectableBox: NSScrollView?
+        var selectableTextView: NSTextView?
         var saveButton: NSButton?
         weak var mountedNotice: IncidentNotice?
 
@@ -147,7 +149,10 @@ final class IncidentNotice: NSView {
                 status.stringValue = ErrorFeedback.text("Report copied.")
             } else {
                 status.stringValue = ErrorFeedback.text("Could not copy the report. Select the text or save it instead.")
-                if let stack = mountedNotice?.subviews.first as? NSStackView, selectableBox == nil {
+                // Refresh existing selectable text on repeated rejection or draft edits (H10).
+                if let existingTextView = selectableTextView {
+                    existingTextView.string = reportText
+                } else if let stack = mountedNotice?.subviews.first as? NSStackView, selectableBox == nil {
                     let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 110))
                     scroll.hasVerticalScroller = true
                     scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -161,14 +166,25 @@ final class IncidentNotice: NSView {
                     stack.addArrangedSubview(scroll)
                     scroll.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
                     selectableBox = scroll
+                    selectableTextView = textView
 
                     if saveButton == nil {
                         let btn = ErrorActionButton(title: ErrorFeedback.text("Save Report…")) {
-                            let panel = NSSavePanel()
-                            panel.nameFieldStringValue = "FluxMarkdown-Report.txt"
-                            if panel.runModal() == .OK, let destination = panel.url {
+                            // Evaluate the latest draft.report lazily at Save activation so removed notes
+                            // or excluded diagnostics are never written from a stale first copy attempt (H10).
+                            let latestReport = draft.report
+                            selectableTextView?.string = latestReport
+                            let destination: URL?
+                            if let provider = saveReportDestinationProvider {
+                                destination = provider()
+                            } else {
+                                let panel = NSSavePanel()
+                                panel.nameFieldStringValue = "FluxMarkdown-Report.txt"
+                                destination = panel.runModal() == .OK ? panel.url : nil
+                            }
+                            if let destination {
                                 do {
-                                    try reportText.write(to: destination, atomically: true, encoding: .utf8)
+                                    try latestReport.write(to: destination, atomically: true, encoding: .utf8)
                                     status.stringValue = ErrorFeedback.text("Report saved.")
                                 } catch {
                                     status.stringValue = ErrorFeedback.text("Could not save the report.")

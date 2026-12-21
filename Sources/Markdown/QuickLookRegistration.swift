@@ -17,7 +17,7 @@ enum CLIArgumentMode: Equatable {
     case quickLookDiagnostics
     case quickLookSelfTest(probeToken: UUID)
     case exportPDF(inputPath: String, outputPath: String?)
-    case invalid(message: String)
+    case invalid(message: String, mode: String? = nil)
 }
 
 enum CLIArgumentRouter {
@@ -107,23 +107,44 @@ enum CLIArgumentRouter {
             let hadTerminator = positional.first == "--"
             if hadTerminator { positional.removeFirst() }
             guard positional.count == 1 || positional.count == 2 else {
-                return .invalid(message: "Usage: FluxMarkdown --export-pdf [--] <input.md> [output.pdf]")
+                return .invalid(message: "Usage: FluxMarkdown --export-pdf [--] <input.md> [output.pdf]", mode: "--export-pdf")
             }
             // Reject conflicting CLI mode flags unless explicitly escaped with `--`.
             if !hadTerminator && positional.contains(where: { knownModes.contains($0) }) {
-                return .invalid(message: "Conflicting CLI flags; use `--` before filenames starting with `--`.")
+                return .invalid(message: "Conflicting CLI flags; use `--` before filenames starting with `--`.", mode: "--export-pdf")
             }
             guard !positional[0].isEmpty else {
-                return .invalid(message: "Input path must not be empty")
+                return .invalid(message: "Input path must not be empty", mode: "--export-pdf")
             }
             let outPath = positional.count == 2 ? positional[1] : nil
             if let outPath, outPath.isEmpty {
-                return .invalid(message: "Output path must not be empty")
+                return .invalid(message: "Output path must not be empty", mode: "--export-pdf")
             }
             return .exportPDF(inputPath: positional[0], outputPath: outPath)
         default:
             return .gui
         }
+    }
+}
+
+/// Shared classifier for `codesign --verify` exit status across both repair and diagnostics (H18).
+enum QuickLookSignatureStatus: String, Equatable {
+    case valid = "valid"
+    case timeout = "timeout"
+    case launchFailed = "launch-failed"
+    case invalid = "invalid"
+
+    static func classify(status: Int32) -> Self {
+        switch status {
+        case 0: return .valid
+        case -15: return .timeout
+        case -1: return .launchFailed
+        default: return .invalid
+        }
+    }
+
+    var isInconclusive: Bool {
+        self == .timeout || self == .launchFailed
     }
 }
 
@@ -143,7 +164,8 @@ struct QuickLookRepairResult {
     var isSignatureInconclusive: Bool {
         errors.contains { entry in
             let parsed = Self.parsedError(entry)
-            return parsed.step == "signature" && (parsed.code == -1 || parsed.code == -15)
+            guard parsed.step == "signature", let code = parsed.code else { return false }
+            return QuickLookSignatureStatus.classify(status: Int32(code)).isInconclusive
         }
     }
 
@@ -151,11 +173,9 @@ struct QuickLookRepairResult {
         errors.contains { entry in
             if entry == "invalid-app-or-editor-state" { return true }
             let parsed = Self.parsedError(entry)
-            // Only a completed non-zero codesign verification proves an invalid bundle signature;
-            // command launch failure (-1) and verification timeout (-15) are inconclusive and retryable.
             if parsed.step == "signature" {
                 guard let code = parsed.code else { return true }
-                return code != -1 && code != -15
+                return QuickLookSignatureStatus.classify(status: Int32(code)) == .invalid
             }
             return false
         }
@@ -166,9 +186,12 @@ struct QuickLookRepairResult {
         let parsed = Self.parsedError(first)
         switch parsed.step {
         case "signature":
-            if parsed.code == -1 { return "signature-launch" }
-            if parsed.code == -15 { return "signature-timeout" }
-            return "signature-invalid"
+            guard let code = parsed.code else { return "signature-invalid" }
+            switch QuickLookSignatureStatus.classify(status: Int32(code)) {
+            case .launchFailed: return "signature-launch"
+            case .timeout: return "signature-timeout"
+            case .invalid, .valid: return "signature-invalid"
+            }
         case "extension-add":
             return "pluginkit-add"
         case "extension-enable":
@@ -478,7 +501,10 @@ enum QuickLookRegistration {
         let registration = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
         var fields = registrationSummary(registration.output, expectedExtension: ext)
         if registration.status != 0 { fields["registrationQuery"] = "failed" }
-        fields["signature"] = runner("/usr/bin/codesign", ["--verify", "--deep", "--strict", appURL.path]).status == 0 ? "valid" : "invalid"
+        let sigStatus = QuickLookSignatureStatus.classify(
+            status: runner("/usr/bin/codesign", ["--verify", "--deep", "--strict", appURL.path]).status
+        )
+        fields["signature"] = sigStatus.rawValue
         fields["extensionVersion"] = Bundle(url: ext)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
         fields["firstInSavedOrder"] = String(currentOrder().first == identifier)
         fields["defaultMarkdownEditor"] = currentEditor("net.daringfireball.markdown") ?? "unknown"

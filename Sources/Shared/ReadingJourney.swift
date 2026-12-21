@@ -61,6 +61,8 @@ final class ReadingJourneyStore:ObservableObject {
     private var navigationToken: UInt64 = 0
     /// Test hook invoked under the serialized save path just before writing to defaults (S2-24).
     var beforePersistForTesting: (() -> Void)?
+    /// Test hook intercepting modal error presentation on failed history navigation (H21).
+    var presentFailureForTesting: ((ErrorIncident, String?) -> Void)?
     init(defaults:UserDefaults = .standard) {
         self.defaults=defaults
         if let data=defaults.data(forKey:key), data.count<=1024*1024,
@@ -178,7 +180,11 @@ final class ReadingJourneyStore:ObservableObject {
                     // Recheck navigation token after async classification before presenting a modal (H21).
                     guard self.navigationToken == token else { return }
                     let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: entry.url) { controller.openDocument(nil) }
-                    ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                    if let testPresenter = self.presentFailureForTesting {
+                        testPresenter(incident, recovery.title)
+                    } else {
+                        ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                    }
                 }
             case .success(let resolvedURL):
                 let resolvedKey = Self.path(resolvedURL)
@@ -196,7 +202,11 @@ final class ReadingJourneyStore:ObservableObject {
                                 // Recheck navigation token after async classification before presenting a modal (H21).
                                 guard self.navigationToken == token else { return }
                                 let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: resolvedURL) { controller.openDocument(nil) }
-                                ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                                if let testPresenter = self.presentFailureForTesting {
+                                    testPresenter(incident, recovery.title)
+                                } else {
+                                    ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                                }
                             }
                         } else {
                             guard self.navigationToken == token else {

@@ -117,8 +117,8 @@ final class CLIExporter: NSObject {
 
     private let stateLock = NSLock()
     private var finished = false
-    private var committingOutput = false
     private var deadlineTimer: DispatchSourceTimer?
+    private var activePrintArbiter: PDFPublicationArbiter?
     private var cancelActivePrint: (() -> Void)?
     /// Test hook invoked inside async `run()` before input/output path resolution so timeout can be tested deterministically.
     var beforePathResolutionHook: (() -> Void)?
@@ -145,14 +145,6 @@ final class CLIExporter: NSObject {
         return finished
     }
 
-    private func tryBeginDestinationCommit() -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        guard !finished, !committingOutput else { return false }
-        committingOutput = true
-        return true
-    }
-
     private func finishOnce(
         exitCode: Int32,
         message: String? = nil,
@@ -169,20 +161,25 @@ final class CLIExporter: NSObject {
             stateLock.unlock()
             return
         }
-        // If destination commit already owns the operation, timeout must yield so the actual commit outcome is reported.
-        if fromTimeout && committingOutput {
-            stateLock.unlock()
-            return
+        // Arbitrate timeout vs destination commit through the ONE shared PDFPublicationArbiter (H14):
+        // if commit has already claimed ownership, timeout MUST yield so staging cleanup & real result finish.
+        if fromTimeout, let arbiter = activePrintArbiter {
+            guard arbiter.tryCancelBeforeCommit() else {
+                stateLock.unlock()
+                return
+            }
         }
         finished = true
         let timer = deadlineTimer
         deadlineTimer = nil
         let cancelPrint = cancelActivePrint
         cancelActivePrint = nil
+        activePrintArbiter = nil
         stateLock.unlock()
 
         timer?.cancel()
         if exitCode != 0 {
+            // Finishes synchronous staging cleanup BEFORE invoking exitHandler (H14).
             cancelPrint?()
         }
         if let message {
@@ -549,15 +546,30 @@ final class CLIExporter: NSObject {
 
         let protectedURLs = [rawInputURL] + (resolvedInputURL.map { [$0] } ?? [])
         let capturedOutputURL = outputURL
-        let cancelPrint = WebRendererHost.exportPDF(
+        let sharedArbiter = PDFPublicationArbiter()
+        _ = WebRendererHost.exportPDF(
             from: webView,
             in: offscreenWindow,
             to: capturedOutputURL,
             paperSize: a4PaperSize,
             protectedInputURLs: protectedURLs,
             protectedInputIdentity: inputIdentity,
-            beginCommit: { [weak self] in
-                self?.tryBeginDestinationCommit() ?? false
+            arbiter: sharedArbiter,
+            onRunnerCreated: { [weak self] cancelPrint in
+                guard let self else {
+                    cancelPrint()
+                    return
+                }
+                self.stateLock.lock()
+                let alreadyFinished = self.finished
+                if !alreadyFinished {
+                    self.activePrintArbiter = sharedArbiter
+                    self.cancelActivePrint = cancelPrint
+                }
+                self.stateLock.unlock()
+                if alreadyFinished {
+                    cancelPrint()
+                }
             }
         ) { [weak self] success in
             guard let self else { return }
@@ -576,15 +588,24 @@ final class CLIExporter: NSObject {
                 )
             }
         }
+    }
+
+    /// Exposed internally for testing unified timeout/commit arbitration with a custom staging cleanup hook (H14).
+    func attachPrintArbiterForTesting(_ arbiter: PDFPublicationArbiter, cancelCleanup: @escaping () -> Void) {
         stateLock.lock()
-        let alreadyFinished = finished
-        if !alreadyFinished {
-            cancelActivePrint = cancelPrint
-        }
+        activePrintArbiter = arbiter
+        cancelActivePrint = cancelCleanup
         stateLock.unlock()
-        if alreadyFinished {
-            cancelPrint()
-        }
+    }
+
+    func triggerTimeoutForTesting() {
+        finishOnce(
+            exitCode: 1,
+            message: "Error: PDF export timed out\n",
+            reportKind: .exportPDF,
+            stage: .timeout,
+            fromTimeout: true
+        )
     }
 }
 
@@ -712,5 +733,15 @@ enum CLIErrorGuidance {
         renderingBlocker: FailureKind? = nil
     ) {
         fputs(summary(kind: kind, stage: stage, error: error, reason: reason, renderingBlocker: renderingBlocker) + "\n", stderr)
+    }
+
+    /// Formats stderr output for an invalid CLI invocation, attaching the safe validation summary
+    /// and prefilled feedback URL whenever a recognized export mode (`--export-pdf`) failed parsing (H22).
+    static func formatInvalidInvocation(message: String, mode: String?) -> String {
+        var lines = ["Error: \(message)"]
+        if mode == "--export-pdf" {
+            lines.append(summary(kind: .exportPDF, stage: .validateArguments, reason: .invalidInput))
+        }
+        return lines.joined(separator: "\n") + "\n"
     }
 }

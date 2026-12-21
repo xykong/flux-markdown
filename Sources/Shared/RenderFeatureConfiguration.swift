@@ -38,7 +38,7 @@ enum RenderExecutionPolicy {
             && presentationUnchanged
     }
 
-    /// True ONLY when the latest requested native render has cleanly committed and no render/scan/reload read is pending.
+    /// True ONLY when the latest requested native render has cleanly committed and no render/scan/reload/deferred read is pending (H11).
     static func canExportCommittedRender(
         isWebViewLoaded: Bool,
         renderingPositionContent: Bool,
@@ -46,23 +46,79 @@ enum RenderExecutionPolicy {
         requestedNativeGeneration: Int,
         lastCommittedNativeGeneration: Int,
         isFileReadInFlight: Bool = false,
-        hasPendingReloadWhileReading: Bool = false
+        hasPendingReloadWhileReading: Bool = false,
+        hasDeferredRenderAfterPDFExport: Bool = false
     ) -> Bool {
         isWebViewLoaded
             && !renderingPositionContent
             && !hasPendingRenderRequest
             && !isFileReadInFlight
             && !hasPendingReloadWhileReading
+            && !hasDeferredRenderAfterPDFExport
             && requestedNativeGeneration > 0
             && lastCommittedNativeGeneration == requestedNativeGeneration
     }
 
     /// Notices retired upon a clean render commit. `.reload` notices are retired ONLY when the
-    /// committed render came from an actual successful disk read (never on view-mode or feature toggles).
-    static func retiredNoticeKindsOnRenderCommit(isDiskReload: Bool) -> Set<FailureKind> {
-        isDiskReload
+    /// committed render came from a successful disk read whose read generation supersedes the latest read (H12).
+    static func retiredNoticeKindsOnRenderCommit(
+        isDiskReload: Bool,
+        readGeneration: Int = 0,
+        latestReadGeneration: Int = 0
+    ) -> Set<FailureKind> {
+        let supersedesLatestRead = isDiskReload && (readGeneration >= latestReadGeneration)
+        return supersedesLatestRead
             ? [.renderer, .source, .reload, .images]
             : [.renderer, .source, .images]
+    }
+}
+
+/// Tracks pre-fstat access failures (`open` failing before `fstat` captures a descriptor revision)
+/// so 2-second polling does not repeatedly replace or re-show a dismissed notice for the same
+/// unreadable state, while still allowing automatic recovery when permissions are restored (H16).
+struct HostAccessFailureTracker: Equatable {
+    struct Fingerprint: Equatable {
+        let path: String
+        let errorDomain: String
+        let errorCode: Int
+        let statRevision: BoundedFileReader.FileRevisionSnapshot?
+    }
+
+    private(set) var activeFailure: Fingerprint?
+    private(set) var noticeDismissed = false
+
+    mutating func reset() {
+        activeFailure = nil
+        noticeDismissed = false
+    }
+
+    mutating func markDismissed(for fingerprint: Fingerprint) {
+        if activeFailure == fingerprint {
+            noticeDismissed = true
+        }
+    }
+
+    /// Returns true if a notice should be presented/replaced; returns false if this exact
+    /// pre-fstat access failure was already presented (or dismissed by the user).
+    mutating func shouldPresentNotice(
+        path: String,
+        error: Error,
+        statRevision: BoundedFileReader.FileRevisionSnapshot?,
+        force: Bool
+    ) -> (shouldPresent: Bool, fingerprint: Fingerprint) {
+        let nsError = error as NSError
+        let fp = Fingerprint(
+            path: path,
+            errorDomain: nsError.domain,
+            errorCode: nsError.code,
+            statRevision: statRevision
+        )
+        if !force && activeFailure == fp {
+            return (false, fp)
+        }
+        activeFailure = fp
+        noticeDismissed = false
+        return (true, fp)
     }
 }
 
@@ -172,7 +228,8 @@ final class HostFileMonitor {
                     if fd >= 0 { closeFD(fd) }
                     return
                 }
-                self.lastKnownRevision = initialRev
+                // Keep observed disk revision separate from displayed `lastKnownRevision` on monitor startup
+                // so a file modified between wrapper read and initial stat is never marked already displayed (H13).
                 self.lastObservedDiskRevision = initialRev
                 onInitialRevision(initialRev)
 

@@ -58,9 +58,9 @@ final class Round3HostAppTests: XCTestCase {
         ))
     }
 
-    // MARK: - H04: Second material handoff preserves newer review-panel notes & refreshes material cleanly
+    // MARK: - H04 / H26: Second material handoff preserves newer review-panel notes & refreshes material cleanly
 
-    func testSecondMaterialHandoffPreservesNewerReviewNotesAndUpdatesMaterial() {
+    func testSecondMaterialHandoffPreservesNewerReviewNotesAndUpdatesMaterial() throws {
         let incident = ErrorIncident(kind: .renderer, source: .app)
         let initial = IncidentDraft(incident)
         initial.restoreNotes("parent text")
@@ -68,9 +68,9 @@ final class Round3HostAppTests: XCTestCase {
         initial.materialRevision = 1
 
         ErrorFeedback.showDraft(initial, bringForward: false)
-
-        // Simulate user editing notes in the open review panel (bumps textEditRevision).
-        let openPanel = IncidentReportWindow(draft: initial)
+        // Drive the actual registered panel without activation and close it in cleanup (H26).
+        let openPanel = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: incident.id))
+        defer { openPanel.window?.close() }
         openPanel.notesTextForTesting = "newer user edited notes"
         XCTAssertEqual(initial.textEditRevision, 1)
 
@@ -82,17 +82,16 @@ final class Round3HostAppTests: XCTestCase {
         secondHandoff.explicitMaterialSelection = true
         secondHandoff.materialContext = FeedbackMaterialContext(document: "# Second", sample: "# Second", originalURL: nil, provenance: "test", displayName: "second.md")
 
-        // Real ErrorFeedback.report(review: true) route!
-        ErrorFeedback.report(secondHandoff, review: true, collectSupplement: false)
+        // Real ErrorFeedback.report(review: true, bringForward: false) route!
+        ErrorFeedback.report(secondHandoff, review: true, collectSupplement: false, bringForward: false)
 
         XCTAssertEqual(initial.notes, "newer user edited notes", "Newer review notes must survive a second material handoff")
         XCTAssertEqual(initial.materialContext?.document, "# Second", "Material content must update to the newly chosen selection")
         XCTAssertEqual(initial.documentName, "second.md")
         XCTAssertNil(initial.attachmentURL, "Old ZIP URL must be invalidated on material change")
-        openPanel.window?.close()
     }
 
-    // MARK: - H06: Replacing document during ZIP preparation does not leave IncidentReportWindow stuck busy
+    // MARK: - H06 / H26: Replacing document during ZIP preparation does not leave IncidentReportWindow stuck busy
 
     func testIncidentReportWindowReplacementDuringPreparationDoesNotStallBusy() throws {
         let dir = try makeTempDir("replace-prep")
@@ -105,15 +104,23 @@ final class Round3HostAppTests: XCTestCase {
         let draft = IncidentDraft(incident)
         draft.materialContext = .captured(document: try String(contentsOf: docA), url: docA, first: nil, last: nil)
         let windowController = IncidentReportWindow(draft: draft)
+        defer { windowController.window?.close() }
         // Immediately replace A with B while A's background ZIP preparation is in flight!
         windowController.applyChosenDocument(docB)
 
+        // Bounded deadline polling stops rescheduling on success, failure, or timeout (H26).
         let settled = expectation(description: "B finishes preparing without stalling")
+        let deadline = Date().addingTimeInterval(4.5)
+        var done = false
         func poll() {
+            guard !done else { return }
             if !windowController.isPreparingForTesting && windowController.isRevealEnabledForTesting {
+                done = true
                 settled.fulfill()
-            } else {
+            } else if Date() < deadline {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: poll)
+            } else {
+                done = true
             }
         }
         poll()
@@ -122,7 +129,6 @@ final class Round3HostAppTests: XCTestCase {
         XCTAssertFalse(windowController.isPreparingForTesting)
         XCTAssertEqual(draft.documentName, "b.md")
         XCTAssertNotNil(draft.attachmentURL)
-        windowController.window?.close()
     }
 
     // MARK: - H07 & H27: FeedbackMaterialWindow clears active doc on failed replace (with explicit restore) and clears stale ZIP status

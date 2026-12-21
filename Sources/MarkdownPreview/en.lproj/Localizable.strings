@@ -279,3 +279,7 @@
 "Deletion pending confirmation. Retry Delete shortly to confirm removal." = "Deletion pending confirmation. Retry Delete shortly to confirm removal.";
 "Upload status unconfirmed. Continue to verify receipt or Delete to cancel." = "Upload status unconfirmed. Continue to verify receipt or Delete to cancel.";
 "Legacy restored report: review diagnostic text before continuing." = "Legacy restored report: review diagnostic text before continuing.";
+"Choose Image Folder…" = "Choose Image Folder…";
+"Could not start the system code-signature check. Try repairing Quick Look again." = "Could not start the system code-signature check. Try repairing Quick Look again.";
+"collapsed" = "collapsed";
+"expanded" = "expanded";

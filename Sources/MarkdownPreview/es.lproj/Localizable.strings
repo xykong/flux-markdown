@@ -279,3 +279,7 @@
 "Deletion pending confirmation. Retry Delete shortly to confirm removal." = "Eliminación pendiente de confirmación. Vuelve a intentar Eliminar en breve para confirmar.";
 "Upload status unconfirmed. Continue to verify receipt or Delete to cancel." = "Estado de carga sin confirmar. Continúa para verificar el recibo o elimina para cancelar.";
 "Legacy restored report: review diagnostic text before continuing." = "Informe restaurado de versión anterior: revisa el texto de diagnóstico antes de continuar.";
+"Choose Image Folder…" = "Elegir carpeta de imágenes…";
+"Could not start the system code-signature check. Try repairing Quick Look again." = "No se pudo iniciar la comprobación de firma de código del sistema. Intenta reparar Vista rápida de nuevo.";
+"collapsed" = "contraído";
+"expanded" = "expandido";

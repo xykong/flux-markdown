@@ -2,8 +2,8 @@ import AppKit
 
 // Strictly route mutually exclusive CLI modes before any side effects occur.
 switch CLIArgumentRouter.parse(CommandLine.arguments) {
-case .invalid(let message):
-    fputs("Error: \(message)\n", stderr)
+case .invalid(let message, let mode):
+    fputs(CLIErrorGuidance.formatInvalidInvocation(message: message, mode: mode), stderr)
     exit(2)
 
 case .defaultMDState:

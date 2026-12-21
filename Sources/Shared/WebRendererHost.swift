@@ -177,7 +177,9 @@ enum WebRendererHost {
                           paperSize: NSSize = NSSize(width: 595.0, height: 842.0),
                           protectedInputURLs: [URL] = [],
                           protectedInputIdentity: FileIdentity? = nil,
+                          arbiter: PDFPublicationArbiter = PDFPublicationArbiter(),
                           beginCommit: (() -> Bool)? = nil,
+                          onRunnerCreated: ((@escaping () -> Void) -> Void)? = nil,
                           completion: @escaping (Bool) -> Void) -> () -> Void {
         dispatchPrecondition(condition: .onQueue(.main))
         if isProtectedOutputCollision(
@@ -242,11 +244,20 @@ enum WebRendererHost {
             destinationURL: destinationURL,
             protectedInputURLs: protectedInputURLs,
             protectedInputIdentity: protectedInputIdentity,
+            arbiter: arbiter,
             beginCommit: beginCommit,
             completion: completion
         )
+        let cancel: () -> Void = { runner.cancelAndCleanup() }
+        // Register cancellation BEFORE starting the print operation so an immediate timeout
+        // cannot miss cleanup ownership (H14).
+        onRunnerCreated?(cancel)
+        guard !arbiter.isCancelled else {
+            cancel()
+            return cancel
+        }
         runner.start(printOperation, for: window)
-        return { runner.cancelAndCleanup() }
+        return cancel
     }
 }
 
@@ -307,7 +318,7 @@ final class PDFPublicationArbiter {
 
 private final class PDFPrintOperationRunner: NSObject {
     private static var activeRunners: Set<PDFPrintOperationRunner> = []
-    private let arbiter = PDFPublicationArbiter()
+    private let arbiter: PDFPublicationArbiter
     private let stagingURL: URL
     private let destinationURL: URL
     private let protectedInputURLs: [URL]
@@ -320,6 +331,7 @@ private final class PDFPrintOperationRunner: NSObject {
         destinationURL: URL,
         protectedInputURLs: [URL],
         protectedInputIdentity: FileIdentity?,
+        arbiter: PDFPublicationArbiter,
         beginCommit: (() -> Bool)?,
         completion: @escaping (Bool) -> Void
     ) {
@@ -327,6 +339,7 @@ private final class PDFPrintOperationRunner: NSObject {
         self.destinationURL = destinationURL
         self.protectedInputURLs = protectedInputURLs
         self.protectedInputIdentity = protectedInputIdentity
+        self.arbiter = arbiter
         self.beginCommit = beginCommit
         self.completion = completion
     }
@@ -343,8 +356,9 @@ private final class PDFPrintOperationRunner: NSObject {
     }
 
     func cancelAndCleanup() {
-        // Only remove staging if commit has not already started claiming the destination.
-        if arbiter.tryCancelBeforeCommit() {
+        // Synchronously remove staging whenever this runner is cancelled (whether via this call or
+        // via the shared arbiter's atomic timeout transition) before any exit handler runs (H14).
+        if arbiter.tryCancelBeforeCommit() || arbiter.isCancelled {
             try? FileManager.default.removeItem(at: stagingURL)
         }
     }

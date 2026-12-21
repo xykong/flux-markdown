@@ -446,3 +446,7 @@
 "Deletion pending confirmation. Retry Delete shortly to confirm removal." = "删除待确认。请稍后重试删除以确认已移除。";
 "Upload status unconfirmed. Continue to verify receipt or Delete to cancel." = "上传状态未确认。可继续以核验回执，或点击删除以取消。";
 "Legacy restored report: review diagnostic text before continuing." = "旧版恢复的报告：请在继续前检查诊断文本。";
+"Choose Image Folder…" = "选择图片文件夹…";
+"Could not start the system code-signature check. Try repairing Quick Look again." = "无法启动系统代码签名检查。请重试修复快速查看。";
+"collapsed" = "已折叠";
+"expanded" = "已展开";

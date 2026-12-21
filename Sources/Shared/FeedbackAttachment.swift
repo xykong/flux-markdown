@@ -1167,7 +1167,8 @@ actor FeedbackAttachmentCoordinator {
 
     private var activeQueues: [UUID: [CheckedContinuation<Void, Never>]] = [:]
     private var busyIncidents: Set<UUID> = []
-    private var revocationGenerations: [UUID: UInt64] = [:]
+    private static let revocationGenLock = NSLock()
+    private static var revocationGenerationsMap: [UUID: UInt64] = [:]
     /// Test hook invoked right after reading a `.staged` job and before acquiring the removal lock (S2-01).
     var beforeStagedRemoveHook: (() async -> Void)?
 
@@ -1175,12 +1176,24 @@ actor FeedbackAttachmentCoordinator {
         beforeStagedRemoveHook = hook
     }
 
+    static func currentRevocationGeneration(for incident: UUID) -> UInt64 {
+        revocationGenLock.lock()
+        defer { revocationGenLock.unlock() }
+        return revocationGenerationsMap[incident] ?? 0
+    }
+
+    private static func incrementRevocationGeneration(for incident: UUID) {
+        revocationGenLock.lock()
+        revocationGenerationsMap[incident, default: 0] &+= 1
+        revocationGenLock.unlock()
+    }
+
     func revocationGeneration(for incident: UUID) -> UInt64 {
-        revocationGenerations[incident] ?? 0
+        Self.currentRevocationGeneration(for: incident)
     }
 
     private func advanceRevocationGeneration(for incident: UUID) {
-        revocationGenerations[incident, default: 0] &+= 1
+        Self.incrementRevocationGeneration(for: incident)
     }
 
     private func acquire(_ incident: UUID) async {
@@ -1286,6 +1299,9 @@ actor FeedbackAttachmentCoordinator {
         client: FeedbackAttachmentClient,
         now: () -> Date = Date.init
     ) async throws -> FeedbackAttachmentRevokeOutcome {
+        // Advance revocation generation immediately when Delete begins so any concurrent
+        // background resource verification in an open review window aborts before staging (H03).
+        advanceRevocationGeneration(for: incident)
         await acquire(incident)
         defer { release(incident) }
 

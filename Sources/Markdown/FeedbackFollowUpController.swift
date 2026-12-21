@@ -361,10 +361,16 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
 
     func deleteAttachmentJob(_ job: FeedbackAttachmentJob) {
         let client = attachmentClientProvider()
+        let expectedKey = job.key
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let outcome = try await FeedbackAttachmentCoordinator.shared.revoke(incident: job.incident.id, client: client)
+                // Pass the exact displayed job key so a stale My Feedback row never deletes a replacement job (H05).
+                let outcome = try await FeedbackAttachmentCoordinator.shared.revoke(
+                    incident: job.incident.id,
+                    expectedKey: expectedKey,
+                    client: client
+                )
                 self.reloadAttachmentJobs()
                 switch outcome {
                 case .localDiscarded, .notFound:
@@ -380,6 +386,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
     }
 
+    private static let copyLinkFailedMessageKey = "Could not copy the link. Select it below to copy manually."
+
     func copyReplyLink(_ url: URL, forItemID itemID: String? = nil, writer: (String) -> Bool = { text in
         NSPasteboard.general.clearContents()
         return NSPasteboard.general.setString(text, forType: .string)
@@ -387,15 +395,21 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         let key = itemID ?? url.absoluteString
         if writer(url.absoluteString) {
             failedCopyLinks.removeValue(forKey: key)
+            if failedCopyLinks.isEmpty && status == ErrorFeedback.text(Self.copyLinkFailedMessageKey) {
+                status = ""
+            }
             return true
         }
         failedCopyLinks[key] = url
-        status = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.")
+        status = ErrorFeedback.text(Self.copyLinkFailedMessageKey)
         return false
     }
 
     func dismissFailedCopyLink(forItemID key: String) {
         failedCopyLinks.removeValue(forKey: key)
+        if failedCopyLinks.isEmpty && status == ErrorFeedback.text(Self.copyLinkFailedMessageKey) {
+            status = ""
+        }
     }
 
     func refresh(force: Bool = false) {

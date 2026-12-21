@@ -7,6 +7,8 @@ final class IncidentDraft {
     var notes = ""
     var customDiagnostics: String? = nil
     var textEditRevision: UInt64 = 0
+    var diagnosticsEditRevision: UInt64 = 0
+    var explicitDiagnosticsChoice = false
     var requiresDiagnosticsReview = false
     var materialRevision: UInt64 = 0
     var explicitMaterialSelection = false
@@ -20,6 +22,7 @@ final class IncidentDraft {
     var attachmentResources: [URL] = []
     var attachmentFingerprint: String?
     var attachmentZipSHA256: String?
+    var lastPreparedResourceDigests: [String: String] = [:]
     var preparedAttachmentJobKey: String?
     var restoredUpload = false
     var documentName: String { materialContext?.displayName ?? materialContext?.originalURL?.lastPathComponent ?? "document.md" }
@@ -59,7 +62,16 @@ final class IncidentDraft {
         attachmentURL = url
         attachmentZipSHA256 = FeedbackAttachmentClient.digest(zipBytes)
         attachmentFingerprint = Self.packageFingerprint(package)
+        lastPreparedResourceDigests = Self.resourceDigests(package)
         return url
+    }
+    static func resourceDigests(_ package: FeedbackReproduction.Package) -> [String: String] {
+        let metadataEntries: Set<String> = ["document.md", "sample.md", "diagnostics.txt", "manifest.json"]
+        var digests: [String: String] = [:]
+        for entry in package.entries where !metadataEntries.contains(entry.name.lowercased()) {
+            digests[entry.name] = FeedbackAttachmentClient.digest(entry.data)
+        }
+        return digests
     }
     static func packageFingerprint(_ package: FeedbackReproduction.Package) -> String {
         FeedbackAttachmentClient.digest(package.entries.reduce(into: Data()) { data, entry in
@@ -95,16 +107,33 @@ enum ErrorFeedback {
         if let existing = drafts[incoming.incident.id] {
             if existing !== incoming {
                 if incoming.explicitMaterialSelection || incoming.materialRevision > existing.materialRevision {
-                    // Explicit new material revision replaces attachment fields and invalidates prior consent & packages,
-                    // while preserving newer notes/diagnostics edits made in an already-open review panel.
+                    // Explicit new material revision replaces attachment fields and invalidates prior consent & packages.
+                    // Track note edits separately from diagnostics inclusion/redaction so explicit diagnostics opt-out
+                    // from the materials window is never lost just because review-panel notes are newer (H02).
                     existing.materialContext = incoming.materialContext
                     existing.attachmentResources = incoming.attachmentResources
                     existing.includeDocument = incoming.includeDocument
                     if incoming.textEditRevision >= existing.textEditRevision {
-                        existing.includeDiagnostics = incoming.includeDiagnostics
                         existing.notes = incoming.notes
-                        existing.customDiagnostics = incoming.customDiagnostics
                         existing.textEditRevision = incoming.textEditRevision
+                    }
+                    let diagnosticsShouldApply: Bool
+                    if incoming.explicitDiagnosticsChoice && !incoming.includeDiagnostics {
+                        // Explicit exclusion in the new handoff always wins over older enabled state.
+                        diagnosticsShouldApply = true
+                    } else if incoming.diagnosticsEditRevision > existing.diagnosticsEditRevision {
+                        diagnosticsShouldApply = true
+                    } else if incoming.diagnosticsEditRevision == existing.diagnosticsEditRevision &&
+                                (incoming.explicitDiagnosticsChoice || !existing.explicitDiagnosticsChoice) {
+                        diagnosticsShouldApply = true
+                    } else {
+                        diagnosticsShouldApply = false
+                    }
+                    if diagnosticsShouldApply {
+                        existing.includeDiagnostics = incoming.includeDiagnostics
+                        existing.customDiagnostics = incoming.customDiagnostics
+                        existing.diagnosticsEditRevision = max(existing.diagnosticsEditRevision, incoming.diagnosticsEditRevision)
+                        existing.explicitDiagnosticsChoice = existing.explicitDiagnosticsChoice || incoming.explicitDiagnosticsChoice
                     }
                     existing.materialRevision = max(existing.materialRevision &+ 1, incoming.materialRevision)
                     existing.explicitMaterialSelection = true
@@ -114,6 +143,7 @@ enum ErrorFeedback {
                     existing.attachmentURL = nil
                     existing.attachmentFingerprint = nil
                     existing.attachmentZipSHA256 = nil
+                    existing.lastPreparedResourceDigests = [:]
                     existing.preparedAttachmentJobKey = nil
                     existing.uploadedAttachment = nil
                     existing.uploadedAttachmentReference = nil
@@ -189,14 +219,15 @@ enum ErrorFeedback {
         return incident
     }
 
-    static func report(_ requestDraft: IncidentDraft, review: Bool = false, failure: ((IncidentDraft) -> Void)? = nil, openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }, collectSupplement: Bool = true) {
+    static func report(_ requestDraft: IncidentDraft, review: Bool = false, failure: ((IncidentDraft) -> Void)? = nil, openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }, collectSupplement: Bool = true, bringForward: Bool = true, forceInvalidateConsent: Bool = false) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async {
-                report(requestDraft, review: review, failure: failure, openURL: openURL, collectSupplement: collectSupplement)
+                report(requestDraft, review: review, failure: failure, openURL: openURL, collectSupplement: collectSupplement, bringForward: bringForward, forceInvalidateConsent: forceInvalidateConsent)
             }
             return
         }
-        let (draft, materialChanged) = remember(requestDraft)
+        let (draft, rememberedChanged) = remember(requestDraft)
+        let materialChanged = forceInvalidateConsent || rememberedChanged
         guard pending.count < 100 else { failure?(draft); return }
         guard pending.insert(draft.incident.id).inserted else { return }
         if collectSupplement, draft.includeDiagnostics, draft.incident.quickLookCheck == nil,
@@ -207,7 +238,7 @@ enum ErrorFeedback {
                 guard !finished else { return }; finished = true
                 if incident.id == draft.incident.id && incident.isValid { draft.incident = incident }
                 pending.remove(draft.incident.id)
-                report(draft, review: review, failure: failure, openURL: openURL, collectSupplement: false)
+                report(draft, review: review, failure: failure, openURL: openURL, collectSupplement: false, bringForward: bringForward, forceInvalidateConsent: materialChanged)
             }
             provider(draft.incident) { incident in DispatchQueue.main.async { finish(incident) } }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
@@ -242,7 +273,7 @@ enum ErrorFeedback {
         } else {
             if review {
                 pending.remove(draft.incident.id)
-                showDraft(draft, forceInvalidateConsent: materialChanged)
+                showDraft(draft, bringForward: bringForward, forceInvalidateConsent: materialChanged)
                 return
             }
             let attachedPublic = draft.includeDocument && draft.shareAttachment ? draft.uploadedAttachment : nil
