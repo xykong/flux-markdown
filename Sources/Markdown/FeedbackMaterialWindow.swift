@@ -2,28 +2,88 @@ import AppKit
 
 /// Optional content-sharing UI. Nothing is uploaded by package preparation.
 final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate {
+    struct MaterialSlot: Equatable {
+        var text: String
+        var originalURL: URL?
+        var provenance: String
+        var displayName: String?
+        var resources: [URL]
+    }
+
+    private final class AtomicCancelFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        var isCancelled: Bool {
+            lock.lock(); defer { lock.unlock() }; return cancelled
+        }
+        func cancel() {
+            lock.lock(); cancelled = true; lock.unlock()
+        }
+    }
+
     private static var retained: [UUID: FeedbackMaterialWindow] = [:]
-    private let draft: IncidentDraft
+    let draft: IncidentDraft
+    var reportHandler: (IncidentDraft) -> Void = { ErrorFeedback.report($0, review: true) }
+    var compressorURL = URL(fileURLWithPath: "/usr/bin/ditto")
+
     private let source = NSTextView()
     private let mode = NSPopUpButton()
     private let include = NSButton(checkboxWithTitle: ErrorFeedback.text("Include diagnostics"), target: nil, action: nil)
+    private let saveButton = NSButton(title: ErrorFeedback.text("Save Reproduction ZIP…"), target: nil, action: nil)
     private let status = NSTextField(wrappingLabelWithString: "")
     private let files = NSTextField(wrappingLabelWithString: "")
-    private var originalURL: URL?
-    private var resources: [URL] = []
     private var packageURL: URL?
-    private var provenance = "user-edited-sample"
-    private var editedFragment: String?
-    private var editedDocument: String?
-    private var previousMode = 0
-    static func show(_ draft: IncidentDraft) {
-        if let existing = retained[draft.incident.id] { existing.showWindow(nil); existing.window?.makeKeyAndOrderFront(nil); return }
-        if retained.count >= 20, let victim = retained.first(where: { $0.value.window?.isVisible != true })?.key { retained.removeValue(forKey: victim) }
-        let controller = FeedbackMaterialWindow(draft); retained[draft.incident.id] = controller
-        controller.showWindow(nil); NSApp.activate(ignoringOtherApps: true); controller.window?.makeKeyAndOrderFront(nil)
+    private var sampleSlot: MaterialSlot
+    private var documentSlot: MaterialSlot?
+    private var activeModeIndex = 0
+    private var zipCancelFlag: AtomicCancelFlag?
+
+    private var activeSlot: MaterialSlot {
+        if activeModeIndex == 1, let doc = documentSlot { return doc }
+        return sampleSlot
     }
+
+    static func show(_ draft: IncidentDraft) {
+        if let existing = retained[draft.incident.id] {
+            existing.sync(from: draft)
+            existing.showWindow(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            existing.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        if retained.count >= 20, let victim = retained.first(where: { $0.value.window?.isVisible != true })?.key {
+            retained.removeValue(forKey: victim)
+        }
+        let controller = FeedbackMaterialWindow(draft)
+        retained[draft.incident.id] = controller
+        controller.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        controller.window?.makeKeyAndOrderFront(nil)
+    }
+
     init(_ draft: IncidentDraft) {
         self.draft = draft
+        self.sampleSlot = MaterialSlot(
+            text: draft.materialContext?.sample ?? "",
+            originalURL: nil,
+            provenance: "user-edited-sample",
+            displayName: "sample.md",
+            resources: []
+        )
+        if let doc = draft.materialContext?.document {
+            self.documentSlot = MaterialSlot(
+                text: doc,
+                originalURL: draft.materialContext?.originalURL,
+                provenance: draft.materialContext?.provenance ?? "captured-render-input",
+                displayName: draft.materialContext?.displayName ?? draft.materialContext?.originalURL?.lastPathComponent ?? "document.md",
+                resources: draft.attachmentResources
+            )
+            self.activeModeIndex = (draft.materialContext?.mode == "sample") ? 0 : 1
+        } else {
+            self.documentSlot = nil
+            self.activeModeIndex = 0
+        }
+
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 780), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         super.init(window: window); window.delegate = self; window.minSize = NSSize(width: 780, height: 780); window.title = ErrorFeedback.text("Attach Reproduction Materials…"); window.isReleasedWhenClosed = false
         let stack = NSStackView(); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 10; stack.translatesAutoresizingMaskIntoConstraints = false
@@ -31,87 +91,251 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate {
         stack.addArrangedSubview(disclosure)
         disclosure.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         mode.addItems(withTitles: [ErrorFeedback.text("Failed fragment"), ErrorFeedback.text("Complete document")]); mode.target = self; mode.action = #selector(changeMaterialMode)
+        mode.selectItem(at: activeModeIndex)
         stack.addArrangedSubview(mode)
         let choose = NSButton(title: ErrorFeedback.text("Choose Document…"), target: self, action: #selector(chooseDocument)); stack.addArrangedSubview(choose)
         let scroll = NSScrollView(); scroll.documentView = source; scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
         source.isRichText = false; source.isVerticallyResizable = true; source.autoresizingMask = [.width]; source.textContainer?.widthTracksTextView = true
         source.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         source.setAccessibilityLabel(ErrorFeedback.text("Reproduction content"))
-        source.string = draft.materialContext?.document ?? draft.materialContext?.sample ?? ""
-        if draft.materialContext?.document != nil { mode.selectItem(at: 1); previousMode = 1 }
+        source.string = activeSlot.text
         stack.addArrangedSubview(scroll); scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 230).isActive = true; scroll.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         include.state = draft.includeDiagnostics ? .on : .off; stack.addArrangedSubview(include)
         let resourceActions = NSStackView(views: [NSButton(title: ErrorFeedback.text("Choose Referenced Resources…"), target: self, action: #selector(chooseResources)), NSButton(title: ErrorFeedback.text("Remove Resources"), target: self, action: #selector(removeResources))]); stack.addArrangedSubview(resourceActions)
         files.isSelectable = true; stack.addArrangedSubview(files); status.isSelectable = true; stack.addArrangedSubview(status)
-        let actions = NSStackView(views: [NSButton(title: ErrorFeedback.text("Save Reproduction ZIP…"), target: self, action: #selector(saveZIP)), NSButton(title: ErrorFeedback.text("Show ZIP in Finder"), target: self, action: #selector(showZIP)), NSButton(title: ErrorFeedback.text("Open Feedback Page"), target: self, action: #selector(openPage))]); actions.orientation = .vertical; actions.alignment = .leading; stack.addArrangedSubview(actions)
+        saveButton.target = self; saveButton.action = #selector(saveZIP)
+        let actions = NSStackView(views: [saveButton, NSButton(title: ErrorFeedback.text("Show ZIP in Finder"), target: self, action: #selector(showZIP)), NSButton(title: ErrorFeedback.text("Open Feedback Page"), target: self, action: #selector(openPage))]); actions.orientation = .vertical; actions.alignment = .leading; stack.addArrangedSubview(actions)
         let instructions = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Click Open Feedback Page to review your document in the feedback dialog, then upload it to FluxMarkdown’s attachment service before continuing to GitHub."))
         stack.addArrangedSubview(instructions); instructions.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         window.contentView!.addSubview(stack)
         NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: window.contentView!.leadingAnchor, constant: 20), stack.trailingAnchor.constraint(equalTo: window.contentView!.trailingAnchor, constant: -20), stack.topAnchor.constraint(equalTo: window.contentView!.topAnchor, constant: 20), stack.bottomAnchor.constraint(equalTo: window.contentView!.bottomAnchor, constant: -20)])
-        originalURL = draft.materialContext?.originalURL
-        provenance = draft.materialContext?.provenance ?? "user-edited-sample"
         updateFiles(); window.center()
     }
     required init?(coder: NSCoder) { nil }
+
+    /// Synchronizes edits and diagnostic privacy selection when re-opening a retained material window.
+    func sync(from incoming: IncidentDraft) {
+        draft.notes = incoming.notes
+        draft.includeDiagnostics = incoming.includeDiagnostics
+        include.state = incoming.includeDiagnostics ? .on : .off
+        packageURL = nil
+    }
+
+    private func commitCurrentEditorText() {
+        if activeModeIndex == 1 {
+            if var doc = documentSlot {
+                doc.text = source.string
+                documentSlot = doc
+            }
+        } else {
+            sampleSlot.text = source.string
+        }
+    }
+
     @objc private func changeMaterialMode() {
-        if previousMode == 0 { editedFragment = source.string } else { editedDocument = source.string }
-        resources = []; packageURL = nil
+        commitCurrentEditorText()
+        packageURL = nil
         if mode.indexOfSelectedItem == 1 {
-            if let context = draft.materialContext, let full = editedDocument ?? context.document {
-                source.string = full; originalURL = context.originalURL; provenance = context.provenance
+            if let doc = documentSlot {
+                activeModeIndex = 1
+                source.string = doc.text
             } else {
                 mode.selectItem(at: 0)
+                activeModeIndex = 0
                 chooseDocument()
             }
-        } else { source.string = editedFragment ?? draft.materialContext?.sample ?? ""; provenance = "user-edited-sample" }
-        previousMode = mode.indexOfSelectedItem
+        } else {
+            activeModeIndex = 0
+            source.string = sampleSlot.text
+        }
         updateFiles()
     }
+
+    /// Exposed internally for unit testing document replacement and mode switching without modal dialogs.
+    func selectMode(_ index: Int) {
+        mode.selectItem(at: index)
+        changeMaterialMode()
+    }
+
+    /// Exposed internally for unit testing complete replacement of document slot without NSOpenPanel.
+    func applyChosenDocument(_ url: URL) {
+        do {
+            let snapshot = try FeedbackReproduction.document(url)
+            documentSlot = MaterialSlot(
+                text: snapshot.source,
+                originalURL: url,
+                provenance: "selected-at-report-time",
+                displayName: url.lastPathComponent,
+                resources: []
+            )
+            activeModeIndex = 1
+            mode.selectItem(at: 1)
+            source.string = snapshot.source
+            packageURL = nil
+            status.stringValue = ErrorFeedback.text("This is the file selected now, not a verified snapshot from the failure.")
+            updateFiles()
+        } catch {
+            status.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
+        }
+    }
+
     @objc private func chooseDocument() {
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         panel.allowedFileTypes = ["md", "markdown", "mdown", "mdx", "txt", "tsv"]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let snapshot = try FeedbackReproduction.document(url)
-            source.string = snapshot.source; originalURL = url; resources = []; packageURL = nil
-            provenance = "selected-at-report-time"; mode.selectItem(at: 1); previousMode = 1; editedDocument = snapshot.source
-            status.stringValue = ErrorFeedback.text("This is the file selected now, not a verified snapshot from the failure."); updateFiles()
-        } catch { status.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.") }
+        applyChosenDocument(url)
     }
+
     @objc private func chooseResources() {
-        guard originalURL != nil else { status.stringValue = ErrorFeedback.text("Choose a document first to resolve its referenced resources."); return }
-        let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.canChooseDirectories = false; panel.directoryURL = originalURL?.deletingLastPathComponent()
+        commitCurrentEditorText()
+        guard activeModeIndex == 1, let doc = documentSlot, let originalURL = doc.originalURL else {
+            status.stringValue = ErrorFeedback.text("Choose a document first to resolve its referenced resources.")
+            return
+        }
+        let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.canChooseDirectories = false; panel.directoryURL = originalURL.deletingLastPathComponent()
         guard panel.runModal() == .OK else { return }
-        do {
-            _ = try FeedbackReproduction.prepare(source: source.string, mode: "document", diagnostics: "", incident: draft.incident.id, originalURL: originalURL, resources: panel.urls)
-            resources = panel.urls; packageURL = nil; updateFiles()
-        } catch { status.stringValue = ErrorFeedback.text("Select only files referenced by this document inside its folder, without symbolic links, within the 20 MB limit.") }
+        let selectedURLs = panel.urls
+        let text = doc.text
+        let incidentID = draft.incident.id
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let valid = (try? FeedbackReproduction.prepare(source: text, mode: "document", diagnostics: "", incident: incidentID, originalURL: originalURL, resources: selectedURLs)) != nil
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if valid, var currentDoc = self.documentSlot, currentDoc.originalURL == originalURL {
+                    currentDoc.resources = selectedURLs
+                    self.documentSlot = currentDoc
+                    self.packageURL = nil
+                    self.updateFiles()
+                } else {
+                    self.status.stringValue = ErrorFeedback.text("Select only files referenced by this document inside its folder, without symbolic links, within the 20 MB limit.")
+                }
+            }
+        }
     }
-    @objc private func removeResources() { resources = []; packageURL = nil; updateFiles() }
+
+    @objc private func removeResources() {
+        if activeModeIndex == 1, var doc = documentSlot {
+            doc.resources = []
+            documentSlot = doc
+        } else {
+            sampleSlot.resources = []
+        }
+        packageURL = nil
+        updateFiles()
+    }
+
     private func updateFiles() {
-        files.stringValue = ErrorFeedback.text("Selected resources:") + " " + (resources.isEmpty ? "0" : resources.map(\.lastPathComponent).joined(separator: ", "))
+        let currentResources = activeSlot.resources
+        files.stringValue = ErrorFeedback.text("Selected resources:") + " " + (currentResources.isEmpty ? "0" : currentResources.map(\.lastPathComponent).joined(separator: ", "))
     }
+
+    /// Runs frozen package preparation and ZIP compression off the main thread.
+    func writePackageAsync(to url: URL, package: FeedbackReproduction.Package, completion: ((Result<URL, Error>) -> Void)? = nil) {
+        zipCancelFlag?.cancel()
+        let flag = AtomicCancelFlag()
+        zipCancelFlag = flag
+        let compressor = compressorURL
+        saveButton.isEnabled = false
+        status.stringValue = ErrorFeedback.text("Preparing ZIP…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result {
+                try package.writeZIP(to: url, shouldCancel: { flag.isCancelled }, compressorURL: compressor)
+                return url
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.zipCancelFlag === flag { self.zipCancelFlag = nil }
+                self.saveButton.isEnabled = true
+                switch result {
+                case .success(let savedURL):
+                    self.packageURL = savedURL
+                    self.status.stringValue = ErrorFeedback.text("ZIP prepared locally. Attach it on GitHub; it has not been uploaded.")
+                case .failure(is CancellationError):
+                    break
+                case .failure:
+                    self.status.stringValue = ErrorFeedback.text("Could not prepare the ZIP. Remove resources, use a smaller sample, or choose another save location. Your report is preserved.")
+                }
+                completion?(result)
+            }
+        }
+    }
+
     @objc private func saveZIP() {
-        do {
-            let package = try FeedbackReproduction.prepare(source: source.string, mode: mode.indexOfSelectedItem == 1 ? "document" : "sample", diagnostics: include.state == .on ? draft.report : "", incident: draft.incident.id, originalURL: originalURL, resources: resources, provenance: provenance + "-reviewable-editable-copy")
-            let summary = package.entries.map { "\($0.name) · \($0.data.count) bytes" }.joined(separator: "\n")
-            let alert = NSAlert(); alert.messageText = ErrorFeedback.text("Review Package Contents")
-            alert.informativeText = summary + "\n\n" + ErrorFeedback.text("References not included:") + " \(package.missing.count)\n" + package.missing.joined(separator: "\n")
-            alert.addButton(withTitle: ErrorFeedback.text("Save Reproduction ZIP…")); alert.addButton(withTitle: ErrorFeedback.text("Cancel"))
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-            let panel = NSSavePanel(); panel.nameFieldStringValue = "FluxMarkdown-reproduction.zip"; panel.allowedFileTypes = ["zip"]
-            guard panel.runModal() == .OK, let url = panel.url else { return }
-            try package.writeZIP(to: url); packageURL = url
-            status.stringValue = ErrorFeedback.text("ZIP prepared locally. Attach it on GitHub; it has not been uploaded.")
-        } catch { status.stringValue = ErrorFeedback.text("Could not prepare the ZIP. Remove resources, use a smaller sample, or choose another save location. Your report is preserved.") }
+        commitCurrentEditorText()
+        let slot = activeSlot
+        let modeName = activeModeIndex == 1 ? "document" : "sample"
+        let includeDiag = include.state == .on
+        draft.includeDiagnostics = includeDiag
+        let diagReport = includeDiag ? draft.report : ""
+        let incidentID = draft.incident.id
+        saveButton.isEnabled = false
+        status.stringValue = ErrorFeedback.text("Preparing ZIP…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let prepared = Result {
+                try FeedbackReproduction.prepare(
+                    source: slot.text,
+                    mode: modeName,
+                    diagnostics: diagReport,
+                    incident: incidentID,
+                    originalURL: slot.originalURL,
+                    resources: slot.resources,
+                    provenance: slot.provenance + "-reviewable-editable-copy"
+                )
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.saveButton.isEnabled = true
+                switch prepared {
+                case .failure:
+                    self.status.stringValue = ErrorFeedback.text("Could not prepare the ZIP. Remove resources, use a smaller sample, or choose another save location. Your report is preserved.")
+                case .success(let package):
+                    let summary = package.entries.map { "\($0.name) · \($0.data.count) bytes" }.joined(separator: "\n")
+                    let alert = NSAlert(); alert.messageText = ErrorFeedback.text("Review Package Contents")
+                    alert.informativeText = summary + "\n\n" + ErrorFeedback.text("References not included:") + " \(package.missing.count)\n" + package.missing.joined(separator: "\n")
+                    alert.addButton(withTitle: ErrorFeedback.text("Save Reproduction ZIP…")); alert.addButton(withTitle: ErrorFeedback.text("Cancel"))
+                    guard alert.runModal() == .alertFirstButtonReturn else {
+                        self.status.stringValue = ""
+                        return
+                    }
+                    let panel = NSSavePanel(); panel.nameFieldStringValue = "FluxMarkdown-reproduction.zip"; panel.allowedFileTypes = ["zip"]
+                    guard panel.runModal() == .OK, let url = panel.url else {
+                        self.status.stringValue = ""
+                        return
+                    }
+                    self.writePackageAsync(to: url, package: package)
+                }
+            }
+        }
     }
+
     @objc private func showZIP() {
-        guard let url = packageURL, FileManager.default.fileExists(atPath: url.path) else { status.stringValue = ErrorFeedback.text("Save a ZIP first, then attach it from Finder."); return }
+        guard let url = packageURL, FileManager.default.fileExists(atPath: url.path) else {
+            status.stringValue = ErrorFeedback.text("Save a ZIP first, then attach it from Finder.")
+            return
+        }
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
-    @objc private func openPage() {
-        draft.includeDiagnostics = include.state == .on; draft.attachmentResources = resources; draft.restoredUpload = false
-        draft.materialContext = FeedbackMaterialContext(document: source.string, sample: nil, originalURL: originalURL, provenance: provenance, displayName: originalURL?.lastPathComponent)
-        ErrorFeedback.report(draft, review: true)
+
+    @objc func openPage() {
+        commitCurrentEditorText()
+        let slot = activeSlot
+        let modeName = activeModeIndex == 1 ? "document" : "sample"
+        draft.includeDiagnostics = include.state == .on
+        draft.attachmentResources = slot.resources
+        draft.restoredUpload = false
+        draft.materialContext = FeedbackMaterialContext(
+            document: slot.text,
+            sample: modeName == "sample" ? slot.text : sampleSlot.text,
+            originalURL: slot.originalURL,
+            provenance: slot.provenance,
+            displayName: slot.displayName ?? (modeName == "sample" ? "sample.md" : "document.md"),
+            mode: modeName
+        )
+        reportHandler(draft)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        zipCancelFlag?.cancel()
+        zipCancelFlag = nil
     }
 }

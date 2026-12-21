@@ -155,8 +155,16 @@ private struct ReminderButton: NSViewRepresentable {
 
 struct StarReminderCard: View {
     let session: StarReminderSession
+    var openRepository: () -> Bool = { GitHubStar.openRepository() }
+    var copyLink: (String) -> Bool = { text in
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(text, forType: .string)
+    }
+    var reportIncident: (ErrorIncident) -> Void = { ErrorFeedback.report(IncidentDraft($0)) }
+
     @ObservedObject private var store = StarReminderStore.shared
-    @State private var failed = false
+    @State private var failureIncident: ErrorIncident?
+    @State private var copyFailed = false
     private func text(_ key: String) -> String { NSLocalizedString(key, comment: "GitHub Star reminder") }
     private var columnWidth: CGFloat {
         ["Star on GitHub", "Remind Me Later", "Don't Remind Me", "I've Already Starred"].map {
@@ -177,19 +185,37 @@ struct StarReminderCard: View {
                     .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: columnWidth), alignment: .leading)], alignment: .leading, spacing: 8) {
                     ReminderButton(title: text("Star on GitHub"), primary: true, dismiss: dismiss) {
-                        failed = !GitHubStar.openRepository()
+                        if openRepository() {
+                            failureIncident = nil
+                            copyFailed = false
+                        } else {
+                            copyFailed = false
+                            if failureIncident == nil {
+                                failureIncident = ErrorFeedback.capture(.browser)
+                            }
+                        }
                     }.frame(height: 28)
                     ReminderButton(title: text("Remind Me Later"), dismiss: dismiss, action: dismiss).frame(height: 28)
                     ReminderButton(title: text("Don't Remind Me"), dismiss: dismiss) { store.stop(.optedOut) }.frame(height: 28)
                     ReminderButton(title: text("I've Already Starred"), dismiss: dismiss) { store.stop(.selfReportedStarred) }.frame(height: 28)
                 }
-                if failed {
-                    HStack {
-                        Text(text("Could not open GitHub")).foregroundColor(.secondary)
-                        ReminderButton(title: text("Copy Link"), dismiss: dismiss) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(GitHubStar.repository.absoluteString, forType: .string)
-                        }.frame(width: 120, height: 28)
+                if let incident = failureIncident {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(text("Could not open GitHub")).foregroundColor(.secondary)
+                            ReminderButton(title: text("Copy Link"), dismiss: dismiss) {
+                                copyFailed = !copyLink(GitHubStar.repository.absoluteString)
+                            }.frame(minWidth: 100, minHeight: 28, maxHeight: 28)
+                            ReminderButton(title: text("Report This Problem"), dismiss: dismiss) {
+                                reportIncident(incident)
+                            }.frame(minWidth: 140, minHeight: 28, maxHeight: 28)
+                        }
+                        if copyFailed {
+                            Text(text("Could not copy the link. Copy it manually from the text below."))
+                                .foregroundColor(.secondary)
+                            SelectableRepositoryLink(text: GitHubStar.repository.absoluteString)
+                                .frame(height: 20)
+                        }
                     }.font(.caption)
                 }
             }
@@ -198,6 +224,19 @@ struct StarReminderCard: View {
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(NSColor.separatorColor).opacity(0.4)))
             .padding(10)
         }
+    }
+}
+
+private struct SelectableRepositoryLink: NSViewRepresentable {
+    let text: String
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField(labelWithString: text)
+        field.isSelectable = true
+        field.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        return field
+    }
+    func updateNSView(_ nsView: NSTextField, context: Context) {
+        nsView.stringValue = text
     }
 }
 

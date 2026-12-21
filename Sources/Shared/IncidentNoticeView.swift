@@ -109,11 +109,13 @@ final class IncidentNotice: NSView {
         Self.fallback(in: parent, draft: draft)
     }
     static func fallback(in view: NSView, draft: IncidentDraft) {
+        let status = NSTextField(wrappingLabelWithString: ErrorFeedback.text("The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown."))
         let notice = IncidentNotice(incident: draft.incident, recoveryTitle: "Copy Report", recovery: {
-            NSPasteboard.general.clearContents(); NSPasteboard.general.setString(draft.report, forType: .string)
+            NSPasteboard.general.clearContents()
+            let copied = NSPasteboard.general.setString(draft.report, forType: .string)
+            status.stringValue = ErrorFeedback.text(copied ? "Report copied." : "Could not copy the report. Select the text or save it instead.")
         })
         for old in view.subviews.compactMap({ $0 as? IncidentNotice }) { old.removeFromSuperview() }
-        let status = NSTextField(wrappingLabelWithString: ErrorFeedback.text("The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown."))
         if let stack = notice.subviews.first as? NSStackView { stack.insertArrangedSubview(status, at: 0) }
         notice.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(notice)
         NSLayoutConstraint.activate([notice.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12), notice.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12), notice.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)])

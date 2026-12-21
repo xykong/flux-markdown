@@ -406,3 +406,15 @@
 "Reveal in Finder (⌥⌘R)" = "在 Finder 中显示 (⌥⌘R)";
 "Open Containing Folder" = "打开所在文件夹";
 "The document could not be revealed in Finder. Open its containing folder or copy its path to locate it." = "无法在访达中显示此文档。请打开所在文件夹或复制其路径来定位文件。";
+
+"Could not copy the report. Select the text or save it instead." = "无法复制报告。请手动选择下方文本或改为保存。";
+"Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing." = "待上传的附件与已审阅文件不一致。请先删除旧附件或重新准备后再继续。";
+"Could not copy the link. Copy it manually from the text below." = "无法复制链接。请从下方文本中手动复制。";
+"Uploaded Attachments" = "已上传的附件";
+"Review…" = "查看…";
+"Delete" = "删除";
+"Stop Tracking" = "停止追踪";
+"Open Notification Settings…" = "打开通知设置…";
+"System notifications are disabled. Enable them in System Settings to receive reply alerts." = "系统通知已禁用。请在系统设置中启用通知以接收回复提醒。";
+"Discard Draft" = "放弃草稿";
+"Preparing ZIP…" = "正在准备 ZIP…";

@@ -244,3 +244,7 @@
 "Your preference has been saved. Quit FluxMarkdown and open it again to apply the change." = "你的偏好设置已保存。请退出 FluxMarkdown 后重新打开以应用更改。";
 "Quit FluxMarkdown" = "退出 FluxMarkdown";
 "The document could not be revealed in Finder. Open its containing folder or copy its path to locate it." = "无法在访达中显示此文档。请打开所在文件夹或复制其路径来定位文件。";
+
+"Report copied." = "报告已复制。";
+"Could not copy the report. Select the text or save it instead." = "无法复制报告。请手动选择下方文本或改为保存。";
+"Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing." = "待上传的附件与已审阅文件不一致。请先删除旧附件或重新准备后再继续。";

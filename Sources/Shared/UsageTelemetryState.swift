@@ -88,7 +88,13 @@ struct UsageTelemetryState: Codable {
     }
     var hasPendingLifecycle: Bool { lifecycle != nil && !lifecycleAcknowledged }
     func hasPendingUpload(at now: Date) -> Bool {
-        buckets.contains { $0.sequence > $0.acknowledged } || (hasPendingLifecycle && now >= v4RetryAfter && !buckets.isEmpty)
+        let cutoff = Self.day(now.addingTimeInterval(-90 * 86400))
+        let activeBuckets = buckets.filter { $0.day >= cutoff }
+        if activeBuckets.contains(where: { $0.sequence > $0.acknowledged }) { return true }
+        let lifecycleActive = lifecycle.map {
+            !lifecycleAcknowledged && $0.first_effective_at >= Int64(now.timeIntervalSince1970) - 90 * 86400
+        } ?? false
+        return lifecycleActive && now >= v4RetryAfter && !activeBuckets.isEmpty
     }
     static func day(_ date: Date) -> String {
         let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX")
@@ -103,15 +109,25 @@ struct UsageTelemetryState: Codable {
         guard let date = f.date(from: day), f.string(from: date) == day else { return nil }
         return Int64(date.timeIntervalSince1970)
     }
+    /// Removes buckets and lifecycle event metadata older than the 90-day local retention window.
+    /// Preserves `lifecycleAcknowledged = true` so scrubbing expired lifecycle data never creates a second first-use event.
+    mutating func pruneExpired(at now: Date) {
+        let cutoff = Self.day(now.addingTimeInterval(-90 * 86400))
+        buckets.removeAll { $0.day < cutoff }
+        if let existing = lifecycle, existing.first_effective_at < Int64(now.timeIntervalSince1970) - 90 * 86400 {
+            lifecycle = nil
+            lifecycleAcknowledged = true
+            lifecycleRejection = "expired_local"
+        }
+    }
     mutating func setEnabled(_ value: Bool) {
         guard value != enabled else { return }
         self = UsageTelemetryState(); enabled = value; identityOrigin = "opt_in_reset"
     }
     mutating func record(source: String, version: String, os: String, at date: Date, seconds: Int, views: Int) {
         guard enabled, seconds > 0 || views > 0 else { return }
+        pruneExpired(at: date)
         let day = Self.day(date)
-        let cutoff = Self.day(date.addingTimeInterval(-90 * 86400))
-        buckets.removeAll { $0.day < cutoff }
         if let index = buckets.firstIndex(where: { $0.day == day && $0.source == source && $0.app_version == version && $0.os_version == os }) {
             buckets[index].active_seconds += seconds; buckets[index].documents_viewed += views
             buckets[index].sequence += 1
@@ -121,15 +137,14 @@ struct UsageTelemetryState: Codable {
                 app_version: version, os_version: os, source: source, sequence: 1,
                 active_seconds: seconds, documents_viewed: views))
         }
-        if lifecycle == nil && ["fresh_state", "opt_in_reset"].contains(identityOrigin) {
+        if lifecycle == nil && !lifecycleAcknowledged && ["fresh_state", "opt_in_reset"].contains(identityOrigin) {
             lifecycle = UsageLifecycle(event_id: UUID().uuidString.lowercased(), first_effective_at: Int64(date.timeIntervalSince1970.rounded(.down)), first_effective_source: source, identity_origin: identityOrigin)
         }
     }
     mutating func prepare(at now: Date, timeZone: TimeZone = .autoupdatingCurrent) -> UsageUpload? {
-        guard enabled, now >= nextAttempt else { return nil }
-        if let lifecycle, lifecycle.first_effective_at < Int64(now.timeIntervalSince1970) - 90 * 86400 {
-            lifecycleAcknowledged = true; lifecycleRejection = "expired_local"
-        }
+        guard enabled else { return nil }
+        pruneExpired(at: now)
+        guard now >= nextAttempt else { return nil }
         let version = now >= v4RetryAfter ? 4 : 3
         var dirty = Array(buckets.filter { $0.sequence > $0.acknowledged }.prefix(50))
         if dirty.isEmpty, hasPendingLifecycle, version == 4, let anchor = buckets.last { dirty = [anchor] }

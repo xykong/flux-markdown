@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Wire format shared with the restricted launcher. No document identifiers or raw error text.
@@ -144,6 +145,34 @@ struct ErrorIncident: Codable {
             current = item.userInfo[NSUnderlyingErrorKey] as? NSError
         }
         codes = chain; steps = []; settingChanges = []; previewTest = nil
+    }
+
+    private init(copying other: ErrorIncident, id: UUID, scope: UUID) {
+        self.schema = other.schema
+        self.id = id
+        self.scope = scope
+        self.date = other.date
+        self.kind = other.kind
+        self.source = other.source
+        self.phase = other.phase
+        self.codes = other.codes
+        self.environment = other.environment
+        self.settings = other.settings
+        self.steps = other.steps
+        self.settingChanges = other.settingChanges
+        self.previewTest = other.previewTest
+        self.historyUnavailable = other.historyUnavailable
+        self.reason = other.reason
+        self.renderingBlocker = other.renderingBlocker
+        self.quickLookCheck = other.quickLookCheck
+        self.updateSession = other.updateSession
+    }
+
+    /// Creates a validated clone with a brand-new incident and scope identity so untrusted external URLs
+    /// can never collide with or reuse a locally remembered draft.
+    func withFreshIdentity() -> ErrorIncident {
+        let fresh = UUID()
+        return ErrorIncident(copying: self, id: fresh, scope: fresh)
     }
 
     private static func matches(_ value: String, _ pattern: String) -> Bool {
@@ -371,6 +400,7 @@ struct IncidentDocumentTransfer: Codable {
     let sample: String?
     let displayName: String
     static let maxBytes = 32 * 1024 * 1024
+    static let ttl: TimeInterval = 3600
     static var directory: URL { SharedPreferenceStore.applicationSupportDirectory().appendingPathComponent("FeedbackTransfers", isDirectory: true) }
     static func decode(_ data: Data) -> Self? {
         guard data.count <= maxBytes, let value = try? JSONDecoder().decode(Self.self, from: data),
@@ -380,36 +410,190 @@ struct IncidentDocumentTransfer: Codable {
               let metadata = try? JSONEncoder().encode(value.request), IncidentFeedbackRequest.decode(metadata) != nil else { return nil }
         return value
     }
-    func persist(in directory: URL = Self.directory) throws -> UUID {
+
+    fileprivate static func withDirectoryLock<T>(in directory: URL, _ body: () throws -> T) throws -> T {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard try directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        let lockPath = directory.appendingPathComponent("transfer.lock").path
+        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+        defer { Darwin.close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw CocoaError(.fileWriteNoPermission) }
+        defer { flock(fd, LOCK_UN) }
+        return try body()
+    }
+
+    fileprivate static func verifyPrivateRegularFile(_ file: URL) throws -> Date {
+        var st = stat()
+        let ok = file.withUnsafeFileSystemRepresentation { path -> Bool in
+            guard let path else { return false }
+            return lstat(path, &st) == 0
+        }
+        guard ok,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == getuid(),
+              (st.st_mode & 0o777) == 0o600 else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        return Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0)
+    }
+
+    /// Removes expired one-time transfer, handoff, and orphaned claimed files.
+    static func sweepExpired(in directory: URL = Self.directory, now: Date = Date()) {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return }
+        _ = try? withDirectoryLock(in: directory) {
+            sweepExpiredUnlocked(in: directory, now: now)
+        }
+    }
+
+    fileprivate static func sweepExpiredUnlocked(in directory: URL, now: Date) {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey]
+        ) else { return }
+        for file in files where file.pathExtension == "json" {
+            let name = file.deletingPathExtension().lastPathComponent
+            let cutoff: Date?
+            if UUID(uuidString: name) != nil {
+                cutoff = now.addingTimeInterval(-ttl)
+            } else if name.hasPrefix(IncidentFeedbackHandoff.prefix),
+                      UUID(uuidString: String(name.dropFirst(IncidentFeedbackHandoff.prefix.count))) != nil {
+                cutoff = now.addingTimeInterval(-IncidentFeedbackHandoff.ttl)
+            } else if name.hasPrefix("claimed-") {
+                cutoff = now.addingTimeInterval(-60)
+            } else {
+                cutoff = nil
+            }
+            guard let cutoff,
+                  let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true, values.isSymbolicLink != true,
+                  let mtime = values.contentModificationDate, mtime <= cutoff else { continue }
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    static func remove(token: UUID, in directory: URL = Self.directory) {
+        let file = directory.appendingPathComponent(token.uuidString + ".json")
+        guard (try? verifyPrivateRegularFile(file)) != nil else { return }
+        try? FileManager.default.removeItem(at: file)
+    }
+
+    func persist(in directory: URL = Self.directory, now: Date = Date()) throws -> UUID {
         let data = try JSONEncoder().encode(self)
         guard Self.decode(data) != nil else { throw CocoaError(.fileWriteOutOfSpace) }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        guard try directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { throw CocoaError(.fileWriteNoPermission) }
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey])
-        var retained = 0
-        for file in files where file.pathExtension == "json" && UUID(uuidString: file.deletingPathExtension().lastPathComponent) != nil {
-            let values = try file.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey])
-            guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
-            if let date = values.contentModificationDate, date < Date().addingTimeInterval(-3600) { try FileManager.default.removeItem(at: file) }
-            else { retained += 1 }
+        return try Self.withDirectoryLock(in: directory) {
+            Self.sweepExpiredUnlocked(in: directory, now: now)
+            let files = try FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]
+            )
+            var retained = 0
+            for file in files where file.pathExtension == "json" && UUID(uuidString: file.deletingPathExtension().lastPathComponent) != nil {
+                let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                retained += 1
+            }
+            guard retained < 10 else { throw CocoaError(.fileWriteOutOfSpace) }
+            let token = UUID()
+            let file = directory.appendingPathComponent(token.uuidString + ".json")
+            try PrivateFileWriter.writeAtomic(data, to: file)
+            return token
         }
-        guard retained < 10 else { throw CocoaError(.fileWriteOutOfSpace) }
-        let token = UUID(), file = directory.appendingPathComponent(token.uuidString + ".json")
-        try data.write(to: file, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
-        return token
     }
-    static func consume(token: UUID, in directory: URL = Self.directory) throws -> Self {
-        let file = directory.appendingPathComponent(token.uuidString + ".json")
-        let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey])
-        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
-        guard values.isRegularFile == true, values.isSymbolicLink != true,
-              (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
-              (attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600,
-              let date = values.contentModificationDate, date > Date().addingTimeInterval(-3600) else { throw CocoaError(.fileReadNoPermission) }
-        defer { try? FileManager.default.removeItem(at: file) }
-        guard let value = decode(try BoundedFileReader.read(file, maxBytes: maxBytes)) else { throw CocoaError(.fileReadCorruptFile) }
+
+    static func consume(token: UUID, in directory: URL = Self.directory, now: Date = Date()) throws -> Self {
+        let (claimed, mtime): (URL, Date) = try withDirectoryLock(in: directory) {
+            sweepExpiredUnlocked(in: directory, now: now)
+            let file = directory.appendingPathComponent(token.uuidString + ".json")
+            let mtime = try verifyPrivateRegularFile(file)
+            let target = directory.appendingPathComponent("claimed-\(token.uuidString)-\(UUID().uuidString).json")
+            try FileManager.default.moveItem(at: file, to: target)
+            return (target, mtime)
+        }
+        defer { try? FileManager.default.removeItem(at: claimed) }
+        guard mtime > now.addingTimeInterval(-ttl) else { throw CocoaError(.fileReadNoPermission) }
+        guard let value = decode(try BoundedFileReader.read(claimed, maxBytes: maxBytes, rejectSymlink: true)) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
         return value
+    }
+}
+
+/// Short-lived, single-use authenticated handoff persisted by the XPC broker so only
+/// authenticated broker launches can initiate direct non-review reports or bind a transfer token.
+struct IncidentFeedbackHandoff: Codable {
+    let request: IncidentFeedbackRequest
+    let createdAt: Date
+    static let prefix = "handoff-"
+    static let ttl: TimeInterval = 300
+    static let maxBytes = 24 * 1024
+
+    static func hostURL(for token: UUID) -> URL {
+        var components = URLComponents()
+        components.scheme = "markdownpreview"
+        components.host = "report-error"
+        components.queryItems = [URLQueryItem(name: "handoff", value: token.uuidString)]
+        return components.url!
+    }
+
+    static func remove(token: UUID, in directory: URL = IncidentDocumentTransfer.directory) {
+        let file = directory.appendingPathComponent(prefix + token.uuidString + ".json")
+        guard (try? IncidentDocumentTransfer.verifyPrivateRegularFile(file)) != nil else { return }
+        try? FileManager.default.removeItem(at: file)
+    }
+
+    func persist(in directory: URL = IncidentDocumentTransfer.directory, now: Date = Date()) throws -> UUID {
+        guard let reqData = try? JSONEncoder().encode(request),
+              IncidentFeedbackRequest.decode(reqData) != nil else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        let data = try JSONEncoder().encode(self)
+        guard data.count <= Self.maxBytes else { throw CocoaError(.fileWriteOutOfSpace) }
+        return try IncidentDocumentTransfer.withDirectoryLock(in: directory) {
+            IncidentDocumentTransfer.sweepExpiredUnlocked(in: directory, now: now)
+            let files = try FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]
+            )
+            var retained = 0
+            for file in files where file.pathExtension == "json" {
+                let name = file.deletingPathExtension().lastPathComponent
+                guard name.hasPrefix(Self.prefix),
+                      UUID(uuidString: String(name.dropFirst(Self.prefix.count))) != nil else { continue }
+                let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                retained += 1
+            }
+            guard retained < 20 else { throw CocoaError(.fileWriteOutOfSpace) }
+            let token = UUID()
+            let file = directory.appendingPathComponent(Self.prefix + token.uuidString + ".json")
+            try PrivateFileWriter.writeAtomic(data, to: file)
+            return token
+        }
+    }
+
+    static func consume(token: UUID, in directory: URL = IncidentDocumentTransfer.directory, now: Date = Date()) throws -> IncidentFeedbackRequest {
+        let (claimed, mtime): (URL, Date) = try IncidentDocumentTransfer.withDirectoryLock(in: directory) {
+            IncidentDocumentTransfer.sweepExpiredUnlocked(in: directory, now: now)
+            let file = directory.appendingPathComponent(prefix + token.uuidString + ".json")
+            let mtime = try IncidentDocumentTransfer.verifyPrivateRegularFile(file)
+            let target = directory.appendingPathComponent("claimed-handoff-\(token.uuidString)-\(UUID().uuidString).json")
+            try FileManager.default.moveItem(at: file, to: target)
+            return (target, mtime)
+        }
+        defer { try? FileManager.default.removeItem(at: claimed) }
+        guard mtime > now.addingTimeInterval(-ttl) else { throw CocoaError(.fileReadNoPermission) }
+        let raw = try BoundedFileReader.read(claimed, maxBytes: maxBytes, rejectSymlink: true)
+        guard let handoff = try? JSONDecoder().decode(Self.self, from: raw),
+              handoff.createdAt > now.addingTimeInterval(-ttl),
+              handoff.createdAt <= now.addingTimeInterval(60),
+              let reqData = try? JSONEncoder().encode(handoff.request),
+              let validated = IncidentFeedbackRequest.decode(reqData) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return validated
     }
 }

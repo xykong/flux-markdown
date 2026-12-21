@@ -244,3 +244,7 @@
 "Your preference has been saved. Quit FluxMarkdown and open it again to apply the change." = "Your preference has been saved. Quit FluxMarkdown and open it again to apply the change.";
 "Quit FluxMarkdown" = "Quit FluxMarkdown";
 "The document could not be revealed in Finder. Open its containing folder or copy its path to locate it." = "The document could not be revealed in Finder. Open its containing folder or copy its path to locate it.";
+
+"Report copied." = "Report copied.";
+"Could not copy the report. Select the text or save it instead." = "Could not copy the report. Select the text or save it instead.";
+"Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing." = "Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing.";

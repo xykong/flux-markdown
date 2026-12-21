@@ -25,9 +25,12 @@ final class UsageTelemetry {
     private let directory: URL
     private let session: URLSession
     private let redirectBlocker = TelemetryRedirectBlocker()
+    private let taskLock = NSLock()
     private var task: URLSessionDataTask?
     private var nextBrokerWake = Date.distantPast
     private var brokerPending = false
+    /// Test hook invoked after creating the suspended upload task and before acquiring the final opt-out gate.
+    var beforeResumeHook: (() -> Void)?
 
     private let cacheLock = NSLock()
     private var cachedSnapshot: Snapshot?
@@ -163,7 +166,13 @@ final class UsageTelemetry {
     func setEnabled(_ enabled: Bool) -> Bool {
         // Synchronous persisted opt-out prevents the other process from creating further snapshots.
         let saved = transaction { $0.setEnabled(enabled); return true } == true
-        queue.async { if !enabled { self.task?.cancel(); self.task = nil } }
+        if !enabled {
+            taskLock.lock()
+            let active = task
+            task = nil
+            taskLock.unlock()
+            active?.cancel()
+        }
         if saved { NotificationCenter.default.post(name: Self.settingsChanged, object: nil) }
         return saved
     }
@@ -185,43 +194,87 @@ final class UsageTelemetry {
         }
     }
     private func wakeUploadBroker() {
-        guard !brokerPending, Date() >= nextBrokerWake,
-              transaction({ $0.enabled && Date() >= $0.nextAttempt && $0.hasPendingUpload(at: Date()) }) == true else { return }
-        brokerPending = true; nextBrokerWake = Date().addingTimeInterval(60)
+        let now = Date()
+        guard !brokerPending, now >= nextBrokerWake,
+              transaction({ state in
+                  state.pruneExpired(at: now)
+                  return state.enabled && now >= state.nextAttempt && state.hasPendingUpload(at: now)
+              }) == true else { return }
+        brokerPending = true; nextBrokerWake = now.addingTimeInterval(60)
         SearchLaunchClient.flushUsage { _ in
             self.queue.async { self.brokerPending = false }
         }
     }
-    func flush(completion: @escaping (Bool) -> Void) {
-        queue.async { self.uploadIfDue(now: Date(), completion: completion) }
+    func flush(now: Date = Date(), completion: @escaping (Bool) -> Void) {
+        queue.async { self.uploadIfDue(now: now, completion: completion) }
     }
     private func uploadIfDue(now: Date, completion: @escaping (Bool) -> Void = { _ in }) {
-        guard task == nil, let result = transaction({ $0.prepare(at: now) }), let upload = result,
-              let body = try? JSONEncoder().encode(upload), body.count <= 65536 else { completion(false); return }
-        // Recheck after reserving the shared lease; the other process may have opted out.
-        guard transaction({ $0.enabled && $0.installationID == upload.installation_id }) == true else { completion(false); return }
+        taskLock.lock()
+        let hasActiveTask = task != nil
+        taskLock.unlock()
+        guard !hasActiveTask,
+              let result = transaction({ $0.prepare(at: now) }), let upload = result,
+              let body = try? JSONEncoder().encode(upload), body.count <= 65536 else {
+            completion(false); return
+        }
+        let finishLock = NSLock()
+        var didComplete = false
+        let finishOnce: (Bool) -> Void = { ok in
+            finishLock.lock()
+            let shouldCall = !didComplete
+            didComplete = true
+            finishLock.unlock()
+            if shouldCall { completion(ok) }
+        }
         var request = URLRequest(url: URL(string: "https://t.xykong.cc/v\(upload.schema_version)/snapshots")!)
         request.httpMethod = "POST"; request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        task = session.dataTask(with: request) { data, response, error in
+        var createdTask: URLSessionDataTask?
+        createdTask = session.dataTask(with: request) { [weak self] data, response, error in
+            guard let self else { finishOnce(false); return }
             self.queue.async {
-                self.task = nil
+                self.taskLock.lock()
+                if self.task === createdTask { self.task = nil }
+                self.taskLock.unlock()
                 if error == nil, upload.schema_version == 4,
                    [404, 405, 501].contains((response as? HTTPURLResponse)?.statusCode ?? 0) {
                     self.transaction { $0.markV4Unsupported(upload, at: Date()) }
-                    completion(false); return
+                    finishOnce(false); return
                 }
                 guard error == nil, (response as? HTTPURLResponse)?.statusCode == 200,
                       let data, let ack = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let accepted = ack["accepted"] as? [String: Int],
-                      upload.snapshots.allSatisfy({ accepted[$0.bucket_id] == $0.sequence }) else { completion(false); return }
-                self.transaction { state in
+                      upload.snapshots.allSatisfy({ accepted[$0.bucket_id] == $0.sequence }) else {
+                    finishOnce(false); return
+                }
+                let persisted = self.transaction { state -> Bool in
+                    guard state.enabled, state.installationID == upload.installation_id else { return false }
                     state.acknowledge(upload)
                     state.acknowledgeLifecycle(upload, acknowledgement: ack["lifecycle_ack"] as? [String: Any])
+                    if upload.lifecycle != nil && !state.lifecycleAcknowledged { return false }
+                    return true
                 }
-                completion(true)
+                finishOnce(persisted == true)
             }
         }
-        task?.resume()
+        beforeResumeHook?()
+        // Perform the final opt-out/identity check and authorize resume under the same cross-process flock
+        // used by setEnabled(false). URLSessionDataTask.resume() is non-blocking.
+        let authorized = transaction { state -> Bool in
+            guard state.enabled, state.installationID == upload.installation_id else { return false }
+            self.taskLock.lock()
+            guard self.task == nil else {
+                self.taskLock.unlock()
+                return false
+            }
+            self.task = createdTask
+            self.taskLock.unlock()
+            createdTask?.resume()
+            return true
+        } == true
+        if !authorized {
+            createdTask?.cancel()
+            finishOnce(false)
+        }
     }
 }

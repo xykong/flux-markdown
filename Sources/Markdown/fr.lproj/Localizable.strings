@@ -406,3 +406,15 @@
 "Reveal in Finder (⌥⌘R)" = "Afficher dans le Finder (⌥⌘R)";
 "Open Containing Folder" = "Ouvrir le dossier parent";
 "The document could not be revealed in Finder. Open its containing folder or copy its path to locate it." = "Impossible d’afficher le document dans le Finder. Ouvrez son dossier parent ou copiez son chemin pour le localiser.";
+
+"Could not copy the report. Select the text or save it instead." = "Impossible de copier le rapport. Sélectionnez le texte ou enregistrez-le à la place.";
+"Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing." = "La pièce jointe ne correspond pas au fichier vérifié. Supprimez-la ou préparez-la à nouveau avant de continuer.";
+"Could not copy the link. Copy it manually from the text below." = "Impossible de copier le lien. Copiez-le manuellement à partir du texte ci-dessous.";
+"Uploaded Attachments" = "Pièces jointes envoyées";
+"Review…" = "Examiner…";
+"Delete" = "Supprimer";
+"Stop Tracking" = "Arrêter le suivi";
+"Open Notification Settings…" = "Ouvrir les réglages de notifications…";
+"System notifications are disabled. Enable them in System Settings to receive reply alerts." = "Les notifications système sont désactivées. Activez-les dans Réglages Système pour recevoir les alertes de réponse.";
+"Discard Draft" = "Supprimer le brouillon";
+"Preparing ZIP…" = "Préparation du ZIP…";

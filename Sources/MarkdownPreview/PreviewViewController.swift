@@ -1350,7 +1350,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let feedbackGeneration = errorRegistry.beginDocument()
         let sourceURL = currentURL
         let capturedDocGen = documentGeneration
+        let capturedLineOffset = windowStartLine
         errorRegistry.sourceContext = { (content, sourceURL) }
+        errorRegistry.sourceLineOffset = { capturedLineOffset }
         activeWebView.evaluateJavaScript("window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)');", completionHandler: nil)
         var sourceOptionsObject:[String:Any]=["format":currentURL?.pathExtension.lowercased()=="tsv" ? "tsv":"markdown","isTruncated":previewIsTruncated,"context":"quicklook","uiLanguage":AppearancePreference.shared.uiLanguage,
                                              "selectionCopy":SelectionCopyBridge.enabled(expanded:currentPreviewMode != .compact,visible:true,fileExtension:currentURL?.pathExtension),"showCopyButtons":AppearancePreference.shared.showCopyButtons]
@@ -1895,7 +1897,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 // One feedback generation per document, not per render: Follow updates of
                 // the same document keep their copy controls and incremental state.
                 let feedbackGeneration = self.errorRegistry.scope.uuidString
+                let capturedLineOffset = self.windowStartLine
                 self.errorRegistry.sourceContext = { (rawContent, capturedURL) }
+                self.errorRegistry.sourceLineOffset = { capturedLineOffset }
                 ErrorFeedback.capture(.renderer, phase: .started, scope: self.errorRegistry.scope)
                 currentWebView.evaluateJavaScript("window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)');", completionHandler: nil)
                 self.logDiagnosticStage(.renderStarted)

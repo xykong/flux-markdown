@@ -5,12 +5,51 @@ private func feedbackText(_ key: String) -> String {
     NSLocalizedString(key, comment: "Feedback interface")
 }
 
+/// Shared draft persisted across Report an Issue close/reopen so user edits, privacy choice,
+/// and tracking incident ID are preserved until explicitly discarded.
+@MainActor
+final class GeneralFeedbackDraftStore: ObservableObject {
+    static let shared = GeneralFeedbackDraftStore()
+    @Published var includeDiagnostics = true
+    @Published var trackingIncident = ErrorIncident(kind: .renderer, source: .app)
+    @Published var notes = ""
+    @Published var diagnostics = ""
+    @Published var status = ""
+
+    var fullReport: String {
+        let header = "Incident: \(trackingIncident.id.uuidString)\n"
+        return header + notes + (includeDiagnostics ? "\n\n" + diagnostics : "")
+    }
+
+    func copyReport(using writer: (String) -> Bool = { text in
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(text, forType: .string)
+    }) -> Bool {
+        if writer(fullReport) {
+            status = feedbackText("Report copied.")
+            return true
+        } else {
+            status = feedbackText("Could not copy the report. Select the text or save it instead.")
+            return false
+        }
+    }
+
+    func reset() {
+        includeDiagnostics = true
+        trackingIncident = ErrorIncident(kind: .renderer, source: .app)
+        notes = ""
+        diagnostics = ""
+        status = ""
+    }
+}
+
+@MainActor
 final class FeedbackWindowController {
     static let shared = FeedbackWindowController()
     private var window: NSWindow?
 
     func show() {
-        if let window, window.isVisible {
+        if let window {
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             return
@@ -19,7 +58,10 @@ final class FeedbackWindowController {
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
         window.title = feedbackText("Report an Issue")
-        window.contentView = NSHostingView(rootView: FeedbackView(close: { [weak window] in window?.close() }))
+        window.contentView = NSHostingView(rootView: FeedbackView(
+            draft: GeneralFeedbackDraftStore.shared,
+            close: { [weak window] in window?.close() }
+        ))
         window.isReleasedWhenClosed = false
         window.center()
         self.window = window
@@ -27,31 +69,44 @@ final class FeedbackWindowController {
         window.makeKeyAndOrderFront(nil)
     }
 
-    func showFeatureFallback() {
+    func showFeatureFallback(copyWriter: (String) -> Bool = { text in
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(text, forType: .string)
+    }) {
         let alert = NSAlert()
         alert.messageText = feedbackText("Could not open the browser. Copy the report or save it and try again.")
         alert.informativeText = FeedbackIssueLink.feature.absoluteString
+        let field = NSTextField(wrappingLabelWithString: FeedbackIssueLink.feature.absoluteString)
+        field.isSelectable = true
+        field.frame = NSRect(x: 0, y: 0, width: 420, height: 34)
+        alert.accessoryView = field
         alert.addButton(withTitle: feedbackText("Copy Link"))
         alert.addButton(withTitle: feedbackText("Cancel"))
         if alert.runModal() == .alertFirstButtonReturn {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(FeedbackIssueLink.feature.absoluteString, forType: .string)
+            if !copyWriter(FeedbackIssueLink.feature.absoluteString) {
+                let retryAlert = NSAlert()
+                retryAlert.messageText = feedbackText("Could not copy the link. Copy it manually from the text below.")
+                let selectable = NSTextField(wrappingLabelWithString: FeedbackIssueLink.feature.absoluteString)
+                selectable.isSelectable = true
+                selectable.frame = NSRect(x: 0, y: 0, width: 420, height: 34)
+                retryAlert.accessoryView = selectable
+                retryAlert.addButton(withTitle: feedbackText("Close"))
+                retryAlert.runModal()
+            }
         }
     }
 }
 
 struct FeedbackView: View {
+    @ObservedObject var draft: GeneralFeedbackDraftStore
+    @ObservedObject private var followUp = FeedbackFollowUpController.shared
     let close: () -> Void
-    @State private var includeDiagnostics = true
-    @State private var trackingIncident = ErrorIncident(kind: .renderer, source: .app)
-    @State private var followReplies = UserDefaults.standard.bool(forKey: "feedback.followReplies")
-    @State private var notes = ""
-    @State private var diagnostics = ""
-    @State private var status = ""
     @State private var clearConfirmation = false
 
-    private var fullReport: String {
-        notes + (includeDiagnostics ? "\n\n" + diagnostics : "")
+    @MainActor
+    init(draft: GeneralFeedbackDraftStore? = nil, close: @escaping () -> Void) {
+        self.draft = draft ?? .shared
+        self.close = close
     }
 
     var body: some View {
@@ -60,40 +115,47 @@ struct FeedbackView: View {
             Text(feedbackText("Review your report before continuing. The summary will be sent to GitHub; submitted issues are public."))
                 .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
-                Toggle(feedbackText("Check my submitted Issues for replies"), isOn: $followReplies).onChange(of: followReplies) { FeedbackFollowUpController.shared.enable($0) }
-                Button(feedbackText("My Feedback")) { FeedbackFollowUpController.shared.show() }
+                Toggle(
+                    feedbackText("Check my submitted Issues for replies"),
+                    isOn: Binding(get: { followUp.followRepliesEnabled }, set: { followUp.enable($0) })
+                )
+                Button(feedbackText("My Feedback")) { followUp.show() }
                 Button(feedbackText("Attach Reproduction Materials…")) {
-                    let draft = IncidentDraft(trackingIncident); draft.notes = notes; draft.includeDiagnostics = includeDiagnostics
-                    FeedbackMaterialWindow.show(draft)
+                    let incidentDraft = IncidentDraft(draft.trackingIncident)
+                    incidentDraft.notes = draft.notes
+                    incidentDraft.includeDiagnostics = draft.includeDiagnostics
+                    FeedbackMaterialWindow.show(incidentDraft)
                 }
             }
             Text(feedbackText("What happened? Include steps to reproduce and what you expected."))
                 .font(.headline)
-            TextEditor(text: $notes)
+            TextEditor(text: $draft.notes)
                 .font(.system(size: 13)).frame(height: 95)
                 .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color(NSColor.separatorColor)))
                 .accessibilityLabel(feedbackText("Problem description"))
-            Toggle(feedbackText("Include diagnostics and recent settings changes"), isOn: $includeDiagnostics)
+            Toggle(feedbackText("Include diagnostics and recent settings changes"), isOn: $draft.includeDiagnostics)
             Text(feedbackText("Stored locally: the latest 200 settings changes, without time expiration. Document contents and file paths are excluded."))
                 .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-            TextEditor(text: $diagnostics)
+            TextEditor(text: $draft.diagnostics)
                 .font(.system(size: 11, design: .monospaced))
                 .frame(minHeight: 240)
-                .disabled(!includeDiagnostics)
-                .opacity(includeDiagnostics ? 1 : 0.5)
+                .disabled(!draft.includeDiagnostics)
+                .opacity(draft.includeDiagnostics ? 1 : 0.5)
                 .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color(NSColor.separatorColor)))
                 .accessibilityLabel(feedbackText("Diagnostic report"))
-            if !status.isEmpty {
-                Text(status).font(.caption).foregroundColor(.secondary)
+            if !draft.status.isEmpty {
+                Text(draft.status).font(.caption).foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
                 Button(feedbackText("Clear Settings History…")) { clearConfirmation = true }
+                Button(feedbackText("Discard Draft")) {
+                    draft.reset()
+                    refresh()
+                }
                 Spacer()
                 Button(feedbackText("Copy Report")) {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(fullReport, forType: .string)
-                    status = feedbackText("Report copied.")
+                    _ = draft.copyReport()
                 }
                 Button(feedbackText("Save Report…"), action: save)
             }
@@ -108,7 +170,7 @@ struct FeedbackView: View {
         }
         .padding(24)
         .frame(minWidth: 740, minHeight: 680)
-        .onAppear(perform: refresh)
+        .onAppear(perform: refreshIfNeeded)
         .alert(isPresented: $clearConfirmation) {
             Alert(title: Text(feedbackText("Clear Settings History?")),
                   message: Text(feedbackText("This removes recorded changes and startup snapshots. Your current settings stay unchanged.")),
@@ -116,10 +178,14 @@ struct FeedbackView: View {
                       let preference = AppearancePreference.shared
                       preference.history?.clear(settings: preference.diagnosticSettings)
                       refresh()
-                      status = feedbackText("Settings history cleared.")
+                      draft.status = feedbackText("Settings history cleared.")
                   }, secondaryButton: .cancel(Text(feedbackText("Cancel"))))
         }
         .interfaceLayoutDirection(for: AppearancePreference.shared.uiLanguage)
+    }
+
+    private func refreshIfNeeded() {
+        if draft.diagnostics.isEmpty { refresh() }
     }
 
     private func refresh() {
@@ -128,16 +194,16 @@ struct FeedbackView: View {
         preference.flushSharedPreferences()
         var history = preference.history?.snapshot() ?? SettingsHistorySnapshot()
         if preference.history == nil { history.warning = "history-unavailable-or-incomplete" }
-        diagnostics = FeedbackReport.markdown(settings: preference.diagnosticSettings,
-                                               environment: DiagnosticEnvironment.current(), history: history)
+        draft.diagnostics = FeedbackReport.markdown(settings: preference.diagnosticSettings,
+                                                    environment: DiagnosticEnvironment.current(), history: history)
             + UpdateDiagnostics.shared.summary()
-        let base = diagnostics
+        let base = draft.diagnostics
         let fileURL = NSDocumentController.shared.currentDocument?.fileURL
         DispatchQueue.global(qos: .utility).async {
             let summary = QuickLookRegistration.diagnosticSummary(fileURL: fileURL)
             DispatchQueue.main.async {
                 // Do not overwrite user edits while the read-only checks are running.
-                if diagnostics == base { diagnostics = base + summary }
+                if draft.diagnostics == base { draft.diagnostics = base + summary }
             }
         }
     }
@@ -148,24 +214,24 @@ struct FeedbackView: View {
         panel.allowedFileTypes = ["md"]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            try fullReport.write(to: url, atomically: true, encoding: .utf8)
-            status = feedbackText("Report saved.")
+            try draft.fullReport.write(to: url, atomically: true, encoding: .utf8)
+            draft.status = feedbackText("Report saved.")
         } catch {
-            status = feedbackText("Could not save the report. You can copy it instead.")
+            draft.status = feedbackText("Could not save the report. You can copy it instead.")
         }
     }
 
     private func continueOnGitHub() {
-        let report = includeDiagnostics ? diagnostics : nil
+        let report = draft.includeDiagnostics ? draft.diagnostics : nil
         let link = FeedbackIssueLink.bug(version: DisplayVersion.text(in: .main) ?? "unknown", report: report,
-                                         description: "Incident: \(trackingIncident.id.uuidString)\n" + notes)
-        FeedbackFollowUpController.shared.register(trackingIncident)
+                                         description: "Incident: \(draft.trackingIncident.id.uuidString)\n" + draft.notes)
+        followUp.register(draft.trackingIncident)
         if NSWorkspace.shared.open(link.url) {
-            status = feedbackText(link.omitted
+            draft.status = feedbackText(link.omitted
                 ? "GitHub opened with a shortened summary. Copy or save the full report if needed."
                 : "GitHub opened. Review the form and submit when ready.")
         } else {
-            status = feedbackText("Could not open the browser. Copy the report or save it and try again.")
+            draft.status = feedbackText("Could not open the browser. Copy the report or save it and try again.")
         }
     }
 }

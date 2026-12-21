@@ -389,22 +389,61 @@ struct FeedbackIssueLink {
     let omitted: Bool
     static let feature = URL(string: "https://github.com/xykong/flux-markdown/issues/new?template=feature_request.yml")!
 
+    private static func splitIncidentHeader(_ description: String) -> (header: String?, rest: String) {
+        let lines = description.components(separatedBy: "\n")
+        guard let first = lines.first,
+              first.hasPrefix("Incident: "),
+              UUID(uuidString: String(first.dropFirst("Incident: ".count)).trimmingCharacters(in: .whitespaces)) != nil else {
+            return (nil, description)
+        }
+        return (first, lines.dropFirst().joined(separator: "\n"))
+    }
+
     static func bug(version: String, report: String?, description: String = "") -> FeedbackIssueLink {
-        func url(_ text: String?) -> URL {
+        let budget = 6000
+        func url(description desc: String, diagnostics: String?) -> URL {
             var components = URLComponents(string: "https://github.com/xykong/flux-markdown/issues/new")!
             components.queryItems = [URLQueryItem(name: "template", value: "bug_report.yml"),
                                      URLQueryItem(name: "app-version", value: DiagnosticEnvironment.version(version))]
-            if !description.isEmpty { components.queryItems!.append(URLQueryItem(name: "description", value: description)) }
-            if let text { components.queryItems!.append(URLQueryItem(name: "diagnostics", value: text)) }
+            if !desc.isEmpty { components.queryItems!.append(URLQueryItem(name: "description", value: desc)) }
+            if let diagnostics { components.queryItems!.append(URLQueryItem(name: "diagnostics", value: diagnostics)) }
             return components.url!
         }
-        if url(nil).absoluteString.utf8.count > 6000 {
-            var components = URLComponents(url: url(nil), resolvingAgainstBaseURL: false)!
-            components.queryItems?.removeAll { $0.name == "description" }
-            return FeedbackIssueLink(url: components.url!, omitted: true)
+
+        if url(description: description, diagnostics: nil).absoluteString.utf8.count > budget {
+            // Preserve the immutable Incident header line and shorten only the user description within budget.
+            let (header, rest) = splitIncidentHeader(description)
+            let prefix = (header.map { $0 + "\n" } ?? "")
+                + "[Description truncated; full report available via Copy or Save.]\n"
+            let chars = Array(rest)
+            var lower = 0
+            var upper = chars.count
+            var best: URL?
+            while lower <= upper {
+                let count = (lower + upper) / 2
+                let candidateDesc = prefix + String(chars.prefix(count))
+                let candidate = url(description: candidateDesc, diagnostics: nil)
+                if candidate.absoluteString.utf8.count <= budget {
+                    best = candidate
+                    lower = count + 1
+                } else {
+                    upper = count - 1
+                }
+            }
+            if let best { return FeedbackIssueLink(url: best, omitted: true) }
+            if let header {
+                let headerOnly = url(description: header, diagnostics: nil)
+                if headerOnly.absoluteString.utf8.count <= budget {
+                    return FeedbackIssueLink(url: headerOnly, omitted: true)
+                }
+            }
+            return FeedbackIssueLink(url: url(description: "", diagnostics: nil), omitted: true)
         }
-        guard let report else { return FeedbackIssueLink(url: url(nil), omitted: false) }
-        if url(report).absoluteString.utf8.count <= 6000 { return FeedbackIssueLink(url: url(report), omitted: false) }
+
+        guard let report else { return FeedbackIssueLink(url: url(description: description, diagnostics: nil), omitted: false) }
+        if url(description: description, diagnostics: report).absoluteString.utf8.count <= budget {
+            return FeedbackIssueLink(url: url(description: description, diagnostics: report), omitted: false)
+        }
         let lines = report.components(separatedBy: "\n")
         var lower = 0
         var upper = lines.count
@@ -412,8 +451,8 @@ struct FeedbackIssueLink {
         while lower <= upper {
             let count = (lower + upper) / 2
             let short = lines.prefix(count).joined(separator: "\n") + "\n[Diagnostic lines omitted: \(lines.count - count). Full report available via Copy or Save.]"
-            let candidate = url(short)
-            if candidate.absoluteString.utf8.count <= 6000 {
+            let candidate = url(description: description, diagnostics: short)
+            if candidate.absoluteString.utf8.count <= budget {
                 best = candidate
                 lower = count + 1
             } else {
@@ -421,6 +460,6 @@ struct FeedbackIssueLink {
             }
         }
         if let best { return FeedbackIssueLink(url: best, omitted: true) }
-        return FeedbackIssueLink(url: url(nil), omitted: true)
+        return FeedbackIssueLink(url: url(description: description, diagnostics: nil), omitted: true)
     }
 }

@@ -46,11 +46,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         ErrorFeedback.materialPresenter = { FeedbackMaterialWindow.show($0) }
-        ErrorFeedback.reportPrepared = { FeedbackFollowUpController.shared.register($0) }
-        ErrorFeedback.showFollowUp = { FeedbackFollowUpController.shared.show() }
+        ErrorFeedback.reportPrepared = { incident in
+            Task { @MainActor in FeedbackFollowUpController.shared.register(incident) }
+        }
+        ErrorFeedback.showFollowUp = {
+            Task { @MainActor in FeedbackFollowUpController.shared.show() }
+        }
         ErrorFeedback.followRepliesEnabled = { UserDefaults.standard.bool(forKey: "feedback.followReplies") }
-        ErrorFeedback.setFollowReplies = { FeedbackFollowUpController.shared.enable($0) }
-        FeedbackFollowUpController.shared.start()
+        ErrorFeedback.setFollowReplies = { enabled in
+            Task { @MainActor in FeedbackFollowUpController.shared.enable(enabled) }
+        }
+        Task { @MainActor in FeedbackFollowUpController.shared.start() }
         ErrorFeedback.restorePendingUploads()
         _ = StarReminderStore.shared
         NotificationCenter.default.addObserver(forName: Notification.Name("FluxMarkdown.TestQuickLook"), object: nil, queue: .main) { _ in

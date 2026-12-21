@@ -13,7 +13,12 @@ enum FeedbackReproduction {
     struct Package {
         let entries: [Entry]
         let missing: [String]
-        func writeZIP(to url: URL) throws {
+        func writeZIP(
+            to url: URL,
+            shouldCancel: (() -> Bool)? = nil,
+            compressorURL: URL = URL(fileURLWithPath: "/usr/bin/ditto")
+        ) throws {
+            if shouldCancel?() == true { throw CancellationError() }
             // Use the system ZIP implementation rather than maintain a custom archive format.
             let work = FileManager.default.temporaryDirectory.appendingPathComponent("FluxMarkdown-reproduction-" + UUID().uuidString)
             try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -23,6 +28,7 @@ enum FeedbackReproduction {
 
             var seenNormalized = Set<String>()
             for entry in entries {
+                if shouldCancel?() == true { throw CancellationError() }
                 let parts = entry.name.split(separator: "/", omittingEmptySubsequences: false)
                 guard !parts.isEmpty,
                       parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
@@ -62,14 +68,31 @@ enum FeedbackReproduction {
                     }
                 }
             }
+            if shouldCancel?() == true { throw CancellationError() }
             let output = work.appendingPathComponent("package.zip")
-            let process = Process(); process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            let process = Process(); process.executableURL = compressorURL
             process.arguments = ["-c", "-k", "--norsrc", "--noextattr", "--noqtn", input.path, output.path]
             process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
             try process.run()
             let deadline = Date().addingTimeInterval(20)
-            while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
-            if process.isRunning { process.terminate(); throw CocoaError(.fileWriteUnknown) }
+            while process.isRunning && Date() < deadline {
+                if shouldCancel?() == true {
+                    process.terminate()
+                    let killDeadline = Date().addingTimeInterval(0.5)
+                    while process.isRunning && Date() < killDeadline { Thread.sleep(forTimeInterval: 0.01) }
+                    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                    throw CancellationError()
+                }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            if process.isRunning {
+                process.terminate()
+                let killDeadline = Date().addingTimeInterval(0.5)
+                while process.isRunning && Date() < killDeadline { Thread.sleep(forTimeInterval: 0.01) }
+                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                throw CocoaError(.fileWriteUnknown)
+            }
+            if shouldCancel?() == true { throw CancellationError() }
             guard process.terminationStatus == 0 else { throw CocoaError(.fileWriteUnknown) }
             let archive = try BoundedFileReader.read(output, maxBytes: 25 * 1024 * 1024 - 1, rejectSymlink: true)
             try PrivateFileWriter.writeAtomic(archive, to: url)
@@ -194,6 +217,7 @@ struct FeedbackMaterialContext {
     let provenance: String
     var displayName: String? = nil
     var startLineOffset: Int = 0
+    var mode: String = "document"
 
     private static func withReferenceContext(_ fragment: String, document: String) -> String {
         guard let refs = try? NSRegularExpression(pattern: #"\\(?:eqref|ref)\{([^{}]+)\}"#),

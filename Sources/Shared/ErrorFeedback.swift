@@ -14,6 +14,7 @@ final class IncidentDraft {
     var uploadedAttachment: URL?
     var attachmentResources: [URL] = []
     var attachmentFingerprint: String?
+    var attachmentZipSHA256: String?
     var restoredUpload = false
     var documentName: String { materialContext?.displayName ?? materialContext?.originalURL?.lastPathComponent ?? "document.md" }
     func prepareDefaultContent() {
@@ -37,11 +38,14 @@ final class IncidentDraft {
         }
         let folder = root.appendingPathComponent(incident.id.uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let package = try FeedbackReproduction.prepare(source: document, mode: "document", diagnostics: includeDiagnostics ? report : "", incident: incident.id, originalURL: materialContext?.originalURL, resources: attachmentResources, provenance: materialContext?.provenance ?? "unknown")
+        let mode = materialContext?.mode ?? "document"
+        let package = try FeedbackReproduction.prepare(source: document, mode: mode, diagnostics: includeDiagnostics ? report : "", incident: incident.id, originalURL: materialContext?.originalURL, resources: attachmentResources, provenance: materialContext?.provenance ?? "unknown")
         let url = folder.appendingPathComponent("FluxMarkdown-reproduction.zip")
         try package.writeZIP(to: url)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let zipBytes = try BoundedFileReader.read(url, maxBytes: FeedbackAttachmentJob.maxArchiveBytes, rejectSymlink: true)
         attachmentURL = url
+        attachmentZipSHA256 = FeedbackAttachmentClient.digest(zipBytes)
         attachmentFingerprint = FeedbackAttachmentClient.digest(package.entries.reduce(into: Data()) { data, entry in
             data.append(Data(entry.name.utf8)); data.append(0); data.append(Data(FeedbackAttachmentClient.digest(entry.data).utf8))
         })
@@ -85,7 +89,12 @@ enum ErrorFeedback {
         return incoming
     }
     static func restorePendingUploads() {
-        for job in FeedbackAttachmentJob.all().filter({ !$0.opened }).prefix(3) { showDraft(job.draft()) }
+        IncidentDocumentTransfer.sweepExpired()
+        FeedbackAttachmentJob.pruneExpired()
+        // Inspect metadata lazily so startup never loads 20 MB document bodies for already-opened jobs.
+        for meta in FeedbackAttachmentJob.allMetadata().filter({ !$0.opened }).prefix(3) {
+            showDraft(meta.draft())
+        }
     }
     static func clearHistory() {
         store.clear()
@@ -183,35 +192,83 @@ enum ErrorFeedback {
         } else {
             if review { pending.remove(draft.incident.id); showDraft(draft); return }
             reportPrepared?(draft.incident)
-            let opened = openURL(draft.incident.feedbackURL(includeDiagnostics: draft.includeDiagnostics, notes: draft.notes, attachment: draft.includeDocument && draft.shareAttachment ? draft.uploadedAttachment : nil, attachmentReference: draft.includeDocument && !draft.shareAttachment ? draft.uploadedAttachmentReference : nil))
+            let attachedPublic = draft.includeDocument && draft.shareAttachment ? draft.uploadedAttachment : nil
+            let attachedPrivate = draft.includeDocument && !draft.shareAttachment ? draft.uploadedAttachmentReference : nil
+            let opened = openURL(draft.incident.feedbackURL(includeDiagnostics: draft.includeDiagnostics, notes: draft.notes, attachment: attachedPublic, attachmentReference: attachedPrivate))
             // Keep the same draft reachable even if the browser later fails to load/sign in.
             if !opened { if let failure { failure(draft) } else { showDraft(draft, failed: true) } }
             else {
                 windows[draft.incident.id]?.updateStatus(failed: false)
-                if var job = try? FeedbackAttachmentJob.load(draft.incident.id) { job.opened = true; try? job.save() }
+                // Only mark a persisted job as opened when the form actually carried its uploaded attachment.
+                if (attachedPublic != nil || attachedPrivate != nil),
+                   var job = try? FeedbackAttachmentJob.loadMetadata(draft.incident.id) {
+                    job.opened = true
+                    job.revision = job.effectiveRevision + 1
+                    try? job.save(writeDocument: false)
+                }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { pending.remove(draft.incident.id) }
         }
     }
 
-    static func receive(_ url: URL) -> Bool {
+    static func receive(
+        _ url: URL,
+        handoffDirectory: URL = IncidentDocumentTransfer.directory,
+        reportHandler: ((IncidentDraft, Bool) -> Void)? = nil
+    ) -> Bool {
         guard url.scheme == "markdownpreview", url.host == "report-error" else { return false }
         guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
-              items.count == 1, items[0].name == "payload", let value = items[0].value, value.utf8.count <= 24000,
-              let data = Data(base64Encoded: value), let request = IncidentFeedbackRequest.decode(data) else { return true }
-        let draft = IncidentDraft(request.incident)
-        draft.includeDiagnostics = request.includeDiagnostics; draft.notes = request.notes; draft.includeDocument = request.includeDocument ?? true
-        if let token = request.transferToken,
-           let transfer = try? IncidentDocumentTransfer.consume(token: token), transfer.request.incident.id == request.incident.id {
-            draft.materialContext = FeedbackMaterialContext(document: transfer.document, sample: transfer.sample, originalURL: nil, provenance: "captured-quicklook-render-input", displayName: transfer.displayName)
+              items.count == 1, let value = items[0].value else { return true }
+        let dispatchReport: (IncidentDraft, Bool) -> Void = reportHandler ?? { draft, review in
+            report(draft, review: review)
         }
+        if items[0].name == "handoff" {
+            // Authenticated single-use broker handoff (written by auditToken-verified SearchLauncher).
+            guard let token = UUID(uuidString: value),
+                  let request = try? IncidentFeedbackHandoff.consume(token: token, in: handoffDirectory) else { return true }
+            let draft = IncidentDraft(request.incident)
+            draft.includeDiagnostics = request.includeDiagnostics
+            draft.notes = request.notes
+            draft.includeDocument = request.includeDocument ?? true
+            if let transferToken = request.transferToken,
+               let transfer = try? IncidentDocumentTransfer.consume(token: transferToken, in: handoffDirectory),
+               transfer.request.incident.id == request.incident.id {
+                draft.materialContext = FeedbackMaterialContext(
+                    document: transfer.document,
+                    sample: transfer.sample,
+                    originalURL: nil,
+                    provenance: "captured-quicklook-render-input",
+                    displayName: transfer.displayName
+                )
+            }
+            if request.materialReview == true {
+                if draft.materialContext == nil {
+                    draft.materialContext = FeedbackMaterialContext(document: nil, sample: request.sample, originalURL: nil, provenance: "user-reviewed-fragment", mode: "sample")
+                }
+                materialPresenter?(draft)
+                return true
+            }
+            if request.followUp == true { showFollowUp?(); return true }
+            dispatchReport(draft, request.review)
+            return true
+        }
+        // Unauthenticated external URL: assign fresh identity, ignore caller transferToken, never merge
+        // local drafts by caller UUID, and always require explicit review.
+        guard items[0].name == "payload", value.utf8.count <= 24000,
+              let data = Data(base64Encoded: value),
+              let request = IncidentFeedbackRequest.decode(data) else { return true }
+        let freshIncident = request.incident.withFreshIdentity()
+        let draft = IncidentDraft(freshIncident)
+        draft.includeDiagnostics = request.includeDiagnostics
+        draft.notes = request.notes
+        draft.includeDocument = false
         if request.materialReview == true {
-            if draft.materialContext == nil { draft.materialContext = FeedbackMaterialContext(document: nil, sample: request.sample, originalURL: nil, provenance: "user-reviewed-fragment") }
+            draft.materialContext = FeedbackMaterialContext(document: nil, sample: request.sample, originalURL: nil, provenance: "user-reviewed-fragment", mode: "sample")
             materialPresenter?(draft)
             return true
         }
         if request.followUp == true { showFollowUp?(); return true }
-        report(draft, review: request.review)
+        dispatchReport(draft, true)
         return true
     }
 
@@ -288,15 +345,51 @@ final class RendererErrorRegistry {
     var onRecover: ((ErrorIncident) -> Void)?
     private(set) var scope = UUID()
     private var incidents: [String: ErrorIncident] = [:]
+    private var rendererOrder: [String] = []
+    private var evictedKinds: [String: FailureKind] = [:]
+    private var evictedOrder: [String] = []
     var sourceContext: (() -> (String, URL?)?)?
+    var sourceLineOffset: (() -> Int)?
     private var contexts: [String: FeedbackMaterialContext] = [:]
-    func beginDocument() -> String { scope = UUID(); incidents.removeAll(); contexts.removeAll(); sourceContext = nil; return scope.uuidString }
+    func beginDocument() -> String {
+        scope = UUID()
+        incidents.removeAll()
+        rendererOrder.removeAll()
+        evictedKinds.removeAll()
+        evictedOrder.removeAll()
+        contexts.removeAll()
+        sourceContext = nil
+        sourceLineOffset = nil
+        return scope.uuidString
+    }
     func nativeFailure(_ kind: FailureKind, error: Error? = nil, reason: IncidentReason? = nil, renderingBlocker: FailureKind? = nil) -> ErrorIncident {
         let key = "native:" + kind.rawValue + ":" + (reason?.rawValue ?? "none") + ":" + (renderingBlocker?.rawValue ?? "none")
         let codes = ErrorIncident(kind: kind, source: .app, error: error).codes
         if let existing = incidents[key], existing.codes == codes { return existing }
         let incident = ErrorFeedback.capture(kind, error: error, scope: scope, reason: reason, renderingBlocker: renderingBlocker)
         incidents[key] = incident
+        return incident
+    }
+    private func recordRendererIncident(id: String, kind: FailureKind, reason: IncidentReason?, lineStart: Int?, lineEnd: Int?) -> ErrorIncident {
+        while rendererOrder.count >= 100 {
+            let oldest = rendererOrder.removeFirst()
+            if let old = incidents.removeValue(forKey: oldest) {
+                evictedKinds[oldest] = old.kind
+                evictedOrder.append(oldest)
+                if evictedOrder.count > 1000 {
+                    let drop = evictedOrder.removeFirst()
+                    evictedKinds.removeValue(forKey: drop)
+                }
+            }
+            contexts.removeValue(forKey: oldest)
+        }
+        let incident = ErrorFeedback.capture(kind, scope: scope, reason: reason)
+        incidents[id] = incident
+        rendererOrder.append(id)
+        if let (document, url) = sourceContext?() {
+            let offset = sourceLineOffset?() ?? 0
+            contexts[id] = FeedbackMaterialContext.captured(document: document, url: url, first: lineStart, last: lineEnd, startLineOffset: offset)
+        }
         return incident
     }
     func receive(_ body: [String: Any]) -> (incident: ErrorIncident, action: String)? {
@@ -306,9 +399,16 @@ final class RendererErrorRegistry {
               let id = body["id"] as? String, id.utf8.count <= 32, !id.isEmpty, id.allSatisfy(\.isNumber),
               let rawKind = body["kind"] as? String, let kind = FailureKind(rawValue: rawKind),
               [.renderer, .source, .mermaid, .typst, .graphviz, .vega, .math, .search, .images, .copy].contains(kind) else { return nil }
+        let lineStart: Int?
+        let lineEnd: Int?
         if body["lineStart"] != nil || body["lineEnd"] != nil {
             guard let first = body["lineStart"] as? Int, let last = body["lineEnd"] as? Int,
-                  first > 0, first <= 1_000_000, last >= first, last <= 1_000_000, last - first < 100 else { return nil }
+                  first > 0, first <= 100_000_000, last >= first, last <= 100_000_000, last - first < 100 else { return nil }
+            lineStart = first
+            lineEnd = last
+        } else {
+            lineStart = nil
+            lineEnd = nil
         }
         let reason: IncidentReason?
         if let raw = body["reason"] {
@@ -317,16 +417,18 @@ final class RendererErrorRegistry {
         } else { reason = nil }
         if action == "record" {
             if incidents[id] == nil {
-                guard incidents.count < 100 else { return nil }
-                incidents[id] = ErrorFeedback.capture(kind, scope: scope, reason: reason)
-                if let (document, url) = sourceContext?() {
-                    let first = body["lineStart"] as? Int, last = body["lineEnd"] as? Int
-                    contexts[id] = FeedbackMaterialContext.captured(document: document, url: url, first: first, last: last)
-                }
+                _ = recordRendererIncident(id: id, kind: kind, reason: reason, lineStart: lineStart, lineEnd: lineEnd)
             }
         }
-        guard let incident = incidents[id], incident.kind == kind else { return nil }
-        return (incident, action)
+        if let incident = incidents[id], incident.kind == kind {
+            return (incident, action)
+        }
+        // If a previously registered control was evicted under Follow/100+ errors, reconstruct a bounded fallback incident on activation.
+        if action != "record", evictedKinds[id] == kind {
+            let fallback = recordRendererIncident(id: id, kind: kind, reason: reason, lineStart: lineStart, lineEnd: lineEnd)
+            return (fallback, action)
+        }
+        return nil
     }
     func handle(_ body: Any) {
         guard let body = body as? [String: Any], let event = receive(body) else { return }

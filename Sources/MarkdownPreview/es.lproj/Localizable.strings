@@ -244,3 +244,7 @@
 "Your preference has been saved. Quit FluxMarkdown and open it again to apply the change." = "Tu preferencia se ha guardado. Sal de FluxMarkdown y vuelve a abrirlo para aplicar el cambio.";
 "Quit FluxMarkdown" = "Salir de FluxMarkdown";
 "The document could not be revealed in Finder. Open its containing folder or copy its path to locate it." = "No se pudo mostrar el documento en el Finder. Abre su carpeta contenedora o copia su ruta para localizarlo.";
+
+"Report copied." = "Informe copiado.";
+"Could not copy the report. Select the text or save it instead." = "No se pudo copiar el informe. Seleccione el texto o guárdelo en su lugar.";
+"Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing." = "El archivo adjunto no coincide con el archivo revisado. Elimínelo o prepárelo de nuevo antes de continuar.";

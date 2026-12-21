@@ -77,22 +77,47 @@ private final class Launcher: NSObject, SearchLaunchServing {
         }
     }
     func reportDocumentError(_ data: Data, reply: @escaping (Bool) -> Void) {
-        guard let transfer = IncidentDocumentTransfer.decode(data) else { reply(false); return }
+        guard Bundle(url: appURL)?.bundleIdentifier == "com.xykong.Markdown",
+              let transfer = IncidentDocumentTransfer.decode(data) else { reply(false); return }
         do {
             let token = try transfer.persist()
-            var request = transfer.request; request.transferToken = token
-            let metadata = try JSONEncoder().encode(request)
-            reportError(metadata, reply: reply)
-        } catch { reply(false) }
+            var request = transfer.request
+            request.transferToken = token
+            deliverFeedbackRequest(request, cleanupTransferToken: token, reply: reply)
+        } catch {
+            reply(false)
+        }
     }
     func reportError(_ data: Data, reply: @escaping (Bool) -> Void) {
-        guard let request = IncidentFeedbackRequest.decode(data), let url = request.hostURL,
-              Bundle(url: appURL)?.bundleIdentifier == "com.xykong.Markdown" else { reply(false); return }
+        guard Bundle(url: appURL)?.bundleIdentifier == "com.xykong.Markdown",
+              var request = IncidentFeedbackRequest.decode(data) else { reply(false); return }
+        // Only reportDocumentError mints and attaches a document transfer token.
+        request.transferToken = nil
+        deliverFeedbackRequest(request, cleanupTransferToken: nil, reply: reply)
+    }
+    private func deliverFeedbackRequest(_ request: IncidentFeedbackRequest, cleanupTransferToken: UUID?, reply: @escaping (Bool) -> Void) {
+        let handoffToken: UUID
+        do {
+            handoffToken = try IncidentFeedbackHandoff(request: request, createdAt: Date()).persist()
+        } catch {
+            if let cleanupTransferToken { IncidentDocumentTransfer.remove(token: cleanupTransferToken) }
+            reply(false)
+            return
+        }
+        let url = IncidentFeedbackHandoff.hostURL(for: handoffToken)
         DispatchQueue.main.async {
             let configuration = NSWorkspace.OpenConfiguration()
             configuration.activates = false
             configuration.promptsUserIfNeeded = false
-            NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: configuration) { _, error in reply(error == nil) }
+            NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: configuration) { _, error in
+                if error != nil {
+                    IncidentFeedbackHandoff.remove(token: handoffToken)
+                    if let cleanupTransferToken { IncidentDocumentTransfer.remove(token: cleanupTransferToken) }
+                    reply(false)
+                } else {
+                    reply(true)
+                }
+            }
         }
     }
     func openGitHubRepository(reply: @escaping (Bool) -> Void) {

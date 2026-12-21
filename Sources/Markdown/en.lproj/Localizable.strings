@@ -406,3 +406,15 @@
 "Reveal in Finder (⌥⌘R)" = "Reveal in Finder (⌥⌘R)";
 "Open Containing Folder" = "Open Containing Folder";
 "The document could not be revealed in Finder. Open its containing folder or copy its path to locate it." = "The document could not be revealed in Finder. Open its containing folder or copy its path to locate it.";
+
+"Could not copy the report. Select the text or save it instead." = "Could not copy the report. Select the text or save it instead.";
+"Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing." = "Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing.";
+"Could not copy the link. Copy it manually from the text below." = "Could not copy the link. Copy it manually from the text below.";
+"Uploaded Attachments" = "Uploaded Attachments";
+"Review…" = "Review…";
+"Delete" = "Delete";
+"Stop Tracking" = "Stop Tracking";
+"Open Notification Settings…" = "Open Notification Settings…";
+"System notifications are disabled. Enable them in System Settings to receive reply alerts." = "System notifications are disabled. Enable them in System Settings to receive reply alerts.";
+"Discard Draft" = "Discard Draft";
+"Preparing ZIP…" = "Preparing ZIP…";
