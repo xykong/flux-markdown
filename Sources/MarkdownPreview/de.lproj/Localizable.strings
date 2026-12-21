@@ -41,6 +41,7 @@
 "The destination could not be opened" = "Das Ziel konnte nicht geöffnet werden";
 "You can download the latest version and install it manually." = "Du kannst die neueste Version herunterladen und manuell installieren.";
 "Choose a readable UTF-8 Markdown file, or open it in your editor to check it." = "Wähle eine lesbare UTF-8-Markdown-Datei oder prüfe sie in deinem Editor.";
+"This file’s text encoding could not be recognized, or it is not a plain text file. Open it in your editor to check or save it as UTF-8." = "Die Textkodierung dieser Datei konnte nicht erkannt werden, oder es handelt sich nicht um eine reine Textdatei. Öffne sie in deinem Editor, um sie zu prüfen oder als UTF-8 zu speichern.";
 "Open this document in your editor, or split it into smaller files before trying again." = "Öffne das Dokument in deinem Editor oder teile es vor dem nächsten Versuch in kleinere Dateien auf.";
 "Try reloading again when the file is available. Your current document has not been discarded." = "Lade erneut, sobald die Datei verfügbar ist. Dein aktuelles Dokument wurde beibehalten.";
 "Try exporting again and choose another writable folder." = "Exportiere erneut und wähle einen anderen beschreibbaren Ordner.";

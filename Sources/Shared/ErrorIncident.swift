@@ -177,7 +177,19 @@ struct ErrorIncident: Codable {
             }
         }
     }
-    var guidance: String { renderingBlocker == .math ? FailureKind.math.guidance : kind.guidance }
+    static let unsupportedEncodingGuidance = "This file’s text encoding could not be recognized, or it is not a plain text file. Open it in your editor to check or save it as UTF-8."
+
+    var isEncodingFailure: Bool {
+        kind == .fileRead && codes.contains {
+            $0.domain == NSCocoaErrorDomain && $0.code == CocoaError.fileReadInapplicableStringEncoding.rawValue
+        }
+    }
+
+    var guidance: String {
+        if renderingBlocker == .math { return FailureKind.math.guidance }
+        if isEncodingFailure { return Self.unsupportedEncodingGuidance }
+        return kind.guidance
+    }
 
     var isValid: Bool {
         (renderingBlocker == nil || (renderingBlocker == .math && [.exportHTML, .exportPDF].contains(kind))) &&

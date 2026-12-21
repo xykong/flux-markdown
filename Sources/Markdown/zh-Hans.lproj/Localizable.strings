@@ -185,6 +185,7 @@
 "The destination could not be opened" = "无法打开目标";
 "You can download the latest version and install it manually." = "你可以下载最新版并手动安装。";
 "Choose a readable UTF-8 Markdown file, or open it in your editor to check it." = "请选择可读取的 UTF-8 Markdown 文件，或在编辑器中打开并检查该文件。";
+"This file’s text encoding could not be recognized, or it is not a plain text file. Open it in your editor to check or save it as UTF-8." = "无法识别此文件的文本编码，或它不是纯文本文件。请在编辑器中打开检查，或另存为 UTF-8。";
 "Open this document in your editor, or split it into smaller files before trying again." = "请在编辑器中打开此文档，或拆分为较小的文件后再试。";
 "Try reloading again when the file is available. Your current document has not been discarded." = "文件可读取后可以重试载入。当前文档内容已保留。";
 "Try exporting again and choose another writable folder." = "请重新导出，并选择另一个可写入的文件夹。";

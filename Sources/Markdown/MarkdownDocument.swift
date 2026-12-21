@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 struct MarkdownDocument: FileDocument {
     var text: String
     var isTruncated = false
-    private var originalTSV: Data?
+    private var originalData: Data?
 
     init(text: String = "") {
         self.text = text
@@ -18,7 +18,7 @@ struct MarkdownDocument: FileDocument {
         DocumentContentTypes.writableContentTypes
     }
 
-    static func load(from file: FileWrapper, contentType: UTType) throws -> (text: String, isTruncated: Bool, originalTSV: Data?) {
+    static func load(from file: FileWrapper, contentType: UTType) throws -> (text: String, isTruncated: Bool, originalData: Data?) {
         // Guard isRegularFile BEFORE touching regularFileContents; AppKit raises an uncaught
         // NSInternalInconsistencyException if regularFileContents is called on a directory wrapper.
         guard file.isRegularFile else {
@@ -48,21 +48,24 @@ struct MarkdownDocument: FileDocument {
         guard data.count <= BoundedFileReader.documentLimit else {
             throw DocumentReadFailure(kind: .fileTooLarge, error: CocoaError(.fileReadTooLarge), reason: .invalidInput)
         }
-        guard let string = String(data: data, encoding: .utf8) else {
-            throw DocumentReadFailure(kind: .fileRead, error: CocoaError(.fileReadInapplicableStringEncoding), reason: .invalidInput)
+        do {
+            let decoded = try DocumentTextDecoder.decode(data)
+            let preserved = (decoded.encoding != .utf8 || decoded.hasBOM) ? data : nil
+            return (decoded.text, false, preserved)
+        } catch {
+            throw DocumentReadFailure(kind: .fileRead, error: error, reason: .invalidInput)
         }
-        return (string, false, nil)
     }
 
     init(configuration: ReadConfiguration) throws {
         let loaded = try Self.load(from: configuration.file, contentType: configuration.contentType)
         text = loaded.text
         isTruncated = loaded.isTruncated
-        originalTSV = loaded.originalTSV
+        originalData = loaded.originalData
     }
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        let data = originalTSV ?? Data(text.utf8)
+        let data = originalData ?? Data(text.utf8)
         return FileWrapper(regularFileWithContents: data)
     }
 }

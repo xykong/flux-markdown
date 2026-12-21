@@ -39,7 +39,7 @@ enum FeedbackReproduction {
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true else { throw CocoaError(.fileReadNoPermission) }
         let data = try BoundedFileReader.read(url, maxBytes: inputLimit)
-        guard let source = String(data: data, encoding: .utf8) else { throw CocoaError(.fileReadInapplicableStringEncoding) }
+        let source = try DocumentTextDecoder.decode(data).text
         return Snapshot(source: source)
     }
     /// Includes explicit inline, HTML and reference-definition image destinations.

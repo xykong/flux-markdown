@@ -41,6 +41,7 @@
 "The destination could not be opened" = "The destination could not be opened";
 "You can download the latest version and install it manually." = "You can download the latest version and install it manually.";
 "Choose a readable UTF-8 Markdown file, or open it in your editor to check it." = "Choose a readable UTF-8 Markdown file, or open it in your editor to check it.";
+"This file’s text encoding could not be recognized, or it is not a plain text file. Open it in your editor to check or save it as UTF-8." = "This file’s text encoding could not be recognized, or it is not a plain text file. Open it in your editor to check or save it as UTF-8.";
 "Open this document in your editor, or split it into smaller files before trying again." = "Open this document in your editor, or split it into smaller files before trying again.";
 "Try reloading again when the file is available. Your current document has not been discarded." = "Try reloading again when the file is available. Your current document has not been discarded.";
 "Try exporting again and choose another writable folder." = "Try exporting again and choose another writable folder.";

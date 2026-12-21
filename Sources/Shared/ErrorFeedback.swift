@@ -366,7 +366,11 @@ struct DocumentReadFailure: LocalizedError, RecoverableError, CustomNSError {
     var recoverySuggestion: String? { ErrorFeedback.text(incident.guidance) + "\n\n" + ErrorFeedback.disclosure }
     var recoveryOptions: [String] { ["Choose Another File", "Report This Problem", "Review Feedback…", "Close"].map(ErrorFeedback.text) }
     static var errorDomain: String { "com.xykong.Markdown.DocumentRead" }
-    var errorCode: Int { incident.kind == .fileTooLarge ? CocoaError.fileReadTooLarge.rawValue : CocoaError.fileReadCorruptFile.rawValue }
+    var errorCode: Int {
+        if incident.kind == .fileTooLarge { return CocoaError.fileReadTooLarge.rawValue }
+        if incident.isEncodingFailure { return CocoaError.fileReadInapplicableStringEncoding.rawValue }
+        return CocoaError.fileReadCorruptFile.rawValue
+    }
     var errorUserInfo: [String: Any] {
         [NSLocalizedDescriptionKey: errorDescription ?? "", NSLocalizedRecoverySuggestionErrorKey: recoverySuggestion ?? "",
          NSLocalizedRecoveryOptionsErrorKey: recoveryOptions, NSRecoveryAttempterErrorKey: DocumentErrorRecoveryAttempter(failure: self)]

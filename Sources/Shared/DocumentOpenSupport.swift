@@ -357,10 +357,10 @@ enum DocumentOpenSupport {
     }
 
     /// Chooses an executable primary recovery action matching the incident's guidance:
-    /// oversized documents open the failed target in the user's external editor; other
-    /// read failures open the file picker.
+    /// oversized documents and unrecognized-encoding files open the failed target in the
+    /// user's external editor; other read failures open the file picker.
     static func recoveryAction(for incident: ErrorIncident, targetURL: URL?, chooseAnotherFile: @escaping () -> Void) -> (title: String, action: () -> Void) {
-        if incident.kind == .fileTooLarge, let targetURL, targetURL.isFileURL {
+        if (incident.kind == .fileTooLarge || incident.isEncodingFailure), let targetURL, targetURL.isFileURL {
             return ("Open in External Editor", { openInExternalEditor(targetURL) })
         }
         return ("Choose Another File", chooseAnotherFile)

@@ -248,3 +248,18 @@ and offering **Open in External Editor** on the failed target), guard stale call
 filenames, or raw UTIs. Verified with unit tests (`DocumentOpenSupportTests`), a real SwiftUI
 `DocumentGroup` probe, and Release CLI symlink PDF export; see
 [DEBUG_ISSUE_84_FILE_READ.md](DEBUG_ISSUE_84_FILE_READ.md).
+
+### Multi-encoding document reading and 261 error recovery (Issue #86, 2026-12-21)
+
+`DocumentTextDecoder` adds safe read support for UTF-8 (with BOM stripping), UTF-16/UTF-32
+(with BOM and conservative BOM-less UTF-16), and common legacy text encodings (GB18030, Big5,
+Shift-JIS, EUC-JP, EUC-KR, Windows-1252, Windows-1251) across `MarkdownDocument`,
+`MarkdownWebView.reloadFromDisk`, `PreviewFileReader` (head & tail), `CLIExporter`, and
+`FeedbackReproduction`, while rejecting binary files and corrupted/truncated UTF-8 without
+mojibake and preserving original bytes in `MarkdownDocument`. Remaining `NSCocoaErrorDomain:261`
+failures preserve error code `261` in `DocumentReadFailure`, display encoding-specific localized
+guidance in all 6 languages across both bundles (`ErrorIncident.unsupportedEncodingGuidance`),
+and offer **Open in External Editor** as the primary recovery action when the target file URL is
+known. Verified with `DocumentTextDecoderTests`, full XCTest suite (578 executed, 0 failed),
+Release build, standalone scripts, and Release CLI PDF export across 5 encodings; see
+[DEBUG_ISSUE_86_ENCODING.md](DEBUG_ISSUE_86_ENCODING.md).

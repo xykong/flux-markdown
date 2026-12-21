@@ -1014,7 +1014,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         return (preview.content, try FileManager.default.attributesOfItem(atPath: url.path), preview.isTruncated)
                     }
                     let data = try BoundedFileReader.read(url, maxBytes: BoundedFileReader.documentLimit)
-                    guard let text = String(data: data, encoding: .utf8) else { throw CocoaError(.fileReadInapplicableStringEncoding) }
+                    let text = try DocumentTextDecoder.decode(data).text
                     return (text, try FileManager.default.attributesOfItem(atPath: url.path), false)
                 }
                 DispatchQueue.main.async {

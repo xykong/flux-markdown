@@ -79,9 +79,7 @@ final class CLIExporter: NSObject {
                 loadedTruncated = preview.isTruncated
             } else {
                 let data = try BoundedFileReader.read(inputURL, maxBytes: BoundedFileReader.documentLimit)
-                guard let text = String(data: data, encoding: .utf8) else {
-                    throw CocoaError(.fileReadInapplicableStringEncoding)
-                }
+                let text = try DocumentTextDecoder.decode(data).text
                 loadedContent = PreviewFileReader.wrapMermaidIfNeeded(text, for: inputURL)
                 loadedTruncated = false
             }
@@ -276,7 +274,7 @@ extension CLIExporter: WKScriptMessageHandler {
 private enum CLIErrorGuidance {
     static func printReport() {
         let incident = ErrorIncident(kind: .exportPDF, source: .cli, environment: DiagnosticEnvironment.current())
-        fputs("Try a readable UTF-8 Markdown file and a writable output folder.\n", stderr)
+        fputs("Try a readable Markdown text file and a writable output folder.\n", stderr)
         fputs("Report this problem (review before publishing): \(incident.feedbackURL().absoluteString)\n", stderr)
         fputs("Safe diagnostic summary (no document content or paths):\n\(incident.report)\n", stderr)
     }
