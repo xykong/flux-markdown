@@ -1,12 +1,15 @@
 import { originalMathSource } from './math-source-store';
 import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
+import { expandCollapsedQuote, isRendererCollapsedQuote } from './blockquote-collapse';
 
 /**
  * Search engine for finding and highlighting text in the rendered markdown content.
- * - Groups multiple matches per Text node so every match gets its own connected highlight span.
+ * - Groups contiguous inline text runs within each block so whole-word matching and
+ *   matches spanning inline markup (`**test**ing`) work accurately.
  * - Highlights SVG `<text>` elements in-place without inserting invalid HTML `<span>` inside SVG.
- * - Excludes hidden/deleted/gutter/toolbar chrome and reveals collapsed blockquotes on navigation.
- * - Supports Unicode-aware whole-word matching across Latin, Arabic, CJK, and accented scripts.
+ * - Excludes hidden/deleted/gutter/toolbar chrome and reveals collapsed blockquotes & `<details>`
+ *   on navigation without stealing focus from the search query field.
+ * - Caches a single Unicode `Intl.Segmenter` and computes CJK word boundaries once per run (O(N)).
  * - Tracks all renderer-owned highlight elements so document-authored classes are never modified.
  */
 
@@ -20,9 +23,11 @@ export interface SearchMatch {
     mathematical?: boolean;
     svgText?: boolean;
     element: Element;
+    elements?: Element[];
     textNode: Text;
     startOffset: number;
     endOffset: number;
+    spans?: Array<{ textNode: Text; startOffset: number; endOffset: number }>;
     index: number; // Global match index
 }
 
@@ -41,6 +46,12 @@ const SKIP_ANCESTOR_SELECTOR = [
     '.render-diff-deleted-marker',
     '[hidden]',
 ].join(', ');
+
+const INLINE_ELEMENTS = new Set([
+    'A', 'ABBR', 'B', 'BDI', 'BDO', 'CITE', 'CODE', 'DATA', 'DEL', 'DFN', 'EM',
+    'I', 'INS', 'KBD', 'MARK', 'Q', 'RP', 'RT', 'RUBY', 'S', 'SAMP', 'SMALL',
+    'SPAN', 'STRONG', 'SUB', 'SUP', 'TIME', 'U', 'VAR', 'WBR',
+]);
 
 const UNICODE_WORD_CHAR_RE = /[\p{L}\p{N}\p{M}_]/u;
 const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
@@ -81,41 +92,73 @@ function charAt(text: string, index: number): string | undefined {
     return text[index];
 }
 
+type WordSegmenter = {
+    segment(input: string): Iterable<{ index: number; segment: string; isWordLike?: boolean }>;
+};
+
+let sharedWordSegmenter: WordSegmenter | null | undefined;
+
+function getWordSegmenter(): WordSegmenter | null {
+    if (sharedWordSegmenter !== undefined) return sharedWordSegmenter;
+    const IntlWithSegmenter = Intl as typeof Intl & {
+        Segmenter?: new (locale?: string, options?: { granularity: 'word' }) => WordSegmenter;
+    };
+    if (!IntlWithSegmenter.Segmenter) {
+        sharedWordSegmenter = null;
+        return null;
+    }
+    try {
+        sharedWordSegmenter = new IntlWithSegmenter.Segmenter(undefined, { granularity: 'word' });
+    } catch {
+        sharedWordSegmenter = null;
+    }
+    return sharedWordSegmenter;
+}
+
+interface CJKBoundaryCache {
+    starts: Set<number>;
+    ends: Set<number>;
+}
+
+function buildCJKBoundaryCache(text: string): CJKBoundaryCache | null {
+    const segmenter = getWordSegmenter();
+    if (!segmenter) return null;
+    try {
+        const starts = new Set<number>();
+        const ends = new Set<number>();
+        for (const seg of segmenter.segment(text)) {
+            starts.add(seg.index);
+            ends.add(seg.index + seg.segment.length);
+        }
+        return { starts, ends };
+    } catch {
+        return null;
+    }
+}
+
 /**
  * Unicode-aware whole-word boundary check supporting Arabic, accented Latin, Cyrillic,
- * and CJK (via Intl.Segmenter when available, with a Unicode property fallback).
+ * and CJK (via cached O(N) Intl.Segmenter boundaries per text run).
  */
-function matchesWholeWordBoundary(text: string, start: number, end: number): boolean {
+function matchesWholeWordBoundary(
+    text: string,
+    start: number,
+    end: number,
+    getCache: () => CJKBoundaryCache | null
+): boolean {
     if (start >= end) return false;
     const matchText = text.slice(start, end);
     const firstChar = charAt(matchText, 0);
     const lastChar = charBefore(matchText, matchText.length);
 
-    // If Intl.Segmenter is available and the match contains CJK/script without spaces, use word segments.
-    const IntlWithSegmenter = Intl as typeof Intl & {
-        Segmenter?: new (locale?: string, options?: { granularity: 'word' }) => {
-            segment(input: string): Iterable<{ index: number; segment: string; isWordLike?: boolean }>;
-        };
-    };
-    if (IntlWithSegmenter.Segmenter && (isCJKChar(firstChar) || isCJKChar(lastChar))) {
-        try {
-            const segmenter = new IntlWithSegmenter.Segmenter(undefined, { granularity: 'word' });
-            let startAligned = false;
-            let endAligned = false;
-            for (const seg of segmenter.segment(text)) {
-                const segStart = seg.index;
-                const segEnd = seg.index + seg.segment.length;
-                if (segStart === start) startAligned = true;
-                if (segEnd === end) endAligned = true;
-                if (segStart > end) break;
-            }
-            if (startAligned && endAligned) return true;
+    if (isCJKChar(firstChar) || isCJKChar(lastChar)) {
+        const cache = getCache();
+        if (cache) {
+            if (cache.starts.has(start) && cache.ends.has(end)) return true;
             // Fallback for multi-character Han phrases split into smaller dictionary words.
             const prev = charBefore(text, start);
             const next = charAt(text, end);
             return !isWordChar(prev) && !isWordChar(next);
-        } catch {
-            // Fall through to Unicode property boundary check.
         }
     }
 
@@ -132,15 +175,30 @@ function isHiddenNode(element: Element, root: HTMLElement): boolean {
         if ((cur as HTMLElement).hidden) return true;
         const inlineDisplay = (cur as HTMLElement).style?.display;
         if (inlineDisplay === 'none') {
-            // Allow searching inside collapsed blockquotes (which have a preceding placeholder)
-            // so we can reveal them on navigation; skip genuinely hidden non-collapsible elements.
-            const isCollapsedQuote = cur.matches('blockquote, .markdown-alert')
-                && !!cur.previousElementSibling?.classList.contains('blockquote-placeholder');
+            // Allow searching inside renderer-collapsed blockquotes so we can reveal them on navigation.
+            const isCollapsedQuote = isRendererCollapsedQuote(cur)
+                || (cur.matches('blockquote, .markdown-alert')
+                    && !!cur.previousElementSibling?.classList.contains('blockquote-placeholder')
+                    && isRendererOwned(cur.previousElementSibling, 'blockquote-placeholder'));
             if (!isCollapsedQuote) return true;
         }
         cur = cur.parentElement;
     }
     return false;
+}
+
+function findInlineBlockHost(element: Element, root: HTMLElement): Element {
+    let cur: Element | null = element;
+    while (cur && cur !== root && INLINE_ELEMENTS.has(cur.tagName)) {
+        cur = cur.parentElement;
+    }
+    return cur || root;
+}
+
+interface TextSegment {
+    textNode: Text;
+    start: number;
+    end: number;
 }
 
 export class SearchEngine {
@@ -156,7 +214,7 @@ export class SearchEngine {
     private activeHighlightClassName = 'search-highlight-active';
     private ownedSpans = new Set<HTMLElement>();
     private ownedClassTargets = new Set<Element>();
-    private activeTarget: Element | null = null;
+    private activeTargets: Element[] = [];
 
     constructor() {}
 
@@ -208,14 +266,15 @@ export class SearchEngine {
     }
 
     public clear(): void {
-        if (this.activeTarget) {
-            this.activeTarget.classList.remove(this.activeHighlightClassName);
-            unmarkRendererOwned(this.activeTarget, 'search-active');
-            this.activeTarget = null;
+        for (const el of this.activeTargets) {
+            el.classList.remove(this.activeHighlightClassName);
+            unmarkRendererOwned(el, 'search-active');
         }
+        this.activeTargets = [];
         for (const el of this.ownedClassTargets) {
             el.classList.remove('math-search-highlight', 'svg-search-highlight', this.activeHighlightClassName);
             unmarkRendererOwned(el, 'math-search-highlight');
+            unmarkRendererOwned(el, 'svg-search-highlight');
             unmarkRendererOwned(el, 'search-active');
         }
         this.ownedClassTargets.clear();
@@ -266,7 +325,7 @@ export class SearchEngine {
                         return NodeFilter.FILTER_REJECT;
                     }
 
-                    if (!node.textContent || node.textContent.trim() === '') {
+                    if (!node.textContent || node.textContent.length === 0) {
                         return NodeFilter.FILTER_REJECT;
                     }
 
@@ -283,51 +342,134 @@ export class SearchEngine {
             }
         );
 
+        // Group contiguous HTML text nodes per block host so inline markup (`**test**ing`)
+        // shares word boundaries and supports cross-element matches.
         let matchIndex = 0;
-        let node: Node | null = walker.nextNode();
+        let runHost: Element | null = null;
+        let runSegments: TextSegment[] = [];
+        let runText = '';
 
+        const flushHTMLRun = () => {
+            if (!runSegments.length || !runText.trim()) {
+                runHost = null;
+                runSegments = [];
+                runText = '';
+                return;
+            }
+            let cjkCache: CJKBoundaryCache | null | undefined;
+            const getCache = () => {
+                if (cjkCache === undefined) cjkCache = buildCJKBoundaryCache(runText);
+                return cjkCache;
+            };
+
+            regex.lastIndex = 0;
+            let match: RegExpExecArray | null = regex.exec(runText);
+            while (match) {
+                const startOffset = match.index;
+                const endOffset = match.index + match[0].length;
+                if (endOffset > startOffset && (!enforceWholeWord || matchesWholeWordBoundary(runText, startOffset, endOffset, getCache))) {
+                    const spans: Array<{ textNode: Text; startOffset: number; endOffset: number }> = [];
+                    for (const seg of runSegments) {
+                        if (seg.end <= startOffset) continue;
+                        if (seg.start >= endOffset) break;
+                        const localStart = Math.max(0, startOffset - seg.start);
+                        const localEnd = Math.min(seg.end - seg.start, endOffset - seg.start);
+                        if (localEnd > localStart) {
+                            spans.push({ textNode: seg.textNode, startOffset: localStart, endOffset: localEnd });
+                        }
+                    }
+                    if (spans.length > 0) {
+                        matches.push({
+                            svgText: false,
+                            element: spans[0].textNode.parentElement!,
+                            textNode: spans[0].textNode,
+                            startOffset: spans[0].startOffset,
+                            endOffset: spans[0].endOffset,
+                            spans,
+                            index: matchIndex++,
+                        });
+                    }
+                }
+                if (match.index === regex.lastIndex) regex.lastIndex++;
+                match = regex.exec(runText);
+            }
+
+            runHost = null;
+            runSegments = [];
+            runText = '';
+        };
+
+        let node: Node | null = walker.nextNode();
         while (node) {
             const textNode = node as Text;
             const text = textNode.textContent || '';
             const parent = textNode.parentElement!;
             const isSVG = parent.namespaceURI === 'http://www.w3.org/2000/svg' || !!parent.closest('svg');
-            const svgTextOwner = isSVG ? (parent.closest('text') || parent) : null;
 
-            regex.lastIndex = 0;
-            let match: RegExpExecArray | null = regex.exec(text);
-            while (match) {
-                const startOffset = match.index;
-                const endOffset = match.index + match[0].length;
-                if (!enforceWholeWord || matchesWholeWordBoundary(text, startOffset, endOffset)) {
-                    matches.push({
-                        svgText: isSVG,
-                        element: svgTextOwner || parent,
-                        textNode,
-                        startOffset,
-                        endOffset,
-                        index: matchIndex++
-                    });
+            if (isSVG) {
+                flushHTMLRun();
+                if (text.trim() !== '') {
+                    const svgTextOwner = parent.closest('text') || parent;
+                    let svgCjkCache: CJKBoundaryCache | null | undefined;
+                    const getSvgCache = () => {
+                        if (svgCjkCache === undefined) svgCjkCache = buildCJKBoundaryCache(text);
+                        return svgCjkCache;
+                    };
+                    regex.lastIndex = 0;
+                    let match: RegExpExecArray | null = regex.exec(text);
+                    while (match) {
+                        const startOffset = match.index;
+                        const endOffset = match.index + match[0].length;
+                        if (endOffset > startOffset && (!enforceWholeWord || matchesWholeWordBoundary(text, startOffset, endOffset, getSvgCache))) {
+                            matches.push({
+                                svgText: true,
+                                element: svgTextOwner,
+                                textNode,
+                                startOffset,
+                                endOffset,
+                                index: matchIndex++,
+                            });
+                        }
+                        if (match.index === regex.lastIndex) regex.lastIndex++;
+                        match = regex.exec(text);
+                    }
                 }
-
-                if (match.index === regex.lastIndex) {
-                    regex.lastIndex++;
+            } else {
+                const blockHost = findInlineBlockHost(parent, root);
+                // Break inline runs across <br>, <hr>, or different block containers.
+                if (runHost !== blockHost) {
+                    flushHTMLRun();
+                    runHost = blockHost;
+                } else if (runSegments.length > 0) {
+                    const prevNode = runSegments[runSegments.length - 1].textNode;
+                    if (hasLineBreakBetween(prevNode, textNode, blockHost)) {
+                        flushHTMLRun();
+                        runHost = blockHost;
+                    }
                 }
-
-                match = regex.exec(text);
+                const start = runText.length;
+                runText += text;
+                runSegments.push({ textNode, start, end: runText.length });
             }
 
             node = walker.nextNode();
         }
+        flushHTMLRun();
 
         root.querySelectorAll<HTMLElement>('.flux-math-source').forEach(element => {
             if (isHiddenNode(element, root)) return;
             const source = originalMathSource(element);
             if (source === undefined) return;
+            let mathCjkCache: CJKBoundaryCache | null | undefined;
+            const getMathCache = () => {
+                if (mathCjkCache === undefined) mathCjkCache = buildCJKBoundaryCache(source);
+                return mathCjkCache;
+            };
             regex.lastIndex = 0;
             let m: RegExpExecArray | null;
             let matched = false;
             while ((m = regex.exec(source)) !== null) {
-                if (!enforceWholeWord || matchesWholeWordBoundary(source, m.index, m.index + m[0].length)) {
+                if (m[0].length > 0 && (!enforceWholeWord || matchesWholeWordBoundary(source, m.index, m.index + m[0].length, getMathCache))) {
                     matched = true;
                     break;
                 }
@@ -365,11 +507,17 @@ export class SearchEngine {
     }
 
     /**
-     * Groups matches by Text node and builds ONE fragment per Text node so multiple
-     * occurrences inside the same node each receive their own connected highlight span.
+     * Groups match slices by Text node and builds ONE fragment per Text node so multiple
+     * occurrences (and matches spanning inline markup) each receive connected highlight spans.
      */
     private highlightMatches(): void {
-        const byTextNode = new Map<Text, SearchMatch[]>();
+        interface SliceRef {
+            match: SearchMatch;
+            startOffset: number;
+            endOffset: number;
+            isPrimary: boolean;
+        }
+        const byTextNode = new Map<Text, SliceRef[]>();
 
         for (const match of this.matches) {
             if (match.mathematical) {
@@ -381,43 +529,57 @@ export class SearchEngine {
             if (match.svgText) {
                 // Never insert HTML <span> inside SVG <text> (causes SVG labels to disappear).
                 match.element.classList.add('svg-search-highlight');
-                markRendererOwned(match.element, 'math-search-highlight');
+                markRendererOwned(match.element, 'svg-search-highlight');
                 this.ownedClassTargets.add(match.element);
                 continue;
             }
-            let list = byTextNode.get(match.textNode);
-            if (!list) {
-                list = [];
-                byTextNode.set(match.textNode, list);
-            }
-            list.push(match);
+            const slices = match.spans && match.spans.length > 0
+                ? match.spans
+                : [{ textNode: match.textNode, startOffset: match.startOffset, endOffset: match.endOffset }];
+            match.elements = [];
+            slices.forEach((slice, idx) => {
+                let list = byTextNode.get(slice.textNode);
+                if (!list) {
+                    list = [];
+                    byTextNode.set(slice.textNode, list);
+                }
+                list.push({
+                    match,
+                    startOffset: slice.startOffset,
+                    endOffset: slice.endOffset,
+                    isPrimary: idx === 0,
+                });
+            });
         }
 
-        for (const [textNode, nodeMatches] of byTextNode) {
+        for (const [textNode, nodeSlices] of byTextNode) {
             const parent = textNode.parentNode;
             if (!parent) continue;
             const text = textNode.textContent || '';
-            nodeMatches.sort((a, b) => a.startOffset - b.startOffset);
+            nodeSlices.sort((a, b) => a.startOffset - b.startOffset);
 
             const fragment = document.createDocumentFragment();
             let cursor = 0;
 
-            for (const match of nodeMatches) {
-                const start = Math.max(cursor, match.startOffset);
-                const end = Math.max(start, match.endOffset);
+            for (const slice of nodeSlices) {
+                const start = Math.max(cursor, slice.startOffset);
+                const end = Math.max(start, slice.endOffset);
                 if (start > cursor) {
                     fragment.appendChild(document.createTextNode(text.slice(cursor, start)));
                 }
                 const span = document.createElement('span');
                 span.className = this.highlightClassName;
                 span.textContent = text.slice(start, end);
-                span.dataset.matchIndex = match.index.toString();
+                span.dataset.matchIndex = slice.match.index.toString();
                 markRendererOwned(span, 'search-highlight');
                 this.ownedSpans.add(span);
                 fragment.appendChild(span);
 
-                match.textNode = (span.firstChild as Text) || textNode;
-                match.element = span;
+                if (slice.isPrimary) {
+                    slice.match.textNode = (span.firstChild as Text) || textNode;
+                    slice.match.element = span;
+                }
+                slice.match.elements?.push(span);
                 cursor = end;
             }
 
@@ -432,12 +594,18 @@ export class SearchEngine {
     private revealIfCollapsed(target: Element): void {
         let cur: HTMLElement | null = target instanceof HTMLElement ? target : target.parentElement;
         while (cur && cur.id !== 'markdown-preview') {
+            if (cur.tagName === 'DETAILS' && !(cur as HTMLDetailsElement).open) {
+                (cur as HTMLDetailsElement).open = true;
+            }
             if (cur.matches('blockquote, .markdown-alert') && cur.style.display === 'none') {
-                const placeholder = cur.previousElementSibling;
-                if (placeholder?.classList.contains('blockquote-placeholder')) {
-                    placeholder.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-                } else {
-                    cur.style.display = '';
+                // Expand without stealing focus away from the Find input.
+                if (!expandCollapsedQuote(cur, { focus: false })) {
+                    const placeholder = cur.previousElementSibling;
+                    if (placeholder?.classList.contains('blockquote-placeholder') && isRendererOwned(placeholder, 'blockquote-placeholder')) {
+                        cur.style.display = '';
+                        cur.removeAttribute('data-flux-collapsed');
+                        placeholder.remove();
+                    }
                 }
             }
             cur = cur.parentElement;
@@ -447,25 +615,42 @@ export class SearchEngine {
     private setActiveMatch(index: number): void {
         if (index < 0 || index >= this.matches.length) return;
 
-        if (this.activeTarget) {
-            this.activeTarget.classList.remove(this.activeHighlightClassName);
-            unmarkRendererOwned(this.activeTarget, 'search-active');
-            this.activeTarget = null;
+        for (const el of this.activeTargets) {
+            el.classList.remove(this.activeHighlightClassName);
+            unmarkRendererOwned(el, 'search-active');
         }
+        this.activeTargets = [];
 
         const match = this.matches[index];
-        const target = match.element;
-        this.revealIfCollapsed(target);
-        target.classList.add(this.activeHighlightClassName);
-        markRendererOwned(target, 'search-active');
-        this.activeTarget = target;
+        const targets = match.elements && match.elements.length > 0 ? match.elements : [match.element];
+        this.revealIfCollapsed(targets[0]);
+        for (const target of targets) {
+            target.classList.add(this.activeHighlightClassName);
+            markRendererOwned(target, 'search-active');
+            this.activeTargets.push(target);
+        }
 
-        if (typeof target.scrollIntoView === 'function') {
-            target.scrollIntoView({
+        if (typeof targets[0].scrollIntoView === 'function') {
+            targets[0].scrollIntoView({
                 behavior: 'smooth',
                 block: 'center',
                 inline: 'nearest'
             });
         }
     }
+}
+
+function hasLineBreakBetween(a: Node, b: Node, stopAt: Element): boolean {
+    const walker = document.createTreeWalker(stopAt, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    walker.currentNode = a;
+    let cur = walker.nextNode();
+    while (cur && cur !== b) {
+        if (cur instanceof Element) {
+            if (cur.tagName === 'BR' || cur.tagName === 'HR' || cur.matches(SKIP_ANCESTOR_SELECTOR) || !INLINE_ELEMENTS.has(cur.tagName)) {
+                return true;
+            }
+        }
+        cur = walker.nextNode();
+    }
+    return false;
 }

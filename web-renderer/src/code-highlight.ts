@@ -140,22 +140,32 @@ export function applyCodeTheme(theme: string): void {
 
 /**
  * Splits a highlighted `<code>` tree into sibling `.code-line` rows while preserving
- * and reopening any multiline ancestor `<span>` wrappers across line breaks.
+ * and reopening any multiline ancestor elements by original node identity (never merging
+ * distinct siblings such as adjacent `<a>` links with different `href` attributes).
  */
 function buildLineNumberedFragment(codeEl: HTMLElement): DocumentFragment {
-    const lines: DocumentFragment[] = [document.createDocumentFragment()];
+    interface LineEntry {
+        fragment: DocumentFragment;
+        clones: WeakMap<Element, Element>;
+    }
+    const newLine = (): LineEntry => ({
+        fragment: document.createDocumentFragment(),
+        clones: new WeakMap(),
+    });
+    const lines: LineEntry[] = [newLine()];
     const openStack: Element[] = [];
 
     function appendToCurrentLine(node: Node): void {
-        const lineFrag = lines[lines.length - 1];
-        let target: Node = lineFrag;
+        const current = lines[lines.length - 1];
+        let target: Node = current.fragment;
         for (const ancestor of openStack) {
-            const last = target.lastChild;
-            if (last instanceof Element && last.tagName === ancestor.tagName && last.className === ancestor.className) {
-                target = last;
+            const existing = current.clones.get(ancestor);
+            if (existing && existing.parentNode === target) {
+                target = existing;
             } else {
                 const clone = ancestor.cloneNode(false) as Element;
                 target.appendChild(clone);
+                current.clones.set(ancestor, clone);
                 target = clone;
             }
         }
@@ -171,19 +181,19 @@ function buildLineNumberedFragment(codeEl: HTMLElement): DocumentFragment {
                     appendToCurrentLine(document.createTextNode(parts[i]));
                 }
                 if (i < parts.length - 1) {
-                    lines.push(document.createDocumentFragment());
+                    lines.push(newLine());
                 }
             }
             return;
         }
         if (node instanceof Element) {
-            openStack.push(node);
             if (!node.hasChildNodes()) {
                 appendToCurrentLine(node.cloneNode(false));
-            } else {
-                for (const child of Array.from(node.childNodes)) {
-                    walk(child);
-                }
+                return;
+            }
+            openStack.push(node);
+            for (const child of Array.from(node.childNodes)) {
+                walk(child);
             }
             openStack.pop();
         }
@@ -194,17 +204,17 @@ function buildLineNumberedFragment(codeEl: HTMLElement): DocumentFragment {
     }
 
     // Trim a single trailing empty line produced by highlight.js's final `\n`.
-    if (lines.length > 1 && !lines[lines.length - 1].hasChildNodes()) {
+    if (lines.length > 1 && !lines[lines.length - 1].fragment.hasChildNodes()) {
         lines.pop();
     }
 
     const result = document.createDocumentFragment();
-    lines.forEach((lineFrag, index) => {
+    lines.forEach((lineEntry, index) => {
         if (index > 0) result.appendChild(document.createTextNode('\n'));
         const span = document.createElement('span');
         span.className = 'code-line';
         span.setAttribute('data-line', String(index + 1));
-        span.appendChild(lineFrag);
+        span.appendChild(lineEntry.fragment);
         result.appendChild(span);
     });
     return result;

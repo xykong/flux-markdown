@@ -13,9 +13,12 @@ export function scrollReadingSurface(x:number,y:number): void {
     const stage=document.querySelector<HTMLElement>('#diagram-focus .focus-stage');
     if(stage)stage.scrollBy(x,y);else window.scrollBy(x,y);
 }
+export function isDiagramFocusOpen(): boolean { return closeCurrent !== undefined; }
 export function closeDiagramFocus(): void { closeCurrent?.(); }
 export function openDiagramFocus(host: HTMLElement): boolean {
     closeCurrent?.();
+    // Single modal owner: close Help before Diagram Focus shields document siblings.
+    if (typeof window.hideHelp === 'function') window.hideHelp();
     const entry=diagramForHost(host);
     if(!entry || !host.isConnected)return false;
     saveReadingState();
@@ -27,14 +30,26 @@ export function openDiagramFocus(host: HTMLElement): boolean {
     const toolbar=document.createElement('div');toolbar.className='focus-toolbar';
     const stage=document.createElement('div');stage.className='focus-stage';stage.tabIndex=0;stage.setAttribute('aria-label',s.diagram);
     const fit=()=>{
-        entry.controls.setFactor(1);
-        const box=entry.drawing.getBoundingClientRect();
-        entry.controls.setFactor(Math.min(1,(stage.clientWidth-32)/Math.max(1,box.width),(stage.clientHeight-44)/Math.max(1,box.height)));
+        const current = diagramForHost(host);
+        if (!current) return;
+        current.controls.setFactor(1);
+        const box=current.drawing.getBoundingClientRect();
+        current.controls.setFactor(Math.min(1,(stage.clientWidth-32)/Math.max(1,box.width),(stage.clientHeight-44)/Math.max(1,box.height)));
         stage.scrollTo(0,0);
     };
     const close=workflowButton(s.close,()=>closeCurrent?.());
     toolbar.append(workflowButton(s.fit,fit),workflowButton(s.actual,()=>entry.controls.setFactor(1)));
-    for(const [action,label] of [['copy',s.copy],['png',s.png],['svg',s.svg]])toolbar.append(workflowButton(label,()=>window.dispatchEvent(new CustomEvent('diagramAction',{detail:{host,action}}))));
+    const focusExportButtons: HTMLButtonElement[] = [];
+    for(const [action,label] of [['copy',s.copy],['png',s.png],['svg',s.svg]]){
+        const btn = workflowButton(label,()=>{
+            if (btn.disabled) return;
+            window.dispatchEvent(new CustomEvent('diagramAction',{detail:{host,action}}));
+        });
+        btn.dataset.diagramAction = action;
+        entry.controls.registerExportButton(btn);
+        focusExportButtons.push(btn);
+        toolbar.append(btn);
+    }
     toolbar.append(close);dialog.append(toolbar,stage);document.body.append(dialog);stage.append(host);
     const hidden=Array.from(document.body.children).filter(el=>el!==dialog && el.id!=='zoom-feedback').map(el=>({el,value:el.getAttribute('aria-hidden')}));
     hidden.forEach(({el})=>el.setAttribute('aria-hidden','true'));
@@ -42,7 +57,7 @@ export function openDiagramFocus(host: HTMLElement): boolean {
     const key=(event:KeyboardEvent)=>{
         if(event.key==='Escape' && document.documentElement.dataset.context==='app'){event.preventDefault();event.stopImmediatePropagation();closeCurrent?.();}
         if(isPlainTab(event)){
-            const buttons=Array.from(dialog.querySelectorAll<HTMLElement>('button,summary,[tabindex="0"]')).filter(el=>el.getClientRects().length>0);
+            const buttons=Array.from(dialog.querySelectorAll<HTMLElement>('button:not([disabled]),summary,[tabindex="0"]')).filter(el=>el.getClientRects().length>0);
             const first=buttons[0],last=buttons[buttons.length-1];
             if(event.shiftKey && document.activeElement===first){event.preventDefault();last?.focus();}
             else if(!event.shiftKey && document.activeElement===last){event.preventDefault();first?.focus();}
@@ -51,6 +66,7 @@ export function openDiagramFocus(host: HTMLElement): boolean {
     document.addEventListener('keydown',key,true);
     closeCurrent=()=>{
         closeCurrent=undefined;document.removeEventListener('keydown',key,true);
+        focusExportButtons.forEach(btn=>entry.controls.unregisterExportButton(btn));
         if(placeholder.isConnected)placeholder.replaceWith(host);
         entry.controls.setFactor(factor);dialog.remove();document.body.style.overflow=overflow;
         hidden.forEach(({el,value})=>{if(value===null)el.removeAttribute('aria-hidden');else el.setAttribute('aria-hidden',value);});

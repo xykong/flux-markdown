@@ -2,6 +2,7 @@
  * Compatibility polyfills for older supported WebKit versions (Safari 14 / macOS 11+):
  * - Object.hasOwn (Safari 15.4+)
  * - structuredClone (Safari 15.4+, required by Vega-Lite and Mermaid pie diagrams at module init)
+ * - Array.prototype.at / String.prototype.at / TypedArray.prototype.at (Safari 15.4+, required by Mermaid classDiagram namespaces)
  */
 function fallbackStructuredClone<T>(value: T, seen = new WeakMap<object, unknown>()): T {
     if (value === null || typeof value !== 'object') return value;
@@ -59,6 +60,28 @@ export function ensureMathCompatibility(): void {
             writable: true,
             value: <T>(value: T): T => fallbackStructuredClone(value),
         });
+    }
+    const atPolyfill = function (this: { length: number; [index: number]: unknown }, n: number): unknown {
+        const len = this.length >>> 0;
+        const intIndex = Math.trunc(n) || 0;
+        const k = intIndex >= 0 ? intIndex : len + intIndex;
+        if (k < 0 || k >= len) return undefined;
+        return this[k];
+    };
+    const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as { at?: (index: number) => unknown } | null;
+    const targets: Array<{ at?: (index: number) => unknown } | null> = [
+        Array.prototype as { at?: (index: number) => unknown },
+        String.prototype as unknown as { at?: (index: number) => unknown },
+        typedArrayProto,
+    ];
+    for (const proto of targets) {
+        if (proto && typeof proto.at !== 'function') {
+            Object.defineProperty(proto, 'at', {
+                configurable: true,
+                writable: true,
+                value: atPolyfill,
+            });
+        }
     }
 }
 ensureMathCompatibility();

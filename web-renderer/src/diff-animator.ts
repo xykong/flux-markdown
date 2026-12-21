@@ -1,6 +1,81 @@
 import { LineDiff, computeCharDiff } from './diff-engine';
 import { rendererLabels } from './renderer-strings';
-import { markRendererOwned } from './renderer-owned';
+import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
+
+interface SavedDiffStyle {
+  classes: string[];
+  prevBackground: string;
+  prevAnimation: string;
+  prevAnimationDelay: string;
+}
+
+const DIFF_TRACKED_CLASSES = [
+  'diff-entering',
+  'diff-exiting',
+  'diff-modified',
+  'diff-added',
+  'diff-removed',
+  'render-diff-block-enter',
+  'render-diff-block-modified',
+];
+
+const diffStyledOriginals = new WeakMap<HTMLElement, SavedDiffStyle>();
+const diffStyledElements = new Set<HTMLElement>();
+
+function recordDiffStyledElement(el: HTMLElement, classes: string[]): void {
+  let saved = diffStyledOriginals.get(el);
+  if (!saved) {
+    saved = {
+      classes: [...classes],
+      prevBackground: el.style.backgroundColor,
+      prevAnimation: el.style.animation,
+      prevAnimationDelay: el.style.animationDelay,
+    };
+    diffStyledOriginals.set(el, saved);
+  } else {
+    for (const cls of classes) {
+      if (!saved.classes.includes(cls)) saved.classes.push(cls);
+    }
+  }
+  diffStyledElements.add(el);
+  markRendererOwned(el, 'diff-styled');
+}
+
+export function restoreDiffStyledElement(target: HTMLElement, original: HTMLElement = target): void {
+  const saved = diffStyledOriginals.get(original);
+  if (!saved) return;
+  for (const cls of saved.classes) {
+    target.classList.remove(cls);
+  }
+  target.style.backgroundColor = saved.prevBackground;
+  target.style.animation = saved.prevAnimation;
+  target.style.animationDelay = saved.prevAnimationDelay;
+  if (!target.style.cssText.trim()) target.removeAttribute('style');
+}
+
+export function clearOwnedDiffMarks(container: HTMLElement): void {
+  // Remove ONLY renderer-owned diff markers (deleted markers, exiting rows, removed chars, gutter badges).
+  container.querySelectorAll<HTMLElement>(
+    '.render-diff-deleted-marker, .source-diff-line.diff-exiting, .source-diff-line-num.diff-exiting, .diff-char-removed, .diff-gutter-badge'
+  ).forEach(el => {
+    if (isRendererOwned(el, 'diff-marker')) el.remove();
+  });
+  // Unwrap renderer-owned added character spans while keeping their text.
+  container.querySelectorAll<HTMLElement>('.diff-char-added').forEach(el => {
+    if (isRendererOwned(el, 'diff-styled')) {
+      el.replaceWith(document.createTextNode(el.textContent || ''));
+    }
+  });
+  // Restore ONLY elements styled by DiffAnimator without touching author inline styles.
+  for (const el of Array.from(diffStyledElements)) {
+    if (!el.isConnected || container.contains(el)) {
+      if (el.isConnected) restoreDiffStyledElement(el, el);
+      diffStyledOriginals.delete(el);
+      diffStyledElements.delete(el);
+      unmarkRendererOwned(el, 'diff-styled');
+    }
+  }
+}
 
 function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -22,6 +97,7 @@ function freezeBackgroundOnAnimationEnd(el: HTMLElement, color: string, animatio
     fired++;
     if (fired < animationCount) return;
     el.removeEventListener('animationend', handler);
+    if (!diffStyledOriginals.has(el)) return;
     el.style.backgroundColor = color;
     el.style.animation = 'none';
   };
@@ -31,7 +107,9 @@ function freezeBackgroundOnAnimationEnd(el: HTMLElement, color: string, animatio
 /** Builds clean static source HTML for exports/printing with zero diff history or deleted rows. */
 export function buildCleanStaticSourceHTML(text: string, theme: string): string {
   const themeClass = theme === 'dark' ? 'source-view-dark' : 'source-view-light';
-  const lines = text.split('\n');
+  // Match computeLineDiff(..., { sourceView: true }) line-ending normalization for CRLF/CR parity.
+  const normalized = text.replace(/\r\n?/g, '\n');
+  const lines = normalized.split('\n');
   let gutterHtml = '';
   let contentHtml = '';
   for (let i = 0; i < lines.length; i++) {
@@ -110,6 +188,7 @@ export class DiffAnimator {
       container.querySelectorAll<HTMLElement>('.source-diff-line.diff-exiting, .source-diff-line-num.diff-exiting')
     );
     for (const el of exiting) {
+      markRendererOwned(el, 'diff-marker');
       if (reducedMotion) {
         el.remove();
       } else {
@@ -125,9 +204,20 @@ export class DiffAnimator {
       }
     }
 
+    container.querySelectorAll<HTMLElement>('.diff-char-removed, .diff-gutter-badge').forEach(el => {
+      markRendererOwned(el, 'diff-marker');
+    });
+    container.querySelectorAll<HTMLElement>('.diff-char-added').forEach(el => {
+      recordDiffStyledElement(el, ['diff-char-added']);
+    });
+    container.querySelectorAll<HTMLElement>('.source-diff-line-num.diff-added, .source-diff-line-num.diff-modified, .source-diff-line-num.diff-entering').forEach(el => {
+      recordDiffStyledElement(el, DIFF_TRACKED_CLASSES.filter(c => el.classList.contains(c)));
+    });
+
     const addBg  = getComputedStyle(document.documentElement).getPropertyValue('--diff-add-bg').trim();
     const modBg  = getComputedStyle(document.documentElement).getPropertyValue('--diff-mod-bg').trim();
     for (const el of container.querySelectorAll<HTMLElement>('.source-diff-line.diff-entering')) {
+      recordDiffStyledElement(el, DIFF_TRACKED_CLASSES.filter(c => el.classList.contains(c)));
       const color = el.classList.contains('diff-modified') ? modBg : addBg;
       if (reducedMotion) {
         el.style.backgroundColor = color;
@@ -210,12 +300,14 @@ export class DiffAnimator {
       if (!blockType) continue;
 
       if (blockType === 'added') {
+        recordDiffStyledElement(el, ['render-diff-block-enter']);
         el.classList.add('render-diff-block-enter');
         el.style.animationDelay = `${staggerIdx * 30}ms`;
         staggerIdx++;
         // render-diff-block-enter fires 2 animations: diff-line-enter + diff-add-pulse
         freezeBackgroundOnAnimationEnd(el, addBg, 2);
       } else {
+        recordDiffStyledElement(el, ['render-diff-block-modified']);
         el.classList.add('render-diff-block-modified');
         freezeBackgroundOnAnimationEnd(el, modBg, 1);
       }

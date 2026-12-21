@@ -7,11 +7,83 @@ let nextID = 0;
 const completed = new Map<string, string>();
 const pending = new Map<string, { host: Element; action: string; generation: string }>();
 
-function stripSVGDataFragment(source: string): string {
+function splitSVGDataSource(source: string): { base: string; fragment: string } {
     const comma = source.indexOf(',');
-    if (comma < 0) return source;
+    if (comma < 0) return { base: source, fragment: '' };
     const hash = source.indexOf('#', comma + 1);
-    return hash >= 0 ? source.slice(0, hash) : source;
+    if (hash < 0) return { base: source, fragment: '' };
+    return { base: source.slice(0, hash), fragment: source.slice(hash + 1) };
+}
+
+function decodeSVGDataURI(base: string): SVGSVGElement | null {
+    if (!/^data:image\/svg\+xml[;,]/i.test(base)) return null;
+    const comma = base.indexOf(',');
+    if (comma < 0) return null;
+    try {
+        const xml = /;base64$/i.test(base.slice(0, comma))
+            ? new TextDecoder().decode(Uint8Array.from(atob(base.slice(comma + 1)), c => c.charCodeAt(0)))
+            : decodeURIComponent(base.slice(comma + 1));
+        const parsed = new DOMParser().parseFromString(sanitizeDiagramHTML(xml), 'image/svg+xml');
+        if (parsed.querySelector('parsererror') || parsed.documentElement.localName !== 'svg') return null;
+        return parsed.documentElement as unknown as SVGSVGElement;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Resolves supported SVG view fragments (`#<viewId>` targeting a `<view>` element, or
+ * `#svgView(viewBox(x,y,w,h)[;preserveAspectRatio(...)])`) onto the root `<svg>`.
+ * Returns `false` if a fragment is present but unsupported or unresolvable so we never
+ * silently export the wrong crop.
+ */
+function applySVGViewFragment(svg: SVGSVGElement, rawFragment: string): boolean {
+    if (!rawFragment) return true;
+    let fragment = rawFragment;
+    try { fragment = decodeURIComponent(rawFragment); } catch { /* keep literal */ }
+    if (!fragment || /^gh-(?:dark|light)-mode-only$/i.test(fragment)) return true;
+
+    const svgViewMatch = /^svgView\((.*)\)$/i.exec(fragment);
+    if (svgViewMatch) {
+        const params = svgViewMatch[1].split(';').map(s => s.trim()).filter(Boolean);
+        if (!params.length) return false;
+        let applied = false;
+        for (const param of params) {
+            const vb = /^viewBox\(\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:\s*,\s*|\s+)[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:\s*,\s*|\s+)[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:\s*,\s*|\s+)[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*\)$/i.exec(param);
+            if (vb) {
+                const nums = vb[1].split(/[\s,]+/).map(Number);
+                if (nums.length !== 4 || !nums.every(Number.isFinite) || nums[2] <= 0 || nums[3] <= 0) return false;
+                svg.setAttribute('viewBox', nums.join(' '));
+                svg.setAttribute('width', String(nums[2]));
+                svg.setAttribute('height', String(nums[3]));
+                applied = true;
+                continue;
+            }
+            const par = /^preserveAspectRatio\(\s*([a-zA-Z0-9\s]+)\s*\)$/i.exec(param);
+            if (par) {
+                svg.setAttribute('preserveAspectRatio', par[1].trim());
+                applied = true;
+                continue;
+            }
+            // Any unsupported svgView parameter (e.g., transform/zoomAndPan/viewTarget) cannot be faithfully cropped.
+            return false;
+        }
+        return applied;
+    }
+
+    // Named `<view id="...">` fragment.
+    const views = Array.from(svg.querySelectorAll('view'));
+    const matchingView = views.find(v => v.getAttribute('id') === fragment);
+    if (!matchingView) return false;
+    const vbAttr = (matchingView.getAttribute('viewBox') || '').trim();
+    const nums = vbAttr.split(/[\s,]+/).map(Number);
+    if (nums.length !== 4 || !nums.every(Number.isFinite) || nums[2] <= 0 || nums[3] <= 0) return false;
+    svg.setAttribute('viewBox', nums.join(' '));
+    svg.setAttribute('width', String(nums[2]));
+    svg.setAttribute('height', String(nums[3]));
+    const par = matchingView.getAttribute('preserveAspectRatio');
+    if (par) svg.setAttribute('preserveAspectRatio', par);
+    return true;
 }
 
 export function canExportDiagramHost(host: Element): boolean {
@@ -19,8 +91,12 @@ export function canExportDiagramHost(host: Element): boolean {
     if (!entry) return false;
     if (entry.drawing instanceof SVGSVGElement) return true;
     const img = entry.drawing as HTMLImageElement;
-    const source = img.currentSrc || img.src || img.getAttribute('src') || '';
-    return /^data:image\/svg\+xml[;,]/i.test(source);
+    const rawSource = img.currentSrc || img.src || img.getAttribute('src') || '';
+    const { base, fragment } = splitSVGDataSource(rawSource);
+    if (!/^data:image\/svg\+xml[;,]/i.test(base)) return false;
+    if (!fragment || /^gh-(?:dark|light)-mode-only$/i.test(fragment)) return true;
+    const parsed = decodeSVGDataURI(base);
+    return !!parsed && applySVGViewFragment(parsed, fragment);
 }
 
 export function diagramSVG(host: Element): string {
@@ -38,13 +114,11 @@ export function diagramSVG(host: Element): string {
         });
     } else {
         const rawSource = (entry.drawing as HTMLImageElement).currentSrc || (entry.drawing as HTMLImageElement).src || (entry.drawing as HTMLImageElement).getAttribute('src') || '';
-        const source = stripSVGDataFragment(rawSource);
-        if (!/^data:image\/svg\+xml[;,]/i.test(source)) throw new Error('SVG source unavailable');
-        const comma = source.indexOf(',');
-        const xml = /;base64$/i.test(source.slice(0, comma)) ? new TextDecoder().decode(Uint8Array.from(atob(source.slice(comma + 1)), c => c.charCodeAt(0))) : decodeURIComponent(source.slice(comma + 1));
-        const parsed = new DOMParser().parseFromString(sanitizeDiagramHTML(xml), 'image/svg+xml');
-        if (parsed.querySelector('parsererror') || parsed.documentElement.localName !== 'svg') throw new Error('SVG unavailable');
-        svg = parsed.documentElement as unknown as SVGSVGElement;
+        const { base, fragment } = splitSVGDataSource(rawSource);
+        const parsed = decodeSVGDataURI(base);
+        if (!parsed) throw new Error('SVG source unavailable');
+        if (!applySVGViewFragment(parsed, fragment)) throw new Error('SVG view fragment unsupported');
+        svg = parsed;
     }
     const box = (svg.getAttribute('viewBox') || '').trim().split(/[ ,]+/).map(Number);
     const width = box.length === 4 ? box[2] : Number(svg.getAttribute('width'));

@@ -1214,6 +1214,13 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         }
         return true;
         """),
+        ("production host HTML package bridge end-to-end", """
+        await window.renderMarkdown(
+          '# Host Export\\n\\n![PNG](pixel.png)\\n\\n<picture><source srcset="dark.png 2x, https://example.com/r.png 1x"><img src="light.png"></picture>\\n\\n`__FLUX_EXPORT_IMG_SLOT_0__`',
+          { context: 'app', baseUrl: imageBase, renderVersion: 9 }
+        );
+        return true;
+        """),
         ("source line numbers toggle, static source export, and CSP meta", """
         window.renderSource('line 1\\nline 2\\nline 3', 'light', 'line 0\\nline 1\\nline 2\\nline 3', { format: 'markdown', context: 'app', showLineNumbers: true });
         if (document.documentElement.getAttribute('data-line-numbers') !== 'true') {
@@ -1346,6 +1353,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
     private var defaultAllowedURLs: Set<URL> = []
     private var appBoundaryAllowedURLs: Set<URL> = []
     private var quickLookBoundaryAllowedURLs: Set<URL> = []
+    private var hostExportAnalysis: MarkdownImageDataCollector.AnalysisResult!
     private var imageDirectoryURL: URL!
 
     func run() {
@@ -1377,8 +1385,9 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         let imageDirectory = URL(fileURLWithPath: CommandLine.arguments[2])
         imageDirectoryURL = imageDirectory
         let imageURL = imageDirectory.appendingPathComponent("pixel.png")
-        let png1x1 = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==")!
-        let png2x1 = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")!
+        // CRC- and zlib-verified 1x1 RGBA PNG and 2x1 RGBA PNG fixtures.
+        let png1x1 = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")!
+        let png2x1 = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEElEQVR4nGNg+A+EDP//AwAO+gP9Tfzk5AAAAABJRU5ErkJggg==")!
         try! png1x1.write(to: imageURL)
         let images = LocalSchemeHandler()
         imageScheme = images
@@ -1432,6 +1441,13 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         allowed.formUnion(MarkdownImageDataCollector.referencedLocalImageURLs(
             from: specialDir.appendingPathComponent("doc.md"), content: "![inside](inside.png)"))
         defaultAllowedURLs = allowed
+        hostExportAnalysis = MarkdownImageDataCollector.analyze(
+            from: markdownURL,
+            content: "# Host Export\n\n![PNG](pixel.png)\n\n<picture><source srcset=\"dark.png 2x, https://example.com/r.png 1x\"><img src=\"light.png\"></picture>",
+            limits: .hostApp,
+            includeInlinePayload: false,
+            absoluteImageFolders: [imageDirectory]
+        )
         images.allowedFileURLs = allowed
         config.setURLSchemeHandler(images, forURLScheme: "local-md")
         webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600), configuration: config)
@@ -1526,7 +1542,14 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         if index == cases.count { print("PASS all \(cases.count) real WebKit cases"); exit(0) }
         let (name, js) = cases[index]
         // Configure per-case image allowlist and resource ceiling to reflect real app vs Quick Look boundaries.
-        if name == "production image count boundaries (quicklook 32 vs app >32)" {
+        if name == "production host HTML package bridge end-to-end" {
+            imageScheme.limits = .hostApp
+            imageScheme.setAuthorizedResources(
+                hostExportAnalysis.authorizedResources,
+                baseDirectory: hostExportAnalysis.canonicalBaseDirectory,
+                prefixAliases: hostExportAnalysis.prefixAliases
+            )
+        } else if name == "production image count boundaries (quicklook 32 vs app >32)" {
             imageScheme.limits = .default
             imageScheme.allowedFileURLs = quickLookBoundaryAllowedURLs
         } else if name == "app image count exceeds quicklook limit" {
@@ -1607,6 +1630,34 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         webView.callAsyncJavaScript(viewportGeometry + "\n" + js, arguments: ["strictTiming": ProcessInfo.processInfo.environment["CI"] == nil, "needsFocus":focusWindow != nil, "expectedWidth":size.width, "expectedHeight":size.height, "imageBase": CommandLine.arguments[2], "absoluteImageBase": URL(fileURLWithPath: CommandLine.arguments[2]).resolvingSymlinksInPath().path, "svgMarkdown": svgMarkdown, "svgImageData": svgImageData, "sizingSVGData": sizingSVGData], in: nil, in: .page) { result in
             switch result {
             case .success(let value) where value as? Bool == true:
+                if name == "production host HTML package bridge end-to-end" {
+                    let snapshot = self.imageScheme.currentAuthorizedResourcesSnapshot()
+                    self.webView.callAsyncJavaScript(RendererExportPreparation.htmlPackageScript, arguments: [:], in: nil, in: .page) { pkgResult in
+                        switch pkgResult {
+                        case .success(let raw):
+                            guard let decoded = RendererExportPreparation.decode(raw), case .readyPackage(let pkg) = decoded else {
+                                fputs("FAIL host HTML package decode mismatch: \(String(describing: raw))\n", stderr); exit(1)
+                            }
+                            guard pkg.slots.count == 3 else {
+                                fputs("FAIL host HTML package expected 3 slots, got \(pkg.slots.count)\n", stderr); exit(1)
+                            }
+                            let assembled = HTMLExportAssembler.assemble(package: pkg, snapshot: snapshot)
+                            guard case .success(let finalHTML) = assembled else {
+                                fputs("FAIL host HTML package assembly failed: \(assembled)\n", stderr); exit(1)
+                            }
+                            guard finalHTML.contains("data:image/png;base64,"),
+                                  finalHTML.contains("https://example.com/r.png 1x"),
+                                  finalHTML.contains("__FLUX_EXPORT_IMG_SLOT_0__"),
+                                  !finalHTML.contains("local-md://") else {
+                                fputs("FAIL host HTML assembled output invariant failed\n", stderr); exit(1)
+                            }
+                            print("PASS \(name)"); self.index += 1; self.next()
+                        case .failure(let err):
+                            fputs("FAIL host HTML package JS error: \(err)\n", stderr); exit(1)
+                        }
+                    }
+                    return
+                }
                 if name == "native production clipboard byte boundaries", self.boundaryRequestCount != 7 {
                     print("FAIL boundary requests did not traverse native bridge"); exit(1)
                 }

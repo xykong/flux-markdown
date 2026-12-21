@@ -119,19 +119,64 @@ export function navigateReadingHistory(direction: number): void {
     if(next<0 || next>=history.length)return;
     history[cursor]=captureReadingState();cursor=next;restoreReadingState(history[cursor]);updateNavigation();
 }
+let navContainer: HTMLElement | null = null;
+let navBackButton: HTMLButtonElement | null = null;
+let navForwardButton: HTMLButtonElement | null = null;
+
+function resolveShellNavigation(): { nav: HTMLElement; back: HTMLButtonElement; forward: HTMLButtonElement } | null {
+    const preview = document.getElementById('markdown-preview');
+    if (navContainer && navBackButton && navForwardButton && navContainer.isConnected && (!preview || !preview.contains(navContainer))) {
+        return { nav: navContainer, back: navBackButton, forward: navForwardButton };
+    }
+    const shell = document.getElementById('reading-toolbar') || document.getElementById('reading-controls');
+    const candidate = shell?.querySelector<HTMLElement>(':scope > #reading-navigation')
+        ?? document.getElementById('reading-navigation');
+    if (candidate && (!preview || !preview.contains(candidate))) {
+        const buttons = candidate.querySelectorAll<HTMLButtonElement>('button');
+        if (buttons.length >= 2) {
+            navContainer = candidate;
+            navBackButton = buttons[0];
+            navForwardButton = buttons[1];
+            return { nav: navContainer, back: navBackButton, forward: navForwardButton };
+        }
+    }
+    navContainer = null;
+    navBackButton = null;
+    navForwardButton = null;
+    return null;
+}
+
 export function updateNavigation(back?: boolean, forward?: boolean): void {
     if(back!==undefined)nativeHistory=true;
-    const nav=document.getElementById('reading-navigation');
-    const buttons=nav?.querySelectorAll('button');
-    if(buttons){buttons[0].disabled=back===undefined ? cursor<=0 : !back;buttons[1].disabled=forward===undefined ? cursor<0 || cursor>=history.length-1 : !forward;}
+    const resolved = resolveShellNavigation();
+    if(resolved){
+        resolved.back.disabled=back===undefined ? cursor<=0 : !back;
+        resolved.forward.disabled=forward===undefined ? cursor<0 || cursor>=history.length-1 : !forward;
+    }
 }
 function installNavigation(): void {
     if(document.documentElement.dataset.context!=='app')return;
-    let nav=document.getElementById('reading-navigation');
+    let resolved = resolveShellNavigation();
     const s=workflowLabels();
-    if(!nav){nav=document.createElement('span');nav.id='reading-navigation';nav.append(workflowButton('←',()=>navigateReadingHistory(-1)),workflowButton('→',()=>navigateReadingHistory(1)));document.getElementById('reading-toolbar')?.prepend(nav);if(!nav.isConnected)document.getElementById('reading-controls')?.prepend(nav);}
-    const buttons=nav.querySelectorAll('button');
-    if(buttons.length>=2){buttons[0].title=s.back;buttons[0].setAttribute('aria-label',s.back);buttons[1].title=s.forward;buttons[1].setAttribute('aria-label',s.forward);}
+    if(!resolved){
+        const shell = document.getElementById('reading-toolbar') || document.getElementById('reading-controls');
+        if (shell) {
+            const nav=document.createElement('span');
+            nav.id='reading-navigation';
+            const backBtn = workflowButton('←',()=>navigateReadingHistory(-1));
+            const forwardBtn = workflowButton('→',()=>navigateReadingHistory(1));
+            nav.append(backBtn, forwardBtn);
+            shell.prepend(nav);
+            navContainer = nav;
+            navBackButton = backBtn;
+            navForwardButton = forwardBtn;
+            resolved = { nav, back: backBtn, forward: forwardBtn };
+        }
+    }
+    if(resolved){
+        resolved.back.title=s.back; resolved.back.setAttribute('aria-label',s.back);
+        resolved.forward.title=s.forward; resolved.forward.setAttribute('aria-label',s.forward);
+    }
     if(!nativeHistory)updateNavigation();post('availability');
 }
 document.addEventListener('keydown',event=>{

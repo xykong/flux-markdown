@@ -106,6 +106,7 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
                 entry.timer = timer; timers.add(timer);
             } else {
                 const failure = document.createElement(originalMathSource(block) !== undefined && block.tagName === 'SPAN' ? 'span' : 'div'); failure.className = 'block-copy-error';
+                markRendererOwned(failure, 'error-node');
                 const select = document.createElement('button'); select.type = 'button'; select.textContent = strings[3];
                 select.addEventListener('click', event => {
                     event.preventDefault(); event.stopPropagation();

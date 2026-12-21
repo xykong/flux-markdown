@@ -74,6 +74,22 @@ export class ReadingStatus {
         this.lastText = text;
         this.update();
     }
+    clear(): void {
+        if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+        this.headings = [];
+        this.lastText = undefined;
+        this.parent.textContent = '';
+        this.current.textContent = '';
+        this.path.title = '';
+        this.file.textContent = '';
+        this.file.title = '';
+        this.progress.textContent = '';
+        this.progress.hidden = true;
+        this.updated.textContent = '';
+        this.updated.hidden = true;
+        delete this.updated.dataset.waiting;
+        this.element.hidden = true;
+    }
     /** A paused Follow shows that the file changed until the view updates again. */
     waiting(on: boolean): void {
         if (this.timer) { clearTimeout(this.timer); this.timer = null; }

@@ -4,10 +4,12 @@ import { preprocessMermaidGanttTaskColons, preprocessMermaidNewlines } from './m
 import { rendererLabels } from './renderer-strings';
 import { sanitizeDiagramHTML } from './safe-html';
 import { markRendererOwned } from './renderer-owned';
-import { rememberDiagramSource } from './diagram-source-store';
+import { originalDiagramSource, rememberDiagramSource } from './diagram-source-store';
+import { rebindMermaidSVG } from './mermaid-layout';
 
 let mermaidInstance: typeof import('mermaid')['default'] | null = null;
 let mermaidCurrentTheme: string | null = null;
+let mermaidRenderCounter = 0;
 let graphvizInstance: { dot: (src: string) => string } | null = null;
 
 export function copySourceRange(from: Element, to: Element): void {
@@ -47,8 +49,9 @@ export async function renderMermaidDiagrams(
 
         for (const div of mermaidDivs) {
             if (!isCurrent()) return;
-            const code = div.getAttribute('data-mermaid-source') ?? (div.textContent || '');
-            div.setAttribute('data-mermaid-source', code);
+            const stored = originalDiagramSource(div);
+            const code = stored?.source ?? (div.textContent || '');
+            rememberDiagramSource(div, 'mermaid', code);
             const processedCode = preprocessMermaidNewlines(
                 preprocessMermaidGanttTaskColons(code)
             );
@@ -155,7 +158,6 @@ export async function renderVegaDiagrams(
             const wrapper = document.createElement('div');
             wrapper.className = 'vega-diagram';
             wrapper.setAttribute('data-vega-kind', isVegaLite ? 'vega-lite' : 'vega');
-            wrapper.setAttribute('data-vega-source', src);
             rememberDiagramSource(wrapper, isVegaLite ? 'vega-lite' : 'vega', src);
             wrapper.innerHTML = sanitizeDiagramHTML(svgStr);
             copySourceRange(pre, wrapper);
@@ -168,6 +170,7 @@ export async function renderVegaDiagrams(
             const errDiv = document.createElement('div');
             errDiv.className = 'vega-error';
             errDiv.textContent = `${rendererLabels().vegaError}: ${msg}`;
+            copySourceRange(pre, errDiv);
             markRendererOwned(errDiv, 'error-node');
             pre.insertAdjacentElement('afterend', errDiv);
         } finally {
@@ -184,44 +187,68 @@ export async function refreshThemeDependentDiagrams(
     logToSwift: (msg: string) => void
 ): Promise<void> {
     const mermaidTheme: 'dark' | 'default' = theme === 'dark' ? 'dark' : 'default';
-    const mermaidDivs = Array.from(outputDiv.querySelectorAll<HTMLElement>('.mermaid[data-mermaid-source]'))
-        .filter(div => !div.querySelector('.mermaid-error'));
-    if (mermaidDivs.length > 0 && mermaidInstance) {
-        if (mermaidCurrentTheme !== mermaidTheme) {
-            mermaidInstance.initialize({ startOnLoad: false, theme: mermaidTheme, suppressErrorRendering: true });
-            mermaidCurrentTheme = mermaidTheme;
-        }
-        for (const div of mermaidDivs) {
-            if (!isCurrent() || !div.isConnected) return;
-            const code = div.getAttribute('data-mermaid-source') || '';
-            const processedCode = preprocessMermaidNewlines(preprocessMermaidGanttTaskColons(code));
-            const id = div.id || `mermaid-theme-${Date.now()}`;
-            try {
-                const { svg } = await mermaidInstance.render(id + '-svg', processedCode);
-                if (!isCurrent() || !div.isConnected) return;
-                const viewport = div.querySelector('.mermaid-viewport');
-                const sanitized = sanitizeDiagramHTML(svg);
-                if (viewport) viewport.innerHTML = sanitized;
-                else div.innerHTML = sanitized;
-            } catch {
-                // Keep existing diagram on theme refresh failure.
+    // Also check a focused diagram host moved out of `#markdown-preview` into `#diagram-focus`.
+    const scopeRoots: Element[] = [outputDiv];
+    const focusDialog = document.getElementById('diagram-focus');
+    if (focusDialog) scopeRoots.push(focusDialog);
+
+    const mermaidDivs = queryRoots(scopeRoots, '.mermaid')
+        .filter((div): div is HTMLElement => div instanceof HTMLElement && !div.querySelector('.mermaid-error') && !!originalDiagramSource(div));
+    if (mermaidDivs.length > 0) {
+        try {
+            if (!mermaidInstance) {
+                const mermaidModule = await import('mermaid');
+                if (!isCurrent()) return;
+                mermaidInstance = mermaidModule.default;
             }
+            if (mermaidCurrentTheme !== mermaidTheme) {
+                mermaidInstance.initialize({ startOnLoad: false, theme: mermaidTheme, suppressErrorRendering: true });
+                mermaidCurrentTheme = mermaidTheme;
+            }
+            for (const div of mermaidDivs) {
+                if (!isCurrent() || !div.isConnected) return;
+                const code = originalDiagramSource(div)?.source || '';
+                if (!code) continue;
+                const processedCode = preprocessMermaidNewlines(preprocessMermaidGanttTaskColons(code));
+                // Use a fresh unique render ID so Mermaid never removes the live SVG before parsing succeeds.
+                const freshRenderId = `mermaid-theme-${++mermaidRenderCounter}`;
+                try {
+                    const { svg } = await mermaidInstance.render(freshRenderId, processedCode);
+                    if (!isCurrent() || !div.isConnected) return;
+                    const viewport = div.querySelector<HTMLElement>('.mermaid-viewport');
+                    const sanitized = sanitizeDiagramHTML(svg);
+                    if (viewport) {
+                        viewport.innerHTML = sanitized;
+                        const newSvg = viewport.querySelector('svg');
+                        if (newSvg) rebindMermaidSVG(div, newSvg);
+                    } else {
+                        div.innerHTML = sanitized;
+                    }
+                } catch {
+                    // Keep existing diagram intact on theme refresh failure.
+                }
+            }
+        } catch {
+            // Keep existing Mermaid output if module unavailable.
         }
     }
 
-    const vegaDivs = Array.from(outputDiv.querySelectorAll<HTMLElement>('.vega-diagram[data-vega-source]'));
+    const vegaDivs = queryRoots(scopeRoots, '.vega-diagram')
+        .filter((div): div is HTMLElement => div instanceof HTMLElement && !!originalDiagramSource(div));
     if (vegaDivs.length > 0) {
         try {
             const vegaModule = await import('vega');
             if (!isCurrent()) return;
-            const needsVL = vegaDivs.some(d => d.getAttribute('data-vega-kind') === 'vega-lite');
+            const needsVL = vegaDivs.some(d => (originalDiagramSource(d)?.language ?? d.getAttribute('data-vega-kind')) === 'vega-lite');
             const vegaLiteModule = needsVL ? await import('vega-lite') : null;
             if (!isCurrent()) return;
             const isDark = theme === 'dark';
             for (const div of vegaDivs) {
                 if (!isCurrent() || !div.isConnected) return;
-                const src = div.getAttribute('data-vega-source') || '';
-                const isVL = div.getAttribute('data-vega-kind') === 'vega-lite';
+                const stored = originalDiagramSource(div);
+                const src = stored?.source || '';
+                if (!src) continue;
+                const isVL = (stored?.language ?? div.getAttribute('data-vega-kind')) === 'vega-lite';
                 let view: InstanceType<(typeof import('vega'))['View']> | null = null;
                 try {
                     const rawSpec = JSON.parse(src);
@@ -284,6 +311,7 @@ export async function renderGraphvizDiagrams(
             const errDiv = document.createElement('div');
             errDiv.className = 'graphviz-error';
             errDiv.textContent = `${rendererLabels().graphvizError}: ${rendererLabels().emptyGraphvizSource}`;
+            copySourceRange(pre, errDiv);
             markRendererOwned(errDiv, 'error-node');
             pre.insertAdjacentElement('afterend', errDiv);
             continue;
@@ -306,6 +334,7 @@ export async function renderGraphvizDiagrams(
             const errDiv = document.createElement('div');
             errDiv.className = 'graphviz-error';
             errDiv.textContent = `${rendererLabels().graphvizError}: ${msg}`;
+            copySourceRange(pre, errDiv);
             markRendererOwned(errDiv, 'error-node');
             pre.insertAdjacentElement('afterend', errDiv);
         }

@@ -58,6 +58,17 @@ export async function waitForExportReady(
         }
     }
 
+    const svgImages = Array.from(root.querySelectorAll('svg image'));
+    for (const svgImg of svgImages) {
+        if (svgImg.classList.contains('image-load-failed')) {
+            throw new Error('Cannot export: an SVG image failed to load');
+        }
+        const href = svgImg.getAttribute('href') ?? svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? '';
+        if (href && !href.startsWith('data:') && !href.startsWith('blob:') && !href.startsWith('local-md:') && !/^https?:/i.test(href)) {
+            throw new Error('Cannot export: an SVG image reference could not be resolved');
+        }
+    }
+
     const images = imgs.map(img => {
         const check = () => { if (img.naturalWidth === 0) throw new Error('Cannot export: an image failed to load'); };
         if (img.complete) return Promise.resolve().then(check);

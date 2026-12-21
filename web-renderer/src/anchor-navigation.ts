@@ -24,9 +24,9 @@ export function findElementByAnchor(anchorId: string): HTMLElement | null {
     const previewRoot = document.getElementById('markdown-preview');
     const scope: ParentNode = previewRoot ?? document;
 
-    // Fast path: check exact ID inside preview scope first.
+    // Fast path: check exact ID inside preview scope first (excluding previewRoot itself).
     const exactMatch = document.getElementById(anchorId);
-    if (exactMatch && (!previewRoot || previewRoot.contains(exactMatch))) {
+    if (exactMatch && (!previewRoot || (exactMatch !== previewRoot && previewRoot.contains(exactMatch)))) {
         return exactMatch;
     }
 

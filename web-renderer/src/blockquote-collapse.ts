@@ -1,6 +1,6 @@
 import { readingLabels, updateReadingControlsLayout } from './reading-controls';
 import { currentRendererLanguage, type SupportedLanguage } from './renderer-strings';
-import { markRendererOwned } from './renderer-owned';
+import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 
 const expandOneLabels: Record<SupportedLanguage, string> = {
     en: 'Expand quote',
@@ -11,11 +11,39 @@ const expandOneLabels: Record<SupportedLanguage, string> = {
     ar: 'توسيع الاقتباس',
 };
 
+interface CollapsedRecord {
+    placeholder: HTMLButtonElement;
+    prevDisplay: string;
+    owner: BlockquoteCollapse;
+}
+
+const collapsedByTarget = new WeakMap<HTMLElement, CollapsedRecord>();
+
+/**
+ * Expands a blockquote collapsed by `BlockquoteCollapse` without mutating author-hidden quotes.
+ * Pass `{ focus: false }` for programmatic reveals such as Find-in-Page so focus stays in the search input.
+ */
+export function expandCollapsedQuote(target: HTMLElement, options: { focus?: boolean } = {}): boolean {
+    const record = collapsedByTarget.get(target);
+    if (!record) return false;
+    record.owner.expandQuote(target, options);
+    return true;
+}
+
+export function isRendererCollapsedQuote(target: Element): boolean {
+    return target instanceof HTMLElement && collapsedByTarget.has(target);
+}
+
+export function originalDisplayForCollapsedQuote(target: Element): string | undefined {
+    return target instanceof HTMLElement ? collapsedByTarget.get(target)?.prevDisplay : undefined;
+}
+
 export class BlockquoteCollapse {
     private container: HTMLElement;
     private preview: HTMLElement;
     private collapsed: boolean = false;
     private button: HTMLButtonElement;
+    private ownedRecords = new Map<HTMLElement, CollapsedRecord>();
 
     constructor(containerId: string, previewId: string) {
         const containerEl = document.getElementById(containerId);
@@ -56,12 +84,40 @@ export class BlockquoteCollapse {
         return this.collapsed;
     }
 
-    private targets(): NodeListOf<HTMLElement> {
-        return this.preview.querySelectorAll<HTMLElement>('blockquote, .markdown-alert');
+    public expandQuote(target: HTMLElement, options: { focus?: boolean } = {}): void {
+        const record = this.ownedRecords.get(target);
+        if (!record) return;
+        this.ownedRecords.delete(target);
+        collapsedByTarget.delete(target);
+        target.style.display = record.prevDisplay;
+        target.removeAttribute('data-flux-collapsed');
+        unmarkRendererOwned(record.placeholder, 'blockquote-placeholder');
+        record.placeholder.remove();
+        this.syncAggregateButtonState();
+        if (options.focus) {
+            if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
+            target.focus({ preventScroll: true });
+        }
+    }
+
+    private pruneOrphans(): void {
+        for (const [target, record] of Array.from(this.ownedRecords.entries())) {
+            if (!this.preview.contains(target) || target.previousElementSibling !== record.placeholder) {
+                unmarkRendererOwned(record.placeholder, 'blockquote-placeholder');
+                record.placeholder.remove();
+                this.ownedRecords.delete(target);
+                collapsedByTarget.delete(target);
+            }
+        }
+    }
+
+    private targets(): HTMLElement[] {
+        return Array.from(this.preview.querySelectorAll<HTMLElement>('blockquote, .markdown-alert'));
     }
 
     private syncAggregateButtonState(): void {
-        const remainingPlaceholders = this.preview.querySelectorAll('.blockquote-placeholder').length;
+        this.pruneOrphans();
+        const remainingPlaceholders = this.ownedRecords.size;
         const labels = readingLabels();
         if (remainingPlaceholders === 0) {
             this.collapsed = false;
@@ -79,10 +135,18 @@ export class BlockquoteCollapse {
     }
 
     private collapseAll(): void {
+        this.pruneOrphans();
         this.targets().forEach(el => {
-            if (el.previousElementSibling?.classList.contains('blockquote-placeholder')) return;
+            if (this.ownedRecords.has(el)) return;
+            // Never override author-hidden blockquotes (`style="display:none"` or `hidden`).
+            if (el.hidden || el.style.display === 'none') return;
+            const prevDisplay = el.style.display;
             const placeholder = this.createPlaceholder(el);
+            const record: CollapsedRecord = { placeholder, prevDisplay, owner: this };
+            this.ownedRecords.set(el, record);
+            collapsedByTarget.set(el, record);
             el.before(placeholder);
+            el.setAttribute('data-flux-collapsed', 'true');
             el.style.display = 'none';
         });
         const labels = readingLabels();
@@ -92,9 +156,20 @@ export class BlockquoteCollapse {
     }
 
     private expandAll(): void {
-        this.preview.querySelectorAll<HTMLElement>('.blockquote-placeholder').forEach(p => p.remove());
-        this.targets().forEach(el => {
-            el.style.display = '';
+        this.pruneOrphans();
+        for (const [target, record] of Array.from(this.ownedRecords.entries())) {
+            if (this.preview.contains(target)) {
+                target.style.display = record.prevDisplay;
+                target.removeAttribute('data-flux-collapsed');
+            }
+            unmarkRendererOwned(record.placeholder, 'blockquote-placeholder');
+            record.placeholder.remove();
+            this.ownedRecords.delete(target);
+            collapsedByTarget.delete(target);
+        }
+        // Clean up any detached renderer-owned placeholders left in preview.
+        this.preview.querySelectorAll<HTMLElement>('.blockquote-placeholder').forEach(p => {
+            if (isRendererOwned(p, 'blockquote-placeholder')) p.remove();
         });
         const labels = readingLabels();
         this.button.setAttribute('aria-label', labels.collapse);
@@ -112,17 +187,15 @@ export class BlockquoteCollapse {
         ph.title = label;
         markRendererOwned(ph, 'blockquote-placeholder');
         ph.addEventListener('click', () => {
-            target.style.display = '';
-            ph.remove();
-            this.syncAggregateButtonState();
-            if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
-            target.focus({ preventScroll: true });
+            this.expandQuote(target, { focus: true });
         });
         return ph;
     }
 
     private applyState(): void {
-        this.container.hidden = this.targets().length === 0 || document.documentElement.dataset.context === 'finder';
+        this.pruneOrphans();
+        const visibleTargets = this.targets().filter(el => this.ownedRecords.has(el) || (!el.hidden && el.style.display !== 'none'));
+        this.container.hidden = visibleTargets.length === 0 || document.documentElement.dataset.context === 'finder';
         this.button.setAttribute('aria-expanded', String(!this.collapsed));
         if (this.collapsed) {
             this.collapseAll();

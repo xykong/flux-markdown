@@ -106,6 +106,7 @@ interface Window {
     waitForExportReady: (timeoutMs?: number) => Promise<void>;
     prepareExport: () => Promise<import('./export-readiness').ExportPreparation>;
     invalidateRender: () => void;
+    resetDocumentSurface: () => void;
     verifyQuickLookProbe: (heading: string, boldText: string) => boolean;
     renderMarkdown: (text: string, options?: import('./render-types').RenderOptions) => Promise<import('./render-types').RenderResult>;
     renderSource: (text: string, theme: string, prevContent?: string, options?: import('./render-types').RenderOptions) => void;

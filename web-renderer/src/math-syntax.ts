@@ -24,9 +24,23 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
     const sources: MathSource[] = [];
     let originalLines: string[] = [];
 
-    // Incremental O(1)-amortized protected-tag state per inline parse state so dense
-    // emphasis/inline-token paragraphs never rescale quadratically.
+    // Incremental O(1)-amortized protected-tag & newline state per inline parse state so dense
+    // emphasis/inline-token/formula paragraphs never rescale quadratically.
     const protectedStateByInline = new WeakMap<object, { scannedCount: number; stack: string[] }>();
+    const newlineCursorByInline = new WeakMap<object, { pos: number; lines: number }>();
+    function countNewlinesIncremental(state: { src: string }, endExclusive: number): number {
+        let cursor = newlineCursorByInline.get(state);
+        if (!cursor || endExclusive < cursor.pos) {
+            cursor = { pos: 0, lines: 0 };
+            newlineCursorByInline.set(state, cursor);
+        }
+        const src = state.src;
+        for (let i = cursor.pos; i < endExclusive; i++) {
+            if (src.charCodeAt(i) === 10) cursor.lines++;
+        }
+        cursor.pos = endExclusive;
+        return cursor.lines;
+    }
     function isInsideProtectedHTMLTag(state: { tokens: Array<{ type: string; content: string }> }): boolean {
         let tracker = protectedStateByInline.get(state);
         if (!tracker || state.tokens.length < tracker.scannedCount) {
@@ -78,7 +92,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                         token.content = reference[0];
                         token.meta = {
                             raw: reference[0], payload: reference[0], display: false, localOffset: start,
-                            localLine: countNewlines(state.src, start)
+                            localLine: countNewlinesIncremental(state, start)
                         } satisfies MathMeta;
                     }
                     state.pos += reference[0].length;
@@ -103,7 +117,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             token.content = payload;
             token.meta = {
                 raw: state.src.slice(start, end + close.length), payload, display: false, localOffset: start,
-                localLine: countNewlines(state.src, start)
+                localLine: countNewlinesIncremental(state, start)
             } satisfies MathMeta;
         }
         state.pos = end + close.length;
@@ -214,12 +228,4 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
     md.renderer.rules.flux_math_inline = render;
     md.renderer.rules.flux_math_block = render;
     return sources;
-}
-
-function countNewlines(text: string, endExclusive: number): number {
-    let count = 0;
-    for (let i = 0; i < endExclusive; i++) {
-        if (text.charCodeAt(i) === 10) count++;
-    }
-    return count;
 }

@@ -1,4 +1,5 @@
 import { updateReadingControlsLayout } from './reading-controls';
+import { markRendererOwned } from './renderer-owned';
 import type { SearchEngine, SearchOptions } from "./search";
 
 declare global { interface Window { __fluxLang?: string; } }
@@ -116,6 +117,7 @@ export class SearchUI {
 		this.errorMessage.className = "search-error";
 		this.errorMessage.setAttribute("role", "alert");
 		this.errorMessage.style.display = "none";
+		markRendererOwned(this.errorMessage, 'error-node');
 
 		this.container.appendChild(toolbar);
 		this.container.appendChild(this.errorMessage);

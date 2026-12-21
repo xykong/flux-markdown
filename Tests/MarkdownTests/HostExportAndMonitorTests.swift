@@ -111,11 +111,18 @@ final class HostExportAndMonitorTests: XCTestCase {
         let snapshot = handler.currentAuthorizedResourcesSnapshot()
 
         // E04: Body text and <a href> containing file:// URLs must NOT be mutated; filenames with commas resolve cleanly.
-        let token0 = "__FLUX_EXPORT_IMG_0__"
+        let token0 = "__FLUX_IMG_TESTNONCE_0__"
         let bodyLink = "<a href=\"file://\(commaImage.path)\">raw link</a><code>local-md://\(commaImage.path)</code>"
         let pkg = HTMLExportPackage(
             html: "<html><body><img src=\"\(token0)\">\(bodyLink)</body></html>",
-            slots: [ExportImageSlot(token: token0, target: "local-md://\(commaImage.path)?v=1", required: true, context: "src")]
+            slots: [
+                ExportImageSlot(
+                    token: token0,
+                    attribute: "src",
+                    required: true,
+                    candidates: [ExportImageCandidate(url: "local-md://\(commaImage.path)?v=1", descriptor: nil, isLocal: true, fragment: nil)]
+                )
+            ]
         )
         let okResult = HTMLExportAssembler.assemble(package: pkg, snapshot: snapshot)
         guard case .success(let assembled) = okResult else {
@@ -124,13 +131,55 @@ final class HostExportAndMonitorTests: XCTestCase {
         XCTAssertTrue(assembled.contains("src=\"data:image/png;base64,"))
         XCTAssertTrue(assembled.contains(bodyLink), "Non-slot links and code examples must stay verbatim")
 
+        // W02 / S2-21: Mixed srcset with local + remote + missing optional middle candidate rebuilds cleanly without corrupting commas.
+        let srcsetToken = "__FLUX_IMG_TESTNONCE_SRCSET__"
+        let srcsetPkg = HTMLExportPackage(
+            html: "<html><body><img srcset=\"\(srcsetToken)\"></body></html>",
+            slots: [
+                ExportImageSlot(
+                    token: srcsetToken,
+                    attribute: "srcset",
+                    required: false,
+                    candidates: [
+                        ExportImageCandidate(url: "local-md://\(commaImage.path)", descriptor: "1x", isLocal: true, fragment: nil),
+                        ExportImageCandidate(url: "local-md://\(dir.path)/missing.png", descriptor: "1.5x", isLocal: true, fragment: nil),
+                        ExportImageCandidate(url: "https://example.com/hi.png", descriptor: "2x", isLocal: false, fragment: nil)
+                    ]
+                )
+            ]
+        )
+        let srcsetResult = HTMLExportAssembler.assemble(package: srcsetPkg, snapshot: snapshot)
+        guard case .success(let assembledSrcset) = srcsetResult else {
+            return XCTFail("Expected mixed srcset assembly to succeed, got \(srcsetResult)")
+        }
+        XCTAssertTrue(assembledSrcset.contains("1x, https://example.com/hi.png 2x"))
+        XCTAssertFalse(assembledSrcset.contains("1.5x"))
+
+        // W05 / S2-21: Duplicate token in prose/code must be rejected rather than globally replaced.
+        let dupPkg = HTMLExportPackage(
+            html: "<html><body><img src=\"\(token0)\"><code>\(token0)</code></body></html>",
+            slots: pkg.slots
+        )
+        if case .failure(.renderFailed) = HTMLExportAssembler.assemble(package: dupPkg, snapshot: snapshot) {
+            // Expected
+        } else {
+            XCTFail("Expected .renderFailed for duplicate slot token collision")
+        }
+
         // E03: Repeated references exceeding total output byte budget must fail cleanly instead of ballooning memory.
         var manySlots: [ExportImageSlot] = []
         var repeatedHTML = ""
         for i in 0..<20 {
-            let tok = "__FLUX_EXPORT_IMG_\(i)__"
+            let tok = "__FLUX_IMG_TESTNONCE_\(i)__"
             repeatedHTML += "<img src=\"\(tok)\">"
-            manySlots.append(ExportImageSlot(token: tok, target: "local-md://\(commaImage.path)", required: true, context: "src"))
+            manySlots.append(
+                ExportImageSlot(
+                    token: tok,
+                    attribute: "src",
+                    required: true,
+                    candidates: [ExportImageCandidate(url: "local-md://\(commaImage.path)", descriptor: nil, isLocal: true, fragment: nil)]
+                )
+            )
         }
         let budgetPkg = HTMLExportPackage(html: repeatedHTML, slots: manySlots)
         let budgetResult = HTMLExportAssembler.assemble(package: budgetPkg, snapshot: snapshot, maxTotalOutputBytes: 1500)
@@ -151,23 +200,44 @@ final class HostExportAndMonitorTests: XCTestCase {
         }
     }
 
-    // MARK: - E06: RendererExportPreparation rejects renderFailed
+    // MARK: - E06 / R2-05: RendererExportPreparation decodes unified candidate schema and awaits package
 
     func testRendererExportPreparationDecodesRenderFailedAndPackage() {
         XCTAssertEqual(RendererExportPreparation.decode(["status": "renderFailed"]), .renderFailed)
         XCTAssertNil(RendererExportPreparation.decode(["status": "renderFailed", "extra": "bad"]))
+        XCTAssertTrue(RendererExportPreparation.htmlPackageScript.contains("await window.exportHTMLPackage()"))
+        XCTAssertTrue(RendererExportPreparation.htmlPackageScript.contains("pkg.status !== 'ok'"))
         let decodedPkg = RendererExportPreparation.decode([
             "status": "ready",
             "html": "<img src=\"__T0__\">",
-            "slots": [["token": "__T0__", "target": "local-md:///a.png", "required": true, "context": "src"]]
+            "slots": [[
+                "token": "__T0__",
+                "attribute": "src",
+                "required": true,
+                "candidates": [[
+                    "url": "local-md:///a.png",
+                    "isLocal": true
+                ]]
+            ]]
         ])
         XCTAssertEqual(
             decodedPkg,
             .readyPackage(HTMLExportPackage(
                 html: "<img src=\"__T0__\">",
-                slots: [ExportImageSlot(token: "__T0__", target: "local-md:///a.png", required: true, context: "src")]
+                slots: [ExportImageSlot(
+                    token: "__T0__",
+                    attribute: "src",
+                    required: true,
+                    candidates: [ExportImageCandidate(url: "local-md:///a.png", descriptor: nil, isLocal: true, fragment: nil)]
+                )]
             ))
         )
+        // Old incompatible schema (`target`/`context`) must be rejected.
+        XCTAssertNil(RendererExportPreparation.decode([
+            "status": "ready",
+            "html": "<img src=\"__T0__\">",
+            "slots": [["token": "__T0__", "target": "local-md:///a.png", "required": true, "context": "src"]]
+        ]))
     }
 
     // MARK: - E10: Stage-specific CLI error guidance

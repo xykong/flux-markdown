@@ -1,5 +1,5 @@
 import './styles/error-feedback.css';
-import { markRendererOwned } from './renderer-owned';
+import { isRendererOwned, markRendererOwned } from './renderer-owned';
 
 type ErrorKind = 'renderer' | 'source' | 'mermaid' | 'typst' | 'graphviz' | 'vega' | 'math' | 'search' | 'images' | 'copy';
 
@@ -106,7 +106,8 @@ function safeAnchorTarget(element: HTMLElement, root: HTMLElement): HTMLElement 
     return target;
 }
 
-export function installErrorFeedback(root: HTMLElement): () => void {
+export function installErrorFeedback(root: HTMLElement, options?: { requireOwned?: boolean }): () => void {
+    const requireOwned = options?.requireOwned === true;
     const attached = new WeakMap<Element, string>();
     const externalControls = new Map<HTMLElement, { controls: HTMLElement; region: HTMLElement; kind: ErrorKind; eventGeneration: string }>();
 
@@ -133,6 +134,7 @@ export function installErrorFeedback(root: HTMLElement): () => void {
 
     function processElement(element: HTMLElement, kind: ErrorKind): void {
         if (!generation || renderCommitPending || isElementHidden(element)) return;
+        if (requireOwned && !isRendererOwned(element, 'error-node')) return;
         if (element.parentElement?.closest(combinedSelector)) return;
         const existing = externalControls.get(element);
         if (attached.get(element) === generation && existing && existing.controls.isConnected) return;
@@ -162,7 +164,7 @@ export function installErrorFeedback(root: HTMLElement): () => void {
         const sourceBlock = element.closest<HTMLElement>('[data-source-line]');
         const first = Number(element.dataset.mathFirst ?? sourceBlock?.dataset.sourceLine);
         const last = Number(element.dataset.mathLast ?? sourceBlock?.dataset.sourceLineEnd);
-        const sourceRange = Number.isInteger(first) && Number.isInteger(last) && first > 0 && last >= first && last - first < 100 && last <= 1000000
+        const sourceRange = Number.isInteger(first) && Number.isInteger(last) && first > 0 && last >= first && last - first < 100 && last <= 100000000
             ? { lineStart: first, lineEnd: last }
             : {};
 

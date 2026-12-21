@@ -35,7 +35,8 @@ export function extractFrontMatter(text: string): { yaml: string | null; body: s
         if (!hasNewline) lineEnd = len;
         const rawLine = text.slice(pos, lineEnd).replace(/\r$/, '');
         if (/^---[ \t]*$/.test(rawLine)) {
-            const yaml = text.slice(openMatch[0].length, pos).replace(/\r?\n$/, '').trim();
+            const rawYaml = text.slice(openMatch[0].length, pos).replace(/\r?\n$/, '');
+            const yaml = /\S/.test(rawYaml) ? rawYaml : '';
             const body = text.slice(nextPos).replace(/^(?:[ \t]*\r?\n)+/, '');
             return { yaml, body };
         }
@@ -53,11 +54,11 @@ interface RenderBudget {
 }
 
 function yamlValueToHtml(value: unknown, depth: number, budget: RenderBudget): string {
-    if (value === null || value === undefined) return '';
     budget.nodes++;
     if (budget.nodes > MAX_YAML_NODES || depth > MAX_YAML_DEPTH) {
         throw new YamlRenderBudgetExceeded();
     }
+    if (value === null || value === undefined) return '';
     if (value instanceof Date) {
         const text = escapeHtml(value.toISOString().slice(0, 10));
         budget.chars += text.length;
@@ -72,11 +73,15 @@ function yamlValueToHtml(value: unknown, depth: number, budget: RenderBudget): s
         budget.ancestors.add(obj);
         try {
             if (Array.isArray(value)) {
-                const items = value.map(v => `<li>${yamlValueToHtml(v, depth + 1, budget)}</li>`).join('');
-                const html = `<ul>${items}</ul>`;
-                budget.chars += 9;
+                budget.chars += 9; // <ul></ul>
                 if (budget.chars > MAX_YAML_HTML_CHARS) throw new YamlRenderBudgetExceeded();
-                return html;
+                const parts: string[] = [];
+                for (let i = 0; i < value.length; i++) {
+                    budget.chars += 9; // <li></li>
+                    if (budget.chars > MAX_YAML_HTML_CHARS) throw new YamlRenderBudgetExceeded();
+                    parts.push(`<li>${yamlValueToHtml(value[i], depth + 1, budget)}</li>`);
+                }
+                return `<ul>${parts.join('')}</ul>`;
             }
             return yamlObjectToTable(value as Record<string, unknown>, depth + 1, budget);
         } finally {
@@ -90,14 +95,17 @@ function yamlValueToHtml(value: unknown, depth: number, budget: RenderBudget): s
 }
 
 function yamlObjectToTable(obj: Record<string, unknown>, depth: number, budget: RenderBudget): string {
-    const rows = Object.entries(obj).map(([k, v]) => {
+    budget.chars += 53; // <table class="yaml-frontmatter"><tbody></tbody></table>
+    if (budget.chars > MAX_YAML_HTML_CHARS) throw new YamlRenderBudgetExceeded();
+    const parts: string[] = [];
+    for (const [k, v] of Object.entries(obj)) {
         const keyHtml = escapeHtml(k);
-        const valHtml = yamlValueToHtml(v, depth, budget);
         budget.chars += keyHtml.length + 28;
         if (budget.chars > MAX_YAML_HTML_CHARS) throw new YamlRenderBudgetExceeded();
-        return `<tr><th>${keyHtml}</th><td>${valHtml}</td></tr>`;
-    }).join('');
-    return `<table class="yaml-frontmatter"><tbody>${rows}</tbody></table>`;
+        const valHtml = yamlValueToHtml(v, depth, budget);
+        parts.push(`<tr><th>${keyHtml}</th><td>${valHtml}</td></tr>`);
+    }
+    return `<table class="yaml-frontmatter"><tbody>${parts.join('')}</tbody></table>`;
 }
 
 function boundedYamlFallback(yamlStr: string): string {

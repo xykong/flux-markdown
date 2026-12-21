@@ -1,9 +1,10 @@
 import { closeDiagramFocus } from './diagram-focus';
-import { buildCleanStaticSourceHTML } from './diff-animator';
+import { buildCleanStaticSourceHTML, restoreDiffStyledElement } from './diff-animator';
+import { originalDisplayForCollapsedQuote } from './blockquote-collapse';
 import { escapeHtml } from './frontmatter';
-import { parseSrcset, preservedSVGFragment, splitLocalImageSuffix } from './image-source';
+import { parseSrcset, preservedSVGFragment, relativeImageSource, splitLocalImageSuffix } from './image-source';
 import { cloneWithOriginMap, isRendererOwned } from './renderer-owned';
-import type { ExportHTMLPackage, ExportImageCandidate, ExportImageSlot } from './render-types';
+import type { ExportHTMLPackage, ExportImageCandidate, ExportImageSlot, RenderLifecycleStatus } from './render-types';
 
 export interface ActiveSourceSnapshot {
     text: string;
@@ -12,14 +13,43 @@ export interface ActiveSourceSnapshot {
     isTruncated: boolean;
 }
 
+export interface ExportRevisionState {
+    generation: number;
+    themeRevision: number;
+    status: RenderLifecycleStatus;
+}
+
 let activeSourceSnapshot: ActiveSourceSnapshot | null = null;
+let revisionProvider: (() => ExportRevisionState) | null = null;
 
 export function setActiveSourceSnapshot(snapshot: ActiveSourceSnapshot | null): void {
     activeSourceSnapshot = snapshot;
 }
 
+export function setExportRevisionProvider(provider: (() => ExportRevisionState) | null): void {
+    revisionProvider = provider;
+}
+
+export function getActiveSourceSnapshot(): ActiveSourceSnapshot | null {
+    return activeSourceSnapshot;
+}
+
 function escapeStyleContent(css: string): string {
     return css.replace(/<\/style/gi, '<\\/style');
+}
+
+const WOFF2_URL_RE = /url\((["']?)([^)"']+\.woff2(?:\?[^)"']*)?)\1\)/gi;
+
+function resolveStylesheetFontUrls(cssRuleText: string, sheetBaseHref: string): string {
+    return cssRuleText.replace(WOFF2_URL_RE, (full, _quote, rawUrl: string) => {
+        if (!rawUrl || rawUrl.startsWith('data:')) return full;
+        try {
+            const resolved = new URL(rawUrl, sheetBaseHref);
+            return `url("${resolved.href}")`;
+        } catch {
+            return full;
+        }
+    });
 }
 
 export function collectStylesheetRules(includeWebFonts = true): string {
@@ -28,9 +58,13 @@ export function collectStylesheetRules(includeWebFonts = true): string {
     for (const sheet of Array.from(document.styleSheets)) {
         try {
             if (!sheet.cssRules) continue;
+            const sheetBaseHref = sheet.href || window.location.href;
             for (const rule of Array.from(sheet.cssRules)) {
                 if (!includeWebFonts && rule.type === CSSRule.FONT_FACE_RULE) continue;
-                const text = rule.cssText;
+                const rawText = rule.cssText;
+                const text = includeWebFonts && rule.type === CSSRule.FONT_FACE_RULE
+                    ? resolveStylesheetFontUrls(rawText, sheetBaseHref)
+                    : rawText;
                 if (!seen.has(text)) {
                     seen.add(text);
                     chunks.push(text);
@@ -55,46 +89,96 @@ function uint8ToBase64(bytes: Uint8Array): string {
 /**
  * Inlines bundled KaTeX WOFF2 fonts referenced by `@font-face` rules so standalone
  * HTML exports containing Mermaid math render self-contained glyphs offline.
+ * Enforces a bounded deadline and reports failure if a bundled font cannot be fetched.
  */
-async function inlineBundledWebFonts(cssText: string): Promise<string> {
-    if (typeof fetch !== 'function') return cssText;
-    const urlPattern = /url\((["']?)([^)"']+\.woff2(?:\?[^)"']*)?)\1\)/gi;
-    const matches = Array.from(cssText.matchAll(urlPattern));
-    if (!matches.length) return cssText;
+async function inlineBundledWebFonts(
+    cssText: string,
+    timeoutMs = 8000
+): Promise<{ css: string; ok: boolean; error?: string }> {
+    if (typeof fetch !== 'function') return { css: cssText, ok: true };
+    const matches = Array.from(cssText.matchAll(WOFF2_URL_RE));
+    if (!matches.length) return { css: cssText, ok: true };
 
     const replacements = new Map<string, string>();
     const maxFontBytes = 2 * 1024 * 1024;
     let totalFontBytes = 0;
     const maxTotalFontBytes = 8 * 1024 * 1024;
+    const deadline = Date.now() + timeoutMs;
 
     for (const match of matches) {
         const rawUrl = match[2];
         if (!rawUrl || rawUrl.startsWith('data:') || replacements.has(rawUrl)) continue;
+        let resolved: URL;
         try {
-            const resolved = new URL(rawUrl, window.location.href);
-            // Only inline same-origin bundled renderer fonts (never arbitrary remote URLs).
-            if (resolved.origin !== window.location.origin && resolved.protocol !== 'flux-renderer:') continue;
-            const response = await fetch(resolved.href);
-            if (!response.ok) continue;
+            resolved = new URL(rawUrl, window.location.href);
+        } catch {
+            return { css: cssText, ok: false, error: 'font-url-invalid' };
+        }
+        // Only inline same-origin bundled renderer fonts (never arbitrary remote URLs).
+        if (resolved.origin !== window.location.origin && resolved.protocol !== 'flux-renderer:') continue;
+
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+            return { css: cssText, ok: false, error: 'font-load-timeout' };
+        }
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+            const response = await Promise.race([
+                fetch(resolved.href, controller ? { signal: controller.signal } : undefined),
+                new Promise<never>((_, reject) => {
+                    timer = setTimeout(() => {
+                        controller?.abort();
+                        reject(new Error('font-load-timeout'));
+                    }, remaining);
+                }),
+            ]);
+            if (!response.ok) {
+                return { css: cssText, ok: false, error: 'font-load-failed' };
+            }
             const buffer = await response.arrayBuffer();
-            if (buffer.byteLength === 0 || buffer.byteLength > maxFontBytes) continue;
-            if (totalFontBytes + buffer.byteLength > maxTotalFontBytes) continue;
+            if (buffer.byteLength === 0 || buffer.byteLength > maxFontBytes) {
+                return { css: cssText, ok: false, error: 'font-size-invalid' };
+            }
+            if (totalFontBytes + buffer.byteLength > maxTotalFontBytes) {
+                return { css: cssText, ok: false, error: 'font-budget-exceeded' };
+            }
             totalFontBytes += buffer.byteLength;
             replacements.set(rawUrl, `data:font/woff2;base64,${uint8ToBase64(new Uint8Array(buffer))}`);
-        } catch {
-            // Skip unavailable font face rather than crashing export.
+        } catch (err) {
+            const msg = err instanceof Error && err.message === 'font-load-timeout' ? 'font-load-timeout' : 'font-load-failed';
+            return { css: cssText, ok: false, error: msg };
+        } finally {
+            if (timer !== undefined) clearTimeout(timer);
         }
     }
 
-    if (!replacements.size) return cssText;
-    return cssText.replace(urlPattern, (full, _quote, rawUrl: string) => {
+    if (!replacements.size) return { css: cssText, ok: true };
+    const updated = cssText.replace(WOFF2_URL_RE, (full, _quote, rawUrl: string) => {
         const inlined = replacements.get(rawUrl);
         return inlined ? `url("${inlined}")` : full;
     });
+    return { css: updated, ok: true };
 }
 
 function isLocalExportURL(url: string): boolean {
     return /^(?:local-md|file):/i.test(url);
+}
+
+function generateUniqueExportNonce(existingContent: string): string {
+    for (let attempt = 0; attempt < 8; attempt++) {
+        let hex = '';
+        if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+            const buf = new Uint32Array(4);
+            crypto.getRandomValues(buf);
+            hex = Array.from(buf).map(n => n.toString(16).padStart(8, '0')).join('');
+        } else {
+            hex = `${Date.now().toString(16)}${Math.random().toString(16).slice(2)}${Math.random().toString(16).slice(2)}`;
+        }
+        const prefix = `__FLUX_IMG_${hex}_`;
+        if (!existingContent.includes(prefix)) return prefix;
+    }
+    return `__FLUX_IMG_${Date.now().toString(36)}_`;
 }
 
 function buildCleanPreviewClone(
@@ -104,8 +188,10 @@ function buildCleanPreviewClone(
     const slots: ExportImageSlot[] = [];
     if (!previewDiv) return { innerHTML: '', slots };
 
+    const isSourceMode = previewDiv.classList.contains('source-mode');
+
     // Clean static source export with zero deleted diff lines or transient marks.
-    if (previewDiv.classList.contains('source-mode') && activeSourceSnapshot) {
+    if (isSourceMode && activeSourceSnapshot) {
         if (activeSourceSnapshot.format === 'tsv') {
             const container = document.createElement('div');
             const notice = previewDiv.querySelector('.tsv-truncated, .tsv-empty');
@@ -139,7 +225,14 @@ function buildCleanPreviewClone(
         }
         if (hasOwned(el, 'blockquote-placeholder')) {
             const quote = el.nextElementSibling as HTMLElement | null;
-            if (quote?.matches('blockquote, .markdown-alert')) quote.style.display = '';
+            const origQuote = quote ? origins.get(quote) : undefined;
+            if (quote && origQuote) {
+                const origDisplay = originalDisplayForCollapsedQuote(origQuote);
+                if (origDisplay !== undefined) {
+                    quote.style.display = origDisplay;
+                }
+                quote.removeAttribute('data-flux-collapsed');
+            }
             el.remove();
             continue;
         }
@@ -154,23 +247,53 @@ function buildCleanPreviewClone(
         if (hasOwned(el, 'math-search-highlight')) {
             el.classList.remove('math-search-highlight');
         }
+        if (hasOwned(el, 'svg-search-highlight')) {
+            el.classList.remove('svg-search-highlight');
+        }
         if (hasOwned(el, 'search-active')) {
             el.classList.remove('search-highlight-active');
         }
+        if (hasOwned(el, 'diff-styled') && el instanceof HTMLElement) {
+            const orig = origins.get(el);
+            if (orig instanceof HTMLElement) {
+                if (el.classList.contains('diff-char-added')) {
+                    el.replaceWith(document.createTextNode(el.textContent || ''));
+                    continue;
+                }
+                restoreDiffStyledElement(el, orig);
+            }
+        }
     }
 
-    // Also strip any residual source-diff removal nodes if source-mode had no snapshot.
-    clone.querySelectorAll('.source-diff-line.diff-exiting, .source-diff-line-num.diff-exiting, .diff-char-removed, .diff-gutter-badge').forEach(el => el.remove());
+    // Only apply source-diff fallback removal when actually in source-mode without an active snapshot.
+    if (isSourceMode) {
+        clone.querySelectorAll('.source-diff-line.diff-exiting, .source-diff-line-num.diff-exiting, .diff-char-removed, .diff-gutter-badge').forEach(el => el.remove());
+    }
 
-    // Strip internal preview metadata attributes so machine paths never leak into exported HTML.
-    clone.querySelectorAll('[data-original-image-source], [data-choose-image-folder]').forEach(el => {
+    // Preserve safe relative originals before stripping internal preview metadata attributes.
+    const relativeOriginals = new WeakMap<Element, string>();
+    clone.querySelectorAll('[data-original-image-source]').forEach(el => {
+        const origAttr = el.getAttribute('data-original-image-source');
+        const rel = relativeImageSource(origAttr);
+        if (rel) relativeOriginals.set(el, rel);
+    });
+
+    // Strip internal preview metadata and any raw diagram source attributes so machine paths
+    // or unpublished Vega data / Mermaid comments never leak into exported HTML.
+    clone.querySelectorAll('[data-original-image-source], [data-choose-image-folder], [data-vega-source], [data-mermaid-source], [data-typst-source], [data-flux-collapsed]').forEach(el => {
         el.removeAttribute('data-original-image-source');
         el.removeAttribute('data-choose-image-folder');
+        el.removeAttribute('data-vega-source');
+        el.removeAttribute('data-mermaid-source');
+        el.removeAttribute('data-typst-source');
+        el.removeAttribute('data-flux-collapsed');
     });
 
     if (tokenizeLocalImages) {
+        // Generate an unpredictable per-export token prefix verified absent from serialized document content.
+        const tokenPrefix = generateUniqueExportNonce(clone.innerHTML);
         let slotIndex = 0;
-        const nextToken = () => `__FLUX_EXPORT_IMG_SLOT_${slotIndex++}__`;
+        const nextToken = () => `${tokenPrefix}${slotIndex++}__`;
 
         clone.querySelectorAll<HTMLSourceElement | HTMLImageElement>('source[srcset], img[srcset]').forEach(el => {
             const rawSrcset = el.getAttribute('srcset');
@@ -212,13 +335,64 @@ function buildCleanPreviewClone(
                 img.setAttribute('src', resolved);
             }
         });
+
+        clone.querySelectorAll('svg image').forEach(svgImg => {
+            const hasHref = svgImg.hasAttribute('href');
+            const rawHref = hasHref
+                ? svgImg.getAttribute('href') || ''
+                : (svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || svgImg.getAttribute('xlink:href') || '');
+            if (!rawHref || rawHref.startsWith('data:')) return;
+            if (isLocalExportURL(rawHref)) {
+                const { path, suffix } = splitLocalImageSuffix(rawHref);
+                const fragment = preservedSVGFragment(path, suffix) || undefined;
+                const token = nextToken();
+                const attribute: 'href' | 'xlink:href' = hasHref ? 'href' : 'xlink:href';
+                slots.push({
+                    token,
+                    attribute,
+                    required: true,
+                    candidates: [{ url: rawHref, isLocal: true, fragment }],
+                });
+                if (hasHref) svgImg.setAttribute('href', token);
+                else svgImg.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', token);
+            }
+        });
     } else {
-        // Standalone JS export without native inliner: preserve non-local URLs and
-        // never leak local-md:// or file:// machine paths into standalone output.
+        // Standalone synchronous JS export without native inliner: never leak local-md:// or file:// machine paths.
+        clone.querySelectorAll<HTMLSourceElement | HTMLImageElement>('source[srcset], img[srcset]').forEach(el => {
+            const rawSrcset = el.getAttribute('srcset');
+            if (!rawSrcset) return;
+            const kept = parseSrcset(rawSrcset)
+                .filter(({ url }) => !isLocalExportURL(url))
+                .map(({ url, descriptor }) => (descriptor ? `${url} ${descriptor}` : url));
+            if (kept.length > 0) el.setAttribute('srcset', kept.join(', '));
+            else el.removeAttribute('srcset');
+        });
         clone.querySelectorAll<HTMLImageElement>('img').forEach(img => {
             const attr = img.getAttribute('src');
-            if (attr && !attr.startsWith('data:') && !isLocalExportURL(attr)) {
+            if (!attr || attr.startsWith('data:')) return;
+            if (isLocalExportURL(attr)) {
+                const rel = relativeOriginals.get(img);
+                if (rel) img.setAttribute('src', rel);
+                else img.removeAttribute('src');
+            } else {
                 img.setAttribute('src', img.src || attr);
+            }
+        });
+        clone.querySelectorAll('svg image').forEach(svgImg => {
+            const hasHref = svgImg.hasAttribute('href');
+            const rawHref = hasHref
+                ? svgImg.getAttribute('href') || ''
+                : (svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || svgImg.getAttribute('xlink:href') || '');
+            if (rawHref && isLocalExportURL(rawHref)) {
+                const rel = relativeOriginals.get(svgImg);
+                if (hasHref) {
+                    if (rel) svgImg.setAttribute('href', rel);
+                    else svgImg.removeAttribute('href');
+                } else {
+                    if (rel) svgImg.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', rel);
+                    else svgImg.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+                }
             }
         });
     }
@@ -226,23 +400,38 @@ function buildCleanPreviewClone(
     return { innerHTML: clone.innerHTML, slots };
 }
 
-function assembleStandaloneHTML(cssText: string, previewDiv: HTMLElement | null, innerHTML: string): string {
-    const docLang = document.documentElement.getAttribute('lang') || 'en';
-    const docDir = document.documentElement.getAttribute('dir');
-    const docTheme = document.documentElement.getAttribute('data-theme');
-    const previewDir = previewDiv?.getAttribute('dir');
-    const previewClass = previewDiv?.className || 'markdown-body';
+interface DocumentExportMetadata {
+    docLang: string;
+    docDir: string | null;
+    docTheme: string | null;
+    lineNumbers: string | null;
+    previewDir: string | null;
+    previewClass: string;
+}
 
+function captureDocumentExportMetadata(previewDiv: HTMLElement | null): DocumentExportMetadata {
+    return {
+        docLang: document.documentElement.getAttribute('lang') || 'en',
+        docDir: document.documentElement.getAttribute('dir'),
+        docTheme: document.documentElement.getAttribute('data-theme'),
+        lineNumbers: document.documentElement.getAttribute('data-line-numbers'),
+        previewDir: previewDiv?.getAttribute('dir') ?? null,
+        previewClass: previewDiv?.className || 'markdown-body',
+    };
+}
+
+function assembleStandaloneHTML(cssText: string, meta: DocumentExportMetadata, innerHTML: string): string {
     const htmlAttrs = [
-        `lang="${escapeHtml(docLang)}"`,
-        docDir ? `dir="${escapeHtml(docDir)}"` : '',
-        docTheme ? `data-theme="${escapeHtml(docTheme)}"` : '',
+        `lang="${escapeHtml(meta.docLang)}"`,
+        meta.docDir ? `dir="${escapeHtml(meta.docDir)}"` : '',
+        meta.docTheme ? `data-theme="${escapeHtml(meta.docTheme)}"` : '',
+        meta.lineNumbers ? `data-line-numbers="${escapeHtml(meta.lineNumbers)}"` : '',
     ].filter(Boolean).join(' ');
 
     const previewAttrs = [
         'id="markdown-preview"',
-        `class="${escapeHtml(previewClass)}"`,
-        previewDir ? `dir="${escapeHtml(previewDir)}"` : '',
+        `class="${escapeHtml(meta.previewClass)}"`,
+        meta.previewDir ? `dir="${escapeHtml(meta.previewDir)}"` : '',
     ].filter(Boolean).join(' ');
 
     const staticCSP = "default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; connect-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src data: https: http:;";
@@ -346,17 +535,19 @@ ${innerHTML}
 
 export function exportDocumentHTML(): string {
     closeDiagramFocus();
-    const hasKaTeX = !!document.querySelector('#markdown-preview .katex');
-    const cssText = collectStylesheetRules(hasKaTeX);
     const previewDiv = document.getElementById('markdown-preview');
+    const hasKaTeX = !!previewDiv?.querySelector('.katex');
+    const cssText = collectStylesheetRules(hasKaTeX);
+    const meta = captureDocumentExportMetadata(previewDiv);
     const { innerHTML } = buildCleanPreviewClone(previewDiv, false);
-    return assembleStandaloneHTML(cssText, previewDiv, innerHTML);
+    return assembleStandaloneHTML(cssText, meta, innerHTML);
 }
 
 /**
- * Structured async HTML export for the Host App: inlines bundled KaTeX WOFF2 fonts
- * when Mermaid math is present and replaces ONLY local image `src`/`srcset` attributes
- * with explicit slot tokens so Swift never runs regexes over prose, code, or links.
+ * Structured async HTML export for the Host App: captures an immutable DOM/style/theme
+ * snapshot before awaiting bundled KaTeX WOFF2 fonts, rejects concurrent render/theme
+ * changes across awaits, and replaces ONLY local image `src`/`srcset`/`href` attributes
+ * with per-export nonce tokens so Swift never runs regexes over prose, code, or links.
  */
 export async function exportDocumentHTMLPackage(): Promise<ExportHTMLPackage> {
     closeDiagramFocus();
@@ -364,14 +555,35 @@ export async function exportDocumentHTMLPackage(): Promise<ExportHTMLPackage> {
     if (!previewDiv || !previewDiv.isConnected) {
         return { html: '', slots: [], status: 'failed', error: 'preview-root-missing' };
     }
+    const startRev = revisionProvider ? revisionProvider() : null;
+    if (startRev && startRev.status !== 'completed') {
+        return { html: '', slots: [], status: 'failed', error: 'render-not-completed' };
+    }
+
+    // Capture immutable markup, slots, metadata, and stylesheet rules BEFORE any await.
     const hasKaTeX = !!previewDiv.querySelector('.katex');
     let cssText = collectStylesheetRules(hasKaTeX);
-    if (hasKaTeX) {
-        cssText = await inlineBundledWebFonts(cssText);
-    }
+    const meta = captureDocumentExportMetadata(previewDiv);
     const { innerHTML, slots } = buildCleanPreviewClone(previewDiv, true);
+
+    if (hasKaTeX) {
+        const fontResult = await inlineBundledWebFonts(cssText);
+        if (!fontResult.ok) {
+            return { html: '', slots: [], status: 'failed', error: fontResult.error || 'font-load-failed' };
+        }
+        cssText = fontResult.css;
+        const endRev = revisionProvider ? revisionProvider() : null;
+        if (startRev && endRev && (
+            endRev.generation !== startRev.generation ||
+            endRev.themeRevision !== startRev.themeRevision ||
+            endRev.status !== 'completed'
+        )) {
+            return { html: '', slots: [], status: 'failed', error: 'render-changed' };
+        }
+    }
+
     return {
-        html: assembleStandaloneHTML(cssText, previewDiv, innerHTML),
+        html: assembleStandaloneHTML(cssText, meta, innerHTML),
         slots,
         status: 'ok',
     };

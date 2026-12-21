@@ -115,8 +115,34 @@
   #search-container,
   #help-overlay,
   .help-toast,
-  #link-status-bar {
+  #link-status-bar,
+  .source-diff-line.diff-exiting,
+  .source-diff-line-num.diff-exiting,
+  .source-diff-line .diff-char-removed,
+  .source-diff-line-num .diff-gutter-badge,
+  .render-diff-deleted-marker {
     display: none !important;
+  }
+
+  .source-diff-line.diff-entering,
+  .source-diff-line.diff-modified,
+  .source-diff-line .diff-char-added,
+  .render-diff-block-enter,
+  .render-diff-block-modified {
+    background: transparent !important;
+    animation: none !important;
+  }
+
+  .search-highlight,
+  .search-highlight-active,
+  .math-search-highlight,
+  .svg-search-highlight {
+    background: transparent !important;
+    color: inherit !important;
+    outline: none !important;
+    box-shadow: none !important;
+    text-decoration: none !important;
+    font-weight: inherit !important;
   }
 
   a[href]:after {

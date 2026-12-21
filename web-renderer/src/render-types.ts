@@ -56,7 +56,7 @@ export interface ExportImageCandidate {
 
 export interface ExportImageSlot {
     token: string;
-    attribute: 'src' | 'srcset';
+    attribute: 'src' | 'srcset' | 'href' | 'xlink:href';
     required: boolean;
     candidates: ExportImageCandidate[];
 }

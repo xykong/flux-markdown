@@ -35,7 +35,7 @@ final class MarkdownImageDataCollectorTests: XCTestCase {
         let image = root.appendingPathComponent("pixel.png")
         let invalid = root.appendingPathComponent("invalid.png")
         let unreadable = root.appendingPathComponent("unreadable.png")
-        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg=="))
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="))
         try png.write(to: image)
         try Data("invalid image bytes".utf8).write(to: invalid)
         try png.write(to: unreadable)
@@ -57,7 +57,7 @@ final class MarkdownImageDataCollectorTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg=="))
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="))
         for index in 1...33 { try png.write(to: root.appendingPathComponent("image-\(index).png")) }
         for count in [31, 32, 33] {
             let markdown = (1...count).map { "![Image \($0)](image-\($0).png)" }.joined(separator: "\n")

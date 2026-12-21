@@ -109,26 +109,39 @@ function ensureDocumentSrcsetHook(): void {
     });
 }
 
+function enforceSanitizedSrcsets(fragment: DocumentFragment): void {
+    fragment.querySelectorAll('img[srcset], source[srcset]').forEach(el => {
+        const sanitized = sanitizeSrcsetValue(el.getAttribute('srcset') || '');
+        if (sanitized !== null) {
+            el.setAttribute('srcset', sanitized);
+        } else {
+            el.removeAttribute('srcset');
+        }
+    });
+}
+
 /** Documents may contain presentation HTML, never executable page content. */
 export function sanitizeDocumentHTML(html: string): string {
-    ensureDocumentSrcsetHook();
-    documentSrcsetHookDepth++;
-    try {
-        return DOMPurify.sanitize(html, documentPolicy);
-    } finally {
-        documentSrcsetHookDepth--;
-    }
+    const fragment = sanitizeDocumentFragment(html);
+    const container = document.createElement('div');
+    container.appendChild(fragment);
+    return container.innerHTML;
 }
 
 /** Keep nodes inert until mathematical inputs have been extracted. */
 export function sanitizeDocumentFragment(html: string): DocumentFragment {
     ensureDocumentSrcsetHook();
     documentSrcsetHookDepth++;
+    let fragment: DocumentFragment;
     try {
-        return DOMPurify.sanitize(html, { ...documentPolicy, RETURN_DOM_FRAGMENT: true }) ?? document.createDocumentFragment();
+        fragment = DOMPurify.sanitize(html, { ...documentPolicy, RETURN_DOM_FRAGMENT: true }) ?? document.createDocumentFragment();
     } finally {
         documentSrcsetHookDepth--;
     }
+    // DOMPurify's `forceKeepAttr` branch skips re-writing a mutated `data.attrValue`,
+    // so apply the validated candidate list explicitly on the inert fragment.
+    enforceSanitizedSrcsets(fragment);
+    return fragment;
 }
 
 /** Diagram engines also embed user-provided links; sanitize their SVG output. */

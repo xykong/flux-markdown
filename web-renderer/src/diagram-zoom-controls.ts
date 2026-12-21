@@ -62,7 +62,14 @@ export function createDiagramZoomControls(className: string, changed: () => void
         setFactor,
         setReady(value: boolean): void { ready = value; update(); },
         setExportAvailable(value: boolean): void { exportAvailable = value; updateExportButtons(); },
-        registerExportButton(button: HTMLButtonElement): void { exportButtons.push(button); updateExportButtons(); },
+        registerExportButton(button: HTMLButtonElement): void {
+            if (!exportButtons.includes(button)) exportButtons.push(button);
+            updateExportButtons();
+        },
+        unregisterExportButton(button: HTMLButtonElement): void {
+            const idx = exportButtons.indexOf(button);
+            if (idx >= 0) exportButtons.splice(idx, 1);
+        },
         dispose(): void {
             disposed = true;
             buttons.forEach((button, index) => button.removeEventListener('click', handlers[index]));

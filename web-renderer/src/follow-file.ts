@@ -1,5 +1,6 @@
 /** Quick Look session-only follow state. No document contents enter diagnostics. */
 import { isCommandOrControlOnly, isUnmodifiedKey } from './keyboard-shortcuts';
+import { readingRect } from './reading-geometry';
 
 /**
  * What a followed render keeps so the next append parses only its tail.
@@ -16,6 +17,8 @@ export interface FollowSnapshot {
     firstMathLine?: number;
     hasUnresolvedPrefixContext?: boolean;
     imageSignature?: string;
+    hasSchemeImages?: boolean;
+    renderVersion?: number;
 }
 
 /** Character index where the given 0-based line starts, or -1. */
@@ -191,12 +194,10 @@ export class FollowFile {
         this.committing = false;
     }
     private visualTop(el: Element): number {
-        const zoom = parseFloat(this.root.style.getPropertyValue('zoom') || '') || 1;
-        return el.getBoundingClientRect().top * zoom;
+        return readingRect(el).top;
     }
     private visualBottom(el: Element): number {
-        const zoom = parseFloat(this.root.style.getPropertyValue('zoom') || '') || 1;
-        return el.getBoundingClientRect().bottom * zoom;
+        return readingRect(el).bottom;
     }
     captureAnchor(): void {
         if (!this.paused || this.restoring || this.committing) return;

@@ -4,26 +4,47 @@ export function diagramScale(width: number, available: number, bodyFont: number,
     return Math.min(1, bodyFont / labelFont, available > 0 ? available / width : 1);
 }
 
-export function installMermaidLayout(root: HTMLElement): () => void {
-    const entries: { host: HTMLElement; svg: SVGSVGElement; viewport: HTMLElement; controls: ReturnType<typeof createDiagramZoomControls>; width: number; font: number }[] = [];
-    root.querySelectorAll<HTMLElement>('.mermaid').forEach(host => {
-        const svg = host.querySelector('svg');
-        if (!svg) return;
-        const viewBox = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
-        if (viewBox.length !== 4 || !viewBox.every(Number.isFinite) || viewBox[2] <= 0 || viewBox[3] <= 0) return;
-        let font = 0;
-        svg.querySelectorAll('text, tspan, foreignObject *').forEach(label => {
-            if (!Array.from(label.childNodes).some(node => node.nodeType === Node.TEXT_NODE && node.textContent?.trim())) return;
-            font = Math.max(font, parseFloat(getComputedStyle(label).fontSize) || 16);
-        });
-        const viewport = document.createElement('div'); viewport.className = 'mermaid-viewport';
-        svg.before(viewport); viewport.append(svg);
-        const controls = createDiagramZoomControls('mermaid-tools', layout);
-        host.prepend(controls.element);
-        registerDiagramZoom(host, controls);
-        entries.push({ host, svg, viewport, controls, width: viewBox[2], font: font || 16 });
-        svg.style.maxWidth = 'none'; svg.style.height = 'auto'; svg.style.display = 'block';
+interface MermaidEntry {
+    host: HTMLElement;
+    svg: SVGSVGElement;
+    viewport: HTMLElement;
+    controls: ReturnType<typeof createDiagramZoomControls>;
+    width: number;
+    font: number;
+    relayout: () => void;
+}
+
+const activeEntriesByHost = new WeakMap<HTMLElement, MermaidEntry>();
+
+function measureMermaidSVG(svg: SVGSVGElement): { width: number; font: number } | null {
+    const viewBox = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+    if (viewBox.length !== 4 || !viewBox.every(Number.isFinite) || viewBox[2] <= 0 || viewBox[3] <= 0) return null;
+    let font = 0;
+    svg.querySelectorAll('text, tspan, foreignObject *').forEach(label => {
+        if (!Array.from(label.childNodes).some(node => node.nodeType === Node.TEXT_NODE && node.textContent?.trim())) return;
+        font = Math.max(font, parseFloat(getComputedStyle(label).fontSize) || 16);
     });
+    return { width: viewBox[2], font: font || 16 };
+}
+
+/** Rebinds an active Mermaid layout/zoom entry after theme refresh swaps the rendered SVG node. */
+export function rebindMermaidSVG(host: HTMLElement, newSvg: SVGSVGElement): void {
+    const entry = activeEntriesByHost.get(host);
+    if (!entry) return;
+    entry.svg = newSvg;
+    newSvg.style.maxWidth = 'none';
+    newSvg.style.height = 'auto';
+    newSvg.style.display = 'block';
+    const measured = measureMermaidSVG(newSvg);
+    if (measured) {
+        entry.width = measured.width;
+        entry.font = measured.font;
+    }
+    entry.relayout();
+}
+
+export function installMermaidLayout(root: HTMLElement): () => void {
+    const entries: MermaidEntry[] = [];
     function layout(): void {
         const bodyFont = parseFloat(getComputedStyle(root).fontSize) || 16;
         for (const entry of entries) {
@@ -37,6 +58,21 @@ export function installMermaidLayout(root: HTMLElement): () => void {
             if (entry.svg.style.width !== width) entry.svg.style.width = width;
         }
     }
+    root.querySelectorAll<HTMLElement>('.mermaid').forEach(host => {
+        const svg = host.querySelector('svg');
+        if (!svg) return;
+        const measured = measureMermaidSVG(svg);
+        if (!measured) return;
+        const viewport = document.createElement('div'); viewport.className = 'mermaid-viewport';
+        svg.before(viewport); viewport.append(svg);
+        const controls = createDiagramZoomControls('mermaid-tools', layout);
+        host.prepend(controls.element);
+        registerDiagramZoom(host, controls);
+        const entry: MermaidEntry = { host, svg, viewport, controls, width: measured.width, font: measured.font, relayout: layout };
+        entries.push(entry);
+        activeEntriesByHost.set(host, entry);
+        svg.style.maxWidth = 'none'; svg.style.height = 'auto'; svg.style.display = 'block';
+    });
     const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(layout);
     entries.forEach(entry => resize?.observe(entry.viewport));
     const mutation = new MutationObserver(layout);
@@ -45,6 +81,10 @@ export function installMermaidLayout(root: HTMLElement): () => void {
     layout();
     return () => {
         resize?.disconnect(); mutation.disconnect(); window.removeEventListener('resize', layout);
-        entries.forEach(entry => { entry.controls.dispose(); entry.viewport.replaceWith(entry.svg); });
+        entries.forEach(entry => {
+            if (activeEntriesByHost.get(entry.host) === entry) activeEntriesByHost.delete(entry.host);
+            entry.controls.dispose();
+            entry.viewport.replaceWith(entry.svg);
+        });
     };
 }

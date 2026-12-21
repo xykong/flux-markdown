@@ -1,5 +1,7 @@
 import { workflowLabels } from './reading-workflow-ui';
 import { currentRendererLanguage, type SupportedLanguage } from './renderer-strings';
+import { isPlainTab } from './keyboard-shortcuts';
+import { closeDiagramFocus } from './diagram-focus';
 const FIRST_RUN_KEY = 'fluxmd-help-shown-v1';
 const CMD_HOLD_DELAY_MS = 2000;
 const CMD_HOLD_ENABLED_KEY = 'fluxmd-cmd-hold-enabled';
@@ -322,6 +324,8 @@ export class HelpOverlay {
     private blurHandler: (() => void) | null = null;
     private previousFocus: HTMLElement | null = null;
     private shieldedSiblings: Array<{ el: Element; prevAriaHidden: string | null }> = [];
+    private renderedLang: Lang | null = null;
+    private renderedContext: string | null = null;
 
     private isCmdHoldEnabled(): boolean {
         try {
@@ -352,6 +356,8 @@ export class HelpOverlay {
         overlay.setAttribute('aria-modal', 'true');
         overlay.setAttribute('aria-label', strings.title);
 
+        this.renderedLang = detectLang();
+        this.renderedContext = window.__fluxContext || 'app';
         overlay.innerHTML = this.buildOverlayHTML();
         overlay.addEventListener('click', (e) => {
             if (e.target === overlay) this.hide();
@@ -464,7 +470,7 @@ export class HelpOverlay {
                 return;
             }
 
-            if (e.key === 'Tab' && this.isVisible && this.overlayEl) {
+            if (isPlainTab(e) && this.isVisible && this.overlayEl) {
                 const focusables = this.getFocusableElements();
                 if (focusables.length === 0) {
                     e.preventDefault();
@@ -588,15 +594,33 @@ export class HelpOverlay {
         this.shieldedSiblings = [];
     }
 
+    public isOpen(): boolean {
+        return this.isVisible;
+    }
+
     public refreshLanguage(): void {
         if (!this.overlayEl) return;
-        const strings = STRINGS[detectLang()];
+        const lang = detectLang();
+        const ctx = window.__fluxContext || 'app';
+        const strings = STRINGS[lang];
         this.overlayEl.setAttribute('aria-label', strings.title);
+        if (this.renderedLang === lang && this.renderedContext === ctx) return;
+        this.renderedLang = lang;
+        this.renderedContext = ctx;
         if (this.isVisible) {
+            const active = document.activeElement as HTMLElement | null;
+            let focusSelector = '#help-overlay-close';
+            if (active && this.overlayEl.contains(active)) {
+                if (active.id === 'help-cmd-hold-checkbox') focusSelector = '#help-cmd-hold-checkbox';
+                else if (active.classList.contains('help-github-star')) focusSelector = '.help-github-star';
+            }
             this.overlayEl.innerHTML = this.buildOverlayHTML();
             this.overlayEl.querySelector('#help-overlay-close')?.addEventListener('click', () => this.hide());
             const checkbox = this.overlayEl.querySelector<HTMLInputElement>('#help-cmd-hold-checkbox');
             checkbox?.addEventListener('change', () => this.setCmdHoldEnabled(checkbox.checked));
+            const target = this.overlayEl.querySelector<HTMLElement>(focusSelector)
+                ?? this.overlayEl.querySelector<HTMLElement>('#help-overlay-close');
+            target?.focus({ preventScroll: true });
         }
     }
 
@@ -621,9 +645,17 @@ export class HelpOverlay {
 
     public show(): void {
         if (this.isVisible || !this.overlayEl) return;
+        if (!this.overlayEl.isConnected) {
+            document.body.appendChild(this.overlayEl);
+        }
+        // Single modal owner: close Diagram Focus before Help shields siblings so aria-hidden stays consistent.
+        closeDiagramFocus();
         this.previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         this.isVisible = true;
-        const strings = STRINGS[detectLang()];
+        const lang = detectLang();
+        this.renderedLang = lang;
+        this.renderedContext = window.__fluxContext || 'app';
+        const strings = STRINGS[lang];
         this.overlayEl.setAttribute('aria-label', strings.title);
         this.overlayEl.innerHTML = this.buildOverlayHTML();
         this.overlayEl.querySelector('#help-overlay-close')?.addEventListener('click', () => this.hide());

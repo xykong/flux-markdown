@@ -70,8 +70,8 @@
         display: none !important;
     }
 
-    blockquote,
-    .markdown-alert {
+    blockquote[data-flux-collapsed="true"],
+    .markdown-alert[data-flux-collapsed="true"] {
         display: block !important;
     }
 }

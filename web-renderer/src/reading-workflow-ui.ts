@@ -13,13 +13,25 @@ export function workflowLabels() {
     return { document:s[0],diagram:s[1],focus:s[2],fit:s[3],actual:s[4],close:s[5],copy:s[6],png:s[7],svg:s[8],back:s[9],forward:s[10],copied:s[11],saved:s[12],cancelled:s[13],openApp:s[14],gestures:s[15],preparing:s[16] };
 }
 let hide: ReturnType<typeof setTimeout> | undefined;
+let statusHud: HTMLElement | null = null;
 export function showWorkflowStatus(text: string): void {
-    let hud=document.getElementById('zoom-feedback');
-    if(!hud) {
-        hud=document.createElement('div');hud.id='zoom-feedback';hud.setAttribute('role','status');hud.setAttribute('aria-live','polite');document.body.append(hud);
+    const preview = document.getElementById('markdown-preview');
+    if (!statusHud || !statusHud.isConnected || statusHud.parentElement !== document.body || (preview && preview.contains(statusHud))) {
+        const existing = Array.from(document.body.children).find((el): el is HTMLElement => el instanceof HTMLElement && el.id === 'zoom-feedback');
+        if (existing && (!preview || !preview.contains(existing))) {
+            statusHud = existing;
+        } else {
+            statusHud = document.createElement('div');
+            statusHud.id = 'zoom-feedback';
+            statusHud.setAttribute('role', 'status');
+            statusHud.setAttribute('aria-live', 'polite');
+            document.body.append(statusHud);
+        }
     }
-    hud.textContent=text;hud.hidden=false;
-    clearTimeout(hide);hide=setTimeout(()=>{if(hud)hud.hidden=true;},1200);
+    statusHud.textContent = text;
+    statusHud.hidden = false;
+    clearTimeout(hide);
+    hide = setTimeout(() => { if (statusHud) statusHud.hidden = true; }, 1200);
 }
 export function showZoomFeedback(level: number, target: 'document' | 'diagram'): void {
     if(Number.isFinite(level))showWorkflowStatus(`${workflowLabels()[target]} ${Math.round(level*100)}%`);
