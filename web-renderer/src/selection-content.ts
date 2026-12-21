@@ -4,6 +4,7 @@ import { blockPlainText } from './block-copy';
 import { originalMathSource } from './math-source-store';
 import { originalDiagramSource } from './diagram-source-store';
 import { relativeImageSource } from './image-source';
+import { isRendererOwned } from './renderer-owned';
 
 export type CopyFormat = 'plain' | 'markdown';
 export type DefaultCopyFormat = 'rich-text' | 'markdown' | 'plain-text';
@@ -23,7 +24,8 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
     if (range.collapsed || !root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
     const source = root.classList.contains('source-mode');
     const rendered = !source && format === 'markdown' ? renderedSource.get(root) : undefined;
-    const lines = rendered?.text.split('\n');
+    // Match markdown-it line normalization (CRLF, bare CR, and LF) so CR-only files map per line.
+    const lines = rendered?.text.split(/\r\n|\r|\n/);
     /** All of the node's visible text is selected; a drag need not start before the node. */
     function wholly(node: Element): boolean {
         for (const leaf of node.querySelectorAll('img, br, hr')) {
@@ -50,6 +52,18 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         if (!lines || !rendered || node.matches('tr,thead,tbody,tfoot,th,td')) return undefined;
         const start = Number(node.getAttribute('data-source-line')), end = Number(node.getAttribute('data-source-line-end'));
         if (!Number.isInteger(start) || !Number.isInteger(end) || start <= rendered.firstLine || end < start || end - rendered.firstLine > lines.length) return undefined;
+        // If multiple sibling top-level elements share the same source range (e.g. a multi-root HTML block),
+        // do not attribute the entire multi-element source range to a single element.
+        const parent = node.parentElement;
+        if (parent) {
+            let sameRangeCount = 0;
+            for (const sib of Array.from(parent.children)) {
+                if (sib.getAttribute('data-source-line') === String(start) && sib.getAttribute('data-source-line-end') === String(end)) {
+                    sameRangeCount++;
+                    if (sameRangeCount > 1) return undefined;
+                }
+            }
+        }
         const text = lines.slice(start - 1 - rendered.firstLine, end - rendered.firstLine).join('\n').replace(/\s+$/, '');
         // Reference links and images can depend on definitions outside this block.
         // Convert the rendered selection so its destinations survive a standalone paste.
@@ -66,6 +80,16 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         if (!(node instanceof Element) || node.matches(ignored)) return null;
         if (source && node.matches('.source-diff-line:not([data-source-line])')) return null;
         if (getComputedStyle(node).display === 'none') return null;
+        // Flatten renderer-owned UI wrappers (e.g. .block-copy-host around <pre> or math) so enabling
+        // copy buttons never alters top-level source-line block mapping or paragraph spacing (W29).
+        if (isRendererOwned(node, 'ui-wrapper')) {
+            const frag = document.createDocumentFragment();
+            for (const child of Array.from(node.childNodes)) {
+                const selected = clone(child, nested);
+                if (selected) frag.append(selected);
+            }
+            return frag.childNodes.length ? frag : null;
+        }
         // Blocks inside a partly selected block keep its markers in their lines; they convert instead.
         const sourceBlock = !nested && node.hasAttribute('data-source-line');
         const raw = sourceBlock ? blockSource(node) : undefined;

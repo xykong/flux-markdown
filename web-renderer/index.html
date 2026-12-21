@@ -40,7 +40,7 @@
             }
         }
         
-        #loading-status {
+        body > #loading-status {
             position: absolute;
             top: 50%;
             left: 50%;
@@ -50,17 +50,17 @@
             text-align: center;
         }
         
-        [data-theme="dark"] #loading-status {
+        [data-theme="dark"] body > #loading-status {
             color: #8b949e;
         }
         @media (prefers-color-scheme: dark) {
-            :root:not([data-theme="default"]) #loading-status {
+            :root:not([data-theme="default"]) body > #loading-status {
                 color: #8b949e;
             }
         }
 
         /* Link status bar — shown on hover when display text ≠ href */
-        #link-status-bar {
+        body > #link-status-bar {
             position: fixed;
             bottom: 0;
             left: 0;
@@ -87,23 +87,23 @@
             -webkit-backdrop-filter: blur(6px);
         }
 
-        #link-status-bar.visible {
+        body > #link-status-bar.visible {
             opacity: 1;
         }
 
-        #link-status-bar .status-icon {
+        body > #link-status-bar .status-icon {
             margin-right: 4px;
             opacity: 0.7;
         }
 
-        [data-theme="dark"] #link-status-bar {
+        [data-theme="dark"] body > #link-status-bar {
             background: rgba(22, 27, 34, 0.93);
             color: #c9d1d9;
             border-top-color: rgba(255, 255, 255, 0.1);
             border-right-color: rgba(255, 255, 255, 0.1);
         }
         @media (prefers-color-scheme: dark) {
-            :root:not([data-theme="default"]) #link-status-bar {
+            :root:not([data-theme="default"]) body > #link-status-bar {
                 background: rgba(22, 27, 34, 0.93);
                 color: #c9d1d9;
                 border-top-color: rgba(255, 255, 255, 0.1);

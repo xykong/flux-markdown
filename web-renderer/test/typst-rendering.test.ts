@@ -2,8 +2,22 @@
  * @jest-environment jsdom
  */
 
+import { TextEncoder, TextDecoder } from 'util';
+
+const mockRenderTypstBlock = jest.fn(async (source: string, _context?: string, _outputDiv?: HTMLElement, _isCurrent?: () => boolean) => {
+    return `<div class="typst-math-block" data-received-len="${source.length}">RENDERED_TYPST</div>`;
+});
+
+jest.mock('../src/typst-renderer', () => {
+    const actual = jest.requireActual('../src/typst-renderer');
+    return {
+        ...actual,
+        renderTypstBlock: (source: string, context: string, outputDiv: HTMLElement, isCurrent: () => boolean) =>
+            mockRenderTypstBlock(source, context, outputDiv, isCurrent),
+    };
+});
+
 import { transpileTypstToLatex } from '../src/typst-renderer';
-import MarkdownIt from 'markdown-it';
 
 describe('Typst transpilation (QuickLook path)', () => {
     test('transpiles basic fraction', () => {
@@ -32,54 +46,62 @@ describe('Typst transpilation (QuickLook path)', () => {
     });
 });
 
-describe('Typst fence detection in markdown-it', () => {
-    function createMdWithTypstHighlight(): MarkdownIt {
-        return new MarkdownIt({
-            highlight: function (str: string, lang: string): string {
-                if (lang === 'typst' || lang === 'typst-math') {
-                    return '<div class="typst-placeholder" data-typst-source="' +
-                        str.replace(/"/g, '&quot;').replace(/\n/g, '&#10;') +
-                        '"><div class="typst-loading">Rendering Typst…</div></div>';
-                }
-                return '';
-            }
-        });
-    }
-
-    test('typst code block produces placeholder div', () => {
-        const md = createMdWithTypstHighlight();
-        const input = '```typst\nsum_(i=1)^n i = (n(n+1))/2\n```';
-        const html = md.render(input);
-        expect(html).toContain('typst-placeholder');
-        expect(html).toContain('data-typst-source');
-        expect(html).toContain('sum_(i=1)^n');
+describe('Typst fence detection through production renderMarkdown (W34)', () => {
+    beforeAll(async () => {
+        if (typeof globalThis.TextEncoder === 'undefined') {
+            (globalThis as unknown as { TextEncoder: typeof TextEncoder }).TextEncoder = TextEncoder;
+        }
+        if (typeof globalThis.TextDecoder === 'undefined') {
+            (globalThis as unknown as { TextDecoder: typeof TextDecoder }).TextDecoder = TextDecoder;
+        }
+        window.scrollTo = jest.fn();
+        window.scrollBy = jest.fn();
+        document.body.innerHTML = `
+            <div id="reading-controls"><div id="reading-toolbar"></div><div id="collapse-btn-container"></div></div>
+            <div id="reading-status"></div>
+            <div id="toc-container"></div>
+            <div id="search-container" style="display:none"></div>
+            <div id="reading-layout"><div id="markdown-preview" class="markdown-body"></div></div>
+            <div id="loading-status"></div>
+        `;
+        await import('../src/index');
     });
 
-    test('typst-math alias also works', () => {
-        const md = createMdWithTypstHighlight();
-        const input = '```typst-math\nalpha + beta\n```';
-        const html = md.render(input);
-        expect(html).toContain('typst-placeholder');
+    beforeEach(() => {
+        mockRenderTypstBlock.mockClear();
+        document.getElementById('markdown-preview')!.innerHTML = '';
     });
 
-    test('regular code blocks are not affected', () => {
-        const md = createMdWithTypstHighlight();
-        const input = '```javascript\nconsole.log("hello")\n```';
-        const html = md.render(input);
-        expect(html).not.toContain('typst-placeholder');
+    test('typst fence invokes production Typst compiler with exact source', async () => {
+        await window.renderMarkdown('```typst\nsum_(i=1)^n i = (n(n+1))/2\n```', { context: 'app' });
+        expect(mockRenderTypstBlock).toHaveBeenCalledTimes(1);
+        expect(mockRenderTypstBlock.mock.calls[0][0]).toBe('sum_(i=1)^n i = (n(n+1))/2');
+        expect(document.querySelector('#markdown-preview .typst-math-block')?.textContent).toBe('RENDERED_TYPST');
     });
 
-    test('source is properly encoded in data attribute', () => {
-        const md = createMdWithTypstHighlight();
-        const input = '```typst\n"quoted" text\n```';
-        const html = md.render(input);
-        expect(html).toContain('&quot;quoted&quot;');
+    test('typst-math alias invokes production Typst compiler with exact source', async () => {
+        await window.renderMarkdown('```typst-math\nalpha + beta\n```', { context: 'app' });
+        expect(mockRenderTypstBlock).toHaveBeenCalledTimes(1);
+        expect(mockRenderTypstBlock.mock.calls[0][0]).toBe('alpha + beta');
     });
 
-    test('multiline typst source preserves newlines', () => {
-        const md = createMdWithTypstHighlight();
-        const input = '```typst\nline1\nline2\n```';
-        const html = md.render(input);
-        expect(html).toContain('&#10;');
+    test('regular code blocks do not trigger Typst compilation', async () => {
+        await window.renderMarkdown('```javascript\nconsole.log("hello")\n```', { context: 'app' });
+        expect(mockRenderTypstBlock).not.toHaveBeenCalled();
+        expect(document.querySelector('#markdown-preview .typst-placeholder')).toBeNull();
+        expect(document.querySelector('#markdown-preview pre code')).not.toBeNull();
+    });
+
+    test('multiline Typst source preserves quotes, ampersands, angle brackets, and newlines verbatim', async () => {
+        const rawSource = '"quoted" & <angle> > 0\nline2 & "more"';
+        await window.renderMarkdown('```typst\n' + rawSource + '\n```', { context: 'app' });
+        expect(mockRenderTypstBlock).toHaveBeenCalledTimes(1);
+        expect(mockRenderTypstBlock.mock.calls[0][0]).toBe(rawSource);
+    });
+
+    test('enableTypst: false keeps typst fence as ordinary code block', async () => {
+        await window.renderMarkdown('```typst\na / b\n```', { context: 'app', enableTypst: false });
+        expect(mockRenderTypstBlock).not.toHaveBeenCalled();
+        expect(document.querySelector('#markdown-preview pre code')).not.toBeNull();
     });
 });

@@ -1,4 +1,4 @@
-import { updateReadingControlsLayout } from './reading-controls';
+import { updateReadingControlsLayout, shellElementById, isHeadingVisible } from './reading-controls';
 import { isRendererOwned } from './renderer-owned';
 
 const HEADING_EXCLUDED_SELECTOR = '.block-copy-tools, .error-feedback-controls, .selection-copy-tools, .diagram-tools, .mermaid-tools, mjx-assistive-mml, style, script';
@@ -46,6 +46,7 @@ const labels = {
 export class ReadingStatus {
     private lastText: string | undefined;
     private headings: HTMLElement[] = [];
+    private currentHeadingId = '';
     private path = document.createElement('span');
     private parent = document.createElement('span');
     private current = document.createElement('span');
@@ -55,13 +56,45 @@ export class ReadingStatus {
     private frame: number | null = null;
     private timer: ReturnType<typeof setTimeout> | null = null;
     private observer: ResizeObserver | null = null;
-    private readonly heading = (event: Event) => {
-        const active = this.headings.find(h => h.id === (event as CustomEvent<string>).detail);
-        if (!active) return;
-        const path = headingPath(this.headings, active);
+    private clearPath(): void {
+        this.parent.textContent = '';
+        this.current.textContent = '';
+        this.path.title = '';
+    }
+    private applyHeadingId(id: string): void {
+        this.currentHeadingId = id;
+        if (!id) {
+            this.clearPath();
+            this.update();
+            return;
+        }
+        const preview = shellElementById('markdown-preview');
+        const visibleHeadings = this.headings.filter(h => isHeadingVisible(h, preview));
+        const active = visibleHeadings.find(h => h.id === id);
+        if (!active) {
+            this.clearPath();
+            this.update();
+            return;
+        }
+        const path = headingPath(visibleHeadings, active);
         this.path.title = path.join(' › ');
         this.parent.textContent = path.length > 1 ? path[path.length - 2] + ' › ' : '';
         this.current.textContent = path[path.length - 1];
+        this.update();
+    }
+    private readonly heading = (event: Event) => {
+        this.applyHeadingId((event as CustomEvent<string>).detail || '');
+    };
+    private readonly visibilityChanged = () => {
+        const preview = shellElementById('markdown-preview');
+        const visibleHeadings = this.headings.filter(h => isHeadingVisible(h, preview));
+        if (this.currentHeadingId && visibleHeadings.some(h => h.id === this.currentHeadingId)) {
+            this.applyHeadingId(this.currentHeadingId);
+        } else if (visibleHeadings.length > 0) {
+            this.applyHeadingId(visibleHeadings[0].id);
+        } else {
+            this.applyHeadingId('');
+        }
     };
     private readonly schedule = () => {
         if (this.frame !== null) return;
@@ -75,38 +108,43 @@ export class ReadingStatus {
         this.path.append(this.parent, this.current);
         element.replaceChildren(this.file, this.path, this.progress, this.updated);
         document.addEventListener('reading-heading', this.heading);
+        document.addEventListener('reading-visibility-changed', this.visibilityChanged);
         window.addEventListener('scroll', this.schedule, { passive: true });
         window.addEventListener('resize', this.schedule);
         if (typeof ResizeObserver !== 'undefined') {
             this.observer = new ResizeObserver(this.schedule);
             this.observer.observe(element);
-            const preview = document.getElementById('markdown-preview');
+            const preview = shellElementById('markdown-preview');
             if (preview) this.observer.observe(preview);
         }
     }
-    isMounted(): boolean { return this.element === document.getElementById('reading-status'); }
+    isMounted(): boolean { return this.element === shellElementById('reading-status'); }
     render(text: string, filename?: string, previous?: string): void {
         if (this.timer) clearTimeout(this.timer);
         this.updated.hidden = true; delete this.updated.dataset.waiting;
-        this.headings = Array.from(document.querySelectorAll<HTMLElement>('#markdown-preview h1[id], #markdown-preview h2[id], #markdown-preview h3[id], #markdown-preview h4[id], #markdown-preview h5[id], #markdown-preview h6[id]'));
-        this.parent.textContent = ''; this.current.textContent = ''; this.path.title = '';
+        const preview = shellElementById('markdown-preview');
+        this.headings = preview
+            ? Array.from(preview.querySelectorAll<HTMLElement>('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]'))
+            : [];
+        this.currentHeadingId = '';
+        this.clearPath();
         this.file.textContent = document.documentElement.dataset.context === 'quicklook' ? filename || '' : '';
         this.file.title = this.file.textContent;
         if (previous !== undefined && previous !== text && this.lastText !== text) {
             this.updated.textContent = this.strings()[1]; this.updated.hidden = false;
             this.timer = setTimeout(() => { this.updated.hidden = true; this.update(); }, 4000);
         }
-        if (this.headings[0]) this.heading(new CustomEvent('reading-heading', { detail: this.headings[0].id }));
+        const firstVisible = this.headings.find(h => isHeadingVisible(h, preview));
+        if (firstVisible) this.applyHeadingId(firstVisible.id);
         this.lastText = text;
         this.update();
     }
     clear(): void {
         if (this.timer) { clearTimeout(this.timer); this.timer = null; }
         this.headings = [];
+        this.currentHeadingId = '';
         this.lastText = undefined;
-        this.parent.textContent = '';
-        this.current.textContent = '';
-        this.path.title = '';
+        this.clearPath();
         this.file.textContent = '';
         this.file.title = '';
         this.progress.textContent = '';
@@ -134,9 +172,10 @@ export class ReadingStatus {
         this.progress.hidden = value === null;
         this.progress.textContent = value === null ? '' : `${this.strings()[0]} ${value}%`;
         this.progress.title = this.progress.textContent;
+        const preview = shellElementById('markdown-preview');
         this.element.hidden = document.documentElement.dataset.context === 'finder'
-            || !!document.querySelector('#markdown-preview.source-mode')
-            || (!this.headings.length && !this.file.textContent && value === null && this.updated.hidden);
+            || !!preview?.classList.contains('source-mode')
+            || (!this.current.textContent && !this.file.textContent && value === null && this.updated.hidden);
         const width = this.element.getBoundingClientRect().width;
         this.element.dataset.size = width < 170 ? 'tiny' : width < 300 ? 'small' : width < 480 ? 'medium' : 'large';
         updateReadingControlsLayout();
@@ -146,6 +185,7 @@ export class ReadingStatus {
         if (this.frame !== null) cancelAnimationFrame(this.frame);
         this.observer?.disconnect();
         document.removeEventListener('reading-heading', this.heading);
+        document.removeEventListener('reading-visibility-changed', this.visibilityChanged);
         window.removeEventListener('scroll', this.schedule); window.removeEventListener('resize', this.schedule);
     }
 }

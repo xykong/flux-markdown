@@ -24,7 +24,7 @@ export function createDiagramZoomControls(className: string, changed: () => void
         button.textContent = ['−', '100%', '+'][index]; element.append(button); return button;
     });
     const exportButtons: HTMLButtonElement[] = [];
-    const currentMinimum = () => element.closest('#diagram-focus') ? 0.001 : minimum;
+    const currentMinimum = () => element.closest('body > section#diagram-focus[role="dialog"]') ? 0.001 : minimum;
     function updateExportButtons(): void {
         const unavailableHint = strings[3];
         for (const button of exportButtons) {

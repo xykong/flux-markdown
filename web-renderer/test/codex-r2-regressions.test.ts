@@ -361,8 +361,9 @@ describe('Codex Round 2 Web Renderer Regressions (W01-W38)', () => {
         expect(window.lastRenderStatus().status).toBe('completed');
         updateNavigation(true, false);
         showZoomFeedback(2.0, 'document');
-        const zoomHeading = document.querySelector('#markdown-preview h1#zoom-feedback')!;
+        const zoomHeading = findElementByAnchor('zoom-feedback')!;
         expect(zoomHeading.textContent).toBe('Zoom Feedback');
+        expect(zoomHeading.id).toBe('heading-zoom-feedback');
         const previewHeading = findElementByAnchor('markdown-preview');
         expect(previewHeading).not.toBe(document.getElementById('markdown-preview'));
         expect(previewHeading?.tagName).toBe('H1');

@@ -1,7 +1,7 @@
 import { readingRect } from './reading-geometry';
 import { jumpToReadingTarget } from './reading-state';
 import type { HeadingNode } from './outline';
-import { readingLabels, updateReadingControlsLayout, captureReadingAnchor, restoreReadingAnchor, ReadingAnchor } from './reading-controls';
+import { readingLabels, updateReadingControlsLayout, captureReadingAnchor, restoreReadingAnchor, ReadingAnchor, shellElementById, isHeadingVisible } from './reading-controls';
 import { findElementByAnchor } from './anchor-navigation';
 
 export class TableOfContents {
@@ -30,6 +30,9 @@ export class TableOfContents {
         const target = event.target as Node;
         if (this.overlayVisible && !this.container.contains(target) && !this.buttonSlot.contains(target)) this.closeOverlay(false);
     };
+    private readonly visibilityHandler = () => {
+        this.updateActiveHeading();
+    };
     private readonly keyHandler = (event: KeyboardEvent) => {
         if (event.key === 'Escape' && !event.defaultPrevented && this.overlayVisible && document.documentElement.dataset.context === 'app') {
             event.preventDefault(); event.stopPropagation(); this.closeOverlay(true);
@@ -37,10 +40,10 @@ export class TableOfContents {
     };
 
     constructor(containerId: string) {
-        const element = document.getElementById(containerId);
+        const element = shellElementById(containerId);
         if (!element) throw new Error(`TOC container element not found: ${containerId}`);
         this.container = element;
-        this.buttonSlot = document.getElementById('toc-button-container') || element;
+        this.buttonSlot = shellElementById('toc-button-container') || element;
         this.button = document.createElement('button');
         this.button.type = 'button';
         this.button.className = 'toc-toggle reading-tool-button';
@@ -51,6 +54,7 @@ export class TableOfContents {
         window.addEventListener('scroll', this.scrollHandler, { passive: true });
         document.addEventListener('click', this.outsideHandler);
         document.addEventListener('keydown', this.keyHandler, true);
+        document.addEventListener('reading-visibility-changed', this.visibilityHandler);
     }
 
     isMounted(): boolean { return this.container.isConnected && this.button.isConnected; }
@@ -85,7 +89,13 @@ export class TableOfContents {
             const link = (event.target as Element | null)?.closest?.<HTMLAnchorElement>('a.toc-link');
             if (!link || link.dataset.target === undefined) return;
             event.preventDefault();
-            const target = findElementByAnchor(link.dataset.target);
+            const preview = shellElementById('markdown-preview');
+            let target: HTMLElement | null = null;
+            if (preview && link.dataset.target) {
+                const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(link.dataset.target) : link.dataset.target;
+                try { target = preview.querySelector<HTMLElement>(`#${escaped}`); } catch { /* fallback below */ }
+            }
+            if (!target) target = findElementByAnchor(link.dataset.target);
             if (!target) return;
             if (!this.wide) this.closeOverlay(document.documentElement.dataset.context === 'app');
             jumpToReadingTarget(target);
@@ -109,7 +119,10 @@ export class TableOfContents {
             return { link, direction };
         });
         for (const { link, direction } of directions) link.dataset.textDirection = direction === 'rtl' ? 'rtl' : 'ltr';
-        this.headings = Array.from(document.querySelectorAll<HTMLElement>('#markdown-preview h1[id], #markdown-preview h2[id], #markdown-preview h3[id], #markdown-preview h4[id], #markdown-preview h5[id], #markdown-preview h6[id]'));
+        const preview = shellElementById('markdown-preview');
+        this.headings = preview
+            ? Array.from(preview.querySelectorAll<HTMLElement>('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]'))
+            : [];
         this.updateLayout();
         // In the next frame: reading heading positions now would force a layout of the
         // whole document in this task (about 150 ms at 2,800 headings).
@@ -136,15 +149,13 @@ export class TableOfContents {
 
     private updateActiveHeading(): void {
         if (!this.headings.length) return;
-        const root = document.getElementById('markdown-preview');
-        const hasLayout = (root?.getBoundingClientRect().height || 0) > 0;
-        const visibleHeadings = this.headings.filter(h => {
-            if (!h.isConnected || h.hidden) return false;
-            if (hasLayout && typeof h.getClientRects === 'function' && h.getClientRects().length === 0) return false;
-            return true;
-        });
-        if (!visibleHeadings.length) return;
-        const controls = document.getElementById('reading-controls');
+        const root = shellElementById('markdown-preview');
+        const visibleHeadings = this.headings.filter(h => isHeadingVisible(h, root));
+        if (!visibleHeadings.length) {
+            this.setActiveItem('');
+            return;
+        }
+        const controls = shellElementById('reading-controls');
         const scrollMargin = parseFloat(getComputedStyle(visibleHeadings[0]).scrollMarginTop);
         const threshold = (Number.isFinite(scrollMargin) ? scrollMargin
             : Math.max(64, (controls && !controls.hidden ? controls.getBoundingClientRect().bottom : 0) + 8) + 16) + 2;
@@ -159,7 +170,7 @@ export class TableOfContents {
     private setActiveItem(id: string): void {
         document.dispatchEvent(new CustomEvent('reading-heading', { detail: id }));
         this.container.querySelectorAll<HTMLAnchorElement>('.toc-link').forEach(link => {
-            const selected = link.getAttribute('href') === `#${id}`;
+            const selected = id !== '' && link.getAttribute('href') === `#${id}`;
             link.classList.toggle('active', selected);
             if (selected) link.setAttribute('aria-current', 'location'); else link.removeAttribute('aria-current');
         });
@@ -210,6 +221,7 @@ export class TableOfContents {
         window.removeEventListener('scroll', this.scrollHandler);
         document.removeEventListener('click', this.outsideHandler);
         document.removeEventListener('keydown', this.keyHandler, true);
+        document.removeEventListener('reading-visibility-changed', this.visibilityHandler);
         if (this.frame !== null) cancelAnimationFrame(this.frame);
     }
 }

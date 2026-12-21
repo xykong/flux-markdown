@@ -1,16 +1,16 @@
-#zoom-feedback { position:fixed;top:auto;right:24px;bottom:24px;left:auto;inset:auto 24px 24px auto;z-index:2147483647;padding:8px 14px;border-radius:10px;background:var(--reading-bg,Canvas);color:var(--reading-text,CanvasText);box-shadow:0 2px 12px #0003;font:13px system-ui;pointer-events:none; }
-#zoom-feedback[hidden] {display:none;}
-#diagram-focus {position:fixed;top:0;right:0;bottom:0;left:0;inset:0;z-index:2147483000;background:var(--reading-bg,Canvas);color:var(--reading-text,CanvasText);display:flex;flex-direction:column;font:13px system-ui;}
-#diagram-focus .focus-toolbar {display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:12px;border-bottom:1px solid #8885;flex-shrink:0;}
-#diagram-focus .focus-toolbar > button,#reading-navigation button {font:inherit;color:inherit;background:var(--reading-bg,Canvas);border:1px solid #8888;border-radius:6px;min-height:30px;padding:4px 10px;cursor:pointer;}
-#diagram-focus button:focus-visible,#reading-navigation button:focus-visible {outline:2px solid Highlight;outline-offset:2px;}
-#diagram-focus .focus-stage {overflow:auto;flex:1;min-height:0;overscroll-behavior:contain;}
-#diagram-focus .focus-stage > * {margin:0;min-width:100%;}
-#diagram-focus .diagram-tools {opacity:1;pointer-events:auto;}
-#diagram-focus .mermaid-viewport,#diagram-focus .svg-image-viewport {overflow:visible;max-width:none;}
-#reading-navigation {display:inline-flex;gap:4px;margin-inline:8px;}
-#reading-navigation button:disabled {opacity:.4;cursor:default;}
-@media print {#zoom-feedback,#diagram-focus,#reading-navigation{display:none!important;}}
+body > #zoom-feedback { position:fixed;top:auto;right:24px;bottom:24px;left:auto;inset:auto 24px 24px auto;z-index:2147483647;padding:8px 14px;border-radius:10px;background:var(--reading-bg,Canvas);color:var(--reading-text,CanvasText);box-shadow:0 2px 12px #0003;font:13px system-ui;pointer-events:none; }
+body > #zoom-feedback[hidden] {display:none;}
+body > section#diagram-focus[role="dialog"] {position:fixed;top:0;right:0;bottom:0;left:0;inset:0;z-index:2147483000;background:var(--reading-bg,Canvas);color:var(--reading-text,CanvasText);display:flex;flex-direction:column;font:13px system-ui;}
+body > section#diagram-focus[role="dialog"] .focus-toolbar {display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:12px;border-bottom:1px solid #8885;flex-shrink:0;}
+body > section#diagram-focus[role="dialog"] .focus-toolbar > button,#reading-toolbar > #reading-navigation button {font:inherit;color:inherit;background:var(--reading-bg,Canvas);border:1px solid #8888;border-radius:6px;min-height:30px;padding:4px 10px;cursor:pointer;}
+body > section#diagram-focus[role="dialog"] button:focus-visible,#reading-toolbar > #reading-navigation button:focus-visible {outline:2px solid Highlight;outline-offset:2px;}
+body > section#diagram-focus[role="dialog"] .focus-stage {overflow:auto;flex:1;min-height:0;overscroll-behavior:contain;}
+body > section#diagram-focus[role="dialog"] .focus-stage > * {margin:0;min-width:100%;}
+body > section#diagram-focus[role="dialog"] .diagram-tools {opacity:1;pointer-events:auto;}
+body > section#diagram-focus[role="dialog"] .mermaid-viewport,body > section#diagram-focus[role="dialog"] .svg-image-viewport {overflow:visible;max-width:none;}
+#reading-toolbar > #reading-navigation {display:inline-flex;gap:4px;margin-inline:8px;}
+#reading-toolbar > #reading-navigation button:disabled {opacity:.4;cursor:default;}
+@media print {body > #zoom-feedback,body > section#diagram-focus[role="dialog"],#reading-toolbar > #reading-navigation{display:none!important;}}
 .diagram-export-menu {position:relative;font:inherit;}
 .diagram-export-menu summary {cursor:pointer;text-align:center;list-style:none;}
 .diagram-export-menu[open] {z-index:20;}

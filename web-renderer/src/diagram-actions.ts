@@ -4,6 +4,8 @@ import { sanitizeDiagramHTML } from './safe-html';
 import { workflowLabels, showWorkflowStatus } from './reading-workflow-ui';
 
 let nextID = 0;
+let latestRequestId = 0;
+let latestRequestGeneration = '';
 const completed = new Map<string, string>();
 const pending = new Map<string, { host: Element; action: string; generation: string }>();
 
@@ -137,16 +139,24 @@ export function pruneDiagramActions(activeGeneration?: string): void {
             pending.delete(id);
         }
     }
+    if (activeGeneration !== undefined && activeGeneration !== latestRequestGeneration) {
+        latestRequestId = 0;
+        latestRequestGeneration = activeGeneration;
+    }
 }
 export function requestDiagramAction(host: Element, action: string): void {
     if (!['copy', 'png', 'svg'].includes(action)) return;
     if (!canExportDiagramHost(host)) return;
     const bridge = window.webkit?.messageHandlers.diagramAction;
     if (!bridge) return;
-    const id = String(++nextID), generation = feedbackGeneration();
+    const numericId = ++nextID;
+    const id = String(numericId), generation = feedbackGeneration();
     pruneDiagramActions(generation);
     if (Array.from(pending.values()).some(value => value.host === host)) return;
-    pending.set(id, { host, action, generation }); showWorkflowStatus(workflowLabels().preparing);
+    pending.set(id, { host, action, generation });
+    latestRequestId = numericId;
+    latestRequestGeneration = generation;
+    showWorkflowStatus(workflowLabels().preparing);
     try { bridge.postMessage({ id, generation, action, svg: diagramSVG(host) }); }
     catch {
         pending.delete(id);
@@ -159,6 +169,11 @@ export function diagramActionResult(id: string, generation: string, status: stri
     pending.delete(id); completed.set(id, generation);
     while (completed.size > 100) { const oldest = completed.keys().next().value; if (oldest === undefined) break; completed.delete(oldest); }
     if (generation !== feedbackGeneration()) return;
+    const numericId = Number(id);
+    // Suppress obsolete cancellation feedback once a newer diagram copy owns the HUD (W27).
+    if (status === 'cancelled' && generation === latestRequestGeneration && Number.isFinite(numericId) && numericId < latestRequestId) {
+        return;
+    }
     const s = workflowLabels();
     if (status === 'copied') showWorkflowStatus(s.copied);
     else if (status === 'saved') showWorkflowStatus(s.saved);

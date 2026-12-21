@@ -3,14 +3,16 @@ import { workflowButton, workflowLabels } from './reading-workflow-ui';
 import { captureReadingState, restoreReadingState, saveReadingState } from './reading-state';
 import { isPlainTab } from './keyboard-shortcuts';
 let closeCurrent: (()=>void) | undefined;
+const FOCUS_DIALOG_SELECTOR = 'body > section#diagram-focus[role="dialog"]';
+
 export function stepFocusedDiagram(delta: number | null): boolean {
-    const host=document.querySelector('#diagram-focus .mermaid,#diagram-focus .svg-image-diagram');
+    const host=document.querySelector(`${FOCUS_DIALOG_SELECTOR} .mermaid, ${FOCUS_DIALOG_SELECTOR} .svg-image-diagram`);
     const entry=diagramForHost(host);
     if(!entry)return false;
     entry.controls.setFactor(delta===null?1:entry.controls.factor*Math.pow(1.25,delta*10));return true;
 }
 export function scrollReadingSurface(x:number,y:number): void {
-    const stage=document.querySelector<HTMLElement>('#diagram-focus .focus-stage');
+    const stage=document.querySelector<HTMLElement>(`${FOCUS_DIALOG_SELECTOR} .focus-stage`);
     if(stage)stage.scrollBy(x,y);else window.scrollBy(x,y);
 }
 export function isDiagramFocusOpen(): boolean { return closeCurrent !== undefined; }

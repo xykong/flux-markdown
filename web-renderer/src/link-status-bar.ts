@@ -27,7 +27,13 @@ function getStatusIcon(href: string): string {
 }
 
 export function installLinkStatusBar(): void {
-    const getStatusBar = (): HTMLElement | null => document.getElementById('link-status-bar');
+    const getStatusBar = (): HTMLElement | null => {
+        const direct = document.querySelector<HTMLElement>('body > #link-status-bar');
+        if (direct) return direct;
+        const preview = document.getElementById('markdown-preview');
+        const candidates = Array.from(document.querySelectorAll<HTMLElement>('#link-status-bar'));
+        return candidates.find(el => !preview || !preview.contains(el)) ?? null;
+    };
 
     document.addEventListener('mouseover', (e: MouseEvent) => {
         const target = e.target as HTMLElement | null;

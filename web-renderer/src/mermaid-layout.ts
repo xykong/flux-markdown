@@ -48,11 +48,14 @@ export function installMermaidLayout(root: HTMLElement): () => void {
     function layout(): void {
         const bodyFont = parseFloat(getComputedStyle(root).fontSize) || 16;
         for (const entry of entries) {
+            const inFocusDialog = !!entry.host.closest('body > section#diagram-focus[role="dialog"]');
             const readingZoom = parseFloat(root.style.getPropertyValue('zoom')) || 1;
-            // Fit against the column at 100%. Scaling padding/gutters must not
-            // shrink this baseline and cancel the user's requested enlargement.
-            const available = entry.viewport.clientWidth + root.clientWidth * (readingZoom - 1);
-            const base = diagramScale(entry.width, entry.host.closest('#diagram-focus') ? 0 : Math.max(1, available), bodyFont, entry.font);
+            // Fit against the column at 100%. When the viewport is hidden/collapsed (`clientWidth <= 0`),
+            // pass `available = 0` so diagramScale uses the diagram's intrinsic size instead of clamping to 1px (W17).
+            const available = entry.viewport.clientWidth > 0
+                ? entry.viewport.clientWidth + root.clientWidth * (readingZoom - 1)
+                : 0;
+            const base = diagramScale(entry.width, inFocusDialog ? 0 : available, bodyFont, entry.font);
             const factor = entry.controls.factor;
             const width = `${entry.width * base * factor}px`;
             if (entry.svg.style.width !== width) entry.svg.style.width = width;

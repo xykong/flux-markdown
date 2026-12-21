@@ -2,6 +2,7 @@ import { workflowLabels } from './reading-workflow-ui';
 import { currentRendererLanguage, type SupportedLanguage } from './renderer-strings';
 import { isPlainTab } from './keyboard-shortcuts';
 import { closeDiagramFocus } from './diagram-focus';
+import { escapeHtml } from './frontmatter';
 const FIRST_RUN_KEY = 'fluxmd-help-shown-v1';
 const CMD_HOLD_DELAY_MS = 2000;
 const CMD_HOLD_ENABLED_KEY = 'fluxmd-cmd-hold-enabled';
@@ -383,11 +384,11 @@ export class HelpOverlay {
         const s = STRINGS[lang];
 
         const contextBadge = isQuickLook
-            ? `<span class="help-context-badge help-context-ql">${s.contextBadgeQL}</span>`
-            : `<span class="help-context-badge help-context-app">${s.contextBadgeApp}</span>`;
+            ? `<span class="help-context-badge help-context-ql">${escapeHtml(s.contextBadgeQL)}</span>`
+            : `<span class="help-context-badge help-context-app">${escapeHtml(s.contextBadgeApp)}</span>`;
 
         const gestureLabels = GESTURE_KEY_LABELS[lang] || GESTURE_KEY_LABELS.en;
-        const gestureGuide = `<p class="help-gesture-guide">${workflowLabels().gestures}</p>`;
+        const gestureGuide = `<p class="help-gesture-guide">${escapeHtml(workflowLabels().gestures)}</p>`;
         const groups = SHORTCUT_GROUPS.map(g => {
             const groupStrings = s.groups[g.groupKey];
             const items = g.items.map(item => {
@@ -399,21 +400,21 @@ export class HelpOverlay {
 
                 const badges: string[] = [];
                 if (item.appOnly || item.qlDisabled) {
-                    badges.push(`<span class="help-badge help-badge-app">${s.badgeApp}</span>`);
+                    badges.push(`<span class="help-badge help-badge-app">${escapeHtml(s.badgeApp)}</span>`);
                 }
 
                 const label = groupStrings.items[item.labelIdx] ?? '';
 
                 return `
                     <li class="${className}">
-                        <span class="help-keys">${item.keys.map(k => `<kbd>${gestureLabels[k] ?? k}</kbd>`).join('')}</span>
-                        <span class="help-label">${label}${badges.join('')}</span>
+                        <span class="help-keys">${item.keys.map(k => `<kbd>${escapeHtml(gestureLabels[k] ?? k)}</kbd>`).join('')}</span>
+                        <span class="help-label">${escapeHtml(label)}${badges.join('')}</span>
                     </li>
                 `;
             }).join('');
             return `
                 <div class="help-group">
-                    <h3 class="help-group-title">${g.icon} ${groupStrings.title}</h3>
+                    <h3 class="help-group-title">${g.icon} ${escapeHtml(groupStrings.title)}</h3>
                     <ul class="help-items">${items}</ul>${g.groupKey === 'zoom' ? gestureGuide : ''}
                 </div>
             `;
@@ -431,16 +432,16 @@ export class HelpOverlay {
         const cmdHoldCheckbox = !isQuickLook ? `
             <label class="help-checkbox-label">
                 <input type="checkbox" id="help-cmd-hold-checkbox" ${this.isCmdHoldEnabled() ? 'checked' : ''}>
-                ${s.cmdHoldCheckboxLabel}
+                ${escapeHtml(s.cmdHoldCheckboxLabel)}
             </label>
         ` : '';
 
         return `
             <div class="help-dialog">
                 <div class="help-header">
-                    <span class="help-title">${s.title}</span>
+                    <span class="help-title">${escapeHtml(s.title)}</span>
                     ${contextBadge}
-                    <button id="help-overlay-close" class="help-close" aria-label="${s.closeLabel}">✕</button>
+                    <button id="help-overlay-close" class="help-close" aria-label="${escapeHtml(s.closeLabel)}">✕</button>
                 </div>
                 ${qlBanner}
                 <div class="help-body">
@@ -449,8 +450,8 @@ export class HelpOverlay {
                 <div class="help-footer">
                     ${footerText}
                     ${cmdHoldCheckbox}
-                    <a class="help-github-star" href="https://github.com/xykong/flux-markdown" title="${s.starHint}">
-                        <span aria-hidden="true">☆</span> ${s.starLabel}
+                    <a class="help-github-star" href="https://github.com/xykong/flux-markdown" title="${escapeHtml(s.starHint)}">
+                        <span aria-hidden="true">☆</span> ${escapeHtml(s.starLabel)}
                     </a>
                 </div>
             </div>
@@ -506,6 +507,7 @@ export class HelpOverlay {
             if (e.key === 'Escape' && this.isVisible) {
                 e.preventDefault();
                 e.stopPropagation();
+                e.stopImmediatePropagation();
                 this.hide();
                 return;
             }
@@ -532,7 +534,7 @@ export class HelpOverlay {
 
         this.blurHandler = () => this.cancelCmdHold();
 
-        document.addEventListener('keydown', this.keydownHandler);
+        document.addEventListener('keydown', this.keydownHandler, true);
         document.addEventListener('keyup', this.keyupHandler);
         window.addEventListener('blur', this.blurHandler);
     }
@@ -639,7 +641,7 @@ export class HelpOverlay {
         this.cancelCmdHold();
         for (const timer of this.toastTimers) clearTimeout(timer);
         this.toastTimers = [];
-        if (this.keydownHandler) document.removeEventListener('keydown', this.keydownHandler);
+        if (this.keydownHandler) document.removeEventListener('keydown', this.keydownHandler, true);
         if (this.keyupHandler) document.removeEventListener('keyup', this.keyupHandler);
         if (this.blurHandler) window.removeEventListener('blur', this.blurHandler);
         this.keydownHandler = null;

@@ -14,8 +14,8 @@ export function fallbackStructuredClone<T>(value: T, seen = new WeakMap<object, 
         return cloned as unknown as T;
     }
     if (value instanceof RegExp) {
+        // Native structuredClone resets lastIndex to 0 on cloned RegExp instances (W28).
         const cloned = new RegExp(value.source, value.flags);
-        cloned.lastIndex = value.lastIndex;
         seen.set(value, cloned);
         return cloned as unknown as T;
     }
@@ -51,11 +51,14 @@ export function fallbackStructuredClone<T>(value: T, seen = new WeakMap<object, 
         return result as unknown as T;
     }
     if (Array.isArray(value)) {
-        // Preserve sparse array length and holes accurately.
+        // Preserve sparse array length, holes, and own enumerable string properties (W28).
         const result: unknown[] = new Array(value.length);
         seen.set(value, result);
-        for (let i = 0; i < value.length; i++) {
-            if (i in value) result[i] = fallbackStructuredClone(value[i], seen);
+        for (const key of Object.keys(value)) {
+            (result as unknown as Record<string, unknown>)[key] = fallbackStructuredClone(
+                (value as unknown as Record<string, unknown>)[key],
+                seen
+            );
         }
         return result as unknown as T;
     }

@@ -1,4 +1,5 @@
-import { updateReadingControlsLayout } from './reading-controls';
+import { updateReadingControlsLayout, shellElementById } from './reading-controls';
+import { isDiagramFocusOpen } from './diagram-focus';
 import { markRendererOwned } from './renderer-owned';
 import type { SearchEngine, SearchOptions } from "./search";
 
@@ -35,7 +36,7 @@ export class SearchUI {
 	private closeButton!: HTMLButtonElement;
 
 	constructor(containerId: string, searchEngine: SearchEngine) {
-		const element = document.getElementById(containerId);
+		const element = shellElementById(containerId);
 		if (!element) {
 			throw new Error(`Search container element not found: ${containerId}`);
 		}
@@ -198,7 +199,10 @@ export class SearchUI {
 	}
 
 	private handleGlobalKeydown(event: KeyboardEvent): void {
-		if (!this.isVisible) return;
+		if (!this.isVisible || event.defaultPrevented) return;
+		if (isDiagramFocusOpen()) return;
+		const help = document.querySelector<HTMLElement>('body > div#help-overlay[role="dialog"]');
+		if (help?.classList.contains('help-overlay-visible')) return;
 
 		if (event.key === "Escape") {
 			event.preventDefault();
@@ -344,6 +348,6 @@ export class SearchUI {
 	}
 
 	public isMounted(): boolean {
-		return this.container.isConnected && this.container === document.getElementById('search-container');
+		return this.container.isConnected && this.container === shellElementById('search-container');
 	}
 }

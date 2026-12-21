@@ -82,7 +82,8 @@ const documentPolicy = {
     USE_PROFILES: { html: true, svg: true, mathMl: true },
     FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form', 'button', 'textarea', 'select', 'base', 'link', 'meta', 'foreignObject'],
     FORBID_ATTR: ['srcdoc', 'name', 'autofocus'],
-    ADD_URI_SAFE_ATTR: ['data-source-line', 'data-source-line-end'],
+    ADD_ATTR: ['data-heading-slug'],
+    ADD_URI_SAFE_ATTR: ['data-source-line', 'data-source-line-end', 'data-heading-slug'],
     // `notes.md:12` is an editor-style line reference, not a scheme. Keep relative
     // references clickable while still rejecting script-capable schemes.
     ALLOWED_URI_REGEXP: ALLOWED_DOCUMENT_URI_RE,

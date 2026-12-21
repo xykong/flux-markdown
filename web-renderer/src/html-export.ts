@@ -1,4 +1,5 @@
 import { closeDiagramFocus } from './diagram-focus';
+import { shellElementById } from './reading-controls';
 import { buildCleanStaticSourceHTML, restoreDiffStyledElement } from './diff-animator';
 import { originalDisplayForCollapsedQuote } from './blockquote-collapse';
 import { escapeHtml } from './frontmatter';
@@ -37,20 +38,29 @@ export function getActiveSourceSnapshot(): ActiveSourceSnapshot | null {
 
 /**
  * Shared TSV Source View snapshot builder used by BOTH HTML export and PDF beforeprint
- * so localized `.tsv-truncated` and `.tsv-empty` notices are always preserved.
+ * so localized `.tsv-truncated` and `.tsv-empty` notices are always preserved without
+ * leaking live search highlights (W23), and leading newlines survive HTML parsing (W19).
  */
 export function buildTSVSourceFragment(previewDiv: HTMLElement | null, snapshot: ActiveSourceSnapshot): DocumentFragment {
     const fragment = document.createDocumentFragment();
-    const existingNotice = previewDiv?.querySelector('.tsv-truncated, .tsv-empty');
-    if (existingNotice) {
-        fragment.appendChild(existingNotice.cloneNode(true));
+    const synthesized = renderTSVTable(snapshot.text, snapshot.isTruncated);
+    const synthesizedNotice = synthesized.element.querySelector('.tsv-truncated, .tsv-empty');
+    if (synthesizedNotice) {
+        fragment.appendChild(synthesizedNotice);
     } else {
-        const synthesized = renderTSVTable(snapshot.text, snapshot.isTruncated);
-        const notice = synthesized.element.querySelector('.tsv-truncated, .tsv-empty');
-        if (notice) fragment.appendChild(notice);
+        const existingNotice = previewDiv?.querySelector('.tsv-truncated, .tsv-empty');
+        if (existingNotice) {
+            const cleanNotice = document.createElement(existingNotice.tagName.toLowerCase());
+            cleanNotice.className = existingNotice.className;
+            cleanNotice.textContent = existingNotice.textContent || '';
+            fragment.appendChild(cleanNotice);
+        }
     }
     const pre = document.createElement('pre');
-    pre.textContent = snapshot.text;
+    // Wrap text inside an inline span so HTML5 parsers never strip a leading LF right after `<pre>` (W19).
+    const inner = document.createElement('span');
+    inner.textContent = snapshot.text;
+    pre.appendChild(inner);
     fragment.appendChild(pre);
     return fragment;
 }
@@ -285,6 +295,43 @@ function buildCleanPreviewClone(
     // Only apply source-diff fallback removal when actually in source-mode without an active snapshot.
     if (isSourceMode) {
         clone.querySelectorAll('.source-diff-line.diff-exiting, .source-diff-line-num.diff-exiting, .diff-char-removed, .diff-gutter-badge').forEach(el => el.remove());
+    }
+
+    // Normalize Mermaid SVGs in static HTML exports so a diagram that was hidden inside a
+    // collapsed blockquote or closed <details> never exports with a degenerate 1px width (W17).
+    clone.querySelectorAll<SVGSVGElement>('.mermaid svg').forEach(svg => {
+        const vb = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+        if (vb.length === 4 && vb.every(Number.isFinite) && vb[2] > 0 && vb[3] > 0) {
+            const currentW = parseFloat(svg.style.width || '');
+            if (!Number.isFinite(currentW) || currentW <= 1) {
+                svg.style.width = `${vb[2]}px`;
+            }
+            svg.style.maxWidth = '100%';
+            svg.style.height = 'auto';
+        }
+    });
+
+    // Rewrite internal `#slug` fragment links to the heading's safe DOM `id` when DOMPurify/shell
+    // collision protection prefixed the heading `id` (e.g. `#title` -> `#heading-title`, W03).
+    const slugToId = new Map<string, string>();
+    clone.querySelectorAll<HTMLElement>('[id][data-heading-slug]').forEach(el => {
+        const slug = el.getAttribute('data-heading-slug');
+        const id = el.getAttribute('id');
+        if (slug && id && slug !== id && !slugToId.has(slug)) {
+            slugToId.set(slug, id);
+        }
+    });
+    if (slugToId.size > 0) {
+        clone.querySelectorAll<HTMLAnchorElement>('a[href^="#"]').forEach(link => {
+            const rawHref = link.getAttribute('href') || '';
+            const rawFrag = rawHref.slice(1);
+            let decoded = rawFrag;
+            try { decoded = decodeURIComponent(rawFrag); } catch { /* keep raw */ }
+            const mapped = slugToId.get(decoded) ?? slugToId.get(rawFrag);
+            if (mapped) {
+                link.setAttribute('href', `#${mapped}`);
+            }
+        });
     }
 
     // Preserve safe relative originals before stripping internal preview metadata attributes.
@@ -552,7 +599,7 @@ ${innerHTML}
 
 export function exportDocumentHTML(): string {
     closeDiagramFocus();
-    const previewDiv = document.getElementById('markdown-preview');
+    const previewDiv = shellElementById('markdown-preview');
     const hasKaTeX = !!previewDiv?.querySelector('.katex');
     const cssText = collectStylesheetRules(hasKaTeX);
     const meta = captureDocumentExportMetadata(previewDiv);
@@ -568,7 +615,7 @@ export function exportDocumentHTML(): string {
  */
 export async function exportDocumentHTMLPackage(): Promise<ExportHTMLPackage> {
     closeDiagramFocus();
-    const previewDiv = document.getElementById('markdown-preview');
+    const previewDiv = shellElementById('markdown-preview');
     if (!previewDiv || !previewDiv.isConnected) {
         return { html: '', slots: [], status: 'failed', error: 'preview-root-missing' };
     }

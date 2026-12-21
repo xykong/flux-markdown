@@ -1,4 +1,4 @@
-import { readingLabels, updateReadingControlsLayout } from './reading-controls';
+import { readingLabels, updateReadingControlsLayout, shellElementById } from './reading-controls';
 import { currentRendererLanguage, type SupportedLanguage } from './renderer-strings';
 import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 
@@ -44,21 +44,29 @@ export function originalDisplayForCollapsedQuote(target: Element): string | unde
  */
 export function revealCollapsedAncestors(target: Element, options: { focus?: boolean } = {}): void {
     let cur: HTMLElement | null = target instanceof HTMLElement ? target : target.parentElement;
+    let changed = false;
     while (cur && cur.id !== 'markdown-preview') {
         if (cur.tagName === 'DETAILS' && !(cur as HTMLDetailsElement).open) {
             (cur as HTMLDetailsElement).open = true;
+            changed = true;
         }
         if (cur.matches('blockquote, .markdown-alert') && cur.style.display === 'none') {
-            if (!expandCollapsedQuote(cur, options)) {
+            if (expandCollapsedQuote(cur, options)) {
+                changed = true;
+            } else {
                 const placeholder = cur.previousElementSibling;
                 if (placeholder?.classList.contains('blockquote-placeholder') && isRendererOwned(placeholder, 'blockquote-placeholder')) {
                     cur.style.display = '';
                     cur.removeAttribute('data-flux-collapsed');
                     placeholder.remove();
+                    changed = true;
                 }
             }
         }
         cur = cur.parentElement;
+    }
+    if (changed) {
+        document.dispatchEvent(new CustomEvent('reading-visibility-changed'));
     }
 }
 
@@ -70,11 +78,11 @@ export class BlockquoteCollapse {
     private ownedRecords = new Map<HTMLElement, CollapsedRecord>();
 
     constructor(containerId: string, previewId: string) {
-        const containerEl = document.getElementById(containerId);
+        const containerEl = shellElementById(containerId);
         if (!containerEl) {
             throw new Error(`BlockquoteCollapse: container element not found: ${containerId}`);
         }
-        const previewEl = document.getElementById(previewId);
+        const previewEl = shellElementById(previewId);
         if (!previewEl) {
             throw new Error(`BlockquoteCollapse: preview element not found: ${previewId}`);
         }
@@ -136,6 +144,7 @@ export class BlockquoteCollapse {
         unmarkRendererOwned(record.placeholder, 'blockquote-placeholder');
         record.placeholder.remove();
         this.syncAggregateButtonState();
+        document.dispatchEvent(new CustomEvent('reading-visibility-changed'));
         if (options.focus) {
             if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
             target.focus({ preventScroll: true });
@@ -245,5 +254,6 @@ export class BlockquoteCollapse {
             this.expandAll();
         }
         updateReadingControlsLayout();
+        document.dispatchEvent(new CustomEvent('reading-visibility-changed'));
     }
 }

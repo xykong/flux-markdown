@@ -1,4 +1,4 @@
-#help-overlay {
+body > div#help-overlay[role="dialog"] {
     position: fixed;
     inset: 0;
     z-index: 2000;
@@ -13,7 +13,7 @@
     transition: opacity 0.2s ease, visibility 0.2s ease;
 }
 
-#help-overlay.help-overlay-visible {
+body > div#help-overlay[role="dialog"].help-overlay-visible {
     opacity: 1;
     visibility: visible;
 }
@@ -33,7 +33,7 @@
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
 }
 
-#help-overlay.help-overlay-visible .help-dialog {
+body > div#help-overlay[role="dialog"].help-overlay-visible .help-dialog {
     transform: scale(1) translateY(0);
 }
 

@@ -43,10 +43,20 @@ export function preprocessMermaidGanttTaskColons(code: string): string {
 
 /**
  * Pre-processes Mermaid diagram source code before handing it to mermaid.render().
- * Converts literal `\n` sequences inside quoted and unquoted node labels to `<br/>`.
+ * Converts literal `\n` sequences inside quoted and unquoted node labels to `<br/>`,
+ * while preserving complete `$$...$$` TeX math spans intact so commands like `\nabla`,
+ * `\nu`, and `\neq` are never split into line breaks.
  */
 export function preprocessMermaidNewlines(code: string): string {
-    let result = code.replace(
+    const mathSpans: string[] = [];
+    const placeholderToken = (idx: number) => `\u0000FLUX_MERMAID_MATH_${idx}\u0000`;
+    let result = code.replace(/\$\$[\s\S]*?\$\$/g, (span) => {
+        const idx = mathSpans.length;
+        mathSpans.push(span);
+        return placeholderToken(idx);
+    });
+
+    result = result.replace(
         /((?:participant|actor)\s+\S+\s+as\s+)"((?:[^"\\]|\\.)*)"/g,
         (_match, prefix: string, inner: string) => prefix + inner.replace(/\\n/g, '<br/>')
     );
@@ -66,6 +76,10 @@ export function preprocessMermaidNewlines(code: string): string {
     result = result.replace(/\{([^}"]*?\\n[^}"]*?)\}/g, (_match, inner: string) => {
         return '{' + inner.replace(/\\n/g, '<br/>') + '}';
     });
+
+    if (mathSpans.length > 0) {
+        result = result.replace(/\u0000FLUX_MERMAID_MATH_(\d+)\u0000/g, (_m, idx) => mathSpans[Number(idx)] ?? '');
+    }
 
     return result;
 }

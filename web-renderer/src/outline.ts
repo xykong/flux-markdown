@@ -3,6 +3,74 @@
  * Extracts heading structure from markdown-it tokens to build a table of contents
  */
 
+const SHELL_RESERVED_IDS = new Set([
+    'loading-status',
+    'reading-controls',
+    'reading-toolbar',
+    'reading-status',
+    'reading-navigation',
+    'collapse-btn-container',
+    'toc-button-container',
+    'search-container',
+    'reading-layout',
+    'markdown-preview',
+    'toc-container',
+    'toc-navigation',
+    'link-status-bar',
+    'zoom-feedback',
+    'diagram-focus',
+    'help-overlay',
+    'help-overlay-close',
+    'help-cmd-hold-checkbox',
+    'help-toast',
+    'flux-math-styles',
+]);
+
+let clobberingNamesCache: Set<string> | null = null;
+function getDOMClobberingNames(): Set<string> {
+    if (clobberingNamesCache) return clobberingNamesCache;
+    const names = new Set<string>([
+        // Explicit fallback list matching DOMPurify's DOM-clobbering guard on document/form properties.
+        'title', 'body', 'head', 'name', 'id', 'action', 'method', 'submit', 'reset', 'elements',
+        'length', 'forms', 'images', 'links', 'scripts', 'embeds', 'plugins', 'anchors', 'applets',
+        'cookie', 'domain', 'referrer', 'url', 'location', 'children', 'attributes', 'parentnode',
+        'firstchild', 'lastchild', 'nextsibling', 'previoussibling', 'ownerdocument', 'nodename',
+        'nodetype', 'nodevalue', 'textcontent', 'innerhtml', 'outerhtml', 'style', 'dataset',
+        'implementation', 'documentelement', 'defaultview', 'activeelement', 'stylesheets',
+        'scrollingelement', 'currentscript', 'compatmode', 'characterset', 'charset', 'contenttype',
+        'doctype', 'dir', 'designmode', 'hidden', 'visibilitystate', 'readystate', 'lastmodified',
+        'fonts', 'timeline', 'adoptedstylesheets', 'fullscreenenabled', 'fullscreenelement',
+        'pointerlockelement', 'pictureinpictureelement', 'pictureinpictureenabled',
+        'constructor', 'prototype', '__proto__', 'tostring', 'valueof', 'hasownproperty',
+    ]);
+    if (typeof document !== 'undefined') {
+        for (let obj: object | null = document; obj && obj !== Object.prototype; obj = Object.getPrototypeOf(obj)) {
+            for (const key of Object.getOwnPropertyNames(obj)) names.add(key.toLowerCase());
+        }
+    }
+    if (typeof HTMLFormElement !== 'undefined' && HTMLFormElement.prototype) {
+        for (let obj: object | null = HTMLFormElement.prototype; obj && obj !== Object.prototype; obj = Object.getPrototypeOf(obj)) {
+            for (const key of Object.getOwnPropertyNames(obj)) names.add(key.toLowerCase());
+        }
+    }
+    clobberingNamesCache = names;
+    return names;
+}
+
+/**
+ * Returns a DOMPurify-safe, shell-safe DOM `id` for a generated heading slug.
+ * Slugs that would be stripped by DOMPurify's DOM-clobbering protection (such as
+ * `title`, `body`, `name`) or collide with renderer shell IDs receive a stable `heading-` prefix,
+ * while the original slug is preserved in `data-heading-slug` for anchor navigation.
+ */
+export function safeHeadingDomId(slug: string): string {
+    const lower = slug.toLowerCase();
+    if (SHELL_RESERVED_IDS.has(lower) || getDOMClobberingNames().has(lower)) {
+        return `heading-${slug}`;
+    }
+    return slug;
+}
+
 /** Preserve existing nonempty anchors; give non-Latin-only titles a usable fallback. */
 export function headingSlug(text: string): string {
     const legacy = text.toLowerCase().replace(/[^\w\u4e00-\u9fa5]+/g, '-').replace(/^-+|-+$/g, '');

@@ -27,7 +27,7 @@ jest.mock('mermaid', () => ({
 import { closeDiagramFocus, openDiagramFocus } from '../src/diagram-focus';
 import { installMermaidLayout } from '../src/mermaid-layout';
 import { waitForExportReady, prepareExport } from '../src/export-readiness';
-import { SearchEngine } from '../src/search';
+import { SearchEngine, mapMatchesToSegments } from '../src/search';
 import { installSelectionCopy } from '../src/selection-copy';
 import { blockCopyResult } from '../src/block-copy';
 import { installErrorFeedback, setFeedbackGeneration } from '../src/error-feedback';
@@ -269,6 +269,48 @@ describe('Codex Round 3 Web Renderer Regressions (R01-R25)', () => {
                 kind: 'copy',
                 generation: 'gen-sel-r05',
             }));
+
+            // W33: Oversized selection (> 4 MiB UTF-8) in a fresh generation skips bridge write,
+            // surfaces an owned failure with inspectable feedback, and offers NO Retry button.
+            dispose();
+            copy.mockClear();
+            feedback.mockClear();
+            setFeedbackGeneration('gen-sel-r05-oversized');
+            const disposeBig = installSelectionCopy(root, 'gen-sel-r05-oversized', { context: 'quicklook', selectionCopy: true });
+            try {
+                const existingP = root.querySelector('p')!;
+                existingP.textContent = 'x'.repeat(4 * 1024 * 1024 + 64);
+                const bigRange = document.createRange();
+                bigRange.selectNodeContents(existingP);
+                selection.removeAllRanges();
+                selection.addRange(bigRange);
+
+                window.copyQuickLookSelection?.('plain');
+                await Promise.resolve();
+                await Promise.resolve();
+
+                expect(copy).not.toHaveBeenCalled();
+                const bigToolbar = root.querySelector<HTMLElement>('.selection-copy-tools')!;
+                expect(bigToolbar.dataset.copyState).toBe('error');
+                expect(bigToolbar.querySelector('.block-copy-error')).not.toBeNull();
+                const bigInspectBtn = bigToolbar.querySelector<HTMLButtonElement>('[data-feedback-action="inspect"]');
+                expect(bigInspectBtn).not.toBeNull();
+                const buttons = Array.from(bigToolbar.querySelectorAll('button'));
+                expect(buttons.some(b => /retry/i.test(b.textContent || ''))).toBe(false);
+                expect(feedback).toHaveBeenCalledWith(expect.objectContaining({
+                    action: 'record',
+                    kind: 'copy',
+                    generation: 'gen-sel-r05-oversized',
+                }));
+                bigInspectBtn!.click();
+                expect(feedback).toHaveBeenCalledWith(expect.objectContaining({
+                    action: 'inspect',
+                    kind: 'copy',
+                    generation: 'gen-sel-r05-oversized',
+                }));
+            } finally {
+                disposeBig();
+            }
         } finally {
             dispose();
             stopFeedback();
@@ -376,24 +418,26 @@ describe('Codex Round 3 Web Renderer Regressions (R01-R25)', () => {
         expect(quote.style.display).not.toBe('none');
 
         // Author-hidden heading stays hidden and returns false.
+        // Place it BEFORE Detail in DOM order with top=50 (above threshold) so an unfiltered
+        // TOC loop WOULD select it instead of #top (W31).
         const authorHidden = document.createElement('h2');
         authorHidden.id = 'author-hidden';
         authorHidden.style.display = 'none';
         authorHidden.getClientRects = () => [] as unknown as DOMRectList;
-        preview.appendChild(authorHidden);
+        const topHeading = preview.querySelector<HTMLElement>('#top')!;
+        topHeading.insertAdjacentElement('afterend', authorHidden);
         expect(window.navigateDocumentPosition({ anchor: 'author-hidden' })).toBe(false);
 
         // TOC active heading ignores hidden headings (0 client rects).
         const toc = new TableOfContents('toc-container');
-        const topHeading = preview.querySelector<HTMLElement>('#top')!;
         topHeading.getClientRects = () => [new DOMRect(0, 10, 200, 24)] as unknown as DOMRectList;
         topHeading.getBoundingClientRect = () => new DOMRect(0, 10, 200, 24);
-        detail.getBoundingClientRect = () => new DOMRect(0, 600, 200, 24);
         authorHidden.getBoundingClientRect = () => new DOMRect(0, 50, 200, 24);
+        detail.getBoundingClientRect = () => new DOMRect(0, 600, 200, 24);
         toc.render(buildHeadingTree([
             { level: 1, text: 'Top', id: 'top', children: [] },
-            { level: 2, text: 'Detail', id: 'detail', children: [] },
             { level: 2, text: 'Author Hidden', id: 'author-hidden', children: [] },
+            { level: 2, text: 'Detail', id: 'detail', children: [] },
         ]));
         await new Promise(r => setTimeout(r, 40));
         window.dispatchEvent(new Event('scroll'));
@@ -535,17 +579,51 @@ describe('Codex Round 3 Web Renderer Regressions (R01-R25)', () => {
     });
 
     test('R17: SearchEngine scans fragmented inline elements in linear O(N) time instead of O(N^2)', () => {
+        // W32: Count segment visits directly in mapMatchesToSegments across 10x input growth
+        // so an O(N^2) regression (~100x growth) deterministically fails regardless of CPU speed.
+        const measure = (count: number) => {
+            const segments = Array.from({ length: count }, (_, i) => ({
+                textNode: document.createTextNode('a'),
+                start: i,
+                end: i + 1,
+            }));
+            const ranges = Array.from({ length: count }, (_, i) => ({ startOffset: i, endOffset: i + 1 }));
+            const stats = { segmentVisits: 0 };
+            const mapped = mapMatchesToSegments(segments, ranges, stats);
+            expect(mapped).toHaveLength(count);
+            return stats.segmentVisits;
+        };
+        const smallVisits = measure(200);
+        const largeVisits = measure(2000);
+        expect(smallVisits).toBeLessThanOrEqual(200 * 3);
+        expect(largeVisits).toBeLessThanOrEqual(2000 * 3);
+        expect(largeVisits / smallVisits).toBeLessThanOrEqual(12);
+
+        // Verify spanning matches across multiple inline segments map accurately.
+        const segA = document.createTextNode('te');
+        const segB = document.createTextNode('st');
+        const segC = document.createTextNode('ing');
+        const spanMapped = mapMatchesToSegments(
+            [
+                { textNode: segA, start: 0, end: 2 },
+                { textNode: segB, start: 2, end: 4 },
+                { textNode: segC, start: 4, end: 7 },
+            ],
+            [{ startOffset: 1, endOffset: 5 }]
+        );
+        expect(spanMapped).toEqual([[
+            { textNode: segA, startOffset: 1, endOffset: 2 },
+            { textNode: segB, startOffset: 0, endOffset: 2 },
+            { textNode: segC, startOffset: 0, endOffset: 1 },
+        ]]);
+
         const preview = document.getElementById('markdown-preview')!;
         preview.innerHTML = '<p>' + '<em>a</em>'.repeat(300) + '</p>';
         const engine = new SearchEngine();
-        const start = performance.now();
-        const count = engine.search('a', { caseSensitive: false, wholeWord: false, useRegex: false });
-        const elapsedMs = performance.now() - start;
-        expect(count).toBe(300);
+        expect(engine.search('a', { caseSensitive: false, wholeWord: false, useRegex: false })).toBe(300);
         // Also verify single text node with many matches keeps cursor accurate.
         preview.innerHTML = '<p>' + 'a '.repeat(200) + '</p>';
         expect(engine.search('a', { caseSensitive: false, wholeWord: false, useRegex: false })).toBe(200);
-        expect(elapsedMs).toBeLessThan(2000);
         engine.clear();
     });
 

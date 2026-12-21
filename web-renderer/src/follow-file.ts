@@ -12,7 +12,7 @@ export interface FollowSnapshot {
     key: string;
     prefix: string;
     restart?: { line: number; offset: number; html: string };
-    headings: Array<{ line: number; level: number; text: string; id: string }>;
+    headings: Array<{ line: number; level: number; text: string; id: string; slug?: string }>;
     hasDefinitions: boolean;
     firstMathLine?: number;
     hasUnresolvedPrefixContext?: boolean;
@@ -21,12 +21,14 @@ export interface FollowSnapshot {
     renderVersion?: number;
 }
 
-/** Character index where the given 0-based line starts, or -1. */
+/** Character index where the given 0-based line starts across CRLF, bare CR, and LF, or -1. */
 export function lineStart(text: string, line: number): number {
     let index = 0;
     for (let current = 0; current < line; current++) {
-        index = text.indexOf('\n', index) + 1;
-        if (index === 0) return -1;
+        while (index < text.length && text[index] !== '\n' && text[index] !== '\r') index++;
+        if (index >= text.length) return -1;
+        if (text[index] === '\r' && text[index + 1] === '\n') index += 2;
+        else index += 1;
     }
     return index;
 }

@@ -12,36 +12,84 @@ let mermaidCurrentTheme: string | null = null;
 let mermaidRenderCounter = 0;
 let graphvizInstance: { dot: (src: string) => string } | null = null;
 
+function hasExplicitVegaBackground(rawSpec: unknown): boolean {
+    if (typeof rawSpec !== 'object' || rawSpec === null) return false;
+    const obj = rawSpec as Record<string, unknown>;
+    if (obj.background !== undefined) return true;
+    const cfg = obj.config;
+    return typeof cfg === 'object' && cfg !== null && (cfg as Record<string, unknown>).background !== undefined;
+}
+
 /**
  * Applies readable foreground/axis/title/legend defaults for Vega / Vega-Lite in dark mode
- * while preserving any explicit author-specified colors or backgrounds.
+ * while preserving any explicit author-specified colors, guide styles, or backgrounds.
+ * Checks explicit background intent on the raw pre-compilation spec so Vega-Lite's
+ * compiler-injected default `background: "white"` does not block dark mode (W12),
+ * and avoids overriding author `config.style['guide-label' | 'guide-title' | ...]` (W13).
  */
-function applyVegaThemeConfig(vegaSpec: Record<string, unknown>, isDark: boolean): void {
+function applyVegaThemeConfig(
+    vegaSpec: Record<string, unknown>,
+    isDark: boolean,
+    authorSpecifiedBackground?: boolean
+): void {
     const config = (typeof vegaSpec.config === 'object' && vegaSpec.config !== null
         ? { ...(vegaSpec.config as Record<string, unknown>) }
         : {}) as Record<string, unknown>;
-    const authorSpecifiedBackground = vegaSpec.background !== undefined || config.background !== undefined;
-    if (!authorSpecifiedBackground) {
-        config.background = isDark ? '#0d1117' : '#ffffff';
+    const hasAuthorBg = authorSpecifiedBackground ?? (vegaSpec.background !== undefined || config.background !== undefined);
+    if (!hasAuthorBg) {
+        const bg = isDark ? '#0d1117' : '#ffffff';
+        config.background = bg;
+        // Replace compiler-generated top-level default background (e.g. Vega-Lite's `"white"`).
+        if (vegaSpec.background !== undefined) {
+            vegaSpec.background = bg;
+        }
     }
-    if (isDark && !authorSpecifiedBackground) {
+    if (isDark && !hasAuthorBg) {
         const fg = '#e6edf3';
         const subtle = '#8b949e';
         const rule = '#30363d';
+        const existingStyle = (typeof config.style === 'object' && config.style !== null
+            ? { ...(config.style as Record<string, unknown>) }
+            : {}) as Record<string, unknown>;
+        const styleHasFill = (name: string): boolean => {
+            const entry = existingStyle[name];
+            return typeof entry === 'object' && entry !== null && (entry as Record<string, unknown>).fill !== undefined;
+        };
+        const hasGuideLabelFill = styleHasFill('guide-label');
+        const hasGuideTitleFill = styleHasFill('guide-title');
+        const hasGroupTitleFill = styleHasFill('group-title');
+        const hasGroupSubtitleFill = styleHasFill('group-subtitle');
+
         const mergeObj = (key: string, defaults: Record<string, unknown>) => {
             const existing = config[key];
             config[key] = typeof existing === 'object' && existing !== null
                 ? { ...defaults, ...(existing as Record<string, unknown>) }
                 : { ...defaults };
         };
-        mergeObj('axis', { domainColor: rule, gridColor: rule, tickColor: rule, labelColor: fg, titleColor: fg });
-        mergeObj('legend', { labelColor: fg, titleColor: fg });
-        mergeObj('title', { color: fg, subtitleColor: subtle });
-        mergeObj('header', { labelColor: fg, titleColor: fg });
-        mergeObj('text', { fill: fg });
-        const existingStyle = (typeof config.style === 'object' && config.style !== null
-            ? { ...(config.style as Record<string, unknown>) }
-            : {}) as Record<string, unknown>;
+        const axisDefaults: Record<string, unknown> = { domainColor: rule, gridColor: rule, tickColor: rule };
+        if (!hasGuideLabelFill) axisDefaults.labelColor = fg;
+        if (!hasGuideTitleFill) axisDefaults.titleColor = fg;
+        mergeObj('axis', axisDefaults);
+
+        const legendDefaults: Record<string, unknown> = {};
+        if (!hasGuideLabelFill) legendDefaults.labelColor = fg;
+        if (!hasGuideTitleFill) legendDefaults.titleColor = fg;
+        if (Object.keys(legendDefaults).length) mergeObj('legend', legendDefaults);
+
+        const titleDefaults: Record<string, unknown> = {};
+        if (!hasGroupTitleFill) titleDefaults.color = fg;
+        if (!hasGroupSubtitleFill) titleDefaults.subtitleColor = subtle;
+        if (Object.keys(titleDefaults).length) mergeObj('title', titleDefaults);
+
+        const headerDefaults: Record<string, unknown> = {};
+        if (!hasGuideLabelFill) headerDefaults.labelColor = fg;
+        if (!hasGuideTitleFill) headerDefaults.titleColor = fg;
+        if (Object.keys(headerDefaults).length) mergeObj('header', headerDefaults);
+
+        if (!styleHasFill('text')) {
+            mergeObj('text', { fill: fg });
+        }
+
         const mergeStyle = (k: string, d: Record<string, unknown>) => {
             const cur = existingStyle[k];
             existingStyle[k] = typeof cur === 'object' && cur !== null ? { ...d, ...(cur as Record<string, unknown>) } : { ...d };
@@ -69,7 +117,8 @@ export async function renderMermaidDiagrams(
     mermaidTheme: 'dark' | 'default',
     protectSelection: boolean,
     isCurrent: () => boolean,
-    logToSwift: (msg: string) => void
+    logToSwift: (msg: string) => void,
+    onDiagramMounted?: (el: Element) => void
 ): Promise<void> {
     const mermaidDivs = queryRoots(roots, '.mermaid');
     if (mermaidDivs.length === 0) return;
@@ -104,7 +153,9 @@ export async function renderMermaidDiagrams(
                 const { svg } = await mermaid.render(id + '-svg', processedCode);
                 if (!isCurrent()) return;
                 if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+                if (!isCurrent()) return;
                 div.innerHTML = sanitizeDiagramHTML(svg);
+                onDiagramMounted?.(div);
             } catch (renderErr: unknown) {
                 if (!isCurrent()) return;
                 const errorMessage = renderErr instanceof Error ? renderErr.message : String(renderErr);
@@ -136,7 +187,8 @@ export async function renderVegaDiagrams(
     isCurrent: () => boolean,
     logToSwift: (msg: string) => void,
     outputDiv?: HTMLElement,
-    protectSelection = false
+    protectSelection = false,
+    onDiagramMounted?: (el: Element) => void
 ): Promise<void> {
     const vegaBlocks = queryRoots(roots, 'pre.hljs code.language-vega, pre.hljs code.language-vega-lite');
     if (vegaBlocks.length === 0) return;
@@ -189,14 +241,16 @@ export async function renderVegaDiagrams(
         let view: InstanceType<(typeof import('vega'))['View']> | null = null;
         try {
             const rawSpec = JSON.parse(src);
+            const authorBg = hasExplicitVegaBackground(rawSpec);
             const vegaSpec = isVegaLite ? vegaLiteModule!.compile(rawSpec).spec : rawSpec;
             const isDark = theme === 'dark';
-            applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark);
+            applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark, authorBg);
             const runtime = vegaModule!.parse(vegaSpec);
             view = new vegaModule!.View(runtime, { renderer: 'svg' });
             const svgStr = await view.toSVG();
             if (!isCurrent()) return;
             if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+            if (!isCurrent()) return;
             if (!pre.isConnected) continue;
             const wrapper = document.createElement('div');
             wrapper.className = 'vega-diagram';
@@ -205,6 +259,7 @@ export async function renderVegaDiagrams(
             wrapper.innerHTML = sanitizeDiagramHTML(svgStr);
             copySourceRange(pre, wrapper);
             pre.replaceWith(wrapper);
+            onDiagramMounted?.(wrapper);
         } catch (err: unknown) {
             if (!isCurrent()) return;
             if (!pre.isConnected) continue;
@@ -222,18 +277,26 @@ export async function renderVegaDiagrams(
     }
 }
 
-/** Re-renders already-mounted Mermaid and Vega diagrams when switching themes via the fast path. */
+/**
+ * Re-renders already-mounted Mermaid and Vega diagrams when switching themes via the fast path.
+ * Stages ALL rendered SVGs off-DOM and publishes them atomically only if this theme revision
+ * is still current when every diagram finishes, preventing mixed-theme partial updates (W10).
+ */
 export async function refreshThemeDependentDiagrams(
     outputDiv: HTMLElement,
     theme: string,
     isCurrent: () => boolean,
-    logToSwift: (msg: string) => void
-): Promise<void> {
+    logToSwift: (msg: string) => void,
+    onDiagramMounted?: (el: Element) => void
+): Promise<boolean> {
     const mermaidTheme: 'dark' | 'default' = theme === 'dark' ? 'dark' : 'default';
-    // Also check a focused diagram host moved out of `#markdown-preview` into `#diagram-focus`.
+    // Also check a focused diagram host moved out of `#markdown-preview` into the real focus dialog.
     const scopeRoots: Element[] = [outputDiv];
-    const focusDialog = document.getElementById('diagram-focus');
+    const focusDialog = document.querySelector('body > section#diagram-focus[role="dialog"]');
     if (focusDialog) scopeRoots.push(focusDialog);
+
+    const stagedMermaid: Array<{ div: HTMLElement; sanitized: string }> = [];
+    const stagedVega: Array<{ div: HTMLElement; sanitized: string }> = [];
 
     const mermaidDivs = queryRoots(scopeRoots, '.mermaid')
         .filter((div): div is HTMLElement => div instanceof HTMLElement && !div.querySelector('.mermaid-error') && !!originalDiagramSource(div));
@@ -241,7 +304,7 @@ export async function refreshThemeDependentDiagrams(
         try {
             if (!mermaidInstance) {
                 const mermaidModule = await import('mermaid');
-                if (!isCurrent()) return;
+                if (!isCurrent()) return false;
                 mermaidInstance = mermaidModule.default;
             }
             if (mermaidCurrentTheme !== mermaidTheme) {
@@ -249,7 +312,7 @@ export async function refreshThemeDependentDiagrams(
                 mermaidCurrentTheme = mermaidTheme;
             }
             for (const div of mermaidDivs) {
-                if (!isCurrent() || !div.isConnected) return;
+                if (!isCurrent() || !div.isConnected) return false;
                 const code = originalDiagramSource(div)?.source || '';
                 if (!code) continue;
                 const processedCode = preprocessMermaidNewlines(preprocessMermaidGanttTaskColons(code));
@@ -257,16 +320,8 @@ export async function refreshThemeDependentDiagrams(
                 const freshRenderId = `mermaid-theme-${++mermaidRenderCounter}`;
                 try {
                     const { svg } = await mermaidInstance.render(freshRenderId, processedCode);
-                    if (!isCurrent() || !div.isConnected) return;
-                    const viewport = div.querySelector<HTMLElement>('.mermaid-viewport');
-                    const sanitized = sanitizeDiagramHTML(svg);
-                    if (viewport) {
-                        viewport.innerHTML = sanitized;
-                        const newSvg = viewport.querySelector('svg');
-                        if (newSvg) rebindMermaidSVG(div, newSvg);
-                    } else {
-                        div.innerHTML = sanitized;
-                    }
+                    if (!isCurrent() || !div.isConnected) return false;
+                    stagedMermaid.push({ div, sanitized: sanitizeDiagramHTML(svg) });
                 } catch {
                     // Keep existing diagram intact on theme refresh failure.
                 }
@@ -281,13 +336,13 @@ export async function refreshThemeDependentDiagrams(
     if (vegaDivs.length > 0) {
         try {
             const vegaModule = await import('vega');
-            if (!isCurrent()) return;
+            if (!isCurrent()) return false;
             const needsVL = vegaDivs.some(d => (originalDiagramSource(d)?.language ?? d.getAttribute('data-vega-kind')) === 'vega-lite');
             const vegaLiteModule = needsVL ? await import('vega-lite') : null;
-            if (!isCurrent()) return;
+            if (!isCurrent()) return false;
             const isDark = theme === 'dark';
             for (const div of vegaDivs) {
-                if (!isCurrent() || !div.isConnected) return;
+                if (!isCurrent() || !div.isConnected) return false;
                 const stored = originalDiagramSource(div);
                 const src = stored?.source || '';
                 if (!src) continue;
@@ -295,13 +350,14 @@ export async function refreshThemeDependentDiagrams(
                 let view: InstanceType<(typeof import('vega'))['View']> | null = null;
                 try {
                     const rawSpec = JSON.parse(src);
+                    const authorBg = hasExplicitVegaBackground(rawSpec);
                     const vegaSpec = isVL && vegaLiteModule ? vegaLiteModule.compile(rawSpec).spec : rawSpec;
-                    applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark);
+                    applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark, authorBg);
                     const runtime = vegaModule.parse(vegaSpec);
                     view = new vegaModule.View(runtime, { renderer: 'svg' });
                     const svgStr = await view.toSVG();
-                    if (!isCurrent() || !div.isConnected) return;
-                    div.innerHTML = sanitizeDiagramHTML(svgStr);
+                    if (!isCurrent() || !div.isConnected) return false;
+                    stagedVega.push({ div, sanitized: sanitizeDiagramHTML(svgStr) });
                 } catch {
                     logToSwift('[Vega] Theme refresh skipped');
                 } finally {
@@ -312,6 +368,28 @@ export async function refreshThemeDependentDiagrams(
             // Keep existing Vega output if module unavailable.
         }
     }
+
+    if (!isCurrent()) return false;
+
+    // Publish all staged Mermaid and Vega SVGs synchronously in one atomic commit.
+    for (const { div, sanitized } of stagedMermaid) {
+        if (!div.isConnected) continue;
+        const viewport = div.querySelector<HTMLElement>('.mermaid-viewport');
+        if (viewport) {
+            viewport.innerHTML = sanitized;
+            const newSvg = viewport.querySelector('svg');
+            if (newSvg) rebindMermaidSVG(div, newSvg);
+        } else {
+            div.innerHTML = sanitized;
+        }
+        onDiagramMounted?.(div);
+    }
+    for (const { div, sanitized } of stagedVega) {
+        if (!div.isConnected) continue;
+        div.innerHTML = sanitized;
+        onDiagramMounted?.(div);
+    }
+    return true;
 }
 
 export async function renderGraphvizDiagrams(
@@ -319,7 +397,8 @@ export async function renderGraphvizDiagrams(
     isCurrent: () => boolean,
     logToSwift: (msg: string) => void,
     outputDiv?: HTMLElement,
-    protectSelection = false
+    protectSelection = false,
+    onDiagramMounted?: (el: Element) => void
 ): Promise<void> {
     const dotBlocks = queryRoots(roots, 'pre.hljs code.language-dot, pre.hljs code.language-graphviz');
     if (dotBlocks.length === 0) return;
@@ -362,12 +441,14 @@ export async function renderGraphvizDiagrams(
             const svgStr = graphvizInstance.dot(src);
             if (!isCurrent()) return;
             if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+            if (!isCurrent()) return;
             if (!pre.isConnected) continue;
             const wrapper = document.createElement('div');
             wrapper.className = 'graphviz-diagram';
             wrapper.innerHTML = sanitizeDiagramHTML(svgStr);
             copySourceRange(pre, wrapper);
             pre.replaceWith(wrapper);
+            onDiagramMounted?.(wrapper);
         } catch (err: unknown) {
             if (!isCurrent()) return;
             if (!pre.isConnected) continue;
@@ -389,7 +470,8 @@ export async function renderTypstDiagrams(
     context: string,
     protectSelection: boolean,
     isCurrent: () => boolean,
-    logToSwift: (msg: string) => void
+    logToSwift: (msg: string) => void,
+    onDiagramMounted?: (el: Element) => void
 ): Promise<void> {
     const typstPlaceholders = queryRoots(roots, '.typst-placeholder');
     if (typstPlaceholders.length === 0) return;
@@ -405,6 +487,7 @@ export async function renderTypstDiagrams(
                 if (!isCurrent()) return;
                 const block = document.createElement('div');
                 if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+                if (!isCurrent()) return;
                 block.innerHTML = rendered;
                 block.querySelectorAll('.typst-error').forEach(el => markRendererOwned(el, 'error-node'));
                 const fence = placeholder.closest('pre');
@@ -414,6 +497,7 @@ export async function renderTypstDiagrams(
                 } else {
                     placeholder.replaceWith(block);
                 }
+                onDiagramMounted?.(block);
             } catch {
                 if (!isCurrent()) return;
                 logToSwift('JS Typst render error');

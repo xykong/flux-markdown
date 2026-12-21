@@ -296,7 +296,8 @@ describe('Codex Round 1 Web Renderer Regressions (W01-W47)', () => {
         const target = findElementByAnchor('search-container');
         expect(target).not.toBeNull();
         expect(document.getElementById('markdown-preview')!.contains(target)).toBe(true);
-        expect(target!.id).toBe('search-container');
+        expect(target!.id).toBe('heading-search-container');
+        expect(target!.getAttribute('data-heading-slug')).toBe('search-container');
     });
 
     test('W33 & W34: SVG #view fragment survives normalization and external SVG disables export actions', () => {

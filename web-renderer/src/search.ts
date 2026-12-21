@@ -1,6 +1,7 @@
 import { originalMathSource } from './math-source-store';
 import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 import { expandCollapsedQuote, isRendererCollapsedQuote, revealCollapsedAncestors } from './blockquote-collapse';
+import { shellElementById } from './reading-controls';
 
 /**
  * Search engine for finding and highlighting text in the rendered markdown content.
@@ -195,10 +196,65 @@ function findInlineBlockHost(element: Element, root: HTMLElement): Element {
     return cur || root;
 }
 
-interface TextSegment {
+const SVG_NON_RENDERED_TAGS = new Set([
+    'defs', 'symbol', 'clippath', 'mask', 'marker', 'pattern',
+    'lineargradient', 'radialgradient', 'filter', 'metadata', 'title', 'desc',
+]);
+
+function isInsideNonRenderedSVG(element: Element, root: HTMLElement): boolean {
+    let cur: Element | null = element;
+    while (cur && cur !== root) {
+        if (SVG_NON_RENDERED_TAGS.has(cur.localName.toLowerCase())) {
+            if (cur.namespaceURI === 'http://www.w3.org/2000/svg' || !!cur.closest('svg')) {
+                return true;
+            }
+        }
+        cur = cur.parentElement;
+    }
+    return false;
+}
+
+export interface TextSegment {
     textNode: Text;
     start: number;
     end: number;
+}
+
+export interface MatchRange {
+    startOffset: number;
+    endOffset: number;
+}
+
+/**
+ * Linear-time mapping from sorted non-overlapping match offsets in a concatenated inline text run
+ * back to the underlying DOM Text node segments (W32).
+ */
+export function mapMatchesToSegments(
+    segments: readonly TextSegment[],
+    ranges: readonly MatchRange[],
+    stats?: { segmentVisits: number }
+): Array<Array<{ textNode: Text; startOffset: number; endOffset: number }>> {
+    const mapped: Array<Array<{ textNode: Text; startOffset: number; endOffset: number }>> = [];
+    let segCursor = 0;
+    for (const { startOffset, endOffset } of ranges) {
+        while (segCursor < segments.length && segments[segCursor].end <= startOffset) {
+            segCursor++;
+            if (stats) stats.segmentVisits++;
+        }
+        const spans: Array<{ textNode: Text; startOffset: number; endOffset: number }> = [];
+        for (let s = segCursor; s < segments.length; s++) {
+            if (stats) stats.segmentVisits++;
+            const seg = segments[s];
+            if (seg.start >= endOffset) break;
+            const localStart = Math.max(0, startOffset - seg.start);
+            const localEnd = Math.min(seg.end - seg.start, endOffset - seg.start);
+            if (localEnd > localStart) {
+                spans.push({ textNode: seg.textNode, startOffset: localStart, endOffset: localEnd });
+            }
+        }
+        if (spans.length > 0) mapped.push(spans);
+    }
+    return mapped;
 }
 
 export class SearchEngine {
@@ -228,7 +284,7 @@ export class SearchEngine {
         this.searchQuery = query;
         this.options = { ...options };
 
-        const contentDiv = document.getElementById('markdown-preview');
+        const contentDiv = shellElementById('markdown-preview');
         if (!contentDiv) {
             return 0;
         }
@@ -328,6 +384,10 @@ export class SearchEngine {
                         return NodeFilter.FILTER_REJECT;
                     }
 
+                    if (isInsideNonRenderedSVG(parent, root)) {
+                        return NodeFilter.FILTER_REJECT;
+                    }
+
                     if (!node.textContent || node.textContent.length === 0) {
                         return NodeFilter.FILTER_REJECT;
                     }
@@ -366,39 +426,27 @@ export class SearchEngine {
             };
 
             regex.lastIndex = 0;
-            let segCursor = 0;
+            const matchedRanges: MatchRange[] = [];
             let match: RegExpExecArray | null = regex.exec(runText);
             while (match) {
                 const startOffset = match.index;
                 const endOffset = match.index + match[0].length;
                 if (endOffset > startOffset && (!enforceWholeWord || matchesWholeWordBoundary(runText, startOffset, endOffset, getCache))) {
-                    while (segCursor < runSegments.length && runSegments[segCursor].end <= startOffset) {
-                        segCursor++;
-                    }
-                    const spans: Array<{ textNode: Text; startOffset: number; endOffset: number }> = [];
-                    for (let s = segCursor; s < runSegments.length; s++) {
-                        const seg = runSegments[s];
-                        if (seg.start >= endOffset) break;
-                        const localStart = Math.max(0, startOffset - seg.start);
-                        const localEnd = Math.min(seg.end - seg.start, endOffset - seg.start);
-                        if (localEnd > localStart) {
-                            spans.push({ textNode: seg.textNode, startOffset: localStart, endOffset: localEnd });
-                        }
-                    }
-                    if (spans.length > 0) {
-                        matches.push({
-                            svgText: false,
-                            element: spans[0].textNode.parentElement!,
-                            textNode: spans[0].textNode,
-                            startOffset: spans[0].startOffset,
-                            endOffset: spans[0].endOffset,
-                            spans,
-                            index: matchIndex++,
-                        });
-                    }
+                    matchedRanges.push({ startOffset, endOffset });
                 }
                 if (match.index === regex.lastIndex) regex.lastIndex++;
                 match = regex.exec(runText);
+            }
+            for (const spans of mapMatchesToSegments(runSegments, matchedRanges)) {
+                matches.push({
+                    svgText: false,
+                    element: spans[0].textNode.parentElement!,
+                    textNode: spans[0].textNode,
+                    startOffset: spans[0].startOffset,
+                    endOffset: spans[0].endOffset,
+                    spans,
+                    index: matchIndex++,
+                });
             }
 
             runHost = null;

@@ -87,7 +87,7 @@
     width: 100%;
     table-layout: fixed;
     font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
-    font-size: 12px;
+    font-size: var(--print-font-size, 12px) !important;
     line-height: 1.5;
     overflow: visible !important;
   }
@@ -100,7 +100,7 @@
 
   .source-print-num {
     display: table-cell;
-    width: 44px;
+    width: 3.5em;
     padding: 0 8px 0 0;
     text-align: right;
     vertical-align: top;
@@ -165,12 +165,12 @@
     page-break-before: always;
   }
 
-  #reading-controls,
-  #toc-container,
-  #search-container,
-  #help-overlay,
-  .help-toast,
-  #link-status-bar,
+  body > #reading-controls,
+  #reading-layout > #toc-container,
+  body > #search-container,
+  body > div#help-overlay[role="dialog"],
+  body > .help-toast,
+  body > #link-status-bar,
   .source-diff-line.diff-exiting,
   .source-diff-line-num.diff-exiting,
   .source-diff-line .diff-char-removed,

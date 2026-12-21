@@ -1,4 +1,5 @@
-import { isRendererOwned } from './renderer-owned';
+import { isRendererOwned, markRendererOwned } from './renderer-owned';
+import { shellElementById } from './reading-controls';
 
 export class MathematicalExportError extends Error {}
 export class DiagramExportError extends Error {}
@@ -96,13 +97,43 @@ function hasFailureMatch(root: HTMLElement, selector: string, requireOwned: bool
 }
 
 /** Rendering is awaited by the caller; then fonts/images must settle before print. */
+function markSVGImageExportFailure(svgImg: Element): void {
+    svgImg.classList.add('image-load-failed');
+    markRendererOwned(svgImg, 'error-node');
+    let outer = svgImg.closest('svg');
+    while (outer?.parentElement?.closest('svg')) {
+        outer = outer.parentElement.closest('svg');
+    }
+    if (outer) {
+        outer.classList.add('svg-image-load-failed');
+        markRendererOwned(outer, 'error-node');
+    }
+}
+
+/**
+ * Decodes an SVG `<image>` URL via an offscreen HTMLImageElement when available (real WebKit)
+ * so corrupt `data:` URIs or dynamically inserted diagram `<image>` marks fail export readiness
+ * immediately instead of racing past `prepareExport()` (W14, W15).
+ */
+function probeSVGImageHref(svgImg: Element, href: string): Promise<void> {
+    if (typeof Image !== 'function' || typeof Image.prototype.decode !== 'function') {
+        return Promise.resolve();
+    }
+    const probe = new Image();
+    probe.src = href;
+    return probe.decode().catch(() => {
+        markSVGImageExportFailure(svgImg);
+        throw new ImageExportError('Cannot export: an SVG image failed to decode');
+    });
+}
+
 export async function waitForExportReady(
     timeoutMs = 15000,
     checkCurrent: () => void = () => {},
     requireOwnedErrors = false
 ): Promise<void> {
     checkCurrent();
-    const root = document.getElementById('markdown-preview');
+    const root = shellElementById('markdown-preview');
     if (!root || !root.isConnected) {
         throw new Error('Cannot export: preview root is missing');
     }
@@ -149,8 +180,19 @@ export async function waitForExportReady(
                     throw new ImageExportError('Cannot export: an SVG image failed to load');
                 }
                 if (tracker.state === 'pending') {
-                    svgWaits.push(tracker.promise);
+                    if (href.startsWith('data:')) {
+                        if (typeof Image === 'function' && typeof Image.prototype.decode === 'function') {
+                            const probe = probeSVGImageHref(svgImg, href);
+                            probe.catch(() => {});
+                            svgWaits.push(Promise.race([tracker.promise, probe]));
+                        }
+                    } else {
+                        svgWaits.push(tracker.promise);
+                    }
                 }
+            } else if (href) {
+                // Untracked SVG image (e.g. inserted by a diagram engine after initial image pass): verify decoding.
+                svgWaits.push(probeSVGImageHref(svgImg, href));
             }
         }
 

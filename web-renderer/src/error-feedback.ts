@@ -116,7 +116,43 @@ function safeAnchorTarget(element: Element, root: HTMLElement): Element {
 export function installErrorFeedback(root: HTMLElement, options?: { requireOwned?: boolean }): () => void {
     const requireOwned = options?.requireOwned === true;
     const attached = new WeakMap<Element, string>();
-    const externalControls = new Map<Element, { controls: HTMLElement; region: HTMLElement; kind: ErrorKind; eventGeneration: string }>();
+    interface ControlEntry {
+        controls: HTMLElement;
+        region: HTMLElement;
+        trigger: HTMLButtonElement;
+        kind: ErrorKind;
+        eventGeneration: string;
+        language: string;
+        post: (action: 'record' | 'inspect' | 'recover') => void;
+    }
+    const externalControls = new Map<Element, ControlEntry>();
+
+    function syncRecoverButton(element: Element, entry: ControlEntry): void {
+        const wantsRecover = entry.kind === 'images' && element.getAttribute('data-choose-image-folder') === 'true';
+        const existingRecover = entry.controls.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]');
+        if (wantsRecover && !existingRecover) {
+            const titles: Record<string, string> = {
+                en: 'Choose Image Folder…',
+                zh: '选择图片文件夹…',
+                de: 'Bildordner auswählen…',
+                fr: 'Choisir le dossier des images…',
+                es: 'Elegir carpeta de imágenes…',
+                ar: 'اختيار مجلد الصور…',
+            };
+            const choose = document.createElement('button');
+            choose.type = 'button';
+            choose.dataset.feedbackAction = 'recover';
+            choose.textContent = titles[entry.language] || titles.en;
+            choose.addEventListener('click', event => {
+                event.preventDefault();
+                event.stopPropagation();
+                entry.post('recover');
+            });
+            entry.controls.insertBefore(choose, entry.trigger);
+        } else if (!wantsRecover && existingRecover) {
+            existingRecover.remove();
+        }
+    }
 
     function removeEntry(element: Element): void {
         const entry = externalControls.get(element);
@@ -144,7 +180,10 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         if (requireOwned && !isRendererOwned(element, 'error-node')) return;
         if (element.parentElement?.closest(combinedSelector)) return;
         const existing = externalControls.get(element);
-        if (attached.get(element) === generation && existing && existing.controls.isConnected) return;
+        if (attached.get(element) === generation && existing && existing.controls.isConnected) {
+            syncRecoverButton(element, existing);
+            return;
+        }
         if (!existing && claimedErrorElements.has(element)) return;
         if (existing) removeEntry(element);
 
@@ -249,26 +288,6 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             post('inspect');
         });
 
-        if (kind === 'images' && element.getAttribute('data-choose-image-folder') === 'true') {
-            const titles: Record<string, string> = {
-                en: 'Choose Image Folder…',
-                zh: '选择图片文件夹…',
-                de: 'Bildordner auswählen…',
-                fr: 'Choisir le dossier des images…',
-                es: 'Elegir carpeta de imágenes…',
-                ar: 'اختيار مجلد الصور…',
-            };
-            const choose = document.createElement('button');
-            choose.type = 'button';
-            choose.dataset.feedbackAction = 'recover';
-            choose.textContent = titles[language] || titles.en;
-            choose.addEventListener('click', event => {
-                event.preventDefault();
-                event.stopPropagation();
-                post('recover');
-            });
-            controls.append(choose);
-        }
         controls.append(trigger);
 
         const anchorTarget = safeAnchorTarget(element, root);
@@ -286,7 +305,9 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             region.append(anchorTarget, controls);
         }
 
-        externalControls.set(element, { controls, region, kind, eventGeneration });
+        const entry: ControlEntry = { controls, region, trigger, kind, eventGeneration, language, post };
+        syncRecoverButton(element, entry);
+        externalControls.set(element, entry);
         if (isFirstRecordForID) {
             post('record');
         }
@@ -349,7 +370,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
     }
 
     const observer = new MutationObserver(handleMutations);
-    observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
+    observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'data-choose-image-folder'] });
     activeScanners.add(fullScan);
     activeInvalidators.add(invalidateStaleControls);
     fullScan();
