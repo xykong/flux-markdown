@@ -64,6 +64,7 @@ private final class SVGExportValidator:NSObject,XMLParserDelegate {
 final class DiagramRasterizer:NSObject,WKNavigationDelegate {
     private var webView:WKWebView?
     private var completion:((Result<Data,Error>)->Void)?
+    private var timeoutWorkItem:DispatchWorkItem?
     static func dimensions(_ svg:String)->CGSize? {
         guard !svg.isEmpty,svg.utf8.count<=8*1024*1024,!svg.localizedCaseInsensitiveContains("<!DOCTYPE"),!svg.localizedCaseInsensitiveContains("<!ENTITY") else{return nil}
         let validator=SVGExportValidator(),parser=XMLParser(data:Data(svg.utf8));parser.delegate=validator;parser.shouldResolveExternalEntities=false;parser.shouldProcessNamespaces=true
@@ -79,7 +80,12 @@ final class DiagramRasterizer:NSObject,WKNavigationDelegate {
         let view=WKWebView(frame:CGRect(origin:.zero,size:size),configuration:config);webView=view;view.navigationDelegate=self
         let html="<html><head><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:\"></head><body style='margin:0;overflow:hidden'><div style='width:100vw;height:100vh'>\(svg)</div><style>svg{width:100vw!important;height:100vh!important}</style></body></html>"
         view.loadHTMLString(html,baseURL:nil)
-        DispatchQueue.main.asyncAfter(deadline:.now()+15){[weak self] in self?.finish(.failure(NSError(domain:"DiagramExport",code:2)))}
+        let timeout=DispatchWorkItem{[weak self] in self?.finish(.failure(NSError(domain:"DiagramExport",code:2)))}
+        timeoutWorkItem=timeout
+        DispatchQueue.main.asyncAfter(deadline:.now()+15,execute:timeout)
+    }
+    func cancel() {
+        finish(.failure(CocoaError(.userCancelled)))
     }
     func webView(_ webView:WKWebView,didFinish navigation:WKNavigation!) {
         let configuration=WKSnapshotConfiguration();configuration.afterScreenUpdates=true
@@ -90,26 +96,83 @@ final class DiagramRasterizer:NSObject,WKNavigationDelegate {
     }
     func webView(_ webView:WKWebView,didFail navigation:WKNavigation!,withError error:Error){finish(.failure(error))}
     func webView(_ webView:WKWebView,didFailProvisionalNavigation navigation:WKNavigation!,withError error:Error){finish(.failure(error))}
-    private func finish(_ result:Result<Data,Error>){guard let completion else{return};self.completion=nil;webView=nil;completion(result)}
+    private func finish(_ result:Result<Data,Error>){
+        timeoutWorkItem?.cancel();timeoutWorkItem=nil
+        webView?.stopLoading();webView?.navigationDelegate=nil;webView=nil
+        guard let completion else{return};self.completion=nil
+        completion(result)
+    }
 }
 
 final class DiagramExportService {
     private var rasterizers:[String:DiagramRasterizer]=[:]
+    /// Test hook allowing deterministic async rasterization ordering tests without launching WebKit.
+    var rasterizeOverride:((String,@escaping(Result<Data,Error>)->Void)->(()->Void)?)?
+    private var customCancellers:[String:()->Void]=[:]
+
     static func write(_ data:Data,to url:URL)throws {try data.write(to:url,options:.atomic);guard try Data(contentsOf:url)==data else{throw NSError(domain:"DiagramExport",code:4)}}
-    func perform(_ request:DiagramExportRequest,destination:URL?=nil,pasteboard:NSPasteboard = .general,completion:@escaping(Result<String,Error>)->Void) {
-        guard DiagramRasterizer.dimensions(request.svg) != nil else{completion(.failure(NSError(domain:"DiagramExport",code:1)));return}
-        let finish:(Data)->Void={data in
-            do {
-                if request.action=="copy" {pasteboard.clearContents();guard pasteboard.setData(data,forType:.png),pasteboard.data(forType:.png)==data else{throw NSError(domain:"DiagramExport",code:5)};completion(.success("copied"))}
-                else if let destination {try Self.write(data,to:destination);completion(.success("saved"))}
-                else {completion(.success("cancelled"))}
-            } catch {completion(.failure(error))}
+
+    static func writeToPasteboard(_ data:Data,pasteboard:NSPasteboard,expectedChangeCount:Int?=nil)throws->Bool {
+        if let expectedChangeCount,pasteboard.changeCount != expectedChangeCount {
+            return false
         }
-        if request.action=="svg" {finish(Data(request.svg.utf8));return}
-        let rasterizer=DiagramRasterizer();let key=request.generation+":"+request.id;rasterizers[key]=rasterizer
-        rasterizer.render(request.svg){result in
-            self.rasterizers.removeValue(forKey:key)
-            switch result{case .success(let data):finish(data);case .failure(let error):completion(.failure(error))}
+        pasteboard.clearContents()
+        guard pasteboard.setData(data,forType:.png),pasteboard.data(forType:.png)==data else {
+            throw NSError(domain:"DiagramExport",code:5)
+        }
+        return true
+    }
+
+    func cancelAll() {
+        let pendingRasterizers=Array(rasterizers.values)
+        rasterizers.removeAll()
+        let pendingCustom=Array(customCancellers.values)
+        customCancellers.removeAll()
+        for rasterizer in pendingRasterizers { rasterizer.cancel() }
+        for cancel in pendingCustom { cancel() }
+    }
+
+    /// Produces the final export bytes (raw SVG or rasterized PNG) without mutating the clipboard or disk,
+    /// so callers can verify current generation, request sequence, and pasteboard changeCount right before committing side effects.
+    func prepareData(_ request:DiagramExportRequest,completion:@escaping(Result<Data,Error>)->Void) {
+        guard DiagramRasterizer.dimensions(request.svg) != nil else{completion(.failure(NSError(domain:"DiagramExport",code:1)));return}
+        if request.action=="svg" {completion(.success(Data(request.svg.utf8)));return}
+        let key=request.generation+":"+request.id
+        if let override=rasterizeOverride {
+            let cancel=override(request.svg){[weak self] result in
+                self?.customCancellers.removeValue(forKey:key)
+                completion(result)
+            }
+            if let cancel { customCancellers[key]=cancel }
+            return
+        }
+        let rasterizer=DiagramRasterizer();rasterizers[key]=rasterizer
+        rasterizer.render(request.svg){[weak self] result in
+            self?.rasterizers.removeValue(forKey:key)
+            completion(result)
+        }
+    }
+
+    func perform(_ request:DiagramExportRequest,destination:URL?=nil,pasteboard:NSPasteboard = .general,completion:@escaping(Result<String,Error>)->Void) {
+        prepareData(request) { result in
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let data):
+                do {
+                    if request.action=="copy" {
+                        _ = try Self.writeToPasteboard(data,pasteboard:pasteboard)
+                        completion(.success("copied"))
+                    } else if let destination {
+                        try Self.write(data,to:destination)
+                        completion(.success("saved"))
+                    } else {
+                        completion(.success("cancelled"))
+                    }
+                } catch {
+                    completion(.failure(error))
+                }
+            }
         }
     }
 }

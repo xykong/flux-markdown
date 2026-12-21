@@ -45,16 +45,18 @@ final class IncidentFeedbackControls: NSStackView {
 /// Native, persistent fallback for failed WebViews as well as lightweight notices.
 final class IncidentNotice: NSView {
     var failureKind: FailureKind { draft.incident.kind }
+    var incidentScope: UUID { draft.incident.scope }
     private let draft: IncidentDraft
     private let recovery: (() -> Void)?
+    private let onDismiss: (() -> Void)?
     private var buttonStack: NSStackView?
     override var wantsUpdateLayer: Bool { true }
     /// A CGColor is fixed when it is made; resolve it in this view's appearance, again whenever that changes.
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance { layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor }
     }
-    init(incident: ErrorIncident, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil) {
-        draft = IncidentDraft(incident); self.recovery = recovery
+    init(incident: ErrorIncident, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil, onDismiss: (() -> Void)? = nil) {
+        draft = IncidentDraft(incident); self.recovery = recovery; self.onDismiss = onDismiss
         super.init(frame: .zero)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
@@ -116,10 +118,10 @@ final class IncidentNotice: NSView {
         notice.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(notice)
         NSLayoutConstraint.activate([notice.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12), notice.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12), notice.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)])
     }
-    @objc private func close() { removeFromSuperview() }
-    static func attach(to view: NSView, incident: ErrorIncident, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil) {
+    @objc private func close() { onDismiss?(); removeFromSuperview() }
+    static func attach(to view: NSView, incident: ErrorIncident, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil, onDismiss: (() -> Void)? = nil) {
         for existing in view.subviews.compactMap({ $0 as? IncidentNotice }) { existing.removeFromSuperview() }
-        let notice = IncidentNotice(incident: incident, guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery)
+        let notice = IncidentNotice(incident: incident, guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery, onDismiss: onDismiss)
         notice.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(notice)
         NSLayoutConstraint.activate([notice.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12), notice.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12), notice.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)])
     }

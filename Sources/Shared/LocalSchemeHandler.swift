@@ -14,6 +14,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     private var _baseDirectory: URL?
 
     var onReadFailure: (() -> Void)?
+    /// Generation-scoped read failure callback so callers can ignore stale image failures
+    /// from superseded documents or renders and deduplicate/respect dismissal per generation.
+    var onReadFailureWithGeneration: ((Int) -> Void)?
 
     /// Test hook for deterministic async cancellation and I/O boundary testing.
     var readResourceOverride: ((AuthorizedLocalResource, Int, @escaping () -> Bool) throws -> Data)?
@@ -57,12 +60,13 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     /// Atomically installs a pre-validated, descriptor-bound resource snapshot computed off the main thread.
-    /// Performs zero filesystem I/O on the calling thread.
+    /// Performs zero filesystem I/O on the calling thread. Returns the new resource generation.
+    @discardableResult
     func setAuthorizedResources(
         _ resources: [AuthorizedLocalResource],
         baseDirectory: URL?,
         prefixAliases: [(rawPrefix: String, canonicalPrefix: String)] = []
-    ) {
+    ) -> Int {
         var map: [String: AuthorizedLocalResource] = [:]
         map.reserveCapacity(resources.count)
         for resource in resources {
@@ -70,11 +74,13 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         }
         stateLock.lock()
         resourceGeneration += 1
+        let assigned = resourceGeneration
         loadedBytes.removeAll()
         _baseDirectory = baseDirectory
         authorizedResourcesByPath = map
         self.prefixAliases = prefixAliases
         stateLock.unlock()
+        return assigned
     }
 
     /// Snapshot of currently authorized resources for revision-consistent exports.
@@ -153,6 +159,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         guard let resource else {
             os_log("Local image unavailable or not in the document allowlist", log: logger, type: .error)
             onReadFailure?()
+            onReadFailureWithGeneration?(generation)
             urlSchemeTask.didFailWithError(NSError(domain: "LocalSchemeHandler", code: -3, userInfo: [NSLocalizedDescriptionKey: "Resource unavailable or not allowed"]))
             return
         }
@@ -313,6 +320,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             }
             LocalResourceDiagnostics.log(error, operation: "scheme-read")
             onReadFailure?()
+            onReadFailureWithGeneration?(generation)
             urlSchemeTask.didFailWithError(error)
         }
     }

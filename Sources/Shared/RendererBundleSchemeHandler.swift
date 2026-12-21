@@ -37,13 +37,14 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
             urlSchemeTask.didReceive(data)
             urlSchemeTask.didFinish()
         } catch {
-            os_log("Failed to load renderer resource %{public}@: %{public}@", log: logger, type: .error, fileURL.path, error.localizedDescription)
+            let nsError = error as NSError
+            os_log("Failed to load renderer resource %{private}@ (domain=%{public}@ code=%ld)", log: logger, type: .error, fileURL.lastPathComponent, nsError.domain, nsError.code)
             urlSchemeTask.didFailWithError(error)
         }
     }
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
-        os_log("Stopped renderer resource load: %{public}@", log: logger, type: .debug, urlSchemeTask.request.url?.absoluteString ?? "unknown")
+        os_log("Stopped renderer resource load: %{private}@", log: logger, type: .debug, urlSchemeTask.request.url?.path ?? "unknown")
     }
 
     func resolveContainedFileURL(from url: URL) -> URL? {
