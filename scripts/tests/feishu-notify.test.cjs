@@ -182,3 +182,59 @@ test('resolveTrustedReviewEvent rejects mismatched PR/run/URL and handles delete
   assert.equal(deletedRes.payload.comment.html_url, `${repository.html_url}/pull/15`);
   assert.doesNotMatch(deletedRes.payload.comment.body, /unverified text/);
 });
+
+test('dismissed PR review labels review author separately and only shows authoritative dismissal actor', async () => {
+  const run = {
+    id: 9003,
+    event: 'pull_request_review',
+    repository: { full_name: 'xykong/flux-markdown' },
+    pull_requests: [{ number: 22 }],
+  };
+  const event = {
+    runId: 9003,
+    eventName: 'pull_request_review',
+    payload: {
+      action: 'dismissed',
+      repository,
+      sender: { login: 'untrusted-artifact-sender' },
+      pull_request: { number: 22, title: 'PR 22', html_url: `${repository.html_url}/pull/22` },
+      review: { id: 88, state: 'DISMISSED', html_url: `${repository.html_url}/pull/22#pullrequestreview-88` },
+    },
+  };
+
+  // 1. Without timeline API: review author is labeled 审核作者, NEVER 操作者.
+  const githubNoTimeline = {
+    rest: {
+      pulls: {
+        get: async () => ({ data: { number: 22, title: 'PR 22', html_url: `${repository.html_url}/pull/22` } }),
+        getReview: async () => ({
+          data: { id: 88, user: { login: 'review-author' }, state: 'DISMISSED', body: 'Old review', html_url: `${repository.html_url}/pull/22#pullrequestreview-88` },
+        }),
+      },
+    },
+  };
+  const resolvedNoActor = await resolveTrustedReviewEvent({ run, event, expectedRepo: 'xykong/flux-markdown', github: githubNoTimeline });
+  const msgNoActor = buildMessage(resolvedNoActor.eventName, resolvedNoActor.payload).content.text;
+  assert.match(msgNoActor, /审核 DISMISSED/);
+  assert.match(msgNoActor, /审核作者：review-author/);
+  assert.doesNotMatch(msgNoActor, /操作者：review-author/);
+  assert.doesNotMatch(msgNoActor, /untrusted-artifact-sender/);
+
+  // 2. With authoritative timeline review_dismissed event: both review author and distinct dismissal actor are shown accurately.
+  const githubWithTimeline = {
+    rest: {
+      ...githubNoTimeline.rest,
+      issues: {
+        listEventsForTimeline: async () => ({
+          data: [
+            { event: 'review_dismissed', actor: { login: 'maintainer-dismisser' }, dismissed_review: { review_id: 88 } },
+          ],
+        }),
+      },
+    },
+  };
+  const resolvedWithActor = await resolveTrustedReviewEvent({ run, event, expectedRepo: 'xykong/flux-markdown', github: githubWithTimeline });
+  const msgWithActor = buildMessage(resolvedWithActor.eventName, resolvedWithActor.payload).content.text;
+  assert.match(msgWithActor, /审核作者：review-author/);
+  assert.match(msgWithActor, /操作者：maintainer-dismisser/);
+});

@@ -14,12 +14,17 @@ function writeFileAtomic(file, content) {
 }
 
 /**
- * Resolve an existing pending record explicitly via operator action ('delivered' or 'retry'),
+ * Resolve an existing pending record explicitly via operator action ('delivered', 'retry', or 'reprepare'),
  * or fail closed if an unresolved pending delivery exists from an interrupted prior run.
+ * Returns:
+ *   'none'     - no pending record existed
+ *   'cleared'  - pending record was resolved and removed
+ *   'replay'   - structured pending record is preserved intact for verbatim retry delivery
  */
 function resolvePendingIfRequested(state, save, resolvePending) {
-  if (!state.pending) return false;
+  if (!state.pending) return 'none';
   const action = String(resolvePending || '').trim().toLowerCase();
+  const isStructured = typeof state.pending === 'object' && typeof state.pending.text === 'string' && state.pending.text.length > 0;
   if (!action || action === 'none') {
     const target = typeof state.pending === 'string' ? state.pending : state.pending.url;
     throw new Error(`Delivery pending manual verification: ${target}`);
@@ -33,12 +38,25 @@ function resolvePendingIfRequested(state, save, resolvePending) {
     }
     delete state.pending;
     save();
-    return true;
+    return 'cleared';
   }
   if (action === 'retry') {
+    if (!isStructured) {
+      const target = typeof state.pending === 'string' ? state.pending : (state.pending?.url || 'unknown');
+      throw new Error(
+        `Legacy pending record (${target}) has no saved message payload to replay verbatim; ` +
+        `verify Feishu and re-run with resolve_pending=delivered or resolve_pending=reprepare.`
+      );
+    }
+    // Keep the stored pending object (original text + exact cursor transition) intact so retry
+    // replays the exact failed notification instead of losing deleted/edited upstream content.
+    save();
+    return 'replay';
+  }
+  if (action === 'reprepare') {
     delete state.pending;
     save();
-    return true;
+    return 'cleared';
   }
   throw new Error(`Unsupported resolve_pending action: ${action}`);
 }
@@ -51,7 +69,12 @@ function resolvePendingIfRequested(state, save, resolvePending) {
  */
 function prepareNextDelivery(state, issue, comments, save, options = {}) {
   const allowBaselineInit = options.allowBaselineInit !== undefined ? Boolean(options.allowBaselineInit) : true;
-  resolvePendingIfRequested(state, save, options.resolvePending);
+  const restoredFromV1 = Boolean(options.restoredFromV1);
+  const pendingAction = resolvePendingIfRequested(state, save, options.resolvePending);
+
+  if (pendingAction === 'replay') {
+    return { status: 'pending-retrying', hasPending: true, url: state.pending.url };
+  }
 
   if (!state.version) {
     if (!allowBaselineInit) {
@@ -89,6 +112,11 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     };
     save();
     return { status: 'pending-prepared', hasPending: true, url: c.html_url };
+  }
+
+  if (restoredFromV1) {
+    save();
+    return { status: 'migrated-v1', hasPending: false };
   }
 
   return { status: 'up-to-date', hasPending: false };
@@ -157,6 +185,8 @@ async function runPrepare({ github, context, core }) {
   const state = exists ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
   const allowBaselineInit = context.payload.inputs?.initialize_baseline === 'true' || process.env.UPSTREAM_ALLOW_BASELINE_INIT === 'true';
   const resolvePending = context.payload.inputs?.resolve_pending || process.env.UPSTREAM_RESOLVE_PENDING || 'none';
+  const matchedKey = String(process.env.UPSTREAM_CACHE_MATCHED_KEY || '');
+  const restoredFromV1 = matchedKey.startsWith('upstream-5412-v1-');
   const save = () => writeFileAtomic(file, JSON.stringify(state));
 
   if (context.payload.inputs?.test_connection === 'true') {
@@ -164,7 +194,7 @@ async function runPrepare({ github, context, core }) {
     await send(`Parameter Foundry 上游通知连接测试：仅监控 #5412，新评论和状态变化将转发到本群。\n${issue.html_url}`);
   }
 
-  const result = prepareNextDelivery(state, issue, comments, save, { allowBaselineInit, resolvePending });
+  const result = prepareNextDelivery(state, issue, comments, save, { allowBaselineInit, resolvePending, restoredFromV1 });
   core.setOutput('has_pending', result.hasPending ? 'true' : 'false');
   core.setOutput('state_status', result.status);
   core.info(`Upstream watch prepare completed: ${result.status}`);

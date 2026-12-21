@@ -9,6 +9,7 @@ OFFICIAL_REL="Drafts/flux-markdown-official.rb"
 CASK_FILE="$TAP_DIR/$CASK_REL"
 OFFICIAL_CASK_FILE="$TAP_DIR/$OFFICIAL_REL"
 ALLOW_DIRTY=0
+REQUESTED_VERSION=""
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -20,7 +21,16 @@ while [ "$#" -gt 0 ]; do
             echo "Usage: $0 [--allow-dirty] [VERSION]"
             exit 0
             ;;
+        -*)
+            echo "❌ Error: Unknown option: $1" >&2
+            exit 2
+            ;;
         *)
+            if [ -n "$REQUESTED_VERSION" ]; then
+                echo "❌ Error: Unexpected duplicate positional argument: $1 (version already set to $REQUESTED_VERSION)" >&2
+                exit 2
+            fi
+            REQUESTED_VERSION="$1"
             shift
             ;;
     esac
@@ -35,6 +45,17 @@ VERSION=$(tr -d '[:space:]' < "$VERSION_FILE")
 if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo "❌ Error: Invalid version format in $VERSION_FILE: '$VERSION'" >&2
     exit 1
+fi
+
+if [ -n "$REQUESTED_VERSION" ]; then
+    if ! [[ "$REQUESTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "❌ Error: Invalid requested version format: '$REQUESTED_VERSION'" >&2
+        exit 2
+    fi
+    if [ "$REQUESTED_VERSION" != "$VERSION" ]; then
+        echo "❌ Error: Requested version ($REQUESTED_VERSION) does not match $VERSION_FILE ($VERSION)." >&2
+        exit 2
+    fi
 fi
 
 if [ ! -f "$DMG_PATH" ]; then
@@ -121,21 +142,177 @@ trap - EXIT
 # 2. Render AND strictly validate BOTH cask files in memory BEFORE writing either file atomically.
 echo "🔧 Rendering, validating, and converging BOTH tap cask and official cask draft..."
 python3 - "$VERSION" "$SHA256" "$CASK_FILE" "$OFFICIAL_CASK_FILE" <<'PY_CASK'
+from __future__ import annotations
+
 import os, pathlib, re, sys, tempfile
 
 version, checksum, tap_path_str, official_path_str = sys.argv[1:5]
-expected_url = 'https://github.com/xykong/flux-markdown/releases/download/v#{version}/FluxMarkdown.dmg'
+expected_download_url = 'https://github.com/xykong/flux-markdown/releases/download/v#{version}/FluxMarkdown.dmg'
+expected_tap_livecheck_url = 'https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml'
 
-def validate_rendered_cask(label: str, content: str) -> None:
-    versions = re.findall(r'^[ \t]*version[ \t]+"([^"]+)"[ \t]*$', content, re.MULTILINE)
-    hashes = re.findall(r'^[ \t]*sha256[ \t]+"([^"]+)"[ \t]*$', content, re.MULTILINE)
-    urls = re.findall(r'^[ \t]*url[ \t]+"([^"]+)"', content, re.MULTILINE)
-    if versions != [version]:
-        sys.exit(f"❌ {label} must contain exactly one version {version!r}, found {versions!r}")
-    if hashes != [checksum]:
-        sys.exit(f"❌ {label} must contain exactly one sha256 {checksum!r}, found {hashes!r}")
-    if urls != [expected_url]:
-        sys.exit(f"❌ {label} must contain expected release url {expected_url!r}, found {urls!r}")
+
+def parse_cask_metadata(content: str) -> dict[str, list[str]]:
+    """Parse top-level cask directives separately from nested livecheck blocks, ignoring heredocs/comments."""
+    top_versions: list[str] = []
+    top_hashes: list[str] = []
+    top_urls: list[str] = []
+    livecheck_urls: list[str] = []
+
+    depth = 0
+    in_livecheck = False
+    livecheck_depth = 0
+    heredoc_end: str | None = None
+
+    for raw_line in content.splitlines():
+        if heredoc_end is not None:
+            if raw_line.strip() == heredoc_end:
+                heredoc_end = None
+            continue
+
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        hd_match = re.search(r'<<[-~]?[\'"]?([A-Za-z_][A-Za-z0-9_]*)[\'"]?', stripped)
+        if hd_match:
+            heredoc_end = hd_match.group(1)
+
+        if re.match(r'^end\b', stripped):
+            if in_livecheck and depth == livecheck_depth:
+                in_livecheck = False
+                livecheck_depth = 0
+            if depth > 0:
+                depth -= 1
+            continue
+
+        if depth == 0 and re.match(r'^cask[ \t]+"[^"]+"[ \t]+do\b', stripped):
+            depth = 1
+            continue
+
+        if depth == 1 and re.match(r'^livecheck[ \t]+do\b', stripped):
+            depth = 2
+            in_livecheck = True
+            livecheck_depth = 2
+            continue
+
+        if depth >= 1 and re.search(r'\bdo\b(?:\s*\|[^|]*\|)?\s*$', stripped):
+            depth += 1
+            continue
+
+        if depth == 1:
+            vm = re.match(r'^version[ \t]+"([^"]+)"[ \t]*$', stripped)
+            if vm:
+                top_versions.append(vm.group(1))
+                continue
+            sm = re.match(r'^sha256[ \t]+"([^"]+)"[ \t]*$', stripped)
+            if sm:
+                top_hashes.append(sm.group(1))
+                continue
+            um = re.match(r'^url[ \t]+"([^"]+)"', stripped)
+            if um:
+                top_urls.append(um.group(1))
+                continue
+        elif in_livecheck and depth == livecheck_depth:
+            um = re.match(r'^url[ \t]+"([^"]+)"', stripped)
+            if um:
+                livecheck_urls.append(um.group(1))
+                continue
+            sym = re.match(r'^url[ \t]+(:[a-z_][a-z0-9_]*)\b', stripped)
+            if sym:
+                livecheck_urls.append(sym.group(1))
+                continue
+
+    return {
+        "versions": top_versions,
+        "sha256": top_hashes,
+        "download_urls": top_urls,
+        "livecheck_urls": livecheck_urls,
+    }
+
+
+def validate_rendered_cask(label: str, content: str, *, role: str) -> None:
+    meta = parse_cask_metadata(content)
+    if meta["versions"] != [version]:
+        sys.exit(f"❌ {label} must contain exactly one top-level version {version!r}, found {meta['versions']!r}")
+    if meta["sha256"] != [checksum]:
+        sys.exit(f"❌ {label} must contain exactly one top-level sha256 {checksum!r}, found {meta['sha256']!r}")
+    if meta["download_urls"] != [expected_download_url]:
+        sys.exit(
+            f"❌ {label} must contain expected top-level release url {expected_download_url!r}, "
+            f"found {meta['download_urls']!r}"
+        )
+    if role == "tap":
+        if meta["livecheck_urls"] != [expected_tap_livecheck_url]:
+            sys.exit(
+                f"❌ {label} must contain expected livecheck url {expected_tap_livecheck_url!r}, "
+                f"found {meta['livecheck_urls']!r}"
+            )
+    elif role == "official":
+        allowed_official_livechecks = ([":stable"], [expected_tap_livecheck_url])
+        if meta["livecheck_urls"] not in allowed_official_livechecks:
+            sys.exit(
+                f"❌ {label} has unexpected livecheck url(s) {meta['livecheck_urls']!r}; "
+                f"expected :stable or {expected_tap_livecheck_url!r}"
+            )
+    else:
+        sys.exit(f"❌ Unknown cask role: {role!r}")
+
+
+def replace_top_level_metadata(content: str, new_version: str, new_checksum: str) -> tuple[str, int, int]:
+    out_lines: list[str] = []
+    v_subs = 0
+    s_subs = 0
+    depth = 0
+    heredoc_end: str | None = None
+
+    for raw_line in content.splitlines(keepends=True):
+        if heredoc_end is not None:
+            out_lines.append(raw_line)
+            if raw_line.strip() == heredoc_end:
+                heredoc_end = None
+            continue
+
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            out_lines.append(raw_line)
+            continue
+
+        hd_match = re.search(r'<<[-~]?[\'"]?([A-Za-z_][A-Za-z0-9_]*)[\'"]?', stripped)
+        if hd_match:
+            heredoc_end = hd_match.group(1)
+
+        if re.match(r'^end\b', stripped):
+            if depth > 0:
+                depth -= 1
+            out_lines.append(raw_line)
+            continue
+
+        if depth == 0 and re.match(r'^cask[ \t]+"[^"]+"[ \t]+do\b', stripped):
+            depth = 1
+            out_lines.append(raw_line)
+            continue
+
+        if depth >= 1 and re.search(r'\bdo\b(?:\s*\|[^|]*\|)?\s*$', stripped):
+            depth += 1
+            out_lines.append(raw_line)
+            continue
+
+        if depth == 1:
+            updated, vc = re.subn(r'^([ \t]*version[ \t]+)"[^"]*"([ \t]*\r?\n?)$', rf'\1"{new_version}"\2', raw_line)
+            if vc:
+                v_subs += vc
+                out_lines.append(updated)
+                continue
+            updated, sc = re.subn(r'^([ \t]*sha256[ \t]+)"[^"]*"([ \t]*\r?\n?)$', rf'\1"{new_checksum}"\2', raw_line)
+            if sc:
+                s_subs += sc
+                out_lines.append(updated)
+                continue
+
+        out_lines.append(raw_line)
+
+    return "".join(out_lines), v_subs, s_subs
+
 
 def atomic_write(path: pathlib.Path, content: str) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
@@ -159,20 +336,15 @@ tap_path = pathlib.Path(tap_path_str)
 official_path = pathlib.Path(official_path_str)
 original_official = official_path.read_text(encoding="utf-8")
 
-updated_official, v_subs = re.subn(
-    r'^([ \t]*version[ \t]+)"[^"]*"', rf'\1"{version}"', original_official, flags=re.MULTILINE
-)
-updated_official, s_subs = re.subn(
-    r'^([ \t]*sha256[ \t]+)"[^"]*"', rf'\1"{checksum}"', updated_official, flags=re.MULTILINE
-)
+updated_official, v_subs, s_subs = replace_top_level_metadata(original_official, version, checksum)
 if v_subs != 1 or s_subs != 1:
     sys.exit(
         f"❌ Official cask draft has malformed metadata fields (version replacements={v_subs}, sha256 replacements={s_subs}); refusing partial update"
     )
 
 # Validate BOTH in memory before writing either file.
-validate_rendered_cask(str(tap_path), expected_tap)
-validate_rendered_cask(str(official_path), updated_official)
+validate_rendered_cask(str(tap_path), expected_tap, role="tap")
+validate_rendered_cask(str(official_path), updated_official, role="official")
 
 if tap_path.read_text(encoding="utf-8") != expected_tap:
     atomic_write(tap_path, expected_tap)

@@ -14,13 +14,14 @@ on:
         type: boolean
         default: false
       resolve_pending:
-        description: Reconcile an interrupted delivery after checking Feishu (none, delivered, or retry)
+        description: Reconcile an interrupted delivery after checking Feishu (none, delivered, retry, or reprepare for legacy v1 records)
         type: choice
         default: none
         options:
           - none
           - delivered
           - retry
+          - reprepare
 
 permissions:
   contents: read
@@ -43,7 +44,9 @@ jobs:
         with:
           path: .upstream-watch/state.json
           key: upstream-5412-v2-${{ github.run_id }}-${{ github.run_attempt }}-committed
-          restore-keys: upstream-5412-v2-
+          restore-keys: |
+            upstream-5412-v2-
+            upstream-5412-v1-
       - id: prepare
         name: Prepare pending upstream notification (no webhook sent yet)
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -52,6 +55,7 @@ jobs:
           FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
           FEISHU_MENTION_OPEN_ID: ${{ vars.FEISHU_MENTION_OPEN_ID }}
           UPSTREAM_CACHE_HIT: ${{ steps.restore-state.outputs.cache-hit }}
+          UPSTREAM_CACHE_MATCHED_KEY: ${{ steps.restore-state.outputs.cache-matched-key }}
           UPSTREAM_ALLOW_BASELINE_INIT: ${{ github.event.inputs.initialize_baseline || 'false' }}
           UPSTREAM_RESOLVE_PENDING: ${{ github.event.inputs.resolve_pending || 'none' }}
         with:
@@ -76,9 +80,9 @@ jobs:
         with:
           script: |
             await require(`${process.env.GITHUB_WORKSPACE}/scripts/feishu-upstream-watch.cjs`).runDeliver({ core });
-      # Persist committed cursor (or baseline/resolved state) after delivery succeeds or on baseline init.
+      # Persist committed cursor (or baseline/migrated/resolved state) after delivery succeeds or on baseline init/v1 migration.
       - name: Persist committed upstream cursor
-        if: (steps.prepare.outputs.has_pending == 'true' && steps.deliver.outcome == 'success') || (steps.prepare.outputs.has_pending == 'false' && steps.prepare.outputs.state_status == 'baseline-initialized') || (github.event.inputs.resolve_pending && github.event.inputs.resolve_pending != 'none' && steps.prepare.outcome == 'success')
+        if: (steps.prepare.outputs.has_pending == 'true' && steps.deliver.outcome == 'success') || (steps.prepare.outputs.has_pending == 'false' && (steps.prepare.outputs.state_status == 'baseline-initialized' || steps.prepare.outputs.state_status == 'migrated-v1')) || (github.event.inputs.resolve_pending && github.event.inputs.resolve_pending != 'none' && steps.prepare.outcome == 'success' && (steps.prepare.outputs.has_pending != 'true' || steps.deliver.outcome == 'success'))
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .upstream-watch/state.json

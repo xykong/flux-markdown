@@ -122,8 +122,9 @@ process_snapshot() {
   /bin/ps -axo pid=,ppid=,etime=,comm= | /usr/bin/awk -v app="$app/Contents/" -v cache="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/" 'index($0,app) || index($0,cache)'
 }
 capture() {
-  local label=$1 pid pid_start guard guard_start status=0 began=$SECONDS
+  local label=$1 pid pid_start guard guard_start self_pid status=0 began=$SECONDS
   shift
+  self_pid=$(exec /bin/sh -c 'echo $PPID')
   printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
   (ulimit -f 32; "$@") <&0 > "$raw/$label.txt" 2>&1 & pid=$!
   pid_start=$(pid_lstart "$pid")
@@ -133,7 +134,7 @@ capture() {
    fi) & guard=$!
   guard_start=$(pid_lstart "$guard")
   wait "$pid" 2>/dev/null || status=$?
-  stop_tree "$guard" "$guard_start" "$$"; wait "$guard" 2>/dev/null || :
+  stop_tree "$guard" "$guard_start" "$self_pid"; wait "$guard" 2>/dev/null || :
   [ ! -f "$raw/$label.timeout" ] || status=124
   printf '%s exit=%s elapsed=%s bytes=%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" >> "$raw/checks.txt"
   # Labels are internal constants only. No arbitrary command output enters the manifest.
@@ -144,8 +145,9 @@ capture() {
   return "$status"
 }
 capture_stdout_only() {
-  local label=$1 pid pid_start guard guard_start status=0 began=$SECONDS
+  local label=$1 pid pid_start guard guard_start self_pid status=0 began=$SECONDS
   shift
+  self_pid=$(exec /bin/sh -c 'echo $PPID')
   printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
   (ulimit -f 32; "$@") <&0 > "$raw/$label.txt" 2> "$raw/$label.stderr" & pid=$!
   pid_start=$(pid_lstart "$pid")
@@ -155,7 +157,7 @@ capture_stdout_only() {
    fi) & guard=$!
   guard_start=$(pid_lstart "$guard")
   wait "$pid" 2>/dev/null || status=$?
-  stop_tree "$guard" "$guard_start" "$$"; wait "$guard" 2>/dev/null || :
+  stop_tree "$guard" "$guard_start" "$self_pid"; wait "$guard" 2>/dev/null || :
   [ ! -f "$raw/$label.timeout" ] || status=124
   printf '%s exit=%s elapsed=%s bytes=%s stderrBytes=%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" "$(/usr/bin/stat -f %z "$raw/$label.stderr")" >> "$raw/checks.txt"
   printf '%s exit=%s elapsed=%s sinceStart=%s\n' "$label" "$status" "$((SECONDS-began))" "$((SECONDS-start))" >> "$safe/checks.txt"

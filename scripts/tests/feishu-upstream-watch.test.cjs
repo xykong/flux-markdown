@@ -121,3 +121,88 @@ test('cache eviction without allowBaselineInit fails instead of silently skippin
     /cache eviction|missing/i
   );
 });
+
+test('resolve_pending=retry replays exact saved pending payload even if comment was deleted or edited', async () => {
+  // 1. Deleted upstream comment: retry must still replay saved Version A verbatim and advance its saved cursor.
+  const stateDeleted = {};
+  prepareNextDelivery(stateDeleted, issue, [], () => {}, { allowBaselineInit: true });
+  const cV1 = { ...comment, body: 'Version A', updated_at: '2026-11-12T01:00:00Z' };
+  const prep1 = prepareNextDelivery(stateDeleted, issue, [cV1], () => {}, { allowBaselineInit: false });
+  assert.equal(prep1.hasPending, true);
+  assert.match(stateDeleted.pending.text, /Version A/);
+
+  const retryDeleted = prepareNextDelivery(stateDeleted, issue, [], () => {}, {
+    allowBaselineInit: false,
+    resolvePending: 'retry',
+  });
+  assert.equal(retryDeleted.status, 'pending-retrying');
+  assert.equal(retryDeleted.hasPending, true);
+  const replayedDeleted = [];
+  await deliverPending(stateDeleted, async (text) => { replayedDeleted.push(text); }, () => {});
+  assert.equal(replayedDeleted.length, 1);
+  assert.match(replayedDeleted[0], /Version A/);
+  assert.equal(stateDeleted.comments['1'], '2026-11-12T01:00:00Z');
+  assert.equal(stateDeleted.pending, undefined);
+
+  // 2. Edited upstream comment (Version A -> Version B): retry replays Version A first, then next cycle prepares Version B.
+  const stateEdited = {};
+  prepareNextDelivery(stateEdited, issue, [], () => {}, { allowBaselineInit: true });
+  prepareNextDelivery(stateEdited, issue, [cV1], () => {}, { allowBaselineInit: false });
+  const cV2 = { ...comment, body: 'Version B', updated_at: '2026-11-12T02:00:00Z' };
+
+  const retryEdited = prepareNextDelivery(stateEdited, issue, [cV2], () => {}, {
+    allowBaselineInit: false,
+    resolvePending: 'retry',
+  });
+  assert.equal(retryEdited.status, 'pending-retrying');
+  assert.equal(retryEdited.hasPending, true);
+  const sentOrder = [];
+  await deliverPending(stateEdited, async (text) => { sentOrder.push(text); }, () => {});
+  assert.match(sentOrder[0], /Version A/);
+  assert.equal(stateEdited.comments['1'], '2026-11-12T01:00:00Z');
+
+  // Next cycle picks up intervening Version B edit separately!
+  const nextPrep = prepareNextDelivery(stateEdited, issue, [cV2], () => {}, { allowBaselineInit: false });
+  assert.equal(nextPrep.hasPending, true);
+  await deliverPending(stateEdited, async (text) => { sentOrder.push(text); }, () => {});
+  assert.match(sentOrder[1], /Version B/);
+  assert.equal(stateEdited.comments['1'], '2026-11-12T02:00:00Z');
+});
+
+test('v1 state migration preserves cursor for new comments, checkpoints clean v1 state, and requires deliberate disposition for legacy URL-only pending', () => {
+  // Clean v1 state + no new comments -> returns migrated-v1 so workflow saves a v2 committed checkpoint.
+  const v1Clean = {
+    version: 1,
+    metadata: JSON.stringify([issue.title, issue.state, issue.state_reason, ['hosting-request']]),
+    comments: {},
+  };
+  const migClean = prepareNextDelivery(v1Clean, issue, [], () => {}, {
+    allowBaselineInit: false,
+    restoredFromV1: true,
+  });
+  assert.equal(migClean.status, 'migrated-v1');
+  assert.equal(migClean.hasPending, false);
+
+  // Clean v1 state + new comment added since last v1 run -> prepares notification cleanly (never drops comment).
+  const v1WithNew = structuredClone(v1Clean);
+  const migNew = prepareNextDelivery(v1WithNew, issue, [comment], () => {}, {
+    allowBaselineInit: false,
+    restoredFromV1: true,
+  });
+  assert.equal(migNew.status, 'pending-prepared');
+  assert.equal(migNew.hasPending, true);
+  assert.equal(migNew.url, comment.html_url);
+
+  // Legacy v1 string-only pending record rejects retry (no saved payload) and allows explicit reprepare.
+  const v1LegacyPending = { ...structuredClone(v1Clean), pending: comment.html_url };
+  assert.throws(
+    () => prepareNextDelivery(v1LegacyPending, issue, [comment], () => {}, { allowBaselineInit: false, resolvePending: 'retry' }),
+    /no saved message payload/i
+  );
+  const reprepared = prepareNextDelivery(v1LegacyPending, issue, [comment], () => {}, {
+    allowBaselineInit: false,
+    resolvePending: 'reprepare',
+  });
+  assert.equal(reprepared.hasPending, true);
+  assert.equal(reprepared.url, comment.html_url);
+});

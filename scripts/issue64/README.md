@@ -26,6 +26,8 @@ Against that damaged copy, `resource-failure.js` checks the actual renderer in a
 
 Do not edit the immutable original fixture to make an expectation pass. Document the line-132 parenthesis-escape/math ambiguity separately from the dedicated 13-item corpus; the full original currently has 14 mathematical items including that ambiguous example and the one intentional error.
 
+Note also that the inline 1×1 data-URI PNG on lines 514–516 of the original immutable fixture (`Tests/fixtures/issues/64/markdown-preview-test.md`) has a malformed IDAT CRC (`efa34599` instead of the valid `efa2a75b`). Keep that original attachment and its recorded manifest hash untouched, and use the verified inline data-URI PNG in `Tests/fixtures/images-test.md` (line 45) whenever a valid inline-PNG positive control is required.
+
 After building the actual native application, validate its CLI export separately:
 
 ```sh

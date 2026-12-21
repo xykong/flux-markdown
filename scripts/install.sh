@@ -21,7 +21,7 @@ LOCK_TIMEOUT="${FLUX_INSTALL_LOCK_TIMEOUT:-60}"
 TEMP_QUICKLOOK_ENTITLEMENTS=""
 STAGE_DIR=""
 SWIFT_TMP_DIR=""
-LOCK_DIR="$APP_DIR/.flux-install.lock"
+LOCK_FILE="$APP_DIR/.flux-install.flock"
 LOCK_ACQUIRED=false
 TARGET_APP="$APP_DIR/FluxMarkdown.app"
 STAGED_OBJECT_ID=""
@@ -29,45 +29,36 @@ PLACED=false
 QL_PREFS_SNAPSHOT=""
 QL_PREFS_MODIFIED=false
 
+# OS-managed exclusive flock(2) on inherited FD 9 (shared with install-flux-markdown.sh).
 acquire_install_lock() {
     mkdir -p "$APP_DIR"
-    local deadline=$((SECONDS + LOCK_TIMEOUT))
-    local my_lstart
-    my_lstart=$(/bin/ps -p "$$" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' || echo "unknown")
-    while true; do
-        if mkdir "$LOCK_DIR" 2>/dev/null; then
-            printf '%s\n%s\n' "$$" "$my_lstart" > "$LOCK_DIR/owner"
-            LOCK_ACQUIRED=true
-            return 0
-        fi
-        # Reclaim lock only if owner record exists and owner PID+lstart is no longer live.
-        if [ -f "$LOCK_DIR/owner" ]; then
-            local owner_pid owner_lstart current_lstart
-            owner_pid=$(sed -n '1p' "$LOCK_DIR/owner" 2>/dev/null || true)
-            owner_lstart=$(sed -n '2p' "$LOCK_DIR/owner" 2>/dev/null || true)
-            if [[ "$owner_pid" =~ ^[0-9]+$ ]]; then
-                current_lstart=$(/bin/ps -p "$owner_pid" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' || true)
-                if [ -z "$current_lstart" ] || { [ -n "$owner_lstart" ] && [ "$current_lstart" != "$owner_lstart" ]; }; then
-                    rm -rf "$LOCK_DIR" 2>/dev/null || true
-                    continue
-                fi
-            fi
-        fi
-        if [ "$SECONDS" -ge "$deadline" ]; then
-            echo "❌ Timed out waiting for concurrent installer lock: $LOCK_DIR" >&2
-            return 1
-        fi
-        sleep 0.2
-    done
+    if [ -L "$LOCK_FILE" ] || [ -d "$LOCK_FILE" ]; then
+        echo "❌ Refusing unsafe installer lock path: $LOCK_FILE" >&2
+        return 1
+    fi
+    exec 9<>"$LOCK_FILE"
+    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=time,sleep -e '
+        my $timeout = shift @ARGV;
+        open(my $fh, "+<&=", 9) or die "fdopen 9 failed: $!\n";
+        my $deadline = time() + $timeout;
+        while (1) {
+            exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+            exit 11 if time() >= $deadline;
+            sleep 0.1;
+        }
+    ' "$LOCK_TIMEOUT"; then
+        exec 9>&- 2>/dev/null || true
+        echo "❌ Timed out waiting for concurrent installer lock: $LOCK_FILE" >&2
+        return 1
+    fi
+    LOCK_ACQUIRED=true
+    return 0
 }
 
 release_install_lock() {
-    if [ "$LOCK_ACQUIRED" = true ] && [ -d "$LOCK_DIR" ]; then
-        local owner_pid
-        owner_pid=$(sed -n '1p' "$LOCK_DIR/owner" 2>/dev/null || true)
-        if [ "$owner_pid" = "$$" ]; then
-            rm -rf "$LOCK_DIR" 2>/dev/null || true
-        fi
+    if [ "$LOCK_ACQUIRED" = true ]; then
+        /usr/bin/perl -MFcntl=:flock -e 'open(my $fh, "+<&=", 9) && flock($fh, LOCK_UN);' 2>/dev/null || true
+        exec 9>&- 2>/dev/null || true
         LOCK_ACQUIRED=false
     fi
 }
@@ -75,32 +66,73 @@ release_install_lock() {
 snapshot_ql_keys() {
     local out_json="$1"
     python3 - "$DEFAULTS_BIN" "$out_json" <<'PY'
+from __future__ import annotations
+
 import json, plistlib, subprocess, sys
 from pathlib import Path
 
 defaults_bin, out_path = sys.argv[1:3]
 domain = "com.apple.preferences.extensions.QuickLook"
 res = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True)
-data = plistlib.loads(res.stdout) if res.returncode == 0 and res.stdout else {}
-snapshot = {
-    "hasDisplayOrder": "displayOrder" in data,
-    "displayOrder": data.get("displayOrder") if isinstance(data.get("displayOrder"), list) else None,
-    "hasUserHasOrdered": "userHasOrdered" in data,
-    "userHasOrdered": data.get("userHasOrdered") if isinstance(data.get("userHasOrdered"), bool) else None,
-}
-Path(out_path).write_text(json.dumps(snapshot), encoding="utf-8")
+
+if res.returncode == 0:
+    if not res.stdout:
+        sys.stderr.write("❌ Quick Look preferences export succeeded with empty output.\n")
+        raise SystemExit(1)
+    try:
+        data = plistlib.loads(res.stdout)
+    except Exception as exc:
+        sys.stderr.write(f"❌ Failed to parse exported Quick Look preferences: {exc}\n")
+        raise SystemExit(1)
+    if not isinstance(data, dict):
+        sys.stderr.write("❌ Exported Quick Look preferences root is not a dictionary.\n")
+        raise SystemExit(1)
+    snapshot = {
+        "state": "ok",
+        "hasDisplayOrder": "displayOrder" in data,
+        "displayOrder": data.get("displayOrder") if isinstance(data.get("displayOrder"), list) else None,
+        "hasUserHasOrdered": "userHasOrdered" in data,
+        "userHasOrdered": data.get("userHasOrdered") if isinstance(data.get("userHasOrdered"), bool) else None,
+    }
+    Path(out_path).write_text(json.dumps(snapshot), encoding="utf-8")
+    raise SystemExit(0)
+
+err_text = (res.stderr.decode("utf-8", "replace") + "\n" + res.stdout.decode("utf-8", "replace")).strip()
+if "does not exist" in err_text.lower():
+    dom = subprocess.run([defaults_bin, "domains"], capture_output=True, text=True)
+    if dom.returncode == 0:
+        listed = {item.strip() for item in dom.stdout.split(",") if item.strip()}
+        if domain not in listed:
+            snapshot = {
+                "state": "absent",
+                "hasDisplayOrder": False,
+                "displayOrder": None,
+                "hasUserHasOrdered": False,
+                "userHasOrdered": None,
+            }
+            Path(out_path).write_text(json.dumps(snapshot), encoding="utf-8")
+            raise SystemExit(0)
+
+sys.stderr.write(f"❌ Failed to snapshot Quick Look preferences ({domain}): {err_text or f'exit {res.returncode}'}\n")
+raise SystemExit(1)
 PY
 }
 
 restore_ql_keys() {
     local snap_json="$1"
     python3 - "$DEFAULTS_BIN" "$snap_json" <<'PY'
+from __future__ import annotations
+
 import json, subprocess, sys
 from pathlib import Path
 
 defaults_bin, snap_path = sys.argv[1:3]
 domain = "com.apple.preferences.extensions.QuickLook"
 snap = json.loads(Path(snap_path).read_text(encoding="utf-8"))
+if snap.get("state") not in ("ok", "absent"):
+    sys.stderr.write("⚠️  Quick Look preference rollback refused: initial snapshot was incomplete.\n")
+    raise SystemExit(1)
+
 errors = []
 
 if snap.get("hasDisplayOrder") and isinstance(snap.get("displayOrder"), list):
@@ -165,7 +197,10 @@ cleanup() {
                 fi
             fi
             if [ "$QL_PREFS_MODIFIED" = true ] && [ -n "$QL_PREFS_SNAPSHOT" ] && [ -f "$QL_PREFS_SNAPSHOT" ]; then
-                restore_ql_keys "$QL_PREFS_SNAPSHOT" || true
+                if ! restore_ql_keys "$QL_PREFS_SNAPSHOT"; then
+                    keep_stage=true
+                    echo "⚠️  Quick Look preference rollback failed; snapshot preserved at $QL_PREFS_SNAPSHOT" >&2
+                fi
             fi
         fi
         if [ "$keep_stage" = false ]; then
@@ -215,7 +250,8 @@ echo "📋 Acquiring installer lock and staging bundle on target volume..."
 acquire_install_lock
 STAGE_DIR=$(umask 077 && mktemp -d "$APP_DIR/.flux-dev-install.XXXXXX")
 QL_PREFS_SNAPSHOT="$STAGE_DIR/ql-prefs-snapshot.json"
-snapshot_ql_keys "$QL_PREFS_SNAPSHOT" || true
+# Resolve Quick Look preference snapshot errors BEFORE touching target app or preferences.
+snapshot_ql_keys "$QL_PREFS_SNAPSHOT"
 
 INSTALLED_APP_PATH="$STAGE_DIR/FluxMarkdown.app"
 /usr/bin/ditto "$APP_PATH" "$INSTALLED_APP_PATH"
@@ -282,13 +318,23 @@ echo "🔌 Enabling QuickLook extension..."
 echo "📋 Setting QuickLook extension priority..."
 PRIORITY_OK=false
 QL_PREFS_MODIFIED=true
-if python3 - "$DEFAULTS_BIN" <<'PY'
-import plistlib, subprocess, sys
-defaults_bin = sys.argv[1]
+if python3 - "$DEFAULTS_BIN" "$QL_PREFS_SNAPSHOT" <<'PY'
+from __future__ import annotations
+
+import json, plistlib, subprocess, sys
+from pathlib import Path
+
+defaults_bin, snap_path = sys.argv[1:3]
 domain = "com.apple.preferences.extensions.QuickLook"
 target = "com.xykong.Markdown.QuickLook"
+snap = json.loads(Path(snap_path).read_text(encoding="utf-8"))
 res = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True)
-data = plistlib.loads(res.stdout) if res.returncode == 0 and res.stdout else {}
+if res.returncode == 0 and res.stdout:
+    data = plistlib.loads(res.stdout)
+elif snap.get("state") == "absent":
+    data = {}
+else:
+    sys.exit("Failed to read current Quick Look displayOrder before updating")
 current = data.get("displayOrder")
 order = [item for item in (current if isinstance(current, list) else []) if isinstance(item, str) and item != target]
 new_order = [target] + order

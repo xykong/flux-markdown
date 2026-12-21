@@ -198,75 +198,74 @@ final class SharedPreferenceStoreTests: XCTestCase {
         waitForExpectations(timeout: 10)
     }
 
-    // MARK: - Migration
+    // MARK: - Migration (isolated disposable suites — never touches user App Group preferences)
 
-    func testMigrationFromAppGroupUserDefaults() {
-        // Write values to legacy App Group UserDefaults
-        let legacyDefaults = UserDefaults(suiteName: SharedPreferenceStore.legacyAppGroupIdentifier)!
+    func testMigrationFromAppGroupUserDefaults() throws {
+        let suite = "SharedPreferenceStoreMigration.\(UUID().uuidString)"
+        let legacyDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { legacyDefaults.removePersistentDomain(forName: suite) }
+
         legacyDefaults.set("dark", forKey: "preferredAppearanceMode")
         legacyDefaults.set(20.0, forKey: "baseFontSize")
         legacyDefaults.set("monokai", forKey: "codeHighlightTheme")
         legacyDefaults.synchronize()
 
-        // Create a fresh store and run migration
+        // Create a fresh store and run migration against the isolated legacy suite
         let freshFile = tempDir.appendingPathComponent("migration-test.plist")
         let freshStore = SharedPreferenceStore(fileURL: freshFile)
-        freshStore.migrateFromAppGroupIfNeeded()
+        freshStore.migrateFromAppGroupIfNeeded(legacyDefaults: legacyDefaults)
 
-        // Verify values were migrated
+        // Verify values were migrated into the fresh store and persisted to disk
         XCTAssertEqual(freshStore.string(forKey: "preferredAppearanceMode"), "dark")
         XCTAssertEqual(freshStore.double(forKey: "baseFontSize"), 20.0, accuracy: 0.01)
         XCTAssertEqual(freshStore.string(forKey: "codeHighlightTheme"), "monokai")
 
-        // Cleanup legacy defaults
-        legacyDefaults.removeObject(forKey: "preferredAppearanceMode")
-        legacyDefaults.removeObject(forKey: "baseFontSize")
-        legacyDefaults.removeObject(forKey: "codeHighlightTheme")
-        legacyDefaults.synchronize()
+        let reloaded = SharedPreferenceStore(fileURL: freshFile)
+        XCTAssertEqual(reloaded.string(forKey: "preferredAppearanceMode"), "dark")
+        XCTAssertEqual(reloaded.double(forKey: "baseFontSize"), 20.0, accuracy: 0.01)
+        XCTAssertEqual(reloaded.string(forKey: "codeHighlightTheme"), "monokai")
     }
 
-    func testMigrationDoesNotOverwriteExistingValues() {
-        // Write values to legacy store
-        let legacyDefaults = UserDefaults(suiteName: SharedPreferenceStore.legacyAppGroupIdentifier)!
+    func testMigrationDoesNotOverwriteExistingValues() throws {
+        let suite = "SharedPreferenceStoreMigration.\(UUID().uuidString)"
+        let legacyDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { legacyDefaults.removePersistentDomain(forName: suite) }
+
         legacyDefaults.set("dark", forKey: "preferredAppearanceMode")
+        legacyDefaults.set(24.0, forKey: "baseFontSize")
         legacyDefaults.synchronize()
 
         // Pre-populate the file-based store with a different value
         store.set("light", forKey: "preferredAppearanceMode")
         store.synchronize()
 
-        // Create new store from same file and migrate
+        // Create new store from same file and migrate from isolated legacy suite
         let sameStore = SharedPreferenceStore(fileURL: tempFile)
-        sameStore.migrateFromAppGroupIfNeeded()
+        sameStore.migrateFromAppGroupIfNeeded(legacyDefaults: legacyDefaults)
 
-        // Existing value should NOT be overwritten
+        // Existing value should NOT be overwritten, while missing key IS migrated
         XCTAssertEqual(sameStore.string(forKey: "preferredAppearanceMode"), "light")
-
-        // Cleanup
-        legacyDefaults.removeObject(forKey: "preferredAppearanceMode")
-        legacyDefaults.synchronize()
+        XCTAssertEqual(sameStore.double(forKey: "baseFontSize"), 24.0, accuracy: 0.01)
     }
 
-    func testMigrationRunsOnlyOnce() {
-        let legacyDefaults = UserDefaults(suiteName: SharedPreferenceStore.legacyAppGroupIdentifier)!
+    func testMigrationRunsOnlyOnce() throws {
+        let suite = "SharedPreferenceStoreMigration.\(UUID().uuidString)"
+        let legacyDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { legacyDefaults.removePersistentDomain(forName: suite) }
 
-        // First migration
-        store.migrateFromAppGroupIfNeeded()
+        // First migration against the isolated suite
+        store.migrateFromAppGroupIfNeeded(legacyDefaults: legacyDefaults)
 
-        // Now add a value to legacy store AFTER migration
+        // Now add a value to the isolated legacy store AFTER migration
         legacyDefaults.set("post-migration-value", forKey: "preferredAppearanceMode")
         legacyDefaults.synchronize()
 
-        // Second migration should be a no-op
+        // Second migration (still passing the isolated suite!) should be a no-op
         let reloaded = SharedPreferenceStore(fileURL: tempFile)
-        reloaded.migrateFromAppGroupIfNeeded()
+        reloaded.migrateFromAppGroupIfNeeded(legacyDefaults: legacyDefaults)
 
         // Value added after migration should NOT appear
         XCTAssertNil(reloaded.string(forKey: "preferredAppearanceMode"))
-
-        // Cleanup
-        legacyDefaults.removeObject(forKey: "preferredAppearanceMode")
-        legacyDefaults.synchronize()
     }
 
     // MARK: - Plist validation

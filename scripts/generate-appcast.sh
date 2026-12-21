@@ -227,18 +227,21 @@ if [ "$SHOULD_VERIFY_KEY" -eq 1 ]; then
     fi
 
     VERIFY_RC=0
-    python3 "$SCRIPT_DIR/verify-ed25519.py" "$DMG_FILE" "$ED_SIGNATURE" "$VERIFY_PUBKEY" || VERIFY_RC=$?
-    if [ "$VERIFY_RC" -eq 2 ]; then
-        echo "❌ Error: Ed25519 verification tool is unavailable or unsupported on this system." >&2
+    VERIFY_OUT=""
+    VERIFY_OUT=$(python3 "$SCRIPT_DIR/verify-ed25519.py" "$DMG_FILE" "$ED_SIGNATURE" "$VERIFY_PUBKEY" 2>&1) || VERIFY_RC=$?
+    if [ "$VERIFY_RC" -ne 0 ]; then
+        if [ "$VERIFY_RC" -eq 1 ] && printf '%s\n' "$VERIFY_OUT" | grep -q 'VERIFICATION_RESULT=INVALID'; then
+            echo "❌ Sparkle signature does NOT verify against packaged SUPublicEDKey. Check your Keychain signing account before publishing." >&2
+            exit 1
+        fi
+        echo "❌ Error: Ed25519 verification tool failed or is unsupported on this system (exit $VERIFY_RC):" >&2
+        [ -n "$VERIFY_OUT" ] && printf '%s\n' "$VERIFY_OUT" >&2
         exit 2
-    elif [ "$VERIFY_RC" -ne 0 ]; then
-        echo "❌ Sparkle signature does NOT verify against packaged SUPublicEDKey. Check your Keychain signing account before publishing." >&2
-        exit 1
     fi
     echo "✅ Signature cryptographically verified against SUPublicEDKey"
 fi
 
-PUB_DATE=$(date -u +"%a, %d %b %Y %H:%M:%S +0000")
+PUB_DATE=$(LC_ALL=C date -u +"%a, %d %b %Y %H:%M:%S +0000")
 
 echo ""
 echo "📦 Release Info:"
@@ -273,10 +276,13 @@ CHANGELOG_HTML=$(node "$SCRIPT_DIR/render-release-notes.cjs" "$CHANGELOG_INPUT" 
 # Check whether this version or build already exists in appcast.xml, validating minimumSystemVersion,
 # single enclosure, uniqueness across builds, monotonicity, and description parity.
 EXISTING_STATE=$(python3 - "$APPCAST_FILE" "$FULL_VERSION" "$BUILD_NUMBER" "$DOWNLOAD_URL" "$RELEASE_URL" "$FILE_SIZE" "$ED_SIGNATURE" "$CHANGELOG_HTML" "$ALLOW_BACKFILL" <<'PY'
-import sys, xml.etree.ElementTree as ET
+import email.utils, re, sys, xml.etree.ElementTree as ET
 
 path, version, build, url, release_url, length, sig, expected_html, allow_backfill = sys.argv[1:10]
 NS = {'s': 'http://www.andymatuschak.org/xml-namespaces/sparkle'}
+RFC2822_ENGLISH_RE = re.compile(
+    r'^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} [+-]\d{4}$'
+)
 root = ET.parse(path).getroot()
 items = root.findall('./channel/item')
 
@@ -313,9 +319,17 @@ enclosures = item.findall('enclosure')
 enc = enclosures[0] if len(enclosures) == 1 else None
 norm_desc = " ".join((item.findtext('description') or "").split())
 norm_expected = " ".join(expected_html.split())
+pub_date_text = (item.findtext('pubDate') or "").strip()
+valid_pub_date = bool(RFC2822_ENGLISH_RE.match(pub_date_text))
+if valid_pub_date:
+    try:
+        email.utils.parsedate_to_datetime(pub_date_text)
+    except Exception:
+        valid_pub_date = False
 
 if (
-    item.findtext('s:version', namespaces=NS) == build
+    valid_pub_date
+    and item.findtext('s:version', namespaces=NS) == build
     and item.findtext('s:minimumSystemVersion', namespaces=NS) == '11.0'
     and item.findtext('link') == release_url
     and enc is not None

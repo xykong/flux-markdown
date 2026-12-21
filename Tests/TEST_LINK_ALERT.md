@@ -3,146 +3,65 @@
 ## 功能说明
 
 ### QuickLook 预览模式
-- **不支持**链接跳转（macOS 沙盒限制）
-- 点击链接时会弹出提示对话框
-- 提供"在应用中打开"按钮，可直接跳转到主 APP
+- **文档内锚点**（`#section`）：直接在 QuickLook 预览内平滑滚动跳转。
+- **外部链接**（`https://` / `http://`）：在 QuickLook 中单独处理（尝试交由系统或提示用主应用打开，不混同于本地文件跳转）。
+- **本地文件链接**（相对路径如 `./linked.md`）：受 macOS QuickLook 扩展沙盒限制，无法在预览进程中直接跨文件打开；点击后会展示内联提示与 Toast 通知，提供 **「在 FluxMarkdown 中打开」** 恢复入口以及上下文问题反馈入口。
 
 ### 主应用模式
-- **完全支持**所有链接类型跳转
-- 外部 URL、文档内锚点、相对路径、特殊文件类型等
+- **完全支持**所有链接类型跳转：外部 URL、文档内锚点、同级/子级/上级相对路径文件链接以及编辑器行号链接。
 
 ---
 
 ## 测试步骤
 
-### 测试 1: QuickLook 预览模式
+### 测试 1: QuickLook 预览模式（本地链接与内联恢复提示）
 
-1. **打开 QuickLook 预览**
+1. **打开已跟踪的阅读工作流测试夹具**
    ```bash
-    qlmanage -p Tests/test-link-navigation.md
+   qlmanage -p Tests/fixtures/reading-workflow/origin.md
    ```
 
-2. **点击任意链接**（如 `test-title.md`）
+2. **点击本地相对链接**（如指向同目录 `linked.md` 的链接）：
+   - ✅ 不会静默无反应，也不会弹出阻断式旧弹窗
+   - ✅ 显示内联提示 / Toast，说明 QuickLook 限制并提供 **「在 FluxMarkdown 中打开」** 操作按钮
+   - ✅ 点击 **「在 FluxMarkdown 中打开」** 后，主应用启动并打开目标/当前文档
 
-3. **期望行为**：
-   - ✅ 弹出对话框
-   - 标题：**链接跳转功能不可用**
-   - 内容：说明 QuickLook 限制，建议使用主应用
-   - 两个按钮：
-     - **"在应用中打开"** - 点击后应该启动主 APP 并打开当前文件
-     - **"取消"** - 关闭对话框
-
-4. **点击"在应用中打开"**
-
-5. **期望结果**：
-   - ✅ 主 APP 启动
-   - ✅ 当前 Markdown 文件在主 APP 中打开
-   - ✅ 可以正常点击链接跳转
+3. **单独验证外部网页链接**：
+   - 使用包含 `https://` 链接的 Markdown 文件（如 `Tests/fixtures/feature-validation.md`）在 QuickLook 中点击外部链接
+   - ✅ 外部链接按外部链接路径独立处理，若系统拦截则给出可复制链接的恢复提示
 
 ---
 
 ### 测试 2: 主应用模式
 
-1. **直接用主 APP 打开**
+1. **用主应用打开测试夹具**
    ```bash
-open -a "FluxMarkdown" Tests/test-link-navigation.md
+   open -a "FluxMarkdown" Tests/fixtures/reading-workflow/origin.md
    ```
 
-2. **点击各种链接**：
-   - [Google](https://www.google.com) - 应在浏览器中打开
-   - [同目录文件](test-title.md) - 应在 APP 中打开
-   - [子目录文件](fixtures/README.md) - 应在 APP 中打开
-   - [父目录文件](../README.md) - 应在 APP 中打开
+2. **分别验证以下链接**：
+   - 同目录本地链接：[linked.md](fixtures/reading-workflow/linked.md) — 应在主应用中直接打开并支持返回/前进历史
+   - 同目录宽表格文档：[wide.md](fixtures/reading-workflow/wide.md) — 应在主应用中直接打开
+   - 外部链接：[FluxMarkdown 仓库](https://github.com/xykong/flux-markdown) — 应在默认浏览器中打开
 
 3. **期望行为**：
-   - ✅ **不显示**对话框
-   - ✅ 直接打开链接目标
+   - ✅ 不显示 QuickLook 沙盒限制提示
+   - ✅ 直接打开对应目标，且支持返回/前进导航
 
 ---
 
-## URL Scheme 测试
+## 诊断排查（只读，不修改安装或默认打开方式）
 
-可以手动测试 URL Scheme：
+如果 QuickLook 未按预期响应，请先收集只读日志，**不要在排查过程中覆盖安装或更改默认文件关联**：
 
-```bash
-open "markdownpreview://open?path=/absolute/path/to/your/repo/flux-markdown/Tests/test-link-navigation.md"
-```
-
-**期望结果**：
-- ✅ 主 APP 启动
-- ✅ 指定的文件被打开
-
----
-
-## 技术说明
-
-### 实现方案
-
-1. **QuickLook Extension**：
-   - 拦截所有链接点击
-   - 显示友好的提示对话框
-   - 尝试两种方式启动主 APP：
-     - 方式 1：URL Scheme (`markdownpreview://open?path=...`)
-     - 方式 2：直接启动 (`NSWorkspace.open(withApplicationAt:)`)
-
-2. **主应用**：
-   - 注册 URL Scheme: `markdownpreview://`
-   - 处理 `open?path=` 命令
-   - 正常打开指定文件
-
-### 为什么 QuickLook 不支持链接跳转？
-
-这是 **macOS 系统级限制**：
-- QuickLook Extension 是 App Extension
-- App Extension 运行在严格的沙盒中
-- 禁止启动其他进程或应用
-- `NSWorkspace.shared.open()` 会静默失败
-
-所有 QuickLook Extension 都有此限制，无法通过任何配置解决。
-
----
-
-## 故障排查
-
-### 对话框没有弹出
-
-**可能原因**：
-1. 缓存问题 - 清除 QuickLook 缓存：
-   ```bash
-   qlmanage -r
-   qlmanage -r cache
-   ```
-
-2. Extension 未加载 - 重新安装：
-   ```bash
-   ./scripts/install.sh
-   ```
-
-### "在应用中打开"按钮无反应
-
-**检查日志**：
 ```bash
 log stream --predicate 'subsystem == "com.markdownquicklook.app"' --level debug
 ```
 
-**查找**：
-- `Attempting to open main app with URL scheme`
-- `URL Scheme open result: SUCCESS/FAILED`
+如需系统级诊断包，请使用只读诊断脚本：
 
-**如果 URL Scheme 失败**：
-- 代码会自动尝试方式 2（直接启动）
-- 查看日志：`Failed to open via URL scheme, trying direct app launch`
+```bash
+bash scripts/diagnose-quicklook-session.sh
+```
 
----
-
-## 用户体验总结
-
-| 使用场景 | 链接跳转 | 用户体验 |
-|---------|---------|---------|
-| **Finder 空格预览** | ❌ 不支持 | 显示提示，可跳转到 APP |
-| **主应用打开** | ✅ 完全支持 | 无缝跳转，体验流畅 |
-| **双击 .md 文件** | ✅ 完全支持 | 默认用主 APP 打开 |
-
-**建议用户**：
-- 快速浏览 → 用 QuickLook（空格键）
-- 完整功能 → 双击文件或用主 APP 打开
+若确认是 QuickLook 注册异常，请在主应用菜单中使用 **FluxMarkdown → Help → Repair Quick Look**，该操作会保留用户已有的 Markdown 编辑器偏好设置。

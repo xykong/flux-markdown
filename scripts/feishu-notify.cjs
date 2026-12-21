@@ -78,15 +78,40 @@ async function resolveTrustedReviewEvent({ run, event, expectedRepo, github }) {
       if (!isExpectedRepoUrl(review.html_url, expectedRepo)) {
         throw new Error('Unexpected review URL from GitHub API');
       }
+      const reviewAuthor = review.user?.login || 'GitHub';
+      const isDismissed = action === 'dismissed' || String(review.state || '').toUpperCase() === 'DISMISSED';
+      let dismissalActor = null;
+      if (isDismissed && typeof github.rest.issues?.listEventsForTimeline === 'function') {
+        try {
+          const { data: timeline } = await github.rest.issues.listEventsForTimeline({
+            owner,
+            repo,
+            issue_number: prNumber,
+            per_page: 100,
+          });
+          if (Array.isArray(timeline)) {
+            const match = [...timeline].reverse().find(
+              ev => ev?.event === 'review_dismissed' && ev?.dismissed_review?.review_id === reviewId && ev?.actor?.login
+            );
+            if (match?.actor?.login) {
+              dismissalActor = match.actor.login;
+            }
+          }
+        } catch {
+          // Leave dismissalActor unset when authoritative timeline lookup is unavailable.
+        }
+      }
       return {
         eventName: 'pull_request_review',
         payload: {
           action: action || 'submitted',
           repository: trustedRepo,
-          sender: { login: review.user?.login || 'GitHub' },
+          sender: isDismissed ? (dismissalActor ? { login: dismissalActor } : undefined) : { login: reviewAuthor },
           pull_request: trustedPR,
           review: {
             state: review.state,
+            author: reviewAuthor,
+            dismissalActor,
             body: review.body || '',
             html_url: review.html_url,
           },
@@ -176,17 +201,31 @@ function buildMessage(event, payload, mention = '') {
     detail = [payload.comment.path, payload.comment.body].filter(Boolean).join('\n');
     link = payload.comment.html_url || link;
   }
+  let actorLines = [`操作者：${clean(payload.sender?.login || 'GitHub Actions', 100)}`];
   if (payload.review) {
     action = `审核 ${clean(payload.review.state, 80)}`;
     detail = payload.review.body;
     link = payload.review.html_url || link;
+    const isDismissed = payload.action === 'dismissed' || String(payload.review.state || '').toUpperCase() === 'DISMISSED';
+    const reviewAuthor = payload.review.author || payload.review.user?.login || (!isDismissed ? payload.sender?.login : '');
+    const dismissalActor = payload.review.dismissalActor || (isDismissed && payload.review.author && payload.sender?.login ? payload.sender.login : '');
+    actorLines = [];
+    if (reviewAuthor) {
+      actorLines.push(`审核作者：${clean(reviewAuthor, 100)}`);
+    }
+    if (isDismissed && dismissalActor) {
+      actorLines.push(`操作者：${clean(dismissalActor, 100)}`);
+    }
+    if (actorLines.length === 0) {
+      actorLines.push('审核作者：GitHub');
+    }
   }
   const lines = [
     mention ? `<at user_id="${mention}">提醒</at>` : '',
     `GitHub · ${clean(repo.full_name, 200)}`,
     event === 'workflow_dispatch' ? '通知连接测试' : `${isPR ? 'PR' : 'Issue'} #${item?.number} · ${action}`,
     item ? clean(item.title, 300) : '',
-    `操作者：${clean(payload.sender?.login || 'GitHub Actions', 100)}`,
+    ...actorLines,
     clean(detail), clean(link, 500),
   ];
   return { msg_type: 'text', content: { text: lines.filter(Boolean).join('\n') } };

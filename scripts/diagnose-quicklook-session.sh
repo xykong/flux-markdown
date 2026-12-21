@@ -63,7 +63,7 @@ function run(args){
         else out.capture.eventLimitReached=true;
     });
     [out.selfTest,out.finder].forEach(function(t){if(t.attempts.length>1)t.status='multiple-attempts';});
-    var captureComplete=!out.capture.eventLimitReached&&input.state==='read'&&out.capture.stream!=='output-limit';
+    var captureComplete=!out.capture.eventLimitReached&&input.state==='read'&&(out.capture.stream==='completed'||out.capture.stream==='stopped');
     if(!captureComplete){
         [out.selfTest,out.finder].forEach(function(t){if(t.status==='rendered')t.status='unconfirmed-incomplete-capture';});
     }

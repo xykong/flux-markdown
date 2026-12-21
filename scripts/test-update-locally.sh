@@ -97,7 +97,8 @@ PY
 )
 
 # Configure new app copy with ephemeral public key and re-sign ad-hoc so archive is self-consistent.
-/usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $EPHEMERAL_PUBKEY" "$NEW_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $EPHEMERAL_PUBKEY" "$NEW_APP/Contents/Info.plist" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Add :SUPublicEDKey string $EPHEMERAL_PUBKEY" "$NEW_APP/Contents/Info.plist"
 /usr/bin/codesign --force --deep --sign - "$NEW_APP" >/dev/null 2>&1
 /usr/bin/codesign --verify --deep --strict "$NEW_APP"
 
@@ -109,35 +110,64 @@ SIG_BIN="$WORK_DIR/update.sig"
 UPDATE_SIG=$(python3 -c 'import base64, pathlib, sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii"))' "$SIG_BIN")
 python3 "$SCRIPT_DIR/verify-ed25519.py" "$UPDATE_ZIP" "$UPDATE_SIG" "$EPHEMERAL_PUBKEY"
 
-# Write disposable local appcast.xml
+# Write disposable local appcast.xml with RFC-compliant file:// URIs, proper XML serialization,
+# locale-independent English RFC-2822 pubDate, and post-write XML parse verification.
 APPCAST_PATH="$WORK_DIR/appcast.xml"
-cat > "$APPCAST_PATH" <<EOF
-<?xml version="1.0" encoding="utf-8"?>
-<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
-    <channel>
-        <title>FluxMarkdown (Isolated Local Test)</title>
-        <item>
-            <title>Version $ORIG_VERSION</title>
-            <sparkle:version>$ORIG_BUILD</sparkle:version>
-            <sparkle:shortVersionString>$ORIG_VERSION</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
-            <pubDate>$(date -u +"%a, %d %b %Y %H:%M:%S +0000")</pubDate>
-            <enclosure
-                url="file://$UPDATE_ZIP"
-                sparkle:edSignature="$UPDATE_SIG"
-                length="$UPDATE_SIZE"
-                type="application/octet-stream" />
-            <description><![CDATA[<h2>Isolated Local Update Fixture</h2>]]></description>
-        </item>
-    </channel>
-</rss>
-EOF
+PUB_DATE=$(LC_ALL=C date -u +"%a, %d %b %Y %H:%M:%S +0000")
+APPCAST_FEED_URI=$(python3 - "$APPCAST_PATH" "$UPDATE_ZIP" "$ORIG_VERSION" "$ORIG_BUILD" "$PUB_DATE" "$UPDATE_SIG" "$UPDATE_SIZE" <<'PY'
+from __future__ import annotations
 
-# Configure disposable old app copy with lower version, ephemeral key, and local feed URL, then re-sign ad-hoc.
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+
+appcast_path = Path(sys.argv[1]).resolve()
+update_zip_path = Path(sys.argv[2]).resolve()
+orig_version, orig_build, pub_date, update_sig, update_size = sys.argv[3:8]
+
+SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+ET.register_namespace("sparkle", SPARKLE_NS)
+
+rss = ET.Element("rss", {"version": "2.0"})
+channel = ET.SubElement(rss, "channel")
+ET.SubElement(channel, "title").text = "FluxMarkdown (Isolated Local Test)"
+item = ET.SubElement(channel, "item")
+ET.SubElement(item, "title").text = f"Version {orig_version}"
+ET.SubElement(item, f"{{{SPARKLE_NS}}}version").text = orig_build
+ET.SubElement(item, f"{{{SPARKLE_NS}}}shortVersionString").text = orig_version
+ET.SubElement(item, f"{{{SPARKLE_NS}}}minimumSystemVersion").text = "11.0"
+ET.SubElement(item, "pubDate").text = pub_date
+ET.SubElement(
+    item,
+    "enclosure",
+    {
+        "url": update_zip_path.as_uri(),
+        f"{{{SPARKLE_NS}}}edSignature": update_sig,
+        "length": update_size,
+        "type": "application/octet-stream",
+    },
+)
+ET.SubElement(item, "description").text = "<h2>Isolated Local Update Fixture</h2>"
+
+xml_bytes = ET.tostring(rss, encoding="utf-8", xml_declaration=True)
+appcast_path.write_bytes(xml_bytes)
+
+# Validate round-trip XML parse and enclosure URL before succeeding.
+parsed = ET.fromstring(appcast_path.read_bytes())
+enc = parsed.find("./channel/item/enclosure")
+if enc is None or enc.get("url") != update_zip_path.as_uri():
+    sys.exit("❌ Generated local appcast.xml failed XML validation")
+print(appcast_path.as_uri())
+PY
+)
+
+# Configure disposable old app copy with lower version, ephemeral key, and encoded local feed URL, then re-sign ad-hoc.
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $OLD_VERSION" "$OLD_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $OLD_BUILD" "$OLD_APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $EPHEMERAL_PUBKEY" "$OLD_APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :SUFeedURL file://$APPCAST_PATH" "$OLD_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $EPHEMERAL_PUBKEY" "$OLD_APP/Contents/Info.plist" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Add :SUPublicEDKey string $EPHEMERAL_PUBKEY" "$OLD_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :SUFeedURL $APPCAST_FEED_URI" "$OLD_APP/Contents/Info.plist" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Add :SUFeedURL string $APPCAST_FEED_URI" "$OLD_APP/Contents/Info.plist"
 /usr/bin/codesign --force --deep --sign - "$OLD_APP" >/dev/null 2>&1
 /usr/bin/codesign --verify --deep --strict "$OLD_APP"
 

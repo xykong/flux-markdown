@@ -3,9 +3,11 @@
 
 Exit codes:
   0  Signature cryptographically verified.
-  1  Signature or key is invalid / does not match payload.
+  1  Signature or key is invalid / does not match payload (emits VERIFICATION_RESULT=INVALID on stderr).
   2  No supported Ed25519 verifier backend available or I/O / usage error.
 """
+from __future__ import annotations
+
 import argparse
 import base64
 import os
@@ -15,11 +17,13 @@ import subprocess
 import sys
 import tempfile
 
-# RFC 8032 §7.1 Test Vector 1 (empty message) for backend preflight validation.
-RFC8032_PUB = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+# RFC 8032 §7.1 Test Vector 2 (1-byte message 0x72) for backend preflight validation.
+# Uses a nonempty payload because OpenSSL 3.6+ rejects 0-byte -in files in oneshot pkeyutl -verify -rawin.
+RFC8032_MSG = bytes.fromhex("72")
+RFC8032_PUB = bytes.fromhex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
 RFC8032_SIG = bytes.fromhex(
-    "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
-    "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+    "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
 )
 ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 
@@ -101,14 +105,14 @@ def _preflight_openssl(openssl_bin: str) -> bool:
     if "LibreSSL" in ver.stdout or ver.returncode != 0:
         return False
     with tempfile.TemporaryDirectory(prefix="flux-ed25519-preflight-") as tmp:
-        empty_payload = Path(tmp) / "empty.bin"
-        empty_payload.write_bytes(b"")
-        rc, _ = _run_openssl_verify(openssl_bin, empty_payload, RFC8032_SIG, RFC8032_PUB)
+        probe_payload = Path(tmp) / "rfc8032-v2.bin"
+        probe_payload.write_bytes(RFC8032_MSG)
+        rc, _ = _run_openssl_verify(openssl_bin, probe_payload, RFC8032_SIG, RFC8032_PUB)
         if rc != 0:
             return False
         # Negative control: mutated signature must fail.
         bad_sig = bytes([RFC8032_SIG[0] ^ 0xFF]) + RFC8032_SIG[1:]
-        bad_rc, _ = _run_openssl_verify(openssl_bin, empty_payload, bad_sig, RFC8032_PUB)
+        bad_rc, _ = _run_openssl_verify(openssl_bin, probe_payload, bad_sig, RFC8032_PUB)
         return bad_rc != 0
 
 
@@ -143,6 +147,7 @@ def _verify_with_cryptokit(payload_path: Path, sig_b64: str, pub_b64: str) -> in
         if res.returncode == 0:
             return 0
         if res.returncode == 1:
+            sys.stderr.write("VERIFICATION_RESULT=INVALID\n")
             return 1
         sys.stderr.write(f"CryptoKit verifier error: {res.stderr.strip()}\n")
         return 2
@@ -156,10 +161,10 @@ def verify(payload_path: Path, sig_b64: str, pub_b64: str, backend: str = "auto"
         sig = base64.b64decode(sig_b64, validate=True)
         pub = base64.b64decode(pub_b64, validate=True)
     except Exception as exc:
-        sys.stderr.write(f"Invalid base64 in Sparkle signature or SUPublicEDKey: {exc}\n")
+        sys.stderr.write(f"VERIFICATION_RESULT=INVALID\nInvalid base64 in Sparkle signature or SUPublicEDKey: {exc}\n")
         return 1
     if len(pub) != 32 or len(sig) != 64:
-        sys.stderr.write(f"Unexpected Ed25519 key/signature length (pub={len(pub)}, sig={len(sig)})\n")
+        sys.stderr.write(f"VERIFICATION_RESULT=INVALID\nUnexpected Ed25519 key/signature length (pub={len(pub)}, sig={len(sig)})\n")
         return 1
 
     if backend in ("auto", "openssl"):
@@ -168,9 +173,10 @@ def verify(payload_path: Path, sig_b64: str, pub_b64: str, backend: str = "auto"
                 rc, detail = _run_openssl_verify(candidate, payload_path, sig, pub)
                 if rc == 0:
                     return 0
-                if "unknown option" in detail.lower() or "unsupported" in detail.lower():
+                if "unknown option" in detail.lower() or "unsupported" in detail.lower() or "could not allocate" in detail.lower():
                     sys.stderr.write(f"OpenSSL backend error ({candidate}): {detail}\n")
                     return 2
+                sys.stderr.write("VERIFICATION_RESULT=INVALID\n")
                 return 1
         if backend == "openssl":
             sys.stderr.write("No OpenSSL binary supporting Ed25519 pkeyutl -rawin was found.\n")

@@ -117,21 +117,40 @@ class Round2ScriptsHardeningTests(unittest.TestCase):
                 for role, bundle, exe_name, good_ent in role_configs:
                     ent_file = write_entitlements(tmp / f'{name}-{role}.ent', good_ent)
                     if bad_role == role and bad_arch is not None:
+                        # Construct a REAL per-slice differing universal bundle by signing two identical
+                        # bundle copies (good_ent vs bad_ent) and combining one slice from each via lipo!
                         bad_ent = dict(good_ent, **{'com.apple.security.get-task-allow': True})
                         bad_ent_file = write_entitlements(tmp / f'{name}-{role}-bad.ent', bad_ent)
+                        good_copy = tmp / f'{name}-{role}-good-copy.bundle'
+                        bad_copy = tmp / f'{name}-{role}-bad-copy.bundle'
+                        shutil.copytree(bundle, good_copy)
+                        shutil.copytree(bundle, bad_copy)
+                        subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--entitlements', str(ent_file), str(good_copy)], check=True, capture_output=True)
+                        subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--entitlements', str(bad_ent_file), str(bad_copy)], check=True, capture_output=True)
+
+                        # Replace bundle's _CodeSignature with good_copy's, and combine the single differing arch slice.
+                        shutil.rmtree(bundle)
+                        shutil.copytree(good_copy, bundle)
                         exe_path = bundle / 'Contents/MacOS' / exe_name
                         slices = {}
                         for arch in ('arm64', 'x86_64'):
+                            src_exe = (bad_copy if arch == bad_arch else good_copy) / 'Contents/MacOS' / exe_name
                             sl = tmp / f'{name}-{role}-{arch}'
-                            subprocess.run(['/usr/bin/lipo', str(exe_path), '-thin', arch, '-output', str(sl)], check=True)
-                            use_ent = bad_ent_file if arch == bad_arch else ent_file
-                            subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--entitlements', str(use_ent), str(sl)], check=True, capture_output=True)
+                            subprocess.run(['/usr/bin/lipo', str(src_exe), '-thin', arch, '-output', str(sl)], check=True)
                             slices[arch] = sl
                         subprocess.run(['/usr/bin/lipo', '-create', str(slices['arm64']), str(slices['x86_64']), '-output', str(exe_path)], check=True)
-                        # Re-sign bundle without overwriting per-arch entitlements on nested exe? Signing bundle replaces all slices,
-                        # so for per-role negative test with universal signing, sign the whole bundle with bad_ent on that role.
-                        # Note: codesign signs both slices of a bundle uniformly; verify_entitlements_for_arch inspects BOTH --arch arm64 and --arch x86_64.
-                        subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--entitlements', str(bad_ent_file), str(bundle)], check=True, capture_output=True)
+
+                        # Independently verify BEFORE running the gate that ONLY bad_arch has get-task-allow!
+                        for verify_arch in ('arm64', 'x86_64'):
+                            raw_ent = subprocess.check_output(
+                                ['/usr/bin/codesign', '-d', '--arch', verify_arch, '--entitlements', ':-', str(bundle)],
+                                stderr=subprocess.DEVNULL,
+                            )
+                            parsed_ent = plistlib.loads(raw_ent)
+                            if verify_arch == bad_arch:
+                                self.assertIs(parsed_ent.get('com.apple.security.get-task-allow'), True, f'Fixture must keep bad entitlement on {role} ({verify_arch})')
+                            else:
+                                self.assertNotIn('com.apple.security.get-task-allow', parsed_ent, f'Fixture must keep clean entitlement on {role} ({verify_arch})')
                     else:
                         subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--entitlements', str(ent_file), str(bundle)], check=True, capture_output=True)
                 return app
@@ -151,12 +170,14 @@ class Round2ScriptsHardeningTests(unittest.TestCase):
             res_good = run_gate(good_app)
             self.assertEqual(res_good.returncode, 0, res_good.stdout + res_good.stderr)
 
-            # 2. All 6 role×arch negative controls fail!
+            # 2. All 6 single-differing-slice role×arch negative controls fail with EXACT role, arch, and entitlement diagnostic!
             for role in ('FluxMarkdown.app', 'MarkdownPreview.appex', 'FluxMarkdownSearchLauncher.xpc'):
                 for arch in ('arm64', 'x86_64'):
                     bad_app = build_bundle(f'bad-{role}-{arch}', bad_role=role, bad_arch=arch)
                     res = run_gate(bad_app)
                     self.assertNotEqual(res.returncode, 0, f'{role} ({arch}) bad entitlement must fail')
+                    self.assertIn(f'{role} ({arch})', res.stderr, f'Gate must diagnose exact failing slice {role} ({arch}): {res.stderr}')
+                    self.assertIn('com.apple.security.get-task-allow', res.stderr)
 
             # 3. Per-slice minos mismatch (arm64=11.0, x86_64=12.0) fails!
             wrong_minos = build_bundle('wrong-minos', arm_minos='11.0', x86_minos='12.0')
@@ -231,7 +252,7 @@ class Round2ScriptsHardeningTests(unittest.TestCase):
             self.assertIn('MathJax-NOTICE.txt', str(ctx.exception))
 
     # ------------------------------------------------------------------
-    # R2-47: check-links.sh balanced parentheses, code exclusion & reference definitions
+    # R2-47, P1-02, P2-13: check-links.sh balanced parentheses, line break before destination, stock Python 3.9
     # ------------------------------------------------------------------
     def test_check_links_balanced_parentheses_and_reference_definitions(self):
         with tempfile.TemporaryDirectory(prefix='flux-links-') as d:
@@ -240,19 +261,31 @@ class Round2ScriptsHardeningTests(unittest.TestCase):
             (tmp / 'ok.md').write_text(
                 '[Balanced](foo(bar).md)\n'
                 '[Escaped](foo\\(bar\\).md)\n'
+                '[Wrapped](\n  foo(bar).md)\n'
+                '[NotALink](\n\nmissing-after-blank-line.md)\n'
                 '[RefOk][r1]\n'
                 '[r1]: foo(bar).md "title"\n'
                 '```md\n[Ignored](does-not-exist.md)\n```\n'
                 'Inline `[Ignored](also-missing.md)`\n',
                 encoding='utf-8',
             )
-            ok = subprocess.run(['/bin/bash', str(ROOT / 'scripts/check-links.sh'), str(tmp / 'ok.md')], capture_output=True, text=True)
+            env = dict(os.environ)
+            if sys.platform == 'darwin' and Path('/usr/bin/python3').is_file():
+                # Explicitly exercise stock macOS Python 3.9 via system PATH!
+                env['PATH'] = '/usr/bin:/bin'
+            ok = subprocess.run(['/bin/bash', str(ROOT / 'scripts/check-links.sh'), str(tmp / 'ok.md')], env=env, capture_output=True, text=True)
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
 
             (tmp / 'broken-ref.md').write_text('[Broken][bad]\n\n[bad]: missing-ref-target.md\n', encoding='utf-8')
-            bad = subprocess.run(['/bin/bash', str(ROOT / 'scripts/check-links.sh'), str(tmp / 'broken-ref.md')], capture_output=True, text=True)
+            bad = subprocess.run(['/bin/bash', str(ROOT / 'scripts/check-links.sh'), str(tmp / 'broken-ref.md')], env=env, capture_output=True, text=True)
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn('missing-ref-target.md', bad.stderr)
+
+            # Wrapped inline destination pointing to a missing file MUST be caught!
+            (tmp / 'broken-wrapped.md').write_text('[Manual](\n  missing-wrapped-target.md)\n', encoding='utf-8')
+            bad_wrap = subprocess.run(['/bin/bash', str(ROOT / 'scripts/check-links.sh'), str(tmp / 'broken-wrapped.md')], env=env, capture_output=True, text=True)
+            self.assertNotEqual(bad_wrap.returncode, 0)
+            self.assertIn('missing-wrapped-target.md', bad_wrap.stderr)
 
     # ------------------------------------------------------------------
     # R2-48: analyze-pr.sh aborts when PR head SHA changes between view and diff
@@ -368,8 +401,98 @@ exit 99
             self.assertNotEqual(res2.returncode, 0)
             self.assertIn('flux-markdown-official.rb', res2.stderr)
 
+            # P3-06: Mismatched version arg, duplicate version arg, and unknown flag must all fail BEFORE DMG/tap ops!
+            for bad_args in (['9.9.9'], ['1.2.3', '1.2.3'], ['--unknown-flag']):
+                res_arg = subprocess.run(
+                    ['/bin/bash', 'scripts/update-homebrew-cask.sh', *bad_args],
+                    cwd=repo,
+                    env=dict(os.environ, HOMEBREW_TAP_DIR=str(tap)),
+                    capture_output=True, text=True
+                )
+                self.assertEqual(res_arg.returncode, 2, f'Args {bad_args} must fail with exit 2: {res_arg.stderr}')
+
+    @unittest.skipUnless(sys.platform == 'darwin' and Path('/usr/bin/hdiutil').is_file(), 'macOS hdiutil required')
+    def test_update_homebrew_cask_positive_two_file_render_with_real_template_and_livecheck(self):
+        with tempfile.TemporaryDirectory(prefix='flux-tap-pos-') as d:
+            tmp = Path(d)
+            repo = tmp / 'repo'
+            tap = tmp / 'homebrew-tap'
+            origin = tmp / 'origin.git'
+            dmg_src = tmp / 'dmg-src'
+
+            (repo / 'scripts/homebrew').mkdir(parents=True)
+            (repo / 'build/artifacts').mkdir(parents=True)
+            shutil.copy(ROOT / 'scripts/update-homebrew-cask.sh', repo / 'scripts/update-homebrew-cask.sh')
+            shutil.copy(ROOT / 'scripts/homebrew/flux-markdown-installer.rb.in', repo / 'scripts/homebrew/flux-markdown-installer.rb.in')
+            (repo / '.version').write_text('1.2.3\n')
+
+            # Build a real mountable DMG fixture containing FluxMarkdown.app + executable install-flux-markdown.sh.
+            app = dmg_src / 'FluxMarkdown.app'
+            (app / 'Contents/MacOS').mkdir(parents=True)
+            (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+                'CFBundleIdentifier': 'com.xykong.Markdown',
+                'CFBundleShortVersionString': '1.2.3',
+                'CFBundleVersion': '3',
+                'CFBundleExecutable': 'FluxMarkdown',
+            }))
+            exe = app / 'Contents/MacOS/FluxMarkdown'
+            exe.write_text('#!/bin/sh\nexit 0\n')
+            exe.chmod(0o755)
+            installer = dmg_src / 'install-flux-markdown.sh'
+            installer.write_text('#!/bin/sh\nexit 0\n')
+            installer.chmod(0o755)
+            dmg_path = repo / 'build/artifacts/FluxMarkdown.dmg'
+            subprocess.run(
+                ['/usr/bin/hdiutil', 'create', '-volname', 'FluxMarkdown', '-srcfolder', str(dmg_src), '-ov', '-format', 'UDZO', str(dmg_path)],
+                check=True, capture_output=True
+            )
+
+            # Set up bare origin and tap repo on master with real official draft shape (including livecheck :stable).
+            subprocess.run(['git', 'init', '--bare', '-b', 'master', str(origin)], check=True, capture_output=True)
+            subprocess.run(['git', 'init', '-b', 'master', str(tap)], check=True, capture_output=True)
+            subprocess.run(['git', 'config', 'user.email', 't@e.com'], cwd=tap, check=True)
+            subprocess.run(['git', 'config', 'user.name', 'T'], cwd=tap, check=True)
+            subprocess.run(['git', 'remote', 'add', 'origin', str(origin)], cwd=tap, check=True)
+            (tap / 'Casks').mkdir()
+            (tap / 'Drafts').mkdir()
+            (tap / 'Casks/flux-markdown.rb').write_text(
+                (ROOT / 'scripts/homebrew/flux-markdown-installer.rb.in').read_text(encoding='utf-8')
+                .replace('@VERSION@', '1.0.0')
+                .replace('@SHA256@', '0' * 64)
+            )
+            (tap / 'Drafts/flux-markdown-official.rb').write_text(
+                'cask "flux-markdown" do\n'
+                '  version "1.0.0"\n'
+                f'  sha256 "{"0" * 64}"\n'
+                '  url "https://github.com/xykong/flux-markdown/releases/download/v#{version}/FluxMarkdown.dmg"\n'
+                '  livecheck do\n'
+                '    url :stable\n'
+                '    strategy :github_latest\n'
+                '  end\n'
+                'end\n'
+            )
+            subprocess.run(['git', 'add', '.'], cwd=tap, check=True)
+            subprocess.run(['git', 'commit', '-m', 'init'], cwd=tap, check=True, capture_output=True)
+            subprocess.run(['git', 'push', '-u', 'origin', 'master'], cwd=tap, check=True, capture_output=True)
+
+            # 1. Noninteractive render with matching explicit version updates BOTH casks and exits 2 with prepared diff!
+            env = dict(os.environ, HOMEBREW_TAP_DIR=str(tap), CI='1')
+            r1 = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.3'], cwd=repo, env=env, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 2, r1.stdout + r1.stderr)
+            self.assertIn('version "1.2.3"', (tap / 'Casks/flux-markdown.rb').read_text())
+            self.assertIn('appcast.xml', (tap / 'Casks/flux-markdown.rb').read_text())
+            self.assertIn('version "1.2.3"', (tap / 'Drafts/flux-markdown-official.rb').read_text())
+
+            # 2. Commit and push prepared diff; second render is idempotent and exits 0!
+            subprocess.run(['git', 'add', 'Casks/flux-markdown.rb', 'Drafts/flux-markdown-official.rb'], cwd=tap, check=True)
+            subprocess.run(['git', 'commit', '-m', 'chore(cask): update flux-markdown to v1.2.3'], cwd=tap, check=True, capture_output=True)
+            subprocess.run(['git', 'push', 'origin', 'master'], cwd=tap, check=True, capture_output=True)
+            r2 = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.3'], cwd=repo, env=env, capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertIn('Both cask files match the published tap', r2.stdout)
+
     # ------------------------------------------------------------------
-    # R2-19: generate-sparkle-keys.sh stages privately and backs up on rotation
+    # R2-19, P2-15: generate-sparkle-keys.sh capability check, staging & backup on rotation
     # ------------------------------------------------------------------
     def test_generate_sparkle_keys_refuses_overwrite_without_rotate_and_backs_up_on_rotation(self):
         with tempfile.TemporaryDirectory(prefix='flux-keys-') as d:
@@ -379,7 +502,19 @@ exit 99
             shutil.copy(ROOT / 'scripts/verify-ed25519.py', tmp / 'scripts/verify-ed25519.py')
             (tmp / '.gitignore').write_text('.sparkle-keys/\n')
 
-            # First generation succeeds
+            # P2-15: Explicitly pointing FLUX_OPENSSL_BIN at macOS LibreSSL fails early with actionable message before creating .sparkle-keys!
+            if sys.platform == 'darwin' and Path('/usr/bin/openssl').is_file():
+                r_libre = subprocess.run(
+                    ['/bin/bash', 'scripts/generate-sparkle-keys.sh'],
+                    cwd=tmp,
+                    env=dict(os.environ, FLUX_OPENSSL_BIN='/usr/bin/openssl'),
+                    capture_output=True, text=True
+                )
+                self.assertNotEqual(r_libre.returncode, 0)
+                self.assertIn('FLUX_OPENSSL_BIN', r_libre.stderr)
+                self.assertFalse((tmp / '.sparkle-keys').exists(), 'Failed capability check must not create .sparkle-keys/')
+
+            # First generation succeeds with supported OpenSSL 3
             r1 = subprocess.run(['/bin/bash', 'scripts/generate-sparkle-keys.sh'], cwd=tmp, capture_output=True, text=True)
             self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
             first_pub = (tmp / '.sparkle-keys/sparkle_public_key.txt').read_text().strip()
@@ -398,6 +533,174 @@ exit 99
             backups = list((tmp / '.sparkle-keys/backups').glob('*/sparkle_public_key.txt'))
             self.assertEqual(len(backups), 1)
             self.assertEqual(backups[0].read_text().strip(), first_pub)
+
+    # ------------------------------------------------------------------
+    # P2-04, P2-16: Old-version release naming boundary + special-char local update appcast
+    # ------------------------------------------------------------------
+    @unittest.skipUnless(sys.platform == 'darwin' and Path('/usr/bin/hdiutil').is_file(), 'macOS hdiutil required')
+    def test_old_version_and_local_update_fixtures_handle_rename_boundary_and_special_tmp_paths(self):
+        # 1. P2-04: Default version is post-rename FluxMarkdown.dmg / FluxMarkdown.app;
+        #    pre-rename 1.6.96 resolves to MarkdownPreviewEnhanced.dmg / Markdown Preview Enhanced.app.
+        meta_default = subprocess.run(
+            ['/bin/bash', str(ROOT / 'scripts/test-update-from-old-version.sh'), '--print-metadata'],
+            capture_output=True, text=True, check=True
+        ).stdout
+        self.assertIn('asset=FluxMarkdown.dmg', meta_default)
+        self.assertIn('bundle=FluxMarkdown.app', meta_default)
+
+        meta_pre = subprocess.run(
+            ['/bin/bash', str(ROOT / 'scripts/test-update-from-old-version.sh'), '--version', '1.6.96', '--print-metadata'],
+            capture_output=True, text=True, check=True
+        ).stdout
+        self.assertIn('asset=MarkdownPreviewEnhanced.dmg', meta_pre)
+        self.assertIn('bundle=Markdown Preview Enhanced.app', meta_pre)
+
+        # Exercise mock local DMG mount on BOTH sides of the rename boundary!
+        with tempfile.TemporaryDirectory(prefix='flux-old-ver-') as d:
+            tmp = Path(d)
+            for ver, bundle_name in (('1.6.96', 'Markdown Preview Enhanced.app'), ('1.44.761', 'FluxMarkdown.app')):
+                src = tmp / f'src-{ver}'
+                app = src / bundle_name
+                (app / 'Contents/MacOS').mkdir(parents=True)
+                (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+                    'CFBundleIdentifier': 'com.xykong.Markdown',
+                    'CFBundleShortVersionString': ver,
+                    'CFBundleVersion': ver.split('.')[-1],
+                    'CFBundleExecutable': 'FluxMarkdown',
+                }))
+                exe = app / 'Contents/MacOS/FluxMarkdown'
+                exe.write_text('#!/bin/sh\nexit 0\n')
+                exe.chmod(0o755)
+                subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(app)], check=True, capture_output=True)
+                dmg = tmp / f'{ver}.dmg'
+                subprocess.run(['/usr/bin/hdiutil', 'create', '-volname', 'Test', '-srcfolder', str(src), '-ov', '-format', 'UDZO', str(dmg)], check=True, capture_output=True)
+                out_tmp = tmp / f'run-{ver}'
+                out_tmp.mkdir()
+                res = subprocess.run(
+                    ['/bin/bash', str(ROOT / 'scripts/test-update-from-old-version.sh'), '--version', ver, '--local-dmg', str(dmg)],
+                    env=dict(os.environ, TMPDIR=str(out_tmp)),
+                    capture_output=True, text=True
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn('Verified isolated old version ready', res.stdout)
+
+        # 2. P2-16 + P2-05: test-update-locally.sh with spaces, '&', and '#' in TMPDIR and zh_CN.UTF-8 locale produces valid XML & English RFC-2822 pubDate!
+        with tempfile.TemporaryDirectory(prefix='flux-local-upd-') as d:
+            import xml.etree.ElementTree as ET
+            import re
+            tmp = Path(d)
+            special_tmp = tmp / 'R&D #1 dir'
+            special_tmp.mkdir()
+            app = tmp / 'FluxMarkdown.app'
+            (app / 'Contents/MacOS').mkdir(parents=True)
+            (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+                'CFBundleIdentifier': 'com.xykong.Markdown',
+                'CFBundleShortVersionString': '1.50.800',
+                'CFBundleVersion': '800',
+                'CFBundleExecutable': 'FluxMarkdown',
+            }))
+            exe = app / 'Contents/MacOS/FluxMarkdown'
+            exe.write_text('#!/bin/sh\nexit 0\n')
+            exe.chmod(0o755)
+            subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(app)], check=True, capture_output=True)
+
+            res = subprocess.run(
+                ['/bin/bash', str(ROOT / 'scripts/test-update-locally.sh'), str(app)],
+                env=dict(os.environ, TMPDIR=str(special_tmp), LC_ALL='zh_CN.UTF-8', LANG='zh_CN.UTF-8'),
+                capture_output=True, text=True
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            work_dir = next(special_tmp.glob('flux-sparkle-local-test.*'))
+            parsed = ET.fromstring((work_dir / 'appcast.xml').read_bytes())
+            enc_url = parsed.find('./channel/item/enclosure').get('url')
+            self.assertIn('%23', enc_url)
+            self.assertIn('%20', enc_url)
+            self.assertTrue(enc_url.startswith('file:///'))
+            pub_date = parsed.findtext('./channel/item/pubDate')
+            self.assertRegex(
+                pub_date,
+                r'^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} \+0000$'
+            )
+            old_info = plistlib.loads((work_dir / 'FluxMarkdown-old.app/Contents/Info.plist').read_bytes())
+            self.assertIn('%23', old_info['SUFeedURL'])
+            self.assertIn('%20', old_info['SUFeedURL'])
+
+    # ------------------------------------------------------------------
+    # P2-12, P3-03, P3-04: Issue 64 stage check, monitor-memory exit status, and fixture path integrity
+    # ------------------------------------------------------------------
+    def test_issue64_stage_check_rejects_wrong_or_missing_stage(self):
+        script_text = (ROOT / 'scripts/test-issue64-product-export.sh').read_text(encoding='utf-8')
+        self.assertIn("stage_lines != ['stage: prepare-export']", script_text)
+        # Extract and execute the exact embedded Python snippet against valid, wrong-stage, and missing-stage logs.
+        import re
+        m = re.search(r"ISSUE64_INVALID_REASON=\$\(python3 - \"\$ISSUE64_EXPORT/invalid\.log\" <<'PY'\n(.*?)\nPY\n\)", script_text, re.S)
+        self.assertIsNotNone(m)
+        checker = m.group(1)
+        with tempfile.TemporaryDirectory(prefix='flux-stage-') as d:
+            log = Path(d) / 'invalid.log'
+            log.write_text('Export blocked by mathematics rendering error\nStage: read-input\n', encoding='utf-8')
+            bad = subprocess.run([sys.executable, '-c', checker, str(log)], capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0, 'Wrong Stage: read-input must be rejected')
+
+            log.write_text('Export blocked by mathematics rendering error\n', encoding='utf-8')
+            missing = subprocess.run([sys.executable, '-c', checker, str(log)], capture_output=True, text=True)
+            self.assertNotEqual(missing.returncode, 0, 'Missing Stage line must be rejected')
+
+            log.write_text('Export blocked by mathematics rendering error\nStage: prepare-export\n', encoding='utf-8')
+            ok = subprocess.run([sys.executable, '-c', checker, str(log)], capture_output=True, text=True)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(ok.stdout.strip(), 'mathematics-blocker-prepare-export')
+
+    def test_monitor_memory_returns_nonzero_when_measured_workload_fails(self):
+        with tempfile.TemporaryDirectory(prefix='flux-mon-') as d:
+            tmp = Path(d)
+            out = tmp / 'out'
+            # Pick a PID we won't kill (a non-existent PID after reporting? Wait: monitor checks executable if PID exists,
+            # so use an unused high PID that does not exist in procs -> webpid is accepted and child exits 7!).
+            fake_probe = tmp / 'fake-probe'
+            fake_probe.write_text(
+                '#!/bin/bash\n'
+                'echo "PROBE_WEB_CONTENT_PID 999999" >&2\n'
+                'sleep 1.2\n'
+                'exit 7\n'
+            )
+            fake_probe.chmod(0o755)
+            # Note: monitor calls `ps -p webpid -o lstart=` once when webpid is first discovered; use a mock `ps` wrapper in PATH
+            # that reports our fake WebContent executable cleanly so monitor records samples.json and propagates exit 7!
+            mock_bin = tmp / 'bin'
+            mock_bin.mkdir()
+            ps_shim = mock_bin / 'ps'
+            ps_shim.write_text(
+                '#!/bin/bash\n'
+                'if [ "$1" = "-p" ]; then\n'
+                '  echo "Mon Dec 22 00:00:00 2026"\n'
+                '  exit 0\n'
+                'fi\n'
+                'echo "999999 4096 S /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent"\n'
+            )
+            ps_shim.chmod(0o755)
+            env = dict(os.environ, PATH=f'{mock_bin}:{os.environ["PATH"]}')
+            res = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/research/issue64-math/monitor-memory.py'), str(fake_probe), str(out)],
+                env=env, capture_output=True, text=True
+            )
+            self.assertEqual(res.returncode, 7, res.stdout + res.stderr)
+            samples = json.loads((out / 'samples.json').read_text(encoding='utf-8'))
+            self.assertEqual(samples['exit'], 7)
+            self.assertEqual(samples['webpid'], 999999)
+
+    def test_positive_fixture_image_paths_resolve_from_containing_documents(self):
+        # P3-04: Positive image references in debug-paths.md and parent-link-test.md must resolve on disk.
+        self.assertTrue((ROOT / 'Tests/fixtures/test-image.png').is_file())
+        self.assertTrue((ROOT / 'Tests/fixtures/images/test-image.png').is_file())
+        self.assertTrue((ROOT / 'Tests/fixtures/images/parent-link-test.md').is_file())
+        self.assertTrue((ROOT / 'Tests/fixtures/reading-workflow/origin.md').is_file())
+        self.assertTrue((ROOT / 'Tests/fixtures/reading-workflow/linked.md').is_file())
+        debug_doc = (ROOT / 'Tests/fixtures/debug-paths.md').read_text(encoding='utf-8')
+        self.assertIn('./images/parent-link-test.md', debug_doc)
+        parent_doc = (ROOT / 'Tests/fixtures/images/parent-link-test.md').read_text(encoding='utf-8')
+        self.assertIn('../test-image.png', parent_doc)
+        self.assertTrue((ROOT / 'Tests/fixtures/images' / '../test-image.png').resolve().is_file())
 
 
 if __name__ == '__main__':

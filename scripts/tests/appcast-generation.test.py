@@ -100,9 +100,45 @@ class AppcastTests(unittest.TestCase):
         )
         self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
 
-        # On macOS, explicitly verify CryptoKit backend works AND LibreSSL /usr/bin/openssl returns exit 2 (unsupported tool).
+        # Explicitly verify --backend openssl directly on any supported OpenSSL 3 installation (macOS & Linux).
+        openssl3_candidates = [
+            os.environ.get('FLUX_OPENSSL_BIN'),
+            '/opt/homebrew/opt/openssl@3/bin/openssl',
+            '/usr/local/opt/openssl@3/bin/openssl',
+            shutil.which('openssl'),
+        ]
+        supported_openssl = None
+        for cand in openssl3_candidates:
+            if cand and Path(cand).is_file():
+                ver = subprocess.run([cand, 'version'], capture_output=True, text=True)
+                if ver.returncode == 0 and 'OpenSSL 3' in ver.stdout:
+                    supported_openssl = cand
+                    break
+        if supported_openssl is not None:
+            payload.write_bytes(RFC8032_V2_MSG)
+            ossl_ok = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/verify-ed25519.py'), '--backend', 'openssl', '--openssl', supported_openssl, str(payload), sig_b64, pub_b64],
+                capture_output=True, text=True
+            )
+            self.assertEqual(ossl_ok.returncode, 0, ossl_ok.stdout + ossl_ok.stderr)
+            payload.write_bytes(b'Y')
+            ossl_bad = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/verify-ed25519.py'), '--backend', 'openssl', '--openssl', supported_openssl, str(payload), sig_b64, pub_b64],
+                capture_output=True, text=True
+            )
+            self.assertEqual(ossl_bad.returncode, 1, ossl_bad.stdout + ossl_bad.stderr)
+            self.assertIn('VERIFICATION_RESULT=INVALID', ossl_bad.stderr)
+
+        # On macOS, explicitly verify stock /usr/bin/python3 (3.9), CryptoKit backend, AND LibreSSL returning exit 2.
         if sys.platform == 'darwin':
             payload.write_bytes(RFC8032_V2_MSG)
+            if Path('/usr/bin/python3').is_file():
+                sys_py = subprocess.run(
+                    ['/usr/bin/python3', '-B', str(ROOT / 'scripts/verify-ed25519.py'), str(payload), sig_b64, pub_b64],
+                    capture_output=True, text=True
+                )
+                self.assertEqual(sys_py.returncode, 0, sys_py.stdout + sys_py.stderr)
+
             ck_ok = subprocess.run(
                 [sys.executable, str(ROOT / 'scripts/verify-ed25519.py'), '--backend', 'cryptokit', str(payload), sig_b64, pub_b64],
                 capture_output=True, text=True
@@ -114,6 +150,23 @@ class AppcastTests(unittest.TestCase):
                 capture_output=True, text=True
             )
             self.assertEqual(libressl.returncode, 2, 'LibreSSL must report tool unavailable (exit 2), not signature mismatch')
+
+    def test_pubdate_stays_english_rfc2822_under_non_english_locale_and_rejects_localized_reuse(self):
+        import re
+        rfc2822_en = re.compile(
+            r'^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} \+0000$'
+        )
+        res = self.generate(extra_env={'LC_ALL': 'zh_CN.UTF-8', 'LANG': 'zh_CN.UTF-8'})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        pub_date = self.items()[0].findtext('pubDate').strip()
+        self.assertRegex(pub_date, rfc2822_en, f'pubDate must be English RFC-2822 even under zh_CN.UTF-8: {pub_date!r}')
+
+        # Corrupt pubDate to a localized non-English date -> reuse must treat as conflict, not identical!
+        appcast_path = self.root / 'appcast.xml'
+        appcast_path.write_text(appcast_path.read_text().replace(pub_date, '一, 21 12月 2026 20:42:24 +0000'))
+        conflict = self.generate('n\n')
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn('Cancelled replacement', conflict.stderr)
 
     def test_packaged_key_verification_and_skip_refusal_in_publication_mode(self):
         pub_b64 = base64.b64encode(RFC8032_V2_PUB).decode('ascii')

@@ -53,6 +53,8 @@ with (out / 'stdout.json').open('w') as stdout, (out / 'stderr.log').open('w') a
         print('exit', p.returncode, 'webpid', webpid)
         (out / 'samples.json').write_text(json.dumps({'exit': p.returncode, 'webpid': webpid,
             'bundle': str(bundle), 'workload': str(workload), 'samples': samples}, indent=2))
+        if p.returncode != 0:
+            raise SystemExit(p.returncode if p.returncode > 0 else 1)
     finally:
         if p.poll() is None:
             p.terminate()

@@ -87,66 +87,220 @@ esac
 exec "{real_git}" "$@"
 ''')
 
-        self.write_script('bin/gh', '''
-echo "$*" >> gh.log
-case "$*" in
-  "api repos/xykong/flux-markdown --jq .full_name")
-    if [ "${REPO_404:-0}" = 1 ]; then
-      echo "gh: Not Found (HTTP 404)" >&2
-      exit 1
-    fi
-    echo "xykong/flux-markdown"
-    exit 0;;
-  "api repos/xykong/flux-markdown/releases?per_page=1")
-    echo "[]"
-    exit 0;;
-  "api -X PATCH repos/xykong/flux-markdown/releases/"*)
-    if [ -f release_api_json ]; then
-      python3 -c 'import json, pathlib; p=pathlib.Path("release_api_json"); d=json.loads(p.read_text()); d["draft"]=False; p.write_text(json.dumps(d))'
-    fi
-    echo '{}'
-    exit 0;;
-  "api -X DELETE repos/xykong/flux-markdown/releases/"*)
-    rm -f release_json release_api_json
-    exit 0;;
-  "api repos/xykong/flux-markdown/releases/"*)
-    if [ -f release_api_json ]; then
-      cat release_api_json
-      exit 0
-    fi
-    echo "gh: Not Found (HTTP 404)" >&2
-    exit 1;;
-  "release view"*)
-    if [ -f release_json ]; then
-      cat release_json
-      exit 0
-    fi
-    echo "release not found" >&2
-    exit 1;;
-  "release create"*)
-    printf '%s\\n' '{"databaseId":777,"tagName":"v1.0.1","isDraft":true,"isPrerelease":false,"body":"notes\\n","assets":[{"name":"FluxMarkdown.dmg"},{"name":"FluxMarkdown-1.0.1-macports-source.tar.gz"}]}' > release_json
-    printf '%s\\n' '{"id":777,"tag_name":"v1.0.1","draft":true,"prerelease":false,"body":"notes\\n","assets":[{"name":"FluxMarkdown.dmg"},{"name":"FluxMarkdown-1.0.1-macports-source.tar.gz"}]}' > release_api_json
-    exit 0;;
-  "release upload"*)
-    printf '%s\\n' '{"databaseId":777,"tagName":"v1.0.1","isDraft":true,"isPrerelease":false,"body":"notes\\n","assets":[{"name":"FluxMarkdown.dmg"},{"name":"FluxMarkdown-1.0.1-macports-source.tar.gz"}]}' > release_json
-    printf '%s\\n' '{"id":777,"tag_name":"v1.0.1","draft":true,"prerelease":false,"body":"notes\\n","assets":[{"name":"FluxMarkdown.dmg"},{"name":"FluxMarkdown-1.0.1-macports-source.tar.gz"}]}' > release_api_json
-    exit 0;;
-  "release download"*)
-    while [ "$#" -gt 0 ]; do
-      case "$1" in --dir) dest=$2; shift;; --pattern) asset=$2; shift;; esac
-      shift
-    done
-    if [ "${CORRUPT_REMOTE_ASSET:-0}" = 1 ] && [ "$asset" = "FluxMarkdown.dmg" ]; then
-      printf 'corrupted' > "$dest/$asset"
-    else
-      cp "build/artifacts/$asset" "$dest/$asset"
-    fi
-    exit 0;;
-  "release edit"*) exit 0;;
-  *) echo "Unexpected gh command: $*" >&2; exit 99;;
-esac
-''')
+        # Single authoritative mock GitHub release state + independent uploaded asset store.
+        # Downloads NEVER read from build/artifacts/ directly; view and API projections both read mock_release_state.json.
+        mock_gh_py = self.root / 'bin/mock_gh.py'
+        mock_gh_py.write_text('''#!/usr/bin/env python3
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+
+root = Path.cwd()
+state_file = root / 'mock_release_state.json'
+assets_dir = root / 'mock_remote_assets'
+log_file = root / 'gh.log'
+
+args = sys.argv[1:]
+with log_file.open('a', encoding='utf-8') as f:
+    f.write(' '.join(args) + '\\n')
+
+def load_state():
+    if not state_file.is_file():
+        return None
+    return json.loads(state_file.read_text(encoding='utf-8'))
+
+def save_state(state):
+    state_file.write_text(json.dumps(state), encoding='utf-8')
+
+def to_view_json(state):
+    return {
+        'databaseId': state['id'],
+        'tagName': state['tag_name'],
+        'isDraft': state['draft'],
+        'isPrerelease': state['prerelease'],
+        'targetCommitish': state.get('target_commitish', 'master'),
+        'body': state['body'],
+        'assets': [{'name': name} for name in sorted(state['assets'])],
+    }
+
+def to_api_json(state):
+    return {
+        'id': state['id'],
+        'tag_name': state['tag_name'],
+        'draft': state['draft'],
+        'prerelease': state['prerelease'],
+        'target_commitish': state.get('target_commitish', 'master'),
+        'body': state['body'],
+        'assets': [{'name': name} for name in sorted(state['assets'])],
+    }
+
+def collect_positional_files(argv, skip_opts_with_value):
+    files = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in skip_opts_with_value:
+            i += 2
+            continue
+        if tok.startswith('-'):
+            i += 1
+            continue
+        files.append(Path(tok))
+        i += 1
+    return files
+
+joined = ' '.join(args)
+
+if joined == 'api repos/xykong/flux-markdown --jq .full_name':
+    if os.environ.get('REPO_404') == '1':
+        sys.stderr.write('gh: Not Found (HTTP 404)\\n')
+        raise SystemExit(1)
+    print('xykong/flux-markdown')
+    raise SystemExit(0)
+
+if joined == 'api repos/xykong/flux-markdown/releases?per_page=1':
+    print('[]')
+    raise SystemExit(0)
+
+if args[:2] == ['api', '-X'] and len(args) >= 4 and args[2] == 'PATCH' and args[3].startswith('repos/xykong/flux-markdown/releases/'):
+    st = load_state()
+    if st is None:
+        sys.stderr.write('gh: Not Found (HTTP 404)\\n')
+        raise SystemExit(1)
+    if '-F' in args and 'draft=false' in args:
+        st['draft'] = False
+    save_state(st)
+    print(json.dumps(to_api_json(st)))
+    raise SystemExit(0)
+
+if args[:2] == ['api', '-X'] and len(args) >= 4 and args[2] == 'DELETE' and args[3].startswith('repos/xykong/flux-markdown/releases/'):
+    if state_file.exists():
+        state_file.unlink()
+    if assets_dir.exists():
+        shutil.rmtree(assets_dir)
+    raise SystemExit(0)
+
+if len(args) >= 2 and args[0] == 'api' and args[1].startswith('repos/xykong/flux-markdown/releases/'):
+    st = load_state()
+    if st is None:
+        sys.stderr.write('gh: Not Found (HTTP 404)\\n')
+        raise SystemExit(1)
+    print(json.dumps(to_api_json(st)))
+    raise SystemExit(0)
+
+if args[:2] == ['release', 'view']:
+    st = load_state()
+    if st is None:
+        sys.stderr.write('release not found\\n')
+        raise SystemExit(1)
+    print(json.dumps(to_view_json(st)))
+    raise SystemExit(0)
+
+if args[:2] == ['release', 'create']:
+    rest = args[2:]
+    tag = rest[0]
+    body = ''
+    is_draft = '--draft' in rest
+    for idx, tok in enumerate(rest):
+        if tok == '--notes-file' and idx + 1 < len(rest):
+            body = Path(rest[idx + 1]).read_text(encoding='utf-8')
+    uploaded = collect_positional_files(rest[1:], {'--repo', '--title', '--notes-file', '--notes', '--target'})
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    names = []
+    for src in uploaded:
+        if not src.is_file():
+            sys.stderr.write(f'missing upload file: {src}\\n')
+            raise SystemExit(1)
+        shutil.copyfile(src, assets_dir / src.name)
+        names.append(src.name)
+    save_state({
+        'id': 777,
+        'tag_name': tag,
+        'draft': is_draft,
+        'prerelease': False,
+        'target_commitish': 'master',
+        'body': body,
+        'assets': names,
+    })
+    raise SystemExit(0)
+
+if args[:2] == ['release', 'upload']:
+    st = load_state()
+    if st is None:
+        sys.stderr.write('release not found\\n')
+        raise SystemExit(1)
+    rest = args[2:]
+    uploaded = collect_positional_files(rest[1:], {'--repo'})
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    for src in uploaded:
+        if not src.is_file():
+            sys.stderr.write(f'missing upload file: {src}\\n')
+            raise SystemExit(1)
+        shutil.copyfile(src, assets_dir / src.name)
+        if src.name not in st['assets']:
+            st['assets'].append(src.name)
+    save_state(st)
+    raise SystemExit(0)
+
+if args[:2] == ['release', 'download']:
+    dest = None
+    pattern = None
+    i = 2
+    while i < len(args):
+        if args[i] == '--dir' and i + 1 < len(args):
+            dest = Path(args[i + 1])
+            i += 2
+            continue
+        if args[i] == '--pattern' and i + 1 < len(args):
+            pattern = args[i + 1]
+            i += 2
+            continue
+        i += 1
+    remote_file = assets_dir / (pattern or '')
+    if not remote_file.is_file():
+        sys.stderr.write(f'remote asset not uploaded: {pattern}\\n')
+        raise SystemExit(1)
+    if os.environ.get('CORRUPT_REMOTE_ASSET') == '1' and pattern == 'FluxMarkdown.dmg':
+        (dest / pattern).write_bytes(b'corrupted')
+    else:
+        shutil.copyfile(remote_file, dest / pattern)
+    raise SystemExit(0)
+
+if args[:2] == ['release', 'edit']:
+    st = load_state()
+    if st is not None:
+        for idx, tok in enumerate(args):
+            if tok == '--notes-file' and idx + 1 < len(args):
+                st['body'] = Path(args[idx + 1]).read_text(encoding='utf-8')
+        save_state(st)
+    raise SystemExit(0)
+
+sys.stderr.write(f'Unexpected gh command: {joined}\\n')
+raise SystemExit(99)
+''', encoding='utf-8')
+        mock_gh_py.chmod(0o755)
+        self.write_script('bin/gh', f'exec "{sys.executable}" "{mock_gh_py}" "$@"')
         self.env = dict(os.environ, PATH=str(self.root / 'bin') + ':' + os.environ['PATH'])
+
+    def seed_mock_release(self, *, release_id=777, draft=True, assets=None):
+        assets = list(assets or [])
+        assets_dir = self.root / 'mock_remote_assets'
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        for name in assets:
+            shutil.copyfile(self.root / 'build/artifacts' / name, assets_dir / name)
+        (self.root / 'mock_release_state.json').write_text(json.dumps({
+            'id': release_id,
+            'tag_name': 'v1.0.1',
+            'draft': draft,
+            'prerelease': False,
+            'target_commitish': 'master',
+            'body': 'notes\n',
+            'assets': assets,
+        }), encoding='utf-8')
 
     def write_script(self, path, text):
         target = self.root / path
@@ -178,17 +332,39 @@ esac
         self.assertNotIn('draft=false', gh_log)
 
     def test_missing_remote_tag_refuses_promotion_even_for_existing_draft(self):
-        (self.root / 'release_json').write_text(json.dumps({
-            'databaseId': 777, 'tagName': 'v1.0.1', 'isDraft': True, 'isPrerelease': False,
-            'body': 'notes\n', 'assets': [{'name': 'FluxMarkdown.dmg'}, {'name': 'FluxMarkdown-1.0.1-macports-source.tar.gz'}],
-        }))
-        (self.root / 'release_api_json').write_text(json.dumps({
-            'id': 777, 'tag_name': 'v1.0.1', 'draft': True, 'prerelease': False,
-            'body': 'notes\n', 'assets': [{'name': 'FluxMarkdown.dmg'}, {'name': 'FluxMarkdown-1.0.1-macports-source.tar.gz'}],
-        }))
+        self.seed_mock_release(
+            release_id=777,
+            draft=True,
+            assets=['FluxMarkdown.dmg', 'FluxMarkdown-1.0.1-macports-source.tar.gz'],
+        )
         result = self.run_publish({'MISSING_REMOTE_TAG': '1'})
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Remote tag refs/tags/v1.0.1 does not exist', result.stderr)
+
+    def test_partial_draft_uploads_missing_asset_and_resumes_cleanly_from_independent_remote_store(self):
+        # Seed a draft that only uploaded FluxMarkdown.dmg (missing MacPorts tarball!).
+        self.seed_mock_release(release_id=777, draft=True, assets=['FluxMarkdown.dmg'])
+        result = self.run_publish()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        gh_log = (self.root / 'gh.log').read_text()
+        self.assertIn('release upload v1.0.1', gh_log)
+        self.assertIn('FluxMarkdown-1.0.1-macports-source.tar.gz', gh_log)
+        self.assertTrue((self.root / 'mock_remote_assets/FluxMarkdown-1.0.1-macports-source.tar.gz').is_file())
+        state = json.loads((self.root / 'mock_release_state.json').read_text())
+        self.assertFalse(state['draft'], 'Draft must be promoted to published after missing asset upload verifies')
+
+    def test_post_promotion_push_failure_and_retry_sees_consistent_published_state(self):
+        # First run creates draft, uploads both assets, verifies downloads, promotes to published, then fails at git push!
+        failed = self.run_publish({'FAIL_PUSH': '1'})
+        self.assertNotEqual(failed.returncode, 0)
+        # Single authoritative state MUST already be non-draft (published), consistent across view & API.
+        state = json.loads((self.root / 'mock_release_state.json').read_text())
+        self.assertFalse(state['draft'])
+
+        # Retry with FAIL_PUSH=0 sees consistent published release across BOTH release view and API and finishes cleanly!
+        retried = self.run_publish({'FAIL_PUSH': '0'})
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertIn('homebrew updater completed', (self.root / 'build/artifacts/publication-status-v1.0.1.txt').read_text())
 
     def test_annotated_remote_tag_resolves_peeled_commit_sha(self):
         result = self.run_publish({'ANNOTATED_REMOTE_TAG': '1'})
@@ -213,7 +389,7 @@ esac
         result = self.run_publish({'REPO_404': '1'})
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Cannot access GitHub repository', result.stderr)
-        self.assertFalse((self.root / 'release_json').exists())
+        self.assertFalse((self.root / 'mock_release_state.json').exists())
 
     def test_mismatched_origin_remote_is_rejected(self):
         subprocess.run(['git', 'remote', 'set-url', 'origin', 'https://github.com/other/fork.git'], cwd=self.root, check=True)
@@ -247,12 +423,7 @@ esac
         self.assertIn('Invalid release goal', res.stderr)
 
     def test_delete_release_uses_immutable_id_and_conditional_ref_deletion(self):
-        (self.root / 'release_json').write_text(json.dumps({
-            'databaseId': 888, 'tagName': 'v1.0.1', 'isDraft': False, 'targetCommitish': 'master'
-        }))
-        (self.root / 'release_api_json').write_text(json.dumps({
-            'id': 888, 'tag_name': 'v1.0.1', 'draft': False
-        }))
+        self.seed_mock_release(release_id=888, draft=False, assets=['FluxMarkdown.dmg'])
         res = subprocess.run(
             ['bash', 'scripts/delete_release.sh', '1.0.1'],
             cwd=self.root, env=self.env, input='y\n', text=True, capture_output=True

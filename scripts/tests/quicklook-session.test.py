@@ -47,10 +47,14 @@ class EvidenceTests(unittest.TestCase):
         ],observed='blank')
         self.assertFalse(compact_then_fail['visibleOutcomeMismatch'])
         self.assertEqual(compact_then_fail['visibleOutcomeCorrelation'],'uncorrelated-mixed-attempts')
-        # Truncated capture with full rendered + blank must NOT claim visibleOutcomeMismatch
-        truncated=self.summarize([event('rendered',context='quicklook')],observed='blank',stream='output-limit')
-        self.assertFalse(truncated['visibleOutcomeMismatch'])
-        self.assertEqual(truncated['visibleOutcomeCorrelation'],'uncorrelated-incomplete-capture')
+        # Truncated, exited-early, or unavailable streams with a nonempty full-rendered prefix
+        # MUST retain partial attempt evidence while refusing to claim a confirmed visual mismatch.
+        for incomplete_stream in ('output-limit', 'exited-early', 'unavailable'):
+            incomplete = self.summarize([event('rendered', context='quicklook')], observed='blank', stream=incomplete_stream)
+            self.assertFalse(incomplete['visibleOutcomeMismatch'], f'stream={incomplete_stream} must not claim confirmed mismatch')
+            self.assertEqual(incomplete['visibleOutcomeCorrelation'], 'uncorrelated-incomplete-capture')
+            self.assertEqual(incomplete['finder']['status'], 'unconfirmed-incomplete-capture')
+            self.assertEqual(len(incomplete['finder']['attempts']), 1)
     def test_other_copy_version_build_and_unrelated_token(self):
         for e in [event('rendered',path='/tmp/secret/FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex/Contents/MacOS/MarkdownPreview'),event('rendered',build='762'),event('rendered',version='old')]:
             x=self.summarize([e]);self.assertEqual(x['finder']['status'],'identity-mismatch');self.assertNotIn('secret',json.dumps(x))

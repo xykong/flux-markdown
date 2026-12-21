@@ -20,6 +20,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 python3 - "$ROOT_DIR" "$@" <<'PY'
+from __future__ import annotations
+
 import os
 import re
 import subprocess
@@ -62,12 +64,35 @@ def strip_fenced_code_blocks(text: str) -> str:
     return ''.join(out)
 
 
-def parse_destination(text: str, start: int, stop_at_rparen: bool) -> tuple[str | None, int]:
-    """Parse a CommonMark link destination supporting <...>, balanced (), and backslash escapes."""
+def skip_single_line_whitespace(text: str, pos: int) -> tuple[int, bool]:
+    """Skip spaces/tabs and at most one line break (rejecting blank-line paragraph breaks)."""
     n = len(text)
-    i = start
+    i = pos
     while i < n and text[i] in ' \t':
         i += 1
+    if i < n and text[i] in '\r\n':
+        if text[i] == '\r' and i + 1 < n and text[i + 1] == '\n':
+            i += 2
+        else:
+            i += 1
+        while i < n and text[i] in ' \t':
+            i += 1
+        if i < n and text[i] in '\r\n':
+            return i, False
+    return i, True
+
+
+def parse_destination(text: str, start: int, stop_at_rparen: bool) -> tuple[str | None, int]:
+    """Parse a CommonMark link destination supporting <...>, balanced (), line break + indent, and escapes."""
+    n = len(text)
+    i = start
+    if stop_at_rparen:
+        i, ok = skip_single_line_whitespace(text, i)
+        if not ok:
+            return None, i
+    else:
+        while i < n and text[i] in ' \t':
+            i += 1
     if i >= n:
         return None, i
 
@@ -204,26 +229,39 @@ def extract_markdown_links(text: str) -> list[str]:
                 j += 1
             if bracket_depth == 0 and j < n and cleaned[j] == '(' and not is_image:
                 dest, after = parse_destination(cleaned, j + 1, stop_at_rparen=True)
-                # Confirm a closing ')' exists on the inline link (possibly after optional title)
-                k = after
-                while k < n and cleaned[k] in ' \t\r\n':
-                    k += 1
-                if dest is not None:
-                    # Skip optional title if quoted
+                # Confirm a closing ')' exists on the inline link (possibly after optional title), without crossing a blank line.
+                k, ws_ok = skip_single_line_whitespace(cleaned, after)
+                if dest is not None and ws_ok:
+                    # Skip optional title if quoted (CommonMark forbids blank lines inside link titles)
+                    title_ok = True
                     if k < n and cleaned[k] in ('"', "'", '('):
                         quote = ')' if cleaned[k] == '(' else cleaned[k]
                         k += 1
+                        closed_title = False
                         while k < n:
                             if cleaned[k] == '\\' and k + 1 < n:
                                 k += 2
                                 continue
+                            if cleaned[k] in '\r\n':
+                                next_k = k + 2 if (cleaned[k] == '\r' and k + 1 < n and cleaned[k + 1] == '\n') else k + 1
+                                probe = next_k
+                                while probe < n and cleaned[probe] in ' \t':
+                                    probe += 1
+                                if probe < n and cleaned[probe] in '\r\n':
+                                    title_ok = False
+                                    break
+                                k = next_k
+                                continue
                             if cleaned[k] == quote:
                                 k += 1
+                                closed_title = True
                                 break
                             k += 1
-                        while k < n and cleaned[k] in ' \t\r\n':
-                            k += 1
-                    if k < n and cleaned[k] == ')':
+                        if not closed_title:
+                            title_ok = False
+                        else:
+                            k, title_ok = skip_single_line_whitespace(cleaned, k)
+                    if title_ok and k < n and cleaned[k] == ')':
                         destinations.append(dest)
                         i = k + 1
                         continue

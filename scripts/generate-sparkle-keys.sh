@@ -54,6 +54,47 @@ if [ -e "$PUBLIC_KEY_FILE" ] || [ -e "$PRIVATE_KEY_FILE" ]; then
     echo ""
 fi
 
+openssl_supports_ed25519() {
+    local bin="$1"
+    [ -n "$bin" ] && [ -x "$bin" ] || return 1
+    local ver
+    ver=$("$bin" version 2>/dev/null || true)
+    if [ -z "$ver" ] || printf '%s\n' "$ver" | grep -qi "LibreSSL"; then
+        return 1
+    fi
+    local probe_key
+    probe_key=$(mktemp "${TMPDIR:-/tmp}/flux-ed25519-cap.XXXXXX")
+    rm -f "$probe_key"
+    if "$bin" genpkey -algorithm ed25519 -out "$probe_key" >/dev/null 2>&1 && [ -s "$probe_key" ]; then
+        rm -f "$probe_key"
+        return 0
+    fi
+    rm -f "$probe_key"
+    return 1
+}
+
+OPENSSL_BIN=""
+if [ -n "${FLUX_OPENSSL_BIN:-}" ]; then
+    if openssl_supports_ed25519 "$FLUX_OPENSSL_BIN"; then
+        OPENSSL_BIN="$FLUX_OPENSSL_BIN"
+    else
+        echo "❌ FLUX_OPENSSL_BIN ($FLUX_OPENSSL_BIN) does not exist or does not support Ed25519 key generation (requires OpenSSL 3)." >&2
+        exit 1
+    fi
+else
+    for candidate in /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl "$(command -v openssl 2>/dev/null || true)" /usr/bin/openssl; do
+        if openssl_supports_ed25519 "$candidate"; then
+            OPENSSL_BIN="$candidate"
+            break
+        fi
+    done
+fi
+if [ -z "$OPENSSL_BIN" ]; then
+    echo "❌ No OpenSSL 3 binary supporting Ed25519 key generation was found (macOS LibreSSL does not support Ed25519 genpkey)." >&2
+    echo "   Install OpenSSL 3 (e.g. 'brew install openssl@3') or set FLUX_OPENSSL_BIN=/path/to/openssl." >&2
+    exit 1
+fi
+
 mkdir -p "$KEYS_DIR"
 chmod 700 "$KEYS_DIR"
 
@@ -66,17 +107,6 @@ STAGE_PUB="$STAGING_DIR/sparkle_public_key.txt"
 
 echo "📝 Generating new EdDSA key pair in isolated staging directory..."
 echo ""
-
-OPENSSL_BIN="${FLUX_OPENSSL_BIN:-}"
-if [ -z "$OPENSSL_BIN" ]; then
-    for candidate in /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl "$(command -v openssl 2>/dev/null || true)" /usr/bin/openssl; do
-        if [ -n "$candidate" ] && [ -x "$candidate" ]; then
-            OPENSSL_BIN="$candidate"
-            break
-        fi
-    done
-fi
-[ -n "$OPENSSL_BIN" ] && [ -x "$OPENSSL_BIN" ] || { echo "❌ OpenSSL binary not found." >&2; exit 1; }
 
 "$OPENSSL_BIN" genpkey -algorithm ed25519 -out "$STAGE_PRIV"
 chmod 600 "$STAGE_PRIV"
@@ -101,14 +131,12 @@ PY
 chmod 644 "$STAGE_PUB"
 
 # Round-trip sign + verify self-check using the staged key pair before activating.
-if "$OPENSSL_BIN" version | grep -vq "LibreSSL"; then
-    PROBE_MSG="$STAGING_DIR/probe.bin"
-    PROBE_SIG="$STAGING_DIR/probe.sig"
-    printf 'flux-sparkle-key-self-check' > "$PROBE_MSG"
-    "$OPENSSL_BIN" pkeyutl -sign -inkey "$STAGE_PRIV" -rawin -in "$PROBE_MSG" -out "$PROBE_SIG"
-    SIG_B64=$(python3 -c 'import base64, pathlib, sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii"))' "$PROBE_SIG")
-    python3 "$SCRIPT_DIR/verify-ed25519.py" "$PROBE_MSG" "$SIG_B64" "$PUBLIC_KEY"
-fi
+PROBE_MSG="$STAGING_DIR/probe.bin"
+PROBE_SIG="$STAGING_DIR/probe.sig"
+printf 'flux-sparkle-key-self-check' > "$PROBE_MSG"
+"$OPENSSL_BIN" pkeyutl -sign -inkey "$STAGE_PRIV" -rawin -in "$PROBE_MSG" -out "$PROBE_SIG"
+SIG_B64=$(python3 -c 'import base64, pathlib, sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii"))' "$PROBE_SIG")
+python3 "$SCRIPT_DIR/verify-ed25519.py" "$PROBE_MSG" "$SIG_B64" "$PUBLIC_KEY"
 
 # Back up previous pair on rotation before atomic activation.
 BACKUP_DIR=""

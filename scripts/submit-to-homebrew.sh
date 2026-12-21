@@ -69,27 +69,96 @@ trap cleanup EXIT
 FROZEN_CASK="$WORK_DIR/frozen-flux-markdown.rb"
 cp "$OFFICIAL_CASK_FILE" "$FROZEN_CASK"
 
-PARSED_METADATA=$(python3 - "$FROZEN_CASK" "$VERSION" <<'PY'
+PARSED_META_FILE="$WORK_DIR/parsed-metadata.env"
+python3 - "$FROZEN_CASK" "$VERSION" > "$PARSED_META_FILE" <<'PY'
+from __future__ import annotations
+
 import pathlib, re, shlex, sys
 
 cask_path = pathlib.Path(sys.argv[1])
 expected_version = sys.argv[2]
 content = cask_path.read_text(encoding="utf-8")
 
-versions = re.findall(r'^[ \t]*version[ \t]+"([^"]+)"[ \t]*$', content, re.MULTILINE)
-hashes = re.findall(r'^[ \t]*sha256[ \t]+"([^"]+)"[ \t]*$', content, re.MULTILINE)
-urls = re.findall(r'^[ \t]*url[ \t]+"([^"]+)"', content, re.MULTILINE)
+top_versions: list[str] = []
+top_hashes: list[str] = []
+top_urls: list[str] = []
+livecheck_urls: list[str] = []
 
-if len(versions) != 1 or len(hashes) != 1 or len(urls) != 1:
+depth = 0
+in_livecheck = False
+livecheck_depth = 0
+heredoc_end: str | None = None
+
+for raw_line in content.splitlines():
+    if heredoc_end is not None:
+        if raw_line.strip() == heredoc_end:
+            heredoc_end = None
+        continue
+
+    stripped = raw_line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+
+    hd_match = re.search(r'<<[-~]?[\'"]?([A-Za-z_][A-Za-z0-9_]*)[\'"]?', stripped)
+    if hd_match:
+        heredoc_end = hd_match.group(1)
+
+    if re.match(r'^end\b', stripped):
+        if in_livecheck and depth == livecheck_depth:
+            in_livecheck = False
+            livecheck_depth = 0
+        if depth > 0:
+            depth -= 1
+        continue
+
+    if depth == 0 and re.match(r'^cask[ \t]+"[^"]+"[ \t]+do\b', stripped):
+        depth = 1
+        continue
+
+    if depth == 1 and re.match(r'^livecheck[ \t]+do\b', stripped):
+        depth = 2
+        in_livecheck = True
+        livecheck_depth = 2
+        continue
+
+    if depth >= 1 and re.search(r'\bdo\b(?:\s*\|[^|]*\|)?\s*$', stripped):
+        depth += 1
+        continue
+
+    if depth == 1:
+        vm = re.match(r'^version[ \t]+"([^"]+)"[ \t]*$', stripped)
+        if vm:
+            top_versions.append(vm.group(1))
+            continue
+        sm = re.match(r'^sha256[ \t]+"([^"]+)"[ \t]*$', stripped)
+        if sm:
+            top_hashes.append(sm.group(1))
+            continue
+        um = re.match(r'^url[ \t]+"([^"]+)"', stripped)
+        if um:
+            top_urls.append(um.group(1))
+            continue
+    elif in_livecheck and depth == livecheck_depth:
+        um = re.match(r'^url[ \t]+"([^"]+)"', stripped)
+        if um:
+            livecheck_urls.append(um.group(1))
+            continue
+        sym = re.match(r'^url[ \t]+(:[a-z_][a-z0-9_]*)\b', stripped)
+        if sym:
+            livecheck_urls.append(sym.group(1))
+            continue
+
+if len(top_versions) != 1 or len(top_hashes) != 1 or len(top_urls) != 1:
     sys.exit(
-        f"❌ Expected exactly one version, sha256, and url in frozen cask "
-        f"(found versions={versions!r}, sha256={hashes!r}, urls={urls!r})"
+        f"❌ Expected exactly one top-level version, sha256, and url in frozen cask "
+        f"(found versions={top_versions!r}, sha256={top_hashes!r}, urls={top_urls!r})"
     )
 
-cask_version = versions[0]
-cask_sha = hashes[0]
-cask_url_template = urls[0]
+cask_version = top_versions[0]
+cask_sha = top_hashes[0]
+cask_url_template = top_urls[0]
 expected_url_template = 'https://github.com/xykong/flux-markdown/releases/download/v#{version}/FluxMarkdown.dmg'
+expected_appcast_url = 'https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml'
 
 if cask_version != expected_version:
     sys.exit(f"❌ Official cask draft version ({cask_version}) does not match .version ({expected_version}).")
@@ -97,14 +166,16 @@ if not re.fullmatch(r'[0-9a-f]{64}', cask_sha):
     sys.exit(f"❌ Invalid sha256 in official cask draft: {cask_sha!r}")
 if cask_url_template != expected_url_template:
     sys.exit(f"❌ Unexpected download URL template in official cask draft: {cask_url_template!r}")
+if livecheck_urls not in ([":stable"], [expected_appcast_url]):
+    sys.exit(f"❌ Unexpected livecheck URL(s) in official cask draft: {livecheck_urls!r}")
 
 resolved_url = cask_url_template.replace('#{version}', cask_version)
 print(f"CASK_VERSION={shlex.quote(cask_version)}")
 print(f"CASK_SHA256={shlex.quote(cask_sha)}")
 print(f"CASK_URL={shlex.quote(resolved_url)}")
 PY
-)
-eval "$PARSED_METADATA"
+# shellcheck source=/dev/null
+. "$PARSED_META_FILE"
 
 echo "🔍 Checking official cask style..."
 mkdir -p "$WORK_DIR/style-check/Casks/f"

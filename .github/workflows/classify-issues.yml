@@ -104,12 +104,19 @@ jobs:
             }
 
             // Re-read the CURRENT live issue right before applying labels so an intervening
-            // maintainer edit or rapid re-run cannot produce conflicting type labels.
+            // edit or manual label change cannot be clobbered by a stale classification.
             const { data: liveIssue } = await github.rest.issues.get({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: issueNumber
             });
+            const normalizeText = value => String(value ?? '').replace(/\r\n/g, '\n').trim();
+            const liveTitle = liveIssue.title !== undefined ? normalizeText(liveIssue.title) : normalizeText(title);
+            const liveBody = liveIssue.body !== undefined ? normalizeText(liveIssue.body) : normalizeText(body);
+            if (liveTitle !== normalizeText(title) || liveBody !== normalizeText(body)) {
+              console.log('Issue title/body changed after this event snapshot; skipping superseded classification.');
+              return;
+            }
             const currentLabels = (liveIssue.labels || []).map(l => (typeof l === 'string' ? l : l.name));
             const hasExistingType = currentLabels.some(l => ALLOWED_TYPES.has(l));
 
