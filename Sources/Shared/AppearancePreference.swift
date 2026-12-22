@@ -364,6 +364,10 @@ public class AppearancePreference: ObservableObject {
         }
     }
 
+    static func validatedFinderPaneFontSize(_ raw: Any?) -> Double {
+        validatedFontSize(raw, range: finderPaneFontSizeRange, defaultValue: 13)
+    }
+
     public var finderPaneFontSize: Double {
         get {
             Self.validatedFontSize(sharedStore.object(forKey: finderPaneFontSizeKey), range: Self.finderPaneFontSizeRange, defaultValue: 13)
@@ -474,11 +478,10 @@ public class AppearancePreference: ObservableObject {
         sharedStore.hasPendingDirtyWrites || pendingSyncWorkItem != nil
     }
 
-    /// True when writable diagnostic history has pending writes (excluding intentionally preserved
-    /// unreadable/future-schema history files that ordinary flushes cannot overwrite, Q11-07).
+    /// True when writable diagnostic history has pending writes OR an explicit user-initiated Clear
+    /// is in flight (even while replacing an unreadable/future-schema file, Q11-07, Q13-19).
     public var hasPendingDiagnosticHistoryWrites: Bool {
-        guard let history else { return false }
-        return history.hasPendingWrites && !history.isUnreadableExistingFile
+        history?.hasPendingQuitBlockingWrites ?? false
     }
 
     /// Returns true when local preference edits or writable settings history writes are queued and not yet confirmed on disk (H9-16, Q10-11, Q11-07).
@@ -589,13 +592,23 @@ public class AppearancePreference: ObservableObject {
         }
     }
     
-    /// A snapshot includes only settings, never document state or paths.
-    var diagnosticSettings: [String: Any] {
+    /// Single validated snapshot of shared preferences (including pending local dirty edits) so
+    /// callers reading multiple settings perform at most one disk validation (Q13-18).
+    func sharedSnapshot() -> [String: Any] {
+        sharedStore.snapshot()
+    }
+
+    static func diagnosticSettings(from snapshot: [String: Any]) -> [String: Any] {
         var values = DiagnosticSettings.defaults
         for key in values.keys {
-            values[key] = DiagnosticSettings.effectiveValue(sharedStore.object(forKey: key), key: key)
+            values[key] = DiagnosticSettings.effectiveValue(snapshot[key], key: key)
         }
         return values
+    }
+
+    /// A snapshot includes only settings, never document state or paths.
+    var diagnosticSettings: [String: Any] {
+        Self.diagnosticSettings(from: sharedStore.snapshot())
     }
 
     private var lastObservedSettings: [String: String] = [:]
@@ -621,8 +634,10 @@ public class AppearancePreference: ObservableObject {
         return validated == "zh-Hans" ? "zh" : validated
     }
 
-    func observePreferenceChanges() {
-        let currentSettings = diagnosticSettings
+    @discardableResult
+    func observePreferenceChanges() -> [String: Any] {
+        let snap = sharedStore.snapshot()
+        let currentSettings = Self.diagnosticSettings(from: snap)
         let normalized = currentSettings.mapValues { String(describing: $0) }
         let changed = !lastObservedSettings.isEmpty && normalized != lastObservedSettings
         lastObservedSettings = normalized
@@ -630,32 +645,34 @@ public class AppearancePreference: ObservableObject {
 
         // Apply validated externally changed uiLanguage to LocalizationManager before notifying views,
         // without feeding it back into sharedStore.
-        let currentLanguage = Self.validatedUILanguage(sharedStore.string(forKey: uiLanguageKey))
+        let currentLanguage = Self.validatedUILanguage(snap[uiLanguageKey] as? String)
         if let previousLanguage = lastObservedLanguage, previousLanguage != currentLanguage {
             applyObservedLanguage(currentLanguage)
         }
         lastObservedLanguage = currentLanguage
 
         // Keep the @Published theme and SwiftUI observers in sync with any external write.
-        let mode = AppearanceMode(rawValue: sharedStore.string(forKey: key) ?? "system") ?? .system
+        let mode = AppearanceMode(rawValue: snap[key] as? String ?? "system") ?? .system
         if mode != _currentMode {
             _currentMode = mode
         } else if changed {
             objectWillChange.send()
         }
+        return snap
     }
 
     private func syncObservedBaselinesAfterLocalWrite(language: String? = nil) {
+        let snap = sharedStore.snapshot()
         if let language {
             lastObservedLanguage = Self.validatedUILanguage(language)
         }
-        lastObservedSettings = diagnosticSettings.mapValues { String(describing: $0) }
+        lastObservedSettings = Self.diagnosticSettings(from: snap).mapValues { String(describing: $0) }
     }
 
     private func recordSetting(key: String, newValue: Any, source: SettingChangeSource) {
         guard let history else { return }
-        observePreferenceChanges()
-        let raw = sharedStore.object(forKey: key)
+        let snap = observePreferenceChanges()
+        let raw = snap[key]
         history.record(key: key, oldValue: DiagnosticSettings.effectiveValue(raw, key: key),
                        newValue: DiagnosticSettings.effectiveValue(newValue, key: key),
                        source: source, oldWasDefault: DiagnosticSettings.usesDefault(raw, key: key))

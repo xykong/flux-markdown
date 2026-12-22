@@ -66,7 +66,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var activePrepareCancel: AttachmentPrepareCancellationToken?
     private var isPreparingAttachment: Bool { activePrepareToken != nil }
     private var activeDocumentReplaceToken: UUID?
+    private var activeDocumentReplaceTimeoutWorkItem: DispatchWorkItem?
     private var isReplacingDocument: Bool { activeDocumentReplaceToken != nil }
+    /// Test-injectable logical deadline for document replacement reads (Q13-11).
+    var documentReplaceTimeoutForTesting: TimeInterval?
+    private let defaultDocumentReplaceTimeout: TimeInterval = 15.0
+    private var saveReportAttemptID: UInt64 = 0
     private var activeVerifyToken: UUID?
     private var verifyingReviewedResources: Bool { activeVerifyToken != nil }
     private var uploadTask: Task<Void, Never>?
@@ -130,6 +135,16 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     /// resource bytes cannot bypass renewed confirmation when the ZIP is rebuilt (H01).
     private var reviewedResourceDigests: [String: String]?
     private static let attachmentIOQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackAttachmentIO", qos: .userInitiated)
+    /// Dedicated bounded concurrent queue for reading user-selected replacement documents so a
+    /// stalled volume cannot block attachment metadata inspection in this or other report windows (Q13-11).
+    private static let documentReplaceQueue = DispatchQueue(
+        label: "com.xykong.Markdown.FeedbackDocumentReplace",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private static let documentReplaceCapLock = NSLock()
+    private static var activeDocumentReplacePhysicalReads = 0
+    private static let maxConcurrentDocumentReplaceReads = 4
     /// Dedicated serial queue for cancelling and coalescing attachment ZIP preparations (Q7-21).
     private static let attachmentPrepareQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackAttachmentPrepare", qos: .utility)
     private var displayedMaterialRevision: UInt64
@@ -646,7 +661,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             return
         }
         displayedMaterialRevision = draft.materialRevision
-        updateStatus(failed: failed)
+        // Populate displayed notes and diagnostic toggles BEFORE `updateStatus` so prefill
+        // truncation detection inspects the new draft text rather than stale editor text (Q13-22).
         notes.string = draft.notes
         details.string = draft.diagnosticsText
         restoreArchivedNotesButton.isHidden = draft.archivedUnrelatedJobNotes.isEmpty
@@ -655,10 +671,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         syncDiagnosticsIndicator()
         shareFile.state = draft.shareAttachment ? .on : .off
         shareFile.isEnabled = draft.includeDocument
+        updateStatus(failed: failed)
         scheduleMetadataRefresh(forceRebindDeleteTarget: true)
         submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
         if invalidateConsent {
             // Retire any in-flight file-picker read and restore controls when a newer material revision arrives (Q9-03).
+            activeDocumentReplaceTimeoutWorkItem?.cancel()
+            activeDocumentReplaceTimeoutWorkItem = nil
             activeDocumentReplaceToken = nil
             pendingConsent = nil
             reviewedPackage = nil
@@ -705,7 +724,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         }
     }
 
-    /// Restores or copies unsent notes archived when switching to a replacement attachment job (H10-43).
+    /// Restores or copies unsent notes archived when switching to a replacement attachment job (H10-43, Q13-04, Q13-22).
     @objc private func restoreArchivedNotes() {
         let sortedKeys = draft.archivedUnrelatedJobNotes.keys.sorted()
         guard !sortedKeys.isEmpty else {
@@ -722,16 +741,45 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         guard let archivedText = draft.archivedUnrelatedJobNotes.removeValue(forKey: bucket) else { return }
         lastRestoredArchivedBucket = bucket
         let currentNotes = notes.string
+        // Keep the identity of the currently displayed notes separate from `preparedAttachmentJobKey`
+        // so cycling across 3+ archived drafts rotates each displaced text into its own vacated slot
+        // without ever overwriting an unsent draft (Q13-04).
+        let baseSaveBucket = draft.displayedNotesBucketKey ?? draft.preparedAttachmentJobKey ?? "current"
         if !currentNotes.isEmpty && currentNotes != archivedText {
-            let currentBucket = draft.preparedAttachmentJobKey ?? "current"
-            draft.archivedUnrelatedJobNotes[currentBucket] = currentNotes
+            var saveBucket = baseSaveBucket
+            if saveBucket == bucket || (draft.archivedUnrelatedJobNotes[saveBucket] != nil && draft.archivedUnrelatedJobNotes[saveBucket] != currentNotes) {
+                var suffix = 2
+                while draft.archivedUnrelatedJobNotes["\(baseSaveBucket)#\(suffix)"] != nil || "\(baseSaveBucket)#\(suffix)" == bucket {
+                    suffix += 1
+                }
+                saveBucket = "\(baseSaveBucket)#\(suffix)"
+            }
+            draft.archivedUnrelatedJobNotes[saveBucket] = currentNotes
         }
+        draft.displayedNotesBucketKey = bucket
         notes.string = archivedText
         draft.notes = archivedText
         draft.textEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
         pendingConsent = nil
         restoreArchivedNotesButton.isHidden = draft.archivedUnrelatedJobNotes.isEmpty
-        status.stringValue = ErrorFeedback.text("Restored previous draft notes.")
+
+        // Recompute prefill truncation and Copy/Save action visibility for the restored notes while
+        // preserving confirmation that previous notes were restored (Q13-22).
+        let wasHidden = failureActions.isHidden
+        let truncated = isPrefilledFeedbackURLTruncated()
+        failureActions.isHidden = !(browserLaunchFailed || truncated)
+        let restoredConfirmation = ErrorFeedback.text("Restored previous draft notes.")
+        if browserLaunchFailed {
+            status.stringValue = restoredConfirmation + " " + ErrorFeedback.text("The feedback page could not be opened. Copy or save this report and try again later.")
+        } else if truncated {
+            status.stringValue = restoredConfirmation + " " + ErrorFeedback.text("GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text.")
+        } else {
+            status.stringValue = restoredConfirmation
+        }
+        syncStatusBannerAppearance(for: status.stringValue)
+        if wasHidden != failureActions.isHidden {
+            fitWindowHeightToContent(animated: false)
+        }
     }
 
     private func currentMetadataInspector() -> (UUID) -> FeedbackAttachmentMetadataInspection {
@@ -1044,7 +1092,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             banner.applyTone(.success)
         } else if text == infoDefault && !browserLaunchFailed {
             banner.applyTone(.info)
-        } else if text == truncatedMsg || text == legacyMsg || text == changedMsg || text == pendingDelMsg || text == draft.handoffMaterialUnavailableNotice {
+        } else if text.contains(truncatedMsg) || text == legacyMsg || text == changedMsg || text == pendingDelMsg || text == draft.handoffMaterialUnavailableNotice {
             banner.applyTone(.warning)
         } else if browserLaunchFailed || !failureActions.isHidden {
             banner.applyTone(.error)
@@ -2057,10 +2105,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         applyChosenDocumentAsync(url)
     }
 
-    /// Reads user-chosen replacement document off the main thread so slow volumes cannot freeze UI (H5-12, S2-01, H6-04, H6-15).
+    /// Reads user-chosen replacement document off the main thread on a dedicated bounded pool
+    /// separate from metadata inspection, with a logical deadline so a stalled volume restores
+    /// controls cleanly and never blocks unrelated report windows (H5-12, S2-01, H6-04, H6-15, Q13-11).
     private func applyChosenDocumentAsync(_ url: URL) {
         guard uploadTask == nil else { return }
         let token = UUID()
+        activeDocumentReplaceTimeoutWorkItem?.cancel()
+        activeDocumentReplaceTimeoutWorkItem = nil
         activeDocumentReplaceToken = token
         activePrepareToken = nil
         pendingConsent = nil
@@ -2087,14 +2139,43 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         revealFile.isEnabled = false
         submit.isEnabled = false
         attachmentInfo.stringValue = ErrorFeedback.text("Preparing current document…")
+
+        let timeoutSeconds = documentReplaceTimeoutForTesting ?? defaultDocumentReplaceTimeout
+        let timeoutWorkItem = DispatchWorkItem { [weak self] in
+            guard let self,
+                  !self.isClosed,
+                  self.uploadTask == nil,
+                  self.activeDocumentReplaceToken == token,
+                  self.draft.materialRevision == expectedMaterialRevision else { return }
+            self.activeDocumentReplaceTimeoutWorkItem = nil
+            self.activeDocumentReplaceToken = nil
+            self.includeFile.isEnabled = true
+            self.commitChosenDocumentResult(
+                .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))),
+                url: url
+            )
+        }
+        activeDocumentReplaceTimeoutWorkItem = timeoutWorkItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeoutSeconds), execute: timeoutWorkItem)
+
+        Self.documentReplaceCapLock.lock()
+        let acquiredPhysicalSlot: Bool
+        if Self.activeDocumentReplacePhysicalReads < Self.maxConcurrentDocumentReplaceReads {
+            Self.activeDocumentReplacePhysicalReads += 1
+            acquiredPhysicalSlot = true
+        } else {
+            acquiredPhysicalSlot = false
+        }
+        Self.documentReplaceCapLock.unlock()
+
         let reader = documentReaderForTesting ?? { try FeedbackReproduction.document($0) }
-        Self.attachmentIOQueue.async { [weak self] in
-            let result = Result { try reader(url) }
+        let deliver: (Result<FeedbackReproduction.Snapshot, Error>) -> Void = { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
-                // Always clear our own replacement token even if Delete, refresh, or close ran while reading (Q7-20, Q9-03).
                 let ownedToken = (self.activeDocumentReplaceToken == token)
                 if ownedToken {
+                    self.activeDocumentReplaceTimeoutWorkItem?.cancel()
+                    self.activeDocumentReplaceTimeoutWorkItem = nil
                     self.activeDocumentReplaceToken = nil
                 }
                 guard !self.isClosed,
@@ -2104,6 +2185,17 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.includeFile.isEnabled = true
                 self.commitChosenDocumentResult(result, url: url)
             }
+        }
+        guard acquiredPhysicalSlot else {
+            deliver(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))))
+            return
+        }
+        Self.documentReplaceQueue.async {
+            let result = Result { try reader(url) }
+            Self.documentReplaceCapLock.lock()
+            Self.activeDocumentReplacePhysicalReads = max(0, Self.activeDocumentReplacePhysicalReads - 1)
+            Self.documentReplaceCapLock.unlock()
+            deliver(result)
         }
     }
 
@@ -2242,6 +2334,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             destination = panel.runModal() == .OK ? panel.url : nil
         }
         guard let url = destination else { return }
+        saveReportAttemptID &+= 1
+        let attemptID = saveReportAttemptID
         let writer = saveReportFileWriterForTesting ?? { text, dest in
             try PrivateFileWriter.writeAtomic(Data(text.utf8), to: dest)
         }
@@ -2254,13 +2348,17 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             let result = Result { try writer(reportText, url) }
             done()
             DispatchQueue.main.async {
-                guard let self, !self.isClosed, self.draft.incident.id == expectedDraftID else { return }
+                guard let self,
+                      !self.isClosed,
+                      self.draft.incident.id == expectedDraftID,
+                      self.saveReportAttemptID == attemptID else { return }
                 switch result {
                 case .success:
                     self.status.stringValue = ErrorFeedback.text("Report saved.")
                 case .failure:
                     self.status.stringValue = ErrorFeedback.text("Could not save the report. You can copy it instead.")
                 }
+                self.syncStatusBannerAppearance(for: self.status.stringValue)
             }
         }
     }
@@ -2274,6 +2372,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         activePrepareCancel?.cancel()
         activePrepareCancel = nil
         activePrepareToken = nil
+        activeDocumentReplaceTimeoutWorkItem?.cancel()
+        activeDocumentReplaceTimeoutWorkItem = nil
         activeDocumentReplaceToken = nil
         activeVerifyToken = nil
         uploadTask?.cancel()

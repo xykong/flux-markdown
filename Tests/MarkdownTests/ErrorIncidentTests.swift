@@ -217,7 +217,7 @@ extension ErrorIncidentTests {
     func testNativeNoticeKeepsOptionalFeedbackActionsInAMenu() throws {
         let notice = IncidentNotice(incident: ErrorIncident(kind: .previewLimit, source: .quicklook),
                                     recoveryTitle: "Open in FluxMarkdown", recovery: {})
-        let content = try XCTUnwrap(notice.subviews.first as? NSStackView)
+        let content = notice.contentStackForTesting
         XCTAssertEqual(content.arrangedSubviews.count, 2)
         let row = try XCTUnwrap(content.arrangedSubviews.last as? NSStackView)
         let report = try XCTUnwrap(row.arrangedSubviews.compactMap { $0 as? NSButton }
@@ -248,7 +248,7 @@ extension ErrorIncidentTests {
         notice.layoutSubtreeIfNeeded()
         XCTAssertLessThanOrEqual(notice.frame.maxX, parent.bounds.maxX)
         XCTAssertGreaterThan(notice.frame.height, 50)
-        let stack = notice.subviews.first as! NSStackView
+        let stack = notice.contentStackForTesting
         let buttons = stack.arrangedSubviews.compactMap { $0 as? NSStackView }.first!
         XCTAssertEqual(buttons.orientation, .vertical)
         XCTAssertTrue(buttons.arrangedSubviews.compactMap { ($0 as? NSButton)?.title }.contains("Report This Problem"))
@@ -261,7 +261,7 @@ extension ErrorIncidentTests {
             var recovered = false
             let incident = ErrorIncident(kind: kind, source: .app)
             let notice = IncidentNotice(incident: incident, recoveryTitle: "Try Again", recovery: { recovered = true })
-            let stack = notice.subviews.first as! NSStackView
+            let stack = notice.contentStackForTesting
             let message = stack.arrangedSubviews.first as! NSTextField
             XCTAssertTrue(message.stringValue.contains(kind.guidance))
             let buttons = stack.arrangedSubviews.compactMap { $0 as? NSStackView }.first!

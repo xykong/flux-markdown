@@ -7,7 +7,13 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     private var authorizedResourcesByPath: [String: AuthorizedLocalResource] = [:]
     private var prefixAliases: [(rawPrefix: String, canonicalPrefix: String)] = []
     private var activeLimits: MarkdownImageDataCollector.Limits = .default
-    private let resourceQueue = DispatchQueue(label: "com.xykong.Markdown.images", qos: .userInitiated)
+    /// Per-generation serial queue rotated on every generation change so a cancelled stalled read
+    /// on an unresponsive volume cannot head-of-line block a replacement generation's local images (Q13-10).
+    private var currentGenerationQueue = DispatchQueue(label: "com.xykong.Markdown.images.gen.0", qos: .userInitiated)
+    private var activePhysicalReadCount = 0
+    private let maxConcurrentPhysicalReads = 4
+    var readTimeoutForTesting: TimeInterval?
+    private let defaultReadTimeoutSeconds: TimeInterval = 15.0
     private struct InFlightWaiter {
         let task: WKURLSchemeTask
         let key: ObjectIdentifier
@@ -28,6 +34,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         let id: UUID
         var waiters: [InFlightWaiter]
         let payloadHolder: DeliveryPayloadHolder
+        var timeoutWorkItem: DispatchWorkItem?
     }
 
     private var activeTasks: [ObjectIdentifier: (token: UUID, generation: Int, canonicalPath: String, groupID: UUID)] = [:]
@@ -50,6 +57,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     private func retireInFlightGroupsLocked() -> [(key: ObjectIdentifier, token: UUID, task: WKURLSchemeTask)] {
         var retired: [(key: ObjectIdentifier, token: UUID, task: WKURLSchemeTask)] = []
         for (_, group) in inFlightTasksByPath {
+            group.timeoutWorkItem?.cancel()
             group.payloadHolder.clear()
             for waiter in group.waiters {
                 if let active = activeTasks[waiter.key], active.token == waiter.token {
@@ -105,9 +113,19 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     /// Test hook for deterministic async cancellation and I/O boundary testing.
     var readResourceOverride: ((AuthorizedLocalResource, Int, @escaping () -> Bool) throws -> Data)?
 
-    /// Test hook: drains the background resource queue barrier deterministically.
+    /// Test hook: drains the current generation's background resource queue deterministically.
     func waitForResourceQueueForTesting() {
-        resourceQueue.sync {}
+        stateLock.lock()
+        let queue = currentGenerationQueue
+        stateLock.unlock()
+        queue.sync {}
+    }
+
+    private func rotateGenerationQueueLocked() {
+        currentGenerationQueue = DispatchQueue(
+            label: "com.xykong.Markdown.images.gen.\(resourceGeneration)",
+            qos: .userInitiated
+        )
     }
 
     var baseDirectory: URL? {
@@ -141,6 +159,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     func invalidateResources() {
         stateLock.lock()
         resourceGeneration += 1
+        rotateGenerationQueueLocked()
         committedBytesByPath.removeAll()
         reservedBytesByPath.removeAll()
         let retired = retireInFlightGroupsLocked()
@@ -166,6 +185,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         }
         stateLock.lock()
         resourceGeneration += 1
+        rotateGenerationQueueLocked()
         let assigned = resourceGeneration
         committedBytesByPath.removeAll()
         reservedBytesByPath.removeAll()
@@ -298,6 +318,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             }
             stateLock.lock()
             resourceGeneration += 1
+            rotateGenerationQueueLocked()
             committedBytesByPath.removeAll()
             reservedBytesByPath.removeAll()
             let retired = retireInFlightGroupsLocked()
@@ -427,18 +448,25 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         let payloadHolder = DeliveryPayloadHolder()
         let maxReadBytes = min(perImageLimit, totalLimit - usageWithoutPath.totalBytes)
         let reserved = max(estimatedBytes, committedBytesByPath[canonicalPath] ?? 0)
+        let workerQueue = currentGenerationQueue
+        let timeoutSeconds = readTimeoutForTesting ?? defaultReadTimeoutSeconds
+        let timeoutWorkItem = DispatchWorkItem { [weak self] in
+            self?.timeoutInFlightGroup(canonicalPath: canonicalPath, generation: generation, groupID: groupID)
+        }
         reservedBytesByPath[canonicalPath] = reserved
         activeTasks[key] = (token: token, generation: generation, canonicalPath: canonicalPath, groupID: groupID)
         inFlightTasksByPath[canonicalPath] = InFlightGroup(
             id: groupID,
             waiters: [InFlightWaiter(task: urlSchemeTask, key: key, token: token, url: url)],
-            payloadHolder: payloadHolder
+            payloadHolder: payloadHolder,
+            timeoutWorkItem: timeoutWorkItem
         )
         stateLock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeoutSeconds), execute: timeoutWorkItem)
 
         let readOverride = self.readResourceOverride
 
-        resourceQueue.async { [weak self] in
+        workerQueue.async { [weak self] in
             guard let self else { return }
 
             let isCancelled: () -> Bool = { [weak self] in
@@ -461,11 +489,20 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                 return
             }
 
-            // Recompute tight remaining read ceiling accounting for all active reservations and committed entries.
+            // Recompute tight remaining read ceiling and claim a bounded physical worker slot so
+            // cancelled stalled volumes cannot exhaust libdispatch threads while healthy replacement
+            // generations proceed immediately on their own queue (Q13-10).
             self.stateLock.lock()
             let stillCurrent = self.resourceGeneration == generation && self.inFlightTasksByPath[canonicalPath]?.id == groupID
             let currentUsage = self.aggregateUsageLocked(excluding: canonicalPath)
             let currentLimits = self.activeLimits
+            let acquiredPhysicalSlot: Bool
+            if stillCurrent && self.activePhysicalReadCount < self.maxConcurrentPhysicalReads {
+                self.activePhysicalReadCount += 1
+                acquiredPhysicalSlot = true
+            } else {
+                acquiredPhysicalSlot = false
+            }
             self.stateLock.unlock()
 
             guard stillCurrent else {
@@ -475,24 +512,33 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                 return
             }
 
-            let curTotalLimit = Int(min(currentLimits.maxTotalBytes, UInt64(Int.max)))
-            let curPerImageLimit = Int(min(currentLimits.maxImageBytes, UInt64(Int.max)))
-            let effectiveMaxBytes: Int
-            if currentUsage.distinctCount >= currentLimits.maxImageCount || currentUsage.totalBytes > curTotalLimit {
-                effectiveMaxBytes = -1
-            } else {
-                effectiveMaxBytes = min(maxReadBytes, min(curPerImageLimit, curTotalLimit - currentUsage.totalBytes))
-            }
-
             let result: Result<Data, Error>
-            if effectiveMaxBytes < 0 {
-                result = .failure(CocoaError(.fileReadTooLarge))
+            if !acquiredPhysicalSlot {
+                result = .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
             } else {
-                result = Result<Data, Error> {
-                    if let readOverride {
-                        return try readOverride(resource, effectiveMaxBytes, isCancelled)
+                defer {
+                    self.stateLock.lock()
+                    self.activePhysicalReadCount = max(0, self.activePhysicalReadCount - 1)
+                    self.stateLock.unlock()
+                }
+                let curTotalLimit = Int(min(currentLimits.maxTotalBytes, UInt64(Int.max)))
+                let curPerImageLimit = Int(min(currentLimits.maxImageBytes, UInt64(Int.max)))
+                let effectiveMaxBytes: Int
+                if currentUsage.distinctCount >= currentLimits.maxImageCount || currentUsage.totalBytes > curTotalLimit {
+                    effectiveMaxBytes = -1
+                } else {
+                    effectiveMaxBytes = min(maxReadBytes, min(curPerImageLimit, curTotalLimit - currentUsage.totalBytes))
+                }
+
+                if effectiveMaxBytes < 0 {
+                    result = .failure(CocoaError(.fileReadTooLarge))
+                } else {
+                    result = Result<Data, Error> {
+                        if let readOverride {
+                            return try readOverride(resource, effectiveMaxBytes, isCancelled)
+                        }
+                        return try resource.readBounded(maxBytes: effectiveMaxBytes, shouldCancel: isCancelled)
                     }
-                    return try resource.readBounded(maxBytes: effectiveMaxBytes, shouldCancel: isCancelled)
                 }
             }
 
@@ -535,6 +581,41 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         }
     }
 
+    private func timeoutInFlightGroup(canonicalPath: String, generation: Int, groupID: UUID) {
+        stateLock.lock()
+        guard resourceGeneration == generation,
+              let group = inFlightTasksByPath[canonicalPath],
+              group.id == groupID else {
+            stateLock.unlock()
+            return
+        }
+        group.timeoutWorkItem?.cancel()
+        group.payloadHolder.clear()
+        inFlightTasksByPath.removeValue(forKey: canonicalPath)
+        reservedBytesByPath.removeValue(forKey: canonicalPath)
+        let waiters = group.waiters
+        stateLock.unlock()
+
+        let timeoutError = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+        if !waiters.isEmpty {
+            LocalResourceDiagnostics.log(timeoutError, operation: "scheme-read-timeout")
+            onReadFailure?()
+            onReadFailureWithGeneration?(generation)
+        }
+        for entry in waiters {
+            stateLock.lock()
+            let taskToFail: WKURLSchemeTask?
+            if let active = activeTasks[entry.key], active.token == entry.token, active.groupID == groupID {
+                activeTasks.removeValue(forKey: entry.key)
+                taskToFail = entry.task
+            } else {
+                taskToFail = nil
+            }
+            stateLock.unlock()
+            taskToFail?.didFailWithError(timeoutError)
+        }
+    }
+
     private func releaseInFlightIfCancelled(canonicalPath: String, generation: Int, groupID: UUID) {
         stateLock.lock()
         guard resourceGeneration == generation,
@@ -543,6 +624,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             stateLock.unlock()
             return
         }
+        group.timeoutWorkItem?.cancel()
         group.payloadHolder.clear()
         inFlightTasksByPath.removeValue(forKey: canonicalPath)
         reservedBytesByPath.removeValue(forKey: canonicalPath)
@@ -588,6 +670,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         if currentGeneration == generation,
            let group = inFlightTasksByPath[canonicalPath],
            group.id == groupID {
+            group.timeoutWorkItem?.cancel()
             inFlightTasksByPath.removeValue(forKey: canonicalPath)
             reservedBytesByPath.removeValue(forKey: canonicalPath)
             waiters = group.waiters
@@ -695,6 +778,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                 group.waiters.removeAll { $0.key == key && $0.token == stopped.token }
                 if group.waiters.isEmpty {
                     // Synchronously release any buffered Data before clearing the byte reservation (S2-10).
+                    group.timeoutWorkItem?.cancel()
                     group.payloadHolder.clear()
                     inFlightTasksByPath.removeValue(forKey: stopped.canonicalPath)
                     reservedBytesByPath.removeValue(forKey: stopped.canonicalPath)

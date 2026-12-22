@@ -88,18 +88,24 @@ enum WebRendererHost {
         let uiLanguage: String
 
         init(from preference: AppearancePreference = .shared, fontSizeOverride: Double? = nil) {
-            self.fontSize = fontSizeOverride ?? preference.baseFontSize
-            self.codeHighlightTheme = preference.codeHighlightTheme
-            self.enableMermaid = preference.enableMermaid
-            self.enableKatex = preference.enableKatex
-            self.enableEmoji = preference.enableEmoji
-            self.enableTypst = preference.enableTypst
-            self.collapseBlockquotesByDefault = preference.collapseBlockquotesByDefault
-            self.showLineNumbers = preference.showLineNumbers
-            self.showCopyButtons = preference.showCopyButtons
-            self.defaultCopyFormat = preference.defaultCopyFormat.rawValue
-            self.contentsSide = preference.contentsSide.rawValue
-            self.uiLanguage = preference.uiLanguage
+            self.init(fromSnapshot: preference.sharedSnapshot(), fontSizeOverride: fontSizeOverride)
+        }
+
+        /// Builds an immutable rendering preference snapshot from ONE already-validated preference
+        /// dictionary so rendering never re-parses a malformed plist once per key (Q13-18).
+        init(fromSnapshot dict: [String: Any], fontSizeOverride: Double? = nil) {
+            self.fontSize = fontSizeOverride ?? AppearancePreference.validatedBaseFontSize(dict["baseFontSize"])
+            self.codeHighlightTheme = AppearancePreference.validatedCodeHighlightTheme(dict["codeHighlightTheme"])
+            self.enableMermaid = AppearancePreference.validatedBool(dict["enableMermaid"], defaultValue: true)
+            self.enableKatex = AppearancePreference.validatedBool(dict["enableKatex"], defaultValue: true)
+            self.enableEmoji = AppearancePreference.validatedBool(dict["enableEmoji"], defaultValue: true)
+            self.enableTypst = AppearancePreference.validatedBool(dict["enableTypst"], defaultValue: true)
+            self.collapseBlockquotesByDefault = AppearancePreference.validatedBool(dict["collapseBlockquotesByDefault"], defaultValue: false)
+            self.showLineNumbers = AppearancePreference.validatedBool(dict["showLineNumbers"], defaultValue: false)
+            self.showCopyButtons = AppearancePreference.validatedBool(dict["showCopyButtons"], defaultValue: true)
+            self.defaultCopyFormat = DefaultCopyFormat(rawValue: (dict["defaultCopyFormat"] as? String) ?? "")?.rawValue ?? DefaultCopyFormat.richText.rawValue
+            self.contentsSide = ContentsSidebarSide(rawValue: (dict["contentsSide"] as? String) ?? "")?.rawValue ?? ContentsSidebarSide.right.rawValue
+            self.uiLanguage = AppearancePreference.validatedUILanguage(dict["uiLanguage"] as? String)
         }
 
         /// Builds an immutable rendering preference snapshot purely from a non-migrating read-only
@@ -564,16 +570,35 @@ final class PDFPrintOperationRunner: NSObject {
         )
     }
 
+    /// Dedicated concurrent cleanup queue so deleting an orphaned PDF staging file on a stalled
+    /// volume never blocks the main UI thread or healthy exports on `pdfExportIOQueue` (Q13-12 / H13-09).
+    private static let pdfStagingCleanupQueue = DispatchQueue(
+        label: "com.xykong.Markdown.PDFStagingCleanup",
+        qos: .utility,
+        attributes: .concurrent
+    )
+    /// Test hook for verifying asynchronous off-main staging removal during PDF cancellation (Q13-12).
+    static var removeStagingItemForTesting: ((URL) -> Void)?
+
     func cancelAndCleanup() {
-        // Synchronously remove staging ONLY if printing actually began staging on disk so a preflight
-        // timeout before print starts never blocks on an unavailable destination volume (H14, H9-18).
+        // Claim cancellation and release the unused destination ticket synchronously, then dispatch
+        // staging file deletion off main so a stalled destination volume can never freeze the UI or
+        // delay recovery presentation (H14, H9-18, Q13-12, H13-09).
         releaseDestinationTicketIfUnused()
         guard arbiter.tryCancelBeforeCommit() || arbiter.isCancelled else { return }
         identityLock.lock()
         let hadStaging = stagingStarted
         identityLock.unlock()
         if hadStaging {
-            try? FileManager.default.removeItem(at: stagingURL)
+            let staging = stagingURL
+            let remover = Self.removeStagingItemForTesting
+            Self.pdfStagingCleanupQueue.async {
+                if let remover {
+                    remover(staging)
+                } else {
+                    try? FileManager.default.removeItem(at: staging)
+                }
+            }
         }
     }
 

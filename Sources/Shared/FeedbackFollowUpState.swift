@@ -158,6 +158,18 @@ enum FeedbackStateError: Error {
     case invalidData
     case conflictChanged(incidentID: UUID, latestDiskState: FeedbackFollowUpState)
 }
+/// Conditional cursor-clear marker binding a completed scan's clear request to BOTH the
+/// `sinceISO` cutoff and the observed `scanGeneration` so a stale session finishing generation 1
+/// can never delete a newer generation 2 restart checkpoint written concurrently (Q13-20).
+struct FeedbackClearedCursorMarker: Equatable {
+    let sinceISO: String
+    let observedScanGeneration: Int
+
+    func matches(sinceISO: String, scanGeneration: Int) -> Bool {
+        self.sinceISO == sinceISO && scanGeneration <= observedScanGeneration
+    }
+}
+
 struct FeedbackFollowUpState: Codable {
     static let maxEncodedBytes = 8 * 1024 * 1024
     static let compactTargetBytes = 7 * 1024 * 1024
@@ -210,8 +222,8 @@ struct FeedbackFollowUpState: Codable {
         loadedPrimariesFromDisk: [UUID: Int] = [:],
         loadedConflictsFromDisk: [UUID: Int] = [:],
         clearedUnlinkedConflicts: [UUID: Int] = [:],
-        clearedCommentCursors: [UUID: String] = [:],
-        clearedDiscoveryProgress: [UUID: String] = [:],
+        clearedCommentCursors: [UUID: FeedbackClearedCursorMarker] = [:],
+        clearedDiscoveryProgress: [UUID: FeedbackClearedCursorMarker] = [:],
         compact: Bool = true
     ) {
         var merged = disk
@@ -266,7 +278,7 @@ struct FeedbackFollowUpState: Codable {
                         if let sc = sessionReport.commentCursor {
                             if let dc = merged.reports[existingIdx].commentCursor {
                                 if sc.effectiveScanGeneration > dc.effectiveScanGeneration
-                                    || clearedCommentCursors[sessionReport.incident] == dc.sinceISO {
+                                    || (clearedCommentCursors[sessionReport.incident]?.matches(sinceISO: dc.sinceISO, scanGeneration: dc.effectiveScanGeneration) == true) {
                                     merged.reports[existingIdx].commentCursor = sc
                                 } else if sc.effectiveScanGeneration == dc.effectiveScanGeneration, dc.sinceISO == sc.sinceISO {
                                     if sc.isOverLimit && !dc.isOverLimit {
@@ -278,8 +290,9 @@ struct FeedbackFollowUpState: Codable {
                             } else {
                                 merged.reports[existingIdx].commentCursor = sc
                             }
-                        } else if let clearedSince = clearedCommentCursors[sessionReport.incident],
-                                  merged.reports[existingIdx].commentCursor?.sinceISO == clearedSince {
+                        } else if let clearedMarker = clearedCommentCursors[sessionReport.incident],
+                                  let dc = merged.reports[existingIdx].commentCursor,
+                                  clearedMarker.matches(sinceISO: dc.sinceISO, scanGeneration: dc.effectiveScanGeneration) {
                             merged.reports[existingIdx].commentCursor = nil
                         }
                         merged.reports[existingIdx].acknowledged.formUnion(sessionReport.acknowledged)
@@ -332,7 +345,7 @@ struct FeedbackFollowUpState: Codable {
                     if let sp = sessionReport.discoveryProgress {
                         if let dp = merged.reports[existingIdx].discoveryProgress {
                             if sp.effectiveScanGeneration > dp.effectiveScanGeneration
-                                || clearedDiscoveryProgress[sessionReport.incident] == dp.sinceISO {
+                                || (clearedDiscoveryProgress[sessionReport.incident]?.matches(sinceISO: dp.sinceISO, scanGeneration: dp.effectiveScanGeneration) == true) {
                                 // Restarted scan with a newer generation replaces obsolete disk page/boundary (H11-22).
                                 merged.reports[existingIdx].discoveryProgress = sp
                             } else if sp.effectiveScanGeneration == dp.effectiveScanGeneration,
@@ -344,8 +357,9 @@ struct FeedbackFollowUpState: Codable {
                         } else {
                             merged.reports[existingIdx].discoveryProgress = sp
                         }
-                    } else if let clearedSince = clearedDiscoveryProgress[sessionReport.incident],
-                              merged.reports[existingIdx].discoveryProgress?.sinceISO == clearedSince {
+                    } else if let clearedMarker = clearedDiscoveryProgress[sessionReport.incident],
+                              let dp = merged.reports[existingIdx].discoveryProgress,
+                              clearedMarker.matches(sinceISO: dp.sinceISO, scanGeneration: dp.effectiveScanGeneration) {
                         merged.reports[existingIdx].discoveryProgress = nil
                     }
                 }
@@ -469,8 +483,8 @@ struct FeedbackFollowUpState: Codable {
         loadedConflictsFromDisk: [UUID: Int] = [:],
         conflictResolutions: [UUID: FeedbackConflictResolution] = [:],
         clearedUnlinkedConflicts: [UUID: Int] = [:],
-        clearedCommentCursors: [UUID: String] = [:],
-        clearedDiscoveryProgress: [UUID: String] = [:],
+        clearedCommentCursors: [UUID: FeedbackClearedCursorMarker] = [:],
+        clearedDiscoveryProgress: [UUID: FeedbackClearedCursorMarker] = [:],
         compact: Bool = true
     ) throws {
         let untouchedDisk = self

@@ -490,8 +490,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var pendingUntrackedIncidents = Set<UUID>()
     private var pendingConflictResolutions: [UUID: FeedbackConflictResolution] = [:]
     private var pendingClearedUnlinkedConflicts: [UUID: Int] = [:]
-    private var pendingClearedCommentCursors: [UUID: String] = [:]
-    private var pendingClearedDiscoveryProgress: [UUID: String] = [:]
+    private var pendingClearedCommentCursors: [UUID: FeedbackClearedCursorMarker] = [:]
+    private var pendingClearedDiscoveryProgress: [UUID: FeedbackClearedCursorMarker] = [:]
     private var pendingNotificationClickIDs: [String] = []
     /// Dedicated serial persistence worker so cross-process `flock` waits and large reads never freeze the main actor (H7-12, H8-20).
     private let persistenceQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackFollowUp.Persistence", qos: .utility)
@@ -2417,7 +2417,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         self.hasUnsavedSessionChanges = true
                         anyHasMorePages = true
                     } else {
-                        self.pendingClearedDiscoveryProgress[report.incident] = effectiveProgress.sinceISO
+                        self.pendingClearedDiscoveryProgress[report.incident] = FeedbackClearedCursorMarker(
+                            sinceISO: effectiveProgress.sinceISO,
+                            observedScanGeneration: effectiveProgress.effectiveScanGeneration
+                        )
                         self.state.updateDiscoveryProgress(incident: report.incident, progress: nil)
                         self.persistRevision &+= 1
                         acceptedLocalMutations = true
@@ -2781,7 +2784,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         } else {
                             self.clearFailure(for: .commentSyncLimit(incidentID))
                             if let priorCursor = cursor {
-                                self.pendingClearedCommentCursors[incidentID] = priorCursor.sinceISO
+                                self.pendingClearedCommentCursors[incidentID] = FeedbackClearedCursorMarker(
+                                    sinceISO: priorCursor.sinceISO,
+                                    observedScanGeneration: max(priorCursor.effectiveScanGeneration, currentScanGen)
+                                )
                             }
                             self.state.updateCommentCursor(incident: incidentID, issueNumber: targetIssueNumber, cursor: nil)
                             if let finalDate = batchMaxDate, let finalID = batchMaxID {

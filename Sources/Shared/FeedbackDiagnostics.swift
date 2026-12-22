@@ -185,6 +185,9 @@ final class SettingsHistoryStore {
     private var hasDirtyState = false
     private var inFlightClearCount = 0
     private var clearGeneration: UInt64 = 0
+    /// Mutation-sequence ceilings for queued/in-flight Clear requests so pending slider runs split
+    /// cleanly across Clear barriers and earlier writes never sweep post-Clear records (Q13-03).
+    private var pendingClearBoundaries: [UInt64] = []
     /// Optional test hook invoked on the serial history queue right before atomic disk persistence (Q10-05).
     private var _beforeWriteForTesting: (() -> Void)?
     var beforeWriteForTesting: (() -> Void)? {
@@ -292,7 +295,11 @@ final class SettingsHistoryStore {
         state.knownSettings[key] = new
         uncommittedKnownSettings[key] = (seq, new)
         guard old != new else { return }
-        if DiagnosticSettings.sliders.contains(key), var entry = pending[key], entry.event.source == source {
+        let maxPendingClearBoundary = pendingClearBoundaries.max() ?? 0
+        if DiagnosticSettings.sliders.contains(key),
+           var entry = pending[key],
+           entry.event.source == source,
+           entry.seq > maxPendingClearBoundary {
             entry.event.newValue = new
             entry.event.date = date
             pending[key] = (seq, entry.event)
@@ -376,6 +383,15 @@ final class SettingsHistoryStore {
         stateLock.lock()
         defer { stateLock.unlock() }
         return hasDirtyState || inFlightClearCount > 0
+    }
+
+    /// Locked termination predicate distinguishing explicit user-initiated Clear (which MUST wait
+    /// even while replacing an unreadable file) from routine automatic writes on an intentionally
+    /// preserved unreadable/future-schema file (Q11-07, Q13-19).
+    var hasPendingQuitBlockingWrites: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return inFlightClearCount > 0 || (hasDirtyState && !unreadableExistingFile)
     }
 
     func flush() {
@@ -464,6 +480,7 @@ final class SettingsHistoryStore {
         let sanitized = DiagnosticSettings.sanitize(settings)
         stateLock.lock()
         let clearBoundarySeq = mutationSequence
+        pendingClearBoundaries.append(clearBoundarySeq)
         inFlightClearCount += 1
         stateLock.unlock()
         queue.async { [weak self] in
@@ -489,6 +506,7 @@ final class SettingsHistoryStore {
         let sanitized = DiagnosticSettings.sanitize(settings)
         stateLock.lock()
         let clearBoundarySeq = mutationSequence
+        pendingClearBoundaries.append(clearBoundarySeq)
         stateLock.unlock()
         return queue.sync {
             clearCandidateOnQueue(sanitizedSettings: sanitized, clearBoundarySeq: clearBoundarySeq)
@@ -548,6 +566,9 @@ final class SettingsHistoryStore {
                 try PrivateFileWriter.writeAtomic(data, to: fileURL)
             }
             stateLock.lock()
+            if let idx = pendingClearBoundaries.firstIndex(of: clearBoundarySeq) {
+                pendingClearBoundaries.remove(at: idx)
+            }
             scheduled?.cancel()
             scheduled = nil
             clearGeneration &+= 1
@@ -579,6 +600,14 @@ final class SettingsHistoryStore {
             stateLock.unlock()
             return true
         } catch {
+            stateLock.lock()
+            if let idx = pendingClearBoundaries.firstIndex(of: clearBoundarySeq) {
+                pendingClearBoundaries.remove(at: idx)
+            }
+            if hasDirtyState && scheduled == nil {
+                scheduleWriteLocked()
+            }
+            stateLock.unlock()
             return false
         }
     }
@@ -586,11 +615,23 @@ final class SettingsHistoryStore {
     @discardableResult
     private func writeOnQueue() -> Bool {
         stateLock.lock()
-        // Freeze any non-noop pending slider events into `uncommittedEvents` at write snapshot time
-        // so further slider edits during disk I/O allocate a distinct UUID instead of mutating an
-        // already-persisting event ID (Q12-08).
-        let frozenPending = pending
-        pending = [:]
+        // If a Clear is pending in the queue, commit ONLY mutations at or below the earliest
+        // pending Clear boundary so post-Clear edits remain in `uncommitted*` / `pending` for
+        // Clear to replay onto the fresh baseline (Q13-03).
+        let clearCeiling = pendingClearBoundaries.min()
+        // Freeze any eligible non-noop pending slider events into `uncommittedEvents` at write
+        // snapshot time so further slider edits during disk I/O allocate a distinct UUID instead
+        // of mutating an already-persisting event ID (Q12-08).
+        var frozenPending: [String: (seq: UInt64, event: SettingChange)] = [:]
+        var retainedPending: [String: (seq: UInt64, event: SettingChange)] = [:]
+        for (k, entry) in pending {
+            if let clearCeiling, entry.seq > clearCeiling {
+                retainedPending[k] = entry
+            } else {
+                frozenPending[k] = entry
+            }
+        }
+        pending = retainedPending
         for (_, entry) in frozenPending where entry.event.oldValue != entry.event.newValue {
             state.events.append(entry.event)
             uncommittedEvents.append(SequencedEvent(seq: entry.seq, event: entry.event))
@@ -599,11 +640,11 @@ final class SettingsHistoryStore {
         let capturedClearGen = clearGeneration
         let capturedState = state
         let capturedUnreadable = unreadableExistingFile
-        let capturedEvents = uncommittedEvents
+        let capturedEvents = clearCeiling.map { ceiling in uncommittedEvents.filter { $0.seq <= ceiling } } ?? uncommittedEvents
         let capturedEventIDs = Set(capturedEvents.map(\.event.id))
-        let capturedStartups = uncommittedStartups
+        let capturedStartups = clearCeiling.map { ceiling in uncommittedStartups.filter { $0.seq <= ceiling } } ?? uncommittedStartups
         let capturedStartupSeqs = Set(capturedStartups.map(\.seq))
-        let capturedKnown = uncommittedKnownSettings
+        let capturedKnown = clearCeiling.map { ceiling in uncommittedKnownSettings.filter { $0.value.seq <= ceiling } } ?? uncommittedKnownSettings
         let hook = _beforeWriteForTesting
         stateLock.unlock()
 

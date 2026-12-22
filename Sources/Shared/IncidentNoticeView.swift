@@ -83,8 +83,20 @@ final class IncidentNotice: NSView {
     let isFallbackOverlay: Bool
     private var bottomConstraint: NSLayoutConstraint?
     private var buttonStack: NSStackView?
+    private let contentStack = NSStackView()
+    private let outerScrollView = NSScrollView()
+    private let flippedDocumentView = FlippedNoticeDocumentView()
+    private var preferredScrollHeightConstraint: NSLayoutConstraint?
+    private var saveReportAttemptID: UInt64 = 0
     /// Test hook for verifying fallback copy failures without mutating system pasteboard behavior.
     static var copyReportWriter: ((String) -> Bool)?
+
+    private final class FlippedNoticeDocumentView: NSView {
+        override var isFlipped: Bool { true }
+    }
+
+    internal var contentStackForTesting: NSStackView { contentStack }
+    internal var outerScrollViewForTesting: NSScrollView { outerScrollView }
 
     static func setBottomInset(_ inset: CGFloat, for view: NSView) {
         let clamped = max(0, inset)
@@ -95,6 +107,8 @@ final class IncidentNotice: NSView {
         }
         for notice in view.subviews.compactMap({ $0 as? IncidentNotice }) {
             notice.bottomConstraint?.constant = -(12 + clamped)
+            notice.updatePreferredScrollHeight()
+            notice.needsLayout = true
         }
     }
 
@@ -205,24 +219,72 @@ final class IncidentNotice: NSView {
         let closeBtn = NSButton(title: ErrorFeedback.text("Close"), target: self, action: #selector(close))
         FeedbackPanelStyle.styleSecondaryButton(closeBtn)
         buttons.addArrangedSubview(closeBtn)
-        let content = NSStackView(views: [message, buttons])
-        content.orientation = .vertical; content.alignment = .leading; content.spacing = 10; content.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(content)
-        message.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+        contentStack.orientation = .vertical
+        contentStack.alignment = .leading
+        contentStack.spacing = 10
+        contentStack.translatesAutoresizingMaskIntoConstraints = false
+        contentStack.addArrangedSubview(message)
+        contentStack.addArrangedSubview(buttons)
+
+        // Wrap notice content in a bounded vertical scroll container so even minimum-sized
+        // Quick Look windows (320×240 with a 52pt truncation inset) keep status, guidance,
+        // selectable report text, recovery controls, and Close reachable in LTR and RTL (Q13-13).
+        outerScrollView.drawsBackground = false
+        outerScrollView.hasVerticalScroller = true
+        outerScrollView.hasHorizontalScroller = false
+        outerScrollView.autohidesScrollers = true
+        outerScrollView.scrollerStyle = .overlay
+        outerScrollView.borderType = .noBorder
+        outerScrollView.wantsLayer = true
+        outerScrollView.layer?.cornerRadius = FeedbackPanelStyle.cardCornerRadius
+        outerScrollView.layer?.masksToBounds = true
+        outerScrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        flippedDocumentView.translatesAutoresizingMaskIntoConstraints = false
+        flippedDocumentView.addSubview(contentStack)
+        outerScrollView.documentView = flippedDocumentView
+        addSubview(outerScrollView)
+
+        message.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+        let prefHeight = outerScrollView.heightAnchor.constraint(equalToConstant: 80)
+        prefHeight.priority = .defaultHigh
+        preferredScrollHeightConstraint = prefHeight
+
         NSLayoutConstraint.activate([
-            content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            content.topAnchor.constraint(equalTo: topAnchor, constant: 12),
-            content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
+            outerScrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            outerScrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            outerScrollView.topAnchor.constraint(equalTo: topAnchor),
+            outerScrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            prefHeight,
+
+            flippedDocumentView.widthAnchor.constraint(equalTo: outerScrollView.contentView.widthAnchor),
+            contentStack.leadingAnchor.constraint(equalTo: flippedDocumentView.leadingAnchor, constant: 14),
+            contentStack.trailingAnchor.constraint(equalTo: flippedDocumentView.trailingAnchor, constant: -14),
+            contentStack.topAnchor.constraint(equalTo: flippedDocumentView.topAnchor, constant: 12),
+            contentStack.bottomAnchor.constraint(equalTo: flippedDocumentView.bottomAnchor, constant: -12),
         ])
     }
     convenience init(incident: ErrorIncident, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil, onDismiss: (() -> Void)? = nil, attemptSequence: UInt64 = 0) {
         self.init(draft: IncidentDraft(incident), guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery, dismissesOnRecovery: true, onDismiss: onDismiss, attemptSequence: attemptSequence)
     }
     required init?(coder: NSCoder) { nil }
+    private func updatePreferredScrollHeight() {
+        flippedDocumentView.layoutSubtreeIfNeeded()
+        var desired = max(44, ceil(contentStack.fittingSize.height + 24))
+        if let parent = superview, parent.bounds.height > 0 {
+            let extraInset = CGFloat(Self.bottomInsets.object(forKey: parent)?.doubleValue ?? 0)
+            let maxAvailable = max(44, floor(parent.bounds.height - (24 + extraInset)))
+            desired = min(desired, maxAvailable)
+        }
+        if let pref = preferredScrollHeightConstraint, abs(pref.constant - desired) > 0.5 {
+            pref.constant = desired
+        }
+    }
     override func layout() {
         let orientation: NSUserInterfaceLayoutOrientation = bounds.width < 660 ? .vertical : .horizontal
         if buttonStack?.orientation != orientation { buttonStack?.orientation = orientation; buttonStack?.alignment = orientation == .vertical ? .leading : .centerY }
+        super.layout()
+        updatePreferredScrollHeight()
         super.layout()
     }
     @objc private func recover() {
@@ -275,8 +337,8 @@ final class IncidentNotice: NSView {
                 // Refresh existing selectable text on repeated rejection or draft edits (H10).
                 if let existingTextView = selectableTextView {
                     existingTextView.string = reportText
-                } else if let stack = mountedNotice?.subviews.first as? NSStackView, selectableBox == nil {
-                    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 110))
+                } else if let stack = mountedNotice?.contentStack, selectableBox == nil {
+                    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 84))
                     scroll.hasVerticalScroller = true
                     scroll.autohidesScrollers = true
                     scroll.scrollerStyle = .overlay
@@ -293,7 +355,7 @@ final class IncidentNotice: NSView {
                     textView.textContainerInset = NSSize(width: 8, height: 8)
                     textView.string = reportText
                     scroll.documentView = textView
-                    scroll.heightAnchor.constraint(equalToConstant: 110).isActive = true
+                    scroll.heightAnchor.constraint(equalToConstant: 84).isActive = true
                     stack.addArrangedSubview(scroll)
                     scroll.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
                     selectableBox = scroll
@@ -313,7 +375,9 @@ final class IncidentNotice: NSView {
                                 panel.nameFieldStringValue = "FluxMarkdown-Report.txt"
                                 destination = panel.runModal() == .OK ? panel.url : nil
                             }
-                            if let destination {
+                            if let destination, let activeNotice = mountedNotice {
+                                activeNotice.saveReportAttemptID &+= 1
+                                let attemptID = activeNotice.saveReportAttemptID
                                 let writer = saveReportFileWriterForTesting ?? { report, url in
                                     try PrivateFileWriter.writeAtomic(Data(report.utf8), to: url)
                                 }
@@ -327,7 +391,10 @@ final class IncidentNotice: NSView {
                                     let writeResult = Result { try writer(latestReport, destination) }
                                     done()
                                     DispatchQueue.main.async {
-                                        guard let notice = mountedNotice, notice.superview != nil, notice.draft === draft else { return }
+                                        guard let notice = mountedNotice,
+                                              notice.superview != nil,
+                                              notice.draft === draft,
+                                              notice.saveReportAttemptID == attemptID else { return }
                                         switch writeResult {
                                         case .success:
                                             status?.stringValue = ErrorFeedback.text("Report saved.")
@@ -341,12 +408,16 @@ final class IncidentNotice: NSView {
                         mountedNotice?.buttonStack?.addArrangedSubview(btn)
                         saveButton = btn
                     }
+                    mountedNotice?.updatePreferredScrollHeight()
+                    mountedNotice?.needsLayout = true
                 }
             }
         }, dismissesOnRecovery: false, isFallbackOverlay: true)
         mountedNotice = notice
 
-        if let stack = notice.subviews.first as? NSStackView { stack.insertArrangedSubview(status, at: 0) }
+        notice.contentStack.insertArrangedSubview(status, at: 0)
+        status.widthAnchor.constraint(equalTo: notice.contentStack.widthAnchor).isActive = true
+        notice.updatePreferredScrollHeight()
         // Keep the original unresolved notice hidden underneath the temporary feedback fallback
         // so copying, saving, or dismissing fallback restores the original recovery action and incident ID (Q8-07).
         mount(notice, in: view, preserveOtherKinds: true)
@@ -427,8 +498,10 @@ final class IncidentNotice: NSView {
         NSLayoutConstraint.activate([
             notice.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
             notice.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            notice.topAnchor.constraint(greaterThanOrEqualTo: view.topAnchor, constant: 12),
             bottom,
         ])
+        notice.updatePreferredScrollHeight()
         NotificationCenter.default.post(name: Self.didChangeVisibilityNotification, object: view)
     }
 
@@ -511,7 +584,7 @@ final class IncidentNotice: NSView {
                 mountedNotice?.removeFromSuperview()
                 return
             }
-            guard let stack = mountedNotice?.subviews.first as? NSStackView, selectableField == nil else { return }
+            guard let stack = mountedNotice?.contentStack, selectableField == nil else { return }
             let label = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Could not copy the link. Select it below to copy manually."))
             label.font = .systemFont(ofSize: 11)
             label.textColor = .secondaryLabelColor
@@ -522,6 +595,8 @@ final class IncidentNotice: NSView {
             stack.addArrangedSubview(field)
             label.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             field.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            mountedNotice?.updatePreferredScrollHeight()
+            mountedNotice?.needsLayout = true
             failureLabel = label
             selectableField = field
             _ = failureLabel

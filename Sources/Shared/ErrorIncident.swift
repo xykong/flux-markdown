@@ -616,10 +616,10 @@ final class ErrorIncidentStore {
         guard fileURL != nil else { return }
         if asyncPersistence {
             persistQueue.async { [weak self] in
-                _ = self?.persistOnDiskWorker()
+                _ = self?.persistOnDiskWorker(maxRevision: rev)
             }
         } else {
-            _ = persistQueue.sync { persistOnDiskWorker() }
+            _ = persistQueue.sync { persistOnDiskWorker(maxRevision: rev) }
         }
     }
 
@@ -629,6 +629,9 @@ final class ErrorIncidentStore {
     }
 
     func flushAsync(timeout: TimeInterval? = nil, completion: ((Bool) -> Void)? = nil) {
+        lock.lock()
+        let flushMaxRev = nextRecordRevision
+        lock.unlock()
         let settleLock = NSLock()
         var settled = false
         var timer: DispatchSourceTimer?
@@ -652,7 +655,7 @@ final class ErrorIncidentStore {
         }
         persistQueue.async { [weak self] in
             guard let self else { finish(false); return }
-            let ok = self.persistOnDiskWorker()
+            let ok = self.persistOnDiskWorker(maxRevision: flushMaxRev)
             finish(ok)
         }
     }
@@ -720,11 +723,11 @@ final class ErrorIncidentStore {
             uncommittedAdditions = surviving
             needsHistoryRecovery = false
             _unavailable = false
-            let needsFollowUpWrite = !surviving.isEmpty
+            let followUpMaxRev = surviving.map(\.revision).max()
             lock.unlock()
-            if needsFollowUpWrite {
+            if let followUpMaxRev {
                 persistQueue.async { [weak self] in
-                    _ = self?.persistOnDiskWorker()
+                    _ = self?.persistOnDiskWorker(maxRevision: followUpMaxRev)
                 }
             }
             return true
@@ -737,13 +740,14 @@ final class ErrorIncidentStore {
     }
 
     /// Cross-process locked disk-reload merge applying ONLY this instance's uncommitted additions
-    /// and acknowledging strictly the captured `(UUID, revision)` pairs so an older write never
-    /// drops newer supplemental diagnostics recorded for the same incident UUID (Q11-08, Q11-16, Q12-09).
+    /// up to `maxRevision` and acknowledging strictly the captured `(UUID, revision)` pairs so an
+    /// earlier worker never sweeps post-Clear records out of `uncommittedAdditions` and an older
+    /// write never drops newer supplemental diagnostics for the same incident UUID (Q11-08, Q11-16, Q12-09, Q13-01).
     @discardableResult
-    private func persistOnDiskWorker() -> Bool {
+    private func persistOnDiskWorker(maxRevision: UInt64) -> Bool {
         guard let fileURL else { return true }
         lock.lock()
-        let additionsToCommit = uncommittedAdditions
+        let additionsToCommit = uncommittedAdditions.filter { $0.revision <= maxRevision }
         lock.unlock()
         if additionsToCommit.isEmpty { return true }
 

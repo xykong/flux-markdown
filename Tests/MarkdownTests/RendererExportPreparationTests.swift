@@ -42,7 +42,7 @@ final class RendererExportPreparationTests: XCTestCase {
         incident.renderingBlocker = .math
         var recovered = false
         let notice = IncidentNotice(incident: incident, recoveryTitle: "Open in External Editor", recovery: { recovered = true })
-        let stack = notice.subviews.first as! NSStackView
+        let stack = notice.contentStackForTesting
         let message = stack.arrangedSubviews.first as! NSTextField
         XCTAssertTrue(message.stringValue.contains(FailureKind.exportPDF.title))
         XCTAssertTrue(message.stringValue.contains(FailureKind.math.guidance))

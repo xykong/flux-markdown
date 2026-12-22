@@ -144,7 +144,6 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var pendingFollowReloadAfterPrepare = false
     private var pendingReloadCompletionsAfterPrepare: [(QuickLookReloadOutcome) -> Void] = []
     private var pendingHandshakeReloadCompletions: [(QuickLookReloadOutcome) -> Void] = []
-    private var activeReadCancellation: ReadCancellationToken?
     private var pendingForcedReloadRequested = false
     private var pendingForcedReloadCompletions: [(QuickLookReloadOutcome) -> Void] = []
     private var lastCommittedPreviewContent: String? = nil
@@ -270,16 +269,72 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
     }
 
+    private final class ReloadReadOwner {
+        let version: Int
+        let cancellation = ReadCancellationToken()
+        private var timeoutWorkItem: DispatchWorkItem?
+        private var completion: ((QuickLookReloadOutcome) -> Void)?
+        private(set) var isSettled = false
+
+        init(version: Int, completion: ((QuickLookReloadOutcome) -> Void)?) {
+            self.version = version
+            self.completion = completion
+        }
+
+        func armTimeout(after delay: TimeInterval, onTimeout: @escaping () -> Void) {
+            guard !isSettled else { return }
+            timeoutWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.isSettled else { return }
+                self.timeoutWorkItem = nil
+                onTimeout()
+            }
+            timeoutWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+
+        func cancelTimeout() {
+            timeoutWorkItem?.cancel()
+            timeoutWorkItem = nil
+        }
+
+        func settle(_ outcome: QuickLookReloadOutcome) {
+            guard !isSettled else { return }
+            isSettled = true
+            timeoutWorkItem?.cancel()
+            timeoutWorkItem = nil
+            let cb = completion
+            completion = nil
+            cb?(outcome)
+        }
+
+        func takeCompletionForHandoff() -> ((QuickLookReloadOutcome) -> Void)? {
+            guard !isSettled else { return nil }
+            isSettled = true
+            timeoutWorkItem?.cancel()
+            timeoutWorkItem = nil
+            let cb = completion
+            completion = nil
+            return cb
+        }
+
+        deinit {
+            timeoutWorkItem?.cancel()
+        }
+    }
+
     private let renderTimeoutInterval: TimeInterval = 20.0
     private let fileReadTimeoutInterval: TimeInterval = 15.0
     private let imageAnalysisTimeoutInterval: TimeInterval = 15.0
     private let followStatusPollTimeoutInterval: TimeInterval = 5.0
+    private let waitingLinesProbeTimeoutInterval: TimeInterval = 5.0
     /// Test-injectable timeout for the selection status probe during render deadline checks (Q7-03).
     internal var selectionProbeTimeoutForTesting: TimeInterval?
-    /// Test-injectable timeouts and hooks for read, analysis, metadata, and Follow probes (Q12-04, Q12-05, Q12-12).
+    /// Test-injectable timeouts and hooks for read, analysis, metadata, and Follow probes (Q12-04, Q12-05, Q12-12, Q13-15).
     internal var fileReadTimeoutIntervalForTesting: TimeInterval?
     internal var imageAnalysisTimeoutIntervalForTesting: TimeInterval?
     internal var followStatusPollTimeoutForTesting: TimeInterval?
+    internal var waitingLinesProbeTimeoutForTesting: TimeInterval?
     internal var prepareFileReaderForTesting: ((URL, Int, @escaping () -> Bool) throws -> PreviewFileReader.Snapshot)?
     internal var reloadFileReaderForTesting: ((URL, Int, Bool, PreviewFileRevision?, PreviewFileReader.Snapshot?, Bool, Bool, @escaping () -> Bool) throws -> PreviewFileReader.Snapshot?)?
     internal var metadataLookupForTesting: ((URL) -> (isSymlink: Bool, canonicalPath: String))?
@@ -291,10 +346,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     /// Test-injectable opener for external HTTP/HTTPS URL clicks (Q11-21).
     internal var externalURLOpenerForTesting: ((URL) -> Bool)?
     private var activeRenderOwner: RenderSubmissionOwner?
+    private var activeReloadReadOwner: ReloadReadOwner?
     private var stagedCommittedSnapshot: (generation: String, content: String, windowStartByte: UInt64)?
     private var activePrepareReadCancellation: ReadCancellationToken?
     private var prepareReadTimeoutWorkItem: DispatchWorkItem?
-    private var activeReadTimeoutWorkItem: DispatchWorkItem?
     private var imageAnalysisTimeoutWorkItem: DispatchWorkItem?
     private var imageAnalysisCancelSettlement: (() -> Void)?
     private var currentDocumentCanonicalPath: String?
@@ -345,11 +400,6 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         prepareReadTimeoutWorkItem = nil
     }
 
-    private func cancelActiveReadTimeout() {
-        activeReadTimeoutWorkItem?.cancel()
-        activeReadTimeoutWorkItem = nil
-    }
-
     private func cancelRenderTimeout() {
         cancelImageAnalysisTimeout()
         activeRenderOwner?.retire()
@@ -373,14 +423,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     private func cancelActiveRead() {
         cancelPrepareReadTimeout()
-        cancelActiveReadTimeout()
         activePrepareReadCancellation?.cancel()
         activePrepareReadCancellation = nil
-        activeReadCancellation?.cancel()
-        activeReadCancellation = nil
-        activeReadToken = nil
+        let previousReloadOwner = activeReloadReadOwner
+        activeReloadReadOwner = nil
+        previousReloadOwner?.cancellation.cancel()
         fileReadVersion.next()
         pendingForcedReloadRequested = false
+        // Settle the retired reload owner once on cancellation so callers never hang waiting on a
+        // stalled background read and late completions remain no-ops (Q13-14).
+        previousReloadOwner?.settle(.cancelled)
     }
 
     private func finishPendingPrepare(_ error: Error?, forVersion version: Int? = nil) {
@@ -584,7 +636,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         lastTailSnapshot = snapshot.tailCheckpoint != nil ? snapshot : nil
         previewReadLimit = limit
         previewFileSize = snapshot.size
-        hasLoadedPreviewFileSize = true
+        hasLoadedPreviewFileSize = !snapshot.changedDuringRead
         windowStartByte = snapshot.startByte
         windowStartLine = snapshot.startLine
         windowStartLineUnknown = snapshot.prefixScanBounded
@@ -718,8 +770,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     }
     var eventMonitorRemover: (Any) -> Void = { NSEvent.removeMonitor($0) }
     
-    private var activeReadToken: Int?
-    private var isFileReadInFlight: Bool { activeReadToken != nil }
+    private var isFileReadInFlight: Bool { activeReloadReadOwner != nil }
     
     private func logScreenEnvironment(context: String) {
         #if DEBUG
@@ -768,6 +819,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var followStatusPollTimeoutWorkItem: DispatchWorkItem?
     private var waitingLinesProbeTokenCounter: UInt64 = 0
     private var activeWaitingLinesProbeToken: UInt64?
+    private var waitingLinesProbeTimeoutWorkItem: DispatchWorkItem?
+    private let waitingLinesPhysicalCapLock = NSLock()
+    private var activePhysicalWaitingLinesProbes = 0
+    private let maxPhysicalWaitingLinesProbes = 2
     private var followPollBusy: Bool { activeFollowStatusPollToken != nil }
 
     private func retireFollowPollingState() {
@@ -775,6 +830,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         followStatusPollTimeoutWorkItem = nil
         activeFollowStatusPollToken = nil
         followStatusPollToken &+= 1
+        waitingLinesProbeTimeoutWorkItem?.cancel()
+        waitingLinesProbeTimeoutWorkItem = nil
         activeWaitingLinesProbeToken = nil
         waitingLinesProbeTokenCounter &+= 1
     }
@@ -823,9 +880,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         startFollowing()
     }
     /// A paused Follow keeps the view still, but still tells the reader that lines arrived.
-    /// Allows at most ONE paused filesystem probe in flight at any time so slow volumes never pile up probes (Q12-05).
+    /// Allows at most ONE logical paused probe at a time, bounds it with a deadline, and caps
+    /// physical metadata workers so a stalled volume never suppresses later waiting-line updates
+    /// or piles up background threads (Q12-05, Q13-15).
     private func checkForWaitingLines() {
         guard followState.paused, !followState.linesWaiting, activeWaitingLinesProbeToken == nil, let url = currentURL else { return }
+        waitingLinesPhysicalCapLock.lock()
+        guard activePhysicalWaitingLinesProbes < maxPhysicalWaitingLinesProbes else {
+            waitingLinesPhysicalCapLock.unlock()
+            return
+        }
+        activePhysicalWaitingLinesProbes += 1
+        waitingLinesPhysicalCapLock.unlock()
+
         let shown = previewRevision
         let session = followState.session
         let capturedDocGen = documentGeneration
@@ -833,6 +900,17 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         waitingLinesProbeTokenCounter &+= 1
         let probeToken = waitingLinesProbeTokenCounter
         activeWaitingLinesProbeToken = probeToken
+        waitingLinesProbeTimeoutWorkItem?.cancel()
+        let timeoutSeconds = waitingLinesProbeTimeoutForTesting ?? waitingLinesProbeTimeoutInterval
+        let timeoutItem = DispatchWorkItem { [weak self] in
+            guard let self, self.activeWaitingLinesProbeToken == probeToken else { return }
+            self.waitingLinesProbeTimeoutWorkItem = nil
+            self.activeWaitingLinesProbeToken = nil
+            self.waitingLinesProbeTokenCounter &+= 1
+        }
+        waitingLinesProbeTimeoutWorkItem = timeoutItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeoutSeconds), execute: timeoutItem)
+
         let revisionProvider = waitingLinesRevisionProviderForTesting
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let latest: PreviewFileRevision?
@@ -841,10 +919,17 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             } else {
                 latest = try? PreviewFileReader.revision(at: url, rejectSymlink: rejectSymlink)
             }
+            if let self {
+                self.waitingLinesPhysicalCapLock.lock()
+                self.activePhysicalWaitingLinesProbes = max(0, self.activePhysicalWaitingLinesProbes - 1)
+                self.waitingLinesPhysicalCapLock.unlock()
+            }
             let changed = latest.map { $0 != shown } ?? false
             DispatchQueue.main.async {
                 guard let self else { return }
                 if self.activeWaitingLinesProbeToken == probeToken {
+                    self.waitingLinesProbeTimeoutWorkItem?.cancel()
+                    self.waitingLinesProbeTimeoutWorkItem = nil
                     self.activeWaitingLinesProbeToken = nil
                 }
                 guard changed, self.waitingLinesProbeTokenCounter == probeToken,
@@ -858,6 +943,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private func startFollowing() {
         pendingResume?.cancel()
         pendingResume = nil
+        retireFollowPollingState()
         followState.start()
         // A selection holds Follow updates; turning Follow on is a request to see the end now.
         webView?.evaluateJavaScript("window.getSelection() && window.getSelection().removeAllRanges();", completionHandler: nil)
@@ -1844,10 +1930,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let capturedWindowLineUnknown = windowStartLineUnknown
         let capturedCanOpenInHostApp = !(hasLoadedPreviewFileSize && previewFileSize > UInt64(BoundedFileReader.documentLimit))
         let capturedPreviewMode = self.currentPreviewMode
-        let capturedBaseFont = appearancePreferences.baseFontSize
-        let capturedFinderFont = appearancePreferences.finderPaneFontSize
+        let prefSnapshot = appearancePreferences.sharedSnapshot()
+        let capturedBaseFont = AppearancePreference.validatedBaseFontSize(prefSnapshot["baseFontSize"])
+        let capturedFinderFont = AppearancePreference.validatedFinderPaneFontSize(prefSnapshot["finderPaneFontSize"])
         let capturedFontSize: Double = (capturedPreviewMode == .compact) ? capturedFinderFont : capturedBaseFont
-        let capturedPreferences = WebRendererHost.RenderingPreferences(from: appearancePreferences, fontSizeOverride: capturedFontSize)
+        let capturedPreferences = WebRendererHost.RenderingPreferences(fromSnapshot: prefSnapshot, fontSizeOverride: capturedFontSize)
         let frozenMode = effectiveAppearanceMode.rawValue
         let frozenOverrides: [String: Any] = [
             "preferredAppearanceMode": frozenMode,
@@ -1956,29 +2043,21 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         cancelRenderTimeout()
         activeRenderOwner = sourceOwner
         let sourceDeadlineSeconds = renderTimeoutIntervalForTesting ?? renderTimeoutInterval
-        sourceOwner.arm(after: sourceDeadlineSeconds) { [weak self, weak activeWebView, weak sourceOwner] in
-            guard let self, let sourceOwner,
-                  self.activeRenderOwner === sourceOwner,
-                  !sourceOwner.isSettled,
-                  let activeWebView, self.webView === activeWebView,
-                  self.documentGeneration == capturedDocGen,
-                  self.renderVersion.isCurrent(usageRenderVersion) else { return }
-            self.activeRenderOwner = nil
-            _ = self.renderVersion.next()
-            self.clearRenderBusy(token: usageRenderVersion)
-            // Mark the timed-out WebView for replacement on next explicit reload or file switch (Q12-06).
-            self.rendererNeedsReload = true
-            self.stopFollowing()
-            self.usageReady = false
-            self.isSearchReady = false
-            activeWebView.evaluateJavaScript("window.invalidateRender && window.invalidateRender();", completionHandler: nil)
-            os_log("🔴 Source render timed out (%{public}.1fs)! Showing recovery and resuming polling.", log: self.logger, type: .error, sourceDeadlineSeconds)
-            self.showFailure(.source, forGeneration: feedbackGeneration, settingsOverrides: frozenOverrides)
-            if deferForSelection {
-                self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
-            }
-            sourceOwner.settle(.failed)
-        }
+        let probeTimeoutSeconds = selectionProbeTimeoutForTesting ?? min(3.0, max(0.05, sourceDeadlineSeconds))
+        scheduleRenderDeadline(
+            owner: sourceOwner,
+            currentWebView: activeWebView,
+            capturedDocGen: capturedDocGen,
+            capturedRenderVersion: usageRenderVersion,
+            capturedURL: sourceURL,
+            feedbackGeneration: feedbackGeneration,
+            renderDeadlineSeconds: sourceDeadlineSeconds,
+            probeTimeoutSeconds: probeTimeoutSeconds,
+            failureKind: .source,
+            settingsOverrides: frozenOverrides,
+            discardStagedOnTimeout: deferForSelection,
+            allowSelectionDeferral: deferForSelection
+        )
 
         let handleSourceResult: (Any?, Error?) -> Void = { [weak self, weak activeWebView] (innerResult, innerError) in
             guard let self else {
@@ -2058,7 +2137,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 }
             }
         }
-        if let runner = evalScriptRunnerForTesting {
+        if deferForSelection, let asyncRunner = asyncScriptRunnerForTesting {
+            asyncRunner(asyncCallJs) { result in
+                switch result {
+                case .success(let value): handleSourceResult(value, nil)
+                case .failure(let error): handleSourceResult(nil, error)
+                }
+            }
+        } else if let runner = evalScriptRunnerForTesting {
             runner(callJs, handleSourceResult)
         } else if deferForSelection {
             activeWebView.callAsyncJavaScript(asyncCallJs, arguments: [:], in: nil, in: .page) { result in
@@ -2271,8 +2357,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     public func preparePreviewOfFile(at url: URL, completionHandler handler: @escaping (Error?) -> Void) {
         // Clear any session-only theme override on preview reuse so host updates take effect (S2-20).
         sessionThemeOverride = nil
-        appearancePreferences.observePreferenceChanges()
-        LocalizationManager.apply(languageCode: appearancePreferences.uiLanguage)
+        let observedPrefs = appearancePreferences.observePreferenceChanges()
+        LocalizationManager.apply(languageCode: AppearancePreference.validatedUILanguage(observedPrefs["uiLanguage"] as? String))
         refreshLocalizedToolbarLabels()
         documentGeneration += 1
         let capturedDocGen = documentGeneration
@@ -2464,8 +2550,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 self.stopFollowing()
                 self.finishPendingManualReloads(outcome: .failed)
                 self.showFailure(.fileRead, error: timeoutErr)
-                self.finishPendingPrepare(nil, forVersion: capturedPrepareVersion)
+                // Retire A's prepareVersion BEFORE invoking its external completion handler so a
+                // synchronous re-entry for preview B is never invalidated when A's handler returns (Q13-07).
                 _ = self.prepareVersion.next()
+                self.finishPendingPrepare(nil, forVersion: capturedPrepareVersion)
             }
             self.prepareReadTimeoutWorkItem = timeoutItem
             DispatchQueue.main.asyncAfter(deadline: .now() + prepareTimeout, execute: timeoutItem)
@@ -2478,12 +2566,34 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 } else {
                     meta = (PreviewFileReader.isSymbolicLink(at: url), ReadingJourneyStore.path(url))
                 }
+                // Preserve the initial symlink observation for this document before starting the
+                // potentially slow content read so a read timeout does not make later Reload reject
+                // an originally selected symbolic link (Q13-16).
+                DispatchQueue.main.async { [weak self] in
+                    guard let self,
+                          self.documentGeneration == capturedDocGen,
+                          self.currentURL == url else { return }
+                    self.currentURLOriginallySymlink = meta.isSymlink
+                    self.currentDocumentCanonicalPath = meta.canonicalPath
+                }
+                // Retry boundedly within the same deadline when the file changes mid-read so size-
+                // dependent actions (such as queued Search) never act on a stale size snapshot (Q13-08).
                 let result = Result<PreviewFileReader.Snapshot, Error> {
-                    if prepareReadCancel.isCancelled { throw CocoaError(.userCancelled) }
-                    if let prepareReader {
-                        return try prepareReader(url, limit, { prepareReadCancel.isCancelled })
+                    var lastSnapshot: PreviewFileReader.Snapshot?
+                    for attempt in 0..<3 {
+                        if prepareReadCancel.isCancelled { throw CocoaError(.userCancelled) }
+                        let snap: PreviewFileReader.Snapshot
+                        if let prepareReader {
+                            snap = try prepareReader(url, limit, { prepareReadCancel.isCancelled })
+                        } else {
+                            snap = try PreviewFileReader.read(url, limit: limit, shouldCancel: { prepareReadCancel.isCancelled })
+                        }
+                        lastSnapshot = snap
+                        if !snap.changedDuringRead || attempt == 2 {
+                            return snap
+                        }
                     }
-                    return try PreviewFileReader.read(url, limit: limit, shouldCancel: { prepareReadCancel.isCancelled })
+                    return lastSnapshot!
                 }
                 DispatchQueue.main.async {
                     guard let self else { return }
@@ -2522,8 +2632,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         )
                         self.previewHasUnreadableImages = false
                         self.updateTruncationNotice(snapshot.isTruncated)
-                        // Drain any early Command-F once file size is known and before external prepare completion (Q11-03).
-                        self.completePendingSearchRequest(allowWhilePreparing: true)
+                        // Drain any early Command-F once a stable file size is known and before external prepare completion (Q11-03, Q13-08).
+                        if !snapshot.changedDuringRead {
+                            self.completePendingSearchRequest(allowWhilePreparing: true)
+                        }
                         self.finishPendingPrepare(nil, forVersion: capturedPrepareVersion)
                         // Recheck ownership after external completion callback returns in case Quick Look
                         // immediately switched documents or dismissed the preview (Q7-07).
@@ -2547,6 +2659,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             self.reloadFromDisk(force: true) { ok in
                                 for cb in queuedReloads { cb(ok) }
                             }
+                        } else if snapshot.changedDuringRead && self.pendingSearchRequest {
+                            self.reloadFromDisk(force: false)
                         } else if self.isWebViewLoaded {
                             self.renderCurrentMode()
                         }
@@ -2621,12 +2735,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
         let capturedPrevMarkdown = self.prevMarkdown.map { WebRendererHost.prepareRenderContent($0, for: capturedURL, isSourceView: false) }
         let capturedPreviewMode = self.currentPreviewMode
-        let capturedBaseFontSize = appearancePreferences.baseFontSize
-        let capturedFinderFontSize = appearancePreferences.finderPaneFontSize
+        let prefSnapshot = appearancePreferences.sharedSnapshot()
+        let capturedBaseFontSize = AppearancePreference.validatedBaseFontSize(prefSnapshot["baseFontSize"])
+        let capturedFinderFontSize = AppearancePreference.validatedFinderPaneFontSize(prefSnapshot["finderPaneFontSize"])
         let capturedFontSize: Double = (capturedPreviewMode == .compact)
             ? capturedFinderFontSize
             : capturedBaseFontSize
-        let capturedPreferences = WebRendererHost.RenderingPreferences(from: appearancePreferences, fontSizeOverride: capturedFontSize)
+        let capturedPreferences = WebRendererHost.RenderingPreferences(fromSnapshot: prefSnapshot, fontSizeOverride: capturedFontSize)
         self.prevMarkdown = nil
         usage.rendering()
         usageReady = false
@@ -3063,7 +3178,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         capturedURL: URL?,
         feedbackGeneration: String,
         renderDeadlineSeconds: TimeInterval,
-        probeTimeoutSeconds: TimeInterval
+        probeTimeoutSeconds: TimeInterval,
+        failureKind: FailureKind = .renderer,
+        settingsOverrides: [String: Any] = [:],
+        discardStagedOnTimeout: Bool = true,
+        allowSelectionDeferral: Bool = true
     ) {
         owner.arm(after: renderDeadlineSeconds) { [weak self, weak currentWebView, weak owner] in
             guard let self, let owner,
@@ -3090,15 +3209,21 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 self.isSearchReady = false
                 currentWebView?.evaluateJavaScript("window.invalidateRender && window.invalidateRender();", completionHandler: nil)
                 os_log("🔴 Post-handshake render timed out (%{public}.1fs)! Showing recovery and resuming polling.", log: self.logger, type: .error, renderDeadlineSeconds)
-                // Capture timeout incident against this attempt's staged scope & settings BEFORE discarding staging (Q8-05).
-                self.showFailure(.renderer, forGeneration: feedbackGeneration)
-                self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
+                // Capture timeout incident against this attempt's staged scope & settings BEFORE discarding staging (Q8-05, Q13-06).
+                if failureKind == .source {
+                    self.showFailure(.source, forGeneration: feedbackGeneration, settingsOverrides: settingsOverrides)
+                } else {
+                    self.showFailure(.renderer, forGeneration: feedbackGeneration)
+                }
+                if discardStagedOnTimeout {
+                    self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
+                }
                 if self.stagedCommittedSnapshot?.generation == feedbackGeneration {
                     self.stagedCommittedSnapshot = nil
                 }
                 owner.settle(.failed)
             }
-            let shouldProbeSelection = !currentWebView.isHidden && (self.asyncScriptRunnerForTesting == nil || self.evalScriptRunnerForTesting != nil)
+            let shouldProbeSelection = allowSelectionDeferral && !currentWebView.isHidden && (self.asyncScriptRunnerForTesting == nil || self.evalScriptRunnerForTesting != nil)
             if shouldProbeSelection {
                 var probeSettled = false
                 owner.armSelectionProbe(timeout: probeTimeoutSeconds) {
@@ -3116,7 +3241,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     if let dict = value as? [String: Any],
                        (dict["selected"] as? Bool == true || dict["copying"] as? Bool == true),
                        let currentWebView {
-                        // User is actively selecting/copying text: keep waiting politely.
+                        // User is actively selecting/copying text: keep waiting politely (Q13-06).
                         self.scheduleRenderDeadline(
                             owner: owner,
                             currentWebView: currentWebView,
@@ -3125,7 +3250,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             capturedURL: capturedURL,
                             feedbackGeneration: feedbackGeneration,
                             renderDeadlineSeconds: renderDeadlineSeconds,
-                            probeTimeoutSeconds: probeTimeoutSeconds
+                            probeTimeoutSeconds: probeTimeoutSeconds,
+                            failureKind: failureKind,
+                            settingsOverrides: settingsOverrides,
+                            discardStagedOnTimeout: discardStagedOnTimeout,
+                            allowSelectionDeferral: allowSelectionDeferral
                         )
                         return
                     }
@@ -3776,7 +3905,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             followStatusPollTimeoutWorkItem = timeoutItem
             DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
 
-            let handleStatusReply: (Any?, Error?) -> Void = { [weak self, weak activeWebView] result, _ in
+            let handleStatusReply: (Any?, Error?) -> Void = { [weak self, weak activeWebView] result, error in
                 guard let self else { return }
                 // Clear ownership ONLY from the matching active poll completion (Q12-05).
                 guard self.activeFollowStatusPollToken == pollToken else { return }
@@ -3787,10 +3916,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                       self.documentGeneration == capturedDocGen,
                       self.currentURL == url, self.followState.enabled,
                       self.followState.session == session else { return }
-                let state = result as? [String: Any]
-                self.followState.paused = state?["paused"] as? Bool ?? false
+                // Preserve last known pause state on JS error or unusable status payload; wait for a
+                // valid response or explicit resume before altering UI or reading from disk (Q13-09).
+                guard error == nil,
+                      let state = result as? [String: Any],
+                      let paused = state["paused"] as? Bool else { return }
+                self.followState.paused = paused
                 self.updateFollowButton()
-                if !self.followState.paused && state?["selected"] as? Bool != true && state?["copying"] as? Bool != true {
+                if !paused && state["selected"] as? Bool != true && state["copying"] as? Bool != true {
                     self.reloadFromDisk(onlyIfChanged: true)
                 } else { self.checkForWaitingLines() }
             }
@@ -3815,9 +3948,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         if force {
             // Refresh shared preference snapshot, localization bundle, and toolbar on explicit reload
-            // while preserving any session-local theme override (S5-32).
-            appearancePreferences.observePreferenceChanges()
-            LocalizationManager.apply(languageCode: appearancePreferences.uiLanguage)
+            // while preserving any session-local theme override (S5-32, Q13-18).
+            let observedPrefs = appearancePreferences.observePreferenceChanges()
+            LocalizationManager.apply(languageCode: AppearancePreference.validatedUILanguage(observedPrefs["uiLanguage"] as? String))
             if isViewLoaded {
                 applySelectedAppearanceToView()
                 refreshLocalizedToolbarLabels()
@@ -3845,7 +3978,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 // (which passes nil completion) is never swallowed by an overlapping metadata poll.
                 pendingForcedReloadRequested = true
                 if let completion { pendingForcedReloadCompletions.append(completion) }
-                activeReadCancellation?.cancel()
+                activeReloadReadOwner?.cancellation.cancel()
             } else {
                 completion?(.cancelled)
             }
@@ -3856,9 +3989,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return
         }
         let version = fileReadVersion.next()
-        activeReadToken = version
-        let readCancel = ReadCancellationToken()
-        activeReadCancellation = readCancel
+        let readOwner = ReloadReadOwner(version: version, completion: completion)
+        activeReloadReadOwner = readOwner
+        let readCancel = readOwner.cancellation
         let capturedDocGen = documentGeneration
         let following = followState.enabled
         let rejectSymlink = !currentURLOriginallySymlink
@@ -3867,25 +4000,24 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let previousTailSnapshot = following ? lastTailSnapshot : nil
         let reloadReader = reloadFileReaderForTesting
         let metadataLookup = metadataLookupForTesting
-        // Arm a cancellable deadline for disk reads so a stalled mount cannot permanently wedge polling (Q12-04).
-        cancelActiveReadTimeout()
+        // Arm a cancellable deadline on the one-shot read owner so a stalled mount cannot wedge
+        // polling AND a late background read can never invoke completion a second time (Q12-04, Q13-14).
         let readTimeout = fileReadTimeoutIntervalForTesting ?? fileReadTimeoutInterval
-        let readTimeoutItem = DispatchWorkItem { [weak self] in
-            guard let self,
-                  self.activeReadToken == version,
+        readOwner.armTimeout(after: readTimeout) { [weak self, weak readOwner] in
+            guard let self, let readOwner,
+                  self.activeReloadReadOwner === readOwner,
+                  !readOwner.isSettled,
                   self.documentGeneration == capturedDocGen,
                   self.currentURL == url else { return }
-            self.activeReadTimeoutWorkItem = nil
-            readCancel.cancel()
-            self.activeReadToken = nil
-            if self.activeReadCancellation === readCancel { self.activeReadCancellation = nil }
+            self.activeReloadReadOwner = nil
+            readOwner.cancellation.cancel()
             _ = self.fileReadVersion.next()
             let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
             if self.pendingForcedReloadRequested || !self.pendingForcedReloadCompletions.isEmpty {
                 let coalescedForced = self.pendingForcedReloadCompletions
                 self.pendingForcedReloadCompletions.removeAll()
                 self.pendingForcedReloadRequested = false
-                completion?(.cancelled)
+                readOwner.settle(.cancelled)
                 self.reloadFromDisk(force: true) { outcome in
                     for cb in coalescedForced { cb(outcome) }
                 }
@@ -3897,10 +4029,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                self.isWebViewLoaded {
                 self.renderCurrentMode(force: true)
             }
-            completion?(.failed)
+            readOwner.settle(.failed)
         }
-        activeReadTimeoutWorkItem = readTimeoutItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + readTimeout, execute: readTimeoutItem)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var refreshedCanonicalPath: String?
@@ -3921,18 +4051,20 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 return snap
             }
             DispatchQueue.main.async {
-                guard let self else { completion?(.cancelled); return }
-                let isCurrentDoc = self.documentGeneration == capturedDocGen && self.currentURL == url
-                let ownsActiveRead = self.activeReadToken == version
-                if ownsActiveRead {
-                    self.activeReadToken = nil
-                    self.cancelActiveReadTimeout()
-                    if self.activeReadCancellation === readCancel { self.activeReadCancellation = nil }
+                guard let self else {
+                    readOwner.settle(.cancelled)
+                    return
                 }
-                // Validate document generation, active ownership, AND read version BEFORE consuming
-                // a result or queued forced reloads so reads retired by WebContent loss never publish (S2-07).
-                guard isCurrentDoc, ownsActiveRead, self.fileReadVersion.isCurrent(version) else {
-                    completion?(.cancelled)
+                let isCurrentDoc = self.documentGeneration == capturedDocGen && self.currentURL == url
+                let ownsActiveRead = self.activeReloadReadOwner === readOwner
+                if ownsActiveRead {
+                    self.activeReloadReadOwner = nil
+                    readOwner.cancelTimeout()
+                }
+                // Validate document generation, active ownership, one-shot status, AND read version BEFORE
+                // consuming a result or queued forced reloads so timed-out/retired reads never double-settle (S2-07, Q13-14).
+                guard isCurrentDoc, ownsActiveRead, !readOwner.isSettled, self.fileReadVersion.isCurrent(version) else {
+                    readOwner.settle(.cancelled)
                     return
                 }
                 if self.pendingForcedReloadRequested || !self.pendingForcedReloadCompletions.isEmpty {
@@ -3940,14 +4072,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     self.pendingForcedReloadCompletions.removeAll()
                     self.pendingForcedReloadRequested = false
                     // Supersede this finished/cancelled read with ONE coalesced forced reload.
-                    completion?(.cancelled)
+                    readOwner.settle(.cancelled)
                     self.reloadFromDisk(force: true) { outcome in
                         for cb in coalescedForced { cb(outcome) }
                     }
                     return
                 }
                 guard self.fileReadVersion.isCurrent(version) else {
-                    completion?(.cancelled)
+                    readOwner.settle(.cancelled)
                     return
                 }
                 do {
@@ -3964,7 +4096,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                                 notice.removeFromSuperview()
                             }
                         }
-                        completion?(.succeeded)
+                        readOwner.settle(.succeeded)
                         return
                     }
                     if let refreshedCanonicalPath {
@@ -3987,6 +4119,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     let previous = self.pendingMarkdown
                     if moved && !following { self.scrollToTopAfterRender = true }
                     self.applyWindow(snapshot, limit: limit)
+                    if !snapshot.changedDuringRead && self.pendingSearchRequest {
+                        self.completePendingSearchRequest()
+                    }
                     // Include limitKindChanged so crossing the 32 MiB threshold refreshes renderer `canOpenInHostApp` and inline recovery labels (Q10-07).
                     let needsRender = force || moved || limitKindChanged || !Self.contentBytesEqual(snapshot.content, previous) || snapshot.isTruncated != self.previewIsTruncated
                     if needsRender { self.previewHasUnreadableImages = false }
@@ -3997,26 +4132,27 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     if needsRender {
                         self.prevMarkdown = moved ? nil : previous
                         self.pendingMarkdown = snapshot.content
+                        let handedOffCompletion = readOwner.takeCompletionForHandoff()
                         if self.isWebViewLoaded {
                             // Only hand off a suffix after comparing the actual bytes in both windows.
                             if following, !force, !moved, let previous,
                                snapshot.content.utf8.count > previous.utf8.count,
                                snapshot.content.utf8.starts(with: previous.utf8) {
                                 let added = String(decoding: snapshot.content.utf8.dropFirst(previous.utf8.count), as: UTF8.self)
-                                self.renderPendingMarkdown(appending: added, toLength: previous.utf16.count, completion: completion)
+                                self.renderPendingMarkdown(appending: added, toLength: previous.utf16.count, completion: handedOffCompletion)
                             } else {
-                                self.renderCurrentMode(force: force, completion: completion)
+                                self.renderCurrentMode(force: force, completion: handedOffCompletion)
                             }
                         } else if self.rendererBundleSchemeHandler == nil {
-                            completion?(.failed)
-                        } else if let completion {
-                            self.pendingHandshakeReloadCompletions.append(completion)
+                            handedOffCompletion?(.failed)
+                        } else if let handedOffCompletion {
+                            self.pendingHandshakeReloadCompletions.append(handedOffCompletion)
                         }
                     } else {
-                        completion?(.succeeded)
+                        readOwner.settle(.succeeded)
                     }
                 } catch let error as CocoaError where error.code == .userCancelled {
-                    completion?(.cancelled)
+                    readOwner.settle(.cancelled)
                 } catch {
                     self.handleRefreshFailure(error, manual: force, fromTail: following)
                     // If an early Follow refresh failed before ANY usable render (Preview OR Source)
@@ -4027,7 +4163,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                        self.isWebViewLoaded {
                         self.renderCurrentMode(force: true)
                     }
-                    completion?(.failed)
+                    readOwner.settle(.failed)
                 }
             }
         }

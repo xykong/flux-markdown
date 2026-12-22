@@ -44,6 +44,10 @@ final class IncidentDraft {
     var attachmentZipVerified = false
     var lastPreparedResourceDigests: [String: String] = [:]
     var preparedAttachmentJobKey: String?
+    /// Tracks which bucket key owns the currently displayed notes independently of
+    /// `preparedAttachmentJobKey` so round-robin cycling across 3+ archived drafts never
+    /// overwrites an unsent draft bucket (Q13-04).
+    var displayedNotesBucketKey: String?
     /// Preserves prior unsent notes keyed by job key when My Feedback switches a cached incident to
     /// a replacement persisted attachment job (H9-33).
     var archivedUnrelatedJobNotes: [String: String] = [:]
@@ -369,7 +373,15 @@ enum ErrorFeedback {
                 // verified material/notes/privacy defaults, and invalidate prior consent.
                 if let incomingKey = incoming.preparedAttachmentJobKey,
                    incomingKey != existing.preparedAttachmentJobKey {
-                    let priorBucket = existing.preparedAttachmentJobKey ?? "cached"
+                    let baseBucket = existing.displayedNotesBucketKey ?? existing.preparedAttachmentJobKey ?? "cached"
+                    var priorBucket = baseBucket
+                    if priorBucket == incomingKey || (existing.archivedUnrelatedJobNotes[priorBucket] != nil && existing.archivedUnrelatedJobNotes[priorBucket] != existing.notes) {
+                        var suffix = 2
+                        while existing.archivedUnrelatedJobNotes["\(baseBucket)#\(suffix)"] != nil || "\(baseBucket)#\(suffix)" == incomingKey {
+                            suffix += 1
+                        }
+                        priorBucket = "\(baseBucket)#\(suffix)"
+                    }
                     if !existing.notes.isEmpty && existing.notes != incoming.notes {
                         existing.archivedUnrelatedJobNotes[priorBucket] = existing.notes
                     }
@@ -391,6 +403,7 @@ enum ErrorFeedback {
                     existing.attachmentZipVerified = incoming.attachmentZipVerified
                     existing.lastPreparedResourceDigests = incoming.lastPreparedResourceDigests
                     existing.preparedAttachmentJobKey = incomingKey
+                    existing.displayedNotesBucketKey = incomingKey
                     existing.restoredUpload = incoming.restoredUpload
                     existing.uploadedAttachment = incoming.uploadedAttachment
                     existing.uploadedAttachmentReference = incoming.uploadedAttachmentReference
@@ -498,23 +511,66 @@ enum ErrorFeedback {
         }
         if Thread.isMainThread { post() } else { DispatchQueue.main.async(execute: post) }
     }
+    private struct DraftClearSnapshot: Equatable {
+        let textEditRevision: UInt64
+        let diagnosticsEditRevision: UInt64
+        let diagnosticsContentRevision: UInt64
+        let materialRevision: UInt64
+        let notes: String
+        let includeDiagnostics: Bool
+    }
+
+    private static func captureDraftClearSnapshot() -> [UUID: DraftClearSnapshot] {
+        drafts.mapValues {
+            DraftClearSnapshot(
+                textEditRevision: $0.textEditRevision,
+                diagnosticsEditRevision: $0.diagnosticsEditRevision,
+                diagnosticsContentRevision: $0.diagnosticsContentRevision,
+                materialRevision: $0.materialRevision,
+                notes: $0.notes,
+                includeDiagnostics: $0.includeDiagnostics
+            )
+        }
+    }
+
+    /// Evicts ONLY closed, unchanged drafts that were eligible at Clear request time and whose
+    /// incident did not survive the clear, preserving post-Clear edits and surviving incidents (Q13-02).
+    private static func evictClearedDrafts(captured eligible: [UUID: DraftClearSnapshot]) {
+        let survivingIncidentIDs = Set(store.incidents.map(\.id))
+        drafts = drafts.filter { id, draft in
+            if windows[id] != nil { return true }
+            if survivingIncidentIDs.contains(id) { return true }
+            guard let before = eligible[id] else { return true }
+            let current = DraftClearSnapshot(
+                textEditRevision: draft.textEditRevision,
+                diagnosticsEditRevision: draft.diagnosticsEditRevision,
+                diagnosticsContentRevision: draft.diagnosticsContentRevision,
+                materialRevision: draft.materialRevision,
+                notes: draft.notes,
+                includeDiagnostics: draft.includeDiagnostics
+            )
+            return current != before
+        }
+        draftOrder = draftOrder.filter { drafts[$0] != nil }
+    }
+
     @discardableResult
     static func clearHistory() -> Bool {
+        let eligibleDrafts = captureDraftClearSnapshot()
         let cleared = store.clear()
         if cleared {
-            drafts = drafts.filter { windows[$0.key] != nil }
-            draftOrder = draftOrder.filter { drafts[$0] != nil }
+            evictClearedDrafts(captured: eligibleDrafts)
         }
         notifyHistoryChanged()
         return cleared
     }
 
-    /// Asynchronously clears persisted error history without blocking the UI thread on file locks (Q12-10).
+    /// Asynchronously clears persisted error history without blocking the UI thread on file locks (Q12-10, Q13-02).
     static func clearHistoryAsync(timeout: TimeInterval = 2.0, completion: @escaping (Bool) -> Void) {
+        let eligibleDrafts = captureDraftClearSnapshot()
         store.clearAsync(timeout: timeout) { cleared in
             if cleared {
-                drafts = drafts.filter { windows[$0.key] != nil }
-                draftOrder = draftOrder.filter { drafts[$0] != nil }
+                evictClearedDrafts(captured: eligibleDrafts)
             }
             notifyHistoryChanged()
             completion(cleared)
@@ -525,7 +581,11 @@ enum ErrorFeedback {
     /// used by an already-open materials window before packaging or handoff (H10-02).
     static var liveGeneralDraftSnapshotProvider: ((UUID) -> IncidentDraft?)?
     static func text(_ key: String) -> String { NSLocalizedString(key, comment: "Error guidance and contextual feedback") }
-    static var isQuickLookProcess: Bool { Bundle.main.bundleIdentifier == "com.xykong.Markdown.QuickLook" }
+    static var isQuickLookProcessOverrideForTesting: Bool?
+    static var quickLookReportSenderForTesting: ((Data, Bool, @escaping (Bool) -> Void) -> Void)?
+    static var isQuickLookProcess: Bool {
+        isQuickLookProcessOverrideForTesting ?? (Bundle.main.bundleIdentifier == "com.xykong.Markdown.QuickLook")
+    }
     static var reportActionHelp: String {
         if isQuickLookProcess {
             return text("Opens FluxMarkdown to review this error and system information before you confirm on GitHub.")
@@ -616,26 +676,39 @@ enum ErrorFeedback {
             return
         }
         store.record(draft.incident)
-        if Bundle.main.bundleIdentifier == "com.xykong.Markdown.QuickLook" {
-            var request = IncidentFeedbackRequest(incident: draft.incident, includeDiagnostics: draft.includeDiagnostics, notes: String(draft.notes.prefix(600)))
+        if isQuickLookProcess {
+            // Preserve complete user notes through Quick Look handoff whenever within the
+            // 8,000-byte notes and 16,384-byte envelope limits; apply URL prefill shortening
+            // only when building the browser URL in the host app (Q13-05).
+            var request = IncidentFeedbackRequest(incident: draft.incident, includeDiagnostics: draft.includeDiagnostics, notes: draft.notes)
             request.review = review; request.includeDocument = draft.includeDocument
             if review, draft.includeDocument, let document = draft.materialContext?.document {
                 let transfer = IncidentDocumentTransfer(request: request, document: document, sample: draft.materialContext?.sample, displayName: draft.documentName.replacingOccurrences(of: "\\", with: "_"))
                 guard let data = try? JSONEncoder().encode(transfer), IncidentDocumentTransfer.decode(data) != nil else {
                     pending.remove(draft.incident.id); failure?(draft); return
                 }
-                SearchLaunchClient.reportDocumentError(data) { success in
+                let finish: (Bool) -> Void = { success in
                     pending.remove(draft.incident.id)
                     if !success { failure?(draft) }
                 }
+                if let sender = quickLookReportSenderForTesting {
+                    sender(data, true, finish)
+                } else {
+                    SearchLaunchClient.reportDocumentError(data, completion: finish)
+                }
                 return
             }
-            guard let data = try? JSONEncoder().encode(request), data.count <= 16384 else {
+            guard let data = try? JSONEncoder().encode(request), IncidentFeedbackRequest.decode(data) != nil else {
                 pending.remove(draft.incident.id); failure?(draft); return
             }
-            SearchLaunchClient.reportError(data) { success in
+            let finish: (Bool) -> Void = { success in
                 pending.remove(draft.incident.id)
                 if !success { failure?(draft) }
+            }
+            if let sender = quickLookReportSenderForTesting {
+                sender(data, false, finish)
+            } else {
+                SearchLaunchClient.reportError(data, completion: finish)
             }
         } else {
             if review {
@@ -786,7 +859,7 @@ enum ErrorFeedback {
     }
 
     static func prepareMaterials(_ draft: IncidentDraft) {
-        if Bundle.main.bundleIdentifier != "com.xykong.Markdown.QuickLook" { materialPresenter?(draft); return }
+        if !isQuickLookProcess { materialPresenter?(draft); return }
         let alert = NSAlert()
         alert.messageText = text("Attach Reproduction Materials…")
         alert.informativeText = text("Continue in FluxMarkdown to choose what to share. The displayed fragment will be passed to FluxMarkdown only if you continue. Nothing is uploaded yet.")
@@ -797,10 +870,15 @@ enum ErrorFeedback {
         }
         alert.addButton(withTitle: text("Continue in FluxMarkdown")); alert.addButton(withTitle: text("Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        var request = IncidentFeedbackRequest(incident: draft.incident, includeDiagnostics: draft.includeDiagnostics, notes: String(draft.notes.prefix(600)))
+        var request = IncidentFeedbackRequest(incident: draft.incident, includeDiagnostics: draft.includeDiagnostics, notes: draft.notes)
         request.materialReview = true; request.sample = draft.materialContext?.sample
-        guard let data = try? JSONEncoder().encode(request) else { showDraft(draft, failed: true); return }
-        SearchLaunchClient.reportError(data) { success in if !success { showDraft(draft, failed: true) } }
+        guard let data = try? JSONEncoder().encode(request), IncidentFeedbackRequest.decode(data) != nil else { showDraft(draft, failed: true); return }
+        let finish: (Bool) -> Void = { success in if !success { showDraft(draft, failed: true) } }
+        if let sender = quickLookReportSenderForTesting {
+            sender(data, false, finish)
+        } else {
+            SearchLaunchClient.reportError(data, completion: finish)
+        }
     }
     static func openFollowUp(_ incident: ErrorIncident) {
         if Bundle.main.bundleIdentifier != "com.xykong.Markdown.QuickLook" { showFollowUp?(); return }

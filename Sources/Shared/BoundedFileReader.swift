@@ -1395,6 +1395,9 @@ enum PreviewFileReader {
         /// Exact raw file bytes when the entire file fit within the preview limit (non-truncated),
         /// enabling byte-faithful reload synchronization for TSV documents without a second read (H8-04).
         var rawData: Data? = nil
+        /// True when descriptor or path revision changed while reading the snapshot so callers can
+        /// retry for a consistent size/content pair before size-dependent actions like Search (Q13-08).
+        var changedDuringRead: Bool = false
     }
     static let previewLimit = 500 * 1024
     /// Default bounded prefix-scan budget for ordinary non-append-only growing files in Follow mode (Q7-09).
@@ -1511,7 +1514,8 @@ enum PreviewFileReader {
             isTruncated: truncated,
             revision: revision,
             encoding: decoded.encoding,
-            rawData: truncated ? nil : prefix
+            rawData: truncated ? nil : prefix,
+            changedDuringRead: changedDuringRead
         )
         return (snapshot, preFileRevision, changedDuringRead)
     }

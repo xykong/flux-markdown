@@ -84,6 +84,14 @@ public class SharedPreferenceStore {
     var diskDataReaderForTesting: ((URL) throws -> Data)?
     var beforeMigrationLockForTesting: (() -> Void)?
     var migrationRetryDelayForTesting: TimeInterval = 1.0
+    private var _diskReloadCountForTesting: Int = 0
+    /// Counts disk reload attempts performed by this store instance for testing malformed-plist batching (Q13-18).
+    var diskReloadCountForTesting: Int {
+        queue.sync { _diskReloadCountForTesting }
+    }
+    func resetDiskReloadCountForTesting() {
+        queue.sync { _diskReloadCountForTesting = 0 }
+    }
     private static let maxAutomaticMigrationRetries = 5
 
     private static let processLockTableLock = NSLock()
@@ -478,6 +486,16 @@ public class SharedPreferenceStore {
 
     // MARK: - Reading
 
+    /// Returns one validated snapshot (with local dirty overlays applied) from at most ONE disk
+    /// reload attempt so batch observations and render setups never re-parse a malformed plist
+    /// once per key (Q13-18).
+    public func snapshot() -> [String: Any] {
+        queue.sync {
+            reloadIfNeeded()
+            return cache
+        }
+    }
+
     public func string(forKey key: String) -> String? {
         queue.sync {
             reloadIfNeeded()
@@ -745,6 +763,7 @@ public class SharedPreferenceStore {
     /// Must be called within `queue.sync`. Replays any pending local dirty keys on top of
     /// newly loaded disk contents so external writes never clobber unsaved local edits.
     private func reloadFromDisk() {
+        _diskReloadCountForTesting += 1
         let snapshot = Self.loadValidatedSnapshot(from: fileURL, afterReadHook: afterDiskReadBeforeFingerprintCapture)
         var loaded: [String: Any]
         if let dict = snapshot.dict {
