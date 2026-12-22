@@ -117,6 +117,7 @@ jobs:
           python3 scripts/tests/round2-scripts-hardening.test.py
           python3 scripts/tests/round6-scripts-hardening.test.py
           python3 scripts/tests/round7-scripts-hardening.test.py
+          python3 scripts/tests/round8-scripts-hardening.test.py
           python3 scripts/research/issue64-math/test_process_identity.py
           python3 - <<'PY'
           from pathlib import Path
@@ -133,3 +134,7 @@ jobs:
           bash scripts/test-install-signing.sh
           bash scripts/test-feedback-follow-up.sh
           bash scripts/test-recent-document-history.sh
+          probe_bin="$(mktemp -t flux-doc-menu-probe)"
+          trap 'rm -f "$probe_bin"' EXIT
+          swiftc -parse-as-library Sources/Shared/DocumentMenuPolicy.swift Sources/Shared/TabMRUController.swift Tests/DocumentMenuIntegration/Probe.swift -o "$probe_bin"
+          "$probe_bin"

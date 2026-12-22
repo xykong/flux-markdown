@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { prepareNextDelivery, deliverPending, verifyRemoteCheckpoint, reconcile } = require('../feishu-upstream-watch.cjs');
+const { prepareNextDelivery, deliverPending, verifyRemoteCheckpoint, reconcile, buildUpstreamMessage, makeSender } = require('../feishu-upstream-watch.cjs');
 
 const issue = {
   number: 5412,
@@ -406,4 +406,51 @@ test('B5-19: legacy delivered cursor canonicalizes metadata JSON and rejects inv
   });
   assert.equal(resOldTs.hasPending, true);
   assert.equal(resOldTs.status, 'pending-prepared');
+});
+
+test('B8-24: upstream status changes, comment edits, new comments, retries, and connection tests emit accurate headings with single URL', async () => {
+  const formatted = [];
+  const recordingSender = makeSender(issue.title, async (message) => {
+    formatted.push(message.content.text);
+  });
+
+  // 1. Baseline + status/label change (empty comments) -> heading MUST NOT say 新评论 and URL appears once!
+  const state = {};
+  prepareNextDelivery(state, issue, [], () => {}, { allowBaselineInit: true });
+  const closedIssue = { ...issue, state: 'closed', labels: [] };
+  prepareNextDelivery(state, closedIssue, [], () => {}, { allowBaselineInit: false });
+  assert.equal(state.pending.eventKind, 'issue_updated');
+  await deliverPending(state, recordingSender, () => {});
+  assert.match(formatted[0], /Issue #5412 · 已关闭/);
+  assert.doesNotMatch(formatted[0], /新评论/);
+  assert.equal(formatted[0].split(issue.html_url).length - 1, 1, 'Issue URL must appear exactly once');
+
+  // 2. New comment -> heading says 新评论 and URL appears once!
+  prepareNextDelivery(state, closedIssue, [comment], () => {}, { allowBaselineInit: false });
+  assert.equal(state.pending.eventKind, 'comment_created');
+  await deliverPending(state, recordingSender, () => {});
+  assert.match(formatted[1], /Issue #5412 · 新评论/);
+  assert.equal(formatted[1].split(comment.html_url).length - 1, 1, 'Comment URL must appear exactly once');
+
+  // 3. Edited comment -> heading says 评论（已修改） (never 新评论) and URL appears once!
+  const edited = { ...comment, updated_at: '2026-11-12T05:00:00Z', body: 'Updated content' };
+  prepareNextDelivery(state, closedIssue, [edited], () => {}, { allowBaselineInit: false });
+  assert.equal(state.pending.eventKind, 'comment_edited');
+  // Also verify retry preserves exact eventKind and heading!
+  prepareNextDelivery(state, closedIssue, [edited], () => {}, { allowBaselineInit: false, resolvePending: 'retry' });
+  await deliverPending(state, recordingSender, () => {});
+  assert.match(formatted[2], /Issue #5412 · 评论（已修改）/);
+  assert.doesNotMatch(formatted[2], /Issue #5412 · 新评论/);
+  assert.equal(formatted[2].split(edited.html_url).length - 1, 1, 'Edited comment URL must appear exactly once');
+
+  // 4. Connection test -> heading says 通知连接测试 and URL appears once!
+  const connMsg = buildUpstreamMessage('连接测试\n' + issue.html_url, {
+    eventKind: 'connection_test',
+    url: issue.html_url,
+    body: '连接测试',
+    issueTitle: issue.title,
+  }, issue.title);
+  assert.match(connMsg.content.text, /通知连接测试/);
+  assert.doesNotMatch(connMsg.content.text, /新评论/);
+  assert.equal(connMsg.content.text.split(issue.html_url).length - 1, 1);
 });

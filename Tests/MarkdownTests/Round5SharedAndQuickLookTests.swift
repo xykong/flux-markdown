@@ -6,29 +6,20 @@ import XCTest
 /// Comprehensive regression tests for Round 5 Codex Slice 2 & shared-core findings
 /// (S5-01..S5-35, H5-01, H5-08..H5-13, H5-16, H5-22, H5-24, B5-35, B5-36).
 final class Round5SharedAndQuickLookTests: XCTestCase {
+    private var isolation: TestEnvironmentIsolationGuard!
     private var tempDirs: [URL] = []
-    private var savedPrefProvider: (() -> AppearancePreference)!
-    private var savedQLPrefProvider: (() -> AppearancePreference)!
-    private var savedQLLocBootstrap: ((String) -> Void)!
-    private var savedAttachmentRoot: URL?
-    private var savedErrorPrefProvider: (() -> AppearancePreference)!
     private var isolatedDefaultsNames: [String] = []
 
     override func setUp() {
         super.setUp()
-        savedPrefProvider = NativeMagnifyingWebView.defaultAppearancePreferencesProvider
-        savedQLPrefProvider = PreviewViewController.defaultAppearancePreferencesProvider
-        savedQLLocBootstrap = PreviewViewController.localizationBootstrapper
-        savedAttachmentRoot = FeedbackAttachmentJob.directoryOverride
-        savedErrorPrefProvider = ErrorFeedback.preferenceProvider
+        // B8-19: Isolate ALL global providers including IncidentDraft.attachmentDirectoryOverride.
+        isolation = TestEnvironmentIsolationGuard(label: "r5-shared")
     }
 
     override func tearDown() {
-        NativeMagnifyingWebView.defaultAppearancePreferencesProvider = savedPrefProvider
-        PreviewViewController.defaultAppearancePreferencesProvider = savedQLPrefProvider
-        PreviewViewController.localizationBootstrapper = savedQLLocBootstrap
-        FeedbackAttachmentJob.directoryOverride = savedAttachmentRoot
-        ErrorFeedback.preferenceProvider = savedErrorPrefProvider
+        ErrorFeedback.clearHistory()
+        isolation?.tearDown()
+        isolation = nil
         for name in isolatedDefaultsNames {
             UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
         }
@@ -38,6 +29,17 @@ final class Round5SharedAndQuickLookTests: XCTestCase {
         }
         tempDirs.removeAll()
         super.tearDown()
+    }
+
+    /// Bounded synchronous waiter that stops immediately at deadline without leaving
+    /// self-rescheduling closures running past test teardown (B8-21).
+    private func waitUntil(timeout: TimeInterval = 5.0, pollInterval: TimeInterval = 0.02, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(pollInterval))
+        }
+        return condition()
     }
 
     private func makeTempDir(_ prefix: String) throws -> URL {
@@ -206,13 +208,11 @@ final class Round5SharedAndQuickLookTests: XCTestCase {
         themeSwitched.signal()
 
         // Wait for JS submission of the 2nd render (held open in pendingRenderCallback).
-        let submittedExp = expectation(description: "second render submitted")
-        func pollSubmitted() {
-            if renderedScripts.count >= 2 { submittedExp.fulfill() }
-            else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: pollSubmitted) }
+        let submitted = waitUntil(timeout: 5.0) { renderedScripts.count >= 2 }
+        XCTAssertTrue(submitted, "Timed out waiting for second render submission")
+        guard renderedScripts.count >= 2 else {
+            return XCTFail("Expected at least 2 rendered scripts, got \(renderedScripts.count)")
         }
-        pollSubmitted()
-        wait(for: [submittedExp], timeout: 5)
 
         // S5-06: Submitted renderMarkdown options must carry `"theme":"dark"` (not stale `"light"`).
         XCTAssertTrue(renderedScripts[1].contains("\"theme\":\"dark\""), "Fresh dark theme must win after async analysis")
@@ -758,7 +758,9 @@ final class Round5SharedAndQuickLookTests: XCTestCase {
 
     func testH5_09_H5_10_S5_28_OffMainThreadPrepareExpectedKeyDeleteAndFailureStatusSync() throws {
         let dir = try makeTempDir("win-upload-r5")
+        let stagingDir = dir.appendingPathComponent("staging", isDirectory: true)
         FeedbackAttachmentJob.directoryOverride = dir.appendingPathComponent("uploads", isDirectory: true)
+        IncidentDraft.attachmentDirectoryOverride = stagingDir
         let doc = dir.appendingPathComponent("doc.md")
         try "# Doc\n".write(to: doc, atomically: true, encoding: .utf8)
 
@@ -767,14 +769,14 @@ final class Round5SharedAndQuickLookTests: XCTestCase {
         draft.materialContext = .captured(document: "# Doc\n", url: doc, first: nil, last: nil)
 
         let win = IncidentReportWindow(draft: draft)
-        // Wait for initial local ZIP preparation.
-        let zipReady = expectation(description: "ZIP ready")
-        func pollReady() {
-            if win.isRevealEnabledForTesting { zipReady.fulfill() }
-            else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: pollReady) }
-        }
-        pollReady()
-        wait(for: [zipReady], timeout: 5)
+        defer { win.window?.close() }
+        // Wait for initial local ZIP preparation with bounded polling (B8-21).
+        XCTAssertTrue(waitUntil(timeout: 5.0) { win.isRevealEnabledForTesting }, "Timed out waiting for initial ZIP preparation")
+        let stagedZip = try XCTUnwrap(draft.attachmentURL)
+        XCTAssertTrue(
+            stagedZip.standardizedFileURL.path.hasPrefix(stagingDir.standardizedFileURL.path + "/"),
+            "Prepared ZIP must stay strictly inside isolated staging directory"
+        )
 
         // Inject failing attachment client & main-thread probe for FeedbackAttachmentJob.prepare!
         var prepareRanOnMainThread: Bool?
@@ -786,16 +788,12 @@ final class Round5SharedAndQuickLookTests: XCTestCase {
         }
 
         win.clickSubmitForTesting()
-        let uploadFailed = expectation(description: "upload failed and updated attachmentInfo")
-        func pollFailed() {
-            if win.statusTextForTesting.contains("failed") && win.isSubmitEnabledForTesting {
-                uploadFailed.fulfill()
-            } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: pollFailed)
-            }
-        }
-        pollFailed()
-        wait(for: [uploadFailed], timeout: 10)
+        XCTAssertTrue(
+            waitUntil(timeout: 10.0, pollInterval: 0.05) {
+                win.statusTextForTesting.contains("failed") && win.isSubmitEnabledForTesting
+            },
+            "Timed out waiting for upload failure and attachmentInfo update"
+        )
 
         // S5-28 / H5-12: FeedbackAttachmentJob.prepare ran OFF the main thread!
         XCTAssertEqual(prepareRanOnMainThread, false, "FeedbackAttachmentJob.prepare must run off the main thread")

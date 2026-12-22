@@ -143,7 +143,11 @@ for (const filePath of files) {
     } catch {
       decoded = targetPath;
     }
-    const candidate = path.resolve(baseDir, decoded);
+    // Resolve single-leading-slash repository-root Markdown links (e.g. `/Makefile`) under the
+    // checkout root instead of the OS filesystem root; protocol-relative `//...` is excluded above (B8-23).
+    const candidate = decoded.startsWith('/')
+      ? path.resolve(root, decoded.slice(1))
+      : path.resolve(baseDir, decoded);
     if (!fs.existsSync(candidate)) {
       const loc = line ? `${relDisplay}:${line}` : relDisplay;
       process.stderr.write(`[link-check] MISSING: ${loc} -> ${href}\n`);

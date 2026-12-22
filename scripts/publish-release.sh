@@ -93,8 +93,15 @@ VERSIONED_STATE_FILE="build/artifacts/publication-status-v${NEW_FULL_VERSION}.tx
 
 resolve_canonical_release_repo
 verify_origin_matches_target_repo
-# Serialize prepare, publish and delete for the same repo + version via shared OS flock (P1-01, B7-08).
+# Serialize checkout operations (FD 7) before per-version lock (FD 8) so concurrent prepare/publish
+# can never interleave .version/CHANGELOG/tags/appcast (P1-01, B7-08, B8-03).
 LOCK_ACQUIRE_ATTEMPTED=1
+acquire_checkout_release_lock "$TARGET_REPO"
+LOCKED_VERSION=$(tr -d '[:space:]' < .version)
+if [ "$LOCKED_VERSION" != "$NEW_FULL_VERSION" ]; then
+    echo "❌ .version changed from '$NEW_FULL_VERSION' to '$LOCKED_VERSION' while waiting for checkout lock; aborting." >&2
+    exit 1
+fi
 acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
 LOCK_HELD=1
 record "in-progress: $STAGE (v$NEW_FULL_VERSION)"

@@ -109,10 +109,71 @@ verify_github_repo_access() {
     rm -f "$err_file"
 }
 
+RELEASE_CHECKOUT_LOCK_ACQUIRED=false
+RELEASE_CHECKOUT_LOCK_FILE=""
 RELEASE_OP_LOCK_ACQUIRED=false
 RELEASE_OP_LOCK_FILE=""
 
-# OS-managed exclusive flock(2) on FD 8 coordinating release publication and deletion
+_acquire_flock_fd() {
+    local fd_num="$1"
+    local lock_file="$2"
+    local timeout="$3"
+    if [ -L "$lock_file" ] || [ -d "$lock_file" ]; then
+        echo "❌ Refusing unsafe release lock path: $lock_file" >&2
+        return 1
+    fi
+    if [ "$fd_num" = "7" ]; then
+        exec 7<>"$lock_file"
+    else
+        exec 8<>"$lock_file"
+    fi
+    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=time,sleep -e '
+        my ($fd, $timeout) = @ARGV;
+        open(my $fh, "+<&=", $fd) or die "fdopen $fd failed: $!\n";
+        my $deadline = time() + $timeout;
+        while (1) {
+            exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+            exit 11 if time() >= $deadline;
+            sleep 0.05;
+        }
+    ' "$fd_num" "$timeout"; then
+        if [ "$fd_num" = "7" ]; then
+            { exec 7>&-; } 2>/dev/null || true
+        else
+            { exec 8>&-; } 2>/dev/null || true
+        fi
+        echo "❌ Timed out waiting for concurrent release lock: $lock_file" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Checkout-wide OS flock(2) on FD 7 acquired BEFORE reading .version/git state so two
+# concurrent release bumps (e.g., major + minor) or publish runs can never interleave
+# working tree files, staging area, tags, or branch pushes (B8-03).
+# Lock order invariant (deadlock-free): ALWAYS acquire checkout lock (FD 7) before version lock (FD 8).
+acquire_checkout_release_lock() {
+    local repo="$1"
+    local timeout="${FLUX_RELEASE_LOCK_TIMEOUT:-60}"
+    local git_common_dir safe_repo
+    git_common_dir=$(git rev-parse --git-common-dir 2>/dev/null || printf '.git')
+    safe_repo=$(printf '%s' "$repo" | tr -c 'A-Za-z0-9._-' '_')
+    mkdir -p "$git_common_dir"
+    RELEASE_CHECKOUT_LOCK_FILE="${git_common_dir}/flux-release-checkout-${safe_repo}.flock"
+    _acquire_flock_fd 7 "$RELEASE_CHECKOUT_LOCK_FILE" "$timeout" || return 1
+    RELEASE_CHECKOUT_LOCK_ACQUIRED=true
+    return 0
+}
+
+release_checkout_release_lock() {
+    if [ "${RELEASE_CHECKOUT_LOCK_ACQUIRED:-false}" = true ]; then
+        /usr/bin/perl -MFcntl=:flock -e 'open(my $fh, "+<&=", 7) && flock($fh, LOCK_UN);' 2>/dev/null || true
+        { exec 7>&-; } 2>/dev/null || true
+        RELEASE_CHECKOUT_LOCK_ACQUIRED=false
+    fi
+}
+
+# OS-managed exclusive flock(2) on FD 8 coordinating release preparation, publication and deletion
 # for the same repository + version so concurrent publish/delete cannot race (P1-01).
 acquire_release_operation_lock() {
     local repo="$1"
@@ -123,25 +184,7 @@ acquire_release_operation_lock() {
     safe_repo=$(printf '%s' "$repo" | tr -c 'A-Za-z0-9._-' '_')
     mkdir -p "$git_common_dir"
     RELEASE_OP_LOCK_FILE="${git_common_dir}/flux-release-${safe_repo}-${version}.flock"
-    if [ -L "$RELEASE_OP_LOCK_FILE" ] || [ -d "$RELEASE_OP_LOCK_FILE" ]; then
-        echo "❌ Refusing unsafe release operation lock path: $RELEASE_OP_LOCK_FILE" >&2
-        return 1
-    fi
-    exec 8<>"$RELEASE_OP_LOCK_FILE"
-    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=time,sleep -e '
-        my $timeout = shift @ARGV;
-        open(my $fh, "+<&=", 8) or die "fdopen 8 failed: $!\n";
-        my $deadline = time() + $timeout;
-        while (1) {
-            exit 0 if flock($fh, LOCK_EX | LOCK_NB);
-            exit 11 if time() >= $deadline;
-            sleep 0.05;
-        }
-    ' "$timeout"; then
-        { exec 8>&-; } 2>/dev/null || true
-        echo "❌ Timed out waiting for concurrent release lock: $RELEASE_OP_LOCK_FILE" >&2
-        return 1
-    fi
+    _acquire_flock_fd 8 "$RELEASE_OP_LOCK_FILE" "$timeout" || return 1
     RELEASE_OP_LOCK_ACQUIRED=true
     return 0
 }
@@ -152,4 +195,5 @@ release_release_operation_lock() {
         { exec 8>&-; } 2>/dev/null || true
         RELEASE_OP_LOCK_ACQUIRED=false
     fi
+    release_checkout_release_lock
 }

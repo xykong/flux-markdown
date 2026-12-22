@@ -15,17 +15,49 @@ SUCCESS=0
 pid_lstart() {
     LC_ALL=C /bin/ps -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//'
 }
+pid_lstart_retry() {
+    local pid=$1 val="" i=0
+    while [ "$i" -lt 6 ]; do
+        val=$(pid_lstart "$pid")
+        if [ -n "$val" ]; then printf '%s' "$val"; return 0; fi
+        kill -0 "$pid" 2>/dev/null || return 0
+        sleep 0.05
+        i=$((i+1))
+    done
+}
 pid_ppid() {
     LC_ALL=C /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' '
 }
 stop_owned_http_server() {
-    [ -n "$HTTP_PID" ] && [ -n "$HTTP_LSTART" ] || return 0
-    if [ "$(pid_lstart "$HTTP_PID")" = "$HTTP_LSTART" ] && [ "$(pid_ppid "$HTTP_PID")" = "$$" ]; then
-        kill -TERM "$HTTP_PID" >/dev/null 2>&1 || true
+    [ -n "$HTTP_PID" ] || return 0
+    if ! kill -0 "$HTTP_PID" 2>/dev/null; then
         wait "$HTTP_PID" 2>/dev/null || true
+        HTTP_PID=""
+        HTTP_LSTART=""
+        return 0
     fi
+    if [ -z "$HTTP_LSTART" ] || [ "$(pid_lstart "$HTTP_PID")" != "$HTTP_LSTART" ] || [ "$(pid_ppid "$HTTP_PID")" != "$$" ]; then
+        return 1
+    fi
+    kill -TERM "$HTTP_PID" >/dev/null 2>&1 || true
+    local ticks=0
+    while kill -0 "$HTTP_PID" 2>/dev/null && [ "$ticks" -lt 25 ]; do
+        sleep 0.1
+        ticks=$((ticks + 1))
+    done
+    if kill -0 "$HTTP_PID" 2>/dev/null; then
+        if [ "$(pid_lstart "$HTTP_PID")" = "$HTTP_LSTART" ] && [ "$(pid_ppid "$HTTP_PID")" = "$$" ]; then
+            kill -KILL "$HTTP_PID" >/dev/null 2>&1 || true
+            sleep 0.1
+        fi
+    fi
+    if kill -0 "$HTTP_PID" 2>/dev/null; then
+        return 1
+    fi
+    wait "$HTTP_PID" 2>/dev/null || true
     HTTP_PID=""
     HTTP_LSTART=""
+    return 0
 }
 
 SIGNAL_EXIT=0
@@ -36,7 +68,10 @@ cleanup() {
         code="$SIGNAL_EXIT"
     fi
     if [ "$SUCCESS" -ne 1 ]; then
-        stop_owned_http_server
+        if ! stop_owned_http_server; then
+            echo "⚠️  Could not confirm loopback HTTP server shutdown (pid=${HTTP_PID:-unknown}); retaining diagnostics at $WORK_DIR" >&2
+            exit "$code"
+        fi
         if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
             rm -rf "$WORK_DIR"
         fi
@@ -159,10 +194,12 @@ ln -sf "$UPDATE_ZIP" "$SERVE_DIR/$ZIP_REL_PATH"
 APPCAST_PATH="$SERVE_DIR/appcast.xml"
 SERVER_INFO="$WORK_DIR/server.json"
 SERVER_PID_FILE="$WORK_DIR/server.pid"
+HANDOFF_FILE="$WORK_DIR/server-handoff.ready"
 
 python3 -c '
-import functools, http.server, json, os, pathlib, socketserver, subprocess, sys
-serve_dir, info_path, pid_path = sys.argv[1:4]
+import functools, http.server, json, os, pathlib, socketserver, subprocess, sys, threading, time
+serve_dir, info_path, pid_path, parent_pid_str, handoff_path = sys.argv[1:6]
+parent_pid = int(parent_pid_str)
 handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=serve_dir)
 class QuietServer(socketserver.TCPServer):
     allow_reuse_address = True
@@ -171,16 +208,35 @@ with QuietServer(("127.0.0.1", 0), handler) as httpd:
     pid = os.getpid()
     lstart = " ".join(subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "lstart="], text=True, env=dict(os.environ, LC_ALL="C")).split())
     pathlib.Path(pid_path).write_text(str(pid), encoding="utf-8")
-    pathlib.Path(info_path).write_text(json.dumps({"host": "127.0.0.1", "port": port, "pid": pid, "lstart": lstart}), encoding="utf-8")
+    tmp_info = info_path + ".tmp"
+    pathlib.Path(tmp_info).write_text(json.dumps({"host": "127.0.0.1", "port": port, "pid": pid, "lstart": lstart}), encoding="utf-8")
+    os.replace(tmp_info, info_path)
+    # Monitor parent liveness until explicit handoff so early interruption never orphans the server (B8-25).
+    def watch_parent():
+        while not os.path.exists(handoff_path):
+            if os.getppid() != parent_pid:
+                httpd.shutdown()
+                return
+            try:
+                os.kill(parent_pid, 0)
+            except OSError:
+                httpd.shutdown()
+                return
+            time.sleep(0.1)
+    threading.Thread(target=watch_parent, daemon=True).start()
     httpd.serve_forever()
-' "$SERVE_DIR" "$SERVER_INFO" "$SERVER_PID_FILE" >/dev/null 2>&1 &
+' "$SERVE_DIR" "$SERVER_INFO" "$SERVER_PID_FILE" "$$" "$HANDOFF_FILE" >/dev/null 2>&1 &
 HTTP_PID=$!
+# Capture child identity immediately at launch BEFORE waiting for server.json (B8-25).
+HTTP_LSTART=$(pid_lstart_retry "$HTTP_PID")
 
 PORT=""
 for _ in $(seq 1 50); do
     if [ -s "$SERVER_INFO" ]; then
         PORT=$(python3 -c 'import json, pathlib, sys; print(json.loads(pathlib.Path(sys.argv[1]).read_text())["port"])' "$SERVER_INFO")
-        HTTP_LSTART=$(python3 -c 'import json, pathlib, sys; print(json.loads(pathlib.Path(sys.argv[1]).read_text()).get("lstart", ""))' "$SERVER_INFO")
+        if [ -z "$HTTP_LSTART" ]; then
+            HTTP_LSTART=$(python3 -c 'import json, pathlib, sys; print(json.loads(pathlib.Path(sys.argv[1]).read_text()).get("lstart", ""))' "$SERVER_INFO")
+        fi
         break
     fi
     sleep 0.05
@@ -409,7 +465,7 @@ fi
 if [ "${FLUX_LOCAL_UPDATE_STOP_SERVER:-0}" = "1" ]; then
     stop_owned_http_server
 else
-    # Generate identity-checked cleanup helper so stale PIDs are never signaled after reuse (B7-26).
+    # Generate identity-checked cleanup helper BEFORE releasing server parent-liveness guard (B7-26, B8-25).
     cat > "$WORK_DIR/stop-server.sh" <<STOP_EOF
 #!/bin/bash
 set -euo pipefail
@@ -431,6 +487,7 @@ if cur_lstart == expected_lstart and 'SimpleHTTPRequestHandler' in cur_cmd:
 PY
 STOP_EOF
     chmod 700 "$WORK_DIR/stop-server.sh"
+    : > "$HANDOFF_FILE"
 fi
 
 SUCCESS=1

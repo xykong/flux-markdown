@@ -39,10 +39,25 @@ if export_evidence.get('candidatePDFSha256') != actual_candidate_sha:
     raise SystemExit(
         f"candidate.pdf SHA-256 mismatch (evidence={export_evidence.get('candidatePDFSha256')!r}, actual={actual_candidate_sha!r})"
     )
-source_commit = str(export_evidence.get('sourceCommit') or export_evidence.get('candidateCommit') or '').strip()
-if not source_commit:
-    raise SystemExit('Missing sourceCommit in app-export-evidence.json')
-candidate_commit_short = source_commit[:7]
+candidate_commit = str(export_evidence.get('candidateCommit') or '').strip()
+if not candidate_commit:
+    legacy_source = str(export_evidence.get('sourceCommit') or '').strip()
+    if legacy_source and export_evidence.get('candidateProvenance') != 'unknown':
+        candidate_commit = legacy_source
+runner_commit = str(export_evidence.get('runnerCommit') or '').strip()
+candidate_provenance = str(export_evidence.get('candidateProvenance') or ('verified' if candidate_commit else 'unknown')).strip()
+executable_sha = str(export_evidence.get('executableSha256') or '').strip()
+if not candidate_commit and not executable_sha:
+    raise SystemExit('Missing both candidateCommit and executableSha256 in app-export-evidence.json')
+if candidate_commit:
+    candidate_display = candidate_commit[:7]
+    if runner_commit and runner_commit != candidate_commit:
+        candidate_display += f'（验证脚本：{runner_commit[:7]}）'
+else:
+    candidate_display = f'未知提交（可执行文件 sha256:{executable_sha[:12]}'
+    if runner_commit:
+        candidate_display += f'，验证脚本：{runner_commit[:7]}'
+    candidate_display += '）'
 # PDF-point viewports, checked against the original complete pages. No formula is re-typeset here.
 reference_boxes = {
 'M01': (64,157,114,176), 'M02': (64,196,99,214), 'M03': (64,230,114,251),
@@ -88,9 +103,9 @@ page=r'''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="vie
 links=[]
 for path,label,name in [(reference_path,'独立参照 PDF','reference.pdf'),(out/'candidate.pdf','App 输出 PDF','candidate.pdf'),(out/'numbering-contracts.pdf','补充编号案例 PDF','numbering-contracts.pdf')]:
     links.append(f'<a download="{name}" href="{uri(path,"application/pdf")}">{label}</a>')
-page=page.replace('__ROWS__',''.join(rows)).replace('__LINKS__',''.join(links)).replace('__CANDIDATE_COMMIT__',html.escape(candidate_commit_short))
+page=page.replace('__ROWS__',''.join(rows)).replace('__LINKS__',''.join(links)).replace('__CANDIDATE_COMMIT__',html.escape(candidate_display))
 (out/'index.html').write_text(page)
-manifest={'layout':'one item per row; reference / actual output / feedback','candidateCommit':source_commit,'reviewerSignOff':False,'originalCases':len(cases),'referencePDF':str(reference_path.relative_to(root)),'referenceCropBoxes':reference_boxes,'candidateCropBoxes':candidate_boxes,'files':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in [reference_path,out/'candidate.pdf',out/'app-export-evidence.json',out/'index.html',*sorted(items.glob('*.png'))]}}
+manifest={'layout':'one item per row; reference / actual output / feedback','candidateCommit':candidate_commit or 'unknown','candidateProvenance':candidate_provenance,'candidateExecutableSha256':executable_sha or None,'runnerCommit':runner_commit or None,'reviewerSignOff':False,'originalCases':len(cases),'referencePDF':str(reference_path.relative_to(root)),'referenceCropBoxes':reference_boxes,'candidateCropBoxes':candidate_boxes,'files':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in [reference_path,out/'candidate.pdf',out/'app-export-evidence.json',out/'index.html',*sorted(items.glob('*.png'))]}}
 receipt_path = out / 'human-review.json'
 manifest['reviewStatus'] = 'pending'
 if receipt_path.exists():

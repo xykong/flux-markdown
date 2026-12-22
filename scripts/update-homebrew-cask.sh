@@ -78,6 +78,11 @@ if [ ! -d "$TAP_DIR/.git" ] && ! git -C "$TAP_DIR" rev-parse --git-dir >/dev/nul
     echo "❌ Error: homebrew-tap git repository not found at $TAP_DIR" >&2
     exit 1
 fi
+# Canonicalize TAP_DIR to an absolute path BEFORE deriving lock/cask paths or `cd "$TAP_DIR"`
+# so relative HOMEBREW_TAP_DIR values (e.g. build/test-tap) never resolve twice (B8-06).
+TAP_DIR=$(cd "$TAP_DIR" && pwd)
+CASK_FILE="$TAP_DIR/$CASK_REL"
+OFFICIAL_CASK_FILE="$TAP_DIR/$OFFICIAL_REL"
 
 TAP_LOCK_FILE="$TAP_DIR/.flux-cask-update.flock"
 TAP_LOCK_ACQUIRED=false

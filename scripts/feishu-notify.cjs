@@ -220,8 +220,14 @@ function buildMessage(event, payload, mention = '') {
   let link = item?.html_url || repo.html_url;
   if (payload.pull_request?.merged && payload.action === 'closed') action = '已合并';
   if (payload.comment) {
-    action = event === 'pull_request_review_comment' ? '代码行评论' : '新评论';
-    if (payload.action !== 'created') action += `（${actions[payload.action] || clean(payload.action, 80)}）`;
+    if (event === 'pull_request_review_comment') {
+      action = '代码行评论';
+      if (payload.action !== 'created') action += `（${actions[payload.action] || clean(payload.action, 80)}）`;
+    } else if (payload.action === 'created') {
+      action = '新评论';
+    } else {
+      action = `评论（${actions[payload.action] || clean(payload.action, 80)}）`;
+    }
     detail = [payload.comment.path, payload.comment.body].filter(Boolean).join('\n');
     link = payload.comment.html_url || link;
   }

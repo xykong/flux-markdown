@@ -285,9 +285,14 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
 
   const currentMeta = metadata(issue);
   if (state.metadata !== currentMeta) {
+    const statusAction = issue.state === 'closed' ? 'closed' : 'edited';
+    const bodyOnly = clean(`Parameter Foundry 上游申请有更新\n${issue.title}\n状态：${issue.state}\n标签：${issue.labels.map(l => l.name).join(', ')}`);
     state.pending = {
+      eventKind: 'issue_updated',
+      action: statusAction,
       url: issue.html_url,
-      text: clean(`Parameter Foundry 上游申请有更新\n${issue.title}\n状态：${issue.state}\n标签：${issue.labels.map(l => l.name).join(', ')}\n${issue.html_url}`),
+      body: bodyOnly,
+      text: clean(`${bodyOnly}\n${issue.html_url}`),
       issueTitle: issue.title,
       nextState: { metadata: currentMeta },
     };
@@ -297,9 +302,15 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
 
   for (const c of comments) {
     if (sameTimestampInstant(state.comments[c.id], c.updated_at)) continue;
+    const isEdit = Boolean(state.comments[c.id]);
+    const bodyOnly = clean(`Parameter Foundry 上游申请 · ${isEdit ? '评论已编辑' : '新评论'}\n${c.user?.login || 'GitHub'}\n${String(c.body || '').slice(0, 700)}`);
     state.pending = {
+      eventKind: isEdit ? 'comment_edited' : 'comment_created',
+      action: isEdit ? 'edited' : 'created',
+      actor: c.user?.login || 'GitHub',
       url: c.html_url,
-      text: clean(`Parameter Foundry 上游申请 · ${state.comments[c.id] ? '评论已编辑' : '新评论'}\n${c.user?.login || 'GitHub'}\n${String(c.body || '').slice(0, 700)}\n${c.html_url}`),
+      body: bodyOnly,
+      text: clean(`${bodyOnly}\n${c.html_url}`),
       issueTitle: issue.title,
       nextState: { commentId: String(c.id), updatedAt: c.updated_at },
     };
@@ -356,17 +367,63 @@ async function reconcile(state, issue, comments, send, save, options = {}) {
   }
 }
 
-function makeSender(issueTitle) {
-  return async (text) => sendMessage(buildMessage('issue_comment', {
-    repository: { full_name: 'xykong/flux-markdown · Parameter Foundry upstream' },
-    issue: { number: 5412, title: issueTitle },
-    action: 'created',
-    sender: { login: 'upstream-watch' },
-    comment: { body: text, html_url: text.split('\n').at(-1) },
-  }, process.env.FEISHU_MENTION_OPEN_ID), {
-    url: process.env.FEISHU_WEBHOOK_URL,
-    secret: process.env.FEISHU_WEBHOOK_SECRET,
-  });
+function buildUpstreamMessage(text, pending, issueTitle, mention = '') {
+  const url = String(pending?.url || String(text || '').split('\n').at(-1) || '').trim();
+  let detailBody = typeof pending?.body === 'string' && pending.body.length > 0 ? pending.body : String(text || '');
+  if (url) {
+    const lines = detailBody.split('\n');
+    if (lines.length > 1 && lines[lines.length - 1].trim() === url) {
+      lines.pop();
+      detailBody = lines.join('\n');
+    }
+  }
+  let eventKind = pending?.eventKind;
+  if (!eventKind) {
+    if (pending?.nextState && pending.nextState.metadata !== undefined) {
+      eventKind = 'issue_updated';
+    } else if (String(text || '').includes('评论已编辑')) {
+      eventKind = 'comment_edited';
+    } else {
+      eventKind = 'comment_created';
+    }
+  }
+  const repository = { full_name: 'xykong/flux-markdown · Parameter Foundry upstream', html_url: url };
+  const title = pending?.issueTitle || issueTitle || 'Parameter Foundry #5412';
+
+  if (eventKind === 'connection_test') {
+    return buildMessage('workflow_dispatch', {
+      repository,
+      issue: { number: 5412, title, body: detailBody, html_url: url },
+      action: 'test',
+      sender: { login: 'upstream-watch' },
+    }, mention);
+  }
+  if (eventKind === 'issue_updated') {
+    return buildMessage('issues', {
+      repository,
+      issue: { number: 5412, title, body: detailBody, html_url: url },
+      action: pending?.action || 'edited',
+      sender: { login: 'upstream-watch' },
+    }, mention);
+  }
+  const commentAction = eventKind === 'comment_edited' ? 'edited' : (pending?.action || 'created');
+  return buildMessage('issue_comment', {
+    repository,
+    issue: { number: 5412, title, html_url: url },
+    action: commentAction,
+    sender: { login: pending?.actor || 'upstream-watch' },
+    comment: { body: detailBody, html_url: url },
+  }, mention);
+}
+
+function makeSender(issueTitle, sendImpl = sendMessage) {
+  return async (text, pending) => sendImpl(
+    buildUpstreamMessage(text, pending, issueTitle, process.env.FEISHU_MENTION_OPEN_ID),
+    {
+      url: process.env.FEISHU_WEBHOOK_URL,
+      secret: process.env.FEISHU_WEBHOOK_SECRET,
+    }
+  );
 }
 
 async function runPrepare({ github, context, core }) {
@@ -385,7 +442,14 @@ async function runPrepare({ github, context, core }) {
 
   if (context.payload.inputs?.test_connection === 'true') {
     const send = makeSender(issue.title);
-    await send(`Parameter Foundry 上游通知连接测试：仅监控 #5412，新评论和状态变化将转发到本群。\n${issue.html_url}`);
+    const bodyOnly = 'Parameter Foundry 上游通知连接测试：仅监控 #5412，新评论和状态变化将转发到本群。';
+    await send(`${bodyOnly}\n${issue.html_url}`, {
+      eventKind: 'connection_test',
+      action: 'test',
+      url: issue.html_url,
+      body: bodyOnly,
+      issueTitle: issue.title,
+    });
   }
 
   const result = prepareNextDelivery(state, issue, comments, save, { allowBaselineInit, resolvePending, legacyCursor, restoredFromV1 });
@@ -417,6 +481,8 @@ module.exports = {
   deliverPending,
   verifyRemoteCheckpoint,
   reconcile,
+  buildUpstreamMessage,
+  makeSender,
   runPrepare,
   runDeliver,
   run,

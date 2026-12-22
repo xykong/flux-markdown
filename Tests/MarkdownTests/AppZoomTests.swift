@@ -144,24 +144,95 @@ final class AppZoomTests: XCTestCase {
         XCTAssertEqual(webView.scripts.last, "window.stepReadingZoom?.(null)")
     }
 
-    func testZoomNotificationNames_allThreeExist() {
-        let _ = Notification.Name.zoomIn
-        let _ = Notification.Name.zoomOut
-        let _ = Notification.Name.resetZoom
+    private final class AlwaysKeyWindow: NSWindow {
+        override var isKeyWindow: Bool { true }
     }
 
-    func testMainAppRegistersMenuKeyboardShortcutsForZoomInOutAndReset() throws {
+    func testZoomNotificationNames_allThreeAreDistinct() {
+        let names = [
+            Notification.Name.zoomIn,
+            Notification.Name.zoomOut,
+            Notification.Name.resetZoom,
+        ]
+        XCTAssertEqual(Set(names.map(\.rawValue)).count, 3, "All three zoom notifications must have distinct raw values")
+        XCTAssertEqual(Notification.Name.zoomIn.rawValue, "zoomIn")
+        XCTAssertEqual(Notification.Name.zoomOut.rawValue, "zoomOut")
+        XCTAssertEqual(Notification.Name.resetZoom.rawValue, "resetZoom")
+    }
+
+    func testMenuActionShortcutNotificationAndCoordinatorZoomDirectionMatchAsTuples() throws {
+        // B8-30: Drive each menu action's shortcut, posted notification, and real MarkdownWebView.Coordinator
+        // handler as a coupled tuple so swapping or aliasing any command fails deterministically.
+        let (pref, cleanup) = try makeIsolatedPreferences(zoom: 1.5)
+        defer { cleanup() }
+        let isolation = TestEnvironmentIsolationGuard(label: "app-zoom-wiring")
+        defer { isolation.tearDown() }
+
+        let parent = MarkdownWebView(
+            content: "# Zoom",
+            fileURL: nil,
+            appearanceMode: .light,
+            viewMode: .preview
+        )
+        let coordinator = parent.makeCoordinator()
+        let webView = RecordingMagnifyingWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300), configuration: WKWebViewConfiguration())
+        webView.appearancePreferences = pref
+        let window = AlwaysKeyWindow(
+            contentRect: NSRect(x: -10000, y: -10000, width: 400, height: 300),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = webView
+        coordinator.currentWebView = webView
+        defer {
+            coordinator.currentWebView = nil
+            window.contentView = nil
+            window.close()
+        }
+
+        let cases: [(action: NativeMagnifyingWebView.ZoomKeyAction, shortcut: Character, notification: Notification.Name, expectedScript: String)] = [
+            (.reset, "0", .resetZoom, "window.stepReadingZoom?.(null)"),
+            (.zoomIn, "=", .zoomIn, "window.stepReadingZoom?.(0.1)"),
+            (.zoomOut, "-", .zoomOut, "window.stepReadingZoom?.(-0.1)"),
+        ]
+
+        XCTAssertEqual(NativeMagnifyingWebView.ZoomKeyAction.menuOrder, [.reset, .zoomIn, .zoomOut])
+
+        for item in cases {
+            XCTAssertEqual(item.action.shortcutCharacter, item.shortcut)
+            XCTAssertEqual(item.action.notificationName, item.notification)
+            XCTAssertEqual(
+                NativeMagnifyingWebView.zoomKeyAction(for: [.command], charactersIgnoringModifiers: String(item.shortcut)),
+                item.action,
+                "Shortcut '\(item.shortcut)' must map to \(item.action)"
+            )
+
+            var observedNames: [Notification.Name] = []
+            let token = NotificationCenter.default.addObserver(
+                forName: item.notification,
+                object: nil,
+                queue: nil
+            ) { note in
+                observedNames.append(note.name)
+            }
+            defer { NotificationCenter.default.removeObserver(token) }
+
+            webView.scripts.removeAll()
+            item.action.postNotification(to: .default)
+            XCTAssertEqual(observedNames, [item.notification], "Menu action \(item.action) must post \(item.notification.rawValue)")
+            XCTAssertEqual(webView.scripts, [item.expectedScript], "Coordinator must dispatch \(item.expectedScript) for \(item.action)")
+        }
+
+        // Confirm MarkdownApp binds its menu directly from ZoomKeyAction.menuOrder with matching shortcut + postNotification().
         let source = try String(
             contentsOf: projectRoot().appendingPathComponent("Sources/Markdown/MarkdownApp.swift"),
             encoding: .utf8
         )
-
-        XCTAssertTrue(source.contains("NotificationCenter.default.post(name: .zoomIn, object: nil)"))
-        XCTAssertTrue(source.contains(".keyboardShortcut(\"=\", modifiers: .command)"))
-        XCTAssertTrue(source.contains("NotificationCenter.default.post(name: .zoomOut, object: nil)"))
-        XCTAssertTrue(source.contains(".keyboardShortcut(\"-\", modifiers: .command)"))
-        XCTAssertTrue(source.contains("NotificationCenter.default.post(name: .resetZoom, object: nil)"))
-        XCTAssertTrue(source.contains(".keyboardShortcut(\"0\", modifiers: .command)"))
+        XCTAssertTrue(source.contains("ForEach(NativeMagnifyingWebView.ZoomKeyAction.menuOrder"))
+        XCTAssertTrue(source.contains("action.postNotification()"))
+        XCTAssertTrue(source.contains(".keyboardShortcut(KeyEquivalent(action.shortcutCharacter), modifiers: .command)"))
     }
 
     @MainActor

@@ -1,7 +1,104 @@
 #!/bin/bash
-# Generate a large markdown file (~6MB)
-echo "# Large File Test" > large_test.md
-for i in {1..100000}; do
-  echo "This is line $i of the large markdown file to test performance truncation. **Bold text** and *italic text*." >> large_test.md
+# Generate a large markdown file (> 2 MiB preview read limit) safely without
+# clobbering existing files or masking write errors (B8-20).
+set -euo pipefail
+
+FORCE=0
+OUTPUT_PATH="large_test.md"
+LINE_COUNT="${FLUX_LARGE_MD_LINES:-100000}"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --force)
+            FORCE=1
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--force] [output_path]"
+            exit 0
+            ;;
+        -*)
+            echo "❌ Unknown option: $1" >&2
+            exit 2
+            ;;
+        *)
+            OUTPUT_PATH="$1"
+            shift
+            ;;
+    esac
 done
-echo "DONE"
+
+if ! [[ "$LINE_COUNT" =~ ^[0-9]+$ ]] || [ "$LINE_COUNT" -lt 1 ]; then
+    echo "❌ Invalid FLUX_LARGE_MD_LINES value: $LINE_COUNT" >&2
+    exit 2
+fi
+
+python3 - "$OUTPUT_PATH" "$FORCE" "$LINE_COUNT" <<'PY_GEN'
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+output_path = Path(sys.argv[1])
+force = sys.argv[2] == "1"
+line_count = int(sys.argv[3])
+min_bytes = 2 * 1024 * 1024 + 1  # Strictly exceeds 2 MiB Quick Look preview read limit
+
+if not force and (output_path.exists() or output_path.is_symlink()):
+    sys.stderr.write(f"❌ Refusing to overwrite existing path (pass --force to replace): {output_path}\n")
+    raise SystemExit(1)
+
+output_path.parent.mkdir(parents=True, exist_ok=True)
+header = b"# Large File Test\n"
+chunk_lines = []
+
+def write_all(fh):
+    fh.write(header)
+    for start in range(1, line_count + 1, 2000):
+        end = min(start + 2000, line_count + 1)
+        block = "".join(
+            f"This is line {i} of the large markdown file to test performance truncation. **Bold text** and *italic text*.\n"
+            for i in range(start, end)
+        ).encode("utf-8")
+        fh.write(block)
+    fh.flush()
+    os.fsync(fh.fileno())
+
+if not force:
+    # Exclusive atomic creation via O_CREAT | O_EXCL so concurrent calls cannot overwrite an existing file.
+    try:
+        fd = os.open(str(output_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        sys.stderr.write(f"❌ Refusing to overwrite existing path (pass --force to replace): {output_path}\n")
+        raise SystemExit(1)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            write_all(fh)
+    except BaseException:
+        try:
+            output_path.unlink()
+        except OSError:
+            pass
+        raise
+else:
+    fd, tmp_name = tempfile.mkstemp(prefix=".large-md-", suffix=".tmp", dir=str(output_path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            write_all(fh)
+        os.replace(tmp_name, output_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+final_size = output_path.stat().st_size
+if final_size < min_bytes:
+    sys.stderr.write(
+        f"❌ Generated file {output_path} is only {final_size} bytes (expected >= {min_bytes} bytes to exceed 2 MiB preview limit)\n"
+    )
+    raise SystemExit(1)
+
+print(f"DONE {output_path.resolve()} ({final_size} bytes)")
+PY_GEN

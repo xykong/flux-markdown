@@ -127,17 +127,42 @@ private final class R2SuspendGitHubProtocol: URLProtocol {
 }
 
 final class Round2FeedbackConsentTests: XCTestCase {
+    private var isolation: TestEnvironmentIsolationGuard!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        // B8-01 & B8-19: Isolate ErrorFeedback, preference store, job directory, and ZIP staging root.
+        isolation = TestEnvironmentIsolationGuard(label: "r2-consent")
+    }
+
+    override func tearDownWithError() throws {
+        ErrorFeedback.clearHistory()
+        isolation?.tearDown()
+        isolation = nil
+        try super.tearDownWithError()
+    }
 
     // MARK: - S1-03 / S2-02: Mutated referenced resource between review and Continue makes zero POSTs
 
     @MainActor
     func testChangedReferencedResourceBetweenReviewAndContinueStopsWithZeroPOSTs() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("r2-consent-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        FeedbackAttachmentJob.directoryOverride = dir.appendingPathComponent("jobs")
+        let stagingDir = dir.appendingPathComponent("staging", isDirectory: true)
+        let outsideSentinelDir = dir.appendingPathComponent("outside-sentinel", isDirectory: true)
+        let outsideSentinel = outsideSentinelDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideSentinel, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-3 * 86400)],
+            ofItemAtPath: outsideSentinel.path
+        )
+        let prevJobs = FeedbackAttachmentJob.directoryOverride
+        let prevStaging = IncidentDraft.attachmentDirectoryOverride
+        FeedbackAttachmentJob.directoryOverride = dir.appendingPathComponent("jobs", isDirectory: true)
+        IncidentDraft.attachmentDirectoryOverride = stagingDir
         R2AttachmentMockProtocol.reset()
         defer {
-            FeedbackAttachmentJob.directoryOverride = nil
+            FeedbackAttachmentJob.directoryOverride = prevJobs
+            IncidentDraft.attachmentDirectoryOverride = prevStaging
             R2AttachmentMockProtocol.reset()
             try? FileManager.default.removeItem(at: dir)
         }
@@ -170,6 +195,11 @@ final class Round2FeedbackConsentTests: XCTestCase {
         }
         let reviewedURL = try XCTUnwrap(draft.attachmentURL)
         let reviewedSHA = try XCTUnwrap(draft.attachmentZipSHA256)
+        XCTAssertTrue(
+            reviewedURL.standardizedFileURL.path.hasPrefix(stagingDir.standardizedFileURL.path + "/"),
+            "Initial ZIP must be staged strictly under isolated staging root: \(reviewedURL.path)"
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outsideSentinel.path), "Staging prune must never touch directories outside the test staging root")
 
         // Mutate the referenced image on disk AFTER review and BEFORE clicking Continue.
         try Data("v2-MUTATED-SECRET".utf8).write(to: img)
@@ -196,6 +226,11 @@ final class Round2FeedbackConsentTests: XCTestCase {
         XCTAssertNotEqual(finalURL, reviewedURL, "Each preparation must use a fresh immutable ZIP path")
         XCTAssertNotEqual(finalSHA, reviewedSHA, "Updated reviewed SHA must reflect the new package pending renewed confirmation")
         XCTAssertTrue(FileManager.default.fileExists(atPath: finalURL.path), "Rebuilt ZIP must exist on disk")
+        XCTAssertTrue(
+            finalURL.standardizedFileURL.path.hasPrefix(stagingDir.standardizedFileURL.path + "/"),
+            "Rebuilt ZIP must be staged strictly under isolated staging root: \(finalURL.path)"
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outsideSentinel.path))
 
         // Verify the rebuilt ZIP actually contains the updated resource bytes.
         let zipRead = Process()
@@ -239,6 +274,7 @@ final class Round2FeedbackConsentTests: XCTestCase {
 
         // 1. Open report window with the full document first (and wait for it to prepare).
         ErrorFeedback.showDraft(fullDraft, bringForward: false)
+        defer { ErrorFeedback.windowForTesting(incidentID: incident.id)?.window?.close() }
         try await Task.sleep(nanoseconds: 200_000_000)
 
         // 2. Now select ONLY the short sample in FeedbackMaterialWindow and hand off to review.
@@ -258,6 +294,10 @@ final class Round2FeedbackConsentTests: XCTestCase {
         XCTAssertFalse(fullDraft.shareAttachment, "New material revision must reset prior public-sharing consent")
 
         let zip = try XCTUnwrap(fullDraft.attachmentURL)
+        XCTAssertTrue(
+            zip.standardizedFileURL.path.hasPrefix(isolation.attachmentStagingDirectory.standardizedFileURL.path + "/"),
+            "Remembered draft ZIP must be staged strictly inside isolated staging root"
+        )
         let unzip = Process()
         let out = Pipe()
         unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")

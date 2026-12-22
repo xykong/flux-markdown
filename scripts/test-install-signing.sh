@@ -38,6 +38,7 @@ python3 - "$ROOT_DIR" "$INSTALL_SCRIPT" <<'PY'
 import os
 import pathlib
 import plistlib
+import shlex
 import subprocess
 import tempfile
 
@@ -135,8 +136,8 @@ elif cmd == "write":
 
     # Copy install.sh into the temp dir, fixing PROJECT_ROOT and routing /usr/bin/codesign to our shim.
     script_text = install_script.read_text(encoding="utf-8")
-    script_text = script_text.replace('PROJECT_ROOT="$DIR/.."', f'PROJECT_ROOT={str(root_dir)!r}')
-    script_text = script_text.replace('/usr/bin/codesign', str(codesign_shim))
+    script_text = script_text.replace('PROJECT_ROOT="$DIR/.."', f'PROJECT_ROOT={shlex.quote(str(root_dir))}')
+    script_text = script_text.replace('/usr/bin/codesign', shlex.quote(str(codesign_shim)))
     temp_script = base / "install-under-test.sh"
     temp_script.write_text(script_text, encoding="utf-8")
     temp_script.chmod(0o755)
@@ -180,11 +181,29 @@ elif cmd == "write":
         and call1[-1].endswith("/Contents/PlugIns/MarkdownPreview.appex")
     ):
         raise SystemExit(f"❌ Call 1 must sign MarkdownPreview.appex second: {call1}")
-    ql_ent_content = pathlib.Path(rows[1][1]).read_text(encoding="utf-8")
-    if "$HOME" in ql_ent_content:
+    # Parse rendered Quick Look entitlements via plistlib so valid XML-escaped paths like /Users/R&D
+    # (`&amp;` in XML) validate cleanly without false failures (B8-31).
+    ql_ent_parsed = plistlib.loads(pathlib.Path(rows[1][1]).read_bytes())
+    def collect_strings(obj):
+        if isinstance(obj, str):
+            return [obj]
+        if isinstance(obj, list):
+            out = []
+            for item in obj:
+                out.extend(collect_strings(item))
+            return out
+        if isinstance(obj, dict):
+            out = []
+            for val in obj.values():
+                out.extend(collect_strings(val))
+            return out
+        return []
+    all_ent_strings = collect_strings(ql_ent_parsed)
+    if any("$HOME" in s for s in all_ent_strings):
         raise SystemExit("❌ QuickLook entitlements passed to codesign still contained unexpanded $HOME")
-    if os.environ["HOME"] not in ql_ent_content:
-        raise SystemExit("❌ Expanded QuickLook entitlements missing current $HOME path")
+    home_prefix = os.environ["HOME"].rstrip("/") + "/"
+    if not any(s.startswith(home_prefix) or s == os.environ["HOME"] for s in all_ent_strings):
+        raise SystemExit(f"❌ Expanded QuickLook entitlements missing current $HOME path ({os.environ['HOME']!r}): {all_ent_strings}")
 
     if not (
         "--force" in call2

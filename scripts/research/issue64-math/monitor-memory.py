@@ -29,11 +29,17 @@ except OSError as exc:
 
 run_id = str(uuid.uuid4())
 terminated_by_signal = None
+in_launch_critical_section = False
+deferred_signal = None
 
 
 def _handle_signal(signum, _frame):
-    global terminated_by_signal
+    global terminated_by_signal, deferred_signal
     terminated_by_signal = signum
+    if in_launch_critical_section:
+        # Defer raising SystemExit until subprocess.Popen assigns `p` so cleanup always owns and reaps `p` (B8-16).
+        deferred_signal = signum
+        return
     # Raise SystemExit so Python enters the `finally:` block and cleanly terminates + reaps the child probe (B5-31).
     raise SystemExit(128 + signum)
 
@@ -100,14 +106,27 @@ try:
     with (out / 'stdout.json').open('w') as stdout, (out / 'stderr.log').open('w') as stderr:
         env = dict(os.environ, FLUX_MATH_PROBE_REPORT_PROCESS='1')
         env.pop('FLUX_MATH_PROBE_WINDOW', None)
-        p = subprocess.Popen([sys.argv[1], 'flux-renderer://bundle/index.html', str(bundle), str(workload),
-                              str(root / 'Tests/fixtures/issues/64/markdown-preview-test.md'), '175'],
-                             stdout=stdout, stderr=stderr, env=env)
-        probe_started_at = process_lstart(p.pid)
+        # Establish cleanup ownership BEFORE spawning `p` or calling process_lstart(p.pid) so
+        # SIGTERM/SIGINT at any point during launch or lookup terminates and reaps the probe (B8-16).
+        p = None
+        probe_started_at = None
+        post_exit_identified = False
         start = time.monotonic()
         try:
-            def inspect_reported(reported: int, procs: dict) -> None:
-                global reported_pid, verified_pid, verified_started_at, previously_verified_pid, previously_verified_started_at, identity_verified, identity_failure_reason, pid_reused
+            in_launch_critical_section = True
+            try:
+                p = subprocess.Popen([sys.argv[1], 'flux-renderer://bundle/index.html', str(bundle), str(workload),
+                                      str(root / 'Tests/fixtures/issues/64/markdown-preview-test.md'), '175'],
+                                     stdout=stdout, stderr=stderr, env=env)
+            finally:
+                in_launch_critical_section = False
+            if deferred_signal is not None:
+                raise SystemExit(128 + deferred_signal)
+            probe_started_at = process_lstart(p.pid)
+            start = time.monotonic()
+
+            def inspect_reported(reported: int, procs: dict, *, post_exit: bool = False) -> None:
+                global reported_pid, verified_pid, verified_started_at, previously_verified_pid, previously_verified_started_at, identity_verified, identity_failure_reason, pid_reused, post_exit_identified
                 if reported_pid is not None and reported != reported_pid:
                     identity_verified = False
                     identity_failure_reason = f'WebContent process changed from {reported_pid} to {reported}'
@@ -142,6 +161,8 @@ try:
                         previously_verified_started_at = started_at
                         identity_verified = True
                         identity_failure_reason = None
+                        if post_exit:
+                            post_exit_identified = True
                         if not (out / 'process-identity.json').exists():
                             write_json_atomic(out / 'process-identity.json', {
                                 'runId': run_id,
@@ -149,6 +170,7 @@ try:
                                 'probeStartedAt': probe_started_at,
                                 'webContentPid': verified_pid,
                                 'identityVerified': True,
+                                'postExitIdentified': post_exit,
                                 'source': 'owned WKWebView SPI',
                                 'startedAt': started_at,
                                 'selectedFromNewProcesses': False,
@@ -163,7 +185,7 @@ try:
                 if p.poll() is not None:
                     break
                 if reported is not None:
-                    inspect_reported(reported, procs)
+                    inspect_reported(reported, procs, post_exit=False)
                 phases = [line for line in trace.splitlines() if 'MEMPHASE' in line]
                 if identity_verified and verified_pid is not None:
                     proc_info = procs.get(verified_pid)
@@ -183,7 +205,7 @@ try:
             final_trace = (out / 'stderr.log').read_text(encoding='utf-8', errors='replace')
             final_reported = web_content_pid(final_trace)
             if final_reported is not None:
-                inspect_reported(final_reported, processes())
+                inspect_reported(final_reported, processes(), post_exit=True)
                 if not identity_verified and not (out / 'process-identity.json').exists():
                     write_json_atomic(out / 'process-identity.json', {
                         'runId': run_id,
@@ -191,6 +213,7 @@ try:
                         'probeStartedAt': probe_started_at,
                         'webContentPid': final_reported,
                         'identityVerified': False,
+                        'postExitIdentified': False,
                         'identityFailureReason': identity_failure_reason or 'process exited before live verification',
                         'source': 'owned WKWebView SPI',
                         'startedAt': None,
@@ -206,35 +229,60 @@ try:
                     identity_failure_reason = str(exc)
             raise
         finally:
-            if p.poll() is None:
-                p.terminate()
-                try:
-                    p.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                    p.wait(timeout=5)
-            if exit_code is None:
-                exit_code = p.returncode
+            if p is not None:
+                if p.poll() is None:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        p.wait(timeout=5)
+                if exit_code is None:
+                    exit_code = p.returncode
 
+            live_samples = [s for s in samples if s.get('processExists')]
             final_verified = identity_verified and not pid_reused and (process_error is None or isinstance(process_error, SystemExit))
-            if not final_verified and (out / 'process-identity.json').exists():
+            # Compute final measurement verdict ONCE before writing JSON so zero live samples or
+            # non-zero probe exits NEVER produce contradictory `monitorStatus: "ok"` (B8-14).
+            zero_live_sample_error = (
+                'No live WebContent memory sample was captured during workload execution'
+                if (process_error is None and final_verified and len(live_samples) == 0)
+                else None
+            )
+            monitor_ok = (
+                process_error is None
+                and final_verified
+                and len(live_samples) > 0
+                and exit_code == 0
+            )
+            effective_monitor_error = (
+                str(process_error)
+                if (process_error is not None and not isinstance(process_error, SystemExit))
+                else zero_live_sample_error
+            )
+            if (not final_verified or zero_live_sample_error) and (out / 'process-identity.json').exists():
                 try:
                     existing_id = json.loads((out / 'process-identity.json').read_text(encoding='utf-8'))
-                    existing_id['identityVerified'] = False
-                    existing_id['identityFailureReason'] = identity_failure_reason or (str(process_error) if process_error else None)
+                    existing_id['identityVerified'] = final_verified
+                    existing_id['postExitIdentified'] = post_exit_identified
+                    existing_id['liveSampleCount'] = len(live_samples)
+                    existing_id['monitorStatus'] = 'ok' if monitor_ok else 'error'
+                    if not final_verified:
+                        existing_id['identityFailureReason'] = identity_failure_reason or effective_monitor_error
+                    elif zero_live_sample_error:
+                        existing_id['monitorError'] = zero_live_sample_error
                     write_json_atomic(out / 'process-identity.json', existing_id)
                 except (OSError, ValueError):
                     pass
 
-            live_samples = [s for s in samples if s.get('processExists')]
             # Always persist samples.json before exiting so fast-failing/interrupted runs leave
-            # complete structured evidence without hiding workload exit codes or monitor errors (B5-29, B5-30, P2-13, B7-30).
+            # complete structured evidence without hiding workload exit codes or monitor errors (B5-29, B5-30, P2-13, B7-30, B8-14).
             write_json_atomic(out / 'samples.json', {
                 'runId': run_id,
                 'exit': exit_code,
                 'probeExit': exit_code,
-                'monitorStatus': 'ok' if (process_error is None and final_verified) else 'error',
-                'monitorError': str(process_error) if (process_error is not None and not isinstance(process_error, SystemExit)) else None,
+                'monitorStatus': 'ok' if monitor_ok else 'error',
+                'monitorError': effective_monitor_error,
                 'webpid': verified_pid if final_verified else reported_pid,
                 'reportedPid': reported_pid,
                 'previouslyVerifiedPid': previously_verified_pid,
@@ -242,6 +290,7 @@ try:
                 'startedAt': verified_started_at if final_verified else None,
                 'identityVerified': final_verified,
                 'identityEstablished': final_verified,
+                'postExitIdentified': post_exit_identified,
                 'identityFailureReason': identity_failure_reason,
                 'pidReused': pid_reused,
                 'liveSampleCount': len(live_samples),

@@ -325,10 +325,7 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0, f'Negative appcast case {idx} must be rejected')
 
     def test_b7_11_release_sh_changelog_rejects_code_only_and_comment_only_unreleased(self):
-        sh_text = (ROOT / 'scripts/release.sh').read_text(encoding='utf-8')
-        m = re.search(r"node - \"\$CHANGELOG_FILE\" \"\$NEW_FULL_VERSION\" \"\$DATE_STR\" \"\$TEMP_CHANGELOG\" > \"\$TMP_NOTES\" <<'NODE_CHANGELOG'\n(.*?)\nNODE_CHANGELOG", sh_text, re.S)
-        self.assertIsNotNone(m)
-        extractor = m.group(1)
+        extractor_script = str(ROOT / 'scripts/render-release-notes.cjs')
         with tempfile.TemporaryDirectory(prefix='flux-r7-cl-') as d:
             tmp = Path(d)
             out_cl = tmp / 'out.md'
@@ -338,13 +335,13 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
             ):
                 p = tmp / name
                 p.write_text(content, encoding='utf-8')
-                r = subprocess.run(['node', '-', str(p), '1.0.2', '2026-12-22', str(out_cl)], input=extractor, cwd=ROOT, capture_output=True, text=True)
+                r = subprocess.run(['node', extractor_script, '--extract-unreleased', str(p), '1.0.2', '2026-12-22', str(out_cl)], cwd=ROOT, capture_output=True, text=True)
                 self.assertNotEqual(r.returncode, 0, f'{name} must fail user-facing entry gate')
 
             # Fenced fake heading + real user bullet -> succeeds and preserves real bullet!
             mixed = tmp / 'mixed.md'
             mixed.write_text('## [Unreleased]\n```md\n## [9.9.9]\n- fake\n```\n- **Feature**: real user change\n', encoding='utf-8')
-            r_mix = subprocess.run(['node', '-', str(mixed), '1.0.2', '2026-12-22', str(out_cl)], input=extractor, cwd=ROOT, capture_output=True, text=True)
+            r_mix = subprocess.run(['node', extractor_script, '--extract-unreleased', str(mixed), '1.0.2', '2026-12-22', str(out_cl)], cwd=ROOT, capture_output=True, text=True)
             self.assertEqual(r_mix.returncode, 0, r_mix.stderr)
             self.assertIn('real user change', r_mix.stdout)
 
@@ -441,27 +438,27 @@ elif cmd == "delete":
             self.assertTrue(list(apps.glob('.flux-install.*')), 'Work dir with QL snapshot must be preserved when ledger delete fails')
 
     def test_b7_20_entitlements_plistlib_expansion_handles_ampersand_in_home(self):
-        # Verify BOTH install.sh and prepare-acceptance-app.sh expand $HOME via plistlib without sed `&` corruption!
-        for script_name in ('scripts/install.sh', 'scripts/prepare-acceptance-app.sh'):
-            text = (ROOT / script_name).read_text(encoding='utf-8')
-            self.assertIn('plistlib', text, f'{script_name} must use plistlib for $HOME entitlement expansion')
-            self.assertNotIn('sed "s|\\$HOME|', text, f'{script_name} must not use sed for $HOME entitlement expansion')
-        # Execute real plistlib expansion with HOME='/Users/R&D'
+        # Extract and execute the ACTUAL production PY_ENT expansion blocks from BOTH
+        # install.sh and prepare-acceptance-app.sh with HOME='/Users/R&D' and a spaced temp dir (B7-20, B8-31)!
         src_ent = ROOT / 'Sources/MarkdownPreview/MarkdownPreview.entitlements'
-        with tempfile.TemporaryDirectory(prefix='flux-r7-ent-') as d:
-            out_ent = Path(d) / 'resolved.entitlements'
-            subprocess.run([sys.executable, '-c', '''
-import pathlib, plistlib, sys
-src, dst, home = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
-data = plistlib.loads(src.read_bytes())
-key = "com.apple.security.temporary-exception.files.absolute-path.read-only"
-data[key] = [item.replace("$HOME", home) if isinstance(item, str) else item for item in data.get(key, [])]
-dst.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_XML))
-''', str(src_ent), str(out_ent), '/Users/R&D'], check=True)
-            parsed = plistlib.loads(out_ent.read_bytes())
-            paths = parsed['com.apple.security.temporary-exception.files.absolute-path.read-only']
-            self.assertTrue(any('/Users/R&D/' in p for p in paths), f'Expected literal /Users/R&D/ path, got {paths}')
-            self.assertFalse(any('$HOME' in p for p in paths), f'Unexpanded $HOME remained: {paths}')
+        with tempfile.TemporaryDirectory(prefix='flux r7 ent ') as d:
+            for idx, script_name in enumerate(('scripts/install.sh', 'scripts/prepare-acceptance-app.sh')):
+                text = (ROOT / script_name).read_text(encoding='utf-8')
+                self.assertIn('plistlib', text, f'{script_name} must use plistlib for $HOME entitlement expansion')
+                self.assertNotIn('sed "s|\\$HOME|', text, f'{script_name} must not use sed for $HOME entitlement expansion')
+                m = re.search(r"<<'PY_ENT'\n(.*?)\nPY_ENT", text, re.S)
+                self.assertIsNotNone(m, f'Could not locate PY_ENT expansion block in {script_name}')
+                out_ent = Path(d) / f'resolved {idx}.entitlements'
+                subprocess.run(
+                    [sys.executable, '-', str(src_ent), str(out_ent), '/Users/R&D'],
+                    input=m.group(1),
+                    text=True,
+                    check=True,
+                )
+                parsed = plistlib.loads(out_ent.read_bytes())
+                paths = parsed['com.apple.security.temporary-exception.files.absolute-path.read-only']
+                self.assertTrue(any('/Users/R&D/' in p for p in paths), f'{script_name}: Expected literal /Users/R&D/ path, got {paths}')
+                self.assertFalse(any('$HOME' in p for p in paths), f'{script_name}: Unexpanded $HOME remained: {paths}')
 
     def test_b7_24_check_links_checks_images_and_ignores_protocol_relative_urls(self):
         with tempfile.TemporaryDirectory(prefix='flux-r7-links-') as d:

@@ -17,8 +17,8 @@ done
 identifier=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$source_app/Contents/Info.plist")
 [ "$identifier" = 'com.xykong.Markdown' ] || exit 2
 /usr/bin/codesign --verify --deep --strict "$source_app"
-# Preserve the legacy third-party tap's quarantine handling, without altering bytes.
-/usr/bin/xattr -cr "$source_app"
+# Keep $source_app strictly read-only: quarantine removal happens ONLY on the private
+# staged copy after acquiring the installer lock (B8-11).
 mkdir -p "$app_dir"
 target="$app_dir/FluxMarkdown.app"
 editor_state=""
@@ -215,27 +215,22 @@ restore_ql_keys_if_changed() {
     local should_restore_flag=false
     local target_ql_id="com.xykong.Markdown.QuickLook"
 
-    # Attribute preference changes strictly to THIS installer's repair step (P2-02):
-    # - When FluxMarkdown emits a per-key change ledger (`ql-changes.json`), restore ONLY keys
-    #   marked written whose live value still matches what repair wrote, to their exact pre-write values.
-    # - When running an external/legacy binary without a ledger, ONLY treat displayOrder (and
-    #   userHasOrdered) as repair-written if the live displayOrder equals the exact expected
-    #   `[target_ql_id] + prior_others` result, so zero-write failures never overwrite concurrent
-    #   external user edits!
+    # Attribute preference changes strictly to THIS installer's repair step (P2-02, B8-09, B8-10):
+    # - When FluxMarkdown emits a per-key change ledger (`ql-changes.json`), re-read and type-check
+    #   each key individually IMMEDIATELY before rolling back that key so external changes occurring
+    #   between the two restores are never overwritten (B8-09).
+    # - Because the current native helper writes the ledger before touching preferences, a missing
+    #   ledger means zero proven preference writes; skip heuristic rollback unless legacy mode is
+    #   explicitly requested via FLUX_QL_ALLOW_LEGACY_NO_LEDGER_ROLLBACK=1 (B8-10).
     if [ -f "$ledger_file" ]; then
-        /usr/bin/osascript -l JavaScript - "$defaults_bin" "$ql_domain" "$ledger_file" "$after_plist" "$after_state" "$work/ql-ledger-verify.plist" <<'JXA_LEDGER'
+        /usr/bin/osascript -l JavaScript - "$defaults_bin" "$ql_domain" "$ledger_file" "$work/ql-ledger-live.plist" "$work/ql-ledger-verify.plist" <<'JXA_LEDGER'
 ObjC.import('Foundation');
 function run(argv) {
-    var defaultsBin = argv[0], domain = argv[1], ledgerPath = argv[2], afterPath = argv[3], afterState = argv[4], verifyPath = argv[5];
+    var defaultsBin = argv[0], domain = argv[1], ledgerPath = argv[2], livePath = argv[3], verifyPath = argv[4];
     var fm = $.NSFileManager.defaultManager;
     var ledgerData = $.NSData.dataWithContentsOfFile(ledgerPath);
     if (!ledgerData || ledgerData.isNil()) throw Error('Could not read change ledger');
     var ledger = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(ledgerData, $.NSUTF8StringEncoding)));
-    var live = {};
-    if (afterState === 'ok' && fm.fileExistsAtPath(afterPath)) {
-        var plist = $.NSDictionary.dictionaryWithContentsOfFile(afterPath);
-        if (plist && !plist.isNil()) live = ObjC.deepUnwrap(plist) || {};
-    }
     function arraysEq(a, b) {
         if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
         for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
@@ -255,62 +250,83 @@ function run(argv) {
         var errStr = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(errPipe.fileHandleForReading.readDataToEndOfFile, $.NSUTF8StringEncoding)) || '';
         return { status: Number(task.terminationStatus), output: outStr + '\n' + errStr };
     }
+    function readLivePlist(outPath) {
+        if (fm.fileExistsAtPath(outPath)) fm.removeItemAtPathError(outPath, null);
+        var exp = runCmd(['export', domain, outPath]);
+        if (exp.status === 0 && fm.fileExistsAtPath(outPath)) {
+            var vp = $.NSDictionary.dictionaryWithContentsOfFile(outPath);
+            if (!vp || vp.isNil()) return { ok: false, data: {}, error: 'plist unreadable' };
+            return { ok: true, data: ObjC.deepUnwrap(vp) || {}, raw: vp };
+        }
+        if (exp.output.toLowerCase().indexOf('does not exist') !== -1) {
+            var doms = runCmd(['domains']);
+            if (doms.status === 0 && doms.output.indexOf(domain) === -1) {
+                return { ok: true, data: {}, raw: null };
+            }
+        }
+        return { ok: false, data: {}, error: 'export failed (rc=' + exp.status + ')' };
+    }
+    function strictBoolFromRaw(rawDict, key) {
+        if (!rawDict || rawDict.isNil()) return null;
+        var obj = rawDict.objectForKey(key);
+        if (!obj || obj.isNil()) return null;
+        // Distinguish CFBoolean from plain integer/string NSNumber in ObjC/JXA.
+        if ($.CFGetTypeID(obj) !== $.CFBooleanGetTypeID()) return null;
+        return Boolean(ObjC.unwrap(obj));
+    }
     var errors = [];
     var checkOrder = false;
     var checkFlag = false;
-    if (ledger.wroteDisplayOrder && arraysEq(live.displayOrder, ledger.writtenDisplayOrder)) {
-        checkOrder = true;
-        if (ledger.hasPreDisplayOrder && Array.isArray(ledger.preDisplayOrder)) {
-            var args = ['write', domain, 'displayOrder', '-array'].concat(ledger.preDisplayOrder);
-            if (runCmd(args).status !== 0) errors.push('displayOrder restore failed');
-        } else {
-            var delOrder = runCmd(['delete', domain, 'displayOrder']);
-            if (delOrder.status !== 0 && delOrder.output.toLowerCase().indexOf('does not exist') === -1) {
-                errors.push('displayOrder delete failed (rc=' + delOrder.status + ')');
+    if (ledger.wroteDisplayOrder) {
+        var orderSnap = readLivePlist(livePath);
+        if (!orderSnap.ok) {
+            errors.push('live displayOrder read failed: ' + orderSnap.error);
+        } else if (arraysEq(orderSnap.data.displayOrder, ledger.writtenDisplayOrder)) {
+            checkOrder = true;
+            if (ledger.hasPreDisplayOrder && Array.isArray(ledger.preDisplayOrder)) {
+                var args = ['write', domain, 'displayOrder', '-array'].concat(ledger.preDisplayOrder);
+                if (runCmd(args).status !== 0) errors.push('displayOrder restore failed');
+            } else {
+                var delOrder = runCmd(['delete', domain, 'displayOrder']);
+                if (delOrder.status !== 0 && delOrder.output.toLowerCase().indexOf('does not exist') === -1) {
+                    errors.push('displayOrder delete failed (rc=' + delOrder.status + ')');
+                }
             }
         }
     }
-    function asBool(v) {
-        if (v === true || v === 1) return true;
-        if (v === false || v === 0) return false;
-        return null;
-    }
-    if (ledger.wroteUserHasOrdered && asBool(live.userHasOrdered) === true) {
-        if (ledger.hasPreUserHasOrdered && typeof ledger.preUserHasOrdered === 'boolean') {
-            if (ledger.preUserHasOrdered !== true) {
-                checkFlag = true;
-                if (runCmd(['write', domain, 'userHasOrdered', '-bool', ledger.preUserHasOrdered ? 'true' : 'false']).status !== 0) {
-                    errors.push('userHasOrdered restore failed');
-                }
-            }
+    if (ledger.wroteUserHasOrdered) {
+        // Re-read and type-check userHasOrdered freshly AFTER displayOrder restore (B8-09).
+        var flagSnap = readLivePlist(livePath);
+        if (!flagSnap.ok) {
+            errors.push('live userHasOrdered read failed: ' + flagSnap.error);
         } else {
-            checkFlag = true;
-            var delFlag = runCmd(['delete', domain, 'userHasOrdered']);
-            if (delFlag.status !== 0 && delFlag.output.toLowerCase().indexOf('does not exist') === -1) {
-                errors.push('userHasOrdered delete failed (rc=' + delFlag.status + ')');
+            var liveFlag = strictBoolFromRaw(flagSnap.raw, 'userHasOrdered');
+            var expectedWrittenFlag = (typeof ledger.writtenUserHasOrdered === 'boolean') ? ledger.writtenUserHasOrdered : true;
+            if (liveFlag === expectedWrittenFlag) {
+                if (ledger.hasPreUserHasOrdered && typeof ledger.preUserHasOrdered === 'boolean') {
+                    if (ledger.preUserHasOrdered !== expectedWrittenFlag) {
+                        checkFlag = true;
+                        if (runCmd(['write', domain, 'userHasOrdered', '-bool', ledger.preUserHasOrdered ? 'true' : 'false']).status !== 0) {
+                            errors.push('userHasOrdered restore failed');
+                        }
+                    }
+                } else {
+                    checkFlag = true;
+                    var delFlag = runCmd(['delete', domain, 'userHasOrdered']);
+                    if (delFlag.status !== 0 && delFlag.output.toLowerCase().indexOf('does not exist') === -1) {
+                        errors.push('userHasOrdered delete failed (rc=' + delFlag.status + ')');
+                    }
+                }
             }
         }
     }
     // Re-export and verify every key we restored (both write and delete) before claiming recovery succeeded (B7-15).
     if (errors.length === 0 && (checkOrder || checkFlag)) {
-        var exp = runCmd(['export', domain, verifyPath]);
-        var verified = {};
-        if (exp.status === 0 && fm.fileExistsAtPath(verifyPath)) {
-            var vp = $.NSDictionary.dictionaryWithContentsOfFile(verifyPath);
-            if (!vp || vp.isNil()) {
-                errors.push('readback plist unreadable');
-            } else {
-                verified = ObjC.deepUnwrap(vp) || {};
-            }
-        } else if (exp.output.toLowerCase().indexOf('does not exist') !== -1) {
-            var doms = runCmd(['domains']);
-            if (doms.status !== 0 || doms.output.indexOf(domain) !== -1) {
-                errors.push('readback export failed');
-            }
+        var verifySnap = readLivePlist(verifyPath);
+        if (!verifySnap.ok) {
+            errors.push('readback ' + verifySnap.error);
         } else {
-            errors.push('readback export failed (rc=' + exp.status + ')');
-        }
-        if (errors.length === 0) {
+            var verified = verifySnap.data;
             if (checkOrder) {
                 if (ledger.hasPreDisplayOrder && Array.isArray(ledger.preDisplayOrder)) {
                     if (!arraysEq(verified.displayOrder, ledger.preDisplayOrder)) errors.push('displayOrder readback mismatch');
@@ -320,7 +336,7 @@ function run(argv) {
             }
             if (checkFlag) {
                 if (ledger.hasPreUserHasOrdered && typeof ledger.preUserHasOrdered === 'boolean') {
-                    if (asBool(verified.userHasOrdered) !== ledger.preUserHasOrdered) errors.push('userHasOrdered readback mismatch');
+                    if (strictBoolFromRaw(verifySnap.raw, 'userHasOrdered') !== ledger.preUserHasOrdered) errors.push('userHasOrdered readback mismatch');
                 } else if (Object.prototype.hasOwnProperty.call(verified, 'userHasOrdered')) {
                     errors.push('userHasOrdered still present after delete');
                 }
@@ -331,6 +347,13 @@ function run(argv) {
 }
 JXA_LEDGER
         return $?
+    fi
+
+    if [ "${FLUX_QL_ALLOW_LEGACY_NO_LEDGER_ROLLBACK:-0}" != "1" ]; then
+        if [ "$ql_has_display_order" != "$after_has_order" ] || [ "$ql_orig_display_order_xml" != "$after_order_xml" ] || [ "$ql_has_user_has_ordered" != "$after_has_flag" ] || [ "$ql_orig_user_has_ordered" != "$after_flag" ]; then
+            printf 'Notice: Quick Look repair did not emit a change ledger; skipping heuristic preference rollback to avoid overwriting concurrent user edits.\n' >&2
+        fi
+        return 0
     fi
 
     # Fallback without ledger (e.g. legacy binary or test stub): verify live displayOrder matches the
@@ -424,18 +447,31 @@ JXA_MATCH
         fi
     fi
 
-    # Only touch userHasOrdered when confirmed written by repair.
+    # Re-read and type-check userHasOrdered freshly immediately before restoring it in legacy mode (B8-09).
     if [ "$should_restore_flag" = true ]; then
-        if [ "$ql_has_user_has_ordered" = true ]; then
-            "$defaults_bin" write "$ql_domain" userHasOrdered -bool "$ql_orig_user_has_ordered" || {
-                printf '%s\n' 'Warning: failed to restore Quick Look userHasOrdered preference.' >&2
-                restore_rc=1
-            }
-        elif [ "$after_has_flag" = true ]; then
-            "$defaults_bin" delete "$ql_domain" userHasOrdered || {
-                printf '%s\n' 'Warning: failed to remove added Quick Look userHasOrdered preference.' >&2
-                restore_rc=1
-            }
+        local flag_recheck_plist="$work/ql-domain-flag-recheck.plist"
+        local fr_rc=0 fr_flag="" fr_flag_xml=""
+        "$defaults_bin" export "$ql_domain" "$flag_recheck_plist" >/dev/null 2>&1 || fr_rc=$?
+        if [ "$fr_rc" -eq 0 ] && [ -s "$flag_recheck_plist" ] && /usr/libexec/PlistBuddy -c 'Print :userHasOrdered' "$flag_recheck_plist" >/dev/null 2>&1; then
+            fr_flag_xml=$(/usr/libexec/PlistBuddy -x -c 'Print :userHasOrdered' "$flag_recheck_plist" 2>/dev/null || true)
+            if /usr/bin/perl -0777 -ne 'exit((m{<plist\b[^>]*>\s*<true\s*/>\s*</plist>}s) ? 0 : 1)' <<<"$fr_flag_xml"; then
+                fr_flag="true"
+            fi
+        fi
+        if [ "$fr_flag" = "true" ]; then
+            if [ "$ql_has_user_has_ordered" = true ]; then
+                "$defaults_bin" write "$ql_domain" userHasOrdered -bool "$ql_orig_user_has_ordered" || {
+                    printf '%s\n' 'Warning: failed to restore Quick Look userHasOrdered preference.' >&2
+                    restore_rc=1
+                }
+            else
+                "$defaults_bin" delete "$ql_domain" userHasOrdered || {
+                    printf '%s\n' 'Warning: failed to remove added Quick Look userHasOrdered preference.' >&2
+                    restore_rc=1
+                }
+            fi
+        else
+            should_restore_flag=false
         fi
     fi
 
@@ -570,16 +606,18 @@ trap 'on_signal 15' TERM
 trap cleanup EXIT
 
 acquire_lock
-# Snapshot default Markdown editor state AFTER acquiring the installer lock so concurrent
-# user/installer changes made while waiting on the lock are never reverted (B5-05).
-editor_state=$("$source_app/Contents/MacOS/FluxMarkdown" --default-md-state)
 work=$(umask 077 && mktemp -d "$app_dir/.flux-install.XXXXXX")
 # Resolve snapshot errors BEFORE copying, placing, modifying preferences, or starting repair.
 snapshot_ql_keys
 
+# Copy source into private staging BEFORE clearing quarantine or executing any helper so the
+# caller's source bundle remains byte-for-byte and metadata-identical on both success and failure (B8-11).
 /usr/bin/ditto "$source_app" "$work/FluxMarkdown.app"
+/usr/bin/xattr -dr com.apple.quarantine "$work/FluxMarkdown.app"
 /usr/bin/codesign --verify --deep --strict "$work/FluxMarkdown.app"
 staged_object_id=$(/usr/bin/stat -f '%d:%i' "$work/FluxMarkdown.app")
+# Snapshot default Markdown editor state AFTER acquiring the installer lock using the private staged copy (B5-05, B8-11).
+editor_state=$("$work/FluxMarkdown.app/Contents/MacOS/FluxMarkdown" --default-md-state)
 
 if [ -e "$target" ] || [ -L "$target" ]; then
     mv "$target" "$work/previous.app"

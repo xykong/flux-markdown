@@ -48,6 +48,12 @@ if [[ "$BUMP_TYPE" != "major" && "$BUMP_TYPE" != "minor" && "$BUMP_TYPE" != "pat
     exit 2
 fi
 
+resolve_canonical_release_repo
+verify_origin_matches_target_repo
+# Acquire checkout-wide lock BEFORE inspecting branch, git status, .version, or commit count
+# so concurrent major/minor/patch/publish runs cannot interleave working tree changes (B8-03).
+acquire_checkout_release_lock "$TARGET_REPO"
+
 if [ "$(git branch --show-current)" != "master" ]; then
     echo "Release requires master" >&2
     exit 1
@@ -60,9 +66,6 @@ if [ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "tru
     echo "❌ Error: Shallow clone detected. Fetch full git history before preparing a release so Sparkle build numbers remain monotonic." >&2
     exit 1
 fi
-
-resolve_canonical_release_repo
-verify_origin_matches_target_repo
 
 if [ ! -f "$VERSION_FILE" ]; then
     echo "1.0.0" > "$VERSION_FILE"
@@ -301,137 +304,16 @@ PY
     DATE_STR=$(date "+%Y-%m-%d")
     TEMP_CHANGELOG=$(mktemp "build/artifacts/.changelog-v${NEW_FULL_VERSION}.XXXXXX")
 
-    # Parse CHANGELOG.md using pinned markdown-it AST tokens so fenced code examples and HTML comments
-    # containing fake headings or `- ...` bullets can never fool heading boundaries or user-facing gates (B7-11).
-    if ! node - "$CHANGELOG_FILE" "$NEW_FULL_VERSION" "$DATE_STR" "$TEMP_CHANGELOG" > "$TMP_NOTES" <<'NODE_CHANGELOG'
-const fs = require('fs');
-const path = require('path');
-const MarkdownIt = require(path.resolve('web-renderer/node_modules/markdown-it'));
-
-const [changelogPath, newVersion, dateStr, outChangelogPath] = process.argv.slice(2);
-const INTERNAL_CATEGORIES = new Set([
-    '架构', 'architecture', '内部', 'internal', '构建', 'build',
-    '测试', 'test', 'tests', 'ci', 'refactor', 'chore', 'infra',
-]);
-const PLACEHOLDERS = new Set(['_无待发布的变更_', '_No unreleased changes_', '无待发布的变更']);
-
-function isUserFacing(firstLine) {
-    let m = firstLine.match(/^-[ \t]+\*\*([^*\r\n]+?)\*\*[ \t]*[:：]/);
-    if (!m) m = firstLine.match(/^-[ \t]+([^:\r\n：]{1,40})[ \t]*[:：]/);
-    if (!m) return true;
-    const tokens = m[1].trim().split(/[/&+,、|·]+/).map((t) => t.trim().toLowerCase()).filter(Boolean);
-    return !tokens.some((tok) => INTERNAL_CATEGORIES.has(tok));
-}
-
-const content = fs.readFileSync(changelogPath, 'utf8');
-const lines = content.split(/\r?\n/);
-const md = new MarkdownIt({ html: true });
-const tokens = md.parse(content, {});
-
-// Identify true top-level CommonMark H2 headings (excluding code fences, HTML blocks/comments, blockquotes).
-const h2Headings = [];
-for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i];
-    if (t.type === 'heading_open' && t.tag === 'h2' && t.level === 0 && t.map) {
-        const inlineTok = tokens[i + 1];
-        const headingText = inlineTok && inlineTok.type === 'inline' ? inlineTok.content.trim() : '';
-        h2Headings.push({ text: headingText, startLine: t.map[0], endLine: t.map[1] });
-    }
-}
-
-const unreleased = h2Headings.filter((h) => h.text === '[Unreleased]');
-if (unreleased.length !== 1) {
-    console.error(`❌ Error: CHANGELOG.md must contain exactly 1 "## [Unreleased]" heading (found ${unreleased.length}).`);
-    process.exit(1);
-}
-const dupVersion = h2Headings.filter((h) => h.text === `[${newVersion}]` || h.text.startsWith(`[${newVersion}] `));
-if (dupVersion.length > 0) {
-    console.error(`❌ Error: CHANGELOG.md already contains a section for [${newVersion}].`);
-    process.exit(1);
-}
-
-const uIdx = h2Headings.indexOf(unreleased[0]);
-const bodyStartLine = unreleased[0].endLine;
-const bodyEndLine = (uIdx + 1 < h2Headings.length) ? h2Headings[uIdx + 1].startLine : lines.length;
-const sectionRaw = lines.slice(bodyStartLine, bodyEndLine).join('\n');
-
-// Parse ONLY the [Unreleased] section with markdown-it and extract real top-level list items and
-// non-comment/non-code narrative blocks while ignoring HTML comments and fenced examples!
-const secLines = sectionRaw.split('\n');
-const secTokens = md.parse(sectionRaw, {});
-const keptBlocks = [];
-let userItemCount = 0;
-
-for (let i = 0; i < secTokens.length; i++) {
-    const t = secTokens[i];
-    if (t.level !== 0) continue;
-    if (t.type === 'html_block') {
-        // Ignore pure HTML comment blocks (`<!-- ... -->`) in the user-facing gate.
-        const rawBlock = t.content.trim();
-        if (/^<!--[\s\S]*-->$/.test(rawBlock)) continue;
-        keptBlocks.push(rawBlock);
-        continue;
-    }
-    if (t.type === 'bullet_list_open' || t.type === 'ordered_list_open') {
-        // Walk direct child list_item_open tokens at level 1
-        let depth = 0;
-        let j = i;
-        while (j < secTokens.length) {
-            const cur = secTokens[j];
-            if (cur.type === 'bullet_list_open' || cur.type === 'ordered_list_open') depth++;
-            if (cur.type === 'bullet_list_close' || cur.type === 'ordered_list_close') {
-                depth--;
-                if (depth === 0) break;
-            }
-            if (cur.type === 'list_item_open' && depth === 1 && cur.map) {
-                const itemLines = secLines.slice(cur.map[0], cur.map[1]);
-                const firstLine = itemLines[0] || '';
-                if (isUserFacing(firstLine)) {
-                    userItemCount++;
-                    keptBlocks.push(itemLines.join('\n').trimEnd());
-                }
-            }
-            j++;
-        }
-        i = j;
-        continue;
-    }
-    if (t.type === 'heading_open' && t.map) {
-        keptBlocks.push(secLines.slice(t.map[0], t.map[1]).join('\n').trimEnd());
-    } else if (t.type === 'paragraph_open' && t.map) {
-        const para = secLines.slice(t.map[0], t.map[1]).join('\n').trim();
-        if (!PLACEHOLDERS.has(para)) {
-            keptBlocks.push(para);
-        }
-    }
-}
-
-const finalNotes = keptBlocks.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
-if (userItemCount === 0 || !finalNotes) {
-    console.error('❌ Error: CHANGELOG.md [Unreleased] section has no top-level user-facing entries. Document changes before releasing.');
-    process.exit(1);
-}
-
-// Splice updated CHANGELOG at the exact verified H2 [Unreleased] line index!
-const lineEnding = content.includes('\r\n') ? '\r\n' : '\n';
-const updatedLines = [
-    ...lines.slice(0, unreleased[0].startLine),
-    '## [Unreleased]',
-    '_无待发布的变更_',
-    '',
-    `## [${newVersion}] - ${dateStr}`,
-    ...lines.slice(unreleased[0].endLine),
-];
-fs.writeFileSync(outChangelogPath, updatedLines.join(lineEnding), 'utf8');
-process.stdout.write(finalNotes + '\n');
-NODE_CHANGELOG
-    then
+    # Use the shared CommonMark AST extractor in scripts/render-release-notes.cjs so GitHub release
+    # notes and Sparkle HTML share identical H2 boundaries, list-marker filtering, and link reference
+    # definitions (B7-11, B8-07, B8-08, B8-22).
+    if ! node scripts/render-release-notes.cjs --extract-unreleased "$CHANGELOG_FILE" "$NEW_FULL_VERSION" "$DATE_STR" "$TEMP_CHANGELOG" > "$TMP_NOTES"; then
         rm -f "$TMP_NOTES" "$TEMP_CHANGELOG"
         exit 1
     fi
 
-    if ! node scripts/render-release-notes.cjs "$TEMP_CHANGELOG" "$NEW_FULL_VERSION" >/dev/null; then
-        echo "❌ Error: Staged CHANGELOG.md failed render-release-notes.cjs preflight; aborting before touching .version or git." >&2
+    if ! node scripts/render-release-notes.cjs --verify-parity "$TMP_NOTES" "$TEMP_CHANGELOG" "$NEW_FULL_VERSION"; then
+        echo "❌ Error: GitHub release notes and Sparkle appcast notes failed parity preflight; aborting before touching .version or git." >&2
         rm -f "$TMP_NOTES" "$TEMP_CHANGELOG"
         exit 1
     fi
@@ -534,6 +416,24 @@ Path(intent_path).unlink(missing_ok=True)
 PY
 fi
 
+# Re-verify tagged version, commit, and CHANGELOG digest immediately before pushing (B8-03).
+python3 - "build/artifacts/prep-v${NEW_FULL_VERSION}.json" "$NEW_FULL_VERSION" "$TAG" "$TAG_COMMIT" <<'PY_PREPUSH'
+import hashlib, json, subprocess, sys
+from pathlib import Path
+
+prep_path, version, tag, expected_commit = sys.argv[1:5]
+prep = json.loads(Path(prep_path).read_text(encoding='utf-8'))
+head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+tag_commit = subprocess.check_output(['git', 'rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}'], text=True).strip()
+if tag_commit != expected_commit or prep.get('commit') != tag_commit:
+    sys.exit(f"❌ Pre-push tag commit mismatch for {tag} (expected {expected_commit}, got {tag_commit})")
+if subprocess.check_output(['git', 'show', f'refs/tags/{tag}:.version'], text=True).strip() != version:
+    sys.exit(f"❌ Pre-push .version in {tag} does not match {version}")
+cl_sha = hashlib.sha256(subprocess.check_output(['git', 'show', f'refs/tags/{tag}:CHANGELOG.md'])).hexdigest()
+if cl_sha != prep.get('changelog_sha256'):
+    sys.exit(f"❌ Pre-push CHANGELOG.md digest mismatch for {tag}")
+PY_PREPUSH
+
 # Atomically synchronize master and tag to origin before building.
 git push --atomic origin HEAD:master "refs/tags/$TAG"
 
@@ -601,4 +501,8 @@ if [ "${RELEASE_PREPARE_ONLY:-1}" != 0 ]; then
     echo "Release artifacts prepared. Validate installation, then run scripts/publish-release.sh."
     exit 0
 fi
-./scripts/publish-release.sh
+# Clean up temporary build checkout and release all release locks BEFORE handing off to
+# publish-release.sh so combined preparation + publication never self-deadlocks (B8-04).
+trap - EXIT
+cleanup
+exec ./scripts/publish-release.sh

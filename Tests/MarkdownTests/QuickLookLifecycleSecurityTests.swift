@@ -4,40 +4,19 @@ import XCTest
 
 @MainActor
 final class QuickLookLifecycleSecurityTests: XCTestCase {
-    private var isolatedPrefDir: URL?
-    private var isolatedPrefSuite: String?
-    private var previousPrefsProvider: (() -> AppearancePreference)?
-    private var previousBootstrapper: ((String) -> Void)?
+    private var isolation: TestEnvironmentIsolationGuard!
 
     override func setUpWithError() throws {
         try super.setUpWithError()
-        // B5-36: Isolate both defaultAppearancePreferencesProvider and localizationBootstrapper
-        // BEFORE any PreviewViewController construction so real home preferences and AppleLanguages are untouched.
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ql-lifecycle-pref-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let suite = "com.fluxmarkdown.test.qllifecycle.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let pref = AppearancePreference(
-            sharedStore: SharedPreferenceStore(fileURL: dir.appendingPathComponent("prefs.plist")),
-            localStore: defaults,
-            migrateFromAppGroup: false,
-            history: nil
-        )
-        pref.applyLocalLanguage = { _ in }
-        pref.applyObservedLanguage = { _ in }
-        isolatedPrefDir = dir
-        isolatedPrefSuite = suite
-        previousPrefsProvider = PreviewViewController.defaultAppearancePreferencesProvider
-        previousBootstrapper = PreviewViewController.localizationBootstrapper
-        PreviewViewController.defaultAppearancePreferencesProvider = { pref }
-        PreviewViewController.localizationBootstrapper = { _ in }
+        // B5-36 & B8-01: Isolate PreviewViewController, ErrorFeedback, DiagnosticEnvironment,
+        // UpdateDiagnostics, and attachment roots BEFORE any controller or error-capture path runs.
+        isolation = TestEnvironmentIsolationGuard(label: "ql-lifecycle")
     }
 
     override func tearDownWithError() throws {
-        if let prev = previousPrefsProvider { PreviewViewController.defaultAppearancePreferencesProvider = prev }
-        if let prevBoot = previousBootstrapper { PreviewViewController.localizationBootstrapper = prevBoot }
-        if let suite = isolatedPrefSuite { UserDefaults().removePersistentDomain(forName: suite) }
-        if let dir = isolatedPrefDir { try? FileManager.default.removeItem(at: dir) }
+        ErrorFeedback.clearHistory()
+        isolation?.tearDown()
+        isolation = nil
         try super.tearDownWithError()
     }
 
@@ -145,6 +124,16 @@ final class QuickLookLifecycleSecurityTests: XCTestCase {
         handler.allowedFileURLs = [img]
         XCTAssertFalse(handler.allowedFileURLs.isEmpty)
 
+        // B8-01: Verify error capture uses ONLY the isolated test preference store (never live `.shared`).
+        isolation.preference.uiLanguage = "de"
+        var capturedViaIsolatedStore = false
+        let previousFeedbackProvider = ErrorFeedback.preferenceProvider
+        ErrorFeedback.preferenceProvider = { [isolation] in
+            capturedViaIsolatedStore = true
+            return isolation!.preference
+        }
+        defer { ErrorFeedback.preferenceProvider = previousFeedbackProvider }
+
         let staleGeneration = handler.currentAuthorizedResourcesSnapshot().generation
         let done = expectation(description: "missing file prepared")
         controller.preparePreviewOfFile(at: missingFile) { _ in
@@ -155,6 +144,8 @@ final class QuickLookLifecycleSecurityTests: XCTestCase {
         XCTAssertNil(handler.baseDirectory)
 
         wait(for: [done], timeout: 3)
+        XCTAssertTrue(capturedViaIsolatedStore, "Missing-file notice must read preferences from the isolated provider")
+        XCTAssertEqual(ErrorFeedback.store.incidents.last?.environment["languagePreference"], "de")
         // A's fileRead notice should be present, and firing A's stale generation callback must NOT displace it.
         let noticesBefore = controller.view.subviews.compactMap { $0 as? IncidentNotice }
         XCTAssertEqual(noticesBefore.first?.failureKind, .fileRead)

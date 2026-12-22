@@ -38,28 +38,78 @@ QL_LSTART=""
 pid_lstart() {
     /bin/ps -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//' || true
 }
+pid_lstart_retry() {
+    local pid=$1 val i=0
+    while [ "$i" -lt 4 ]; do
+        val=$(pid_lstart "$pid")
+        if [ -n "$val" ]; then printf '%s' "$val"; return 0; fi
+        kill -0 "$pid" 2>/dev/null || return 0
+        sleep 0.05
+        i=$((i+1))
+    done
+}
 pid_ppid() {
     /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' ' || true
 }
+WAIT_TIMED_OUT=0
+WAIT_EXIT_CODE=0
+wait_bounded() {
+    local pid=$1 max_ticks=$2 ticks=0 stat=""
+    WAIT_TIMED_OUT=0
+    WAIT_EXIT_CODE=0
+    [ -n "$pid" ] || return 0
+    while kill -0 "$pid" 2>/dev/null; do
+        # Only break early when ps explicitly confirms zombie state; treat empty/unavailable
+        # ps output as unknown and keep enforcing the bounded deadline (B8-13).
+        stat=$(/bin/ps -p "$pid" -o stat= 2>/dev/null | /usr/bin/tr -d ' ')
+        if [ -n "$stat" ] && [ "${stat#Z}" != "$stat" ]; then
+            break
+        fi
+        if [ "$ticks" -ge "$max_ticks" ]; then
+            WAIT_TIMED_OUT=1
+            WAIT_EXIT_CODE=124
+            return 124
+        fi
+        sleep 0.2
+        ticks=$((ticks+1))
+    done
+    local rc=0
+    wait "$pid" 2>/dev/null || rc=$?
+    WAIT_EXIT_CODE=$rc
+    return 0
+}
 safe_stop_owned() {
     local pid=$1 expected_lstart=${2:-} cur_lstart cur_ppid
-    [ -n "$pid" ] && [ -n "$expected_lstart" ] || return 0
+    [ -n "$pid" ] && [ -n "$expected_lstart" ] || return 1
     cur_lstart=$(pid_lstart "$pid")
     cur_ppid=$(pid_ppid "$pid")
     if [ "$cur_lstart" = "$expected_lstart" ] && [ "$cur_ppid" = "$$" ]; then
-        kill -TERM "$pid" 2>/dev/null || true
+        if kill -TERM "$pid" 2>/dev/null; then
+            sleep 0.1
+            if [ "$(pid_lstart "$pid")" = "$expected_lstart" ] && [ "$(pid_ppid "$pid")" = "$$" ]; then
+                kill -KILL "$pid" 2>/dev/null || true
+            fi
+        fi
+        return 0
     fi
+    return 1
 }
 
 cleanup() {
     set +e
     if [ -n "$QL_PID" ]; then
-        safe_stop_owned "$QL_PID" "$QL_LSTART"
-        wait "$QL_PID" 2>/dev/null || true
+        if safe_stop_owned "$QL_PID" "$QL_LSTART"; then
+            wait_bounded "$QL_PID" 15 || true
+        else
+            wait_bounded "$QL_PID" 5 || true
+        fi
     fi
     if [ -n "$LOG_PID" ]; then
-        safe_stop_owned "$LOG_PID" "$LOG_LSTART"
-        wait "$LOG_PID" 2>/dev/null || true
+        if safe_stop_owned "$LOG_PID" "$LOG_LSTART"; then
+            wait_bounded "$LOG_PID" 15 || true
+        else
+            wait_bounded "$LOG_PID" 5 || true
+        fi
     fi
     [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ] && rm -rf "$WORK_DIR"
 }
@@ -70,13 +120,13 @@ cp "$TARGET_FILE" "$PROBE_FILE"
 echo "Starting log stream for token $PROBE_TOKEN..."
 "$LOG_BIN" stream --predicate "subsystem == \"com.markdownquicklook.app\" AND category == \"MarkdownPreview\" AND eventMessage CONTAINS \"$PROBE_TOKEN\"" --style compact --timeout 10 > "$LOG_FILE" 2> "$LOG_ERR" &
 LOG_PID=$!
-LOG_LSTART=$(pid_lstart "$LOG_PID")
+LOG_LSTART=$(pid_lstart_retry "$LOG_PID")
 
 echo "Waiting for log stream to attach..."
 sleep 2
 if ! kill -0 "$LOG_PID" 2>/dev/null; then
-    LOG_RC=0
-    wait "$LOG_PID" || LOG_RC=$?
+    wait_bounded "$LOG_PID" 5 || true
+    LOG_RC="$WAIT_EXIT_CODE"
     LOG_PID=""
     LOG_LSTART=""
     echo "❌ Log stream exited prematurely (rc=$LOG_RC): $(cat "$LOG_ERR" 2>/dev/null || true)" >&2
@@ -86,17 +136,24 @@ fi
 echo "Triggering QuickLook for probe copy $PROBE_FILE (expected readLimit=$EXPECTED_READ_LIMIT)..."
 "$QLMANAGE_BIN" -p "$PROBE_FILE" > /dev/null 2> "$QL_ERR" &
 QL_PID=$!
-QL_LSTART=$(pid_lstart "$QL_PID")
+QL_LSTART=$(pid_lstart_retry "$QL_PID")
 
 echo "Waiting for preview generation..."
 sleep 5
 
 QL_RC=0
 if kill -0 "$QL_PID" 2>/dev/null; then
-    safe_stop_owned "$QL_PID" "$QL_LSTART"
-    wait "$QL_PID" 2>/dev/null || true
+    safe_stop_owned "$QL_PID" "$QL_LSTART" || true
+    wait_bounded "$QL_PID" 25 || true
+    if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+        echo "❌ qlmanage did not terminate within cleanup deadline; aborting without blocking." >&2
+        QL_PID=""
+        QL_LSTART=""
+        exit 1
+    fi
 else
-    wait "$QL_PID" || QL_RC=$?
+    wait_bounded "$QL_PID" 15 || true
+    QL_RC="$WAIT_EXIT_CODE"
 fi
 QL_PID=""
 QL_LSTART=""
@@ -106,8 +163,17 @@ if [ "$QL_RC" -ne 0 ]; then
 fi
 
 echo "Waiting for log stream to finish..."
-LOG_RC=0
-wait "$LOG_PID" || LOG_RC=$?
+LOG_WAIT_TICKS="${FLUX_LOG_WAIT_TICKS:-75}"
+wait_bounded "$LOG_PID" "$LOG_WAIT_TICKS" || true
+if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+    safe_stop_owned "$LOG_PID" "$LOG_LSTART" || true
+    wait_bounded "$LOG_PID" 15 || true
+    LOG_PID=""
+    LOG_LSTART=""
+    echo "❌ Log stream did not exit within bounded deadline: $(cat "$LOG_ERR" 2>/dev/null || true)" >&2
+    exit 1
+fi
+LOG_RC="$WAIT_EXIT_CODE"
 LOG_PID=""
 LOG_LSTART=""
 if [ "$LOG_RC" -ne 0 ]; then

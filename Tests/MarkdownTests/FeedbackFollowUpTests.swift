@@ -33,6 +33,21 @@ private final class FeedbackGitHubFixture: URLProtocol {
     override func stopLoading() { }
 }
 final class FeedbackFollowUpTests: XCTestCase {
+    private var isolation: TestEnvironmentIsolationGuard!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        // B8-01: Isolate ErrorFeedback and attachment providers before any registry/window test runs.
+        isolation = TestEnvironmentIsolationGuard(label: "feedback-followup")
+    }
+
+    override func tearDownWithError() throws {
+        ErrorFeedback.clearHistory()
+        isolation?.tearDown()
+        isolation = nil
+        try super.tearDownWithError()
+    }
+
     @MainActor func testRealControllerDiscoversIssueAndKeepsUnreadAfterSynchronizing() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

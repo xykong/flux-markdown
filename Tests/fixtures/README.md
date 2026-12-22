@@ -28,6 +28,7 @@ bash scripts/diagnose-quicklook-session.sh
 - `test images/test image.png` - 含空格路径测试图片
 - `test-images/image (1).png` - 含括号和空格路径测试图片
 - `test1.png`, `test2.png`, `test3.png` - 并排显示测试图片
+- `images/transparent-1x1-control.png` - 经校验的 1×1 透明 RGBA PNG 正向对照资源（所有 PNG chunk CRC 均有效，alpha=0；用于弥补历史冻结样例 `issues/64/markdown-preview-test.md` 第 514–516 行内联 1×1 PNG 的 IDAT CRC 错误及不透明像素缺陷）
 
 ## 预期结果
 

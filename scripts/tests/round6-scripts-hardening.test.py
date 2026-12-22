@@ -17,11 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class Round6ScriptsHardeningTests(unittest.TestCase):
     def test_p2_05_p2_06_release_sh_changelog_extraction_and_category_filter(self):
-        # Extract the exact inline Node/markdown-it extractor from scripts/release.sh and test all edge cases (P2-05, P2-06, B7-11)!
-        sh_text = (ROOT / 'scripts/release.sh').read_text(encoding='utf-8')
-        m = re.search(r"node - \"\$CHANGELOG_FILE\" \"\$NEW_FULL_VERSION\" \"\$DATE_STR\" \"\$TEMP_CHANGELOG\" > \"\$TMP_NOTES\" <<'NODE_CHANGELOG'\n(.*?)\nNODE_CHANGELOG", sh_text, re.S)
-        self.assertIsNotNone(m, 'Could not locate inline markdown-it changelog extractor in scripts/release.sh')
-        extractor = m.group(1)
+        # Exercise the shared CommonMark AST extractor used by scripts/release.sh and generate-appcast.sh (P2-05, P2-06, B7-11, B8-07, B8-22)!
+        extractor_script = str(ROOT / 'scripts/render-release-notes.cjs')
 
         with tempfile.TemporaryDirectory(prefix='flux-r6-cl-') as d:
             tmp = Path(d)
@@ -30,13 +27,13 @@ class Round6ScriptsHardeningTests(unittest.TestCase):
             # 1. Empty ## [Unreleased] immediately followed by ## [1.0.1] MUST fail (never borrow old release!)
             cl1 = tmp / 'empty-adj.md'
             cl1.write_text('## [Unreleased]\n## [1.0.1] - 2026-01-01\n- old only\n', encoding='utf-8')
-            r1 = subprocess.run(['node', '-', str(cl1), '1.0.2', '2026-12-22', str(out_cl)], input=extractor, cwd=ROOT, capture_output=True, text=True)
+            r1 = subprocess.run(['node', extractor_script, '--extract-unreleased', str(cl1), '1.0.2', '2026-12-22', str(out_cl)], cwd=ROOT, capture_output=True, text=True)
             self.assertNotEqual(r1.returncode, 0, 'Empty Unreleased adjacent to prior heading must fail')
 
             # 2. Duplicate version with date (`## [1.0.2] - 2026-01-01`) MUST be rejected!
             cl2 = tmp / 'dup-ver.md'
             cl2.write_text('## [Unreleased]\n- **Feature**: new\n\n## [1.0.2] - 2026-01-01\n- existing\n', encoding='utf-8')
-            r2 = subprocess.run(['node', '-', str(cl2), '1.0.2', '2026-12-22', str(out_cl)], input=extractor, cwd=ROOT, capture_output=True, text=True)
+            r2 = subprocess.run(['node', extractor_script, '--extract-unreleased', str(cl2), '1.0.2', '2026-12-22', str(out_cl)], cwd=ROOT, capture_output=True, text=True)
             self.assertNotEqual(r2.returncode, 0, 'Duplicate version section with date must be rejected')
 
             # 3. `**ASCII**: Backtick fix` MUST be kept (not filtered by substring `CI`!), while
@@ -49,7 +46,7 @@ class Round6ScriptsHardeningTests(unittest.TestCase):
                 '- **Test**: internal harness tweak\n',
                 encoding='utf-8',
             )
-            r3 = subprocess.run(['node', '-', str(cl3), '1.0.3', '2026-12-22', str(out_cl)], input=extractor, cwd=ROOT, capture_output=True, text=True)
+            r3 = subprocess.run(['node', extractor_script, '--extract-unreleased', str(cl3), '1.0.3', '2026-12-22', str(out_cl)], cwd=ROOT, capture_output=True, text=True)
             self.assertEqual(r3.returncode, 0, r3.stderr)
             self.assertIn('ASCII', r3.stdout)
             self.assertNotIn('内部', r3.stdout)
@@ -58,7 +55,7 @@ class Round6ScriptsHardeningTests(unittest.TestCase):
             # 4. Only internal items (full-width + ASCII) -> MUST fail as no user-facing entries!
             cl4 = tmp / 'only-internal.md'
             cl4.write_text('## [Unreleased]\n- **内部**：构建变化\n- **Test**: internal\n', encoding='utf-8')
-            r4 = subprocess.run(['node', '-', str(cl4), '1.0.4', '2026-12-22', str(out_cl)], input=extractor, cwd=ROOT, capture_output=True, text=True)
+            r4 = subprocess.run(['node', extractor_script, '--extract-unreleased', str(cl4), '1.0.4', '2026-12-22', str(out_cl)], cwd=ROOT, capture_output=True, text=True)
             self.assertNotEqual(r4.returncode, 0, 'Only internal items must fail release note extraction')
 
     def test_p2_10_label_merged_pr_strips_list_fences_multiline_code_and_code_html_comments(self):

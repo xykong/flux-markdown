@@ -191,11 +191,6 @@ def export_live() -> tuple[str, dict | None]:
         return ("absent", {})
     return ("failed", None)
 
-live_state, live_data = export_live()
-if live_state == "failed" or live_data is None:
-    sys.stderr.write("⚠️  Quick Look preference rollback warning: could not read live preferences before rollback.\n")
-    raise SystemExit(1)
-
 errors = []
 check_order = False
 check_flag = False
@@ -221,44 +216,54 @@ else:
     wrote_flag = True
     written_flag = None
 
+# Re-read and type-check EACH key immediately before rolling back that specific key so
+# external edits occurring while displayOrder is restored are never clobbered (B8-09).
 if wrote_order:
-    live_order = live_data.get("displayOrder")
-    if written_order is not None and live_order != written_order:
-        sys.stderr.write("ℹ️  Quick Look displayOrder was changed externally since installer write; preserving external value.\n")
+    order_state, order_live = export_live()
+    if order_state == "failed" or order_live is None:
+        errors.append("could not read live displayOrder before rollback")
     else:
-        check_order = True
-        if has_pre_order:
-            if not isinstance(pre_order, list) or not all(isinstance(x, str) for x in pre_order):
-                errors.append("snapshot displayOrder is not a strict string list")
-            else:
-                r = subprocess.run([defaults_bin, "write", domain, "displayOrder", "-array", *pre_order], capture_output=True, text=True)
-                if r.returncode != 0:
-                    errors.append(f"displayOrder restore failed: {r.stderr.strip()}")
+        live_order = order_live.get("displayOrder")
+        if written_order is not None and (not isinstance(live_order, list) or live_order != written_order):
+            sys.stderr.write("ℹ️  Quick Look displayOrder was changed externally since installer write; preserving external value.\n")
         else:
-            r = subprocess.run([defaults_bin, "delete", domain, "displayOrder"], capture_output=True, text=True)
-            if r.returncode != 0 and "does not exist" not in (r.stderr + r.stdout).lower():
-                errors.append(f"displayOrder delete failed: {r.stderr.strip()}")
+            check_order = True
+            if has_pre_order:
+                if not isinstance(pre_order, list) or not all(isinstance(x, str) for x in pre_order):
+                    errors.append("snapshot displayOrder is not a strict string list")
+                else:
+                    r = subprocess.run([defaults_bin, "write", domain, "displayOrder", "-array", *pre_order], capture_output=True, text=True)
+                    if r.returncode != 0:
+                        errors.append(f"displayOrder restore failed: {r.stderr.strip()}")
+            else:
+                r = subprocess.run([defaults_bin, "delete", domain, "displayOrder"], capture_output=True, text=True)
+                if r.returncode != 0 and "does not exist" not in (r.stderr + r.stdout).lower():
+                    errors.append(f"displayOrder delete failed: {r.stderr.strip()}")
 
 if wrote_flag:
-    live_flag = live_data.get("userHasOrdered")
-    if written_flag is not None and (type(live_flag) is not bool or live_flag != written_flag):
-        sys.stderr.write("ℹ️  Quick Look userHasOrdered was changed externally since installer write; preserving external value.\n")
-    elif has_pre_flag and type(pre_flag) is bool and pre_flag == written_flag:
-        pass
+    flag_state, flag_live = export_live()
+    if flag_state == "failed" or flag_live is None:
+        errors.append("could not read live userHasOrdered before rollback")
     else:
-        check_flag = True
-        if has_pre_flag:
-            if type(pre_flag) is not bool:
-                errors.append("snapshot userHasOrdered is not a bool")
-            else:
-                val = "true" if pre_flag else "false"
-                r = subprocess.run([defaults_bin, "write", domain, "userHasOrdered", "-bool", val], capture_output=True, text=True)
-                if r.returncode != 0:
-                    errors.append(f"userHasOrdered restore failed: {r.stderr.strip()}")
+        live_flag = flag_live.get("userHasOrdered")
+        if written_flag is not None and (type(live_flag) is not bool or live_flag != written_flag):
+            sys.stderr.write("ℹ️  Quick Look userHasOrdered was changed externally since installer write; preserving external value.\n")
+        elif has_pre_flag and type(pre_flag) is bool and pre_flag == written_flag:
+            pass
         else:
-            r = subprocess.run([defaults_bin, "delete", domain, "userHasOrdered"], capture_output=True, text=True)
-            if r.returncode != 0 and "does not exist" not in (r.stderr + r.stdout).lower():
-                errors.append(f"userHasOrdered delete failed: {r.stderr.strip()}")
+            check_flag = True
+            if has_pre_flag:
+                if type(pre_flag) is not bool:
+                    errors.append("snapshot userHasOrdered is not a bool")
+                else:
+                    val = "true" if pre_flag else "false"
+                    r = subprocess.run([defaults_bin, "write", domain, "userHasOrdered", "-bool", val], capture_output=True, text=True)
+                    if r.returncode != 0:
+                        errors.append(f"userHasOrdered restore failed: {r.stderr.strip()}")
+            else:
+                r = subprocess.run([defaults_bin, "delete", domain, "userHasOrdered"], capture_output=True, text=True)
+                if r.returncode != 0 and "does not exist" not in (r.stderr + r.stdout).lower():
+                    errors.append(f"userHasOrdered delete failed: {r.stderr.strip()}")
 
 # Verify round-trip readback for every key we actually rolled back (P2-01, P2-02).
 if not errors and (check_order or check_flag):
@@ -563,44 +568,38 @@ def write_journal_atomic(path_str: str, payload: dict) -> None:
             pass
         raise
 
-# Classify the second export cleanly into ok / absent / failed (never treat arbitrary failure as empty domain) (P2-01).
-res = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True)
-if res.returncode == 0:
-    if not res.stdout:
-        sys.exit("Second Quick Look export succeeded with empty output")
-    data = plistlib.loads(res.stdout)
-    if not isinstance(data, dict):
-        sys.exit("Second Quick Look export root is not a dictionary")
-else:
+def export_current_prefs(label: str) -> dict:
+    res = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True)
+    if res.returncode == 0:
+        if not res.stdout:
+            sys.exit(f"{label} Quick Look export succeeded with empty output")
+        parsed = plistlib.loads(res.stdout)
+        if not isinstance(parsed, dict):
+            sys.exit(f"{label} Quick Look export root is not a dictionary")
+        return parsed
     err_text = (res.stderr.decode("utf-8", "replace") + "\n" + res.stdout.decode("utf-8", "replace")).lower()
     if "does not exist" in err_text:
         dom = subprocess.run([defaults_bin, "domains"], capture_output=True, text=True)
         if dom.returncode == 0:
             listed = {item.strip() for item in dom.stdout.split(",") if item.strip()}
             if domain not in listed:
-                data = {}
-            else:
-                sys.exit("Failed to read current Quick Look preferences (domain still listed)")
-        else:
-            sys.exit("Failed to verify Quick Look domain absence")
-    else:
-        sys.exit("Failed to read current Quick Look displayOrder before updating")
+                return {}
+            sys.exit(f"Failed to read current Quick Look preferences ({label}; domain still listed)")
+        sys.exit(f"Failed to verify Quick Look domain absence ({label})")
+    sys.exit(f"Failed to read current Quick Look preferences before updating ({label})")
 
-current = data.get("displayOrder")
+# Read and type-check displayOrder immediately before writing displayOrder (P2-01, B8-09).
+data_for_order = export_current_prefs("pre-displayOrder")
+current = data_for_order.get("displayOrder")
 if current is not None and (not isinstance(current, list) or not all(isinstance(x, str) for x in current)):
     sys.exit("Current Quick Look displayOrder is not a strict string list")
-current_flag = data.get("userHasOrdered")
-if current_flag is not None and type(current_flag) is not bool:
-    sys.exit("Current Quick Look userHasOrdered is not a boolean")
 order = [item for item in (current or []) if item != target]
 new_order = [target] + order
-# Record exact pre-write values and write ownership immediately before each actual write so
-# rollback restores ONLY keys written by this installer and preserves concurrent edits (B5-03, P2-02).
 journal = {
-    "hasPreDisplayOrder": "displayOrder" in data,
-    "preDisplayOrder": current if "displayOrder" in data else None,
-    "hasPreUserHasOrdered": "userHasOrdered" in data,
-    "preUserHasOrdered": current_flag if "userHasOrdered" in data else None,
+    "hasPreDisplayOrder": "displayOrder" in data_for_order,
+    "preDisplayOrder": current if "displayOrder" in data_for_order else None,
+    "hasPreUserHasOrdered": False,
+    "preUserHasOrdered": None,
     "wroteDisplayOrder": True,
     "writtenDisplayOrder": new_order,
     "wroteUserHasOrdered": False,
@@ -608,6 +607,14 @@ journal = {
 }
 write_journal_atomic(write_marker, journal)
 subprocess.run([defaults_bin, "write", domain, "displayOrder", "-array", *new_order], check=True)
+
+# Re-read and type-check userHasOrdered freshly immediately before writing userHasOrdered (B8-09).
+data_for_flag = export_current_prefs("pre-userHasOrdered")
+current_flag = data_for_flag.get("userHasOrdered")
+if current_flag is not None and type(current_flag) is not bool:
+    sys.exit("Current Quick Look userHasOrdered is not a boolean")
+journal["hasPreUserHasOrdered"] = "userHasOrdered" in data_for_flag
+journal["preUserHasOrdered"] = current_flag if "userHasOrdered" in data_for_flag else None
 journal["wroteUserHasOrdered"] = True
 journal["writtenUserHasOrdered"] = True
 write_journal_atomic(write_marker, journal)

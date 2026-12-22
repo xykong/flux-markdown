@@ -65,31 +65,68 @@ swift scripts/issue64/inspect-product-pdf.swift "$ISSUE64_EXPORT/recovery.pdf" >
 
 python3 - "$ISSUE64_EXPORT" "$ISSUE64_APP" "$ISSUE64_INVALID_EXIT" "$ISSUE64_INVALID_REASON" <<'PY'
 from pathlib import Path
-import hashlib,json,subprocess,sys
-out=Path(sys.argv[1]);app=Path(sys.argv[2]);digest=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
-r={
-    'sourceCommit':subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
-    'worktreeDirty':bool(subprocess.check_output(['git','status','--porcelain'],text=True).strip()),
-    'platform':subprocess.check_output(['sw_vers','-productVersion'],text=True).strip(),
-    'architecture':subprocess.check_output(['uname','-m'],text=True).strip(),
-    'fixtureSha256':digest(Path('docs/research/issue64/valid-original-syntax.md')),
-    'bundleIndexSha256':digest(app/'Contents/Resources/dist/index.html'),
-    'executableSha256':digest(app/'Contents/MacOS/FluxMarkdown'),
-    'pdfSha256':digest(out/'valid.pdf'),
-    'structure':json.loads((out/'structure.json').read_text()),
-    'signatureVerified':True,
-    'invalidExport':{
-        'exitCode':int(sys.argv[3]),
-        'outputCreated':False,
-        'reason':sys.argv[4],
+import hashlib, json, os, re, subprocess, sys
+
+out = Path(sys.argv[1])
+app = Path(sys.argv[2])
+digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+executable_sha = digest(app / 'Contents/MacOS/FluxMarkdown')
+runner_commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+runner_dirty = bool(subprocess.check_output(['git', 'status', '--porcelain'], text=True).strip())
+
+# Separate checkout runnerCommit from candidate binary provenance (B8-17): only record a
+# candidateCommit when an explicit build provenance record binds that commit to the exact
+# candidate executableSha256; otherwise mark candidate provenance unknown instead of stamping
+# the checkout's current HEAD onto an older or rebuilt host binary.
+candidate_commit = None
+candidate_provenance = 'unknown'
+provenance_candidates = []
+env_prov = os.environ.get('FLUX_CANDIDATE_PROVENANCE_JSON', '').strip()
+if env_prov:
+    provenance_candidates.append(Path(env_prov))
+provenance_candidates.append(Path(str(app) + '.provenance.json'))
+for prov_path in provenance_candidates:
+    if not prov_path.is_file():
+        continue
+    try:
+        prov = json.loads(prov_path.read_text(encoding='utf-8'))
+    except Exception:
+        continue
+    prov_sha = str(prov.get('executableSha256') or '').strip().lower()
+    prov_commit = str(prov.get('commit') or prov.get('candidateCommit') or '').strip()
+    if prov_sha == executable_sha and re.fullmatch(r'[0-9a-fA-F]{40}', prov_commit):
+        candidate_commit = prov_commit
+        candidate_provenance = f'verified-build-record:{prov_path.name}'
+        break
+
+r = {
+    'runnerCommit': runner_commit,
+    'runnerWorktreeDirty': runner_dirty,
+    'worktreeDirty': runner_dirty,
+    'candidateCommit': candidate_commit,
+    'candidateProvenance': candidate_provenance,
+    'sourceCommit': candidate_commit,
+    'platform': subprocess.check_output(['sw_vers', '-productVersion'], text=True).strip(),
+    'architecture': subprocess.check_output(['uname', '-m'], text=True).strip(),
+    'fixtureSha256': digest(Path('docs/research/issue64/valid-original-syntax.md')),
+    'bundleIndexSha256': digest(app / 'Contents/Resources/dist/index.html'),
+    'executableSha256': executable_sha,
+    'pdfSha256': digest(out / 'valid.pdf'),
+    'structure': json.loads((out / 'structure.json').read_text()),
+    'signatureVerified': True,
+    'invalidExport': {
+        'exitCode': int(sys.argv[3]),
+        'outputCreated': False,
+        'reason': sys.argv[4],
+        'stage': 'prepare-export',
     },
-    'recoveryExport':{
-        'pdfSha256':digest(out/'recovery.pdf'),
-        'structure':json.loads((out/'recovery-structure.json').read_text()),
+    'recoveryExport': {
+        'pdfSha256': digest(out / 'recovery.pdf'),
+        'structure': json.loads((out / 'recovery-structure.json').read_text()),
     },
-    'notCovered':['visual review of this PDF','PDF viewer interaction/VoiceOver','actual selected QuickLook/Finder extension','minimum operating system'],
+    'notCovered': ['visual review of this PDF', 'PDF viewer interaction/VoiceOver', 'actual selected QuickLook/Finder extension', 'minimum operating system'],
 }
-r['assetClosure']=json.loads((out/'asset-closure.json').read_text())
-(out/'report.json').write_text(json.dumps(r,ensure_ascii=False,indent=2)+'\n')
+r['assetClosure'] = json.loads((out / 'asset-closure.json').read_text())
+(out / 'report.json').write_text(json.dumps(r, ensure_ascii=False, indent=2) + '\n')
 PY
 printf 'PASS actual product PDF export structure, math-blocker rejection, and recovery: %s\n' "$ISSUE64_EXPORT"

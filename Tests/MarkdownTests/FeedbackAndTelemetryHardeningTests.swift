@@ -183,6 +183,21 @@ private final class TelemetryGateProtocol: URLProtocol {
 }
 
 final class FeedbackAndTelemetryHardeningTests: XCTestCase {
+    private var isolation: TestEnvironmentIsolationGuard!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        // B8-01: Isolate ErrorFeedback, DiagnosticEnvironment, and attachment roots for every test.
+        isolation = TestEnvironmentIsolationGuard(label: "feedback-hardening")
+    }
+
+    override func tearDownWithError() throws {
+        ErrorFeedback.clearHistory()
+        isolation?.tearDown()
+        isolation = nil
+        try super.tearDownWithError()
+    }
+
     // MARK: - S2-B2 & S2-F8: Authenticated XPC Handoff & Transfer Lifecycle
 
     func testAuthenticatedHandoffSingleUseAndUntrustedPayloadGetsFreshIdentityAndReview() throws {

@@ -214,16 +214,23 @@ pid_lstart_retry(){
  done
 }
 pid_ppid(){ /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' '; }
+WAIT_TIMED_OUT=0
+WAIT_EXIT_CODE=0
 wait_bounded(){
  local pid=$1 max_ticks=$2 ticks=0 stat=""
+ WAIT_TIMED_OUT=0
+ WAIT_EXIT_CODE=0
  [ -n "$pid" ] || return 0
  while kill -0 "$pid" 2>/dev/null; do
-  # Break immediately when the child is already a zombie (kill -0 succeeds on zombies until wait reaps them).
+  # Only break early when ps explicitly confirms zombie state (Z*).
+  # Treat empty/unavailable ps output as unknown and keep ticking until exit or max_ticks (B8-13).
   stat=$(/bin/ps -p "$pid" -o stat= 2>/dev/null | /usr/bin/tr -d ' ')
-  if [ -z "$stat" ] || [ "${stat#Z}" != "$stat" ]; then
+  if [ -n "$stat" ] && [ "${stat#Z}" != "$stat" ]; then
    break
   fi
   if [ "$ticks" -ge "$max_ticks" ]; then
+   WAIT_TIMED_OUT=1
+   WAIT_EXIT_CODE=124
    return 124
   fi
   sleep 0.2
@@ -231,7 +238,8 @@ wait_bounded(){
  done
  local rc=0
  wait "$pid" 2>/dev/null || rc=$?
- return "$rc"
+ WAIT_EXIT_CODE=$rc
+ return 0
 }
 stop_tree(){
  local pid=$1 expected_lstart=${2:-} expected_ppid=${3:-} cur_lstart cur_ppid child child_lstart
@@ -266,15 +274,19 @@ capture(){
  if [ -n "$capture_lstart" ]; then
   (trap - INT TERM; sleep "$limit"; if [ "$(pid_lstart "$capture_pid")" = "$capture_lstart" ]; then touch "$raw/$name.timeout";stop_tree "$capture_pid" "$capture_lstart";fi) </dev/null >/dev/null 2>&1 & watchdog_pid=$!
   watchdog_lstart=$(pid_lstart_retry "$watchdog_pid")
-  wait_bounded "$capture_pid" "$max_ticks" || status=$?
+  wait_bounded "$capture_pid" "$max_ticks" || :
+  if [ "$WAIT_TIMED_OUT" -eq 1 ]; then status=124; else status="$WAIT_EXIT_CODE"; fi
   stop_tree "$watchdog_pid" "$watchdog_lstart" "$$"
   wait_bounded "$watchdog_pid" 10 || :
  else
   # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29).
-  wait_bounded "$capture_pid" $(( limit * 5 )) || status=$?
-  if [ "$status" = 124 ]; then
+  wait_bounded "$capture_pid" $(( limit * 5 )) || :
+  if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+   status=124
    touch "$raw/$name.timeout"
    printf '%s identity-unverified-timeout=yes\n' "$name" >> "$safe/collection-health.txt"
+  else
+   status="$WAIT_EXIT_CODE"
   fi
  fi
  [ ! -f "$raw/$name.timeout" ] || status=124
@@ -285,19 +297,26 @@ capture(){
 finish(){
  [ "$finished" = 0 ] || return;finished=1
  trap '' INT TERM
- if [ -n "$capture_pid" ];then stop_tree "$capture_pid" "$capture_lstart" "$$";wait_bounded "$capture_pid" 15 || printf 'capture-cleanup-timeout=yes\n' >> "$safe/collection-health.txt";capture_pid=;capture_lstart=;fi
- if [ -n "$watchdog_pid" ];then stop_tree "$watchdog_pid" "$watchdog_lstart" "$$";wait_bounded "$watchdog_pid" 15 || printf 'watchdog-cleanup-timeout=yes\n' >> "$safe/collection-health.txt";watchdog_pid=;watchdog_lstart=;fi
+ if [ -n "$capture_pid" ];then stop_tree "$capture_pid" "$capture_lstart" "$$";wait_bounded "$capture_pid" 15 || :;[ "$WAIT_TIMED_OUT" -eq 0 ] || printf 'capture-cleanup-timeout=yes\n' >> "$safe/collection-health.txt";capture_pid=;capture_lstart=;fi
+ if [ -n "$watchdog_pid" ];then stop_tree "$watchdog_pid" "$watchdog_lstart" "$$";wait_bounded "$watchdog_pid" 15 || :;[ "$WAIT_TIMED_OUT" -eq 0 ] || printf 'watchdog-cleanup-timeout=yes\n' >> "$safe/collection-health.txt";watchdog_pid=;watchdog_lstart=;fi
  if [ -n "$samples_pid" ];then
   sample_state=stopped;kill -0 "$samples_pid" 2>/dev/null || sample_state=exited-early
   stop_tree "$samples_pid" "$samples_lstart" "$$"
-  if ! wait_bounded "$samples_pid" 15; then sample_state=cleanup-timeout; fi
+  wait_bounded "$samples_pid" 15 || :
+  # Separate true cleanup deadline expiration from intentional SIGTERM/SIGKILL exit codes (B8-12).
+  if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+   sample_state=cleanup-timeout
+  elif [ "$sample_state" = exited-early ] && [ "$WAIT_EXIT_CODE" != 0 ]; then
+   sample_state=exited-error
+  fi
   samples_pid=;samples_lstart=
   printf 'process-sampling=%s\n' "$sample_state" >> "$safe/collection-health.txt"
  fi
  if [ -n "$stream_pid" ];then
   if kill -0 "$stream_pid" 2>/dev/null;then stop_tree "$stream_pid" "$stream_lstart" "$$";stream_state=stopped;else stream_state=exited-early;fi
-  stream_exit=0
-  if ! wait_bounded "$stream_pid" 15; then
+  wait_bounded "$stream_pid" 15 || :
+  stream_exit="$WAIT_EXIT_CODE"
+  if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
    stream_exit=124
    stream_state=unavailable
    printf 'stream-cleanup-timeout=yes\n' >> "$safe/collection-health.txt"

@@ -120,10 +120,48 @@ class NativeMagnifyingWebView: WKWebView {
         super.scrollWheel(with: event)
     }
 
-    enum ZoomKeyAction: Equatable {
+    enum ZoomKeyAction: Equatable, Hashable, CaseIterable {
         case zoomIn
         case zoomOut
         case reset
+
+        static let menuOrder: [ZoomKeyAction] = [.reset, .zoomIn, .zoomOut]
+
+        var menuTitleKey: String {
+            switch self {
+            case .reset: return "Reset Zoom"
+            case .zoomIn: return "Zoom In"
+            case .zoomOut: return "Zoom Out"
+            }
+        }
+
+        var shortcutCharacter: Character {
+            switch self {
+            case .reset: return "0"
+            case .zoomIn: return "="
+            case .zoomOut: return "-"
+            }
+        }
+
+        var notificationName: Notification.Name {
+            switch self {
+            case .reset: return .resetZoom
+            case .zoomIn: return .zoomIn
+            case .zoomOut: return .zoomOut
+            }
+        }
+
+        var stepDelta: CGFloat? {
+            switch self {
+            case .reset: return nil
+            case .zoomIn: return 0.1
+            case .zoomOut: return -0.1
+            }
+        }
+
+        func postNotification(to center: NotificationCenter = .default) {
+            center.post(name: notificationName, object: nil)
+        }
     }
 
     static func zoomKeyAction(

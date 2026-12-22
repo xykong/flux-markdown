@@ -1001,29 +1001,24 @@ exit 99
             self.assertEqual(r_io.returncode, 2, r_io.stdout + r_io.stderr)
             self.assertNotIn('VERIFICATION_RESULT=INVALID', r_io.stderr)
 
-        # B5-17 & B5-18: release.sh changelog extractor rejects duplicate Unreleased & internal-only + nested sub-bullets.
-        rel_sh = (ROOT / 'scripts/release.sh').read_text(encoding='utf-8')
-        m_rel = re.search(
-            r'node - "\$CHANGELOG_FILE" "\$NEW_FULL_VERSION" "\$DATE_STR" "\$TEMP_CHANGELOG" > "\$TMP_NOTES" <<\'NODE_CHANGELOG\'\n(.*?)\nNODE_CHANGELOG',
-            rel_sh, re.S,
-        )
-        self.assertIsNotNone(m_rel)
+        # B5-17 & B5-18: shared release-notes extractor rejects duplicate Unreleased & internal-only + nested sub-bullets.
+        extractor_script = str(ROOT / 'scripts/render-release-notes.cjs')
         with tempfile.TemporaryDirectory(prefix='flux-b517-') as d:
             tmp = Path(d)
             dup = tmp / 'dup.md'
             dup.write_text('## [Unreleased]\n- User fix\n\n## [Unreleased]\n- Other\n', encoding='utf-8')
-            r_dup = subprocess.run(['node', '-', str(dup), '2.0.1', '2026-12-22', str(tmp / 'out1.md')], input=m_rel.group(1), cwd=ROOT, capture_output=True, text=True)
+            r_dup = subprocess.run(['node', extractor_script, '--extract-unreleased', str(dup), '2.0.1', '2026-12-22', str(tmp / 'out1.md')], cwd=ROOT, capture_output=True, text=True)
             self.assertNotEqual(r_dup.returncode, 0)
             self.assertIn('exactly 1', r_dup.stderr)
 
             internal_only = tmp / 'internal.md'
             internal_only.write_text('## [Unreleased]\n- **Build**: internal\n  - Internal detail\n', encoding='utf-8')
-            r_int = subprocess.run(['node', '-', str(internal_only), '2.0.1', '2026-12-22', str(tmp / 'out2.md')], input=m_rel.group(1), cwd=ROOT, capture_output=True, text=True)
+            r_int = subprocess.run(['node', extractor_script, '--extract-unreleased', str(internal_only), '2.0.1', '2026-12-22', str(tmp / 'out2.md')], cwd=ROOT, capture_output=True, text=True)
             self.assertNotEqual(r_int.returncode, 0, f'Internal bullet with nested sub-bullet must fail: {r_int.stdout}')
 
             mixed = tmp / 'mixed.md'
             mixed.write_text('## [Unreleased]\n- **Build**: internal\n  - Secret child\n- **Fix**: visible change\n', encoding='utf-8')
-            r_mix = subprocess.run(['node', '-', str(mixed), '2.0.1', '2026-12-22', str(tmp / 'out3.md')], input=m_rel.group(1), cwd=ROOT, capture_output=True, text=True)
+            r_mix = subprocess.run(['node', extractor_script, '--extract-unreleased', str(mixed), '2.0.1', '2026-12-22', str(tmp / 'out3.md')], cwd=ROOT, capture_output=True, text=True)
             self.assertEqual(r_mix.returncode, 0, r_mix.stderr)
             self.assertNotIn('Secret child', r_mix.stdout)
             self.assertIn('visible change', r_mix.stdout)

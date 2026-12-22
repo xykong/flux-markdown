@@ -27,30 +27,32 @@ def normalize_lstart(raw: str | None) -> str:
     return ' '.join(str(raw).split())
 
 
-def process_lstart(pid: int) -> str | None:
-    """Read normalized LC_ALL=C lstart for a single PID, or None if unavailable."""
+def process_lstart(pid: int, timeout: float = 5.0) -> str | None:
+    """Read normalized LC_ALL=C lstart for a single PID with a hard timeout, or None if unavailable (B8-16)."""
     try:
         out = subprocess.check_output(
             ['ps', '-p', str(pid), '-o', 'lstart='],
             text=True,
             stderr=subprocess.DEVNULL,
+            timeout=timeout,
             env=dict(os.environ, LC_ALL='C'),
         )
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return None
     norm = normalize_lstart(out)
     return norm or None
 
 
-def process_ppid(pid: int) -> int | None:
-    """Read numeric parent PID for a single PID, or None if unavailable."""
+def process_ppid(pid: int, timeout: float = 5.0) -> int | None:
+    """Read numeric parent PID for a single PID with a hard timeout, or None if unavailable (B8-16)."""
     try:
         out = subprocess.check_output(
             ['ps', '-p', str(pid), '-o', 'ppid='],
             text=True,
             stderr=subprocess.DEVNULL,
+            timeout=timeout,
             env=dict(os.environ, LC_ALL='C'),
         ).strip()
         return int(out) if out else None
-    except (OSError, ValueError, subprocess.CalledProcessError):
+    except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return None

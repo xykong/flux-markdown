@@ -421,6 +421,25 @@ jobs:
                     continue;
                   }
                 }
+                // Strip CommonMark emphasis/strikethrough delimiters (`*`, `**`, `***`, `~~`, and
+                // non-intraword `_`/`__`) so formatting like `Does **not** fix #42`, `**Fixes** #44`,
+                // or `Fixes **#43**` evaluates on visible prose tokens (B8-18).
+                if (ch === '*' || ch === '_' || ch === '~') {
+                  let end = i;
+                  while (end < n && paragraph[end] === ch) end++;
+                  const runLen = end - i;
+                  const prev = i > 0 ? paragraph[i - 1] : '';
+                  const next = end < n ? paragraph[end] : '';
+                  const touchesVisible = (prev !== '' && !/\s/.test(prev)) || (next !== '' && !/\s/.test(next));
+                  const isIntrawordUnderscore = ch === '_' && /[A-Za-z0-9]/.test(prev) && /[A-Za-z0-9]/.test(next);
+                  if (touchesVisible && ((ch === '*') || (ch === '~' && runLen >= 2) || (ch === '_' && !isIntrawordUnderscore))) {
+                    i = end;
+                    continue;
+                  }
+                  out += paragraph.slice(i, end);
+                  i = end;
+                  continue;
+                }
                 out += ch;
                 i++;
               }

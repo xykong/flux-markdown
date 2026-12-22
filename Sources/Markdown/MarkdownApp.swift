@@ -371,20 +371,12 @@ struct MarkdownApp: App {
 
                 ViewModeCommandButton()
 
-                Button(NSLocalizedString("Reset Zoom", comment: "Reset zoom menu item")) {
-                    NotificationCenter.default.post(name: .resetZoom, object: nil)
+                ForEach(NativeMagnifyingWebView.ZoomKeyAction.menuOrder, id: \.self) { action in
+                    Button(NSLocalizedString(action.menuTitleKey, comment: "Zoom menu item")) {
+                        action.postNotification()
+                    }
+                    .keyboardShortcut(KeyEquivalent(action.shortcutCharacter), modifiers: .command)
                 }
-                .keyboardShortcut("0", modifiers: .command)
-
-                Button(NSLocalizedString("Zoom In", comment: "Zoom in menu item")) {
-                    NotificationCenter.default.post(name: .zoomIn, object: nil)
-                }
-                .keyboardShortcut("=", modifiers: .command)
-
-                Button(NSLocalizedString("Zoom Out", comment: "Zoom out menu item")) {
-                    NotificationCenter.default.post(name: .zoomOut, object: nil)
-                }
-                .keyboardShortcut("-", modifiers: .command)
 
                 Divider()
 
@@ -512,7 +504,7 @@ private struct DocumentPreviewScene: View {
                     helpText: NSLocalizedString("Zoom Out", comment: "Zoom out tooltip"),
                     appearance: preference.currentMode.nsAppearance
                 ) {
-                    NotificationCenter.default.post(name: .zoomOut, object: nil)
+                    NativeMagnifyingWebView.ZoomKeyAction.zoomOut.postNotification()
                 }
 
                 CircularToolbarIconButton(
@@ -521,7 +513,7 @@ private struct DocumentPreviewScene: View {
                     helpText: NSLocalizedString("Reset Zoom (⌘0)", comment: "Reset zoom tooltip"),
                     appearance: preference.currentMode.nsAppearance
                 ) {
-                    NotificationCenter.default.post(name: .resetZoom, object: nil)
+                    NativeMagnifyingWebView.ZoomKeyAction.reset.postNotification()
                 }
 
                 CircularToolbarIconButton(
@@ -530,7 +522,7 @@ private struct DocumentPreviewScene: View {
                     helpText: NSLocalizedString("Zoom In", comment: "Zoom in tooltip"),
                     appearance: preference.currentMode.nsAppearance
                 ) {
-                    NotificationCenter.default.post(name: .zoomIn, object: nil)
+                    NativeMagnifyingWebView.ZoomKeyAction.zoomIn.postNotification()
                 }
 
                 CircularToolbarIconButton(

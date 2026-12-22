@@ -104,16 +104,23 @@ pid_lstart_retry() {
 pid_ppid() {
   /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' '
 }
+WAIT_TIMED_OUT=0
+WAIT_EXIT_CODE=0
 wait_bounded() {
   local pid=$1 max_ticks=$2 ticks=0 stat=""
+  WAIT_TIMED_OUT=0
+  WAIT_EXIT_CODE=0
   [ -n "$pid" ] || return 0
   while kill -0 "$pid" 2>/dev/null; do
-    # Break immediately when the child is already a zombie (kill -0 succeeds on zombies until wait reaps them).
+    # Only break early when ps explicitly confirms zombie state (Z*).
+    # Treat empty/unavailable ps output as unknown and keep ticking until exit or max_ticks (B8-13).
     stat=$(/bin/ps -p "$pid" -o stat= 2>/dev/null | /usr/bin/tr -d ' ')
-    if [ -z "$stat" ] || [ "${stat#Z}" != "$stat" ]; then
+    if [ -n "$stat" ] && [ "${stat#Z}" != "$stat" ]; then
       break
     fi
     if [ "$ticks" -ge "$max_ticks" ]; then
+      WAIT_TIMED_OUT=1
+      WAIT_EXIT_CODE=124
       return 124
     fi
     sleep 0.2
@@ -121,7 +128,8 @@ wait_bounded() {
   done
   local rc=0
   wait "$pid" 2>/dev/null || rc=$?
-  return "$rc"
+  WAIT_EXIT_CODE=$rc
+  return 0
 }
 # Recursively stop only live descendants whose (pid, ppid, lstart) identity still matches.
 # Prevents signaling a recycled PID after a background child has already exited.
@@ -164,14 +172,18 @@ capture() {
        stop_tree "$pid" "$pid_start"
      fi) </dev/null >/dev/null 2>&1 & guard=$!
     guard_start=$(pid_lstart_retry "$guard")
-    wait_bounded "$pid" 35 || status=$?
+    wait_bounded "$pid" 35 || :
+    if [ "$WAIT_TIMED_OUT" -eq 1 ]; then status=124; else status="$WAIT_EXIT_CODE"; fi
     stop_tree "$guard" "$guard_start" "$self_pid"; wait_bounded "$guard" 10 || :
   else
     # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29).
-    wait_bounded "$pid" 25 || status=$?
-    if [ "$status" = 124 ]; then
+    wait_bounded "$pid" 25 || :
+    if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+      status=124
       : > "$raw/$label.timeout"
       printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
+    else
+      status="$WAIT_EXIT_CODE"
     fi
   fi
   [ ! -f "$raw/$label.timeout" ] || status=124
@@ -196,14 +208,18 @@ capture_stdout_only() {
        stop_tree "$pid" "$pid_start"
      fi) </dev/null >/dev/null 2>&1 & guard=$!
     guard_start=$(pid_lstart_retry "$guard")
-    wait_bounded "$pid" 35 || status=$?
+    wait_bounded "$pid" 35 || :
+    if [ "$WAIT_TIMED_OUT" -eq 1 ]; then status=124; else status="$WAIT_EXIT_CODE"; fi
     stop_tree "$guard" "$guard_start" "$self_pid"; wait_bounded "$guard" 10 || :
   else
     # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29).
-    wait_bounded "$pid" 25 || status=$?
-    if [ "$status" = 124 ]; then
+    wait_bounded "$pid" 25 || :
+    if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+      status=124
       : > "$raw/$label.timeout"
       printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
+    else
+      status="$WAIT_EXIT_CODE"
     fi
   fi
   [ ! -f "$raw/$label.timeout" ] || status=124
@@ -291,12 +307,19 @@ finalize() {
   trap '' INT TERM
   if [ -n "$stream_pid" ] && [ "$stream_dead" = 0 ]; then
     stop_tree "$stream_pid" "$stream_lstart" "$$"
-    wait_bounded "$stream_pid" 15 || echo 'streamCleanupTimeout=true' >> "$safe/session.txt"
+    wait_bounded "$stream_pid" 15 || :
+    # Separate true cleanup timeout from intentional SIGKILL/SIGTERM exit codes (B8-12).
+    if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+      echo 'streamCleanupTimeout=true' >> "$safe/session.txt"
+    fi
   fi
   stream_pid=; stream_lstart=
   if [ -n "$baseline_pid" ]; then
     stop_tree "$baseline_pid" "$baseline_lstart" "$$"
-    wait_bounded "$baseline_pid" 15 || echo 'baselineCleanupTimeout=true' >> "$safe/session.txt"
+    wait_bounded "$baseline_pid" 15 || :
+    if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+      echo 'baselineCleanupTimeout=true' >> "$safe/session.txt"
+    fi
   fi
   baseline_pid=; baseline_lstart=
   printf 'stop=%s\nelapsed=%s\nendUTC=%s\nbaselineComplete=%s\n' "$stop_reason" "$((SECONDS-start))" "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$([ -f "$raw/baseline.complete" ] && echo yes || echo no)" >> "$safe/session.txt"

@@ -3,27 +3,138 @@ import CryptoKit
 import AppKit
 
 private final class AttachmentFixture: URLProtocol {
-    static var paths: [String] = []
-    static var bytes = Data("PK\u{03}\u{04}fixture".utf8)
-    static var failUpload = false
-    static var stored = false
-    static var isPublic = true
+    static let defaultBytes = Data("PK\u{03}\u{04}fixture".utf8)
     static let object = String(repeating: "a", count: 64)
+
+    private static let lock = NSLock()
+    private static var _paths: [String] = []
+    private static var _bytes = defaultBytes
+    private static var _failUpload = false
+    private static var _stored = false
+    private static var _isPublic = true
+    private static var _postCompletions = 0
+
+    static func reset(
+        bytes: Data = defaultBytes,
+        failUpload: Bool = false,
+        stored: Bool = false,
+        isPublic: Bool = true
+    ) {
+        lock.lock()
+        _paths = []
+        _bytes = bytes
+        _failUpload = failUpload
+        _stored = stored
+        _isPublic = isPublic
+        _postCompletions = 0
+        lock.unlock()
+    }
+
+    static func clearPaths() {
+        lock.lock()
+        _paths = []
+        lock.unlock()
+    }
+
+    static func recordedPaths() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _paths
+    }
+
+    static func currentBytes() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return _bytes
+    }
+
+    static func setBytes(_ data: Data) {
+        lock.lock()
+        _bytes = data
+        lock.unlock()
+    }
+
+    static func setFailUpload(_ value: Bool) {
+        lock.lock()
+        _failUpload = value
+        lock.unlock()
+    }
+
+    static func setIsPublic(_ value: Bool) {
+        lock.lock()
+        _isPublic = value
+        lock.unlock()
+    }
+
+    static func postCompletionCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _postCompletions
+    }
+
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "t.xykong.cc" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
     override func startLoading() {
-        let path = request.url!.path; Self.paths.append((request.httpMethod ?? "GET") + " " + path)
-        let receipt = FeedbackAttachmentReceipt(id: Self.object, url: Self.isPublic ? URL(string: "https://t.xykong.cc/feedback/files/\(Self.object).zip")! : nil, size: Self.bytes.count, sha256: FeedbackAttachmentClient.digest(Self.bytes), delete_token: String(repeating: "b", count: 64), expires_at: Int(Date().timeIntervalSince1970) + 604800, visibility: Self.isPublic ? "public" : "private")
-        var code = 200; var data = try! JSONEncoder().encode(receipt)
-        if path.hasSuffix("/uploads"), request.httpMethod == "GET", !Self.stored { code = 404 }
-        if request.httpMethod == "POST" { if Self.failUpload { code = 503 } else { Self.stored = true } }
-        if path.hasSuffix(".zip") { data = Self.bytes }
+        let method = request.httpMethod ?? "GET"
+        let path = request.url!.path
+
+        let (bytes, failUpload, stored, isPublic): (Data, Bool, Bool, Bool) = {
+            Self.lock.lock()
+            defer { Self.lock.unlock() }
+            Self._paths.append(method + " " + path)
+            let snap = (Self._bytes, Self._failUpload, Self._stored, Self._isPublic)
+            if method == "POST", !Self._failUpload {
+                Self._stored = true
+            }
+            return snap
+        }()
+
+        let receipt = FeedbackAttachmentReceipt(
+            id: Self.object,
+            url: isPublic ? URL(string: "https://t.xykong.cc/feedback/files/\(Self.object).zip")! : nil,
+            size: bytes.count,
+            sha256: FeedbackAttachmentClient.digest(bytes),
+            delete_token: String(repeating: "b", count: 64),
+            expires_at: Int(Date().timeIntervalSince1970) + 604800,
+            visibility: isPublic ? "public" : "private"
+        )
+        var code = 200
+        var data = try! JSONEncoder().encode(receipt)
+        if path.hasSuffix("/uploads"), method == "GET", !stored { code = 404 }
+        if method == "POST", failUpload { code = 503 }
+        if path.hasSuffix(".zip") { data = bytes }
+
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: [:])!, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: data); client?.urlProtocolDidFinishLoading(self)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+
+        if method == "POST" {
+            Self.lock.lock()
+            Self._postCompletions += 1
+            Self.lock.unlock()
+        }
     }
     override func stopLoading() { }
 }
 final class FeedbackAttachmentTests: XCTestCase {
+    private var isolation: TestEnvironmentIsolationGuard!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        // B8-19 & B8-32: Isolate all attachment roots and reset synchronized URLProtocol state before every test.
+        isolation = TestEnvironmentIsolationGuard(label: "feedback-attachment")
+        AttachmentFixture.reset()
+    }
+
+    override func tearDownWithError() throws {
+        AttachmentFixture.reset()
+        ErrorFeedback.clearHistory()
+        isolation?.tearDown()
+        isolation = nil
+        try super.tearDownWithError()
+    }
+
     func testReceiptRejectsForeignHostsAndWrongBytes() throws {
         let good = FeedbackAttachmentReceipt(id: String(repeating: "a", count: 64), url: URL(string: "https://evil.example/feedback/files/a.zip")!, size: 10, sha256: String(repeating: "b", count: 64), delete_token: String(repeating: "c", count: 64), expires_at: 1)
         XCTAssertFalse(good.valid(size: 10, sha: String(repeating: "b", count: 64)))
@@ -37,64 +148,77 @@ final class FeedbackAttachmentTests: XCTestCase {
         XCTAssertTrue(body.contains(link.absoluteString)); XCTAssertTrue(body.contains(incident.id.uuidString))
     }
     func testUploadQueriesStatusFirstAndVerifiesFullDownload() async throws {
-        AttachmentFixture.paths = []; AttachmentFixture.failUpload = false; AttachmentFixture.stored = false; AttachmentFixture.isPublic = true
+        AttachmentFixture.reset(failUpload: false, stored: false, isPublic: true)
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [AttachmentFixture.self]
         let client = FeedbackAttachmentClient(configuration: config)
-        let receipt = try await client.upload(AttachmentFixture.bytes, incident: UUID(), key: String(repeating: "c", count: 64), sharePublic: true)
-        XCTAssertEqual(receipt.sha256, FeedbackAttachmentClient.digest(AttachmentFixture.bytes))
-        XCTAssertEqual(AttachmentFixture.paths, ["GET /feedback/uploads", "POST /feedback/uploads", "GET /feedback/files/\(AttachmentFixture.object).zip"])
-        AttachmentFixture.paths = []
-        _ = try await client.upload(AttachmentFixture.bytes, incident: UUID(), key: String(repeating: "c", count: 64), sharePublic: true)
-        XCTAssertFalse(AttachmentFixture.paths.contains { $0.hasPrefix("POST") })
+        let bytes = AttachmentFixture.currentBytes()
+        let receipt = try await client.upload(bytes, incident: UUID(), key: String(repeating: "c", count: 64), sharePublic: true)
+        XCTAssertEqual(receipt.sha256, FeedbackAttachmentClient.digest(bytes))
+        XCTAssertEqual(AttachmentFixture.recordedPaths(), ["GET /feedback/uploads", "POST /feedback/uploads", "GET /feedback/files/\(AttachmentFixture.object).zip"])
+        AttachmentFixture.clearPaths()
+        _ = try await client.upload(bytes, incident: UUID(), key: String(repeating: "c", count: 64), sharePublic: true)
+        XCTAssertFalse(AttachmentFixture.recordedPaths().contains { $0.hasPrefix("POST") })
     }
     func testFailureDoesNotReturnReceiptAndCanRetrySameKey() async throws {
-        AttachmentFixture.isPublic = true
-        AttachmentFixture.paths = []; AttachmentFixture.failUpload = true; AttachmentFixture.stored = false; AttachmentFixture.isPublic = true
+        AttachmentFixture.reset(failUpload: true, stored: false, isPublic: true)
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [AttachmentFixture.self]
         let client = FeedbackAttachmentClient(configuration: config)
-        do { _ = try await client.upload(AttachmentFixture.bytes, incident: UUID(), key: String(repeating: "d", count: 64), sharePublic: true); XCTFail("must fail") } catch { }
-        AttachmentFixture.failUpload = false
-        _ = try await client.upload(AttachmentFixture.bytes, incident: UUID(), key: String(repeating: "d", count: 64), sharePublic: true)
+        let bytes = AttachmentFixture.currentBytes()
+        do { _ = try await client.upload(bytes, incident: UUID(), key: String(repeating: "d", count: 64), sharePublic: true); XCTFail("must fail") } catch { }
+        AttachmentFixture.setFailUpload(false)
+        _ = try await client.upload(bytes, incident: UUID(), key: String(repeating: "d", count: 64), sharePublic: true)
     }
 }
 
 extension FeedbackAttachmentTests {
     @MainActor func testNativeContinueOpensOnlyAfterVerifiedUploadAndKeepsFailedDraft() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let stagingDir = root.appendingPathComponent("staging", isDirectory: true)
+        let prevJobs = FeedbackAttachmentJob.directoryOverride
+        let prevStaging = IncidentDraft.attachmentDirectoryOverride
         FeedbackAttachmentJob.directoryOverride = root.appendingPathComponent("jobs", isDirectory: true)
-        IncidentDraft.attachmentDirectoryOverride = root.appendingPathComponent("staging", isDirectory: true)
+        IncidentDraft.attachmentDirectoryOverride = stagingDir
         defer {
-            FeedbackAttachmentJob.directoryOverride = nil
-            IncidentDraft.attachmentDirectoryOverride = nil
+            FeedbackAttachmentJob.directoryOverride = prevJobs
+            IncidentDraft.attachmentDirectoryOverride = prevStaging
             try? FileManager.default.removeItem(at: root)
         }
-        AttachmentFixture.paths = []; AttachmentFixture.failUpload = true; AttachmentFixture.stored = false; AttachmentFixture.isPublic = false
+        AttachmentFixture.reset(failUpload: true, stored: false, isPublic: false)
         let draft = IncidentDraft(ErrorIncident(kind: .math, source: .app))
         draft.materialContext = FeedbackMaterialContext(document: "# Public fixture\n", sample: nil, originalURL: nil, provenance: "test", displayName: "document.md")
         let controller = IncidentReportWindow(draft: draft)
+        defer { controller.window?.close() }
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [AttachmentFixture.self]
         controller.attachmentClient = { FeedbackAttachmentClient(configuration: config) }
         var opened = 0
         controller.openFeedback = { value in opened += 1; XCTAssertNil(value.uploadedAttachment); XCTAssertNotNil(value.uploadedAttachmentReference) }
         controller.perform(NSSelectorFromString("openPage"))
-        for _ in 0..<200 {
-            if AttachmentFixture.paths.contains("POST /feedback/uploads") { break }
-            try await Task.sleep(nanoseconds: 10_000_000)
+        // B8-32: Wait deterministically for the POST to finish AND for the UI to enter its failed retryable state.
+        var failedReady = false
+        for _ in 0..<300 {
+            if AttachmentFixture.postCompletionCount() >= 1 &&
+                controller.isSubmitEnabledForTesting &&
+                controller.statusTextForTesting.localizedCaseInsensitiveContains("failed") {
+                failedReady = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
         }
-        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(failedReady, "Upload failure must complete and re-enable submit before retry; status=\(controller.statusTextForTesting)")
         XCTAssertEqual(opened, 0)
+        if let stagedURL = draft.attachmentURL {
+            XCTAssertTrue(stagedURL.standardizedFileURL.path.hasPrefix(stagingDir.standardizedFileURL.path + "/"))
+        }
         let job = try FeedbackAttachmentJob.load(draft.incident.id)
         XCTAssertEqual(job.document, "# Public fixture\n"); XCTAssertFalse(job.opened)
         // Mock response must describe the exact ZIP the real native controller prepared.
-        AttachmentFixture.bytes = try Data(contentsOf: job.zip)
-        AttachmentFixture.failUpload = false
+        AttachmentFixture.setBytes(try Data(contentsOf: job.zip))
+        AttachmentFixture.setFailUpload(false)
         controller.perform(NSSelectorFromString("openPage"))
-        for _ in 0..<200 { if opened > 0 { break }; try await Task.sleep(nanoseconds: 10_000_000) }
+        for _ in 0..<300 { if opened > 0 { break }; try await Task.sleep(nanoseconds: 20_000_000) }
         XCTAssertEqual(opened, 1)
         let saved = try FeedbackAttachmentJob.load(draft.incident.id)
         XCTAssertNotNil(saved.receipt); XCTAssertEqual(saved.key, job.key)
-        controller.window?.close()
-        AttachmentFixture.bytes = Data("PK\u{03}\u{04}fixture".utf8)
     }
 }
 
@@ -102,12 +226,20 @@ extension FeedbackAttachmentTests {
     @MainActor func testLiveNativeAttachmentRoundTripWhenExplicitlyEnabled() async throws {
         guard ProcessInfo.processInfo.environment["FLUX_LIVE_ATTACHMENT"] == "1" else { throw XCTSkip("Explicit public-fixture upload only") }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("flux-live-pub-\(UUID().uuidString)", isDirectory: true)
-        FeedbackAttachmentJob.directoryOverride = root
-        defer { FeedbackAttachmentJob.directoryOverride = nil; try? FileManager.default.removeItem(at: root) }
+        let prevJobs = FeedbackAttachmentJob.directoryOverride
+        let prevStaging = IncidentDraft.attachmentDirectoryOverride
+        FeedbackAttachmentJob.directoryOverride = root.appendingPathComponent("jobs", isDirectory: true)
+        IncidentDraft.attachmentDirectoryOverride = root.appendingPathComponent("staging", isDirectory: true)
+        defer {
+            FeedbackAttachmentJob.directoryOverride = prevJobs
+            IncidentDraft.attachmentDirectoryOverride = prevStaging
+            try? FileManager.default.removeItem(at: root)
+        }
         let draft = IncidentDraft(ErrorIncident(kind: .math, source: .app))
         draft.materialContext = FeedbackMaterialContext(document: "# Public attachment acceptance fixture\n\nNo user content.\n", sample: nil, originalURL: nil, provenance: "public-test-fixture", displayName: "public-fixture.md")
         draft.shareAttachment = true
         let controller = IncidentReportWindow(draft: draft)
+        defer { controller.window?.close() }
         var form: URL?
         controller.openFeedback = { value in form = value.incident.feedbackURL(notes: value.notes, attachment: value.uploadedAttachment, attachmentReference: value.uploadedAttachmentReference) }
         controller.perform(NSSelectorFromString("openPage"))
@@ -127,15 +259,21 @@ extension FeedbackAttachmentTests {
                 try PrivateFileWriter.writeAtomic(png, to: root.appendingPathComponent("upload-native-dialog.png"))
             }
         }
-        controller.window?.close()
     }
 }
 
 extension FeedbackAttachmentTests {
     func testExplicitResourcesSurvivePackagingAndRestoredJobRetainsExactZIP() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        FeedbackAttachmentJob.directoryOverride = root.appendingPathComponent("jobs")
-        defer { FeedbackAttachmentJob.directoryOverride = nil; try? FileManager.default.removeItem(at: root) }
+        let prevJobs = FeedbackAttachmentJob.directoryOverride
+        let prevStaging = IncidentDraft.attachmentDirectoryOverride
+        FeedbackAttachmentJob.directoryOverride = root.appendingPathComponent("jobs", isDirectory: true)
+        IncidentDraft.attachmentDirectoryOverride = root.appendingPathComponent("staging", isDirectory: true)
+        defer {
+            FeedbackAttachmentJob.directoryOverride = prevJobs
+            IncidentDraft.attachmentDirectoryOverride = prevStaging
+            try? FileManager.default.removeItem(at: root)
+        }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let resource = root.appendingPathComponent("image.png"); try Data("public image fixture".utf8).write(to: resource)
         let draft = IncidentDraft(ErrorIncident(kind: .math, source: .app)); draft.notes = "public fixture"
@@ -158,6 +296,7 @@ extension FeedbackAttachmentTests {
         let draft = IncidentDraft(ErrorIncident(kind: .math, source: .app))
         XCTAssertFalse(draft.shareAttachment)
         let controller = IncidentReportWindow(draft: draft)
+        defer { controller.window?.close() }
         func buttons(_ v: NSView) -> [NSButton] { (v as? NSButton).map { [$0] } ?? v.subviews.flatMap(buttons) }
         let share = try XCTUnwrap(buttons(controller.window!.contentView!).first { $0.title == ErrorFeedback.text("Share attachment download link publicly") })
         XCTAssertEqual(share.state, .off)
@@ -165,28 +304,30 @@ extension FeedbackAttachmentTests {
         let url = draft.incident.feedbackURL(notes: String(repeating: "汉😀", count: 8000), attachmentReference: ref)
         let body = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!.first { $0.name == "body" }!.value!
         XCTAssertTrue(body.contains(ref)); XCTAssertTrue(body.contains(draft.incident.id.uuidString)); XCTAssertFalse(body.contains("/feedback/files/")); XCTAssertLessThanOrEqual(url.absoluteString.utf8.count,6000)
-        controller.window?.close()
     }
     func testPrivateUploadNeverDownloadsAndValidatesScope() async throws {
-        AttachmentFixture.paths=[]; AttachmentFixture.failUpload=false; AttachmentFixture.stored=false; AttachmentFixture.isPublic=false
+        AttachmentFixture.reset(failUpload: false, stored: false, isPublic: false)
         let config=URLSessionConfiguration.ephemeral;config.protocolClasses=[AttachmentFixture.self]
         let client=FeedbackAttachmentClient(configuration:config)
-        let receipt=try await client.upload(AttachmentFixture.bytes,incident:UUID(),key:String(repeating:"f",count:64))
+        let bytes = AttachmentFixture.currentBytes()
+        let receipt=try await client.upload(bytes,incident:UUID(),key:String(repeating:"f",count:64))
         XCTAssertNil(receipt.url);XCTAssertEqual(receipt.visibility,"private")
-        XCTAssertFalse(AttachmentFixture.paths.contains{$0.contains("/files/")})
-        AttachmentFixture.isPublic=true
-        do {_ = try await client.upload(AttachmentFixture.bytes,incident:UUID(),key:String(repeating:"f",count:64));XCTFail("reject different visibility")}catch{}
+        XCTAssertFalse(AttachmentFixture.recordedPaths().contains{$0.contains("/files/")})
+        AttachmentFixture.setIsPublic(true)
+        do {_ = try await client.upload(bytes,incident:UUID(),key:String(repeating:"f",count:64));XCTFail("reject different visibility")}catch{}
     }
 }
 
 extension FeedbackAttachmentTests {
     func testRestorationKeepsExplicitScopeAndNeverPublishesLegacyLinkByDefault() throws {
         let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let prevJobs = FeedbackAttachmentJob.directoryOverride
+        let prevStaging = IncidentDraft.attachmentDirectoryOverride
         FeedbackAttachmentJob.directoryOverride=root.appendingPathComponent("jobs", isDirectory: true)
         IncidentDraft.attachmentDirectoryOverride=root.appendingPathComponent("staging", isDirectory: true)
         defer {
-            FeedbackAttachmentJob.directoryOverride=nil
-            IncidentDraft.attachmentDirectoryOverride=nil
+            FeedbackAttachmentJob.directoryOverride=prevJobs
+            IncidentDraft.attachmentDirectoryOverride=prevStaging
             try? FileManager.default.removeItem(at:root)
         }
         let draft=IncidentDraft(ErrorIncident(kind:.math,source:.app));draft.materialContext=FeedbackMaterialContext(document:"# fixture",sample:nil,originalURL:nil,provenance:"test")
@@ -201,10 +342,19 @@ extension FeedbackAttachmentTests {
     @MainActor func testLivePrivateNativeSubmissionWhenExplicitlyEnabled() async throws {
         guard ProcessInfo.processInfo.environment["FLUX_LIVE_PRIVATE_ATTACHMENT"]=="1" else {throw XCTSkip("Explicit non-sensitive private fixture only")}
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("flux-live-priv-\(UUID().uuidString)", isDirectory: true)
-        FeedbackAttachmentJob.directoryOverride = root
-        defer { FeedbackAttachmentJob.directoryOverride = nil; try? FileManager.default.removeItem(at: root) }
+        let prevJobs = FeedbackAttachmentJob.directoryOverride
+        let prevStaging = IncidentDraft.attachmentDirectoryOverride
+        FeedbackAttachmentJob.directoryOverride = root.appendingPathComponent("jobs", isDirectory: true)
+        IncidentDraft.attachmentDirectoryOverride = root.appendingPathComponent("staging", isDirectory: true)
+        defer {
+            FeedbackAttachmentJob.directoryOverride = prevJobs
+            IncidentDraft.attachmentDirectoryOverride = prevStaging
+            try? FileManager.default.removeItem(at: root)
+        }
         let draft=IncidentDraft(ErrorIncident(kind:.math,source:.app));draft.materialContext=FeedbackMaterialContext(document:"# Non-sensitive private delivery fixture\nOnly maintainers may retrieve this fixture.\n",sample:nil,originalURL:nil,provenance:"private-test-fixture",displayName:"private-fixture.md")
-        let controller=IncidentReportWindow(draft:draft);var form:URL?
+        let controller=IncidentReportWindow(draft:draft)
+        defer { controller.window?.close() }
+        var form:URL?
         controller.openFeedback={value in form=value.incident.feedbackURL(notes:value.notes,attachmentReference:value.uploadedAttachmentReference);XCTAssertNil(value.uploadedAttachment)}
         controller.perform(NSSelectorFromString("openPage"))
         for _ in 0..<1800 {if form != nil {break};try await Task.sleep(nanoseconds:100_000_000)}
@@ -213,6 +363,5 @@ extension FeedbackAttachmentTests {
         let path=root.appendingPathComponent("private-live-summary.json")
         let data=try JSONSerialization.data(withJSONObject:["form":url.absoluteString,"reference":receipt.reference,"id":receipt.id,"sha256":receipt.sha256],options:.prettyPrinted)
         try PrivateFileWriter.writeAtomic(data,to:path)
-        controller.window?.close()
     }
 }

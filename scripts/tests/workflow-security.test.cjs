@@ -872,4 +872,11 @@ test('B7-22: label-merged-pr excludes lazy blockquotes, >=5-space list code, HTM
     ),
     [70, 71]
   );
+
+  // B8-18: Emphasis / strikethrough around negation, keywords, or issue numbers must not flip labeling!
+  assert.deepEqual(await runBody('Does **not** fix #42'), []);
+  assert.deepEqual(await runBody('Does not fix #48'), []);
+  assert.deepEqual(await runBody('**Fixes** #44'), [44]);
+  assert.deepEqual(await runBody('Fixes **#43**'), [43]);
+  assert.deepEqual(await runBody('Does __not__ fix #49\n\n_Closes_ #50 and Resolves __#51__ and foo_bar fixes #52'), [50, 51, 52]);
 });

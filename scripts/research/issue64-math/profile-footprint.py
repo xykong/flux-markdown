@@ -20,10 +20,30 @@ with (out / 'monitor.log').open('w') as log:
     monitor = subprocess.Popen([sys.executable, str(here / 'monitor-memory.py'), sys.argv[1], str(out), sys.argv[3], workload], stdout=log, stderr=log)
     try:
         deadline = time.monotonic() + 120
+        cleared_payload = None
         while time.monotonic() < deadline:
             trace = out / 'stderr.log'
-            if trace.exists() and 'MEMPHASE cleared-0' in trace.read_text():
-                break
+            if trace.exists():
+                for line in trace.read_text(encoding='utf-8', errors='replace').splitlines():
+                    if 'MEMPHASE cleared-0 ' in line:
+                        _, raw_json = line.split('MEMPHASE cleared-0 ', 1)
+                        try:
+                            parsed = json.loads(raw_json.strip())
+                        except ValueError:
+                            parsed = None
+                        if not isinstance(parsed, dict):
+                            raise RuntimeError(f'Malformed MEMPHASE cleared-0 payload: {raw_json!r}')
+                        if (
+                            parsed.get('cleared') is not True
+                            or parsed.get('math') != 0
+                            or parsed.get('stages') != 0
+                            or parsed.get('heading') != 'Cleared'
+                        ):
+                            raise RuntimeError(f'Document was not cleared at cleared-0: {parsed}')
+                        cleared_payload = parsed
+                        break
+                if cleared_payload is not None:
+                    break
             if monitor.poll() is not None:
                 raise RuntimeError('Workload ended before the clear phase')
             time.sleep(0.25)
