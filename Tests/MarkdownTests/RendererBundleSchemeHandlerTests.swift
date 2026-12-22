@@ -61,8 +61,12 @@ final class RendererBundleSchemeHandlerTests: XCTestCase {
         )
 
         XCTAssertTrue(quickLookSource.contains("setURLSchemeHandler(rendererHandler, forURLScheme: RendererBundleSchemeHandler.scheme)"))
-        XCTAssertTrue(quickLookSource.contains("webView.load(URLRequest(url: url))"))
+        XCTAssertTrue(
+            quickLookSource.contains("createdWebView.load(URLRequest(url: url))") ||
+            quickLookSource.contains("webView.load(URLRequest(url: url))")
+        )
         XCTAssertFalse(quickLookSource.contains("webView.loadFileURL(url, allowingReadAccessTo:"))
+        XCTAssertFalse(quickLookSource.contains("createdWebView.loadFileURL(url, allowingReadAccessTo:"))
 
         XCTAssertTrue(mainWebViewSource.contains("setURLSchemeHandler(rendererHandler, forURLScheme: RendererBundleSchemeHandler.scheme)"))
         XCTAssertTrue(mainWebViewSource.contains("webView.load(URLRequest(url: url))"))
