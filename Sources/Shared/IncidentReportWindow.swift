@@ -339,6 +339,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             self.scheduleMetadataRefresh(forceRebindDeleteTarget: false)
         }
         scheduleMetadataRefresh(forceRebindDeleteTarget: true)
+        updateSubmitAvailability()
         prepareAttachment()
         updateStatus(failed: false)
     }
@@ -631,6 +632,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         }
     }
 
+    private var awaitingInitialPersistedJobMetadata: Bool {
+        draft.includeDocument && (draft.preparedAttachmentJobKey != nil || draft.restoredUpload) && cachedMetadataInspection == nil && metadataRefreshInFlight
+    }
+
     private func updateSubmitAvailability() {
         let hasJob = hasPersistedJob()
         if let cachedMetadataInspection {
@@ -640,7 +645,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
         }
         deleteAttachment.isHidden = !hasJob
-        if uploadTask != nil || isReplacingDocument {
+        if uploadTask != nil || isReplacingDocument || awaitingInitialPersistedJobMetadata {
             submit.isEnabled = false
             return
         }
@@ -654,7 +659,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
     private func setEditingEnabled(_ enabled: Bool) {
         let effective = enabled && !isReplacingDocument
-        submit.isEnabled = effective && (!draft.includeDocument || persistedBlockingMessage() == nil)
+        submit.isEnabled = effective && !awaitingInitialPersistedJobMetadata && (!draft.includeDocument || persistedBlockingMessage() == nil)
         includeFile.isEnabled = effective
         shareFile.isEnabled = effective && draft.includeDocument
         chooseFileButton.isEnabled = enabled
@@ -782,7 +787,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         guard uploadTask == nil, !isReplacingDocument else { return }
         activeVerifyToken = nil
         submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
-        submit.isEnabled = true
+        submit.isEnabled = !awaitingInitialPersistedJobMetadata
         shareFile.isEnabled = draft.includeDocument
         guard draft.includeDocument else {
             activePrepareCancel?.cancel()
