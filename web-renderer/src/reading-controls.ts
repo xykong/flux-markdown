@@ -55,11 +55,13 @@ export function shellElementById(id: string): HTMLElement | null {
 }
 
 /**
- * Shared heading visibility predicate used by both TableOfContents and ReadingStatus (W25).
+ * Shared heading visibility predicate used by both TableOfContents and ReadingStatus (W25, W5-23).
  * Returns false for headings inside hidden elements, renderer-collapsed blockquotes,
  * closed `<details>` (outside `<summary>`), or elements with zero client rects when layout exists.
+ * Accepts a precomputed `hasLayout` boolean so callers can hoist `root.getBoundingClientRect()`
+ * to once per scroll frame instead of once per heading.
  */
-export function isHeadingVisible(heading: HTMLElement, root: HTMLElement | null): boolean {
+export function isHeadingVisible(heading: HTMLElement, root: HTMLElement | null, hasLayoutOverride?: boolean): boolean {
     if (!heading.isConnected || heading.hidden) return false;
     let cur: HTMLElement | null = heading;
     while (cur && cur !== root) {
@@ -70,7 +72,7 @@ export function isHeadingVisible(heading: HTMLElement, root: HTMLElement | null)
         }
         cur = cur.parentElement;
     }
-    const hasLayout = (root?.getBoundingClientRect().height || 0) > 0;
+    const hasLayout = hasLayoutOverride !== undefined ? hasLayoutOverride : ((root?.getBoundingClientRect().height || 0) > 0);
     if (hasLayout && typeof heading.getClientRects === 'function' && heading.getClientRects().length === 0) {
         return false;
     }

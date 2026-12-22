@@ -53,17 +53,21 @@ export function restoreDiffStyledElement(target: HTMLElement, original: HTMLElem
   if (!target.style.cssText.trim()) target.removeAttribute('style');
 }
 
-export function clearOwnedDiffMarks(container: HTMLElement): void {
+export function clearOwnedDiffMarks(container: HTMLElement): boolean {
+  let removedMarks = false;
   // Remove ONLY renderer-owned diff markers (deleted markers, exiting rows, removed chars, gutter badges).
   container.querySelectorAll<HTMLElement>(
     '.render-diff-deleted-marker, .source-diff-line.diff-exiting, .source-diff-line-num.diff-exiting, .diff-char-removed, .diff-gutter-badge'
   ).forEach(el => {
-    if (isRendererOwned(el, 'diff-marker')) el.remove();
+    if (isRendererOwned(el, 'diff-marker')) {
+      if (el.querySelector('.search-highlight, .search-highlight-active')) removedMarks = true;
+      el.remove();
+    }
   });
-  // Unwrap renderer-owned added character spans while keeping their text.
+  // Unwrap renderer-owned added character spans while preserving child nodes (including active search marks) (W5-16).
   container.querySelectorAll<HTMLElement>('.diff-char-added').forEach(el => {
     if (isRendererOwned(el, 'diff-styled')) {
-      el.replaceWith(document.createTextNode(el.textContent || ''));
+      el.replaceWith(...Array.from(el.childNodes));
     }
   });
   // Restore ONLY elements styled by DiffAnimator without touching author inline styles.
@@ -75,6 +79,7 @@ export function clearOwnedDiffMarks(container: HTMLElement): void {
       unmarkRendererOwned(el, 'diff-styled');
     }
   }
+  return removedMarks;
 }
 
 function escapeHtml(s: string): string {

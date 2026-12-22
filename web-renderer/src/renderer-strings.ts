@@ -10,6 +10,8 @@ export function currentRendererLanguage(override?: string): SupportedLanguage {
 export type RendererLabels = {
     typstLoading: string;
     typstRenderError: string;
+    typstModuleUnavailable: string;
+    diagramThemeRefreshError: string;
     mermaidSyntaxError: string;
     showSourceCode: string;
     graphvizError: string;
@@ -31,6 +33,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvRecordTooLarge: 'The first record exceeds the preview limit.',
         typstLoading: 'Rendering Typst…',
         typstRenderError: '⚠️ Typst Render Error',
+        typstModuleUnavailable: '⚠️ Typst renderer unavailable',
+        diagramThemeRefreshError: '⚠️ Diagram could not refresh for the current theme',
         mermaidSyntaxError: '⚠️ Mermaid Syntax Error',
         showSourceCode: 'Show source code',
         graphvizError: 'GraphViz error',
@@ -48,6 +52,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvRecordTooLarge: '首条记录超过预览限制。',
         typstLoading: '正在渲染 Typst…',
         typstRenderError: '⚠️ Typst 渲染错误',
+        typstModuleUnavailable: '⚠️ Typst 渲染模块不可用',
+        diagramThemeRefreshError: '⚠️ 图表未能随当前主题刷新',
         mermaidSyntaxError: '⚠️ Mermaid 语法错误',
         showSourceCode: '显示源代码',
         graphvizError: 'GraphViz 错误',
@@ -65,6 +71,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvRecordTooLarge: 'Der erste Datensatz überschreitet das Vorschaulimit.',
         typstLoading: 'Typst wird gerendert…',
         typstRenderError: '⚠️ Typst-Renderfehler',
+        typstModuleUnavailable: '⚠️ Typst-Renderer nicht verfügbar',
+        diagramThemeRefreshError: '⚠️ Diagramm konnte für das aktuelle Design nicht aktualisiert werden',
         mermaidSyntaxError: '⚠️ Mermaid-Syntaxfehler',
         showSourceCode: 'Quellcode anzeigen',
         graphvizError: 'GraphViz-Fehler',
@@ -82,6 +90,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvRecordTooLarge: 'Le premier enregistrement dépasse la limite de prévisualisation.',
         typstLoading: 'Rendu Typst…',
         typstRenderError: '⚠️ Erreur de rendu Typst',
+        typstModuleUnavailable: '⚠️ Module de rendu Typst indisponible',
+        diagramThemeRefreshError: '⚠️ Le diagramme n’a pas pu être actualisé pour le thème actuel',
         mermaidSyntaxError: '⚠️ Erreur de syntaxe Mermaid',
         showSourceCode: 'Afficher le code source',
         graphvizError: 'Erreur GraphViz',
@@ -99,6 +109,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvRecordTooLarge: 'El primer registro supera el límite de vista previa.',
         typstLoading: 'Renderizando Typst…',
         typstRenderError: '⚠️ Error de renderizado de Typst',
+        typstModuleUnavailable: '⚠️ Renderizador de Typst no disponible',
+        diagramThemeRefreshError: '⚠️ El diagrama no pudo actualizarse para el tema actual',
         mermaidSyntaxError: '⚠️ Error de sintaxis de Mermaid',
         showSourceCode: 'Mostrar código fuente',
         graphvizError: 'Error de GraphViz',
@@ -116,6 +128,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvRecordTooLarge: 'يتجاوز السجل الأول حد المعاينة.',
         typstLoading: 'جارٍ عرض Typst…',
         typstRenderError: '⚠️ خطأ في عرض Typst',
+        typstModuleUnavailable: '⚠️ وحدة عرض Typst غير متاحة',
+        diagramThemeRefreshError: '⚠️ تعذر تحديث المخطط للسمة الحالية',
         mermaidSyntaxError: '⚠️ خطأ في صياغة Mermaid',
         showSourceCode: 'عرض الشيفرة المصدرية',
         graphvizError: 'خطأ GraphViz',

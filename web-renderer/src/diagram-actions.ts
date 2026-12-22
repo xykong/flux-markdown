@@ -1,6 +1,7 @@
 import { diagramForHost } from './diagram-zoom-controls';
 import { feedbackGeneration } from './error-feedback';
 import { sanitizeDiagramHTML } from './safe-html';
+import { resolveSVGExportDimensions } from './svg-image-layout';
 import { workflowLabels, showWorkflowStatus } from './reading-workflow-ui';
 
 let nextID = 0;
@@ -91,28 +92,55 @@ function applySVGViewFragment(svg: SVGSVGElement, rawFragment: string): boolean 
 export function canExportDiagramHost(host: Element): boolean {
     const entry = diagramForHost(host);
     if (!entry) return false;
-    if (entry.drawing instanceof SVGSVGElement) return true;
+    if (entry.drawing instanceof SVGSVGElement) {
+        return resolveSVGExportDimensions(entry.drawing) !== null;
+    }
     const img = entry.drawing as HTMLImageElement;
     const rawSource = img.currentSrc || img.src || img.getAttribute('src') || '';
     const { base, fragment } = splitSVGDataSource(rawSource);
     if (!/^data:image\/svg\+xml[;,]/i.test(base)) return false;
-    if (!fragment || /^gh-(?:dark|light)-mode-only$/i.test(fragment)) return true;
     const parsed = decodeSVGDataURI(base);
-    return !!parsed && applySVGViewFragment(parsed, fragment);
+    if (!parsed) return false;
+    if (fragment && !/^gh-(?:dark|light)-mode-only$/i.test(fragment)) {
+        if (!applySVGViewFragment(parsed, fragment)) return false;
+    }
+    return resolveSVGExportDimensions(parsed) !== null;
 }
+
+const SEARCH_HIGHLIGHT_CLASSES = ['svg-search-highlight', 'search-highlight', 'search-highlight-active'];
 
 export function diagramSVG(host: Element): string {
     const entry = diagramForHost(host);
     if (!entry) throw new Error('diagram unavailable');
     let svg: SVGSVGElement;
     if (entry.drawing instanceof SVGSVGElement) {
-        svg = entry.drawing.cloneNode(true) as SVGSVGElement;
-        const originals = [entry.drawing, ...Array.from(entry.drawing.querySelectorAll('*'))];
-        const clones = [svg, ...Array.from(svg.querySelectorAll('*'))];
-        const properties = ['font-family', 'font-size', 'font-weight', 'font-style', 'color', 'fill', 'stroke', 'stroke-width', 'stroke-dasharray', 'opacity', 'text-anchor', 'dominant-baseline', 'display', 'white-space', 'line-height', 'padding', 'margin', 'background-color', 'border-radius', 'box-sizing', 'filter', 'marker-start', 'marker-mid', 'marker-end', 'stop-color', 'stop-opacity', 'stroke-linecap', 'stroke-linejoin'];
-        originals.forEach((node, index) => {
-            const style = getComputedStyle(node), clone = clones[index] as SVGElement;
-            for (const property of properties) { const value = style.getPropertyValue(property); if (value) clone.style.setProperty(property, value.replace(/url\(["']?[^)"']*#([^)"']+)["']?\)/g, 'url(#$1)')); }
+        // Temporarily remove renderer-owned search highlight classes from the live SVG while
+        // sampling computed styles so search highlights never leak into exported PNG/SVG (W5-06).
+        const temporarilyCleared: Array<{ el: Element; removed: string[] }> = [];
+        const allOriginals = [entry.drawing, ...Array.from(entry.drawing.querySelectorAll('*'))];
+        for (const node of allOriginals) {
+            const removed = SEARCH_HIGHLIGHT_CLASSES.filter(cls => node.classList.contains(cls));
+            if (removed.length > 0) {
+                node.classList.remove(...removed);
+                temporarilyCleared.push({ el: node, removed });
+            }
+        }
+        try {
+            svg = entry.drawing.cloneNode(true) as SVGSVGElement;
+            const clones = [svg, ...Array.from(svg.querySelectorAll('*'))];
+            const properties = ['font-family', 'font-size', 'font-weight', 'font-style', 'color', 'fill', 'stroke', 'stroke-width', 'stroke-dasharray', 'opacity', 'text-anchor', 'dominant-baseline', 'display', 'white-space', 'line-height', 'padding', 'margin', 'background-color', 'border-radius', 'box-sizing', 'filter', 'marker-start', 'marker-mid', 'marker-end', 'stop-color', 'stop-opacity', 'stroke-linecap', 'stroke-linejoin'];
+            allOriginals.forEach((node, index) => {
+                const style = getComputedStyle(node), clone = clones[index] as SVGElement;
+                for (const property of properties) { const value = style.getPropertyValue(property); if (value) clone.style.setProperty(property, value.replace(/url\(["']?[^)"']*#([^)"']+)["']?\)/g, 'url(#$1)')); }
+            });
+        } finally {
+            for (const { el, removed } of temporarilyCleared) {
+                el.classList.add(...removed);
+            }
+        }
+        // Unwrap any <mark class="search-highlight"> inside foreignObject clones without touching live DOM.
+        svg.querySelectorAll('mark.search-highlight, mark.search-highlight-active').forEach(mark => {
+            mark.replaceWith(...Array.from(mark.childNodes));
         });
     } else {
         const rawSource = (entry.drawing as HTMLImageElement).currentSrc || (entry.drawing as HTMLImageElement).src || (entry.drawing as HTMLImageElement).getAttribute('src') || '';
@@ -122,10 +150,13 @@ export function diagramSVG(host: Element): string {
         if (!applySVGViewFragment(parsed, fragment)) throw new Error('SVG view fragment unsupported');
         svg = parsed;
     }
-    const box = (svg.getAttribute('viewBox') || '').trim().split(/[ ,]+/).map(Number);
-    const width = box.length === 4 ? box[2] : Number(svg.getAttribute('width'));
-    const height = box.length === 4 ? box[3] : Number(svg.getAttribute('height'));
-    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) throw new Error('diagram dimensions unavailable');
+    const dims = resolveSVGExportDimensions(svg);
+    if (!dims) throw new Error('diagram dimensions unavailable');
+    const { width, height } = dims;
+    if (!svg.getAttribute('viewBox')?.trim()) {
+        // Synthesize explicit root viewBox for SVGs lacking one so scaled PNG rasterization never clips (S5-23).
+        svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    }
     svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg'); svg.setAttribute('width', String(width)); svg.setAttribute('height', String(height));
     svg.style.width = width + 'px'; svg.style.height = height + 'px'; svg.style.maxWidth = 'none'; svg.style.margin = '0'; svg.style.display = 'block';
     svg.style.backgroundColor = getComputedStyle(document.body).backgroundColor;

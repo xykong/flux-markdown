@@ -6,7 +6,7 @@ import { isCommandOnly } from './keyboard-shortcuts';
 import { revealCollapsedAncestors } from './blockquote-collapse';
 import { findSourceLineTarget } from './position-navigation';
 import { updateReadingControlsLayout, shellElementById } from './reading-controls';
-import { findElementByAnchor } from './anchor-navigation';
+import { findElementByAnchor, findElementByExactId } from './anchor-navigation';
 
 export interface ReadingState { id: string; hash: string; index: number; top: number; scrollY: number; zoom: number; sourceLine?: number; mode?: 'preview' | 'source' }
 let documentId='';
@@ -89,7 +89,10 @@ export function restoreReadingState(state: ReadingState): boolean {
     const currentMode: 'preview' | 'source' = root?.classList.contains('source-mode') ? 'source' : 'preview';
     const sameView = state.mode === undefined || state.mode === currentMode;
 
-    const byID = state.id ? findElementByAnchor(state.id) : null;
+    // Prefer exact DOM `id` inside preview before falling back to author-anchor slug matching
+    // so internal snapshots for `# Title` (`id="heading-title"`) never jump to `# Heading Title`
+    // (`data-heading-slug="heading-title"`) (W5-10).
+    const byID = state.id ? (findElementByExactId(state.id) ?? findElementByAnchor(state.id)) : null;
     let target: HTMLElement | undefined = byID && root?.contains(byID) ? byID : undefined;
 
     if (!target && root) {
@@ -205,6 +208,27 @@ export function jumpToReadingTarget(target: Element): boolean {
     if(Number.isInteger(parsedLine) && parsedLine>0)after.sourceLine=parsedLine;
     const reduced=window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     target.scrollIntoView({behavior:reduced?'auto':'smooth',block:'start'});
+    recordReadingJump(before,after);
+    return true;
+}
+export function jumpToReadingTop(): boolean {
+    const root=shellElementById('markdown-preview');
+    const list=blocks();
+    const before=captureReadingState();
+    const first=list[0];
+    const parsedLine=Number(first?.getAttribute('data-source-line') || '');
+    const after:ReadingState={
+        id:first?.id || '',
+        hash:first?fingerprint(first):'',
+        index:0,
+        top:0,
+        scrollY:0,
+        zoom:before.zoom,
+        mode:root?.classList.contains('source-mode')?'source':'preview',
+    };
+    if(Number.isInteger(parsedLine) && parsedLine>0)after.sourceLine=parsedLine;
+    const reduced=window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    window.scrollTo({top:0,left:0,behavior:reduced?'auto':'smooth'});
     recordReadingJump(before,after);
     return true;
 }

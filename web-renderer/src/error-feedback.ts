@@ -9,7 +9,8 @@ let generation = '';
 let pendingGeneration: string | null = null;
 let renderCommitPending = false;
 let nextID = 0;
-let recordedIDsInGeneration = new Set<string>();
+let allocatedIDsInGeneration = new Set<string>();
+let deliveredRecordIDsInGeneration = new Set<string>();
 const groupIDs = new Map<string, string>();
 const activeScanners = new Set<() => void>();
 const activeInvalidators = new Set<() => void>();
@@ -21,9 +22,18 @@ export function pendingFeedbackGeneration(): string | null { return pendingGener
 function resetGenerationState(value: string): void {
     if (value !== generation) {
         groupIDs.clear();
-        recordedIDsInGeneration.clear();
+        allocatedIDsInGeneration.clear();
+        deliveredRecordIDsInGeneration.clear();
     }
     generation = value;
+}
+
+/**
+ * Records the upcoming generation without tearing down currently active controls when a
+ * Quick Look same-document reload is waiting for an active text selection or copy (W5-08).
+ */
+export function stagePendingFeedbackGeneration(value: string): void {
+    pendingGeneration = value;
 }
 
 /**
@@ -217,15 +227,18 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
 
         // Bound distinct incidents within native registry limits using a category overflow bucket
         // so the 101st failure remains actionable instead of silently becoming a dead button.
-        const isOverflow = recordedIDsInGeneration.size >= MAX_DISTINCT_INCIDENTS;
-        const shareIncident = isOverflow || reason === 'moduleUnavailable' || (kind !== 'math' && sourceRange.lineStart === undefined);
+        // Positioned module failures each get their own ID within the limit so clicking the 2nd
+        // failed Vega/Mermaid block opens its own source lines instead of the 1st block's (W5-12).
+        const isOverflow = allocatedIDsInGeneration.size >= MAX_DISTINCT_INCIDENTS;
+        const shareIncident = isOverflow || (kind !== 'math' && sourceRange.lineStart === undefined);
         const groupKey = isOverflow ? `overflow:${group}` : group;
         const id = (shareIncident ? groupIDs.get(groupKey) : undefined) || String(++nextID);
         if (shareIncident) groupIDs.set(groupKey, id);
-        const isFirstRecordForID = !recordedIDsInGeneration.has(id);
-        recordedIDsInGeneration.add(id);
+        const isFirstAllocationForID = !allocatedIDsInGeneration.has(id);
+        allocatedIDsInGeneration.add(id);
 
-        const effectiveRange = isOverflow ? {} : sourceRange;
+        // Shared incidents never attach a single block's line range so they cannot misattribute source.
+        const effectiveRange = shareIncident ? {} : sourceRange;
         const language = (window.__fluxLang || navigator.language).split('-')[0];
         const labels: Record<string, string> = { en: 'Feedback', zh: '反馈', de: 'Feedback', fr: 'Signaler', es: 'Informar', ar: 'ملاحظات' };
         const fallbackGuidance: Record<string, string> = {
@@ -271,14 +284,27 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         const post = (action: 'record' | 'inspect' | 'recover'): void => {
             if (generation !== eventGeneration || renderCommitPending || !root.contains(element)) return;
             const bridge = window.webkit?.messageHandlers.errorFeedback;
-            if (bridge) {
+            if (!bridge) {
+                if (action !== 'record') showAccessibleFallback();
+                return;
+            }
+            // Retry initial 'record' registration on click if the earlier record post failed (W5-14).
+            if (action !== 'record' && !deliveredRecordIDsInGeneration.has(id)) {
                 try {
-                    bridge.postMessage({ action, kind, generation: eventGeneration, id, reason, ...effectiveRange });
+                    bridge.postMessage({ action: 'record', kind, generation: eventGeneration, id, reason, ...effectiveRange });
+                    deliveredRecordIDsInGeneration.add(id);
                 } catch {
-                    if (action !== 'record') showAccessibleFallback();
+                    showAccessibleFallback();
+                    return;
                 }
-            } else if (action !== 'record') {
-                showAccessibleFallback();
+            }
+            try {
+                bridge.postMessage({ action, kind, generation: eventGeneration, id, reason, ...effectiveRange });
+                if (action === 'record') {
+                    deliveredRecordIDsInGeneration.add(id);
+                }
+            } catch {
+                if (action !== 'record') showAccessibleFallback();
             }
         };
 
@@ -308,7 +334,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         const entry: ControlEntry = { controls, region, trigger, kind, eventGeneration, language, post };
         syncRecoverButton(element, entry);
         externalControls.set(element, entry);
-        if (isFirstRecordForID) {
+        if (isFirstAllocationForID || !deliveredRecordIDsInGeneration.has(id)) {
             post('record');
         }
     }

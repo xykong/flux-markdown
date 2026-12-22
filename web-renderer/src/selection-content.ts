@@ -1,6 +1,6 @@
 import TurndownService from 'turndown';
 import { gfm } from 'turndown-plugin-gfm';
-import { blockPlainText } from './block-copy';
+import { blockPlainText, preOriginalSnapshot } from './block-copy';
 import { originalMathSource } from './math-source-store';
 import { originalDiagramSource } from './diagram-source-store';
 import { relativeImageSource } from './image-source';
@@ -17,6 +17,9 @@ converter.use(gfm);
 const renderedSource = new WeakMap<Element, { text: string; firstLine: number; hasReferences: boolean }>();
 export function rememberRenderedSource(root: Element, text: string, firstLine: number, hasReferences = false): void {
     renderedSource.set(root, { text, firstLine, hasReferences });
+}
+export function clearRenderedSource(root: Element): void {
+    renderedSource.delete(root);
 }
 
 /** Construct only intersected content while retaining its ancestor semantics. */
@@ -47,6 +50,25 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         return range.comparePoint(first, first.data.search(/\S/)) === 0 &&
             range.comparePoint(last, last.data.length - (last.data.match(/\s*$/)?.[0].length ?? 0)) === 0;
     }
+    /** Lazily indexed sibling `(start:end)` counts per parent so copying N blocks stays O(N) (W5-09). */
+    const siblingRangeCounts = new WeakMap<Element, Map<string, number>>();
+    function sourceRangeCountForParent(parent: Element, key: string): number {
+        let counts = siblingRangeCounts.get(parent);
+        if (!counts) {
+            counts = new Map<string, number>();
+            for (const sib of Array.from(parent.children)) {
+                const s = sib.getAttribute('data-source-line');
+                const e = sib.getAttribute('data-source-line-end');
+                if (s !== null && e !== null) {
+                    const k = `${s}:${e}`;
+                    counts.set(k, (counts.get(k) ?? 0) + 1);
+                }
+            }
+            siblingRangeCounts.set(parent, counts);
+        }
+        return counts.get(key) ?? 0;
+    }
+
     /** The source lines of a whole top-level block, which keep its exact Markdown. */
     function blockSource(node: Element): string | undefined {
         if (!lines || !rendered || node.matches('tr,thead,tbody,tfoot,th,td')) return undefined;
@@ -55,14 +77,8 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         // If multiple sibling top-level elements share the same source range (e.g. a multi-root HTML block),
         // do not attribute the entire multi-element source range to a single element.
         const parent = node.parentElement;
-        if (parent) {
-            let sameRangeCount = 0;
-            for (const sib of Array.from(parent.children)) {
-                if (sib.getAttribute('data-source-line') === String(start) && sib.getAttribute('data-source-line-end') === String(end)) {
-                    sameRangeCount++;
-                    if (sameRangeCount > 1) return undefined;
-                }
-            }
+        if (parent && sourceRangeCountForParent(parent, `${start}:${end}`) > 1) {
+            return undefined;
         }
         const text = lines.slice(start - 1 - rendered.firstLine, end - rendered.firstLine).join('\n').replace(/\s+$/, '');
         // Reference links and images can depend on definitions outside this block.
@@ -89,6 +105,59 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                 if (selected) frag.append(selected);
             }
             return frag.childNodes.length ? frag : null;
+        }
+        // In Markdown copy, skip markdown-it-footnote's synthetic separator/backref and restore
+        // original footnote definitions once without emitting extra `<hr>` / `<ol>` wrappers (W5-20).
+        if (!source && format === 'markdown') {
+            if (node.matches('hr.footnotes-sep, a.footnote-backref')) return null;
+            if (node.matches('section.footnotes')) {
+                if (lines && rendered) {
+                    const items = Array.from(node.querySelectorAll('li.footnote-item'));
+                    const seenRanges = new Set<string>();
+                    const restoredBlocks: Array<{ start: number; end: number; text: string }> = [];
+                    let allWhollyRestored = items.length > 0;
+                    for (const item of items) {
+                        if (!range.intersectsNode(item)) continue;
+                        const mapped = item.hasAttribute('data-source-line')
+                            ? item
+                            : item.querySelector('[data-source-line]');
+                        const s = Number(mapped?.getAttribute('data-source-line'));
+                        const e = Number(mapped?.getAttribute('data-source-line-end'));
+                        if (wholly(item) && Number.isInteger(s) && Number.isInteger(e) && s > rendered.firstLine && e >= s && e - rendered.firstLine <= lines.length) {
+                            const key = `${s}:${e}`;
+                            if (!seenRanges.has(key)) {
+                                seenRanges.add(key);
+                                const rawFn = lines.slice(s - 1 - rendered.firstLine, e - rendered.firstLine).join('\n').replace(/\s+$/, '');
+                                if (rawFn) restoredBlocks.push({ start: s, end: e, text: rawFn });
+                            }
+                        } else {
+                            allWhollyRestored = false;
+                        }
+                    }
+                    if (allWhollyRestored && restoredBlocks.length > 0) {
+                        const frag = document.createDocumentFragment();
+                        for (const fn of restoredBlocks) {
+                            const block = document.createElement('div');
+                            block.textContent = fn.text;
+                            block.dataset.selectionSource = fn.text;
+                            block.setAttribute('data-source-line', String(fn.start));
+                            block.setAttribute('data-source-line-end', String(fn.end));
+                            frag.append(block);
+                        }
+                        return frag;
+                    }
+                }
+            }
+        }
+        // When selecting an entire code block as plain text, read the pre-line-number snapshot
+        // from the original <pre> so trailing LF matches block-copy and non-numbered mode (W5-19).
+        if (!source && format === 'plain' && node.tagName === 'PRE' && wholly(node)) {
+            const rawCode = preOriginalSnapshot(node);
+            if (rawCode !== undefined) {
+                const pre = document.createElement('pre');
+                pre.textContent = rawCode;
+                return pre;
+            }
         }
         // Blocks inside a partly selected block keep its markers in their lines; they convert instead.
         const sourceBlock = !nested && node.hasAttribute('data-source-line');

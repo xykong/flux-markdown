@@ -1,10 +1,27 @@
 interface SVGMetrics { width: number; textWidthInEm?: number }
 
-function pixels(value: string | null): number | undefined {
+export function parseSVGLengthPx(value: string | null): number | undefined {
     const match = value?.trim().match(/^([\d.]+)(px|pt|in|cm|mm)?$/i);
     if (!match) return undefined;
     const number = Number(match[1]) * ({px:1,pt:96/72,in:96,cm:96/2.54,mm:96/25.4}[match[2]?.toLowerCase() || 'px'] || 1);
     return Number.isFinite(number) && number > 0 ? number : undefined;
+}
+
+export function resolveSVGExportDimensions(svg: SVGSVGElement): { width: number; height: number } | null {
+    const box = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+    if (box.length === 4 && box.every(Number.isFinite) && box[2] > 0 && box[3] > 0) {
+        return { width: box[2], height: box[3] };
+    }
+    const width = parseSVGLengthPx(svg.getAttribute('width'));
+    const height = parseSVGLengthPx(svg.getAttribute('height'));
+    if (width !== undefined && height !== undefined) {
+        return { width, height };
+    }
+    return null;
+}
+
+function pixels(value: string | null): number | undefined {
+    return parseSVGLengthPx(value);
 }
 
 function splitDataURLFragment(source: string): { base: string; fragment: string } {

@@ -19,6 +19,7 @@ export interface FollowSnapshot {
     imageSignature?: string;
     hasSchemeImages?: boolean;
     renderVersion?: number;
+    renderedTheme?: 'dark' | 'default';
 }
 
 /** Character index where the given 0-based line starts across CRLF, bare CR, and LF, or -1. */
@@ -92,7 +93,8 @@ export async function waitForSafeCommit(root: HTMLElement, isCurrent: () => bool
  */
 export function detectUnresolvedPrefixContext(text: string, restartLine: number | undefined): boolean {
     if (restartLine === undefined || restartLine <= 0) return false;
-    const lines = text.split('\n');
+    // Match markdown-it / lineStart line splitting across CRLF, bare CR, and LF (W5-11).
+    const lines = text.split(/\r\n|\r|\n/);
     const prefixLines = lines.slice(0, restartLine);
     let inFence = false;
     let fenceChar = '';
@@ -175,6 +177,8 @@ export class FollowFile {
         }
     }
     owns(root: HTMLElement): boolean { return this.root === root; }
+    /** Explicit user-scroll notification from native Ctrl+wheel scrollReadingSurface (S5-12). */
+    notifyUserScroll(): void { this.pause(); }
     set(active: boolean): void {
         this.active = active; this.paused = false; this.anchor = undefined; this.committing = false;
         if (active) this.observer?.observe(this.root); else this.observer?.disconnect();

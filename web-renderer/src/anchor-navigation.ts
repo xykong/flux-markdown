@@ -26,6 +26,24 @@ function elementAnchorKeys(element: HTMLElement): string[] {
 }
 
 /**
+ * Exact DOM `id` lookup scoped to `#markdown-preview` (never matching another element's
+ * `data-heading-slug`). Used for internal reading-state restoration (W5-10).
+ */
+export function findElementByExactId(elementId: string): HTMLElement | null {
+    if (!elementId) return null;
+    const previewRoot = shellElementById('markdown-preview');
+    const exactMatch = document.getElementById(elementId);
+    if (exactMatch && (!previewRoot || (exactMatch !== previewRoot && previewRoot.contains(exactMatch)))) {
+        return exactMatch;
+    }
+    const scope: ParentNode = previewRoot ?? document;
+    for (const element of Array.from(scope.querySelectorAll<HTMLElement>('[id]'))) {
+        if (element.getAttribute('id') === elementId) return element;
+    }
+    return null;
+}
+
+/**
  * Preview-scoped multi-level anchor matching.
  * Restricts lookups to `#markdown-preview` when present so ordinary document headings
  * (such as "Search Container" or "Reading Controls") never collide with application chrome IDs,

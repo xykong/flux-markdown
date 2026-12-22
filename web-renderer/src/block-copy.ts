@@ -9,6 +9,16 @@ export interface CopyController {
     dispose(): void;
 }
 const snapshots = new WeakMap<Element, string>();
+
+export function recordPreSnapshot(pre: Element): void {
+    if (!snapshots.has(pre)) {
+        snapshots.set(pre, pre.querySelector('code')?.textContent ?? pre.textContent ?? '');
+    }
+}
+
+export function preOriginalSnapshot(pre: Element): string | undefined {
+    return snapshots.get(pre);
+}
 const ignored = '.diagram-tools, .mermaid-tools, .block-copy-tools, .error-feedback-controls, .blockquote-placeholder, svg, script, style';
 const blocks = new Set(['P', 'DIV', 'BLOCKQUOTE', 'PRE', 'UL', 'OL', 'TABLE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
 const labels: Record<string, [string, string, string, string, string]> = {

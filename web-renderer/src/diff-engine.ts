@@ -20,11 +20,9 @@ export interface CharDiff {
  * When oldText is empty, returns all lines as 'equal' (first render, no animation).
  */
 export function computeLineDiff(oldText: string, newText: string, { sourceView = false } = {}): LineDiff[] {
-  if (sourceView) {
-    // Match WebKit’s line endings before the HTML parser can insert a newline inside a row.
-    oldText = oldText.replace(/\r\n?/g, '\n');
-    newText = newText.replace(/\r\n?/g, '\n');
-  }
+  // Normalize CRLF and bare CR to LF for both preview and Source View so line numbers match markdown-it (W5-11).
+  oldText = oldText.replace(/\r\n?/g, '\n');
+  newText = newText.replace(/\r\n?/g, '\n');
   // First render: no animation
   if (!oldText) {
     return newText.split('\n').map((line, i) => ({

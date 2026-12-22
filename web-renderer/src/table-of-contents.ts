@@ -13,6 +13,8 @@ export class TableOfContents {
     private wide = window.innerWidth >= 900;
     private hasHeadings = false;
     private headings: HTMLElement[] = [];
+    private lastActiveHeadingId: string | null = null;
+    private lastVisibleHeadingSignature = '';
     private userScrollUntil = 0;
     private frame: number | null = null;
     private anchor: ReadingAnchor | null = null;
@@ -31,10 +33,16 @@ export class TableOfContents {
         if (this.overlayVisible && !this.container.contains(target) && !this.buttonSlot.contains(target)) this.closeOverlay(false);
     };
     private readonly visibilityHandler = () => {
+        this.lastActiveHeadingId = null;
+        this.lastVisibleHeadingSignature = '';
         this.updateActiveHeading();
     };
     private readonly keyHandler = (event: KeyboardEvent) => {
         if (event.key === 'Escape' && !event.defaultPrevented && this.overlayVisible && document.documentElement.dataset.context === 'app') {
+            // Let higher-priority modal dialogs (Help overlay / Diagram Focus) handle Escape first (W5-22).
+            if (document.querySelector('#help-overlay.help-overlay-visible, body > section#diagram-focus[role="dialog"]')) {
+                return;
+            }
             event.preventDefault(); event.stopPropagation(); this.closeOverlay(true);
         }
     };
@@ -67,6 +75,8 @@ export class TableOfContents {
         if (!this.hasHeadings) {
             this.overlayVisible = false;
             this.headings = [];
+            this.lastActiveHeadingId = null;
+            this.lastVisibleHeadingSignature = '';
             this.container.querySelector('.toc-nav')?.remove();
             this.updateLayout();
             return;
@@ -123,6 +133,8 @@ export class TableOfContents {
         this.headings = preview
             ? Array.from(preview.querySelectorAll<HTMLElement>('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]'))
             : [];
+        this.lastActiveHeadingId = null;
+        this.lastVisibleHeadingSignature = '';
         this.updateLayout();
         // In the next frame: reading heading positions now would force a layout of the
         // whole document in this task (about 150 ms at 2,800 headings).
@@ -150,9 +162,12 @@ export class TableOfContents {
     private updateActiveHeading(): void {
         if (!this.headings.length) return;
         const root = shellElementById('markdown-preview');
-        const visibleHeadings = this.headings.filter(h => isHeadingVisible(h, root));
+        // Hoist root layout check once per frame and share visibleHeadings with ReadingStatus (W5-23).
+        const hasLayout = (root?.getBoundingClientRect().height || 0) > 0;
+        const visibleHeadings = this.headings.filter(h => isHeadingVisible(h, root, hasLayout));
+        const visibleSignature = visibleHeadings.map(h => h.id).join('\0');
         if (!visibleHeadings.length) {
-            this.setActiveItem('');
+            this.setActiveItem('', visibleHeadings, visibleSignature);
             return;
         }
         const controls = shellElementById('reading-controls');
@@ -164,11 +179,18 @@ export class TableOfContents {
             if (readingRect(heading).top > threshold) break;
             active = heading;
         }
-        this.setActiveItem(active.id);
+        this.setActiveItem(active.id, visibleHeadings, visibleSignature);
     }
 
-    private setActiveItem(id: string): void {
-        document.dispatchEvent(new CustomEvent('reading-heading', { detail: id }));
+    private setActiveItem(id: string, visibleHeadings?: HTMLElement[], visibleSignature?: string): void {
+        const sig = visibleSignature ?? (visibleHeadings ? visibleHeadings.map(h => h.id).join('\0') : '');
+        const changed = id !== this.lastActiveHeadingId || (visibleHeadings !== undefined && sig !== this.lastVisibleHeadingSignature);
+        if (!changed) return;
+        this.lastActiveHeadingId = id;
+        if (visibleHeadings !== undefined) this.lastVisibleHeadingSignature = sig;
+        document.dispatchEvent(new CustomEvent('reading-heading', {
+            detail: visibleHeadings !== undefined ? { id, visibleHeadings } : id,
+        }));
         this.container.querySelectorAll<HTMLAnchorElement>('.toc-link').forEach(link => {
             const selected = id !== '' && link.getAttribute('href') === `#${id}`;
             link.classList.toggle('active', selected);

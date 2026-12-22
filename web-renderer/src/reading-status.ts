@@ -61,15 +61,19 @@ export class ReadingStatus {
         this.current.textContent = '';
         this.path.title = '';
     }
-    private applyHeadingId(id: string): void {
+    private applyHeadingId(id: string, precomputedVisible?: HTMLElement[]): void {
         this.currentHeadingId = id;
         if (!id) {
             this.clearPath();
             this.update();
             return;
         }
-        const preview = shellElementById('markdown-preview');
-        const visibleHeadings = this.headings.filter(h => isHeadingVisible(h, preview));
+        let visibleHeadings = precomputedVisible;
+        if (!visibleHeadings) {
+            const preview = shellElementById('markdown-preview');
+            const hasLayout = (preview?.getBoundingClientRect().height || 0) > 0;
+            visibleHeadings = this.headings.filter(h => isHeadingVisible(h, preview, hasLayout));
+        }
         const active = visibleHeadings.find(h => h.id === id);
         if (!active) {
             this.clearPath();
@@ -83,17 +87,23 @@ export class ReadingStatus {
         this.update();
     }
     private readonly heading = (event: Event) => {
-        this.applyHeadingId((event as CustomEvent<string>).detail || '');
+        const detail = (event as CustomEvent<string | { id: string; visibleHeadings?: HTMLElement[] }>).detail;
+        if (detail && typeof detail === 'object') {
+            this.applyHeadingId(detail.id || '', detail.visibleHeadings);
+        } else {
+            this.applyHeadingId(typeof detail === 'string' ? detail : '');
+        }
     };
     private readonly visibilityChanged = () => {
         const preview = shellElementById('markdown-preview');
-        const visibleHeadings = this.headings.filter(h => isHeadingVisible(h, preview));
+        const hasLayout = (preview?.getBoundingClientRect().height || 0) > 0;
+        const visibleHeadings = this.headings.filter(h => isHeadingVisible(h, preview, hasLayout));
         if (this.currentHeadingId && visibleHeadings.some(h => h.id === this.currentHeadingId)) {
-            this.applyHeadingId(this.currentHeadingId);
+            this.applyHeadingId(this.currentHeadingId, visibleHeadings);
         } else if (visibleHeadings.length > 0) {
-            this.applyHeadingId(visibleHeadings[0].id);
+            this.applyHeadingId(visibleHeadings[0].id, visibleHeadings);
         } else {
-            this.applyHeadingId('');
+            this.applyHeadingId('', visibleHeadings);
         }
     };
     private readonly schedule = () => {
@@ -134,8 +144,9 @@ export class ReadingStatus {
             this.updated.textContent = this.strings()[1]; this.updated.hidden = false;
             this.timer = setTimeout(() => { this.updated.hidden = true; this.update(); }, 4000);
         }
-        const firstVisible = this.headings.find(h => isHeadingVisible(h, preview));
-        if (firstVisible) this.applyHeadingId(firstVisible.id);
+        const hasLayout = (preview?.getBoundingClientRect().height || 0) > 0;
+        const visibleHeadings = this.headings.filter(h => isHeadingVisible(h, preview, hasLayout));
+        if (visibleHeadings.length > 0) this.applyHeadingId(visibleHeadings[0].id, visibleHeadings);
         this.lastText = text;
         this.update();
     }

@@ -41,6 +41,7 @@ import langPlaintext from 'highlight.js/lib/languages/plaintext';
 import langPowershell from 'highlight.js/lib/languages/powershell';
 import langObjectivec from 'highlight.js/lib/languages/objectivec';
 import { queryRoots } from './follow-file';
+import { recordPreSnapshot } from './block-copy';
 
 hljs.registerLanguage('javascript', langJavascript);
 hljs.registerLanguage('typescript', langTypescript);
@@ -235,6 +236,8 @@ export function addLineNumbersToCodeBlocks(roots: readonly Element[]): void {
         }
 
         if (pre.classList.contains('line-numbers')) continue;
+        // Preserve raw code text (including trailing LF) before line-number decoration strips it (W5-19).
+        recordPreSnapshot(pre);
         pre.classList.add('line-numbers');
         const codeEl = pre.querySelector('code');
         if (!codeEl) continue;

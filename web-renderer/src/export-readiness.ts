@@ -1,15 +1,23 @@
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
 import { shellElementById } from './reading-controls';
 
+export type DiagramEngineKind = 'mermaid' | 'vega' | 'graphviz' | 'typst';
+
 export class MathematicalExportError extends Error {}
-export class DiagramExportError extends Error {}
+export class DiagramExportError extends Error {
+    readonly engine?: DiagramEngineKind;
+    constructor(message: string, engine?: DiagramEngineKind) {
+        super(message);
+        this.engine = engine;
+    }
+}
 export class ImageExportError extends Error {}
 export class ExportTimeoutError extends Error {}
 
 export type ExportPreparation =
     | { status: 'ready' }
     | { status: 'mathematics' }
-    | { status: 'diagram' }
+    | { status: 'diagram'; engine?: DiagramEngineKind }
     | { status: 'image' }
     | { status: 'timeout' };
 
@@ -79,7 +87,9 @@ export async function prepareExport(wait: () => Promise<void>): Promise<ExportPr
         return { status: 'ready' };
     } catch (error) {
         if (error instanceof MathematicalExportError) return { status: 'mathematics' };
-        if (error instanceof DiagramExportError) return { status: 'diagram' };
+        if (error instanceof DiagramExportError) {
+            return error.engine ? { status: 'diagram', engine: error.engine } : { status: 'diagram' };
+        }
         if (error instanceof ImageExportError) return { status: 'image' };
         if (error instanceof ExportTimeoutError) return { status: 'timeout' };
         throw error;
@@ -130,9 +140,13 @@ function probeSVGImageHref(svgImg: Element, href: string): Promise<void> {
 export async function waitForExportReady(
     timeoutMs = 15000,
     checkCurrent: () => void = () => {},
-    requireOwnedErrors = false
+    requireOwnedErrors = false,
+    signal?: AbortSignal
 ): Promise<void> {
     checkCurrent();
+    if (signal?.aborted) {
+        throw new Error('Document changed during export');
+    }
     const root = shellElementById('markdown-preview');
     if (!root || !root.isConnected) {
         throw new Error('Cannot export: preview root is missing');
@@ -143,8 +157,20 @@ export async function waitForExportReady(
     if (hasFailureMatch(root, '.math-error, .katex-error', requireOwnedErrors)) {
         throw new MathematicalExportError('Cannot export: mathematics or an equation reference failed to render');
     }
-    if (hasFailureMatch(root, '.mermaid-error, .vega-error, .graphviz-error, .typst-error', requireOwnedErrors)) {
-        throw new DiagramExportError('Cannot export: a diagram failed to render');
+    const failedDiagramEngines: DiagramEngineKind[] = [];
+    for (const [selector, engine] of [
+        ['.mermaid-error', 'mermaid'],
+        ['.vega-error', 'vega'],
+        ['.graphviz-error', 'graphviz'],
+        ['.typst-error', 'typst'],
+    ] as const) {
+        if (hasFailureMatch(root, selector, requireOwnedErrors)) {
+            failedDiagramEngines.push(engine);
+        }
+    }
+    if (failedDiagramEngines.length > 0) {
+        const uniqueEngine = failedDiagramEngines.length === 1 ? failedDiagramEngines[0] : undefined;
+        throw new DiagramExportError('Cannot export: a diagram failed to render', uniqueEngine);
     }
 
     const cleanup: Array<() => void> = [];
@@ -242,12 +268,33 @@ export async function waitForExportReady(
             throw new ExportTimeoutError('Export fonts did not settle');
         };
 
-        await Promise.race([
+        const abortWait = signal
+            ? new Promise<never>((_, reject) => {
+                if (signal.aborted) {
+                    reject(new Error('Document changed during export'));
+                    return;
+                }
+                const onAbort = () => reject(new Error('Document changed during export'));
+                signal.addEventListener('abort', onAbort, { once: true });
+                cleanup.push(() => signal.removeEventListener('abort', onAbort));
+            })
+            : null;
+
+        const racers: Array<Promise<unknown>> = [
             Promise.all([...images, ...svgWaits, fontsReady()]),
             new Promise<never>((_, reject) => {
                 timer = setTimeout(() => reject(new ExportTimeoutError('Export resources timed out')), timeoutMs);
             }),
-        ]);
+        ];
+        if (abortWait) racers.push(abortWait);
+
+        try {
+            await Promise.race(racers);
+        } catch (err) {
+            // Re-verify generation BEFORE letting stale image errors or timeouts escape (W5-04).
+            checkCurrent();
+            throw err;
+        }
         checkCurrent();
     } finally {
         if (timer !== undefined) clearTimeout(timer);

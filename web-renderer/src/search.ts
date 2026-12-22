@@ -170,22 +170,63 @@ function matchesWholeWordBoundary(
     return leftBounded && rightBounded;
 }
 
-function isHiddenNode(element: Element, root: HTMLElement): boolean {
+function isHiddenNode(element: Element, root: HTMLElement, cache?: Map<Element, boolean>): boolean {
+    const chain: Element[] = [];
     let cur: Element | null = element;
+    let hidden = false;
     while (cur && cur !== root) {
-        if ((cur as HTMLElement).hidden) return true;
+        const cached = cache?.get(cur);
+        if (cached !== undefined) {
+            hidden = cached;
+            break;
+        }
+        chain.push(cur);
+        if ((cur as HTMLElement).hidden) {
+            hidden = true;
+            break;
+        }
+        const isCollapsedQuote = isRendererCollapsedQuote(cur)
+            || (cur.matches('blockquote, .markdown-alert')
+                && !!cur.previousElementSibling?.classList.contains('blockquote-placeholder')
+                && isRendererOwned(cur.previousElementSibling, 'blockquote-placeholder'));
         const inlineDisplay = (cur as HTMLElement).style?.display;
         if (inlineDisplay === 'none') {
-            // Allow searching inside renderer-collapsed blockquotes so we can reveal them on navigation.
-            const isCollapsedQuote = isRendererCollapsedQuote(cur)
-                || (cur.matches('blockquote, .markdown-alert')
-                    && !!cur.previousElementSibling?.classList.contains('blockquote-placeholder')
-                    && isRendererOwned(cur.previousElementSibling, 'blockquote-placeholder'));
-            if (!isCollapsedQuote) return true;
+            if (!isCollapsedQuote) {
+                hidden = true;
+                break;
+            }
+        } else if (!isCollapsedQuote) {
+            // Respect SVG presentation attribute display="none" and computed display/visibility (W5-17),
+            // while allowing explicit CSS rules to override SVG presentation attributes.
+            const isSvg = cur.namespaceURI === 'http://www.w3.org/2000/svg' || !!cur.closest('svg');
+            if (isSvg) {
+                const attrDisplay = cur.getAttribute('display')?.trim().toLowerCase();
+                const computed = typeof getComputedStyle === 'function' ? getComputedStyle(cur) : null;
+                const computedDisplay = computed?.display?.trim().toLowerCase() || '';
+                const attrVisibility = cur.getAttribute('visibility')?.trim().toLowerCase();
+                const computedVisibility = computed?.visibility?.trim().toLowerCase() || '';
+                if (
+                    computedDisplay === 'none'
+                    || (attrDisplay === 'none' && !inlineDisplay && (!computedDisplay || computedDisplay === 'inline'))
+                    || computedVisibility === 'hidden'
+                    || computedVisibility === 'collapse'
+                    || ((attrVisibility === 'hidden' || attrVisibility === 'collapse') && !(cur as HTMLElement).style?.visibility && (!computedVisibility || computedVisibility === 'visible'))
+                ) {
+                    hidden = true;
+                    break;
+                }
+            }
         }
         cur = cur.parentElement;
     }
-    return false;
+    if (cache) {
+        if (hidden) {
+            for (const el of chain) cache.set(el, true);
+        } else {
+            for (const el of chain) cache.set(el, false);
+        }
+    }
+    return hidden;
 }
 
 function findInlineBlockHost(element: Element, root: HTMLElement): Element {
@@ -370,6 +411,7 @@ export class SearchEngine {
         const matches: SearchMatch[] = [];
         const regex = this.buildRegex(query, options);
         const enforceWholeWord = !options.useRegex && options.wholeWord;
+        const visibilityCache = new Map<Element, boolean>();
 
         const walker = document.createTreeWalker(
             root,
@@ -396,7 +438,7 @@ export class SearchEngine {
                         return NodeFilter.FILTER_REJECT;
                     }
 
-                    if (isHiddenNode(parent, root)) {
+                    if (isHiddenNode(parent, root, visibilityCache)) {
                         return NodeFilter.FILTER_REJECT;
                     }
 
