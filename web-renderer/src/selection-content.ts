@@ -106,35 +106,71 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             }
             return frag.childNodes.length ? frag : null;
         }
-        // In Markdown copy, skip markdown-it-footnote's synthetic separator/backref and restore
-        // original footnote definitions once without emitting extra `<hr>` / `<ol>` wrappers (W5-20).
+        // In Markdown copy, skip markdown-it-footnote's synthetic separator/backref, avoid duplicating
+        // inline footnotes (`^[...]`) already restored in the body, and capture the full multi-block
+        // source range of each definition footnote (`[^id]: ...`) (W5-20, W6-19).
         if (!source && format === 'markdown') {
             if (node.matches('hr.footnotes-sep, a.footnote-backref')) return null;
             if (node.matches('section.footnotes')) {
                 if (lines && rendered) {
-                    const items = Array.from(node.querySelectorAll('li.footnote-item'));
+                    const items = Array.from(node.querySelectorAll('li.footnote-item')).filter(item => range.intersectsNode(item));
+                    if (items.length === 0) return null;
+
+                    const isInlineAlreadyRestoredInBody = (item: Element): boolean => {
+                        if (item.getAttribute('data-footnote-inline') !== 'true') return false;
+                        if (!item.id) return false;
+                        const refLinks = Array.from(root.querySelectorAll('a[href]'))
+                            .filter(a => a.getAttribute('href') === `#${item.id}` && !node.contains(a));
+                        return refLinks.some(link => {
+                            const hostBlock = link.closest('[data-source-line]');
+                            return !!hostBlock && range.intersectsNode(hostBlock) && wholly(hostBlock);
+                        });
+                    };
+
+                    const resolveFootnoteLineRange = (item: Element): { start: number; end: number } | null => {
+                        let minStart = Number.POSITIVE_INFINITY;
+                        let maxEnd = 0;
+                        const candidates: Element[] = item.hasAttribute('data-source-line')
+                            ? [item]
+                            : Array.from(item.querySelectorAll('[data-source-line]'));
+                        for (const el of candidates) {
+                            const s = Number(el.getAttribute('data-source-line'));
+                            const e = Number(el.getAttribute('data-source-line-end') || s);
+                            if (Number.isInteger(s) && Number.isInteger(e) && s > rendered.firstLine && e >= s && e - rendered.firstLine <= lines.length) {
+                                if (s < minStart) minStart = s;
+                                if (e > maxEnd) maxEnd = e;
+                            }
+                        }
+                        if (!Number.isFinite(minStart) || maxEnd < minStart) return null;
+                        return { start: minStart, end: maxEnd };
+                    };
+
                     const seenRanges = new Set<string>();
                     const restoredBlocks: Array<{ start: number; end: number; text: string }> = [];
-                    let allWhollyRestored = items.length > 0;
+                    let skippedInlineCount = 0;
+                    let allAccountedFor = true;
+
                     for (const item of items) {
-                        if (!range.intersectsNode(item)) continue;
-                        const mapped = item.hasAttribute('data-source-line')
-                            ? item
-                            : item.querySelector('[data-source-line]');
-                        const s = Number(mapped?.getAttribute('data-source-line'));
-                        const e = Number(mapped?.getAttribute('data-source-line-end'));
-                        if (wholly(item) && Number.isInteger(s) && Number.isInteger(e) && s > rendered.firstLine && e >= s && e - rendered.firstLine <= lines.length) {
-                            const key = `${s}:${e}`;
+                        if (isInlineAlreadyRestoredInBody(item)) {
+                            skippedInlineCount++;
+                            continue;
+                        }
+                        const span = resolveFootnoteLineRange(item);
+                        if (item.getAttribute('data-footnote-inline') !== 'true' && wholly(item) && span) {
+                            const key = `${span.start}:${span.end}`;
                             if (!seenRanges.has(key)) {
                                 seenRanges.add(key);
-                                const rawFn = lines.slice(s - 1 - rendered.firstLine, e - rendered.firstLine).join('\n').replace(/\s+$/, '');
-                                if (rawFn) restoredBlocks.push({ start: s, end: e, text: rawFn });
+                                const rawFn = lines.slice(span.start - 1 - rendered.firstLine, span.end - rendered.firstLine).join('\n').replace(/\s+$/, '');
+                                if (rawFn) restoredBlocks.push({ start: span.start, end: span.end, text: rawFn });
                             }
                         } else {
-                            allWhollyRestored = false;
+                            allAccountedFor = false;
                         }
                     }
-                    if (allWhollyRestored && restoredBlocks.length > 0) {
+
+                    if (allAccountedFor) {
+                        if (restoredBlocks.length === 0) return null;
+                        restoredBlocks.sort((a, b) => a.start - b.start);
                         const frag = document.createDocumentFragment();
                         for (const fn of restoredBlocks) {
                             const block = document.createElement('div');
@@ -145,6 +181,18 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                             frag.append(block);
                         }
                         return frag;
+                    }
+                    if (skippedInlineCount > 0) {
+                        // Mixed partial selection with an already-restored inline footnote:
+                        // clone only non-skipped items so inline footnotes are never duplicated.
+                        const partialList = document.createElement('ol');
+                        partialList.className = 'footnotes-list';
+                        for (const item of items) {
+                            if (isInlineAlreadyRestoredInBody(item)) continue;
+                            const clonedItem = clone(item, true);
+                            if (clonedItem) partialList.append(clonedItem);
+                        }
+                        return partialList.childNodes.length ? partialList : null;
                     }
                 }
             }

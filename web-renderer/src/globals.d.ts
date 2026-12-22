@@ -123,7 +123,7 @@ interface Window {
     requestPinchZoom: (base: number, delta: number, point: import('./reading-zoom').ZoomPoint) => number | null;
     requestZoomLevel: (level: number, point?: import('./reading-zoom').ZoomPoint) => void;
     stepReadingZoom: (delta: number | null) => number | null;
-    closeDiagramFocus: () => boolean;
+    closeDiagramFocus: (options?: { restoreState?: boolean }) => boolean;
     scrollReadingSurface: (deltaX: number, deltaY: number) => void;
     diagramActionResult: (id: string, generation: string, status: string) => void;
     captureReadingState: () => import('./reading-state').ReadingState;
@@ -132,7 +132,7 @@ interface Window {
     navigateReadingHistory: (direction: number) => void;
     updateReadingNavigation: (back?: boolean, forward?: boolean) => void;
     blockCopyResult: (id: string, generation: string, success: boolean) => void;
-    setFeedbackGeneration: (generation: string) => void;
+    setFeedbackGeneration: (generation: string, options?: { sameDocument?: boolean }) => void;
     setFontSize: (px: number) => void;
     setDefaultCopyFormat: (format: string) => void;
     adjustFontSize: (delta: number) => void;

@@ -1,7 +1,8 @@
-import { selectedContent, CopyFormat } from './selection-content';
+import { clampRangeToRoot, selectedContent, CopyFormat } from './selection-content';
 import { cancelNativeCopy, nativeCopy, nextCopyID } from './block-copy';
 import { isAltOnly } from './keyboard-shortcuts';
 import { markRendererOwned } from './renderer-owned';
+import { currentRendererLanguage } from './renderer-strings';
 
 const labels: Record<string, string[]> = {
     en: ['Copy as Plain Text', 'Copy as Markdown', 'Copied', 'Copy was not confirmed. Press Command-C to copy the selected text.', 'Retry'],
@@ -30,7 +31,7 @@ export function selectionCopyEnabled(options: SelectionCopyOptions): boolean {
 }
 export function installSelectionCopy(root: HTMLElement, generation: string, options: SelectionCopyOptions): () => void {
     if (!selectionCopyEnabled(options)) return () => {};
-    const language = (window.__fluxLang || navigator.language).split('-')[0];
+    const language = currentRendererLanguage();
     const strings = labels[language] || labels.en;
     let feedbackTimer: ReturnType<typeof setTimeout> | undefined;
     const tools = document.createElement('div'); tools.className = 'selection-copy-tools'; tools.hidden = true;
@@ -55,8 +56,10 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
     function capture(): Range | null {
         const selection = window.getSelection();
         if (!selection?.rangeCount || selection.isCollapsed || (editable(document.activeElement) && !tools.contains(document.activeElement)) || editable(selection.anchorNode) || editable(selection.focusNode)) return null;
-        const range = selection.getRangeAt(0);
-        return root.contains(range.startContainer) && root.contains(range.endContainer) ? range.cloneRange() : null;
+        const clamped = clampRangeToRoot(root, selection.getRangeAt(0));
+        if (!clamped) return null;
+        if (!clamped.toString().length && !clamped.cloneContents().querySelector('img, svg, hr')) return null;
+        return clamped;
     }
     function position(): void {
         if (!snapshot || tools.hidden) return;

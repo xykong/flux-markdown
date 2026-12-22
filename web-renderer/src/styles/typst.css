@@ -75,6 +75,21 @@
     color: #feb2b2;
 }
 
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .typst-math-block.typst-error {
+        background-color: #2d1b1b;
+        border-color: #742a2a;
+    }
+    :root:not([data-theme="default"]):not([data-theme="light"]) .typst-error-title {
+        color: #feb2b2;
+    }
+    :root:not([data-theme="default"]):not([data-theme="light"]) .markdown-body .typst-error-source,
+    :root:not([data-theme="default"]):not([data-theme="light"]) .typst-error pre.typst-error-source {
+        background-color: #3b1a1a;
+        color: #feb2b2;
+    }
+}
+
 .markdown-body .typst-error-message,
 .typst-error pre.typst-error-message {
     font-size: 12px;

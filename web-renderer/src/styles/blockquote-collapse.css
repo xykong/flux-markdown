@@ -42,13 +42,13 @@
 }
 
 @media (prefers-color-scheme: dark) {
-    .blockquote-placeholder {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .blockquote-placeholder {
         border-left-color: #30363d;
         background-color: #161b22;
         color: #8b949e;
     }
 
-    .blockquote-placeholder:hover {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .blockquote-placeholder:hover {
         background-color: #1c2128;
         color: #c9d1d9;
     }

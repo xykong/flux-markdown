@@ -1,4 +1,5 @@
 import './styles/reading-workflow.css';
+import { currentRendererLanguage } from './renderer-strings';
 const strings = {
     en: ['Document','Diagram','Focus diagram','Fit to Window','100%','Close','Copy PNG','Save PNG','Save SVG','Back','Forward','Copied','Saved','Cancelled','Open in FluxMarkdown to save','Pinch over text to zoom the document; pinch over a diagram to zoom only that diagram. Two-finger double-tap restores local 100%; the document zoom is preserved.','Preparing…'],
     zh: ['文档','图表','专注查看图表','适应窗口','100%','关闭','复制 PNG','保存 PNG','保存 SVG','后退','前进','已复制','已保存','已取消','在 FluxMarkdown 中打开以保存','在正文上双指缩放调整文档；在图上双指缩放只调整该图。双指双击恢复图表局部 100%，保留文档倍率。','正在准备…'],
@@ -8,8 +9,8 @@ const strings = {
     ar: ['المستند','المخطط','عرض المخطط','ملاءمة النافذة','100%','إغلاق','نسخ PNG','حفظ PNG','حفظ SVG','رجوع','تقدم','تم النسخ','تم الحفظ','أُلغي','افتح في FluxMarkdown للحفظ','كبّر النص بإصبعين لتغيير المستند، أو المخطط لتغييره وحده. النقر المزدوج بإصبعين يعيد المخطط إلى 100% مع الحفاظ على تكبير المستند.','جارٍ التحضير…'],
 };
 export function workflowLabels() {
-    const language=(window.__fluxLang || navigator.language || 'en').split('-')[0];
-    const s=strings[language as keyof typeof strings] || strings.en;
+    const language = currentRendererLanguage();
+    const s = strings[language] || strings.en;
     return { document:s[0],diagram:s[1],focus:s[2],fit:s[3],actual:s[4],close:s[5],copy:s[6],png:s[7],svg:s[8],back:s[9],forward:s[10],copied:s[11],saved:s[12],cancelled:s[13],openApp:s[14],gestures:s[15],preparing:s[16] };
 }
 let hide: ReturnType<typeof setTimeout> | undefined;

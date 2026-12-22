@@ -2,7 +2,8 @@ import { diagramForHost } from './diagram-zoom-controls';
 import { workflowButton, workflowLabels } from './reading-workflow-ui';
 import { captureReadingState, restoreReadingState, saveReadingState } from './reading-state';
 import { isPlainTab } from './keyboard-shortcuts';
-let closeCurrent: (()=>void) | undefined;
+let closeCurrent: ((restoreState?: boolean) => void) | undefined;
+let focusRevision = 0;
 const FOCUS_DIALOG_SELECTOR = 'body > section#diagram-focus[role="dialog"]';
 
 export function stepFocusedDiagram(delta: number | null): boolean {
@@ -15,14 +16,20 @@ export function scrollReadingSurface(x:number,y:number): void {
     const stage=document.querySelector<HTMLElement>(`${FOCUS_DIALOG_SELECTOR} .focus-stage`);
     if(stage)stage.scrollBy(x,y);else window.scrollBy(x,y);
 }
+export function diagramFocusRevision(): number { return focusRevision; }
 export function isDiagramFocusOpen(): boolean { return closeCurrent !== undefined; }
-export function closeDiagramFocus(): void { closeCurrent?.(); }
+export function closeDiagramFocus(options?: { restoreState?: boolean }): boolean {
+    if (!closeCurrent) return false;
+    closeCurrent(options?.restoreState !== false);
+    return true;
+}
 export function openDiagramFocus(host: HTMLElement): boolean {
     closeCurrent?.();
     // Single modal owner: close Help before Diagram Focus shields document siblings.
     if (typeof window.hideHelp === 'function') window.hideHelp();
     const entry=diagramForHost(host);
     if(!entry || !host.isConnected)return false;
+    ++focusRevision;
     saveReadingState();
     const state=captureReadingState(), factor=entry.controls.factor;
     const previousFocus=document.activeElement as HTMLElement | null;
@@ -37,7 +44,7 @@ export function openDiagramFocus(host: HTMLElement): boolean {
         current.controls.setFactor(1);
         const box=current.drawing.getBoundingClientRect();
         current.controls.setFactor(Math.min(1,(stage.clientWidth-32)/Math.max(1,box.width),(stage.clientHeight-44)/Math.max(1,box.height)));
-        stage.scrollTo(0,0);
+        stage.scrollTo?.(0,0);
     };
     const close=workflowButton(s.close,()=>closeCurrent?.());
     toolbar.append(workflowButton(s.fit,fit),workflowButton(s.actual,()=>entry.controls.setFactor(1)));
@@ -66,15 +73,17 @@ export function openDiagramFocus(host: HTMLElement): boolean {
         }
     };
     document.addEventListener('keydown',key,true);
-    closeCurrent=()=>{
-        closeCurrent=undefined;document.removeEventListener('keydown',key,true);
+    closeCurrent=(shouldRestoreState = true)=>{
+        closeCurrent=undefined;++focusRevision;document.removeEventListener('keydown',key,true);
         focusExportButtons.forEach(btn=>entry.controls.unregisterExportButton(btn));
         if(placeholder.isConnected)placeholder.replaceWith(host);
         entry.controls.setFactor(factor);dialog.remove();document.body.style.overflow=overflow;
         hidden.forEach(({el,value})=>{if(value===null)el.removeAttribute('aria-hidden');else el.setAttribute('aria-hidden',value);});
-        restoreReadingState(state);
-        if(previousFocus?.isConnected)previousFocus.focus({preventScroll:true});
-        else host.querySelector<HTMLElement>('[data-diagram-action="focus"]')?.focus({preventScroll:true});
+        if (shouldRestoreState) {
+            restoreReadingState(state);
+            if(previousFocus?.isConnected)previousFocus.focus({preventScroll:true});
+            else host.querySelector<HTMLElement>('[data-diagram-action="focus"]')?.focus({preventScroll:true});
+        }
     };
     fit();close.focus({preventScroll:true});return true;
 }

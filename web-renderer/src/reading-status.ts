@@ -1,28 +1,30 @@
 import { updateReadingControlsLayout, shellElementById, isHeadingVisible } from './reading-controls';
 import { isRendererOwned } from './renderer-owned';
+import { originalMathSource } from './math-source-store';
+import { currentRendererLanguage } from './renderer-strings';
 
 const HEADING_EXCLUDED_SELECTOR = '.block-copy-tools, .error-feedback-controls, .selection-copy-tools, .diagram-tools, .mermaid-tools, mjx-assistive-mml, style, script';
 
 function cleanHeadingText(heading: HTMLElement): string {
     const parts: string[] = [];
-    const walker = document.createTreeWalker(heading, NodeFilter.SHOW_TEXT, {
-        acceptNode: node => {
-            const parent = node.parentElement;
-            if (!parent) return NodeFilter.FILTER_REJECT;
-            if (parent.closest(HEADING_EXCLUDED_SELECTOR)) return NodeFilter.FILTER_REJECT;
-            if (parent.closest('[aria-hidden="true"]') && !parent.closest('mjx-container')) return NodeFilter.FILTER_REJECT;
-            let cur: Element | null = parent;
-            while (cur && cur !== heading) {
-                if (isRendererOwned(cur, 'ui-control')) return NodeFilter.FILTER_REJECT;
-                cur = cur.parentElement;
-            }
-            return NodeFilter.FILTER_ACCEPT;
-        },
-    });
-    let node: Node | null;
-    while ((node = walker.nextNode())) {
-        if (node.textContent) parts.push(node.textContent);
-    }
+    const visit = (node: Node): void => {
+        if (node.nodeType === Node.TEXT_NODE) {
+            if (node.textContent) parts.push(node.textContent);
+            return;
+        }
+        if (!(node instanceof Element)) return;
+        if (node.matches(HEADING_EXCLUDED_SELECTOR) || isRendererOwned(node, 'ui-control')) return;
+        const math = originalMathSource(node);
+        if (math !== undefined) {
+            parts.push(math);
+            return;
+        }
+        if (node.getAttribute('aria-hidden') === 'true' && !node.closest('mjx-container')) return;
+        for (const child of Array.from(node.childNodes)) {
+            visit(child);
+        }
+    };
+    visit(heading);
     return parts.join('').replace(/\s+/g, ' ').trim();
 }
 
@@ -174,7 +176,7 @@ export class ReadingStatus {
         this.update();
     }
     private strings(): string[] {
-        const lang = (window.__fluxLang || navigator.language || 'en').split('-')[0];
+        const lang = currentRendererLanguage();
         return labels[lang as keyof typeof labels] || labels.en;
     }
     private update(): void {

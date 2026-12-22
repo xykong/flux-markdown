@@ -11,8 +11,96 @@ import { typst2tex } from 'tex2typst';
 
 let typstTranspileCounter = 0;
 
+/**
+ * Rejects dangling binary fraction operators (`/`) missing a right-hand operand outside
+ * strings, comments, and escaped `\/` so tex2typst 0.6.2 never silently drops `/` (W6-03).
+ */
+function validateTypstMathForTranspile(typstCode: string): void {
+    const len = typstCode.length;
+    let i = 0;
+    let inString = false;
+    let blockCommentDepth = 0;
+    const skipTrivia = (pos: number): number => {
+        let p = pos;
+        while (p < len) {
+            const ch = typstCode[p];
+            if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') { p++; continue; }
+            if (ch === '/' && typstCode[p + 1] === '/') {
+                p += 2;
+                while (p < len && typstCode[p] !== '\n' && typstCode[p] !== '\r') p++;
+                continue;
+            }
+            if (ch === '/' && typstCode[p + 1] === '*') {
+                p += 2;
+                let depth = 1;
+                while (p < len && depth > 0) {
+                    if (typstCode[p] === '/' && typstCode[p + 1] === '*') { depth++; p += 2; }
+                    else if (typstCode[p] === '*' && typstCode[p + 1] === '/') { depth--; p += 2; }
+                    else p++;
+                }
+                continue;
+            }
+            break;
+        }
+        return p;
+    };
+
+    while (i < len) {
+        const ch = typstCode[i];
+        if (blockCommentDepth > 0) {
+            if (ch === '/' && typstCode[i + 1] === '*') { blockCommentDepth++; i += 2; continue; }
+            if (ch === '*' && typstCode[i + 1] === '/') { blockCommentDepth--; i += 2; continue; }
+            i++;
+            continue;
+        }
+        if (inString) {
+            if (ch === '\\') { i += 2; continue; }
+            if (ch === '"') inString = false;
+            i++;
+            continue;
+        }
+        if (ch === '/' && typstCode[i + 1] === '/') {
+            i += 2;
+            while (i < len && typstCode[i] !== '\n' && typstCode[i] !== '\r') i++;
+            continue;
+        }
+        if (ch === '/' && typstCode[i + 1] === '*') {
+            blockCommentDepth = 1;
+            i += 2;
+            continue;
+        }
+        if (ch === '"') { inString = true; i++; continue; }
+        if (ch === '\\') {
+            // In Typst math, `\/` is an escaped literal slash (not a fraction operator), while `\\` is escaped backslash.
+            i += 2;
+            continue;
+        }
+        if (ch === '/') {
+            const nextPos = skipTrivia(i + 1);
+            const nextCh = nextPos < len ? typstCode[nextPos] : '';
+            if (!nextCh || nextCh === ')' || nextCh === ']' || nextCh === '}' ||
+                nextCh === ',' || nextCh === ';' || nextCh === '&' || nextCh === '/' || nextCh === '=') {
+                throw new Error('Typst syntax error: expected expression after /');
+            }
+            if (nextCh === '\\' && (nextPos + 1 >= len || /\s/.test(typstCode[nextPos + 1]))) {
+                throw new Error('Typst syntax error: expected expression after /');
+            }
+        }
+        i++;
+    }
+}
+
 export function transpileTypstToLatex(typstCode: string): string {
+    validateTypstMathForTranspile(typstCode);
     return typst2tex(typstCode, { blockMathMode: true });
+}
+
+function formatTypstError(typstCode: string, err: unknown): string {
+    return `<div class="typst-math-block typst-error">
+            <div class="typst-error-title">${rendererLabels().typstRenderError}</div>
+            <pre class="typst-error-source">${escapeHtml(typstCode)}</pre>
+            <pre class="typst-error-message">${escapeHtml(String(err))}</pre>
+        </div>`;
 }
 
 function ensureMathStylesheet(css: string): void {
@@ -80,8 +168,11 @@ export async function renderTypstBlock(
     if (context === 'app') {
         try {
             return await renderTypstViaNative(typstCode);
-        } catch {
-            // Fallback to transpilation if WASM fails to load
+        } catch (err) {
+            if (err instanceof Error && err.name === 'TypstCompileError') {
+                return formatTypstError(typstCode, err);
+            }
+            // Fallback to transpilation ONLY when WASM runtime/module fails to load
             window.webkit?.messageHandlers.logger?.postMessage('Typst native fallback');
         }
     }
@@ -90,11 +181,7 @@ export async function renderTypstBlock(
         if (!isCurrent()) return '';
         return `<div class="typst-math-block typst-transpiled">${html}</div>`;
     } catch (err) {
-        return `<div class="typst-math-block typst-error">
-            <div class="typst-error-title">${rendererLabels().typstRenderError}</div>
-            <pre class="typst-error-source">${escapeHtml(typstCode)}</pre>
-            <pre class="typst-error-message">${escapeHtml(String(err))}</pre>
-        </div>`;
+        return formatTypstError(typstCode, err);
     }
 }
 

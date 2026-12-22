@@ -1,9 +1,8 @@
 import { updateReadingControlsLayout, shellElementById } from './reading-controls';
 import { isDiagramFocusOpen } from './diagram-focus';
 import { markRendererOwned } from './renderer-owned';
+import { currentRendererLanguage } from './renderer-strings';
 import type { SearchEngine, SearchOptions } from "./search";
-
-declare global { interface Window { __fluxLang?: string; } }
 
 const searchLabels = {
 	en: { find: 'Find in page', query: 'Search query', previous: 'Previous match', next: 'Next match', close: 'Close', case: 'Match case', word: 'Match whole word', regex: 'Use regular expression', invalidRegex: 'Invalid regular expression' },
@@ -15,7 +14,7 @@ const searchLabels = {
 } as const;
 
 function localizedSearchLabels() {
-	const language = (window.__fluxLang || navigator.language || 'en').split('-')[0] as keyof typeof searchLabels;
+	const language = currentRendererLanguage();
 	return searchLabels[language] || searchLabels.en;
 }
 
@@ -23,6 +22,7 @@ export class SearchUI {
 	private container: HTMLElement;
 	private searchEngine: SearchEngine;
 	private isVisible: boolean = false;
+	private isComposing: boolean = false;
 
 	private toolbarEl!: HTMLDivElement;
 	private searchInput!: HTMLInputElement;
@@ -162,6 +162,12 @@ export class SearchUI {
 	}
 
 	private attachEventListeners(): void {
+		this.searchInput.addEventListener("compositionstart", () => {
+			this.isComposing = true;
+		});
+		this.searchInput.addEventListener("compositionend", () => {
+			this.isComposing = false;
+		});
 		this.searchInput.addEventListener("input", () => this.performSearch());
 		this.searchInput.addEventListener("keydown", (e) =>
 			this.handleInputKeydown(e),
@@ -182,7 +188,12 @@ export class SearchUI {
 		document.addEventListener("keydown", (e) => this.handleGlobalKeydown(e));
 	}
 
+	private isIMEComposing(event: KeyboardEvent): boolean {
+		return this.isComposing || event.isComposing === true || event.key === "Process" || event.keyCode === 229;
+	}
+
 	private handleInputKeydown(event: KeyboardEvent): void {
+		if (this.isIMEComposing(event)) return;
 		if (event.key === "Enter") {
 			event.preventDefault();
 			event.stopPropagation();
@@ -200,6 +211,7 @@ export class SearchUI {
 
 	private handleGlobalKeydown(event: KeyboardEvent): void {
 		if (!this.isVisible || event.defaultPrevented) return;
+		if (this.isIMEComposing(event)) return;
 		if (isDiagramFocusOpen()) return;
 		const help = document.querySelector<HTMLElement>('body > div#help-overlay[role="dialog"]');
 		if (help?.classList.contains('help-overlay-visible')) return;
@@ -327,6 +339,7 @@ export class SearchUI {
 
 	public hide(): void {
 		this.isVisible = false;
+		this.isComposing = false;
 		this.container.style.display = "none";
 		this.searchEngine.clear();
 		this.searchInput.value = "";

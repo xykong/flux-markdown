@@ -80,7 +80,22 @@ export async function renderMathSources(sources: readonly MathSource[], namespac
         doc.findMath({ elements: [stage] });
         await doc.renderPromise();
         checkCurrent();
-        const outputFailed = new Set(nodes.filter(node => blockedInputs.has(node) || node.querySelector('.mjx-output-error')));
+        // Verify MathJax fully consumed each input into a single mjx-container with no stray
+        // unconsumed delimiter text (e.g. `$x^{$`, `$$\frac{1}{2$$`, trailing `\`) (W6-02).
+        const hasUnconsumedMathOutput = (node: HTMLElement): boolean => {
+            if (node.querySelectorAll('mjx-container').length !== 1) return true;
+            for (const child of Array.from(node.childNodes)) {
+                if (child.nodeType === Node.TEXT_NODE) {
+                    if (/\S/.test(child.textContent || '')) return true;
+                } else if (!(child instanceof Element) || child.tagName.toLowerCase() !== 'mjx-container') {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const outputFailed = new Set(nodes.filter(node =>
+            blockedInputs.has(node) || !!node.querySelector('.mjx-output-error') || hasUnconsumedMathOutput(node)
+        ));
         const failed = new Set(nodes.filter(node => outputFailed.has(node) || node.querySelector('[data-mml-node="merror"], merror')));
         const stageTargets = new Map<string, { count: number; failed: boolean }>();
         for (const node of nodes) {
@@ -138,7 +153,7 @@ export async function renderMathSources(sources: readonly MathSource[], namespac
         });
         const cleaned = nodes.map((node, index) => {
             const result = sanitizeMathOutput(node.innerHTML);
-            if (result.blockedResources || result.paths !== node.querySelectorAll('svg path').length || result.formulas !== node.querySelectorAll('mjx-container').length) {
+            if (!outputFailed.has(node) && (result.blockedResources || result.paths !== node.querySelectorAll('svg path').length || result.formulas !== node.querySelectorAll('mjx-container').length)) {
                 errors.push({sourceId:sources[index].id, code:result.blockedResources ? 'unsupported-resource' : 'output'});
             }
             return result;

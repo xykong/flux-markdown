@@ -1,5 +1,6 @@
 import './styles/error-feedback.css';
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
+import { currentRendererLanguage } from './renderer-strings';
 
 type ErrorKind = 'renderer' | 'source' | 'mermaid' | 'typst' | 'graphviz' | 'vega' | 'math' | 'search' | 'images' | 'copy';
 
@@ -239,7 +240,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
 
         // Shared incidents never attach a single block's line range so they cannot misattribute source.
         const effectiveRange = shareIncident ? {} : sourceRange;
-        const language = (window.__fluxLang || navigator.language).split('-')[0];
+        const language = currentRendererLanguage();
         const labels: Record<string, string> = { en: 'Feedback', zh: '反馈', de: 'Feedback', fr: 'Signaler', es: 'Informar', ar: 'ملاحظات' };
         const fallbackGuidance: Record<string, string> = {
             en: 'Open FluxMarkdown → Help → Report an Issue.',

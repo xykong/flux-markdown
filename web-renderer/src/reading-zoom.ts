@@ -78,14 +78,34 @@ export function setReadingZoom(level: number, point?: ZoomPoint): number {
 
 let pending: (() => void) | undefined;
 let scheduled = false;
+let zoomFrameId: number | null = null;
+let zoomEpoch = 0;
+
+/** Cancels any queued zoom frame and gesture state when switching or resetting documents (W6-14). */
+export function cancelPendingReadingZoom(): void {
+    ++zoomEpoch;
+    if (zoomFrameId !== null) {
+        cancelAnimationFrame(zoomFrameId);
+        zoomFrameId = null;
+    }
+    scheduled = false;
+    pending = undefined;
+    pendingZoomLevel = undefined;
+    pinch = undefined;
+    gestureAnchor = undefined;
+}
+
 function queueZoom(action: () => void): void {
     pending = action;
     if (scheduled) return;
     scheduled = true;
-    requestAnimationFrame(() => {
+    const expectedEpoch = zoomEpoch;
+    zoomFrameId = requestAnimationFrame(() => {
+        zoomFrameId = null;
         scheduled = false;
         const next = pending;
         pending = undefined;
+        if (zoomEpoch !== expectedEpoch) return;
         next?.();
     });
 }

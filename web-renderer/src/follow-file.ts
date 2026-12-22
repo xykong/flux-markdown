@@ -1,6 +1,8 @@
 /** Quick Look session-only follow state. No document contents enter diagnostics. */
 import { isCommandOrControlOnly, isUnmodifiedKey } from './keyboard-shortcuts';
 import { readingRect } from './reading-geometry';
+import { clampRangeToRoot } from './selection-content';
+import { isRendererOwned } from './renderer-owned';
 
 /**
  * What a followed render keeps so the next append parses only its tail.
@@ -46,8 +48,19 @@ export function lastBlockLine(tokens: Array<{ level: number; nesting: number; ma
 /** The direct child that starts at a 1-based source line, searched from the end. */
 export function blockElement(root: ParentNode, sourceLine: number): Element | undefined {
     for (let element = root.lastElementChild; element; element = element.previousElementSibling) {
-        // Copy controls wrap code blocks until they are disposed before a commit.
-        const source = element.classList.contains('block-copy-host') ? element.querySelector(':scope > [data-source-line]') : element;
+        // Skip standalone sibling diagram error notices (e.g. .vega-error/.graphviz-error wrapped
+        // in .error-feedback-region) so we match the actual source block preceding them (W6-04).
+        if (isRendererOwned(element, 'error-node') && (element.classList.contains('vega-error') || element.classList.contains('graphviz-error'))) {
+            continue;
+        }
+        let source: Element | null = element;
+        if (element.classList.contains('block-copy-host') || element.classList.contains('error-feedback-region')) {
+            const inner = element.querySelector(':scope > [data-source-line]');
+            if (inner && isRendererOwned(inner, 'error-node') && (inner.classList.contains('vega-error') || inner.classList.contains('graphviz-error'))) {
+                continue;
+            }
+            source = inner;
+        }
         const value = source?.getAttribute('data-source-line') ?? null;
         if (value === null) continue;
         return Number(value) === sourceLine ? element : undefined;
@@ -72,8 +85,15 @@ export function queryRoots(roots: readonly Element[], selector: string): Element
 
 export function documentSelection(root: HTMLElement): boolean {
     const selection = window.getSelection();
-    return !!selection && !selection.isCollapsed && !!selection.anchorNode &&
-        (root.contains(selection.anchorNode) || (!!selection.focusNode && root.contains(selection.focusNode)));
+    if (!selection || !selection.rangeCount || selection.isCollapsed) return false;
+    const isControl = (node: Node | null): boolean => {
+        const element = node instanceof Element ? node : node?.parentElement;
+        return !!element?.closest('button,input,textarea,select,[contenteditable="true"],.selection-copy-tools,.block-copy-tools,.error-feedback-controls,.diagram-tools,.mermaid-tools');
+    };
+    if (isControl(selection.anchorNode) || isControl(selection.focusNode)) return false;
+    const clamped = clampRangeToRoot(root, selection.getRangeAt(0));
+    if (!clamped) return false;
+    return clamped.toString().length > 0 || !!clamped.cloneContents().querySelector('img, svg, hr');
 }
 export function copyPending(root: HTMLElement): boolean {
     return !!root.querySelector('[data-copy-state="pending"]');

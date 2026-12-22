@@ -292,6 +292,9 @@ export async function renderVegaDiagrams(
             wrapper.setAttribute('data-vega-kind', isVegaLite ? 'vega-lite' : 'vega');
             rememberDiagramSource(wrapper, isVegaLite ? 'vega-lite' : 'vega', src);
             wrapper.innerHTML = sanitizeDiagramHTML(svgStr);
+            if (!wrapper.querySelector('svg')) {
+                throw new Error('Vega returned no SVG');
+            }
             copySourceRange(pre, wrapper);
             pre.replaceWith(wrapper);
             onDiagramMounted?.(wrapper);
@@ -314,9 +317,28 @@ export async function renderVegaDiagrams(
 
 export type ThemeRefreshOutcome = 'committed' | 'stale' | 'failed';
 
+const themeRefreshErrorNodes = new WeakMap<HTMLElement, HTMLElement>();
+
+function clearThemeRefreshFailureNotice(host: HTMLElement): void {
+    const tracked = themeRefreshErrorNodes.get(host);
+    const notices = new Set<HTMLElement>();
+    if (tracked) notices.add(tracked);
+    host.querySelectorAll<HTMLElement>('.diagram-theme-error').forEach(el => notices.add(el));
+    for (const notice of notices) {
+        const parent = notice.parentElement;
+        if (parent && parent !== host && parent.classList.contains('error-feedback-region')) {
+            parent.remove();
+        } else {
+            notice.remove();
+        }
+    }
+    themeRefreshErrorNodes.delete(host);
+}
+
 function attachThemeRefreshFailureNotice(host: HTMLElement, kind: 'mermaid' | 'vega'): void {
     const cls = kind === 'mermaid' ? 'mermaid-error' : 'vega-error';
-    let notice = host.querySelector<HTMLElement>(':scope > .diagram-theme-error');
+    const tracked = themeRefreshErrorNodes.get(host);
+    let notice = (tracked && host.contains(tracked)) ? tracked : host.querySelector<HTMLElement>('.diagram-theme-error');
     if (!notice) {
         notice = document.createElement('div');
         notice.className = `${cls} diagram-theme-error`;
@@ -325,6 +347,7 @@ function attachThemeRefreshFailureNotice(host: HTMLElement, kind: 'mermaid' | 'v
         markRendererOwned(notice, 'error-node');
         host.appendChild(notice);
     }
+    themeRefreshErrorNodes.set(host, notice);
     notice.textContent = rendererLabels().diagramThemeRefreshError;
 }
 
@@ -445,7 +468,7 @@ export async function refreshThemeDependentDiagrams(
     // Publish all staged Mermaid and Vega SVGs synchronously in one atomic commit.
     for (const { div, sanitized } of stagedMermaid) {
         if (!div.isConnected) continue;
-        div.querySelector(':scope > .diagram-theme-error')?.remove();
+        clearThemeRefreshFailureNotice(div);
         const viewport = div.querySelector<HTMLElement>('.mermaid-viewport');
         if (viewport) {
             viewport.innerHTML = sanitized;
@@ -458,6 +481,7 @@ export async function refreshThemeDependentDiagrams(
     }
     for (const { div, sanitized } of stagedVega) {
         if (!div.isConnected) continue;
+        clearThemeRefreshFailureNotice(div);
         div.innerHTML = sanitized;
         onDiagramMounted?.(div);
     }
@@ -518,6 +542,15 @@ export async function renderGraphvizDiagrams(
             const wrapper = document.createElement('div');
             wrapper.className = 'graphviz-diagram';
             wrapper.innerHTML = sanitizeDiagramHTML(svgStr);
+            if (!wrapper.querySelector('svg')) {
+                const errDiv = document.createElement('div');
+                errDiv.className = 'graphviz-error';
+                errDiv.textContent = `${rendererLabels().graphvizError}: ${rendererLabels().emptyGraphvizSource}`;
+                copySourceRange(pre, errDiv);
+                markRendererOwned(errDiv, 'error-node');
+                pre.insertAdjacentElement('afterend', errDiv);
+                continue;
+            }
             copySourceRange(pre, wrapper);
             pre.replaceWith(wrapper);
             onDiagramMounted?.(wrapper);

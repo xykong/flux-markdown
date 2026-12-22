@@ -6,7 +6,26 @@ import { sanitizeDiagramHTML } from './safe-html';
 
 type TypstInstance = InstanceType<typeof import('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs').TypstSnippet>;
 let typstInitPromise: Promise<TypstInstance> | null = null;
+let nativeRuntimeReady = false;
 let nativeQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Distinct error for Typst compiler diagnostics so callers NEVER silently fall back to
+ * lossy tex2typst transpilation when the Typst compiler explicitly rejected the source (W6-03).
+ */
+export class TypstCompileError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'TypstCompileError';
+    }
+}
+
+function isWasmRuntimeLoadError(error: unknown): boolean {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (/SourceDiagnostic/i.test(msg)) return false;
+    if (error instanceof TypeError) return true;
+    return /\b(?:wasm|webassembly|fetch|network|instantiate|compileStreaming|cannot find module|failed to load|enoent|404|unreachable|memory access out of bounds)\b/i.test(msg);
+}
 
 async function getTypstInstance(): Promise<TypstInstance> {
     if (!typstInitPromise) {
@@ -19,7 +38,11 @@ async function getTypstInstance(): Promise<TypstInstance> {
             $typst.setCompilerInitOptions({ getModule: () => compilerWasmUrl });
             $typst.setRendererInitOptions({ getModule: () => rendererWasmUrl });
             return $typst;
-        })().catch(error => { typstInitPromise = null; throw error; });
+        })().catch(error => {
+            typstInitPromise = null;
+            nativeRuntimeReady = false;
+            throw error;
+        });
     }
     return typstInitPromise;
 }
@@ -32,28 +55,62 @@ export async function renderTypstViaNative(
     typstCode: string
 ): Promise<string> {
     const operation = nativeQueue.then(async () => {
+        let $typst: TypstInstance;
         try {
-            const $typst = await getTypstInstance();
-            const mainContent = `#set page(width: auto, height: auto, margin: 0pt)\n$ ${typstCode} $`;
-            const svg = await $typst.svg({ mainContent });
-            // Typst includes a global `svg { fill: none }` stylesheet and an
-            // invisible HTML selection layer. Keep this static SVG independent
-            // of other diagrams; scoped glyph rules live in typst.css.
-            const template = document.createElement('template');
-            template.innerHTML = svg;
-            const graphicElement = template.content.querySelector('svg');
-            if (!graphicElement) throw new Error('Typst returned no SVG');
-            graphicElement.querySelectorAll('style, foreignObject').forEach(node => node.remove());
-            // Typst's default text size is 11pt; match the surrounding document
-            // font instead of treating its point dimensions as fixed CSS pixels.
-            const width = Number(graphicElement.getAttribute('data-width') || graphicElement.getAttribute('width'));
-            if (Number.isFinite(width) && width > 0) graphicElement.style.width = `${width / 11}em`;
-            const graphic = sanitizeDiagramHTML(graphicElement.outerHTML);
-            return `<div class="typst-math-block typst-native">${graphic}</div>`;
+            $typst = await getTypstInstance();
         } catch (error) {
             typstInitPromise = null;
+            nativeRuntimeReady = false;
             throw error;
         }
+
+        let svg: string;
+        try {
+            const mainContent = `#set page(width: auto, height: auto, margin: 0pt)\n$ ${typstCode} $`;
+            svg = await $typst.svg({ mainContent });
+            nativeRuntimeReady = true;
+        } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            if (/SourceDiagnostic/i.test(msg)) {
+                nativeRuntimeReady = true;
+                throw new TypstCompileError(msg);
+            }
+            if (isWasmRuntimeLoadError(error)) {
+                typstInitPromise = null;
+                nativeRuntimeReady = false;
+                throw error;
+            }
+            if (nativeRuntimeReady) {
+                throw new TypstCompileError(msg);
+            }
+            // First compile failed with an unclassified error before WASM readiness was established:
+            // probe a trivial expression once to distinguish runtime/load failure from a syntax error.
+            try {
+                await $typst.svg({ mainContent: '#set page(width: auto, height: auto, margin: 0pt)\n$ 1 $' });
+                nativeRuntimeReady = true;
+                throw new TypstCompileError(msg);
+            } catch (probeError) {
+                if (probeError instanceof TypstCompileError) throw probeError;
+                typstInitPromise = null;
+                nativeRuntimeReady = false;
+                throw error;
+            }
+        }
+
+        // Typst includes a global `svg { fill: none }` stylesheet and an
+        // invisible HTML selection layer. Keep this static SVG independent
+        // of other diagrams; scoped glyph rules live in typst.css.
+        const template = document.createElement('template');
+        template.innerHTML = svg;
+        const graphicElement = template.content.querySelector('svg');
+        if (!graphicElement) throw new TypstCompileError('Typst returned no SVG');
+        graphicElement.querySelectorAll('style, foreignObject').forEach(node => node.remove());
+        // Typst's default text size is 11pt; match the surrounding document
+        // font instead of treating its point dimensions as fixed CSS pixels.
+        const width = Number(graphicElement.getAttribute('data-width') || graphicElement.getAttribute('width'));
+        if (Number.isFinite(width) && width > 0) graphicElement.style.width = `${width / 11}em`;
+        const graphic = sanitizeDiagramHTML(graphicElement.outerHTML);
+        return `<div class="typst-math-block typst-native">${graphic}</div>`;
     });
     nativeQueue = operation.catch((): void => {});
     return operation;

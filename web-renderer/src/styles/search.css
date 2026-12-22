@@ -174,72 +174,141 @@ svg .svg-search-highlight.search-highlight-active {
     fill: #ea580c !important;
 }
 
+[data-theme="dark"] .search-toolbar {
+    background-color: #1c1f24;
+    border-color: #30363d;
+}
+
+[data-theme="dark"] .search-input {
+    background-color: #0d1117;
+    color: #e6edf3;
+    border-color: #30363d;
+}
+
+[data-theme="dark"] .search-input:focus {
+    border-color: #1f6feb;
+    box-shadow: 0 0 0 3px rgba(31, 111, 235, 0.15);
+}
+
+[data-theme="dark"] .search-input-error {
+    border-color: #da3633;
+}
+
+[data-theme="dark"] .search-input-error:focus {
+    border-color: #da3633;
+    box-shadow: 0 0 0 3px rgba(218, 54, 51, 0.15);
+}
+
+[data-theme="dark"] .search-match-counter {
+    color: #8b949e;
+}
+
+[data-theme="dark"] .search-button {
+    color: #8b949e;
+}
+
+[data-theme="dark"] .search-button:hover:not(:disabled) {
+    background-color: #21262d;
+}
+
+[data-theme="dark"] .search-button:active:not(:disabled) {
+    background-color: #30363d;
+}
+
+[data-theme="dark"] .search-options {
+    border-left-color: #30363d;
+}
+
+[data-theme="dark"] .search-checkbox-label:hover {
+    background-color: #21262d;
+}
+
+[data-theme="dark"] .search-checkbox-label span {
+    color: #8b949e;
+}
+
+[data-theme="dark"] .search-error {
+    background-color: #2d1117;
+    color: #ff7b72;
+    border-color: #da3633;
+}
+
+[data-theme="dark"] .search-highlight {
+    background-color: #6e4c00;
+    color: #e6edf3;
+}
+
+[data-theme="dark"] .search-highlight-active {
+    background-color: #bb6d00;
+    color: #ffffff;
+}
+
 @media (prefers-color-scheme: dark) {
-    .search-toolbar {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .search-toolbar {
         background-color: #1c1f24;
         border-color: #30363d;
     }
 
-    .search-input {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .search-input {
         background-color: #0d1117;
         color: #e6edf3;
         border-color: #30363d;
     }
 
-    .search-input:focus {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .search-input:focus {
         border-color: #1f6feb;
         box-shadow: 0 0 0 3px rgba(31, 111, 235, 0.15);
     }
 
-    .search-input-error {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .search-input-error {
         border-color: #da3633;
     }
 
-    .search-input-error:focus {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .search-input-error:focus {
         border-color: #da3633;
         box-shadow: 0 0 0 3px rgba(218, 54, 51, 0.15);
     }
 
-    .search-match-counter {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .search-match-counter {
         color: #8b949e;
     }
 
-    .search-button {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .search-button {
         color: #8b949e;
     }
 
-    .search-button:hover:not(:disabled) {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .search-button:hover:not(:disabled) {
         background-color: #21262d;
     }
 
-    .search-button:active:not(:disabled) {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .search-button:active:not(:disabled) {
         background-color: #30363d;
     }
 
-    .search-options {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .search-options {
         border-left-color: #30363d;
     }
 
-    .search-checkbox-label:hover {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .search-checkbox-label:hover {
         background-color: #21262d;
     }
 
-    .search-checkbox-label span {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .search-checkbox-label span {
         color: #8b949e;
     }
 
-    .search-error {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .search-error {
         background-color: #2d1117;
         color: #ff7b72;
         border-color: #da3633;
     }
 
-    .search-highlight {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .search-highlight {
         background-color: #6e4c00;
         color: #e6edf3;
     }
 
-    .search-highlight-active {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .search-highlight-active {
         background-color: #bb6d00;
         color: #ffffff;
     }

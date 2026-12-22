@@ -163,6 +163,65 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         sources.length = 0;
         const ranges: Array<[number, number] | null> = [];
         let table: { original: string; normalized: string; offsets: number[]; cursor: number } | null = null;
+        const visitedInlineFootnotes = new Set<number>();
+
+        const registerMathToken = (
+            child: (typeof state.tokens)[number],
+            parentToken: (typeof state.tokens)[number],
+            sourceRange: [number, number] | null,
+            activeTable: typeof table,
+            tableStart: number
+        ) => {
+            const meta = child.meta as MathMeta | undefined;
+            if (!meta || meta.source) return;
+            if (activeTable && tableStart >= 0 && meta.localOffset !== undefined) {
+                const first = activeTable.offsets[tableStart + meta.localOffset];
+                const last = activeTable.offsets[tableStart + meta.localOffset + meta.raw.length - 1];
+                if (first !== undefined && last !== undefined) meta.raw = activeTable.original.slice(first, last + 1);
+            }
+            if (meta.display && parentToken.map) {
+                // Markdown-it normalizes CRLF before parsing. Recover the
+                // exact original block for copy/fallback from its source map.
+                meta.raw = originalLines.slice(parentToken.map[0], parentToken.map[1]).join('').replace(/(?:\r\n|\r|\n)$/, '');
+            } else if (meta.raw.includes('\n') && parentToken.map) {
+                const first = parentToken.map[0] + (meta.localLine || 0);
+                const lines = meta.raw.split('\n');
+                meta.raw = lines.map((line, index) => line + (index === lines.length - 1 ? '' :
+                    originalLines[first + index]?.match(/(\r\n|\r|\n)$/)?.[0] || '\n')).join('');
+            }
+            const firstLine = (sourceRange?.[0] || 0) + (meta.localLine || 0) + 1 + Number(state.env.sourceLineOffset || 0);
+            const source: MathSource = {
+                id: `${namespace}-${sources.length}`, raw: meta.raw, payload: meta.payload,
+                display: meta.display, firstLine, lastLine: firstLine + meta.raw.split(/\r\n|\r|\n/).length - 1
+            };
+            meta.source = source;
+            sources.push(source);
+        };
+
+        const footnoteList = (state.env as { footnotes?: { list?: Array<{ label?: string; tokens?: typeof state.tokens }> } })?.footnotes?.list;
+        const collectInlineChildren = (
+            children: typeof state.tokens,
+            parentToken: (typeof state.tokens)[number],
+            sourceRange: [number, number] | null,
+            activeTable: typeof table,
+            tableStart: number
+        ) => {
+            for (const child of children) {
+                if (child.type.startsWith('flux_math_')) {
+                    registerMathToken(child, parentToken, sourceRange, activeTable, tableStart);
+                } else if (child.type === 'footnote_ref' && child.meta && child.meta.label === undefined) {
+                    // Inline footnotes (`^[foo $a$]`) are deferred to `footnote_tail` by markdown-it-footnote.
+                    // Collect their math tokens right at the reference site in source order while keeping
+                    // definition footnotes in their original source-order position (W6-01).
+                    const fnId = Number(child.meta.id);
+                    if (Number.isInteger(fnId) && !visitedInlineFootnotes.has(fnId) && footnoteList?.[fnId]?.tokens) {
+                        visitedInlineFootnotes.add(fnId);
+                        collectInlineChildren(footnoteList[fnId].tokens!, parentToken, sourceRange, null, -1);
+                    }
+                }
+            }
+        };
+
         for (const token of state.tokens) {
             if (token.type === 'tr_open') {
                 const original = originalLines[token.map?.[0] ?? -1] || '';
@@ -177,7 +236,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             if (token.type === 'tr_close') table = null;
             if (token.nesting === -1) { ranges.pop(); continue; }
             if (token.nesting === 1) ranges.push(token.map || ranges[ranges.length - 1] || null);
-            const sourceRange = token.map || ranges[ranges.length - 1];
+            const sourceRange = token.map || ranges[ranges.length - 1] || null;
             let tableStart = -1;
             if (token.type === 'inline' && !token.map && table) {
                 tableStart = table.normalized.indexOf(token.content, table.cursor);
@@ -192,38 +251,23 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                     : token.content;
                 token.meta = { payload: token.content, raw, display: true } satisfies MathMeta;
             }
-            for (const child of token.type === 'inline' ? token.children || [] : [token]) {
-                if (!child.type.startsWith('flux_math_')) continue;
-                const meta = child.meta as MathMeta;
-                if (table && tableStart >= 0 && meta.localOffset !== undefined) {
-                    const first = table.offsets[tableStart + meta.localOffset];
-                    const last = table.offsets[tableStart + meta.localOffset + meta.raw.length - 1];
-                    if (first !== undefined && last !== undefined) meta.raw = table.original.slice(first, last + 1);
-                }
-                if (meta.display && token.map) {
-                    // Markdown-it normalizes CRLF before parsing. Recover the
-                    // exact original block for copy/fallback from its source map.
-                    meta.raw = originalLines.slice(token.map[0], token.map[1]).join('').replace(/(?:\r\n|\r|\n)$/, '');
-                } else if (meta.raw.includes('\n') && token.map) {
-                    const first = token.map[0] + (meta.localLine || 0);
-                    const lines = meta.raw.split('\n');
-                    meta.raw = lines.map((line, index) => line + (index === lines.length - 1 ? '' :
-                        originalLines[first + index]?.match(/(\r\n|\r|\n)$/)?.[0] || '\n')).join('');
-                }
-                const firstLine = (sourceRange?.[0] || 0) + (meta.localLine || 0) + 1 + Number(state.env.sourceLineOffset || 0);
-                const source: MathSource = {
-                    id: `${namespace}-${sources.length}`, raw: meta.raw, payload: meta.payload,
-                    display: meta.display, firstLine, lastLine: firstLine + meta.raw.split(/\r\n|\r|\n/).length - 1
-                };
-                meta.source = source;
-                sources.push(source);
+            if (token.type === 'inline') {
+                collectInlineChildren(token.children || [], token, sourceRange, table, tableStart);
+            } else if (token.type.startsWith('flux_math_')) {
+                registerMathToken(token, token, sourceRange, table, tableStart);
             }
         }
     });
     const render: NonNullable<typeof md.renderer.rules.text> = (tokens, index) => {
-        const meta = tokens[index].meta as MathMeta;
-        const tag = meta.display ? 'div' : 'span';
-        return `<${tag} class="flux-math-source" data-math-id="${meta.source!.id}">${md.utils.escapeHtml(meta.raw)}</${tag}>`;
+        const token = tokens[index];
+        const meta = token.meta as MathMeta | undefined;
+        const display = meta?.display === true || token.type === 'flux_math_block';
+        const raw = meta?.raw ?? token.content ?? '';
+        const tag = display ? 'div' : 'span';
+        if (!meta?.source) {
+            return `<${tag} class="flux-math-source math-error" data-math-failure="output" data-flux-unregistered-math="true">${md.utils.escapeHtml(raw)}</${tag}>`;
+        }
+        return `<${tag} class="flux-math-source" data-math-id="${meta.source.id}">${md.utils.escapeHtml(raw)}</${tag}>`;
     };
     md.renderer.rules.flux_math_inline = render;
     md.renderer.rules.flux_math_block = render;

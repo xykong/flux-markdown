@@ -32,8 +32,12 @@ html[dir="rtl"] .search-options {
     border-right: 1px solid #d0d7de;
 }
 
+html[data-theme="dark"][dir="rtl"] .search-options {
+    border-right-color: #30363d;
+}
+
 @media (prefers-color-scheme: dark) {
-    html[dir="rtl"] .search-options {
+    html:not([data-theme="default"]):not([data-theme="light"])[dir="rtl"] .search-options {
         border-right-color: #30363d;
     }
 }
@@ -96,7 +100,7 @@ html[dir="rtl"] .search-options {
 }
 
 @media (prefers-color-scheme: dark) {
-    #markdown-preview[dir="rtl"] .blockquote-placeholder {
+    html:not([data-theme="default"]):not([data-theme="light"]) #markdown-preview[dir="rtl"] .blockquote-placeholder {
         border-right-color: #30363d;
     }
 }

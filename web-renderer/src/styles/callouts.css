@@ -135,15 +135,27 @@
     white-space: nowrap;
 }
 
+[data-theme="dark"] .yaml-frontmatter {
+    border-color: #30363d;
+}
+[data-theme="dark"] .yaml-frontmatter th,
+[data-theme="dark"] .yaml-frontmatter td {
+    border-color: #30363d;
+}
+[data-theme="dark"] .yaml-frontmatter th {
+    background-color: #161b22;
+    color: #8b949e;
+}
+
 @media (prefers-color-scheme: dark) {
-    .yaml-frontmatter {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .yaml-frontmatter {
         border-color: #30363d;
     }
-    .yaml-frontmatter th,
-    .yaml-frontmatter td {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .yaml-frontmatter th,
+    :root:not([data-theme="default"]):not([data-theme="light"]) .yaml-frontmatter td {
         border-color: #30363d;
     }
-    .yaml-frontmatter th {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .yaml-frontmatter th {
         background-color: #161b22;
         color: #8b949e;
     }

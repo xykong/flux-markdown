@@ -1,5 +1,6 @@
 import { showZoomFeedback, workflowButton, workflowLabels } from './reading-workflow-ui';
 import { markRendererOwned } from './renderer-owned';
+import { currentRendererLanguage } from './renderer-strings';
 
 const labels: Record<string, [string, string, string, string]> = {
     en: ['Zoom out diagram', 'Reset diagram zoom', 'Zoom in diagram', 'Export is unavailable for external SVG images'],
@@ -12,7 +13,7 @@ const labels: Record<string, [string, string, string, string]> = {
 
 /** Shared interaction, bounds and labels for rendered and referenced diagrams. */
 export function createDiagramZoomControls(className: string, changed: () => void) {
-    const strings = labels[(window.__fluxLang || navigator.language).split('-')[0]] || labels.en;
+    const strings = labels[currentRendererLanguage()] || labels.en;
     const element = document.createElement('span'); element.className = `diagram-tools ${className}`;
     markRendererOwned(element, 'ui-control');
     let factor = 1, ready = true, exportAvailable = true, disposed = false;

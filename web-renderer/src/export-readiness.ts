@@ -151,153 +151,274 @@ export async function waitForExportReady(
     if (!root || !root.isConnected) {
         throw new Error('Cannot export: preview root is missing');
     }
-    if (hasFailureMatch(root, '.render-error, .source-render-error', requireOwnedErrors)) {
-        throw new Error('Cannot export: document rendering failed');
-    }
-    if (hasFailureMatch(root, '.math-error, .katex-error', requireOwnedErrors)) {
-        throw new MathematicalExportError('Cannot export: mathematics or an equation reference failed to render');
-    }
-    const failedDiagramEngines: DiagramEngineKind[] = [];
-    for (const [selector, engine] of [
-        ['.mermaid-error', 'mermaid'],
-        ['.vega-error', 'vega'],
-        ['.graphviz-error', 'graphviz'],
-        ['.typst-error', 'typst'],
-    ] as const) {
-        if (hasFailureMatch(root, selector, requireOwnedErrors)) {
-            failedDiagramEngines.push(engine);
+    const assertNoDocumentErrors = (): void => {
+        checkCurrent();
+        if (signal?.aborted) {
+            throw new Error('Document changed during export');
         }
-    }
-    if (failedDiagramEngines.length > 0) {
-        const uniqueEngine = failedDiagramEngines.length === 1 ? failedDiagramEngines[0] : undefined;
-        throw new DiagramExportError('Cannot export: a diagram failed to render', uniqueEngine);
-    }
+        if (!root.isConnected) {
+            throw new Error('Cannot export: preview root is missing');
+        }
+        if (hasFailureMatch(root, '.render-error, .source-render-error', requireOwnedErrors)) {
+            throw new Error('Cannot export: document rendering failed');
+        }
+        if (hasFailureMatch(root, '.math-error, .katex-error', requireOwnedErrors)) {
+            throw new MathematicalExportError('Cannot export: mathematics or an equation reference failed to render');
+        }
+        const failedDiagramEngines: DiagramEngineKind[] = [];
+        for (const [selector, engine] of [
+            ['.mermaid-error', 'mermaid'],
+            ['.vega-error', 'vega'],
+            ['.graphviz-error', 'graphviz'],
+            ['.typst-error', 'typst'],
+        ] as const) {
+            if (hasFailureMatch(root, selector, requireOwnedErrors)) {
+                failedDiagramEngines.push(engine);
+            }
+        }
+        if (failedDiagramEngines.length > 0) {
+            const uniqueEngine = failedDiagramEngines.length === 1 ? failedDiagramEngines[0] : undefined;
+            throw new DiagramExportError('Cannot export: a diagram failed to render', uniqueEngine);
+        }
+    };
 
-    const cleanup: Array<() => void> = [];
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    assertNoDocumentErrors();
+
+    const loadingCleanup: Array<() => void> = [];
+    const deadline = Date.now() + timeoutMs;
 
     try {
-        // Put every temporary loading mutation inside the cleanup scope so any early throw
-        // (including an already-failed SVG image) restores original author attributes.
-        const imgs = Array.from(root.querySelectorAll('img'));
-        for (const img of imgs) {
-            const originalLoading = img.getAttribute('loading');
-            if (originalLoading && originalLoading.toLowerCase() === 'lazy') {
-                img.setAttribute('loading', 'eager');
-                cleanup.push(() => {
-                    if (img.isConnected) img.setAttribute('loading', originalLoading);
-                });
-            }
-        }
-
-        const svgImages = Array.from(root.querySelectorAll('svg image'));
-        const svgWaits: Array<Promise<void>> = [];
-        for (const svgImg of svgImages) {
-            if (svgImg.classList.contains('image-load-failed')) {
-                throw new ImageExportError('Cannot export: an SVG image failed to load');
-            }
-            const href = svgImg.getAttribute('href') ?? svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? '';
-            if (href && !href.startsWith('data:') && !href.startsWith('blob:') && !href.startsWith('local-md:') && !/^https?:/i.test(href)) {
-                throw new ImageExportError('Cannot export: an SVG image reference could not be resolved');
-            }
-            const tracker = svgImageTrackers.get(svgImg);
-            if (tracker) {
-                if (tracker.state === 'failed') {
-                    throw new ImageExportError('Cannot export: an SVG image failed to load');
-                }
-                if (tracker.state === 'pending') {
-                    if (href.startsWith('data:')) {
-                        if (typeof Image === 'function' && typeof Image.prototype.decode === 'function') {
-                            const probe = probeSVGImageHref(svgImg, href);
-                            probe.catch(() => {});
-                            svgWaits.push(Promise.race([tracker.promise, probe]));
-                        }
-                    } else {
-                        svgWaits.push(tracker.promise);
-                    }
-                }
-            } else if (href) {
-                // Untracked SVG image (e.g. inserted by a diagram engine after initial image pass): verify decoding.
-                svgWaits.push(probeSVGImageHref(svgImg, href));
-            }
-        }
-
-        const images = imgs.map(img => {
-            if (img.classList.contains('image-load-failed')) {
-                return Promise.reject(new ImageExportError('Cannot export: an image failed to load'));
-            }
-            if (img.complete) {
-                if (img.naturalWidth > 0 || img.naturalHeight > 0) return Promise.resolve();
-                return verifyCompletedZeroWidthImage(img).then(ok => {
-                    if (!ok) throw new ImageExportError('Cannot export: an image failed to load');
-                });
-            }
-            return new Promise<void>((resolve, reject) => {
-                const loaded = () => {
-                    if (img.classList.contains('image-load-failed')) {
-                        reject(new ImageExportError('Cannot export: an image failed to load'));
-                        return;
-                    }
-                    if (img.naturalWidth > 0 || img.naturalHeight > 0 || typeof img.decode !== 'function') {
-                        resolve();
-                        return;
-                    }
-                    verifyCompletedZeroWidthImage(img).then(ok => {
-                        if (ok) resolve();
-                        else reject(new ImageExportError('Cannot export: an image failed to load'));
+        // Put every temporary loading mutation inside the outer cleanup scope so any early throw
+        // restores original author attributes across all convergence passes.
+        const eagerForced = new WeakSet<HTMLImageElement>();
+        const forceEagerImages = (imgs: HTMLImageElement[]) => {
+            for (const img of imgs) {
+                if (eagerForced.has(img)) continue;
+                const originalLoading = img.getAttribute('loading');
+                if (originalLoading && originalLoading.toLowerCase() === 'lazy') {
+                    eagerForced.add(img);
+                    img.setAttribute('loading', 'eager');
+                    loadingCleanup.push(() => {
+                        if (img.isConnected) img.setAttribute('loading', originalLoading);
                     });
-                };
-                const failed = () => reject(new ImageExportError('Cannot export: an image failed to load'));
-                img.addEventListener('load', loaded, { once: true });
-                img.addEventListener('error', failed, { once: true });
-                cleanup.push(() => { img.removeEventListener('load', loaded); img.removeEventListener('error', failed); });
-            });
-        });
-
-        const fontsReady = async () => {
-            // Font requests can start only after the new mathematics participates in
-            // layout. Recheck after each ready promise rather than trusting an old one.
-            for (let pass = 0; pass < 6; pass++) {
-                checkCurrent();
-                root.getBoundingClientRect();
-                await document.fonts?.ready;
-                checkCurrent();
-                root.getBoundingClientRect();
-                if (!document.fonts || document.fonts.status === 'loaded') return;
+                }
             }
-            throw new ExportTimeoutError('Export fonts did not settle');
         };
 
-        const abortWait = signal
-            ? new Promise<never>((_, reject) => {
-                if (signal.aborted) {
-                    reject(new Error('Document changed during export'));
-                    return;
+        const imageCandidateKey = (img: HTMLImageElement): string =>
+            img.currentSrc || img.getAttribute('src') || '';
+
+        const MAX_RESOURCE_PASSES = 6;
+        for (let pass = 0; pass < MAX_RESOURCE_PASSES; pass++) {
+            assertNoDocumentErrors();
+            const remainingMs = deadline - Date.now();
+            if (remainingMs <= 0) {
+                throw new ExportTimeoutError('Export resources timed out');
+            }
+
+            const passCleanup: Array<() => void> = [];
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const initialSrcByImg = new Map<HTMLImageElement, string>();
+            const resolvedImgSrcInPass = new Map<HTMLImageElement, string>();
+            const initialHrefBySvgImg = new Map<Element, string>();
+            const resolvedSvgHrefInPass = new Map<Element, string>();
+
+            try {
+                const imgs = Array.from(root.querySelectorAll('img'));
+                forceEagerImages(imgs);
+                for (const img of imgs) {
+                    initialSrcByImg.set(img, imageCandidateKey(img));
                 }
-                const onAbort = () => reject(new Error('Document changed during export'));
-                signal.addEventListener('abort', onAbort, { once: true });
-                cleanup.push(() => signal.removeEventListener('abort', onAbort));
-            })
-            : null;
 
-        const racers: Array<Promise<unknown>> = [
-            Promise.all([...images, ...svgWaits, fontsReady()]),
-            new Promise<never>((_, reject) => {
-                timer = setTimeout(() => reject(new ExportTimeoutError('Export resources timed out')), timeoutMs);
-            }),
-        ];
-        if (abortWait) racers.push(abortWait);
+                const svgImages = Array.from(root.querySelectorAll('svg image'));
+                const svgWaits: Array<Promise<void>> = [];
+                for (const svgImg of svgImages) {
+                    if (svgImg.classList.contains('image-load-failed')) {
+                        throw new ImageExportError('Cannot export: an SVG image failed to load');
+                    }
+                    const href = svgImg.getAttribute('href') ?? svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? '';
+                    initialHrefBySvgImg.set(svgImg, href);
+                    if (href && !href.startsWith('data:') && !href.startsWith('blob:') && !href.startsWith('local-md:') && !/^https?:/i.test(href)) {
+                        throw new ImageExportError('Cannot export: an SVG image reference could not be resolved');
+                    }
+                    const tracker = svgImageTrackers.get(svgImg);
+                    if (tracker) {
+                        if (tracker.state === 'failed') {
+                            throw new ImageExportError('Cannot export: an SVG image failed to load');
+                        }
+                        if (tracker.state === 'pending') {
+                            if (href.startsWith('data:')) {
+                                if (typeof Image === 'function' && typeof Image.prototype.decode === 'function') {
+                                    const probe = probeSVGImageHref(svgImg, href);
+                                    probe.catch(() => {});
+                                    svgWaits.push(Promise.race([tracker.promise, probe]).then(() => {
+                                        resolvedSvgHrefInPass.set(svgImg, href);
+                                    }));
+                                } else {
+                                    resolvedSvgHrefInPass.set(svgImg, href);
+                                }
+                            } else {
+                                svgWaits.push(tracker.promise.then(() => {
+                                    resolvedSvgHrefInPass.set(svgImg, href);
+                                }));
+                            }
+                        } else {
+                            resolvedSvgHrefInPass.set(svgImg, href);
+                        }
+                    } else if (href) {
+                        svgWaits.push(probeSVGImageHref(svgImg, href).then(() => {
+                            resolvedSvgHrefInPass.set(svgImg, href);
+                        }));
+                    }
+                }
 
-        try {
-            await Promise.race(racers);
-        } catch (err) {
-            // Re-verify generation BEFORE letting stale image errors or timeouts escape (W5-04).
-            checkCurrent();
-            throw err;
+                const images = imgs.map(img => {
+                    if (img.classList.contains('image-load-failed')) {
+                        return Promise.reject(new ImageExportError('Cannot export: an image failed to load'));
+                    }
+                    if (img.complete) {
+                        if (img.naturalWidth > 0 || img.naturalHeight > 0) {
+                            resolvedImgSrcInPass.set(img, imageCandidateKey(img));
+                            return Promise.resolve();
+                        }
+                        return verifyCompletedZeroWidthImage(img).then(ok => {
+                            if (!ok) throw new ImageExportError('Cannot export: an image failed to load');
+                            resolvedImgSrcInPass.set(img, imageCandidateKey(img));
+                        });
+                    }
+                    return new Promise<void>((resolve, reject) => {
+                        const loaded = () => {
+                            if (img.classList.contains('image-load-failed')) {
+                                reject(new ImageExportError('Cannot export: an image failed to load'));
+                                return;
+                            }
+                            if (img.naturalWidth > 0 || img.naturalHeight > 0 || typeof img.decode !== 'function') {
+                                resolvedImgSrcInPass.set(img, imageCandidateKey(img));
+                                resolve();
+                                return;
+                            }
+                            verifyCompletedZeroWidthImage(img).then(ok => {
+                                if (ok) {
+                                    resolvedImgSrcInPass.set(img, imageCandidateKey(img));
+                                    resolve();
+                                } else {
+                                    reject(new ImageExportError('Cannot export: an image failed to load'));
+                                }
+                            });
+                        };
+                        const failed = () => reject(new ImageExportError('Cannot export: an image failed to load'));
+                        img.addEventListener('load', loaded, { once: true });
+                        img.addEventListener('error', failed, { once: true });
+                        passCleanup.push(() => { img.removeEventListener('load', loaded); img.removeEventListener('error', failed); });
+                    });
+                });
+
+                const fontsReady = async () => {
+                    for (let fontPass = 0; fontPass < 6; fontPass++) {
+                        checkCurrent();
+                        root.getBoundingClientRect();
+                        await document.fonts?.ready;
+                        checkCurrent();
+                        root.getBoundingClientRect();
+                        if (!document.fonts || document.fonts.status === 'loaded') return;
+                    }
+                    throw new ExportTimeoutError('Export fonts did not settle');
+                };
+
+                const abortWait = signal
+                    ? new Promise<never>((_, reject) => {
+                        if (signal.aborted) {
+                            reject(new Error('Document changed during export'));
+                            return;
+                        }
+                        const onAbort = () => reject(new Error('Document changed during export'));
+                        signal.addEventListener('abort', onAbort, { once: true });
+                        passCleanup.push(() => signal.removeEventListener('abort', onAbort));
+                    })
+                    : null;
+
+                const racers: Array<Promise<unknown>> = [
+                    Promise.all([...images, ...svgWaits, fontsReady()]),
+                    new Promise<never>((_, reject) => {
+                        timer = setTimeout(() => reject(new ExportTimeoutError('Export resources timed out')), remainingMs);
+                    }),
+                ];
+                if (abortWait) racers.push(abortWait);
+
+                try {
+                    await Promise.race(racers);
+                } catch (err) {
+                    checkCurrent();
+                    throw err;
+                }
+            } finally {
+                if (timer !== undefined) clearTimeout(timer);
+                passCleanup.forEach(dispose => dispose());
+            }
+
+            // Re-verify ALL connected images after slow resources settle so a responsive <picture>
+            // candidate switch or mid-wait image failure can never return ready (W6-07).
+            assertNoDocumentErrors();
+            const postImgs = Array.from(root.querySelectorAll('img'));
+            const postSvgImgs = Array.from(root.querySelectorAll('svg image'));
+            let needsAnotherPass = false;
+
+            for (const svgImg of postSvgImgs) {
+                if (svgImg.classList.contains('image-load-failed')) {
+                    throw new ImageExportError('Cannot export: an SVG image failed to load');
+                }
+                const currentHref = svgImg.getAttribute('href') ?? svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? '';
+                const tracker = svgImageTrackers.get(svgImg);
+                if (tracker?.state === 'failed') {
+                    throw new ImageExportError('Cannot export: an SVG image failed to load');
+                }
+                const initialHref = initialHrefBySvgImg.get(svgImg);
+                if (initialHref === undefined || initialHref !== currentHref) {
+                    needsAnotherPass = true;
+                } else if (tracker?.state === 'pending' && resolvedSvgHrefInPass.get(svgImg) !== currentHref) {
+                    needsAnotherPass = true;
+                }
+            }
+
+            for (const img of postImgs) {
+                if (img.classList.contains('image-load-failed')) {
+                    throw new ImageExportError('Cannot export: an image failed to load');
+                }
+                const currentKey = imageCandidateKey(img);
+                const initialKey = initialSrcByImg.get(img);
+                const resolvedKey = resolvedImgSrcInPass.get(img);
+                if (initialKey === undefined || initialKey !== currentKey) {
+                    if (img.complete && img.naturalWidth === 0 && img.naturalHeight === 0) {
+                        const ok = await verifyCompletedZeroWidthImage(img);
+                        checkCurrent();
+                        if (!ok || img.classList.contains('image-load-failed')) {
+                            throw new ImageExportError('Cannot export: an image failed to load');
+                        }
+                    }
+                    needsAnotherPass = true;
+                    continue;
+                }
+                if (!img.complete) {
+                    if (resolvedKey !== currentKey) {
+                        needsAnotherPass = true;
+                    }
+                    continue;
+                }
+                if (img.naturalWidth === 0 && img.naturalHeight === 0) {
+                    const ok = await verifyCompletedZeroWidthImage(img);
+                    checkCurrent();
+                    if (!ok || img.classList.contains('image-load-failed')) {
+                        throw new ImageExportError('Cannot export: an image failed to load');
+                    }
+                }
+            }
+
+            if (!needsAnotherPass) {
+                return;
+            }
         }
-        checkCurrent();
+        throw new ExportTimeoutError('Export resources did not stabilize');
     } finally {
-        if (timer !== undefined) clearTimeout(timer);
-        cleanup.forEach(dispose => dispose());
+        loadingCleanup.forEach(dispose => dispose());
     }
 }

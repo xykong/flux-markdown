@@ -13,11 +13,13 @@ export interface ActiveSourceSnapshot {
     theme: string;
     format: 'markdown' | 'tsv';
     isTruncated: boolean;
+    sourceLineStart?: number;
 }
 
 export interface ExportRevisionState {
     generation: number;
     themeRevision: number;
+    themePending?: boolean;
     status: RenderLifecycleStatus;
 }
 
@@ -229,7 +231,7 @@ function buildCleanPreviewClone(
             return { innerHTML: container.innerHTML, slots };
         }
         return {
-            innerHTML: buildCleanStaticSourceHTML(activeSourceSnapshot.text, activeSourceSnapshot.theme),
+            innerHTML: buildCleanStaticSourceHTML(activeSourceSnapshot.text, activeSourceSnapshot.theme, activeSourceSnapshot.sourceLineStart ?? 0),
             slots,
         };
     }
@@ -623,6 +625,9 @@ export async function exportDocumentHTMLPackage(): Promise<ExportHTMLPackage> {
     if (startRev && startRev.status !== 'completed') {
         return { html: '', slots: [], status: 'failed', error: 'render-not-completed' };
     }
+    if (startRev && startRev.themePending) {
+        return { html: '', slots: [], status: 'failed', error: 'theme-refresh-pending' };
+    }
 
     // Capture immutable markup, slots, metadata, and stylesheet rules BEFORE any await.
     const hasKaTeX = !!previewDiv.querySelector('.katex');
@@ -640,6 +645,7 @@ export async function exportDocumentHTMLPackage(): Promise<ExportHTMLPackage> {
         if (startRev && endRev && (
             endRev.generation !== startRev.generation ||
             endRev.themeRevision !== startRev.themeRevision ||
+            endRev.themePending === true ||
             endRev.status !== 'completed'
         )) {
             return { html: '', slots: [], status: 'failed', error: 'render-changed' };

@@ -1,5 +1,5 @@
 import { readingRect } from './reading-geometry';
-import { setReadingZoom } from './reading-zoom';
+import { cancelPendingReadingZoom, setReadingZoom } from './reading-zoom';
 import { feedbackGeneration } from './error-feedback';
 import { workflowButton, workflowLabels } from './reading-workflow-ui';
 import { isCommandOnly } from './keyboard-shortcuts';
@@ -13,10 +13,27 @@ let documentId='';
 let history: ReadingState[]=[];
 let cursor=-1;
 let restoring=false;
+let resyncing=false;
 let rendering=false;
 let renderAnchor: ReadingState | undefined;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 let nativeHistory=false;
+let readingEpoch = 0;
+let resyncFrameId: number | null = null;
+let restoreOuterFrameId: number | null = null;
+let restoreInnerFrameId: number | null = null;
+
+function clearScheduledScrollFrames(): void {
+    if (resyncFrameId !== null) { cancelAnimationFrame(resyncFrameId); resyncFrameId = null; }
+    if (restoreOuterFrameId !== null) { cancelAnimationFrame(restoreOuterFrameId); restoreOuterFrameId = null; }
+    if (restoreInnerFrameId !== null) { cancelAnimationFrame(restoreInnerFrameId); restoreInnerFrameId = null; }
+}
+
+export function cancelPendingReadingFrames(): void {
+    ++readingEpoch;
+    clearScheduledScrollFrames();
+    if (saveTimer !== undefined) { clearTimeout(saveTimer); saveTimer = undefined; }
+}
 function blocks(): HTMLElement[] {
     const root=shellElementById('markdown-preview');
     if(!root)return [];
@@ -61,9 +78,20 @@ export function captureReadingState(): ReadingState {
  * A real one-pixel scroll and back makes the screen take the page's position again.
  */
 export function resyncScrollPosition(): void {
+    if (resyncFrameId !== null) { cancelAnimationFrame(resyncFrameId); resyncFrameId = null; }
+    const expectedEpoch = readingEpoch;
+    const expectedDocId = documentId;
     const y=window.scrollY, x=window.scrollX;
+    resyncing = true;
     window.scrollTo({top:y>0?y-1:y+1,left:x,behavior:'instant' as ScrollBehavior});
-    requestAnimationFrame(()=>window.scrollTo({top:y,left:x,behavior:'instant' as ScrollBehavior}));
+    resyncing = false;
+    resyncFrameId = requestAnimationFrame(()=>{
+        resyncFrameId = null;
+        if (readingEpoch !== expectedEpoch || documentId !== expectedDocId) return;
+        resyncing = true;
+        window.scrollTo({top:y,left:x,behavior:'instant' as ScrollBehavior});
+        resyncing = false;
+    });
 }
 function isElementVisibleInLayout(el: HTMLElement, root: HTMLElement | null): boolean {
     if (!el.isConnected || el.hidden) return false;
@@ -143,11 +171,22 @@ export function restoreReadingState(state: ReadingState): boolean {
         }
     }
 
+    clearScheduledScrollFrames();
     if(target)window.scrollBy({top:readingRect(target).top-state.top,left:0,behavior:'instant' as ScrollBehavior});
     else window.scrollTo({top:state.scrollY || 0,left:0,behavior:'instant' as ScrollBehavior});
-    restoring=false;
-    requestAnimationFrame(()=>requestAnimationFrame(resyncScrollPosition));
+    const expectedEpoch = readingEpoch;
+    const expectedDocId = documentId;
+    restoreOuterFrameId = requestAnimationFrame(()=>{
+        restoreOuterFrameId = null;
+        if (readingEpoch !== expectedEpoch || documentId !== expectedDocId) return;
+        restoreInnerFrameId = requestAnimationFrame(()=>{
+            restoreInnerFrameId = null;
+            if (readingEpoch !== expectedEpoch || documentId !== expectedDocId) return;
+            resyncScrollPosition();
+        });
+    });
     window.dispatchEvent(new Event('scroll'));
+    restoring=false;
     saveReadingState();return true;
 }
 function post(action: string, extra: Record<string,unknown>={}): boolean {
@@ -159,19 +198,34 @@ export function saveReadingState(): void {
     const focusDialogOpen = !!document.querySelector('body > section#diagram-focus[role="dialog"]');
     if(!restoring && !rendering && !focusDialogOpen && shellElementById('markdown-preview')?.childElementCount)post('save',{state:captureReadingState()});
 }
-window.addEventListener('scroll',()=>{clearTimeout(saveTimer);saveTimer=setTimeout(saveReadingState,200);},{passive:true});
+window.addEventListener('scroll',()=>{
+    if (!restoring && !resyncing) {
+        clearScheduledScrollFrames();
+    }
+    clearTimeout(saveTimer);
+    saveTimer=setTimeout(saveReadingState,200);
+},{passive:true});
 window.addEventListener('pagehide',saveReadingState);
 window.addEventListener('readingZoomChanged',()=>{clearTimeout(saveTimer);saveTimer=setTimeout(saveReadingState,200);});
-export function beginReadingRender(nextId?: string): ReadingState | undefined {
+export function beginReadingRender(nextId?: string, options?: { preserveScroll?: boolean }): ReadingState | undefined {
     const sameDocument=!!nextId && nextId===documentId;
     // A superseded render has only a partial tree. Carry the last completed
     // reading anchor through it instead of replacing durable state with its top.
-    if(!sameDocument)renderAnchor=undefined;
-    else if(!rendering && blocks().length)renderAnchor=captureReadingState();
-    if(nextId && !sameDocument){history=[];cursor=-1;window.scrollTo({top:0,left:0,behavior:'instant' as ScrollBehavior});}
+    if(!sameDocument) {
+        cancelPendingReadingFrames();
+        cancelPendingReadingZoom();
+        renderAnchor=undefined;
+    }
+    else if(!rendering && !options?.preserveScroll && blocks().length)renderAnchor=captureReadingState();
+    if(nextId && !sameDocument){
+        history=[];cursor=-1;
+        if (!options?.preserveScroll) {
+            window.scrollTo({top:0,left:0,behavior:'instant' as ScrollBehavior});
+        }
+    }
     documentId=nextId || '';
     rendering=true;
-    return renderAnchor;
+    return options?.preserveScroll ? undefined : renderAnchor;
 }
 export function abortReadingRender(): void {
     rendering=false;

@@ -53,6 +53,20 @@ export function restoreDiffStyledElement(target: HTMLElement, original: HTMLElem
   if (!target.style.cssText.trim()) target.removeAttribute('style');
 }
 
+export function getDiffStyledElementCountForTesting(): number {
+  return diffStyledElements.size;
+}
+
+export function pruneDisconnectedDiffMarks(container?: HTMLElement): void {
+  for (const el of Array.from(diffStyledElements)) {
+    if (!el.isConnected || (container && !container.contains(el))) {
+      diffStyledOriginals.delete(el);
+      diffStyledElements.delete(el);
+      unmarkRendererOwned(el, 'diff-styled');
+    }
+  }
+}
+
 export function clearOwnedDiffMarks(container: HTMLElement): boolean {
   let removedMarks = false;
   // Remove ONLY renderer-owned diff markers (deleted markers, exiting rows, removed chars, gutter badges).
@@ -110,7 +124,7 @@ function freezeBackgroundOnAnimationEnd(el: HTMLElement, color: string, animatio
 }
 
 /** Builds clean static source HTML for exports/printing with zero diff history or deleted rows. */
-export function buildCleanStaticSourceHTML(text: string, theme: string): string {
+export function buildCleanStaticSourceHTML(text: string, theme: string, lineOffset = 0): string {
   const themeClass = theme === 'dark' ? 'source-view-dark' : 'source-view-light';
   // Match computeLineDiff(..., { sourceView: true }) line-ending normalization for CRLF/CR parity.
   const normalized = text.replace(/\r\n?/g, '\n');
@@ -118,7 +132,7 @@ export function buildCleanStaticSourceHTML(text: string, theme: string): string 
   let gutterHtml = '';
   let contentHtml = '';
   for (let i = 0; i < lines.length; i++) {
-    const lineNum = i + 1;
+    const lineNum = lineOffset + i + 1;
     const escaped = escapeHtml(lines[i]);
     gutterHtml += `<span class="source-diff-line-num">${lineNum}</span>`;
     contentHtml += `<div class="source-diff-line" data-source-line="${lineNum}" data-source-line-end="${lineNum}">${escaped || '\n'}</div>`;
@@ -133,13 +147,13 @@ export function buildCleanStaticSourceHTML(text: string, theme: string): string 
  * Builds a wrapping row-aligned Source View print layout so long lines wrap cleanly across
  * printed PDF pages without clipping AND each line number stays aligned to its variable-height row.
  */
-export function buildPrintableSourceHTML(text: string, theme: string, showGutter = true): string {
+export function buildPrintableSourceHTML(text: string, theme: string, showGutter = true, lineOffset = 0): string {
   const themeClass = theme === 'dark' ? 'source-view-dark' : 'source-view-light';
   const normalized = text.replace(/\r\n?/g, '\n');
   const lines = normalized.split('\n');
   let rowsHtml = '';
   for (let i = 0; i < lines.length; i++) {
-    const lineNum = i + 1;
+    const lineNum = lineOffset + i + 1;
     const escaped = escapeHtml(lines[i]);
     const gutterCell = showGutter ? `<span class="source-print-num">${lineNum}</span>` : '';
     rowsHtml += `<div class="source-print-row" data-source-line="${lineNum}" data-source-line-end="${lineNum}">` +
@@ -206,6 +220,7 @@ export class DiffAnimator {
   }
 
   attachSourceMarkListeners(container: HTMLElement): void {
+    pruneDisconnectedDiffMarks(container);
     const reducedMotion = typeof window.matchMedia === 'function'
       && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const exiting = Array.from(
@@ -253,6 +268,7 @@ export class DiffAnimator {
   }
 
   annotateRenderDOM(container: HTMLElement, diffs: LineDiff[]): void {
+    pruneDisconnectedDiffMarks(container);
     const changedNewLines = new Map<number, 'added' | 'modified'>();
 
     const oldToNewLine = new Map<number, number>();

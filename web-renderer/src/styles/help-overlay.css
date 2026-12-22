@@ -351,92 +351,182 @@ body > div#help-overlay[role="dialog"].help-overlay-visible .help-dialog {
 }
 
 
+[data-theme="dark"] .help-dialog {
+    background: #0d1117;
+    border-color: #30363d;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5), 0 4px 16px rgba(0, 0, 0, 0.3);
+}
+
+[data-theme="dark"] .help-header {
+    border-bottom-color: #30363d;
+}
+
+[data-theme="dark"] .help-title {
+    color: #c9d1d9;
+}
+
+[data-theme="dark"] .help-close {
+    border-color: #30363d;
+    color: #8b949e;
+}
+
+[data-theme="dark"] .help-close:hover {
+    background: #161b22;
+    color: #c9d1d9;
+}
+
+[data-theme="dark"] .help-ql-banner {
+    background: #272115;
+    border-bottom-color: #bb800933;
+    color: #e3b341;
+}
+
+[data-theme="dark"] .help-body::-webkit-scrollbar-thumb {
+    background-color: #30363d;
+}
+
+[data-theme="dark"] .help-group-title {
+    color: #8b949e;
+    border-bottom-color: #21262d;
+}
+
+[data-theme="dark"] .help-keys kbd {
+    color: #c9d1d9;
+    background: #161b22;
+    border-color: #30363d;
+}
+
+[data-theme="dark"] .help-label {
+    color: #8b949e;
+}
+
+[data-theme="dark"] .help-badge-app {
+    background: #272115;
+    color: #bb8009;
+    border-color: #bb800933;
+}
+
+[data-theme="dark"] .help-item-dimmed .help-label {
+    color: #484f58;
+}
+
+[data-theme="dark"] .help-footer {
+    border-top-color: #30363d;
+    color: #484f58;
+}
+
+[data-theme="dark"] .help-footer kbd {
+    color: #8b949e;
+    background: #161b22;
+    border-color: #30363d;
+}
+
+[data-theme="dark"] .help-checkbox-label {
+    color: #8b949e;
+}
+
+[data-theme="dark"] .help-checkbox-label input[type="checkbox"] {
+    accent-color: #3fb950;
+}
+
+[data-theme="dark"] .help-context-ql {
+    background: #1c2128;
+    color: #58a6ff;
+    border-color: #388bfd4d;
+}
+
+[data-theme="dark"] .help-context-app {
+    background: #1b2a23;
+    color: #3fb950;
+    border-color: #2ea04326;
+}
+
 @media (prefers-color-scheme: dark) {
-    .help-dialog {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-dialog {
         background: #0d1117;
         border-color: #30363d;
         box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5), 0 4px 16px rgba(0, 0, 0, 0.3);
     }
 
-    .help-header {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-header {
         border-bottom-color: #30363d;
     }
 
-    .help-title {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-title {
         color: #c9d1d9;
     }
 
-    .help-close {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-close {
         border-color: #30363d;
         color: #8b949e;
     }
 
-    .help-close:hover {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-close:hover {
         background: #161b22;
         color: #c9d1d9;
     }
 
-    .help-ql-banner {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-ql-banner {
         background: #272115;
         border-bottom-color: #bb800933;
         color: #e3b341;
     }
 
-    .help-body::-webkit-scrollbar-thumb {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-body::-webkit-scrollbar-thumb {
         background-color: #30363d;
     }
 
-    .help-group-title {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-group-title {
         color: #8b949e;
         border-bottom-color: #21262d;
     }
 
-    .help-keys kbd {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-keys kbd {
         color: #c9d1d9;
         background: #161b22;
         border-color: #30363d;
     }
 
-    .help-label {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-label {
         color: #8b949e;
     }
 
-    .help-badge-app {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-badge-app {
         background: #272115;
         color: #bb8009;
         border-color: #bb800933;
     }
 
-    .help-item-dimmed .help-label {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-item-dimmed .help-label {
         color: #484f58;
     }
 
-    .help-footer {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-footer {
         border-top-color: #30363d;
         color: #484f58;
     }
 
-    .help-footer kbd {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-footer kbd {
         color: #8b949e;
         background: #161b22;
         border-color: #30363d;
     }
 
-    .help-checkbox-label {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-checkbox-label {
         color: #8b949e;
     }
 
-    .help-checkbox-label input[type="checkbox"] {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-checkbox-label input[type="checkbox"] {
         accent-color: #3fb950;
     }
 
-    .help-context-ql {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-context-ql {
         background: #1c2128;
         color: #58a6ff;
         border-color: #388bfd4d;
     }
 
-    .help-context-app {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-context-app {
         background: #1b2a23;
         color: #3fb950;
         border-color: #2ea04326;

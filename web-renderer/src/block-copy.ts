@@ -1,6 +1,7 @@
 /** Plain-text copying. Document contents stay in memory, never in diagnostic messages. */
 import { originalMathSource } from './math-source-store';
 import { markRendererOwned } from './renderer-owned';
+import { currentRendererLanguage } from './renderer-strings';
 export interface CopyRequest { id: string; generation: string; text: string }
 export interface CopyController {
     copy(block: HTMLElement): Promise<void>;
@@ -49,13 +50,49 @@ export function blockPlainText(element: Element): string {
             return Array.from(node.children).map(read).filter(Boolean).join('\n');
         }
         if (node.tagName === 'TR') return Array.from(node.children).map(read).join('\t');
-        let result = '', previousBlock = false;
+        let result = '', previousBlock = false, previousWasBR = false, pendingInlineSeparator = false;
         for (const child of Array.from(node.childNodes)) {
-            const text = read(child);
-            if (!text || (child.nodeType === Node.TEXT_NODE && /^\s+$/.test(text) && text.includes('\n'))) continue;
             const isBlock = child instanceof Element && blocks.has(child.tagName);
-            if (result && (isBlock || previousBlock)) result += result.endsWith('\n\n') ? '' : result.endsWith('\n') ? '\n' : '\n\n';
-            result += text; previousBlock = isBlock;
+            const isBR = child instanceof Element && child.tagName === 'BR';
+            if (child.nodeType === Node.TEXT_NODE) {
+                let text = child.textContent || '';
+                if (previousWasBR && /^\r?\n/.test(text)) {
+                    // Markdown hard breaks render as `<br>\n`; strip the single formatting newline
+                    // immediately following `<br>` so `One  \nTwo` copies as `One\nTwo` (W6-20).
+                    text = text.replace(/^\r?\n/, '');
+                    previousWasBR = false;
+                }
+                if (!text) continue;
+                if (/^\s+$/.test(text) && text.includes('\n')) {
+                    // Preserve a space separator for soft line breaks between inline siblings
+                    // (`**Hello**\n**World**`, `[A](a)\n[B](b)`) while skipping inter-block formatting (W6-20).
+                    if (result && !previousBlock && !previousWasBR) pendingInlineSeparator = true;
+                    continue;
+                }
+                if (previousBlock && result) {
+                    pendingInlineSeparator = false;
+                    result += result.endsWith('\n\n') ? '' : result.endsWith('\n') ? '\n' : '\n\n';
+                } else if (pendingInlineSeparator) {
+                    if (result && !/\s$/.test(result) && !/^\s/.test(text)) result += ' ';
+                    pendingInlineSeparator = false;
+                }
+                result += text;
+                previousBlock = false;
+                previousWasBR = false;
+                continue;
+            }
+            const text = read(child);
+            if (!text) continue;
+            if (isBlock || previousBlock) {
+                pendingInlineSeparator = false;
+                if (result) result += result.endsWith('\n\n') ? '' : result.endsWith('\n') ? '\n' : '\n\n';
+            } else if (pendingInlineSeparator) {
+                if (!isBR && result && !/\s$/.test(result) && !/^\s/.test(text)) result += ' ';
+                pendingInlineSeparator = false;
+            }
+            result += text;
+            previousBlock = isBlock;
+            previousWasBR = isBR;
         }
         return result;
     }
@@ -84,7 +121,7 @@ export function nativeCopy(request: CopyRequest, channel: 'blockCopy' | 'selecti
 }
 
 export function installBlockCopy(root: HTMLElement, generation: string, send = nativeCopy): CopyController {
-    const strings = labels[(window.__fluxLang || navigator.language).split('-')[0]] || labels.en;
+    const strings = labels[currentRendererLanguage()] || labels.en;
     const entries = new Map<HTMLElement, { tools: HTMLElement; button: HTMLButtonElement; status: HTMLElement; wrapper?: HTMLElement; busy: boolean; timer?: ReturnType<typeof setTimeout> }>();
     const requestIDs = new Set<string>();
     const timers = new Set<ReturnType<typeof setTimeout>>();

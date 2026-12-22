@@ -26,31 +26,45 @@ function getStatusIcon(href: string): string {
     return '🔗';
 }
 
-export function installLinkStatusBar(): void {
-    const getStatusBar = (): HTMLElement | null => {
-        const direct = document.querySelector<HTMLElement>('body > #link-status-bar');
-        if (direct) return direct;
-        const preview = document.getElementById('markdown-preview');
-        const candidates = Array.from(document.querySelectorAll<HTMLElement>('#link-status-bar'));
-        return candidates.find(el => !preview || !preview.contains(el)) ?? null;
-    };
+function resolveLinkStatusBar(): HTMLElement | null {
+    const direct = document.querySelector<HTMLElement>('body > #link-status-bar');
+    if (direct) return direct;
+    const preview = document.getElementById('markdown-preview');
+    const candidates = Array.from(document.querySelectorAll<HTMLElement>('#link-status-bar'));
+    return candidates.find(el => !preview || !preview.contains(el)) ?? null;
+}
 
+/** Clears and hides the hover status bar when document content is replaced or reset (W6-25). */
+export function hideLinkStatusBar(): void {
+    const bar = resolveLinkStatusBar();
+    if (!bar) return;
+    bar.classList.remove('visible');
+    bar.textContent = '';
+}
+
+export function installLinkStatusBar(): void {
     document.addEventListener('mouseover', (e: MouseEvent) => {
         const target = e.target as HTMLElement | null;
         const anchor = target?.closest('a') as HTMLAnchorElement | null;
-        const bar = getStatusBar();
-        if (!bar || !anchor) return;
+        const bar = resolveLinkStatusBar();
+        if (!bar) return;
+        if (!anchor) {
+            bar.classList.remove('visible');
+            return;
+        }
 
         const linkTarget = getLinkStatusText(anchor);
         if (linkTarget) {
             const icon = getStatusIcon(linkTarget);
             bar.innerHTML = `<span class="status-icon">${icon}</span>${escapeHtml(linkTarget)}`;
             bar.classList.add('visible');
+        } else {
+            bar.classList.remove('visible');
         }
     });
 
     document.addEventListener('mouseout', (e: MouseEvent) => {
-        const bar = getStatusBar();
+        const bar = resolveLinkStatusBar();
         if (!bar) return;
 
         const target = e.target as HTMLElement | null;
