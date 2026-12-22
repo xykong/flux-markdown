@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Resolves the layout direction for the in-app language picker.
@@ -11,6 +12,14 @@ enum InterfaceLayoutDirection {
         switch preference {
         case "ar": return .rightToLeft
         case "system": return nil
+        default: return .leftToRight
+        }
+    }
+
+    static func appKit(for preference: String) -> NSUserInterfaceLayoutDirection {
+        switch preference {
+        case "ar": return .rightToLeft
+        case "system": return NSApp?.userInterfaceLayoutDirection ?? .leftToRight
         default: return .leftToRight
         }
     }

@@ -74,14 +74,31 @@ enum QuickLookProbeEvidence {
         return ISO8601DateFormatter().date(from: raw)
     }
 
-    static func rendered(in json: String, token: String, version: String, build: String, executableURL: URL, notBefore: Date? = nil, nonce: String? = nil) -> Bool {
+    /// Three-way parse outcome distinguishing valid empty log arrays from undecodable/corrupted output (H10-28).
+    enum LogParseResult: Equatable {
+        case matched
+        case notMatched
+        case invalidJSON
+    }
+
+    static func inspectRendered(
+        in json: String,
+        token: String,
+        version: String,
+        build: String,
+        executableURL: URL,
+        notBefore: Date? = nil,
+        nonce: String? = nil
+    ) -> LogParseResult {
         guard executableURL.isFileURL, executableURL.path.hasPrefix("/"),
               !version.isEmpty, version != "unknown", !build.isEmpty, build != "unknown",
               let data = json.data(using: .utf8),
-              let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return false }
+              let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return .invalidJSON
+        }
         let expected = marker(token: token, version: version, build: build, stage: "rendered", nonce: nonce)
         let expectedPath = executableURL.resolvingSymlinksInPath().standardizedFileURL.path
-        return entries.contains { entry in
+        let found = entries.contains { entry in
             guard let path = entry["processImagePath"] as? String, path.hasPrefix("/") else { return false }
             guard entry["eventMessage"] as? String == expected,
                   entry["subsystem"] as? String == "com.markdownquicklook.app",
@@ -96,5 +113,10 @@ enum QuickLookProbeEvidence {
             }
             return true
         }
+        return found ? .matched : .notMatched
+    }
+
+    static func rendered(in json: String, token: String, version: String, build: String, executableURL: URL, notBefore: Date? = nil, nonce: String? = nil) -> Bool {
+        inspectRendered(in: json, token: token, version: version, build: build, executableURL: executableURL, notBefore: notBefore, nonce: nonce) == .matched
     }
 }

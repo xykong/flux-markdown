@@ -30,13 +30,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         FeedbackFollowUpController.shared.refresh()
     }
 
+    /// Installs ErrorFeedback presenters and live general-draft lookup BEFORE the URL event handler
+    /// so cold-start `report-error` / `follow-up` URLs never hit nil callbacks (H10-02, H10-18).
+    func installFeedbackPresenters() {
+        ErrorFeedback.materialPresenter = { FeedbackMaterialWindow.show($0) }
+        ErrorFeedback.reportPrepared = { incident in
+            Task { @MainActor in FeedbackFollowUpController.shared.register(incident) }
+        }
+        ErrorFeedback.showFollowUp = {
+            Task { @MainActor in FeedbackFollowUpController.shared.show() }
+        }
+        ErrorFeedback.followRepliesEnabled = { UserDefaults.standard.bool(forKey: "feedback.followReplies") }
+        ErrorFeedback.setFollowReplies = { enabled in
+            Task { @MainActor in FeedbackFollowUpController.shared.enable(enabled) }
+        }
+        ErrorFeedback.liveGeneralDraftSnapshotProvider = { incidentID in
+            if Thread.isMainThread {
+                return MainActor.assumeIsolated { GeneralFeedbackDraftStore.shared.liveMaterialDraft(for: incidentID) }
+            }
+            return DispatchQueue.main.sync {
+                MainActor.assumeIsolated { GeneralFeedbackDraftStore.shared.liveMaterialDraft(for: incidentID) }
+            }
+        }
+    }
+
     func applicationWillFinishLaunching(_ notification: Notification) {
-        // Install notification delegate synchronously before launch events arrive so clicking a
-        // reply notification during startup is queued instead of silently consumed (H9-29).
+        // Install notification delegate and ErrorFeedback presenters synchronously before launch URL
+        // events arrive so cold-start report-error requests and reply clicks are never dropped (H9-29, H10-18).
         if !Self.isRegisterOnlyLaunch {
             MainActor.assumeIsolated {
                 FeedbackFollowUpController.shared.installNotificationDelegateIfNeeded()
             }
+            installFeedbackPresenters()
         }
         // Register before launch events are delivered, including a URL that
         // starts the application rather than targeting an existing process.
@@ -71,17 +96,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 completion(enriched)
             }
         }
-        ErrorFeedback.materialPresenter = { FeedbackMaterialWindow.show($0) }
-        ErrorFeedback.reportPrepared = { incident in
-            Task { @MainActor in FeedbackFollowUpController.shared.register(incident) }
-        }
-        ErrorFeedback.showFollowUp = {
-            Task { @MainActor in FeedbackFollowUpController.shared.show() }
-        }
-        ErrorFeedback.followRepliesEnabled = { UserDefaults.standard.bool(forKey: "feedback.followReplies") }
-        ErrorFeedback.setFollowReplies = { enabled in
-            Task { @MainActor in FeedbackFollowUpController.shared.enable(enabled) }
-        }
+        installFeedbackPresenters()
         Task { @MainActor in FeedbackFollowUpController.shared.start() }
         ErrorFeedback.restorePendingUploads()
         _ = StarReminderStore.shared
@@ -135,7 +150,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard let request = DocumentOpenRequest(url: url) else { return }
         os_log("Document URL request received; position=%{public}@ placement=%{public}d", type: .info,
                request.position == nil ? "none" : "explicit", request.windowPlacement == nil ? 0 : 1)
-        DocumentOpenSupport.resolveForOpeningAsync(request.fileURL) { result in
+        DocumentOpenSupport.resolveForOpeningWithCanonicalPathAsync(request.fileURL) { result in
             switch result {
             case .failure(let error):
                 DocumentOpenSupport.captureOpenFailureAsync(error, for: request.fileURL) { incident in
@@ -144,8 +159,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
                 }
-            case .success(let resolvedURL):
-                let canonicalPath = resolvedURL.path
+            case .success(let resolved):
+                let resolvedURL = resolved.url
+                // Use the worker-resolved physical canonical path consistently across position,
+                // search, window placement, and notification delivery (H10-05).
+                let canonicalPath = resolved.canonicalPath
                 let id = request.position.map { DocumentPositionStore.shared.set($0, for: resolvedURL, canonicalPath: canonicalPath) }
                 let searchID = request.wantsSearch ? DocumentPositionStore.searchRequests.set(.search, for: resolvedURL, canonicalPath: canonicalPath) : nil
                 let placementID = request.windowPlacement.map { DocumentWindowPlacementStore.shared.set($0, for: resolvedURL, canonicalPath: canonicalPath) }
@@ -183,56 +201,161 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    /// Injectable termination hooks for deterministic testing of bounded async shutdown flushes (H9-16, H9-30).
+    /// Injectable termination hooks for deterministic testing of bounded async shutdown flushes (H9-16, H9-30, H10-03, H10-19, H10-21, H10-23).
     static var terminationFlushTimeoutForTesting: TimeInterval?
     static var terminationFailureDeciderForTesting: ((Bool, Bool) -> Bool)?
+    static var terminationFailureDeciderDetailedForTesting: ((Bool, Bool, Bool) -> Bool)?
+    static var terminationPrefFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
+    static var terminationFollowUpFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
+    static var terminationTelemetryFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
+    static var terminationNeedsFlushOverrideForTesting: (prefs: Bool, followUp: Bool, telemetry: Bool)?
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if Self.isRegisterOnlyLaunch { return .terminateNow }
-        let needsPrefFlush = AppearancePreference.shared.hasPendingSharedPreferenceWrites
-        let needsFollowUpFlush = MainActor.assumeIsolated {
+        let needsPrefFlush = Self.terminationNeedsFlushOverrideForTesting?.prefs ?? AppearancePreference.shared.hasPendingSharedPreferenceWrites
+        let needsFollowUpFlush = Self.terminationNeedsFlushOverrideForTesting?.followUp ?? MainActor.assumeIsolated {
             FeedbackFollowUpController.shared.hasPendingTerminationPersistence
         }
-        guard needsPrefFlush || needsFollowUpFlush else { return .terminateNow }
+        let needsTelemetryFlush = Self.terminationNeedsFlushOverrideForTesting?.telemetry ?? UsageTelemetry.shared.hasPendingPreferenceWrites
+        let hasPendingRelaunch = MainActor.assumeIsolated {
+            AppRelaunchCoordinator.shared.hasPendingConfirmedRelaunch
+        }
+        guard needsPrefFlush || needsFollowUpFlush || needsTelemetryFlush || hasPendingRelaunch else {
+            return .terminateNow
+        }
 
         let timeout = Self.terminationFlushTimeoutForTesting ?? 2.5
-        let group = DispatchGroup()
+        let settleLock = NSLock()
+        var settled = false
         var prefSaved = !needsPrefFlush
         var followUpSaved = !needsFollowUpFlush
+        var telemetrySaved = !needsTelemetryFlush
+        var remainingTasks = (needsPrefFlush ? 1 : 0) + (needsFollowUpFlush ? 1 : 0) + (needsTelemetryFlush ? 1 : 0)
+        var outerTimer: DispatchSourceTimer?
 
-        if needsPrefFlush {
-            group.enter()
-            AppearancePreference.shared.flushSharedPreferencesAsync(timeout: timeout) { ok in
-                prefSaved = ok
-                group.leave()
-            }
-        }
-        if needsFollowUpFlush {
-            group.enter()
-            MainActor.assumeIsolated {
-                FeedbackFollowUpController.shared.flushPendingPersistenceForTermination(timeout: timeout) { ok in
-                    followUpSaved = ok
-                    group.leave()
+        func finalizeDecision() {
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            settled = true
+            let pSaved = prefSaved
+            let fSaved = followUpSaved
+            let tSaved = telemetrySaved
+            let timer = outerTimer
+            outerTimer = nil
+            settleLock.unlock()
+            timer?.cancel()
+
+            DispatchQueue.main.async {
+                func finishReply(_ shouldQuit: Bool) {
+                    if shouldQuit {
+                        MainActor.assumeIsolated {
+                            if AppRelaunchCoordinator.shared.hasPendingConfirmedRelaunch {
+                                AppRelaunchCoordinator.shared.launchPendingReplacementAfterConfirmedTermination { launched in
+                                    sender.reply(toApplicationShouldTerminate: launched)
+                                }
+                            } else {
+                                sender.reply(toApplicationShouldTerminate: true)
+                            }
+                        }
+                    } else {
+                        MainActor.assumeIsolated {
+                            AppRelaunchCoordinator.shared.cancelPendingRelaunch()
+                        }
+                        sender.reply(toApplicationShouldTerminate: false)
+                    }
+                }
+
+                if pSaved && fSaved && tSaved {
+                    finishReply(true)
+                    return
+                }
+                if let detailedDecider = Self.terminationFailureDeciderDetailedForTesting {
+                    finishReply(detailedDecider(pSaved, fSaved, tSaved))
+                    return
+                }
+                if let decider = Self.terminationFailureDeciderForTesting {
+                    finishReply(decider(pSaved, fSaved && tSaved))
+                    return
+                }
+
+                // Name the specific failing subsystem(s) and offer contextual Report This Problem
+                // after cancelling termination so pending edits survive (H10-23).
+                var failedNames: [String] = []
+                if !pSaved { failedNames.append(NSLocalizedString("preferences", comment: "Failed quit subsystem: preferences")) }
+                if !fSaved { failedNames.append(NSLocalizedString("feedback tracking", comment: "Failed quit subsystem: feedback tracking")) }
+                if !tSaved { failedNames.append(NSLocalizedString("usage statistics preference", comment: "Failed quit subsystem: usage statistics")) }
+                let failingSummary = failedNames.joined(separator: ", ")
+
+                let alert = NSAlert()
+                alert.messageText = NSLocalizedString("Some changes could not be saved before quitting", comment: "Termination flush warning title")
+                alert.informativeText = String(
+                    format: NSLocalizedString("Still waiting to save: %@. Cancel quitting to keep trying, report this problem, or quit now without waiting.", comment: "Termination flush warning body with subsystem details"),
+                    failingSummary
+                )
+                alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel"))
+                alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
+                alert.addButton(withTitle: NSLocalizedString("Quit Anyway", comment: "Quit anyway button"))
+                let response = alert.runModal()
+                if response == .alertSecondButtonReturn {
+                    // Cancel termination first so unsaved preference/opt-out/follow-up edits stay alive (H10-23).
+                    finishReply(false)
+                    let incident = ErrorFeedback.capture(.general, reason: .operationFailed, stage: "quit-save")
+                    ErrorFeedback.report(IncidentDraft(incident))
+                } else {
+                    finishReply(response == .alertThirdButtonReturn)
                 }
             }
         }
 
-        group.notify(queue: .main) {
-            if prefSaved && followUpSaved {
-                sender.reply(toApplicationShouldTerminate: true)
-                return
+        if remainingTasks == 0 {
+            finalizeDecision()
+            return .terminateLater
+        }
+
+        // Single outer deadline covering preferences, history, follow-up, AND telemetry opt-out writes (H10-03, H10-19).
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        timer.schedule(deadline: .now() + max(0.05, timeout))
+        timer.setEventHandler { finalizeDecision() }
+        settleLock.lock()
+        outerTimer = timer
+        settleLock.unlock()
+        timer.resume()
+
+        func completeSubtask(_ update: () -> Void) {
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            update()
+            remainingTasks -= 1
+            let done = (remainingTasks <= 0)
+            settleLock.unlock()
+            if done { finalizeDecision() }
+        }
+
+        if needsPrefFlush {
+            let flush = Self.terminationPrefFlusherForTesting ?? { t, cb in
+                AppearancePreference.shared.flushSharedPreferencesAsync(timeout: t, completion: cb)
             }
-            if let decider = Self.terminationFailureDeciderForTesting {
-                sender.reply(toApplicationShouldTerminate: decider(prefSaved, followUpSaved))
-                return
+            flush(timeout) { ok in
+                completeSubtask { prefSaved = ok }
             }
-            let alert = NSAlert()
-            alert.messageText = NSLocalizedString("Some changes could not be saved before quitting", comment: "Termination flush warning title")
-            alert.informativeText = NSLocalizedString("Your latest preference or feedback tracking changes are still waiting to be written to disk. Cancel quitting to keep trying, or quit now without waiting.", comment: "Termination flush warning body")
-            alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel"))
-            alert.addButton(withTitle: NSLocalizedString("Quit Anyway", comment: "Quit anyway button"))
-            let shouldQuit = (alert.runModal() == .alertSecondButtonReturn)
-            sender.reply(toApplicationShouldTerminate: shouldQuit)
+        }
+        if needsFollowUpFlush {
+            let flush = Self.terminationFollowUpFlusherForTesting ?? { t, cb in
+                MainActor.assumeIsolated {
+                    FeedbackFollowUpController.shared.flushPendingPersistenceForTermination(timeout: t, completion: cb)
+                }
+            }
+            flush(timeout) { ok in
+                completeSubtask { followUpSaved = ok }
+            }
+        }
+        if needsTelemetryFlush {
+            let flush = Self.terminationTelemetryFlusherForTesting ?? { t, cb in
+                UsageTelemetry.shared.flushPendingPreferenceWritesAsync(timeout: t, completion: cb)
+            }
+            flush(timeout) { ok in
+                completeSubtask { telemetrySaved = ok }
+            }
         }
         return .terminateLater
     }
@@ -331,6 +454,7 @@ struct MarkdownApp: App {
     @ObservedObject private var feedbackFollowUp = FeedbackFollowUpController.shared
     @ObservedObject private var quickLookSelfTest = QuickLookSelfTest.shared
     @ObservedObject private var errorHistory = ErrorHistoryMenuState.shared
+    @ObservedObject private var documentPathSelection = DocumentPathSelection.shared
 
     var body: some Scene {
         WindowGroup {
@@ -351,12 +475,14 @@ struct MarkdownApp: App {
                     Text(NSLocalizedString("Reload File", comment: "Reload file menu item"))
                 }
                 .keyboardShortcut("r", modifiers: [.command])
+                .disabled(documentPathSelection.url?.isFileURL != true)
                 Button(action: {
                     NotificationCenter.default.post(name: .openInExternalEditor, object: nil)
                 }) {
                     Text(NSLocalizedString("Open in External Editor", comment: "Open in external editor menu item"))
                 }
                 .keyboardShortcut("e", modifiers: [.command, .option])
+                .disabled(documentPathSelection.url?.isFileURL != true)
                 Divider()
                 Button(action: {
                     NotificationCenter.default.post(name: .exportHTML, object: nil)
@@ -409,7 +535,7 @@ struct MarkdownApp: App {
                 }
                 Button(ErrorFeedback.text("Review Last Error…")) { ErrorFeedback.showLatest() }
                     .disabled(!errorHistory.hasReviewableIncident)
-                Button(ErrorFeedback.text("Clear Error History")) { ErrorFeedback.clearHistory() }
+                Button(ErrorFeedback.text("Clear Error History")) { Self.clearErrorHistoryWithRecovery() }
                 Button(NSLocalizedString("Suggest a Feature…", comment: "Feature feedback menu")) {
                     if !NSWorkspace.shared.open(FeedbackIssueLink.feature) {
                         FeedbackWindowController.shared.showFeatureFallback()
@@ -478,6 +604,42 @@ struct MarkdownApp: App {
             })
         }
     }
+
+    /// Clears error history and surfaces a safe Retry / Report alert without recording a new
+    /// incident into the history store being cleared when disk persistence fails (H10-22).
+    static func clearErrorHistoryWithRecovery(
+        clearAction: @escaping () -> Bool = { ErrorFeedback.clearHistory() },
+        presentAlert: ((NSAlert) -> NSApplication.ModalResponse)? = nil,
+        reportIncident: ((IncidentDraft) -> Void)? = nil
+    ) {
+        guard !clearAction() else { return }
+        let incident = ErrorIncident(
+            kind: .general,
+            source: .app,
+            phase: .failed,
+            environment: DiagnosticEnvironment.current(languagePreference: AppearancePreference.shared.uiLanguage),
+            settings: DiagnosticSettings.sanitize(AppearancePreference.shared.diagnosticSettings),
+            stage: "history-clear"
+        )
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = NSLocalizedString("Could Not Clear Error History", comment: "Clear error history failure title")
+        alert.informativeText = NSLocalizedString("Previous error records could not be removed from disk and were kept in place. Check disk permissions and try again.", comment: "Clear error history failure body")
+        alert.addButton(withTitle: NSLocalizedString("Try Again", comment: "Retry button"))
+        alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
+        alert.addButton(withTitle: NSLocalizedString("Close", comment: "Close button"))
+        let response = presentAlert?(alert) ?? alert.runModal()
+        if response == .alertFirstButtonReturn {
+            clearErrorHistoryWithRecovery(clearAction: clearAction, presentAlert: presentAlert, reportIncident: reportIncident)
+        } else if response == .alertSecondButtonReturn {
+            let draft = IncidentDraft(incident)
+            if let reportIncident {
+                reportIncident(draft)
+            } else {
+                ErrorFeedback.report(draft)
+            }
+        }
+    }
 }
 
 private struct DocumentPreviewScene: View {
@@ -503,9 +665,10 @@ private struct DocumentPreviewScene: View {
     }
 
     private var nativeToolbarWidth: Int {
-        // 8 buttons (with Reveal in Finder) = 8*30 + 7*8 = 296pt; 7 buttons (unsaved) = 7*30 + 6*8 = 258pt.
-        let hasFinderButton = file.fileURL?.isFileURL == true
-        let count = hasFinderButton ? 8 : 7
+        // 8 buttons (with Reveal in Finder + Reload File) = 8*30 + 7*8 = 296pt;
+        // 6 buttons (untitled document without file URL, H10-09) = 6*30 + 5*8 = 220pt.
+        let hasFile = file.fileURL?.isFileURL == true
+        let count = hasFile ? 8 : 6
         return count * 30 + (count - 1) * 8
     }
 
@@ -554,15 +717,15 @@ private struct DocumentPreviewScene: View {
                     ) {
                         DocumentFinderReveal.revealWithFeedback(fileURL)
                     }
-                }
 
-                CircularToolbarIconButton(
-                    systemName: "arrow.clockwise",
-                    foregroundColor: Color(NSColor.labelColor),
-                    helpText: NSLocalizedString("Reload File (⌘R)", comment: "Reload file tooltip"),
-                    appearance: preference.currentMode.nsAppearance
-                ) {
-                    NotificationCenter.default.post(name: .reloadFile, object: nil)
+                    CircularToolbarIconButton(
+                        systemName: "arrow.clockwise",
+                        foregroundColor: Color(NSColor.labelColor),
+                        helpText: NSLocalizedString("Reload File (⌘R)", comment: "Reload file tooltip"),
+                        appearance: preference.currentMode.nsAppearance
+                    ) {
+                        NotificationCenter.default.post(name: .reloadFile, object: nil)
+                    }
                 }
 
                 CircularToolbarIconButton(

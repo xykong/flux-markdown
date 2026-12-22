@@ -744,23 +744,30 @@ private struct PreferenceSaveFailureBanner: View {
 }
 
 struct UsageTelemetrySetting: View {
+    /// Distinguishes initial async loading from a confirmed `.unavailable` read error (H10-55).
+    enum LoadState: Equatable {
+        case loading
+        case resolved(UsageTelemetry.AvailabilityState)
+    }
+
     let telemetry: UsageTelemetry
-    @State private var availability: UsageTelemetry.AvailabilityState = .unavailable
+    @State private var loadState: LoadState = .loading
     @State private var isUpdating = false
     @State private var showDetails = false
 
-    init(telemetry: UsageTelemetry = .shared) {
+    init(telemetry: UsageTelemetry = .shared, initialLoadState: LoadState = .loading) {
         self.telemetry = telemetry
+        self._loadState = State(initialValue: initialLoadState)
     }
 
     private var isEnabled: Bool {
-        if case .enabled = availability { return true }
+        if case .resolved(.enabled) = loadState { return true }
         return false
     }
 
     private func refreshAvailability() {
         telemetry.readAvailabilityStateAsync { state in
-            availability = state
+            loadState = .resolved(state)
         }
     }
 
@@ -781,8 +788,13 @@ struct UsageTelemetrySetting: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if availability == .unavailable {
-                // Distinguish unreadable/contended telemetry state from an explicit Off opt-out (H7-19).
+            switch loadState {
+            case .loading:
+                Toggle(NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting"),
+                    isOn: .constant(false))
+                .disabled(true)
+            case .resolved(.unavailable):
+                // Distinguish confirmed unreadable/contended telemetry state from initial load and explicit Off opt-out (H7-19, H10-55).
                 Text(NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting"))
                     .font(.system(size: 13, weight: .medium))
                 Text(NSLocalizedString("Usage statistics status could not be read. Try again or turn statistics off explicitly.", comment: "Telemetry unavailable state"))
@@ -798,8 +810,13 @@ struct UsageTelemetrySetting: View {
                         applyEnabled(false)
                     }
                     .disabled(isUpdating)
+                    Button(ErrorFeedback.text("Report This Problem")) {
+                        let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
+                        ErrorFeedback.report(IncidentDraft(incident))
+                    }
+                    .disabled(isUpdating)
                 }
-            } else {
+            case .resolved(.enabled), .resolved(.disabled):
                 Toggle(NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting"),
                     isOn: Binding(get: { isEnabled }, set: { newValue in
                         applyEnabled(newValue)
@@ -832,16 +849,20 @@ struct UsageTelemetrySetting: View {
 }
 
 /// Single shared relaunch coordinator preventing duplicate `/usr/bin/open -n -a` spawns across
-/// repeated "Restart Now" clicks while preferences flush asynchronously (H9-17).
+/// repeated "Restart Now" clicks and ensuring no replacement process starts before a cancellable
+/// quit decision is confirmed (H9-17, H10-21).
 @MainActor
 final class AppRelaunchCoordinator: ObservableObject {
-    static let shared = AppRelaunchCoordinator()
+    static let shared = AppRelaunchCoordinator(deferLaunchUntilTerminationConfirmed: true)
     @Published private(set) var isRelaunching = false
+    private(set) var pendingConfirmedBundleURL: URL?
+    var hasPendingConfirmedRelaunch: Bool { pendingConfirmedBundleURL != nil }
 
     private let flushPreferences: (@escaping (Bool) -> Void) -> Void
     private let launchReplacement: (URL, @escaping (Bool, Error?) -> Void) -> Void
     private let terminateApp: () -> Void
     private let presentFailure: (ErrorIncident, String, @escaping () -> Void) -> Void
+    private let deferLaunchUntilTerminationConfirmed: Bool
 
     init(
         flushPreferences: @escaping (@escaping (Bool) -> Void) -> Void = { cb in
@@ -851,12 +872,14 @@ final class AppRelaunchCoordinator: ObservableObject {
         terminateApp: @escaping () -> Void = { NSApp.terminate(nil) },
         presentFailure: @escaping (ErrorIncident, String, @escaping () -> Void) -> Void = { incident, title, recovery in
             ErrorFeedback.present(incident, recoveryTitle: title, recovery: recovery)
-        }
+        },
+        deferLaunchUntilTerminationConfirmed: Bool = false
     ) {
         self.flushPreferences = flushPreferences
         self.launchReplacement = launchReplacement
         self.terminateApp = terminateApp
         self.presentFailure = presentFailure
+        self.deferLaunchUntilTerminationConfirmed = deferLaunchUntilTerminationConfirmed
     }
 
     func requestRelaunch() {
@@ -867,6 +890,7 @@ final class AppRelaunchCoordinator: ObservableObject {
                 guard let self else { return }
                 guard saved else {
                     self.isRelaunching = false
+                    self.pendingConfirmedBundleURL = nil
                     let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "preference-save")
                     self.presentFailure(incident, "Try Again") { [weak self] in
                         self?.requestRelaunch()
@@ -875,6 +899,13 @@ final class AppRelaunchCoordinator: ObservableObject {
                 }
                 UserDefaults.standard.synchronize()
                 let bundleURL = Bundle.main.bundleURL
+                if self.deferLaunchUntilTerminationConfirmed {
+                    // Defer launching the replacement instance until `applicationShouldTerminate`
+                    // confirms termination, so cancelling quit never leaves two live host apps (H10-21).
+                    self.pendingConfirmedBundleURL = bundleURL
+                    self.terminateApp()
+                    return
+                }
                 self.launchReplacement(bundleURL) { [weak self] succeeded, error in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
@@ -891,6 +922,42 @@ final class AppRelaunchCoordinator: ObservableObject {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Cancels a deferred relaunch when the user cancels termination (e.g. from the quit-save alert) (H10-21).
+    func cancelPendingRelaunch() {
+        pendingConfirmedBundleURL = nil
+        isRelaunching = false
+    }
+
+    /// Launches the replacement instance ONLY after termination persistence checks and user confirmation
+    /// succeed. Invokes `completion(true)` to let the old instance finish terminating, or `completion(false)`
+    /// (presenting failure recovery) if spawning the replacement failed (H10-21).
+    func launchPendingReplacementAfterConfirmedTermination(completion: @escaping (Bool) -> Void) {
+        guard let bundleURL = pendingConfirmedBundleURL else {
+            completion(true)
+            return
+        }
+        pendingConfirmedBundleURL = nil
+        launchReplacement(bundleURL) { [weak self] succeeded, error in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    completion(succeeded)
+                    return
+                }
+                if succeeded {
+                    completion(true)
+                } else {
+                    self.isRelaunching = false
+                    let incident = ErrorFeedback.capture(.relaunch, error: error, stage: "relaunch")
+                    self.presentFailure(incident, "Quit FluxMarkdown") { [weak self] in
+                        self?.pendingConfirmedBundleURL = nil
+                        self?.terminateApp()
+                    }
+                    completion(false)
                 }
             }
         }

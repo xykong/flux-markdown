@@ -284,6 +284,8 @@ final class CLIExporter: NSObject {
         finished = true
         let timer = deadlineTimer
         deadlineTimer = nil
+        let signals = signalSources
+        signalSources = []
         let cancelPrint = cancelActivePrint
         cancelActivePrint = nil
         activePrintArbiter = nil
@@ -292,6 +294,7 @@ final class CLIExporter: NSObject {
         stateLock.unlock()
 
         timer?.cancel()
+        for src in signals { src.cancel() }
         if exitCode != 0, let cancelPrint {
             if fromTimeout {
                 // Bound pre-commit cleanup outside the watchdog so a blocked destination volume
@@ -321,6 +324,37 @@ final class CLIExporter: NSObject {
             )
         }
         exitHandler(exitCode)
+    }
+
+    private var signalSources: [DispatchSourceSignal] = []
+
+    /// Routes catchable termination signals (`SIGINT`, `SIGTERM`) through the shared arbiter so
+    /// pre-commit staging `.flux-pdf-*` files are cleaned up within bounded grace while an already
+    /// claimed atomic commit is allowed to finish cleanly (H10-13).
+    func installTerminationSignalHandlers() {
+        stateLock.lock()
+        guard !finished, signalSources.isEmpty else {
+            stateLock.unlock()
+            return
+        }
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        var installed: [DispatchSourceSignal] = []
+        for sig in [SIGINT, SIGTERM] {
+            Darwin.signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
+            let exitCode: Int32 = (sig == SIGINT) ? 130 : 143
+            source.setEventHandler { [weak self] in
+                self?.finishOnce(
+                    exitCode: exitCode,
+                    message: nil,
+                    fromTimeout: true
+                )
+            }
+            installed.append(source)
+        }
+        signalSources = installed
+        stateLock.unlock()
+        for src in installed { src.resume() }
     }
 
     func armWallClockDeadline() {
@@ -423,18 +457,70 @@ final class CLIExporter: NSObject {
             let truncated: Bool
             let identity: FileIdentity?
             do {
-                let rev = BoundedFileReader.revision(at: resolved)
-                identity = rev?.identity
-                if resolved.pathExtension.lowercased() == "tsv" {
-                    let preview = try PreviewFileReader.read(resolved)
-                    content = preview.content
-                    truncated = preview.isTruncated
-                } else {
-                    let data = try BoundedFileReader.read(resolved, maxBytes: BoundedFileReader.documentLimit)
-                    let text = try DocumentTextDecoder.decode(data).text
-                    content = PreviewFileReader.wrapMermaidIfNeeded(text, for: resolved)
-                    truncated = false
+                // Read on one open descriptor with pre/post `fstat` and path revision validation,
+                // retrying briefly on concurrent in-place rewrites and binding protection to the
+                // exact read descriptor identity so torn mixtures are never exported (H10-12).
+                var attempt = 0
+                let maxAttempts = 3
+                var readContent: String?
+                var readTruncated = false
+                var readIdentity: FileIdentity?
+                while attempt < maxAttempts {
+                    attempt += 1
+                    if self.isFinished() { return }
+                    if resolved.pathExtension.lowercased() == "tsv" {
+                        let previewResult = try PreviewFileReader.readWithRevision(resolved)
+                        if !previewResult.changedDuringRead {
+                            readContent = previewResult.snapshot.content
+                            readTruncated = previewResult.snapshot.isTruncated
+                            readIdentity = previewResult.fileRevision.identity
+                            break
+                        }
+                    } else {
+                        let readResult = try BoundedFileReader.readWithRevision(
+                            resolved,
+                            maxBytes: BoundedFileReader.documentLimit,
+                            rejectSymlink: false
+                        )
+                        if !readResult.changedDuringRead {
+                            let text = try DocumentTextDecoder.decode(readResult.data).text
+                            readContent = PreviewFileReader.wrapMermaidIfNeeded(text, for: resolved)
+                            readTruncated = false
+                            readIdentity = readResult.revision.identity
+                            break
+                        }
+                    }
+                    if attempt < maxAttempts {
+                        Thread.sleep(forTimeInterval: 0.025)
+                    }
                 }
+                guard let finalContent = readContent else {
+                    self.finishOnce(
+                        exitCode: 1,
+                        message: "Error: input file changed while reading\n",
+                        reportKind: .fileRead,
+                        stage: .readInput,
+                        error: CocoaError(.fileReadCorruptFile),
+                        reason: .operationFailed
+                    )
+                    return
+                }
+                content = finalContent
+                truncated = readTruncated
+                identity = readIdentity
+            } catch let revError as BoundedFileReader.ReadWithRevisionError {
+                let error = revError.underlying
+                let kind = DocumentOpenSupport.failureKind(for: error)
+                let reason = DocumentOpenSupport.failureReason(for: error, url: resolved)
+                self.finishOnce(
+                    exitCode: 1,
+                    message: "Error: cannot read input (\(kind.rawValue))\n",
+                    reportKind: kind,
+                    stage: .readInput,
+                    error: error,
+                    reason: reason
+                )
+                return
             } catch {
                 let kind = DocumentOpenSupport.failureKind(for: error)
                 let reason = DocumentOpenSupport.failureReason(for: error, url: resolved)
@@ -971,14 +1057,68 @@ enum CLIErrorGuidance {
         ) + "\n", stderr)
     }
 
-    /// Formats stderr output for an invalid CLI invocation, attaching the safe validation summary
-    /// and prefilled feedback URL whenever a recognized export mode (`--export-pdf`) failed parsing (H22, H9-44).
+    /// Formats stderr output for an invalid CLI invocation, attaching localized safe validation
+    /// summary and prefilled feedback URL for recognized export and Quick Look modes (H22, H9-44, H10-29).
     static func formatInvalidInvocation(message: String, mode: String?, languagePreference: String? = nil) -> String {
         var lines = ["Error: \(message)"]
         if mode == "--export-pdf" {
             lines.append(summary(kind: .exportPDF, stage: .validateArguments, reason: .invalidInput, languagePreference: languagePreference))
+        } else if mode == "--repair-quicklook" || mode == "--quicklook-self-test" {
+            var incident = ErrorIncident(
+                kind: .quickLook,
+                source: .cli,
+                environment: DiagnosticEnvironment.current(languagePreference: languagePreference),
+                stage: "repair-validate-arguments"
+            )
+            incident.reason = .invalidInput
+            let nextStep = localized(
+                "Check the command syntax and retry `FluxMarkdown --repair-quicklook` or `FluxMarkdown --quicklook-self-test`.",
+                languagePreference: languagePreference
+            )
+            let nextLabel = localized("Next step:", languagePreference: languagePreference)
+            let reportLabel = localized("Report this problem (review before publishing):", languagePreference: languagePreference)
+            let summaryLabel = localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference)
+            lines.append("""
+            Stage: repair-validate-arguments
+            \(nextLabel) \(nextStep)
+            \(reportLabel) \(incident.feedbackURL().absoluteString)
+            \(summaryLabel)
+            \(incident.report)
+            """)
         }
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Formats localized validation-stage Quick Look incident guidance for an invalid `--editor-state` JSON snapshot
+    /// without echoing the caller-supplied JSON into the diagnostic report (H10-29).
+    static func formatInvalidEditorState(languagePreference: String? = nil) -> String {
+        var incident = ErrorIncident(
+            kind: .quickLook,
+            source: .cli,
+            environment: DiagnosticEnvironment.current(languagePreference: languagePreference),
+            stage: "repair-validate-arguments"
+        )
+        incident.reason = .invalidInput
+        let header = localized(
+            "Error: invalid --editor-state value. Expected a JSON object mapping Markdown UTIs (net.daringfireball.markdown, public.markdown, net.ia.markdown) to valid bundle identifiers.",
+            languagePreference: languagePreference
+        )
+        let nextStep = localized(
+            "Generate a valid snapshot with `FluxMarkdown --default-md-state`, or omit `--editor-state` to preserve the current default editors automatically.",
+            languagePreference: languagePreference
+        )
+        let nextLabel = localized("Next step:", languagePreference: languagePreference)
+        let reportLabel = localized("Report this problem (review before publishing):", languagePreference: languagePreference)
+        let summaryLabel = localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference)
+        return """
+        \(header)
+        Stage: repair-validate-arguments
+        \(nextLabel) \(nextStep)
+        \(reportLabel) \(incident.feedbackURL().absoluteString)
+        \(summaryLabel)
+        \(incident.report)
+
+        """
     }
 
     /// Formats an explicit CLI warning whenever a TSV export produced a limited preview

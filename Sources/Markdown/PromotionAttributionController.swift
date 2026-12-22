@@ -9,11 +9,17 @@ final class PromotionAttributionController {
     private var distributedObserver: NSObjectProtocol?
     private lazy var client = PromotionClaimClient(
         installation: Self.currentInstallation,
+        availabilityLookup: { UsageTelemetry.shared.availabilityState },
         authorizeResume: { installationID, resume in
             UsageTelemetry.shared.authorizeAndResume(installationID: installationID, timeout: 2.0, resume: resume)
         },
+        authorizeResumeDetailed: { installationID, resume in
+            UsageTelemetry.shared.authorizeAndResumeDetailed(installationID: installationID, timeout: 2.0, resume: resume)
+        },
         clientVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
     )
+    /// Test hook allowing deterministic verification of promotion failure and retry handling (H10-52).
+    var failurePresenterForTesting: ((PromotionClaimError, (() -> Void)?) -> Void)?
     private init() {
         let handleSettingsChange: (Notification) -> Void = { [weak self] _ in
             guard let self else { return }
@@ -107,21 +113,58 @@ final class PromotionAttributionController {
                 alert.informativeText=ErrorFeedback.text("Thank you. The source is linked to this installation. Effective use and return visits are measured separately when usage statistics are enabled.")
                 alert.addButton(withTitle:ErrorFeedback.text("Close"));alert.runModal()
             case .failure(let error):
-                if [.cancelled,.disabled,.identityChanged].contains(error){return}
-                let retry:(()->Void)? = [.network,.service].contains(error) && Date().timeIntervalSince(request.receivedAt)<600 ? { [weak self] in self?.send(request,installation:installation,generation:generation) } : nil
-                self.showFailure(error,retry:retry)
+                if [.cancelled, .disabled, .identityChanged].contains(error) { return }
+                // Preserve the original claimID and offer bounded retry on transient telemetry lock timeouts (.unavailable) too (H10-52).
+                let retry: (() -> Void)? = [.network, .service, .unavailable].contains(error) && Date().timeIntervalSince(request.receivedAt) < 600
+                    ? { [weak self] in self?.send(request, installation: installation, generation: generation) }
+                    : nil
+                self.showFailure(error, retry: retry)
             }
         }
     }
     private func showFailure(_ error: PromotionClaimError, retry: (() -> Void)?) {
-        let incident=ErrorFeedback.capture(.attribution,error:error,reason:error == .invalidLink ? .invalidInput : .operationFailed)
-        ErrorFeedback.present(incident,recoveryTitle:retry == nil ? "Open Promotion Page" : "Try Again",recovery:retry ?? {
-            if !NSWorkspace.shared.open(PromotionClaimClient.promotionPage) {
-                let failed=ErrorFeedback.capture(.browser)
-                ErrorFeedback.present(failed,recoveryTitle:"Copy Link",recovery:{
-                    SafePasteboard.copyLinkWithAlertFallback(PromotionClaimClient.promotionPage.absoluteString)
-                })
+        if let presenter = failurePresenterForTesting {
+            presenter(error, retry)
+            return
+        }
+        let stage = (error == .unavailable) ? "usage-read" : "promotion-claim"
+        let incident = ErrorFeedback.capture(
+            .attribution,
+            error: error,
+            reason: error == .invalidLink ? .invalidInput : .operationFailed,
+            stage: stage
+        )
+        let guidance: String? = (error == .unavailable)
+            ? ErrorFeedback.text("Usage statistics status could not be read. Try again or turn statistics off explicitly.")
+            : nil
+        ErrorFeedback.present(
+            incident,
+            guidance: guidance,
+            recoveryTitle: retry == nil ? "Open Promotion Page" : "Try Again",
+            recovery: retry ?? {
+                if !NSWorkspace.shared.open(PromotionClaimClient.promotionPage) {
+                    let failed = ErrorFeedback.capture(.browser)
+                    ErrorFeedback.present(failed, recoveryTitle: "Copy Link", recovery: {
+                        SafePasteboard.copyLinkWithAlertFallback(PromotionClaimClient.promotionPage.absoluteString)
+                    })
+                }
             }
-        })
+        )
+    }
+
+    /// Exposed internally for deterministic testing of `.unavailable` retry preserving claim ID (H10-52).
+    func handleClaimResultForTesting(
+        _ result: Result<PromotionClaimAcknowledgement, PromotionClaimError>,
+        request: PromotionClaimRequest,
+        installation: String,
+        retryAction: @escaping (PromotionClaimRequest) -> Void
+    ) {
+        if case .failure(let error) = result {
+            if [.cancelled, .disabled, .identityChanged].contains(error) { return }
+            let retry: (() -> Void)? = [.network, .service, .unavailable].contains(error) && Date().timeIntervalSince(request.receivedAt) < 600
+                ? { retryAction(request) }
+                : nil
+            showFailure(error, retry: retry)
+        }
     }
 }

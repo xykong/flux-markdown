@@ -10,21 +10,63 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         var resources: [URL]
     }
 
-    private final class AtomicCancelFlag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var cancelled = false
-        var isCancelled: Bool {
-            lock.lock(); defer { lock.unlock() }; return cancelled
+    /// Arbitrates ZIP cancellation against the final atomic write so a cancelled operation
+    /// never overwrites an existing file and a committed write is reported accurately (H10-48).
+    private final class ZIPCommitArbiter: @unchecked Sendable {
+        enum State {
+            case running
+            case committing
+            case committed
+            case cancelled
         }
-        func cancel() {
-            lock.lock(); cancelled = true; lock.unlock()
+        private let lock = NSLock()
+        private var state: State = .running
+        var isCancelled: Bool {
+            lock.lock(); defer { lock.unlock() }; return state == .cancelled
+        }
+        var didCommit: Bool {
+            lock.lock(); defer { lock.unlock() }; return state == .committed
+        }
+        func tryBeginCommit() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard state == .running else { return false }
+            state = .committing
+            return true
+        }
+        func markCommitted() {
+            lock.lock(); defer { lock.unlock() }
+            if state == .committing { state = .committed }
+        }
+        @discardableResult
+        func tryCancelBeforeCommit() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard state == .running else { return false }
+            state = .cancelled
+            return true
         }
     }
 
+    private struct PreservedMaterialState {
+        var sampleSlot: MaterialSlot
+        var documentSlot: MaterialSlot?
+        var previousDocumentSlot: MaterialSlot?
+        var activeModeIndex: Int
+        var includeDiagnostics: Bool
+        var diagnosticsEditRevision: UInt64
+        var explicitDiagnosticsChoice: Bool
+        var customDiagnostics: String?
+        var notes: String
+        var textEditRevision: UInt64
+    }
+
     private static var retained: [UUID: FeedbackMaterialWindow] = [:]
+    private static var preservedStates: [UUID: PreservedMaterialState] = [:]
+    private static var preservedOrder: [UUID] = []
     let draft: IncidentDraft
     var reportHandler: (IncidentDraft) -> Void = { ErrorFeedback.report($0, review: true) }
     var compressorURL = URL(fileURLWithPath: "/usr/bin/ditto")
+    /// Injectable provider for live parent general-draft synchronization (H10-02).
+    var liveParentDraftProvider: ((UUID) -> IncidentDraft?)?
 
     private let source = NSTextView()
     private let mode = NSPopUpButton()
@@ -33,15 +75,17 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private let showZIPButton = NSButton(title: ErrorFeedback.text("Show ZIP in Finder"), target: nil, action: nil)
     private let openPageButton = NSButton(title: ErrorFeedback.text("Open Feedback Page"), target: nil, action: nil)
     private let restoreDocumentButton = NSButton(title: ErrorFeedback.text("Restore Previous Document"), target: nil, action: nil)
+    private let reportFailureButton = NSButton(title: ErrorFeedback.text("Report This Problem"), target: nil, action: nil)
     private let status = NSTextField(wrappingLabelWithString: "")
     private let files = NSTextField(wrappingLabelWithString: "")
+    private var lastFailureIncident: ErrorIncident?
     private(set) var packageURL: URL?
     private var packageSelectionRevision: UInt64 = 0
     private var sampleSlot: MaterialSlot
     private var documentSlot: MaterialSlot?
     private var previousDocumentSlot: MaterialSlot?
     private var activeModeIndex = 0
-    private var zipCancelFlag: AtomicCancelFlag?
+    private var zipCommitArbiter: ZIPCommitArbiter?
     private var zipOperationRevision: UInt64 = 0
     private var resourceSelectionRevision: UInt64 = 0
     private var handoffRevision: UInt64 = 0
@@ -86,6 +130,44 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     var isOpenPageEnabledForTesting: Bool { openPageButton.isEnabled }
     var isChoosingDocumentForTesting: Bool { isChoosingDocument }
     var canRestorePreviousDocumentForTesting: Bool { !restoreDocumentButton.isHidden && previousDocumentSlot != nil }
+    var isReportFailureVisibleForTesting: Bool { !reportFailureButton.isHidden && lastFailureIncident != nil }
+    var lastFailureIncidentForTesting: ErrorIncident? { lastFailureIncident }
+    func clickReportFailureForTesting() { reportLastFailure() }
+    static var retainedCountForTesting: Int { retained.count }
+    static func resetRetainedAndPreservedForTesting() {
+        retained.removeAll()
+        preservedStates.removeAll()
+        preservedOrder.removeAll()
+    }
+
+    /// Synchronizes an already-open materials window immediately when its parent general report edits
+    /// notes, redacts diagnostics, or toggles diagnostics off (H10-02).
+    static func syncLiveParentDraftIfOpen(_ snapshot: IncidentDraft) {
+        retained[snapshot.incident.id]?.sync(from: snapshot)
+    }
+
+    private func preserveSlotsForIncident() {
+        commitCurrentEditorText()
+        let id = draft.incident.id
+        Self.preservedStates[id] = PreservedMaterialState(
+            sampleSlot: sampleSlot,
+            documentSlot: documentSlot,
+            previousDocumentSlot: previousDocumentSlot,
+            activeModeIndex: activeModeIndex,
+            includeDiagnostics: draft.includeDiagnostics,
+            diagnosticsEditRevision: draft.diagnosticsEditRevision,
+            explicitDiagnosticsChoice: draft.explicitDiagnosticsChoice,
+            customDiagnostics: draft.customDiagnostics,
+            notes: draft.notes,
+            textEditRevision: draft.textEditRevision
+        )
+        Self.preservedOrder.removeAll { $0 == id }
+        Self.preservedOrder.append(id)
+        if Self.preservedOrder.count > 64 {
+            let evicted = Self.preservedOrder.removeFirst()
+            Self.preservedStates.removeValue(forKey: evicted)
+        }
+    }
 
     static func show(_ draft: IncidentDraft) {
         if let existing = retained[draft.incident.id] {
@@ -96,8 +178,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             existing.window?.makeKeyAndOrderFront(nil)
             return
         }
-        if retained.count >= 20, let victim = retained.first(where: { $0.value.window?.isVisible != true })?.key {
-            retained.removeValue(forKey: victim)
+        // Only evict genuinely closed windows (never miniaturized or hidden live windows) and
+        // preserve their edited slots in an incident-scoped archive before eviction (H10-50).
+        if retained.count >= 20,
+           let victim = retained.first(where: {
+               $0.value.isClosed && $0.value.window?.isVisible != true && $0.value.window?.isMiniaturized != true
+           }) {
+            victim.value.preserveSlotsForIncident()
+            retained.removeValue(forKey: victim.key)
         }
         let controller = FeedbackMaterialWindow(draft)
         retained[draft.incident.id] = controller
@@ -109,25 +197,42 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     init(_ draft: IncidentDraft) {
         self.draft = draft
         self.handoffRevision = draft.materialRevision
-        self.sampleSlot = MaterialSlot(
-            text: draft.materialContext?.sample ?? "",
-            originalURL: nil,
-            provenance: "user-edited-sample",
-            displayName: "sample.md",
-            resources: []
-        )
-        if let doc = draft.materialContext?.document {
-            self.documentSlot = MaterialSlot(
-                text: doc,
-                originalURL: draft.materialContext?.originalURL,
-                provenance: draft.materialContext?.provenance ?? "captured-render-input",
-                displayName: draft.materialContext?.displayName ?? draft.materialContext?.originalURL?.lastPathComponent ?? "document.md",
-                resources: draft.attachmentResources
-            )
-            self.activeModeIndex = (draft.materialContext?.mode == "sample") ? 0 : 1
+        if let preserved = Self.preservedStates[draft.incident.id] {
+            self.sampleSlot = preserved.sampleSlot
+            self.documentSlot = preserved.documentSlot
+            self.previousDocumentSlot = preserved.previousDocumentSlot
+            self.activeModeIndex = preserved.activeModeIndex
+            if preserved.diagnosticsEditRevision > draft.diagnosticsEditRevision {
+                draft.includeDiagnostics = preserved.includeDiagnostics
+                draft.diagnosticsEditRevision = preserved.diagnosticsEditRevision
+                draft.explicitDiagnosticsChoice = preserved.explicitDiagnosticsChoice
+                draft.customDiagnostics = preserved.customDiagnostics
+            }
+            if preserved.textEditRevision > draft.textEditRevision {
+                draft.notes = preserved.notes
+                draft.textEditRevision = preserved.textEditRevision
+            }
         } else {
-            self.documentSlot = nil
-            self.activeModeIndex = 0
+            self.sampleSlot = MaterialSlot(
+                text: draft.materialContext?.sample ?? "",
+                originalURL: nil,
+                provenance: "user-edited-sample",
+                displayName: "sample.md",
+                resources: []
+            )
+            if let doc = draft.materialContext?.document {
+                self.documentSlot = MaterialSlot(
+                    text: doc,
+                    originalURL: draft.materialContext?.originalURL,
+                    provenance: draft.materialContext?.provenance ?? "captured-render-input",
+                    displayName: draft.materialContext?.displayName ?? draft.materialContext?.originalURL?.lastPathComponent ?? "document.md",
+                    resources: draft.attachmentResources
+                )
+                self.activeModeIndex = (draft.materialContext?.mode == "sample") ? 0 : 1
+            } else {
+                self.documentSlot = nil
+                self.activeModeIndex = 0
+            }
         }
 
         let visibleFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
@@ -186,6 +291,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let resourceActions = NSStackView(views: [NSButton(title: ErrorFeedback.text("Choose Referenced Resources…"), target: self, action: #selector(chooseResources)), NSButton(title: ErrorFeedback.text("Remove Resources"), target: self, action: #selector(removeResources))]); stack.addArrangedSubview(resourceActions)
         files.isSelectable = true; stack.addArrangedSubview(files); files.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         status.isSelectable = true; stack.addArrangedSubview(status); status.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        reportFailureButton.target = self
+        reportFailureButton.action = #selector(reportLastFailure)
+        reportFailureButton.isHidden = true
+        stack.addArrangedSubview(reportFailureButton)
         saveButton.target = self; saveButton.action = #selector(saveZIP)
         showZIPButton.target = self; showZIPButton.action = #selector(showZIP)
         openPageButton.target = self; openPageButton.action = #selector(openPage)
@@ -210,11 +319,30 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
     required init?(coder: NSCoder) { nil }
 
+    private func recordOperationFailure(_ incident: ErrorIncident) {
+        lastFailureIncident = incident
+        reportFailureButton.isHidden = false
+    }
+
+    private func clearOperationFailure() {
+        lastFailureIncident = nil
+        reportFailureButton.isHidden = true
+    }
+
+    @objc private func reportLastFailure() {
+        guard let incident = lastFailureIncident else { return }
+        let failureDraft = IncidentDraft(incident)
+        // Never include the selected material automatically when reporting a material-handling error (H10-49).
+        failureDraft.includeDocument = false
+        failureDraft.materialContext = nil
+        reportHandler(failureDraft)
+    }
+
     private func invalidatePendingZIP(clearStatusMessage: Bool = true) {
-        let hadActiveOrPreparedZIP = (zipCancelFlag != nil) || (packageURL != nil)
+        let hadActiveOrPreparedZIP = (zipCommitArbiter != nil) || (packageURL != nil)
         zipOperationRevision &+= 1
-        zipCancelFlag?.cancel()
-        zipCancelFlag = nil
+        zipCommitArbiter?.tryCancelBeforeCommit()
+        zipCommitArbiter = nil
         packageURL = nil
         packageSelectionRevision = 0
         updateActionAvailability()
@@ -226,7 +354,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private func updateActionAvailability() {
         let busy = isChoosingDocument || isValidatingResources
         let hasSelection = activeSlot != nil && !busy
-        saveButton.isEnabled = hasSelection && zipCancelFlag == nil
+        saveButton.isEnabled = hasSelection && zipCommitArbiter == nil
         openPageButton.isEnabled = hasSelection
         showZIPButton.isEnabled = !busy && packageURL != nil && packageSelectionRevision == resourceSelectionRevision
         // Keep Restore Previous Document available whenever a prior edited document is saved,
@@ -245,6 +373,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     func textDidChange(_ notification: Notification) {
         resourceSelectionRevision &+= 1
+        // Detach any obsolete slow-volume resource validation immediately on selection edit (H10-47).
+        validatingResourceSelectionRevision = nil
         // Abandoning an in-flight document load via text edit clears its busy status and re-enables actions (H8-27).
         if isChoosingDocument {
             isChoosingDocument = false
@@ -292,9 +422,22 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         toggleIncludeDiagnostics()
     }
 
+    /// Pulls latest edits from the live parent general report (if open) before packaging or handoff (H10-02).
+    @discardableResult
+    func syncFromLiveParent() -> Bool {
+        let provider = liveParentDraftProvider ?? ErrorFeedback.liveGeneralDraftSnapshotProvider
+        guard let latest = provider?(draft.incident.id) else { return false }
+        return syncWithOutcome(from: latest)
+    }
+
     /// Synchronizes edits and diagnostic privacy selection when re-opening a retained material window
-    /// without rewinding newer explicit choices or losing newer general-form notes (H9-35, H9-36).
+    /// without rewinding newer explicit choices or losing newer general-form notes (H9-35, H9-36, H10-02).
     func sync(from incoming: IncidentDraft) {
+        _ = syncWithOutcome(from: incoming)
+    }
+
+    @discardableResult
+    private func syncWithOutcome(from incoming: IncidentDraft) -> Bool {
         var changed = false
         if incoming.textEditRevision > draft.textEditRevision ||
             (draft.textEditRevision == 0 && incoming.textEditRevision == 0 && incoming.notes != draft.notes && !incoming.notes.isEmpty) {
@@ -332,6 +475,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         if changed {
             invalidatePendingZIP()
         }
+        return changed
     }
 
     private func commitCurrentEditorText() {
@@ -354,6 +498,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     @objc private func changeMaterialMode() {
         commitCurrentEditorText()
         resourceSelectionRevision &+= 1
+        // Switching active mode detaches any obsolete slow-volume resource validation (H10-47).
+        validatingResourceSelectionRevision = nil
         if isChoosingDocument {
             isChoosingDocument = false
             clearBusyDocumentStatus()
@@ -390,13 +536,17 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         // Commit any unsaved edits in the currently active sample/editor before restoring the prior document (H5-07).
         commitCurrentEditorText()
         resourceSelectionRevision &+= 1
+        validatingResourceSelectionRevision = nil
         isChoosingDocument = false
         clearBusyDocumentStatus()
+        // Swap instead of discarding `documentSlot` so a newly pasted fallback draft stays recoverable (H10-46).
+        let displacedDocument = documentSlot
         documentSlot = previous
-        previousDocumentSlot = nil
+        previousDocumentSlot = displacedDocument
         activeModeIndex = 1
         mode.selectItem(at: 1)
         source.string = previous.text
+        clearOperationFailure()
         invalidatePendingZIP(clearStatusMessage: false)
         status.stringValue = ""
         updateActionAvailability()
@@ -417,10 +567,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             activeModeIndex = 1
             mode.selectItem(at: 1)
             source.string = snapshot.source
+            clearOperationFailure()
             status.stringValue = ErrorFeedback.text("This is the file selected now, not a verified snapshot from the failure.")
             updateActionAvailability()
             updateFiles()
-        case .failure:
+        case .failure(let error):
             // Preserve the previous edited document for explicit restore, clear active selection
             // so Save ZIP and Open Feedback Page cannot act on stale material after a failed replacement.
             if let existing = documentSlot {
@@ -431,6 +582,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             mode.selectItem(at: 1)
             source.string = ""
             status.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
+            // Capture safe material-read incident without attaching the failed document (H10-49).
+            let incident = ErrorFeedback.capture(
+                DocumentOpenSupport.failureKind(for: error),
+                error: error,
+                reason: DocumentOpenSupport.failureReason(for: error, url: url),
+                stage: "material-read"
+            )
+            recordOperationFailure(incident)
             updateActionAvailability()
             updateFiles()
         }
@@ -441,6 +600,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         // Preserve any unsaved edits made in the currently visible sample/document slot BEFORE replacing the editor!
         commitCurrentEditorText()
         resourceSelectionRevision &+= 1
+        validatingResourceSelectionRevision = nil
         invalidatePendingZIP(clearStatusMessage: false)
         commitChosenDocumentResult(Result { try FeedbackReproduction.document(url) }, url: url)
     }
@@ -456,6 +616,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         // the exact selection revision so old content can never be handed off or kept as current ZIP (H6-05).
         commitCurrentEditorText()
         isChoosingDocument = true
+        validatingResourceSelectionRevision = nil
         activeDocumentChooseToken &+= 1
         let chooseToken = activeDocumentChooseToken
         busyDocumentStatusToken = chooseToken
@@ -482,9 +643,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
     }
 
+    /// Shared allowed extensions for replacement document picking, including all supported Markdown/diagram formats (H10-51).
+    static var allowedDocumentFileExtensions: [String] {
+        Array(Set(DocumentContentTypes.supportedExtensions).union(["txt"])).sorted()
+    }
+
     @objc private func chooseDocument() {
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
-        panel.allowedFileTypes = ["md", "markdown", "mdown", "mdx", "txt", "tsv"]
+        panel.allowedFileTypes = Self.allowedDocumentFileExtensions
         guard panel.runModal() == .OK, let url = panel.url else { return }
         beginChooseDocument(url)
     }
@@ -540,12 +706,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 if valid {
                     currentDoc.resources = selectedURLs
                     self.documentSlot = currentDoc
+                    self.clearOperationFailure()
                     self.invalidatePendingZIP()
                     self.updateFiles()
                     self.updateActionAvailability()
                     completion?(true)
                 } else {
                     self.status.stringValue = ErrorFeedback.text("Select only files referenced by this document inside its folder, without symbolic links, within the 20 MB limit.")
+                    self.recordOperationFailure(ErrorFeedback.capture(.fileRead, reason: .invalidInput, stage: "material-validate"))
                     self.updateActionAvailability()
                     completion?(false)
                 }
@@ -588,7 +756,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     /// Runs frozen package preparation and ZIP compression off the main thread, guarded by revision,
-    /// selection revision, and closure so an expired package can never become current `packageURL` (H6-05).
+    /// selection revision, closure, and atomic pre-commit arbitration so cancelled operations never
+    /// overwrite an existing file and committed writes report accurately (H6-05, H10-48).
     func writePackageAsync(
         to url: URL,
         package: FeedbackReproduction.Package,
@@ -602,37 +771,56 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
         zipOperationRevision &+= 1
         let capturedOpRev = zipOperationRevision
-        zipCancelFlag?.cancel()
-        let flag = AtomicCancelFlag()
-        zipCancelFlag = flag
+        zipCommitArbiter?.tryCancelBeforeCommit()
+        let arbiter = ZIPCommitArbiter()
+        zipCommitArbiter = arbiter
         let compressor = compressorURL
         updateActionAvailability()
         status.stringValue = ErrorFeedback.text("Preparing ZIP…")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result {
-                try package.writeZIP(to: url, shouldCancel: { flag.isCancelled }, compressorURL: compressor)
+                try package.writeZIP(
+                    to: url,
+                    shouldCancel: { arbiter.isCancelled },
+                    beforeCommit: { arbiter.tryBeginCommit() },
+                    compressorURL: compressor
+                )
+                arbiter.markCommitted()
                 return url
             }
             DispatchQueue.main.async {
                 guard let self else { return }
-                if self.zipCancelFlag === flag { self.zipCancelFlag = nil }
-                guard !self.isClosed,
-                      !self.isChoosingDocument,
-                      self.zipOperationRevision == capturedOpRev,
-                      self.resourceSelectionRevision == targetSelectionRev else {
-                    self.updateActionAvailability()
-                    completion?(.failure(CancellationError()))
+                if self.zipCommitArbiter === arbiter { self.zipCommitArbiter = nil }
+                let stillCurrent = !self.isClosed
+                    && !self.isChoosingDocument
+                    && self.zipOperationRevision == capturedOpRev
+                    && self.resourceSelectionRevision == targetSelectionRev
+                if !stillCurrent {
+                    // If the atomic replace already committed before cancellation arrived, report
+                    // the committed write accurately instead of pretending nothing was written (H10-48).
+                    if case .success(let savedURL) = result, arbiter.didCommit {
+                        if !self.isClosed {
+                            self.status.stringValue = ErrorFeedback.text("Previous ZIP write finished before cancellation. Save a new ZIP for your updated selection.")
+                        }
+                        self.updateActionAvailability()
+                        completion?(.success(savedURL))
+                    } else {
+                        self.updateActionAvailability()
+                        completion?(.failure(CancellationError()))
+                    }
                     return
                 }
                 switch result {
                 case .success(let savedURL):
                     self.packageURL = savedURL
                     self.packageSelectionRevision = targetSelectionRev
+                    self.clearOperationFailure()
                     self.status.stringValue = ErrorFeedback.text("ZIP prepared locally. Attach it on GitHub; it has not been uploaded.")
                 case .failure(is CancellationError):
                     break
-                case .failure:
+                case .failure(let error):
                     self.status.stringValue = ErrorFeedback.text("Could not prepare the ZIP. Remove resources, use a smaller sample, or choose another save location. Your report is preserved.")
+                    self.recordOperationFailure(ErrorFeedback.capture(.general, error: error, stage: "material-package"))
                 }
                 self.updateActionAvailability()
                 completion?(result)
@@ -642,6 +830,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     @objc private func saveZIP() {
         guard !isChoosingDocument, !isValidatingResources else { return }
+        // Merge any parent general-report redactions or diagnostics opt-out BEFORE packaging (H10-02).
+        _ = syncFromLiveParent()
         commitCurrentEditorText()
         guard let slot = activeSlot else {
             status.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
@@ -655,9 +845,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let capturedSelectionRev = resourceSelectionRevision
         zipOperationRevision &+= 1
         let capturedOpRev = zipOperationRevision
-        zipCancelFlag?.cancel()
-        let flag = AtomicCancelFlag()
-        zipCancelFlag = flag
+        zipCommitArbiter?.tryCancelBeforeCommit()
+        let arbiter = ZIPCommitArbiter()
+        zipCommitArbiter = arbiter
         updateActionAvailability()
         status.stringValue = ErrorFeedback.text("Preparing ZIP…")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -670,12 +860,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     originalURL: slot.originalURL,
                     resources: slot.resources,
                     provenance: slot.provenance + "-reviewable-editable-copy",
-                    shouldCancel: { flag.isCancelled }
+                    shouldCancel: { arbiter.isCancelled }
                 )
             }
             DispatchQueue.main.async {
                 guard let self else { return }
-                if self.zipCancelFlag === flag { self.zipCancelFlag = nil }
+                if self.zipCommitArbiter === arbiter { self.zipCommitArbiter = nil }
                 guard !self.isClosed,
                       !self.isChoosingDocument,
                       self.zipOperationRevision == capturedOpRev,
@@ -687,9 +877,15 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 switch prepared {
                 case .failure(is CancellationError):
                     break
-                case .failure:
+                case .failure(let error):
                     self.status.stringValue = ErrorFeedback.text("Could not prepare the ZIP. Remove resources, use a smaller sample, or choose another save location. Your report is preserved.")
+                    self.recordOperationFailure(ErrorFeedback.capture(.general, error: error, stage: "material-package"))
                 case .success(let package):
+                    // Re-sync live parent edits before review so diagnostics removed during prepare are never saved (H10-02).
+                    if self.syncFromLiveParent() {
+                        self.status.stringValue = ErrorFeedback.text("Diagnostics updated in the report window. Review and click Save Reproduction ZIP… again.")
+                        return
+                    }
                     let summary = package.entries.map { "\($0.name) · \($0.data.count) bytes" }.joined(separator: "\n")
                     let alert = NSAlert(); alert.messageText = ErrorFeedback.text("Review Package Contents")
                     alert.informativeText = summary + "\n\n" + ErrorFeedback.text("References not included:") + " \(package.missing.count)\n" + package.missing.joined(separator: "\n")
@@ -698,7 +894,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                           !self.isClosed,
                           !self.isChoosingDocument,
                           self.zipOperationRevision == capturedOpRev,
-                          self.resourceSelectionRevision == capturedSelectionRev else {
+                          self.resourceSelectionRevision == capturedSelectionRev,
+                          !self.syncFromLiveParent() else {
                         self.status.stringValue = ""
                         return
                     }
@@ -708,7 +905,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                           !self.isClosed,
                           !self.isChoosingDocument,
                           self.zipOperationRevision == capturedOpRev,
-                          self.resourceSelectionRevision == capturedSelectionRev else {
+                          self.resourceSelectionRevision == capturedSelectionRev,
+                          !self.syncFromLiveParent() else {
                         self.status.stringValue = ""
                         return
                     }
@@ -732,6 +930,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     @objc func openPage() {
         guard !isChoosingDocument, !isValidatingResources else { return }
+        // Merge any parent general-report redactions or diagnostics opt-out BEFORE handing off (H10-02).
+        _ = syncFromLiveParent()
         commitCurrentEditorText()
         guard let slot = activeSlot else {
             status.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
@@ -767,6 +967,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     func windowWillClose(_ notification: Notification) {
+        preserveSlotsForIncident()
         isClosed = true
         isChoosingDocument = false
         clearBusyDocumentStatus()

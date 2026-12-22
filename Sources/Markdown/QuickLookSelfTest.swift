@@ -158,29 +158,34 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         startFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
         let startArg = startFormatter.string(from: startDate.addingTimeInterval(-1))
         let queryRunner = logQueryRunnerForTesting ?? { args in
-            QuickLookRegistration.run("/usr/bin/log", args)
+            // Capture stdout separately from stderr so log warnings on stderr never corrupt JSON output (H10-28).
+            QuickLookRegistration.runStdoutOnly("/usr/bin/log", args)
         }
         let delay = pollDelayForTesting ?? 2.0
         let args = ["show", "--start", startArg, "--style", "json", "--predicate",
                     "subsystem == 'com.markdownquicklook.app' AND eventMessage CONTAINS '\(token)' AND eventMessage CONTAINS '\(nonce)'"]
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
             let result = queryRunner(args)
-            let queryCompleted = (result.status == 0)
-            let success = queryCompleted && QuickLookProbeEvidence.rendered(
-                in: result.output,
-                token: token,
-                version: version,
-                build: build,
-                executableURL: executableURL,
-                notBefore: startDate,
-                nonce: nonce
-            )
+            let parseResult: QuickLookProbeEvidence.LogParseResult = (result.status == 0)
+                ? QuickLookProbeEvidence.inspectRendered(
+                    in: result.output,
+                    token: token,
+                    version: version,
+                    build: build,
+                    executableURL: executableURL,
+                    notBefore: startDate,
+                    nonce: nonce
+                )
+                : .invalidJSON
+            // Count ONLY a zero-exit response whose stdout decoded as a valid JSON log array (H10-28).
+            let queryCompleted = (result.status == 0 && parseResult != .invalidJSON)
+            let success = (parseResult == .matched)
             DispatchQueue.main.async {
                 guard generation == self.generation, self.completion != nil else { return }
                 if queryCompleted {
                     self.completedQueryCount += 1
                 } else {
-                    self.lastQueryFailureStatus = result.status
+                    self.lastQueryFailureStatus = (result.status == 0) ? -2 : result.status
                 }
                 if success {
                     self.finish(.passed)

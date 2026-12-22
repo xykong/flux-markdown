@@ -557,3 +557,17 @@
 "Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it.";
 "Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "Could not read attachment metadata. Local deletion record was preserved; check permissions and retry.";
 "Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally.";
+
+/* Round 10 Host App & CLI */
+"Check the command syntax and retry `FluxMarkdown --repair-quicklook` or `FluxMarkdown --quicklook-self-test`." = "Check the command syntax and retry `FluxMarkdown --repair-quicklook` or `FluxMarkdown --quicklook-self-test`.";
+"Could Not Clear Error History" = "Could Not Clear Error History";
+"Diagnostics updated in the report window. Review and click Save Reproduction ZIP… again." = "Diagnostics updated in the report window. Review and click Save Reproduction ZIP… again.";
+"Error: invalid --editor-state value. Expected a JSON object mapping Markdown UTIs (net.daringfireball.markdown, public.markdown, net.ia.markdown) to valid bundle identifiers." = "Error: invalid --editor-state value. Expected a JSON object mapping Markdown UTIs (net.daringfireball.markdown, public.markdown, net.ia.markdown) to valid bundle identifiers.";
+"Generate a valid snapshot with `FluxMarkdown --default-md-state`, or omit `--editor-state` to preserve the current default editors automatically." = "Generate a valid snapshot with `FluxMarkdown --default-md-state`, or omit `--editor-state` to preserve the current default editors automatically.";
+"Previous ZIP write finished before cancellation. Save a new ZIP for your updated selection." = "Previous ZIP write finished before cancellation. Save a new ZIP for your updated selection.";
+"Previous error records could not be removed from disk and were kept in place. Check disk permissions and try again." = "Previous error records could not be removed from disk and were kept in place. Check disk permissions and try again.";
+"Still waiting to save: %@. Cancel quitting to keep trying, report this problem, or quit now without waiting." = "Still waiting to save: %@. Cancel quitting to keep trying, report this problem, or quit now without waiting.";
+"The in-window help shortcut sheet could not be opened. Open the online FluxMarkdown Help page instead." = "The in-window help shortcut sheet could not be opened. Open the online FluxMarkdown Help page instead.";
+"feedback tracking" = "feedback tracking";
+"preferences" = "preferences";
+"usage statistics preference" = "usage statistics preference";

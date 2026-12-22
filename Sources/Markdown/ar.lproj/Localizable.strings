@@ -552,3 +552,17 @@
 "Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "أصبح سجل المرفق قابلاً للقراءة مرة أخرى. راجعه وانقر على «حذف المرفق المرفوع» لإزالته.";
 "Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "تعذرت قراءة البيانات الوصفية للمرفق. تم الاحتفاظ بسجل الحذف المحلي؛ تحقق من الأذونات وأعد المحاولة.";
 "Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "سجل المرفق المحلي تالف ولا يمكنه حذف الملفات المرفوعة عن بُعد. انقر مرة أخرى لتجاهله محلياً.";
+
+/* Round 10 Host App & CLI */
+"Check the command syntax and retry `FluxMarkdown --repair-quicklook` or `FluxMarkdown --quicklook-self-test`." = "تحقق من صياغة الأمر وأعد محاولة `FluxMarkdown --repair-quicklook` أو `FluxMarkdown --quicklook-self-test`.";
+"Could Not Clear Error History" = "تعذر مسح سجل الأخطاء";
+"Diagnostics updated in the report window. Review and click Save Reproduction ZIP… again." = "تم تحديث التشخيصات في نافذة التقرير. راجعها ثم انقر على «حفظ ملف ZIP للاستنساخ…» مرة أخرى.";
+"Error: invalid --editor-state value. Expected a JSON object mapping Markdown UTIs (net.daringfireball.markdown, public.markdown, net.ia.markdown) to valid bundle identifiers." = "خطأ: قيمة --editor-state غير صالحة. يُتوقع كائن JSON يربط معرّفات UTI لملفات Markdown (net.daringfireball.markdown وpublic.markdown وnet.ia.markdown) بمعرّفات حزم صالحة.";
+"Generate a valid snapshot with `FluxMarkdown --default-md-state`, or omit `--editor-state` to preserve the current default editors automatically." = "أنشئ لقطة صالحة عبر `FluxMarkdown --default-md-state`، أو احذف `--editor-state` للحفاظ على المحررات الافتراضية الحالية تلقائياً.";
+"Previous ZIP write finished before cancellation. Save a new ZIP for your updated selection." = "اكتملت كتابة ملف ZIP السابق قبل الإلغاء. احفظ ملف ZIP جديداً لاختيارك المحدّث.";
+"Previous error records could not be removed from disk and were kept in place. Check disk permissions and try again." = "تعذرت إزالة سجلات الأخطاء السابقة من القرص وتم الاحتفاظ بها كما هي. تحقق من أذونات القرص وأعد المحاولة.";
+"Still waiting to save: %@. Cancel quitting to keep trying, report this problem, or quit now without waiting." = "لا يزال في انتظار حفظ: %@. ألغِ الإنهاء لمواصلة المحاولة، أو أبلغ عن هذه المشكلة، أو أنهِ التطبيق الآن دون انتظار.";
+"The in-window help shortcut sheet could not be opened. Open the online FluxMarkdown Help page instead." = "تعذر فتح لوحة مساعدة الاختصارات داخل النافذة. يمكنك فتح صفحة مساعدة FluxMarkdown عبر الإنترنت بدلاً من ذلك.";
+"feedback tracking" = "تتبّع الملاحظات";
+"preferences" = "التفضيلات";
+"usage statistics preference" = "تفضيل إحصاءات الاستخدام";

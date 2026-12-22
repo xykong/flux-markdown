@@ -557,3 +557,17 @@
 "Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "附件记录已恢复可读。请确认后点击“删除已上传的附件”以将其移除。";
 "Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "无法读取附件元数据。已保留本地删除记录；请检查权限后重试。";
 "Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "本地附件记录已损坏，无法删除远端上传。再次点击可仅丢弃本地记录。";
+
+/* Round 10 Host App & CLI */
+"Check the command syntax and retry `FluxMarkdown --repair-quicklook` or `FluxMarkdown --quicklook-self-test`." = "请检查命令语法并重试 `FluxMarkdown --repair-quicklook` 或 `FluxMarkdown --quicklook-self-test`。";
+"Could Not Clear Error History" = "无法清除错误历史";
+"Diagnostics updated in the report window. Review and click Save Reproduction ZIP… again." = "报告窗口中的诊断信息已更新。请核对后再次点击“保存复现 ZIP…”。";
+"Error: invalid --editor-state value. Expected a JSON object mapping Markdown UTIs (net.daringfireball.markdown, public.markdown, net.ia.markdown) to valid bundle identifiers." = "错误：无效的 --editor-state 参数值。应为将 Markdown UTI（net.daringfireball.markdown、public.markdown、net.ia.markdown）映射到有效 Bundle 标识符的 JSON 对象。";
+"Generate a valid snapshot with `FluxMarkdown --default-md-state`, or omit `--editor-state` to preserve the current default editors automatically." = "请使用 `FluxMarkdown --default-md-state` 生成有效快照，或省略 `--editor-state` 以自动保留当前默认编辑器。";
+"Previous ZIP write finished before cancellation. Save a new ZIP for your updated selection." = "上一次 ZIP 写入已在取消前完成。请为更新后的选择保存新的 ZIP。";
+"Previous error records could not be removed from disk and were kept in place. Check disk permissions and try again." = "无法从磁盘移除先前的错误记录，已保留原记录。请检查磁盘权限后重试。";
+"Still waiting to save: %@. Cancel quitting to keep trying, report this problem, or quit now without waiting." = "仍在等待保存：%@。可取消退出继续保存、报告此问题，或不等待直接退出。";
+"The in-window help shortcut sheet could not be opened. Open the online FluxMarkdown Help page instead." = "无法打开窗口内快捷键帮助面板。可改为打开在线 FluxMarkdown 帮助页面。";
+"feedback tracking" = "反馈跟踪记录";
+"preferences" = "偏好设置";
+"usage statistics preference" = "使用统计偏好设置";

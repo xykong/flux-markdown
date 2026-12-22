@@ -557,3 +557,17 @@
 "Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "Der Anhangseintrag ist wieder lesbar. Prüfen Sie ihn und klicken Sie auf „Hochgeladenen Anhang löschen“, um ihn zu entfernen.";
 "Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "Anhangsmetadaten konnten nicht gelesen werden. Der lokale Löscheintrag wurde beibehalten; prüfen Sie die Berechtigungen und versuchen Sie es erneut.";
 "Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "Der lokale Anhangseintrag ist beschädigt und kann entfernte Uploads nicht löschen. Klicken Sie erneut, um ihn lokal zu verwerfen.";
+
+/* Round 10 Host App & CLI */
+"Check the command syntax and retry `FluxMarkdown --repair-quicklook` or `FluxMarkdown --quicklook-self-test`." = "Prüfen Sie die Befehlssyntax und versuchen Sie `FluxMarkdown --repair-quicklook` oder `FluxMarkdown --quicklook-self-test` erneut.";
+"Could Not Clear Error History" = "Fehlerverlauf konnte nicht gelöscht werden";
+"Diagnostics updated in the report window. Review and click Save Reproduction ZIP… again." = "Die Diagnoseinformationen wurden im Berichtsfenster aktualisiert. Prüfen Sie diese und klicken Sie erneut auf „Reproduktions-ZIP sichern…“.";
+"Error: invalid --editor-state value. Expected a JSON object mapping Markdown UTIs (net.daringfireball.markdown, public.markdown, net.ia.markdown) to valid bundle identifiers." = "Fehler: Ungültiger Wert für --editor-state. Erwartet wird ein JSON-Objekt, das Markdown-UTIs (net.daringfireball.markdown, public.markdown, net.ia.markdown) gültigen Bundle-IDs zuordnet.";
+"Generate a valid snapshot with `FluxMarkdown --default-md-state`, or omit `--editor-state` to preserve the current default editors automatically." = "Erzeugen Sie mit `FluxMarkdown --default-md-state` einen gültigen Schnappschuss oder lassen Sie `--editor-state` weg, um die aktuellen Standardeditoren automatisch beizubehalten.";
+"Previous ZIP write finished before cancellation. Save a new ZIP for your updated selection." = "Der vorherige ZIP-Schreibvorgang wurde vor dem Abbruch abgeschlossen. Sichern Sie ein neues ZIP für Ihre aktualisierte Auswahl.";
+"Previous error records could not be removed from disk and were kept in place. Check disk permissions and try again." = "Frühere Fehlereinträge konnten nicht vom Datenträger entfernt werden und wurden beibehalten. Prüfen Sie die Zugriffsrechte und versuchen Sie es erneut.";
+"Still waiting to save: %@. Cancel quitting to keep trying, report this problem, or quit now without waiting." = "Wartet noch auf Speicherung: %@. Brechen Sie das Beenden ab, um es weiter zu versuchen, melden Sie das Problem oder beenden Sie jetzt ohne zu warten.";
+"The in-window help shortcut sheet could not be opened. Open the online FluxMarkdown Help page instead." = "Die Kurzbefehl-Hilfe im Fenster konnte nicht geöffnet werden. Öffnen Sie stattdessen die Online-Hilfeseite von FluxMarkdown.";
+"feedback tracking" = "Feedback-Verfolgung";
+"preferences" = "Einstellungen";
+"usage statistics preference" = "Einstellung für Nutzungsstatistiken";

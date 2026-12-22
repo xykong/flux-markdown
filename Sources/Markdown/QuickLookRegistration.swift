@@ -438,20 +438,35 @@ enum QuickLookRegistration {
     static let defaultMaxOutputBytes = 2 * 1024 * 1024
 
     static func run(_ executable: String, _ arguments: [String]) -> RegistrationCommandResult {
-        run(executable, arguments, timeout: 15, maxOutputBytes: defaultMaxOutputBytes)
+        run(executable, arguments, timeout: 15, maxOutputBytes: defaultMaxOutputBytes, mergeStderr: true)
+    }
+
+    /// Captures stdout separately from stderr so stderr diagnostics never corrupt structured JSON stdout (H10-28).
+    static func runStdoutOnly(
+        _ executable: String,
+        _ arguments: [String],
+        timeout: TimeInterval = 15,
+        maxOutputBytes: Int = defaultMaxOutputBytes
+    ) -> RegistrationCommandResult {
+        run(executable, arguments, timeout: timeout, maxOutputBytes: maxOutputBytes, mergeStderr: false)
     }
 
     static func run(
         _ executable: String,
         _ arguments: [String],
         timeout: TimeInterval,
-        maxOutputBytes: Int = defaultMaxOutputBytes
+        maxOutputBytes: Int = defaultMaxOutputBytes,
+        mergeStderr: Bool = true
     ) -> RegistrationCommandResult {
         let process = Process(), pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.standardOutput = pipe
-        process.standardError = pipe
+        if mergeStderr {
+            process.standardError = pipe
+        } else {
+            process.standardError = FileHandle.nullDevice
+        }
 
         let lock = NSLock()
         var buffer = Data()
@@ -732,9 +747,41 @@ enum QuickLookRegistration {
         }
 
         // Helper performing conditional restoration per role so `.all` restoration NEVER overwrites a
-        // distinct `.editor` or `.viewer` handler (H9-02), and concurrent third-party switches are preserved (H7-02).
+        // distinct `.editor` or `.viewer` handler (H9-02), concurrent third-party switches are preserved (H7-02, H10-25),
+        // explicit self selections are never replaced by a temporary upgrade-gap fallback (H10-24), and
+        // effective per-role targets are retained for honest post-registration verification (H10-27).
         var wroteHandlersByType: [String: Set<String>] = [:]
+        var explicitSelfTypes: Set<String> = []
+        var effectiveVerificationRoles: [String: EditorRoleHandlers] = [:]
+
+        func resolvedRoleTargets(for type: String, targets: [String: String]) -> EditorRoleHandlers {
+            if explicitSelfTypes.contains(type) {
+                return EditorRoleHandlers(all: appIdentifier, viewer: appIdentifier, editor: appIdentifier)
+            }
+            let pre = preRegisterRoles[type] ?? EditorRoleHandlers(all: targets[type], viewer: nil, editor: nil)
+            let targetAll = targets[type] ?? pre.all
+            // If pre-registration viewer/editor was FluxMarkdown (or nil) while explicit target is a
+            // saved non-self editor A, target A for those roles too (H10-27).
+            let targetViewer: String?
+            if let v = pre.viewer, !isSelfApp(v) {
+                targetViewer = v
+            } else {
+                targetViewer = targetAll
+            }
+            let targetEditor: String?
+            if let e = pre.editor, !isSelfApp(e) {
+                targetEditor = e
+            } else {
+                targetEditor = targetAll
+            }
+            return EditorRoleHandlers(all: targetAll, viewer: targetViewer, editor: targetEditor)
+        }
+
         func performConditionalAllRestore(_ targets: [String: String]) -> [String] {
+            for type in types {
+                let targetAll = explicitSelfTypes.contains(type) ? appIdentifier : (targets[type] ?? preRegisterBaseline[type])
+                effectiveVerificationRoles[type] = EditorRoleHandlers(all: targetAll, viewer: nil, editor: nil)
+            }
             guard !targets.isEmpty else { return [] }
             if let restore {
                 var stillHijacked: [String: String] = [:]
@@ -764,10 +811,11 @@ enum QuickLookRegistration {
                 // distinct roles would be clobbered, otherwise let verification report unconfirmed.
                 var errors: [String] = []
                 for type in types {
-                    let pre = preRegisterRoles[type] ?? EditorRoleHandlers(all: targets[type], viewer: nil, editor: nil)
-                    let targetAll = targets[type] ?? pre.all
-                    let targetViewer = pre.viewer ?? targetAll
-                    let targetEditor = pre.editor ?? targetAll
+                    let effective = resolvedRoleTargets(for: type, targets: targets)
+                    effectiveVerificationRoles[type] = effective
+                    let targetAll = effective.all
+                    let targetViewer = effective.viewer
+                    let targetEditor = effective.editor
                     let live = roleHandlersProvider(type)
                     let hasDistinctRoles: Bool = {
                         if let v = targetViewer, let e = targetEditor, !sameApp(v, e) { return true }
@@ -789,10 +837,11 @@ enum QuickLookRegistration {
             }
             var errors: [String] = []
             for type in types {
-                let pre = preRegisterRoles[type] ?? EditorRoleHandlers(all: targets[type], viewer: nil, editor: nil)
-                let targetAll = targets[type] ?? pre.all
-                let targetViewer = pre.viewer ?? targetAll
-                let targetEditor = pre.editor ?? targetAll
+                let effective = resolvedRoleTargets(for: type, targets: targets)
+                effectiveVerificationRoles[type] = effective
+                let targetAll = effective.all
+                let targetViewer = effective.viewer
+                let targetEditor = effective.editor
                 let live = roleHandlersProvider(type)
 
                 // Detect distinct viewer/editor roles or a concurrent distinct third-party editor/viewer.
@@ -820,15 +869,19 @@ enum QuickLookRegistration {
                 }
 
                 // Split roles (e.g., viewer = A, editor = B): restore ONLY hijacked specific roles so
-                // writing `.all = A` can never clobber distinct editor B (H9-02).
-                let rolePairs: [(LSRolesMask, String?, String?)] = [
-                    (.viewer, targetViewer, live.viewer),
-                    (.editor, targetEditor, live.editor),
+                // writing `.all = A` can never clobber distinct editor B (H9-02). Re-read the live role
+                // handler immediately before EACH setter so a concurrent third-party switch (e.g. editor -> C)
+                // made while restoring viewer is never overwritten by stale B (H10-25).
+                let roleTargets: [(LSRolesMask, String?)] = [
+                    (.viewer, targetViewer),
+                    (.editor, targetEditor),
                 ]
-                for (role, expected, current) in rolePairs {
+                for (role, expected) in roleTargets {
                     guard let expected, !isSelfApp(expected) else { continue }
-                    // Restore if this specific role (or `.all` when role lookup fell back) became FluxMarkdown.
-                    let roleHijacked = isSelfApp(current) || (current == nil && isSelfApp(live.all))
+                    let freshLive = roleHandlersProvider(type)
+                    let current = (role == .viewer) ? freshLive.viewer : freshLive.editor
+                    // Skip any concurrent third-party selection or unknown/nil handler unless `.all` itself is FluxMarkdown.
+                    let roleHijacked = isSelfApp(current) || (current == nil && isSelfApp(freshLive.all))
                     guard roleHijacked else { continue }
                     let st = setRoleHandlerProvider(type, role, expected)
                     wroteHandlersByType[type, default: []].insert(expected.lowercased())
@@ -856,9 +909,19 @@ enum QuickLookRegistration {
                     effectiveTargets[type] = preReg
                 }
                 for (type, savedEditor) in explicitEditors {
-                    if let preReg = preRegisterBaseline[type],
-                       !isSelfApp(preReg),
-                       !sameApp(preReg, savedEditor) {
+                    let preRoles = preRegisterRoles[type]
+                    let hasDistinctPreSplit = preRoles.map { r in
+                        if let v = r.viewer, let e = r.editor, !sameApp(v, e) { return true }
+                        return false
+                    } ?? false
+                    if isSelfApp(savedEditor) && !hasDistinctPreSplit {
+                        // Preserve unambiguous explicit-self selection across the uninstall/upgrade
+                        // gap instead of writing a temporary LaunchServices fallback handler back (H10-24).
+                        explicitSelfTypes.insert(type)
+                        effectiveTargets[type] = appIdentifier
+                    } else if let preReg = preRegisterBaseline[type],
+                              !isSelfApp(preReg),
+                              !sameApp(preReg, savedEditor) {
                         effectiveTargets[type] = preReg
                     } else {
                         effectiveTargets[type] = savedEditor
@@ -866,8 +929,16 @@ enum QuickLookRegistration {
                 }
                 result.errors += performRoleAwareRestore(targets: effectiveTargets)
             } else if let restore {
+                for type in types {
+                    let t = explicitEditors[type] ?? preRegisterBaseline[type]
+                    effectiveVerificationRoles[type] = EditorRoleHandlers(all: t, viewer: t, editor: t)
+                }
                 result.errors += restore(explicitEditors)
             } else {
+                for type in types {
+                    let t = explicitEditors[type] ?? preRegisterBaseline[type]
+                    effectiveVerificationRoles[type] = EditorRoleHandlers(all: t, viewer: t, editor: t)
+                }
                 result.errors += restoreEditors(explicitEditors, current: currentEditorProvider, set: setEditorProvider)
             }
         } else {
@@ -963,8 +1034,17 @@ enum QuickLookRegistration {
                         }
                         let verified = orderSnapshotProvider().displayOrder
                         let expected: SavedOrderState = priorOrder.map { .valid($0) } ?? .absent
-                        return verified == expected ? nil : "preview-order-readback-failed"
+                        guard verified == expected else { return "preview-order-readback-failed" }
+                        // Atomically retire `wroteDisplayOrder` after verified rollback so the installer
+                        // never rolls back displayOrder a second time over a later user change (H10-26).
+                        ledgerOrderWritten = false
+                        return writeChangeLedger() ? nil : "preview-order-ledger-failed"
                     default:
+                        // Key was never written or already changed by user: retire our write intent cleanly (H10-26).
+                        if ledgerOrderWritten {
+                            ledgerOrderWritten = false
+                            if !writeChangeLedger() { return "preview-order-ledger-failed" }
+                        }
                         return nil
                     }
                 }
@@ -976,7 +1056,10 @@ enum QuickLookRegistration {
                     case .unreadable:
                         return "preview-order-readback-failed"
                     case .valid(true):
-                        if priorFlag == true { return nil }
+                        if priorFlag == true {
+                            ledgerFlagWritten = false
+                            return writeChangeLedger() ? nil : "preview-order-ledger-failed"
+                        }
                         let rb: RegistrationCommandResult
                         if let prior = priorFlag {
                             rb = runner("/usr/bin/defaults", ["write", preferences, "userHasOrdered", "-bool", prior ? "true" : "false"])
@@ -988,9 +1071,14 @@ enum QuickLookRegistration {
                         }
                         let verified = orderSnapshotProvider().userHasOrdered
                         let expected: SavedBoolState = priorFlag.map { .valid($0) } ?? .absent
-                        return verified == expected ? nil : "preview-order-readback-failed"
+                        guard verified == expected else { return "preview-order-readback-failed" }
+                        // Atomically retire `wroteUserHasOrdered` after verified rollback so the installer
+                        // never rolls back a subsequent user choice to set userHasOrdered=true (H10-26).
+                        ledgerFlagWritten = false
+                        return writeChangeLedger() ? nil : "preview-order-ledger-failed"
                     default:
-                        return nil
+                        ledgerFlagWritten = false
+                        return writeChangeLedger() ? nil : "preview-order-ledger-failed"
                     }
                 }
 
@@ -1078,23 +1166,23 @@ enum QuickLookRegistration {
             }
         }
 
-        // Verify post-registration editor preservation honestly per role (case-insensitive comparison
-        // against each expected prior identifier), distinguishing exact preservation from third-party
-        // changes and unconfirmed/clobbered roles (H8-12, H9-02).
+        // Verify post-registration editor preservation honestly per role against the ACTUAL
+        // effective per-role targets used for restoration (H8-12, H9-02, H10-24, H10-27).
         if result.succeeded {
             var checkedPriorNonSelf = 0
             var unconfirmed = false
             var thirdPartyChanged = false
             for type in types {
-                let priorAll = preRegisterBaseline[type] ?? explicitEditors?[type]
+                let effective = effectiveVerificationRoles[type]
+                let priorAll = effective?.all ?? preRegisterBaseline[type] ?? explicitEditors?[type]
                 let postAll = currentEditorProvider(type)
-                if let roleHandlersProvider, let preRole = preRegisterRoles[type] {
+                if let roleHandlersProvider, let expectedRole = effective ?? preRegisterRoles[type] {
                     let postRole = roleHandlersProvider(type)
                     let roleChecks: [(String?, String?)] = [
-                        (preRole.viewer, postRole.viewer),
-                        (preRole.editor, postRole.editor),
+                        (expectedRole.viewer, postRole.viewer),
+                        (expectedRole.editor, postRole.editor),
                     ]
-                    let hasDistinctPrior = (preRole.viewer != nil && preRole.editor != nil && !sameApp(preRole.viewer, preRole.editor))
+                    let hasDistinctPrior = (expectedRole.viewer != nil && expectedRole.editor != nil && !sameApp(expectedRole.viewer, expectedRole.editor))
                     if !hasDistinctPrior, let priorAll, !isSelfApp(priorAll) {
                         checkedPriorNonSelf += 1
                         if postAll == nil || isSelfApp(postAll) {

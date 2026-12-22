@@ -247,6 +247,20 @@ enum DocumentOpenSupport {
         }
     }
 
+    /// Resolves opening target AND one physical canonical path (resolving symlinked parent directories)
+    /// off the main thread so deep-link position, search, and placement share one canonical key (H10-05).
+    static func resolveForOpeningWithCanonicalPathAsync(
+        _ url: URL,
+        completion: @escaping (Result<(url: URL, canonicalPath: String), Error>) -> Void
+    ) {
+        ioQueue.async {
+            let result = resolveForOpening(url).map { resolved in
+                (url: resolved, canonicalPath: canonicalPhysicalPath(for: resolved))
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
     /// Best-effort non-throwing synchronous variant.
     static func resolve(_ url: URL) -> URL {
         switch resolveForOpening(url) {

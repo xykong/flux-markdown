@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 
 private func feedbackText(_ key: String) -> String {
     NSLocalizedString(key, comment: "Feedback interface")
@@ -30,6 +31,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             if !isRestoringOrResetting && oldValue != includeDiagnostics {
                 diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
                 explicitDiagnosticsChoice = true
+                notifyOpenMaterialsWindow()
             }
         }
     }
@@ -38,6 +40,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         didSet {
             if !isRestoringOrResetting && oldValue != notes {
                 notesEditRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
+                notifyOpenMaterialsWindow()
             }
         }
     }
@@ -47,6 +50,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 if !isApplyingGeneratedDiagnostics && hasInitializedDiagnostics {
                     userEditedDiagnostics = true
                     diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
+                    notifyOpenMaterialsWindow()
                 }
             }
         }
@@ -133,6 +137,31 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         return header + notes + (includeDiagnostics ? "\n\n" + diagnostics : "")
     }
 
+    /// Propagates live general-form edits (including diagnostics opt-out and redaction) to any
+    /// already-open materials window for the same incident so stale diagnostics are never packaged (H10-02).
+    private func notifyOpenMaterialsWindow() {
+        FeedbackMaterialWindow.syncLiveParentDraftIfOpen(makeMaterialDraft())
+    }
+
+    /// Returns a live snapshot for `incidentID` if this store currently holds that active draft (or an archived draft),
+    /// enabling `FeedbackMaterialWindow` to merge latest parent edits before Save ZIP or Open Feedback Page (H10-02).
+    func liveMaterialDraft(for incidentID: UUID) -> IncidentDraft? {
+        if trackingIncident.id == incidentID {
+            return makeMaterialDraft()
+        }
+        if let archived = previousDrafts.first(where: { $0.id == incidentID }) {
+            let incidentDraft = IncidentDraft(archived.incident)
+            incidentDraft.restoreNotes(archived.notes)
+            incidentDraft.textEditRevision = archived.notesEditRevision
+            incidentDraft.includeDiagnostics = archived.includeDiagnostics
+            incidentDraft.customDiagnostics = archived.diagnostics
+            incidentDraft.diagnosticsEditRevision = archived.diagnosticsEditRevision
+            incidentDraft.explicitDiagnosticsChoice = archived.explicitDiagnosticsChoice
+            return incidentDraft
+        }
+        return nil
+    }
+
     func makeMaterialDraft() -> IncidentDraft {
         let incidentDraft = IncidentDraft(trackingIncident)
         incidentDraft.restoreNotes(notes)
@@ -158,7 +187,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     /// Snapshots user input on `@MainActor` and writes the report on a background queue, updating
-    /// `status` only if the originating draft is still active (H9-38).
+    /// `status` only if the originating draft is still active (H9-38). Also reports whether the
+    /// active draft remained unchanged (same incident ID and edit revisions) so Save-and-New-Report
+    /// never resets a draft the user edited or switched to while saving (H10-44).
     func saveReportAsync(
         to url: URL,
         writer: @escaping (String, URL) throws -> Void = { content, dest in
@@ -166,8 +197,22 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         },
         completion: ((Bool) -> Void)? = nil
     ) {
+        saveReportAsyncDetailed(to: url, writer: writer) { ok, _ in
+            completion?(ok)
+        }
+    }
+
+    func saveReportAsyncDetailed(
+        to url: URL,
+        writer: @escaping (String, URL) throws -> Void = { content, dest in
+            try content.write(to: dest, atomically: true, encoding: .utf8)
+        },
+        completion: ((Bool, Bool) -> Void)? = nil
+    ) {
         let snapshot = fullReport
         let capturedIncidentID = trackingIncident.id
+        let capturedNotesRev = notesEditRevision
+        let capturedDiagRev = diagnosticsEditRevision
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let ok: Bool
             do {
@@ -177,12 +222,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 ok = false
             }
             Task { @MainActor [weak self] in
+                var draftUnchanged = false
                 if let self, self.trackingIncident.id == capturedIncidentID {
+                    draftUnchanged = (self.notesEditRevision == capturedNotesRev && self.diagnosticsEditRevision == capturedDiagRev)
                     self.status = feedbackText(ok
                         ? "Report saved."
                         : "Could not save the report. You can copy it instead.")
                 }
-                completion?(ok)
+                completion?(ok, draftUnchanged)
             }
         }
     }
@@ -251,7 +298,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 explicitDiagnosticsChoice: explicitDiagnosticsChoice,
                 userEditedDiagnostics: userEditedDiagnostics
             )
-            previousDrafts.insert(outgoing, at: 0)
+            // Append outgoing draft to the tail so repeated Restore clicks cycle through EVERY
+            // archived draft instead of alternating forever between only the top two (H10-45).
+            previousDrafts.append(outgoing)
         }
         isRestoringOrResetting = true
         isApplyingGeneratedDiagnostics = true
@@ -277,6 +326,15 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 final class FeedbackWindowController {
     static let shared = FeedbackWindowController()
     private var window: NSWindow?
+    private var languageCancellable: AnyCancellable?
+
+    /// Refreshes retained window title and layout direction when UI language changes (H10-54).
+    func applyLocalizationToWindow() {
+        guard let window else { return }
+        window.title = feedbackText("Report an Issue")
+        let lang = AppearancePreference.shared.uiLanguage
+        window.contentView?.userInterfaceLayoutDirection = InterfaceLayoutDirection.appKit(for: lang)
+    }
 
     /// Computes initial and minimum window sizes that always fit inside compact displays (e.g. 640pt height)
     /// while leaving the full form scrollable and primary actions reachable (H9-39).
@@ -295,6 +353,7 @@ final class FeedbackWindowController {
 
     func show() {
         if let window {
+            applyLocalizationToWindow()
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             return
@@ -313,9 +372,18 @@ final class FeedbackWindowController {
         window.isReleasedWhenClosed = false
         window.center()
         self.window = window
+        applyLocalizationToWindow()
+        languageCancellable = AppearancePreference.shared.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.applyLocalizationToWindow()
+            }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
     }
+
+    /// Exposed internally for testing retained window localization updates without showing modal windows (H10-54).
+    var windowForTesting: NSWindow? { window }
 
     /// Presents shared `.browser` incident recovery when the feature-suggestion URL cannot open,
     /// without misclaiming a local report exists to copy or save, while offering Copy Link and
@@ -365,6 +433,7 @@ final class FeedbackWindowController {
 struct FeedbackView: View {
     @ObservedObject var draft: GeneralFeedbackDraftStore
     @ObservedObject private var followUp = FeedbackFollowUpController.shared
+    @ObservedObject private var preference = AppearancePreference.shared
     let close: () -> Void
     @State private var clearConfirmation = false
 
@@ -475,7 +544,7 @@ struct FeedbackView: View {
                       }
                   }, secondaryButton: .cancel(Text(feedbackText("Cancel"))))
         }
-        .interfaceLayoutDirection(for: AppearancePreference.shared.uiLanguage)
+        .interfaceLayoutDirection(for: preference.uiLanguage)
     }
 
     private func confirmAndStartNewReport() {
@@ -496,8 +565,10 @@ struct FeedbackView: View {
             panel.nameFieldStringValue = "FluxMarkdown-report.md"
             panel.allowedFileTypes = ["md"]
             guard panel.runModal() == .OK, let url = panel.url else { return }
-            draft.saveReportAsync(to: url) { ok in
-                if ok {
+            draft.saveReportAsyncDetailed(to: url) { ok, draftUnchanged in
+                // Only reset the active draft if the user neither switched drafts nor edited
+                // the report while saving to a slow destination (H10-44).
+                if ok && draftUnchanged {
                     draft.startNewReport(preserveCurrent: true)
                     refresh()
                 }

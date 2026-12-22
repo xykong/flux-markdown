@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import UserNotifications
 
@@ -31,17 +32,117 @@ private final class CancelableGitHubTaskBox: @unchecked Sendable {
     }
 }
 
-/// Actor-isolated HTTP cache and shared rate limiter for both automatic refresh and manual Issue linking.
+/// Streaming `URLSessionDataDelegate` enforcing a hard 4 MiB response cap BEFORE buffering the full
+/// response body in memory so oversized GitHub pages are aborted immediately on arrival (H10-38).
+private final class BoundedGitHubStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    struct Entry {
+        var response: URLResponse?
+        var data = Data()
+        var overflow = false
+        let completion: (Result<(Data, URLResponse), Error>) -> Void
+    }
+
+    let maxBytes: Int
+    private let lock = NSLock()
+    private var entries: [Int: Entry] = [:]
+
+    init(maxBytes: Int = 4 * 1024 * 1024) {
+        self.maxBytes = maxBytes
+    }
+
+    func register(task: URLSessionDataTask, completion: @escaping (Result<(Data, URLResponse), Error>) -> Void) {
+        lock.lock()
+        entries[task.taskIdentifier] = Entry(response: nil, data: Data(), overflow: false, completion: completion)
+        lock.unlock()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        if response.expectedContentLength > Int64(maxBytes) {
+            lock.lock()
+            entries[dataTask.taskIdentifier]?.response = response
+            entries[dataTask.taskIdentifier]?.overflow = true
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        lock.lock()
+        entries[dataTask.taskIdentifier]?.response = response
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        var shouldCancel = false
+        lock.lock()
+        if var entry = entries[dataTask.taskIdentifier] {
+            if entry.data.count + data.count > maxBytes {
+                entry.overflow = true
+                entry.data.removeAll(keepingCapacity: false)
+                shouldCancel = true
+            } else {
+                entry.data.append(data)
+            }
+            entries[dataTask.taskIdentifier] = entry
+        }
+        lock.unlock()
+        if shouldCancel {
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let entry = entries.removeValue(forKey: task.taskIdentifier)
+        lock.unlock()
+        guard let entry else { return }
+        if entry.overflow {
+            let status = (entry.response as? HTTPURLResponse)?.statusCode ?? 413
+            entry.completion(.failure(FeedbackGitHubError.http(status)))
+            return
+        }
+        if let error {
+            entry.completion(.failure(error))
+            return
+        }
+        if let response = entry.response {
+            entry.completion(.success((entry.data, response)))
+        } else {
+            entry.completion(.failure(FeedbackGitHubError.invalidData))
+        }
+    }
+}
+
+/// Actor-isolated HTTP cache (bounded by BOTH entry count and total bytes) and shared rate limiter
+/// for both automatic refresh and manual Issue linking (H10-38).
 actor FeedbackGitHubClient {
+    static let maxResponseBytes = 4 * 1024 * 1024
+    static let maxCacheEntries = 100
+    static let maxCacheTotalBytes = 16 * 1024 * 1024
+
+    private let streamDelegate: BoundedGitHubStreamDelegate
     private let session: URLSession
     private let now: () -> Date
     private var cache: [String: (etag: String?, data: Data, hasNextLink: Bool?)] = [:]
+    private var cacheOrder: [String] = []
+    private var cacheTotalBytes = 0
     private var rateLimitUntil = Date.distantPast
     private var nextCheck = Date.distantPast
 
     init(session: URLSession, now: @escaping () -> Date) {
-        self.session = session
+        let delegate = BoundedGitHubStreamDelegate(maxBytes: Self.maxResponseBytes)
+        self.streamDelegate = delegate
+        let config = (session.configuration.copy() as? URLSessionConfiguration) ?? .ephemeral
+        self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         self.now = now
+    }
+
+    deinit {
+        session.invalidateAndCancel()
     }
 
     func canStartRefresh(force: Bool) -> Bool {
@@ -95,15 +196,17 @@ actor FeedbackGitHubClient {
         }
 
         let box = CancelableGitHubTaskBox()
+        let delegate = streamDelegate
+        let streamingSession = session
         let (data, response): (Data, URLResponse) = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let task = session.dataTask(with: request) { data, response, error in
-                    if let error {
+                let task = streamingSession.dataTask(with: request)
+                delegate.register(task: task) { result in
+                    switch result {
+                    case .success(let pair):
+                        continuation.resume(returning: pair)
+                    case .failure(let error):
                         continuation.resume(throwing: error)
-                    } else if let data, let response {
-                        continuation.resume(returning: (data, response))
-                    } else {
-                        continuation.resume(throwing: FeedbackGitHubError.invalidData)
                     }
                 }
                 box.bind(task)
@@ -128,26 +231,61 @@ actor FeedbackGitHubClient {
             nextCheck = max(nextCheck, until)
             throw FeedbackGitHubError.rateLimited(until: until)
         }
-        guard http.statusCode == 200, data.count <= 4 * 1024 * 1024 else {
+        guard http.statusCode == 200, data.count <= Self.maxResponseBytes else {
             throw FeedbackGitHubError.http(http.statusCode)
         }
         let hasNextLink = Self.parseHasNextLink(http.value(forHTTPHeaderField: "Link"))
-        if cache.count >= 100 { cache.removeAll() }
-        cache[path] = (etag: http.value(forHTTPHeaderField: "ETag"), data: data, hasNextLink: hasNextLink)
+        // Enforce BOTH entry count and 16 MiB total cache byte budget via FIFO eviction (H10-38).
+        if let existing = cache.removeValue(forKey: path) {
+            cacheTotalBytes = max(0, cacheTotalBytes - existing.data.count)
+            cacheOrder.removeAll { $0 == path }
+        }
+        if data.count <= Self.maxCacheTotalBytes {
+            while !cacheOrder.isEmpty && (cache.count >= Self.maxCacheEntries || cacheTotalBytes + data.count > Self.maxCacheTotalBytes) {
+                let oldest = cacheOrder.removeFirst()
+                if let removed = cache.removeValue(forKey: oldest) {
+                    cacheTotalBytes = max(0, cacheTotalBytes - removed.data.count)
+                }
+            }
+            cache[path] = (etag: http.value(forHTTPHeaderField: "ETag"), data: data, hasNextLink: hasNextLink)
+            cacheOrder.append(path)
+            cacheTotalBytes += data.count
+        }
         return (data, hasNextLink)
     }
 
-    /// Bounded pagination returning all fetched rows plus an accurate `hasMore` flag and `nextPage`.
-    /// Trusts explicit HTTP `Link` pagination metadata even on short/empty pages (`H9-26`), falling back
-    /// to row-count heuristics + bounded lookahead only when no `Link` header is supplied.
+    /// Projects raw GitHub Issue/Comment dictionaries down to the minimal fields needed for matching
+    /// and display so large unused payload metadata is discarded before retaining the next page (H10-38).
+    private static func projectMinimalRow(_ raw: [String: Any]) -> [String: Any] {
+        var compact: [String: Any] = [:]
+        if let id = raw["id"] { compact["id"] = id }
+        if let number = raw["number"] { compact["number"] = number }
+        if let title = raw["title"] { compact["title"] = title }
+        if let body = raw["body"] { compact["body"] = body }
+        if let createdAt = raw["created_at"] { compact["created_at"] = createdAt }
+        if let updatedAt = raw["updated_at"] { compact["updated_at"] = updatedAt }
+        if let pr = raw["pull_request"] { compact["pull_request"] = pr }
+        if let user = raw["user"] as? [String: Any], let login = user["login"] {
+            compact["user"] = ["login": login]
+        }
+        return compact
+    }
+
+    /// Bounded pagination returning projected rows plus accurate `hasMore` flag and `nextPage`.
+    /// Uses checked arithmetic clamped to `maxPersistedPaginationPage` so extreme persisted page
+    /// numbers can never overflow (H10-35), and projects each page before retaining the next (H10-38).
     func pages(
         _ path: String,
         startPage: Int = 1,
         maxPages: Int = 20,
         shouldContinue: @Sendable () async -> Bool
     ) async throws -> (items: [[String: Any]], hasMore: Bool, nextPage: Int) {
-        let firstPage = max(1, startPage)
-        let pageCount = max(1, maxPages)
+        let maxAllowedPage = FeedbackFollowUpState.maxPersistedPaginationPage
+        guard startPage >= 1, startPage <= maxAllowedPage else {
+            throw FeedbackGitHubError.invalidData
+        }
+        let firstPage = startPage
+        let pageCount = max(1, min(maxPages, maxAllowedPage - firstPage + 1))
         let lastPage = firstPage + pageCount - 1
         var all: [[String: Any]] = []
         var lastHasNextLink: Bool? = nil
@@ -162,20 +300,25 @@ actor FeedbackGitHubClient {
             guard let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
                 throw FeedbackGitHubError.invalidData
             }
-            all.append(contentsOf: rows)
+            all.append(contentsOf: rows.map(Self.projectMinimalRow))
             lastHasNextLink = hasNextLink
             lastRowCount = rows.count
+            let nextCandidate = min(maxAllowedPage + 1, page + 1)
             if let hasNextLink {
-                if !hasNextLink { return (all, false, page + 1) }
+                if !hasNextLink { return (all, false, nextCandidate) }
             } else if rows.count < 100 {
-                return (all, false, page + 1)
+                return (all, false, nextCandidate)
             }
         }
+        let nextAfterBatch = min(maxAllowedPage + 1, lastPage + 1)
         if let lastHasNextLink {
-            return (all, lastHasNextLink, lastPage + 1)
+            return (all, lastHasNextLink, nextAfterBatch)
         }
         if lastRowCount < 100 {
-            return (all, false, lastPage + 1)
+            return (all, false, nextAfterBatch)
+        }
+        guard lastPage < maxAllowedPage else {
+            return (all, true, nextAfterBatch)
         }
         // No Link header present on exact multiple of (maxPages * 100): perform one bounded lookahead page.
         try Task.checkCancellation()
@@ -186,8 +329,11 @@ actor FeedbackGitHubClient {
         guard let probeRows = try JSONSerialization.jsonObject(with: probeData) as? [[String: Any]] else {
             throw FeedbackGitHubError.invalidData
         }
-        return (all, !probeRows.isEmpty, lastPage + 1)
+        return (all, !probeRows.isEmpty, nextAfterBatch)
     }
+
+    /// Exposed for unit testing cache byte budget enforcement (H10-38).
+    var cachedByteCountForTesting: Int { cacheTotalBytes }
 }
 
 enum FollowUpOperationKey: Hashable {
@@ -226,12 +372,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     @Published private(set) var followRepliesEnabled: Bool = true
     @Published private(set) var notificationsDenied = false
     @Published private(set) var attachmentJobs: [FeedbackAttachmentJob] = []
+    @Published private(set) var unavailableAttachmentIncidentIDs: [UUID] = []
+    @Published private(set) var corruptAttachmentIncidentIDs: [UUID] = []
     @Published private(set) var scopedFailures: [FollowUpOperationKey: FollowUpFailure] = [:]
 
     private let now: () -> Date
     private let file: URL
     private let defaults: UserDefaults
-    private let attachmentJobsProvider: () -> [FeedbackAttachmentJob]
+    private let attachmentScanProvider: () -> FeedbackAttachmentMetadataScanResult
     private let github: FeedbackGitHubClient
     private let openURL: (URL) -> Bool
     private let systemNotificationsAvailable: Bool
@@ -247,6 +395,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var pendingRefreshAfterInitialLoad = false
     private var pendingForcedRefreshAfterInitialLoad = false
     private var loadedFromDiskIncidents = Set<UUID>()
+    /// Authoritative durable `(incident -> issueNumber)` mapping confirmed from disk loads/commits (H10-30).
+    private var persistedLinkedIssueByIncident: [UUID: Int] = [:]
+    /// Authoritative durable `(issueNumber -> Set<replyID>)` mapping confirmed from disk loads/commits (H10-37).
+    private var persistedReplyIDsByIssue: [Int: Set<Int64>] = [:]
     private var locallyRegisteredRevision: [UUID: UInt64] = [:]
     private var pendingUntrackedIncidents = Set<UUID>()
     private var pendingConflictResolutions: [UUID: FeedbackConflictResolution] = [:]
@@ -268,6 +420,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var reviewHydrationRevision: UInt64 = 0
     private var deletedAttachmentKeys: [UUID: String] = [:]
     private var window: NSWindow?
+    private var languageCancellable: AnyCancellable?
     private var jobsObserver: NSObjectProtocol?
     private var inFlightNotificationIDs = Set<String>()
     @Published var failedCopyLinks: [String: URL] = [:]
@@ -282,15 +435,32 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     var showReviewedDraftHandler: (IncidentDraft) -> Void = { ErrorFeedback.showDraft($0) }
     var reportFailureHandler: ((IncidentDraft, Bool) -> Void)?
     var showMyFeedbackHookForTesting: (() -> Void)?
+    var confirmCorruptDiscardForTesting: (() -> Bool)?
     var discoveryMaxPagesPerBatchForTesting: Int?
     var maxTotalDiscoveryPagesForTesting: Int?
     var commentMaxPagesPerBatchForTesting: Int?
+    var windowForTesting: NSWindow? { window }
 
-    /// True when actual history writes are in flight or local session changes await persistence (H9-30).
+    /// True when actual history writes are in flight OR local session edits await persistence—even
+    /// when initial history load failed (`historyUnavailable == true`) so quit never silently drops edits (H9-30, H10-20).
     var hasPendingTerminationPersistence: Bool {
-        inFlightWriteCount > 0 || (hasUnsavedSessionChanges && !historyUnavailable)
+        inFlightWriteCount > 0 || hasUnsavedSessionChanges
     }
     var isRefreshingForTesting: Bool { activeRefreshTask != nil }
+
+    private func recordDurableSnapshotBaseline(_ persisted: FeedbackFollowUpState) {
+        loadedFromDiskIncidents = Set(persisted.reports.map(\.incident))
+        var linked: [UUID: Int] = [:]
+        var replies: [Int: Set<Int64>] = [:]
+        for report in persisted.reports {
+            if let issue = report.issue {
+                linked[report.incident] = issue.number
+                replies[issue.number, default: []].formUnion(report.replies.map(\.id))
+            }
+        }
+        persistedLinkedIssueByIncident = linked
+        persistedReplyIDsByIssue = replies
+    }
 
     /// Computes initial and minimum window sizes that always fit compact displays (e.g. 640pt height) (H9-39).
     static func fittedWindowGeometry(forVisibleFrame visibleFrame: NSRect) -> (initialSize: NSSize, minSize: NSSize) {
@@ -335,13 +505,22 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
         now: @escaping () -> Date = Date.init,
         defaults: UserDefaults = .standard,
-        attachmentJobsProvider: @escaping () -> [FeedbackAttachmentJob] = { FeedbackAttachmentJob.allMetadata() },
+        attachmentJobsProvider: (() -> [FeedbackAttachmentJob])? = nil,
+        attachmentScanProvider: (() -> FeedbackAttachmentMetadataScanResult)? = nil,
         deferInitialLoad: Bool = false,
         beforeInitialLoadHook: (() -> Void)? = nil
     ) {
         self.file = file
         self.defaults = defaults
-        self.attachmentJobsProvider = attachmentJobsProvider
+        if let attachmentScanProvider {
+            self.attachmentScanProvider = attachmentScanProvider
+        } else if let attachmentJobsProvider {
+            self.attachmentScanProvider = {
+                FeedbackAttachmentMetadataScanResult(jobs: attachmentJobsProvider(), unreadableIncidentIDs: [], corruptIncidentIDs: [])
+            }
+        } else {
+            self.attachmentScanProvider = { FeedbackAttachmentJob.scanAllMetadata() }
+        }
         self.beforeInitialLoadHook = beforeInitialLoadHook
         self.github = FeedbackGitHubClient(session: session, now: now)
         self.openURL = openURL
@@ -356,7 +535,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             do {
                 if let loaded = try FeedbackFollowUpState.loadIfPresent(from: file) {
                     state = loaded
-                    loadedFromDiskIncidents = Set(loaded.reports.map(\.incident))
+                    recordDurableSnapshotBaseline(loaded)
                 }
             } catch {
                 historyUnavailable = true
@@ -364,7 +543,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 status = msg
                 recordFailure(key: .historyLoad, stage: "follow-up-load", error: error, message: msg, recoveryTitle: "Reload Feedback History")
             }
-            attachmentJobs = attachmentJobsProvider()
+            let scan = self.attachmentScanProvider()
+            attachmentJobs = scan.jobs
+            unavailableAttachmentIncidentIDs = scan.unreadableIncidentIDs
+            corruptAttachmentIncidentIDs = scan.corruptIncidentIDs
         }
         jobsObserver = NotificationCenter.default.addObserver(
             forName: FeedbackAttachmentJob.jobsDidChange,
@@ -484,7 +666,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private func loadInitialStateAsync() {
         initialLoadInFlight = true
         let targetFile = file
-        let provider = attachmentJobsProvider
+        let scanner = attachmentScanProvider
         let preLoadHook = beforeInitialLoadHook
         attachmentJobsScanRevision &+= 1
         let capturedJobsRev = attachmentJobsScanRevision
@@ -492,14 +674,16 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         persistenceQueue.async { [weak self] in
             preLoadHook?()
             let loadResult = Result { try FeedbackFollowUpState.loadIfPresent(from: targetFile) }
-            let jobs = provider()
+            let scan = scanner()
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 defer { self.finishPersistWaiterTick() }
                 self.initialLoadInFlight = false
                 if self.attachmentJobsScanRevision == capturedJobsRev {
-                    self.attachmentJobs = jobs
-                    self.pruneObsoleteAttachmentFailures(for: jobs)
+                    self.attachmentJobs = scan.jobs
+                    self.unavailableAttachmentIncidentIDs = scan.unreadableIncidentIDs
+                    self.corruptAttachmentIncidentIDs = scan.corruptIncidentIDs
+                    self.pruneObsoleteAttachmentFailures(for: scan.jobs)
                 }
                 switch loadResult {
                 case .failure(let error):
@@ -515,22 +699,27 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             clearedUnlinkedConflicts: self.pendingClearedUnlinkedConflicts,
                             compact: false
                         )
-                        self.loadedFromDiskIncidents = Set(loaded.reports.map(\.incident))
+                        self.recordDurableSnapshotBaseline(loaded)
                     }
                     self.clearFailure(for: .historyLoad)
                 }
                 NSApp?.dockTile.badgeLabel = self.unreadCount > 0 ? String(self.unreadCount) : nil
-                // Replay any notification clicks queued during startup initial load (H9-29).
+                // Replay any notification clicks queued during startup initial load (H9-29, H10-37).
                 let queuedClicks = self.pendingNotificationClickIDs
                 self.pendingNotificationClickIDs.removeAll()
                 if !queuedClicks.isEmpty {
                     if self.historyUnavailable {
                         self.show()
                     } else {
+                        var openedAny = false
                         for replyID in queuedClicks {
                             if let item = self.state.unread.first(where: { $0.id == replyID }) {
                                 self.open(item)
+                                openedAny = true
                             }
+                        }
+                        if !openedAny {
+                            self.show()
                         }
                     }
                 }
@@ -545,19 +734,17 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     }
 
     /// Coalesced off-main scan of attachment job metadata so opening My Feedback or receiving
-    /// change notifications never stalls `@MainActor` (H8-20). Any completion registered before a
-    /// superseding scan fires only once the latest scan has published `attachmentJobs` and pruned
-    /// obsolete failures.
+    /// change notifications never stalls `@MainActor`, surfacing unreadable/corrupt folders (H8-20, H10-41).
     func reloadAttachmentJobs(completion: (() -> Void)? = nil) {
         if let completion {
             attachmentJobsReloadCompletions.append(completion)
         }
         attachmentJobsScanRevision &+= 1
         let capturedRev = attachmentJobsScanRevision
-        let provider = attachmentJobsProvider
+        let scanner = attachmentScanProvider
         inFlightPersistCount += 1
         persistenceQueue.async { [weak self] in
-            let jobs = provider()
+            let scan = scanner()
             Task { @MainActor [weak self] in
                 guard let self else {
                     completion?()
@@ -565,11 +752,44 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 }
                 defer { self.finishPersistWaiterTick() }
                 guard self.attachmentJobsScanRevision == capturedRev else { return }
-                self.attachmentJobs = jobs
-                self.pruneObsoleteAttachmentFailures(for: jobs)
+                self.attachmentJobs = scan.jobs
+                self.unavailableAttachmentIncidentIDs = scan.unreadableIncidentIDs
+                self.corruptAttachmentIncidentIDs = scan.corruptIncidentIDs
+                self.pruneObsoleteAttachmentFailures(for: scan.jobs)
                 let callbacks = self.attachmentJobsReloadCompletions
                 self.attachmentJobsReloadCompletions.removeAll()
                 for cb in callbacks { cb() }
+            }
+        }
+    }
+
+    /// Explicit local discard for confirmed-corrupt attachment folders surfaced in My Feedback (H10-01, H10-41).
+    func discardCorruptAttachmentFolder(_ incidentID: UUID) {
+        let confirmed: Bool
+        if let hook = confirmCorruptDiscardForTesting {
+            confirmed = hook()
+        } else {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = ErrorFeedback.text("Discard Damaged Local Attachment Record?")
+            alert.informativeText = ErrorFeedback.text("This local upload record is damaged and cannot be used to delete any file already uploaded to the server. Any previously uploaded file may remain available remotely. Discard the damaged local record anyway?")
+            alert.addButton(withTitle: ErrorFeedback.text("Discard Local Record"))
+            alert.addButton(withTitle: ErrorFeedback.text("Cancel"))
+            confirmed = (alert.runModal() == .alertFirstButtonReturn)
+        }
+        guard confirmed else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await FeedbackAttachmentCoordinator.shared.discardCorruptLocalJob(incident: incidentID)
+                self.status = ErrorFeedback.text("Local attachment draft discarded.")
+                self.reloadAttachmentJobs()
+            } catch FeedbackAttachmentError.transientReadError {
+                self.status = ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry.")
+                self.reloadAttachmentJobs()
+            } catch {
+                self.status = ErrorFeedback.text("Could not delete attachment. Keep this window and retry.")
+                self.reloadAttachmentJobs()
             }
         }
     }
@@ -596,6 +816,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         guard effectiveEnabled else { return }
         pendingUntrackedIncidents.remove(incident.id)
         loadedFromDiskIncidents.remove(incident.id)
+        persistedLinkedIssueByIncident.removeValue(forKey: incident.id)
         state.register(incident: incident.id, date: incident.date)
         persistRevision &+= 1
         locallyRegisteredRevision[incident.id] = persistRevision
@@ -617,8 +838,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             persistRevision &+= 1
             persistAsync { [weak self] saved in
                 guard let self, saved, let chosenNumber = resolution.chosenIssueNumber else { return }
-                // Re-associate any uploaded attachment with the post-merge linked Issue number (H7-14, Q7-25, Q8-10).
-                if let newIssue = self.state.reports.first(where: { $0.incident == incident })?.issue?.number,
+                // Re-associate any uploaded attachment ONLY when the persisted `(incident, issueNumber)`
+                // pair on disk matches the chosen Issue number (H7-14, Q7-25, Q8-10, H10-30).
+                if self.persistedLinkedIssueByIncident[incident] == chosenNumber,
+                   let newIssue = self.state.reports.first(where: { $0.incident == incident })?.issue?.number,
                    newIssue == chosenNumber {
                     let client = self.attachmentClientProvider()
                     Task {
@@ -653,6 +876,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
     }
 
+    private static let notificationsDeniedMessageKey = "System notifications are disabled. Enable them in System Settings to receive reply alerts."
+
     func askNotifications() {
         let handleResult: @Sendable (Bool, Error?) -> Void = { [weak self] granted, error in
             Task { @MainActor [weak self] in
@@ -674,10 +899,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 self.clearFailure(for: .notificationAuthorization)
                 if granted {
                     self.notificationsDenied = false
+                    // Clear our own stale notification-denial status text on success without erasing unrelated errors (H10-39).
+                    if self.status == ErrorFeedback.text(Self.notificationsDeniedMessageKey) {
+                        self.status = ""
+                    }
                     self.notifyNewReplies()
                 } else {
                     self.notificationsDenied = true
-                    self.status = ErrorFeedback.text("System notifications are disabled. Enable them in System Settings to receive reply alerts.")
+                    self.status = ErrorFeedback.text(Self.notificationsDeniedMessageKey)
                 }
             }
         }
@@ -733,9 +962,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 case .success(let recovered):
                     if let recovered {
                         self.state.mergeRecoveredDiskHistory(recovered)
-                        self.loadedFromDiskIncidents = Set(recovered.reports.map(\.incident))
+                        self.recordDurableSnapshotBaseline(recovered)
                     } else {
                         self.loadedFromDiskIncidents = []
+                        self.persistedLinkedIssueByIncident = [:]
+                        self.persistedReplyIDsByIssue = [:]
                     }
                     self.historyUnavailable = false
                     self.clearFailure(for: .historyLoad)
@@ -755,9 +986,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         do {
             if let recovered = try FeedbackFollowUpState.loadIfPresent(from: file) {
                 state.mergeRecoveredDiskHistory(recovered)
-                loadedFromDiskIncidents = Set(recovered.reports.map(\.incident))
+                recordDurableSnapshotBaseline(recovered)
             } else {
                 loadedFromDiskIncidents = []
+                persistedLinkedIssueByIncident = [:]
+                persistedReplyIDsByIssue = [:]
             }
             historyUnavailable = false
             if persistSynchronously() {
@@ -803,18 +1036,31 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
     }
 
-    /// Bounded, non-blocking termination flush so quitting while an async save is in flight waits
-    /// for accepted follow-up tracking writes without blocking the main thread (H9-30).
+    /// Bounded, non-blocking termination flush so quitting while an async save is in flight OR while
+    /// unsaved edits accumulated during an unreadable-history outage waits cleanly or reports failure
+    /// without clobbering the unreadable file (H9-30, H10-20).
     func flushPendingPersistenceForTermination(
         timeout: TimeInterval = 2.5,
         completion: @escaping (Bool) -> Void
     ) {
-        guard !historyUnavailable else {
+        guard hasPendingTerminationPersistence else {
             completion(true)
             return
         }
-        guard hasPendingTerminationPersistence else {
-            completion(true)
+        if historyUnavailable {
+            var settled = false
+            let timer = DispatchWorkItem {
+                guard !settled else { return }
+                settled = true
+                completion(false)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeout), execute: timer)
+            retryLoadHistoryAndMergeAsync { ok in
+                guard !settled else { return }
+                settled = true
+                timer.cancel()
+                completion(ok)
+            }
             return
         }
         if hasUnsavedSessionChanges && inFlightWriteCount == 0 {
@@ -872,8 +1118,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             filteredLocal.removeReportForRebase(incident: resetID)
         }
         for report in filteredLocal.reports {
+            // Honor captured disk removals regardless of local link state unless the incident was
+            // explicitly re-registered after `capturedRevision` (H9-27, H10-33).
             if externallyRemoved.contains(report.incident),
-               report.issue == nil,
                (locallyRegisteredRevision[report.incident] ?? 0) <= capturedRevision {
                 filteredLocal.removeReportForRebase(incident: report.incident)
             }
@@ -892,7 +1139,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             compact: false
         )
         state = filteredLocal
-        loadedFromDiskIncidents = onDiskIDs
+        recordDurableSnapshotBaseline(disk)
     }
 
     /// Persists an immutable state snapshot on the serial background persistence worker so cross-process
@@ -967,7 +1214,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     self.clearFailure(for: .historySave)
                     if self.persistRevision == capturedRevision {
                         self.state = merged
-                        self.loadedFromDiskIncidents = Set(merged.reports.map(\.incident))
+                        self.recordDurableSnapshotBaseline(merged)
                         self.pendingUntrackedIncidents.removeAll()
                         self.pendingConflictResolutions.removeAll()
                         self.pendingClearedUnlinkedConflicts.removeAll()
@@ -978,7 +1225,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     } else {
                         // Newer session edits arrived while disk I/O was in flight: apply external removals
                         // against capture-time baseline BEFORE merging newer deltas so untracked reports
-                        // from another instance are never resurrected (H9-27).
+                        // from another instance are never resurrected (H9-27, H10-33).
                         self.rebaseLocalStateOntoDisk(
                             merged,
                             capturedLoadedFromDisk: loadedIDs,
@@ -1022,7 +1269,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 }
             }
             state = merged
-            loadedFromDiskIncidents = Set(merged.reports.map(\.incident))
+            recordDurableSnapshotBaseline(merged)
             pendingUntrackedIncidents.removeAll()
             pendingConflictResolutions.removeAll()
             pendingClearedUnlinkedConflicts.removeAll()
@@ -1110,7 +1357,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 self.persistRevision &+= 1
                 self.persistAsync { [weak self] saved in
                     guard let self, saved else { return }
-                    if self.state.reports.first(where: { $0.incident == incident })?.issue?.number == issue.number {
+                    if self.persistedLinkedIssueByIncident[incident] == issue.number,
+                       self.state.reports.first(where: { $0.incident == incident })?.issue?.number == issue.number {
                         let client = self.attachmentClientProvider()
                         Task {
                             await FeedbackAttachmentCoordinator.shared.associate(incident: incident, issue: issue.number, client: client)
@@ -1148,8 +1396,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
     }
 
-    /// Hydrates a large sidecar document draft off `@MainActor` with typed outcome reporting so
-    /// replaced/unreadable jobs never fail silently (H8-20, H9-34).
+    /// Hydrates a large sidecar document draft off `@MainActor` from the FRESHLY loaded metadata
+    /// and rechecks metadata key + revision after reading sidecars so stale notes or concurrent edits
+    /// are never displayed silently (H8-20, H9-34, H10-42).
     func reviewAttachmentJobWithOutcome(
         _ job: FeedbackAttachmentJob,
         completion: ((AttachmentReviewOutcome) -> Void)? = nil
@@ -1163,8 +1412,24 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         persistenceQueue.async { [weak self] in
             let metaResult = Result { try FeedbackAttachmentJob.loadMetadataIfPresent(incidentID) }
             let hydratedDraft: IncidentDraft?
+            var changedDuringHydration = false
             if case .success(let liveMeta?) = metaResult, liveMeta.key == expectedKey {
-                hydratedDraft = hydrator(job)
+                // Hydrate the freshly loaded `liveMeta` (not the possibly stale list row `job`) (H10-42).
+                let candidateDraft = hydrator(liveMeta)
+                let postMeta = try? FeedbackAttachmentJob.loadMetadataIfPresent(incidentID)
+                if let postMeta,
+                   postMeta.key == liveMeta.key,
+                   postMeta.effectiveRevision == liveMeta.effectiveRevision,
+                   postMeta.fingerprint == liveMeta.fingerprint,
+                   postMeta.zipSHA256 == liveMeta.zipSHA256,
+                   postMeta.notes == liveMeta.notes,
+                   postMeta.includeDiagnostics == liveMeta.includeDiagnostics,
+                   postMeta.sharePublic == liveMeta.sharePublic {
+                    hydratedDraft = candidateDraft
+                } else {
+                    hydratedDraft = nil
+                    changedDuringHydration = true
+                }
             } else {
                 hydratedDraft = nil
             }
@@ -1191,7 +1456,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     )
                     completion?(.readFailed)
                 case .success(let liveMeta):
-                    guard let liveMeta,
+                    guard !changedDuringHydration,
+                          let liveMeta,
                           liveMeta.key == expectedKey,
                           self.deletedAttachmentKeys[incidentID] != expectedKey else {
                         self.clearFailure(for: .attachmentReview(incidentID, expectedKey))
@@ -1394,6 +1660,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         cont.resume(returning: result)
                     }
                 }
+                // Recheck cancellation, generation, and enablement IMMEDIATELY after background classification
+                // so disabling reply checks mid-classification never mutates live state or starts links (H10-32).
+                guard await canContinue() else {
+                    return ([:], [], false, [])
+                }
                 var newlyLinked: [(UUID, Int)] = []
                 if allowAssociateOnComplete {
                     for incident in targetIncidents where !classified.ambiguous.contains(incident) {
@@ -1402,6 +1673,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         try? self.state.associate(incident: incident, candidates: matches, manual: true, compact: false)
                         let after = self.state.reports.first(where: { $0.incident == incident })?.issue?.number
                         if let after, after != before {
+                            // Advance persistRevision immediately at each accepted mutation BEFORE any next await (H10-31).
+                            self.persistRevision &+= 1
                             newlyLinked.append((incident, after))
                         }
                     }
@@ -1430,6 +1703,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             targetIncidents: bucketIDs,
                             allowAssociateOnComplete: true
                         )
+                        guard await canContinue() else { break }
                         if applied.hasMalformed {
                             anyError = true
                             lastSyncError = FeedbackGitHubError.invalidData
@@ -1451,10 +1725,13 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             targetIncidents: oldestIDs,
                             allowAssociateOnComplete: false
                         )
+                        guard await canContinue() else { break }
                         if oldestApplied.hasMalformed {
                             anyError = true
                             lastSyncError = FeedbackGitHubError.invalidData
                         }
+                        let leadingNumber = pageResult.items.first?["number"] as? Int
+                        let leadingUpdated = pageResult.items.first?["updated_at"] as? String
                         for r in oldestInBucket {
                             let matches = oldestApplied.matchesByIncident[r.incident] ?? []
                             let isAmb = oldestApplied.ambiguous.contains(r.incident) || matches.count > 1
@@ -1463,9 +1740,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 nextPage: pageResult.nextPage,
                                 matchedIssues: Array(matches.prefix(2)),
                                 ambiguous: isAmb,
-                                overLimit: pageResult.nextPage > maxTotalDiscoveryPages
+                                overLimit: pageResult.nextPage > maxTotalDiscoveryPages,
+                                firstIssueNumber: leadingNumber,
+                                firstIssueUpdatedAt: leadingUpdated
                             )
                             self.state.updateDiscoveryProgress(incident: r.incident, progress: progress)
+                            self.persistRevision &+= 1
                             acceptedLocalMutations = true
                         }
                         anyHasMorePages = true
@@ -1487,6 +1767,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                     targetIncidents: [newer.incident],
                                     allowAssociateOnComplete: !narrowPage.hasMore
                                 )
+                                guard await canContinue() else { break }
                                 if narrowApplied.hasMalformed {
                                     anyError = true
                                     lastSyncError = FeedbackGitHubError.invalidData
@@ -1508,9 +1789,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                             nextPage: narrowPage.nextPage,
                                             matchedIssues: Array(matches.prefix(2)),
                                             ambiguous: isAmb,
-                                            overLimit: narrowPage.nextPage > maxTotalDiscoveryPages
+                                            overLimit: narrowPage.nextPage > maxTotalDiscoveryPages,
+                                            firstIssueNumber: narrowPage.items.first?["number"] as? Int,
+                                            firstIssueUpdatedAt: narrowPage.items.first?["updated_at"] as? String
                                         )
                                     )
+                                    self.persistRevision &+= 1
                                     acceptedLocalMutations = true
                                     anyHasMorePages = true
                                 }
@@ -1538,7 +1822,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 }
             }
 
-            // 1B: Resume any reports with saved bounded discovery cursors across batches (H9-23).
+            // 1B: Resume any reports with saved bounded discovery cursors across batches (H9-23),
+            // verifying the leading page-1 boundary identity before trusting uniqueness across pages (H10-36).
             for report in resumingReports {
                 guard !rateLimited else { break }
                 guard await canContinue() else { break }
@@ -1546,52 +1831,114 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                       let progress = liveReport.discoveryProgress,
                       !progress.overLimit else { continue }
                 do {
-                    let pageResult = try await self.github.pages(
-                        "issues?state=all&sort=updated&direction=desc&since=\(progress.sinceISO)",
-                        startPage: progress.nextPage,
-                        maxPages: discoveryMaxPages,
-                        shouldContinue: canContinue
-                    )
+                    var effectiveProgress = progress
+                    var restartedFromPage1 = false
+                    var pageResult: (items: [[String: Any]], hasMore: Bool, nextPage: Int)
+                    if progress.nextPage > 1 {
+                        // Probe page 1 (reusing ETag cache when unchanged) to detect page drift on descending
+                        // `sort=updated` before accepting uniqueness on a resumed scan (H10-36).
+                        let boundaryCheck = try await self.github.pages(
+                            "issues?state=all&sort=updated&direction=desc&since=\(progress.sinceISO)",
+                            startPage: 1,
+                            maxPages: 1,
+                            shouldContinue: canContinue
+                        )
+                        guard await canContinue() else { break }
+                        let currentFirstNum = boundaryCheck.items.first?["number"] as? Int
+                        let currentFirstUpd = boundaryCheck.items.first?["updated_at"] as? String
+                        let boundaryMatches = (progress.firstIssueNumber != nil)
+                            && (currentFirstNum == progress.firstIssueNumber)
+                            && (currentFirstUpd == progress.firstIssueUpdatedAt)
+                        if boundaryMatches {
+                            pageResult = try await self.github.pages(
+                                "issues?state=all&sort=updated&direction=desc&since=\(progress.sinceISO)",
+                                startPage: progress.nextPage,
+                                maxPages: discoveryMaxPages,
+                                shouldContinue: canContinue
+                            )
+                        } else {
+                            // Leading page drifted: restart cleanly from page 1 with the new boundary instead
+                            // of blindly auto-linking from shifted pages (H10-36).
+                            restartedFromPage1 = true
+                            effectiveProgress = FeedbackDiscoveryProgress(
+                                sinceISO: progress.sinceISO,
+                                nextPage: 1,
+                                matchedIssues: [],
+                                ambiguous: false,
+                                overLimit: false,
+                                firstIssueNumber: currentFirstNum,
+                                firstIssueUpdatedAt: currentFirstUpd
+                            )
+                            if discoveryMaxPages <= 1 || !boundaryCheck.hasMore {
+                                pageResult = boundaryCheck
+                            } else {
+                                let rest = try await self.github.pages(
+                                    "issues?state=all&sort=updated&direction=desc&since=\(progress.sinceISO)",
+                                    startPage: 2,
+                                    maxPages: discoveryMaxPages - 1,
+                                    shouldContinue: canContinue
+                                )
+                                pageResult = (boundaryCheck.items + rest.items, rest.hasMore, rest.nextPage)
+                            }
+                        }
+                    } else {
+                        pageResult = try await self.github.pages(
+                            "issues?state=all&sort=updated&direction=desc&since=\(progress.sinceISO)",
+                            startPage: progress.nextPage,
+                            maxPages: discoveryMaxPages,
+                            shouldContinue: canContinue
+                        )
+                    }
                     guard await canContinue() else { break }
                     let applied = await applyMatchedBatch(
                         rows: pageResult.items,
                         targetIncidents: [report.incident],
                         allowAssociateOnComplete: false
                     )
+                    guard await canContinue() else { break }
                     if applied.hasMalformed {
                         anyError = true
                         lastSyncError = FeedbackGitHubError.invalidData
                     }
+                    // Safe uniquing so even duplicate numbers in memory can never trap (H10-35).
                     var combinedByNumber: [Int: FeedbackIssue] = Dictionary(
-                        uniqueKeysWithValues: progress.matchedIssues.map { ($0.number, $0) }
+                        effectiveProgress.matchedIssues.map { ($0.number, $0) },
+                        uniquingKeysWith: { first, _ in first }
                     )
                     for m in applied.matchesByIncident[report.incident] ?? [] {
                         combinedByNumber[m.number] = m
                     }
                     let combinedMatches = Array(combinedByNumber.values).sorted { $0.number < $1.number }
-                    let combinedAmbiguous = progress.ambiguous || applied.ambiguous.contains(report.incident) || combinedMatches.count > 1
+                    let combinedAmbiguous = effectiveProgress.ambiguous || applied.ambiguous.contains(report.incident) || combinedMatches.count > 1
+                    let resolvedFirstNum = restartedFromPage1 ? effectiveProgress.firstIssueNumber : (effectiveProgress.firstIssueNumber ?? pageResult.items.first?["number"] as? Int)
+                    let resolvedFirstUpd = restartedFromPage1 ? effectiveProgress.firstIssueUpdatedAt : (effectiveProgress.firstIssueUpdatedAt ?? pageResult.items.first?["updated_at"] as? String)
                     if pageResult.hasMore {
                         self.state.updateDiscoveryProgress(
                             incident: report.incident,
                             progress: FeedbackDiscoveryProgress(
-                                sinceISO: progress.sinceISO,
+                                sinceISO: effectiveProgress.sinceISO,
                                 nextPage: pageResult.nextPage,
                                 matchedIssues: Array(combinedMatches.prefix(2)),
                                 ambiguous: combinedAmbiguous,
-                                overLimit: pageResult.nextPage > maxTotalDiscoveryPages
+                                overLimit: pageResult.nextPage > maxTotalDiscoveryPages,
+                                firstIssueNumber: resolvedFirstNum,
+                                firstIssueUpdatedAt: resolvedFirstUpd
                             )
                         )
+                        self.persistRevision &+= 1
                         acceptedLocalMutations = true
                         anyHasMorePages = true
                     } else {
-                        self.pendingClearedDiscoveryProgress[report.incident] = progress.sinceISO
+                        self.pendingClearedDiscoveryProgress[report.incident] = effectiveProgress.sinceISO
                         self.state.updateDiscoveryProgress(incident: report.incident, progress: nil)
+                        self.persistRevision &+= 1
                         acceptedLocalMutations = true
                         if !combinedAmbiguous && combinedMatches.count == 1 {
                             let before = self.state.reports.first(where: { $0.incident == report.incident })?.issue?.number
                             try? self.state.associate(incident: report.incident, candidates: combinedMatches, manual: true, compact: false)
                             let after = self.state.reports.first(where: { $0.incident == report.incident })?.issue?.number
                             if let after, after != before {
+                                self.persistRevision &+= 1
                                 newlyDiscoveredLinks.append((report.incident, after))
                             }
                         }
@@ -1616,9 +1963,13 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             if acceptedLocalMutations {
                 let phase1Saved = await persistAcceptedPhaseNow()
                 acceptedLocalMutations = false
-                if phase1Saved && !newlyDiscoveredLinks.isEmpty {
+                // Recheck enablement & durable `(incident, issueNumber)` commit BEFORE launching any
+                // attachment association network work (H10-30, H10-32).
+                let stillEnabled = await canContinue()
+                if phase1Saved && !newlyDiscoveredLinks.isEmpty && stillEnabled {
                     for (incID, issueNum) in newlyDiscoveredLinks {
-                        if self.state.reports.first(where: { $0.incident == incID })?.issue?.number == issueNum {
+                        if self.persistedLinkedIssueByIncident[incID] == issueNum,
+                           self.state.reports.first(where: { $0.incident == incID })?.issue?.number == issueNum {
                             Task {
                                 await FeedbackAttachmentCoordinator.shared.associate(incident: incID, issue: issueNum, client: attachmentClient)
                             }
@@ -1642,8 +1993,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     guard let liveReport = self.state.reports.first(where: { $0.incident == incidentID }),
                           let liveIssue = liveReport.issue else { continue }
                     let targetIssueNumber = liveIssue.number
-                    // Associate attachments only for links already confirmed persisted on disk (H9-28).
-                    if self.loadedFromDiskIncidents.contains(incidentID) {
+                    // Associate attachments ONLY when this EXACT `(incidentID, targetIssueNumber)` link
+                    // was confirmed persisted on disk (H9-28, H10-30).
+                    if self.persistedLinkedIssueByIncident[incidentID] == targetIssueNumber {
                         Task {
                             await FeedbackAttachmentCoordinator.shared.associate(incident: incidentID, issue: targetIssueNumber, client: attachmentClient)
                         }
@@ -1696,13 +2048,35 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             lastSyncError = FeedbackGitHubError.invalidData
                             continue
                         }
+                        // Compute watermark across ALL validated comments (including author-only rows)
+                        // so completed author-only scans advance incrementally instead of looping (H10-34).
+                        var batchMaxDate: Date? = cursor?.maxScannedDate
+                        var batchMaxID: Int64? = cursor?.maxScannedID
+                        for r in decodedBatch.replies {
+                            if let existingDate = batchMaxDate {
+                                if r.createdAt > existingDate {
+                                    batchMaxDate = r.createdAt
+                                    batchMaxID = r.id
+                                } else if r.createdAt == existingDate {
+                                    batchMaxID = max(batchMaxID ?? r.id, r.id)
+                                }
+                            } else {
+                                batchMaxDate = r.createdAt
+                                batchMaxID = r.id
+                            }
+                        }
                         self.state.merge(number: targetIssueNumber, replies: decodedBatch.replies, compact: false)
                         if pageResult.hasMore {
                             self.pendingClearedCommentCursors.removeValue(forKey: incidentID)
                             self.state.updateCommentCursor(
                                 incident: incidentID,
                                 issueNumber: targetIssueNumber,
-                                cursor: FeedbackCommentCursor(sinceISO: sinceISO, nextPage: pageResult.nextPage)
+                                cursor: FeedbackCommentCursor(
+                                    sinceISO: sinceISO,
+                                    nextPage: pageResult.nextPage,
+                                    maxScannedDate: batchMaxDate,
+                                    maxScannedID: batchMaxID
+                                )
                             )
                             anyHasMorePages = true
                         } else {
@@ -1710,6 +2084,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 self.pendingClearedCommentCursors[incidentID] = priorCursor.sinceISO
                             }
                             self.state.updateCommentCursor(incident: incidentID, issueNumber: targetIssueNumber, cursor: nil)
+                            if let finalDate = batchMaxDate, let finalID = batchMaxID {
+                                self.state.advanceCommentScanWatermark(number: targetIssueNumber, maxDate: finalDate, maxID: finalID)
+                            }
                         }
                         acceptedLocalMutations = true
                         self.persistRevision &+= 1
@@ -1748,7 +2125,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             let hadSuccess = anySuccess
             let hasMore = anyHasMorePages
             let capturedSyncError = lastSyncError
-            self.notifyNewReplies()
+            // Submit reply notifications ONLY when history persistence succeeded so failed disk saves
+            // never emit dead notifications recorded in UserDefaults dedup log (H10-37).
+            if saved {
+                self.notifyNewReplies()
+            }
             if hadError {
                 await self.github.markRefreshBackoff()
                 let msg = ErrorFeedback.text("Could not check replies. Existing reminders are preserved; checking will resume later.")
@@ -1857,7 +2238,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         let sentSet = Set(notifiedLog)
         for items in grouped.values {
             // Use the SAME newest unread reply for notification click target, in-flight guard, and dedup log (H6-20).
+            // Only notify replies confirmed persisted on disk so failed history saves never emit dead alerts (H10-37).
             guard let target = items.last,
+                  persistedReplyIDsByIssue[target.issue.number]?.contains(target.reply.id) == true,
                   !sentSet.contains(target.id),
                   !inFlightNotificationIDs.contains(target.id) else { continue }
             inFlightNotificationIDs.insert(target.id)
@@ -1891,7 +2274,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     }
 
     /// Handles a reply notification click, queuing it while initial history load is in flight and
-    /// opening My Feedback if history failed to load (H9-29).
+    /// opening My Feedback + refreshing if history failed to load or the clicked reply isn't local yet (H9-29, H10-37).
     func handleNotificationClick(replyID: String) {
         if initialLoadInFlight {
             if !pendingNotificationClickIDs.contains(replyID) {
@@ -1905,6 +2288,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
         if let item = state.unread.first(where: { $0.id == replyID }) {
             open(item)
+        } else {
+            show()
         }
     }
 
@@ -1920,6 +2305,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
     }
 
+    /// Updates retained window title and layout direction when UI language changes (H10-54).
+    func applyLocalizationToWindow() {
+        guard let window else { return }
+        window.title = ErrorFeedback.text("My Feedback")
+        let lang = AppearancePreference.shared.uiLanguage
+        window.contentView?.userInterfaceLayoutDirection = InterfaceLayoutDirection.appKit(for: lang)
+    }
+
     func show() {
         if let hook = showMyFeedbackHookForTesting {
             hook()
@@ -1933,7 +2326,13 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             window.minSize = geometry.minSize
             window.title = ErrorFeedback.text("My Feedback"); window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: FeedbackFollowUpView(controller: self)); window.center(); self.window = window
+            languageCancellable = AppearancePreference.shared.objectWillChange
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    self?.applyLocalizationToWindow()
+                }
         }
+        applyLocalizationToWindow()
         NSApp.activate(ignoringOtherApps: true); window?.makeKeyAndOrderFront(nil); refresh(force: true)
     }
 }
@@ -1972,6 +2371,7 @@ private struct FollowUpFailureBannerView: View {
 
 private struct FeedbackFollowUpView: View {
     @ObservedObject var controller: FeedbackFollowUpController
+    @ObservedObject private var preference = AppearancePreference.shared
     @State private var links: [UUID: String] = [:]
     var body: some View {
         ScrollView(.vertical) {
@@ -2136,9 +2536,39 @@ private struct FeedbackFollowUpView: View {
                     }
                 }
 
-                if !controller.attachmentJobs.isEmpty {
+                if !controller.attachmentJobs.isEmpty || !controller.unavailableAttachmentIncidentIDs.isEmpty || !controller.corruptAttachmentIncidentIDs.isEmpty {
                     Divider()
                     Text(ErrorFeedback.text("Feedback Attachments")).font(.headline)
+                    ForEach(controller.unavailableAttachmentIncidentIDs, id: \.self) { unreadableID in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry."))
+                                    .font(.caption)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text(unreadableID.uuidString).font(.caption2).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Button(ErrorFeedback.text("Retry Reading Attachment")) {
+                                controller.reloadAttachmentJobs()
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    ForEach(controller.corruptAttachmentIncidentIDs, id: \.self) { corruptID in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(ErrorFeedback.text("Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally."))
+                                    .font(.caption)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text(corruptID.uuidString).font(.caption2).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Button(ErrorFeedback.text("Discard Damaged Local Record…")) {
+                                controller.discardCorruptAttachmentFolder(corruptID)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
                     ForEach(controller.attachmentJobs) { job in
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
@@ -2177,7 +2607,7 @@ private struct FeedbackFollowUpView: View {
             .padding(20)
         }
         .frame(minWidth: 460, minHeight: 320)
-        .interfaceLayoutDirection(for: AppearancePreference.shared.uiLanguage)
+        .interfaceLayoutDirection(for: preference.uiLanguage)
     }
 }
 

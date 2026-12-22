@@ -38,19 +38,24 @@ struct FeedbackConflictResolution: Equatable {
 }
 /// Bounded cross-batch Auto-Discovery progress persisted per unlinked report so one stale report
 /// with >2,000 issues in its interval never blocks newer reports and can resume across refreshes (H9-23).
+/// Stores leading page-1 boundary identity so page drift on `sort=updated` restarts safely (H10-36).
 struct FeedbackDiscoveryProgress: Codable, Equatable {
     var sinceISO: String
     var nextPage: Int
     var matchedIssues: [FeedbackIssue] = []
     var ambiguous: Bool = false
     var overLimit: Bool = false
+    var firstIssueNumber: Int? = nil
+    var firstIssueUpdatedAt: String? = nil
 }
 
 /// Separate pagination progress for comment syncing so >2,000 author-only or same-timestamp
-/// comments advance page-by-page instead of repeating page 1 forever (H9-24).
+/// comments advance page-by-page instead of repeating page 1 forever (H9-24, H10-34).
 struct FeedbackCommentCursor: Codable, Equatable {
     var sinceISO: String
     var nextPage: Int
+    var maxScannedDate: Date? = nil
+    var maxScannedID: Int64? = nil
 }
 
 struct FeedbackTrackedReport: Codable, Identifiable {
@@ -695,6 +700,7 @@ struct FeedbackFollowUpState: Codable {
                             dp.nextPage <= Self.maxPersistedPaginationPage,
                             !dp.sinceISO.isEmpty,
                             iso.date(from: dp.sinceISO) != nil,
+                            (dp.firstIssueNumber == nil || dp.firstIssueNumber! > 0),
                             dp.matchedIssues.allSatisfy({ $0.number > 0 }),
                             Set(dp.matchedIssues.map(\.number)).count == dp.matchedIssues.count else {
                           return false

@@ -147,6 +147,7 @@ targets:
       - Sources/Markdown/ResourceLoader.swift
       - Sources/Markdown/QuickLookRegistration.swift
       - Sources/Markdown/QuickLookSelfTest.swift
+      - Sources/Markdown/PromotionAttributionController.swift
       - Sources/Markdown/AppUpdaterController.swift
       - Sources/Markdown/UpdateDelegate.swift
       - Sources/Markdown/InterfaceLayoutDirection.swift

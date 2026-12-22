@@ -19,23 +19,19 @@ case .defaultMDState:
     exit(0)
 
 case .repairQuickLook(let editorStateJSON):
+    let lang = AppearancePreference.readOnlyUILanguage()
+    LocalizationManager.bootstrapInProcess(initialPreference: lang)
     var editors: [String: String]?
     if let json = editorStateJSON {
         guard let data = json.data(using: .utf8),
               let state = try? JSONSerialization.jsonObject(with: data) as? [String: String],
               QuickLookRegistration.validEditorState(state) else {
-            fputs("""
-            Error: invalid --editor-state value.
-            Expected a JSON object mapping Markdown UTIs (net.daringfireball.markdown, public.markdown, net.ia.markdown) to valid bundle identifiers.
-            Next step: generate a valid snapshot with `FluxMarkdown --default-md-state`, or omit `--editor-state` to preserve the current default editors automatically.
-
-            """, stderr)
+            // Use localized validation-stage Quick Look incident guidance without echoing supplied JSON (H10-29).
+            fputs(CLIErrorGuidance.formatInvalidEditorState(languagePreference: lang), stderr)
             exit(2)
         }
         editors = state
     }
-    let lang = AppearancePreference.readOnlyUILanguage()
-    LocalizationManager.bootstrapInProcess(initialPreference: lang)
     let result = QuickLookRegistration.repairCurrentApp(editors: editors)
     FileHandle.standardOutput.write(Data("editor_verification=\(result.editorVerificationStatus.rawValue)\n".utf8))
     for error in result.errors { FileHandle.standardError.write(Data((error + "\n").utf8)) }
@@ -78,6 +74,7 @@ case .exportPDF(let inputPath, let outputPath):
         currentDirectory: FileManager.default.currentDirectoryPath
     )
     exporter.armWallClockDeadline()
+    exporter.installTerminationSignalHandlers()
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     DispatchQueue.main.async {
