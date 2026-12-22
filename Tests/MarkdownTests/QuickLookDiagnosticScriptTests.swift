@@ -88,19 +88,91 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: info), bytes)
     }
 
-    private func readPSField(_ pid: Int32, field: String) -> String {
+    private enum PSProbeResult: Equatable {
+        case running(String)
+        case exited
+        case inspectFailed(String)
+    }
+
+    /// Bounded, typed `/bin/ps` probe that distinguishes confirmed exit, running identity, and
+    /// inspection failure so missing evidence is never misclassified as clean termination (B14-24).
+    private func probePSField(_ pid: Int32, field: String, timeout: TimeInterval = 2.0) -> PSProbeResult {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/ps")
         p.arguments = ["-p", String(pid), "-o", "\(field)="]
         let out = Pipe()
+        let err = Pipe()
         p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return "" }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return String(decoding: data, as: UTF8.self)
+        p.standardError = err
+        do {
+            try p.run()
+        } catch {
+            return .inspectFailed("launch-error:\(error)")
+        }
+        let dataLock = NSLock()
+        var outBytes = Data()
+        var errBytes = Data()
+        let outDone = DispatchSemaphore(value: 0)
+        let errDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let b = out.fileHandleForReading.readDataToEndOfFile()
+            dataLock.lock(); outBytes = b; dataLock.unlock()
+            outDone.signal()
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let b = err.fileHandleForReading.readDataToEndOfFile()
+            dataLock.lock(); errBytes = b; dataLock.unlock()
+            errDone.signal()
+        }
+        let exited = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            p.waitUntilExit()
+            exited.signal()
+        }
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            p.terminate()
+            if exited.wait(timeout: .now() + 0.5) == .timedOut {
+                kill(p.processIdentifier, SIGKILL)
+                _ = exited.wait(timeout: .now() + 0.5)
+            }
+            try? out.fileHandleForReading.close()
+            try? err.fileHandleForReading.close()
+            return .inspectFailed("ps-timeout")
+        }
+        guard outDone.wait(timeout: .now() + 1.0) == .success,
+              errDone.wait(timeout: .now() + 1.0) == .success else {
+            try? out.fileHandleForReading.close()
+            try? err.fileHandleForReading.close()
+            return .inspectFailed("ps-pipe-timeout")
+        }
+        dataLock.lock()
+        let value = String(decoding: outBytes, as: UTF8.self)
             .split(whereSeparator: { $0.isWhitespace })
             .joined(separator: " ")
+        let errText = String(decoding: errBytes, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        dataLock.unlock()
+        if p.terminationStatus == 0 {
+            return value.isEmpty ? .exited : .running(value)
+        }
+        if p.terminationStatus == 1 && value.isEmpty && errText.isEmpty {
+            return .exited
+        }
+        return .inspectFailed("ps-status:\(p.terminationStatus):\(errText)")
+    }
+
+    private func isSameProcessRunning(_ pid: Int32, expectedLstart: String, expectedPPID: String? = nil) -> Bool {
+        guard case .running(let liveLstart) = probePSField(pid, field: "lstart"),
+              liveLstart == expectedLstart else {
+            return false
+        }
+        if let expectedPPID {
+            guard case .running(let livePPID) = probePSField(pid, field: "ppid"),
+                  livePPID == expectedPPID else {
+                return false
+            }
+        }
+        return true
     }
 
     func testCollectorExitsWithSignalStatusAndDoesNotResumeOnSIGTERM() throws {
@@ -115,11 +187,14 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         let startedMarker = directory.appendingPathComponent("pluginkit-started")
         let helperPIDFile = directory.appendingPathComponent("helper.pid")
         let hungPK = directory.appendingPathComponent("hung-pk")
-        // B13-30 & B13-38: Record the helper's own PID so we verify the helper itself is terminated!
+        // B13-30, B13-38, B14-24: Publish ready marker ONLY after PID file write succeeds!
         try """
         #!/bin/bash
-        echo "$$" > "\(helperPIDFile.path).tmp" && mv "\(helperPIDFile.path).tmp" "\(helperPIDFile.path)"
-        touch "\(startedMarker.path)"
+        if echo "$$" > "\(helperPIDFile.path).tmp" && mv "\(helperPIDFile.path).tmp" "\(helperPIDFile.path)"; then
+          touch "\(startedMarker.path)"
+        else
+          exit 91
+        fi
         sleep 30
         """.write(to: hungPK, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hungPK.path)
@@ -140,7 +215,11 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         try process.run()
         let childPID = process.processIdentifier
         let expectedPPID = String(getpid())
-        let expectedLstart = readPSField(childPID, field: "lstart")
+        guard case .running(let expectedLstart) = probePSField(childPID, field: "lstart") else {
+            process.terminate()
+            XCTFail("Failed to capture collector initial process identity")
+            return
+        }
 
         let dataLock = NSLock()
         var captured = Data()
@@ -155,13 +234,17 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
             process.waitUntilExit()
             exited.signal()
         }
+        var trackedHelperPID: Int32? = nil
+        var trackedHelperLstart: String? = nil
         defer {
             // B13-38: Revalidate (pid, ppid, lstart) before any teardown signal and require confirmed exit.
-            if process.isRunning && !expectedLstart.isEmpty
-                && readPSField(childPID, field: "lstart") == expectedLstart
-                && readPSField(childPID, field: "ppid") == expectedPPID {
+            if process.isRunning && isSameProcessRunning(childPID, expectedLstart: expectedLstart, expectedPPID: expectedPPID) {
                 kill(childPID, SIGKILL)
                 _ = exited.wait(timeout: .now() + 3.0)
+            }
+            if let hp = trackedHelperPID, let hl = trackedHelperLstart,
+               isSameProcessRunning(hp, expectedLstart: hl) {
+                kill(hp, SIGKILL)
             }
             try? pipe.fileHandleForReading.close()
         }
@@ -177,23 +260,25 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
             XCTFail("Slow pluginkit step failed to start or collector exited early (isRunning=\(process.isRunning))")
             return
         }
-        let helperPIDText = (try? String(contentsOf: helperPIDFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let helperPID = Int32(helperPIDText)
-        let helperLstart = helperPID.map { readPSField($0, field: "lstart") } ?? ""
+        // B14-24: Require a valid helper PID and initial running identity BEFORE signaling collector!
+        let helperPIDText = try String(contentsOf: helperPIDFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let helperPID = try XCTUnwrap(Int32(helperPIDText), "Invalid helper PID file content: \(helperPIDText)")
+        guard case .running(let helperLstart) = probePSField(helperPID, field: "lstart") else {
+            XCTFail("Failed to verify running helper identity for pid=\(helperPID) before SIGTERM")
+            return
+        }
+        trackedHelperPID = helperPID
+        trackedHelperLstart = helperLstart
 
         // Revalidate (pid, ppid, lstart) before sending SIGTERM!
-        guard !expectedLstart.isEmpty,
-              readPSField(childPID, field: "lstart") == expectedLstart,
-              readPSField(childPID, field: "ppid") == expectedPPID else {
+        guard isSameProcessRunning(childPID, expectedLstart: expectedLstart, expectedPPID: expectedPPID) else {
             XCTFail("Collector process identity changed before SIGTERM")
             return
         }
         kill(childPID, SIGTERM)
 
         if exited.wait(timeout: .now() + 6.0) == .timedOut {
-            if process.isRunning
-                && readPSField(childPID, field: "lstart") == expectedLstart
-                && readPSField(childPID, field: "ppid") == expectedPPID {
+            if process.isRunning && isSameProcessRunning(childPID, expectedLstart: expectedLstart, expectedPPID: expectedPPID) {
                 kill(childPID, SIGKILL)
                 XCTAssertEqual(exited.wait(timeout: .now() + 3.0), .success, "Collector did not terminate after SIGKILL")
             }
@@ -213,10 +298,21 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         )
         XCTAssertFalse(output.contains("selected_preview_provider="), "SIGTERM must terminate without resuming later diagnostic checks")
 
-        // Confirm the slow pluginkit helper itself disappeared after collector SIGTERM (B13-30)!
-        if let helperPID, !helperLstart.isEmpty {
-            let helperDead = readPSField(helperPID, field: "lstart") != helperLstart
-            XCTAssertTrue(helperDead, "Slow pluginkit helper (pid=\(helperPID)) must not survive collector SIGTERM")
+        // B13-30 & B14-24: Confirm the slow pluginkit helper exited (distinguishing confirmed exit / replaced
+        // identity from ps inspection failure with bounded retry).
+        let verifyDeadline = ProcessInfo.processInfo.systemUptime + 3.0
+        var lastProbe: PSProbeResult = .inspectFailed("not-polled")
+        while ProcessInfo.processInfo.systemUptime < verifyDeadline {
+            lastProbe = probePSField(helperPID, field: "lstart")
+            switch lastProbe {
+            case .exited:
+                return
+            case .running(let live) where live != helperLstart:
+                return
+            case .running, .inspectFailed:
+                Thread.sleep(forTimeInterval: 0.05)
+            }
         }
+        XCTFail("Slow pluginkit helper (pid=\(helperPID)) did not confirm exit after collector SIGTERM; lastProbe=\(lastProbe)")
     }
 }

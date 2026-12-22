@@ -423,6 +423,38 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     }
   }
 
+  // B14-06: Reject combining initialize_baseline=true with resolve_pending!=none on stale/missing
+  // state (or with resolve_pending=retry at all), and when initialize_baseline=true with
+  // resolve_pending=none is requested for stale/missing state, rebuild the verified baseline BEFORE
+  // inspecting any obsolete pending record.
+  const requestedResolvePending = String(options.resolvePending || 'none').trim().toLowerCase();
+  const needsReconcileBaseline = allowBaselineInit && (
+    !state.version
+    || (effectiveFloor > 0 && restoredGen < effectiveFloor)
+    || (authGen && authGen.known && authMax === 0 && isEstablishedWatcher)
+  );
+  if (allowBaselineInit && requestedResolvePending !== 'none') {
+    if (needsReconcileBaseline || requestedResolvePending === 'retry') {
+      throw new Error(
+        `Refusing to combine initialize_baseline=true with resolve_pending=${requestedResolvePending} ` +
+        `(restoredGeneration=${restoredGen}, authoritativeFloor=${effectiveFloor}); ` +
+        `run initialize_baseline=true with resolve_pending=none first to rebuild a verified baseline.`
+      );
+    }
+  }
+
+  if (needsReconcileBaseline) {
+    delete state.pending;
+    Object.assign(state, {
+      version: 1,
+      generation: advanceGeneration(state, effectiveFloor),
+      metadata: metadata(issue),
+      comments: Object.fromEntries(comments.map(c => [c.id, c.updated_at])),
+    });
+    save();
+    return { status: 'baseline-initialized', hasPending: false, generation: state.generation };
+  }
+
   const pendingAction = resolvePendingIfRequested(
     state,
     issue,
@@ -438,11 +470,7 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     return { status: 'pending-retrying', hasPending: true, url: state.pending.url, generation: state.generation };
   }
 
-  const needsReconcileBaseline = allowBaselineInit && (
-    (effectiveFloor > 0 && restoredGen < effectiveFloor)
-    || (authGen && authGen.known && authMax === 0 && isEstablishedWatcher)
-  );
-  if (!state.version || needsReconcileBaseline) {
+  if (!state.version) {
     if (!allowBaselineInit) {
       throw new Error('Upstream watch state missing (possible cache eviction); refusing silent baseline reset. Re-run with initialize_baseline=true after manual verification.');
     }

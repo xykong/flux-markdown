@@ -370,11 +370,42 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                     f"({prep_data.get('commit')!r}); refusing to update {portfile}"
                 )
 
-        # Require macports/Portfile to exist BEFORE replacing final_tarball, perform comment-aware
-        # Tcl substitution, and validate rendered Portfile using comment-stripped checks identical
-        # to release-manifest.py so `# sha256 ...` comments can never satisfy substitution (P2-09).
+        # B14-02: Render strictly from the pinned tag/commit Portfile blob (`git show ARCHIVE_COMMIT:macports/Portfile`),
+        # refuse to overwrite a dirty index or working-copy macports/Portfile (preserving user edits!),
+        # and verify the live file was not concurrently edited right before atomic placement.
         if not portfile.is_file():
             sys.exit(f"❌ Missing required macports/Portfile at {portfile}; aborting before replacing tarball")
+
+        def git_portfile_status() -> str:
+            proc = subprocess.run(
+                ["git", "status", "--porcelain=v1", "--", "macports/Portfile"],
+                capture_output=True,
+                text=True,
+                cwd=str(portfile.parent.parent),
+            )
+            if proc.returncode != 0:
+                sys.exit(f"❌ Failed to inspect git status for macports/Portfile: {proc.stderr.strip()}")
+            return proc.stdout.strip()
+
+        dirty_before = git_portfile_status()
+        if dirty_before:
+            sys.exit(
+                f"❌ Refusing to overwrite locally modified or staged macports/Portfile ({dirty_before}); "
+                "your edits were left untouched."
+            )
+
+        pre_write_worktree_bytes = portfile.read_bytes()
+        tag_pf_proc = subprocess.run(
+            ["git", "show", f"{archive_commit}:macports/Portfile"],
+            capture_output=True,
+            cwd=str(portfile.parent.parent),
+        )
+        if tag_pf_proc.returncode != 0:
+            sys.exit(
+                f"❌ Failed to read macports/Portfile from pinned commit {archive_commit[:12]}: "
+                f"{tag_pf_proc.stderr.decode('utf-8', 'replace').strip()}"
+            )
+        tag_pf_text = tag_pf_proc.stdout.decode("utf-8")
 
         def strip_tcl_comments(raw: str) -> str:
             cleaned_lines = []
@@ -404,8 +435,7 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             return "".join(out_lines), total
 
         orig_pf_mode = stat.S_IMODE(portfile.stat().st_mode)
-        orig_pf = portfile.read_text(encoding="utf-8")
-        text = orig_pf
+        text = tag_pf_text
         checks = [
             ("github.setup", r"^([ \t]*github\.setup[ \t]+xykong[ \t]+flux-markdown[ \t]+)\S+([ \t]+v\b)", rf"\g<1>{version}\g<2>"),
             ("rmd160", r"(\brmd160[ \t]+)[0-9a-f]+", rf"\g<1>{rmd160}"),
@@ -438,6 +468,19 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             except OSError:
                 pass
             raise
+
+        # Re-check immediately before committing either file that the working copy / index of
+        # macports/Portfile was not edited after our template read (B14-02).
+        dirty_after = git_portfile_status()
+        if dirty_after or portfile.read_bytes() != pre_write_worktree_bytes:
+            try:
+                os.unlink(ptmp)
+            except OSError:
+                pass
+            sys.exit(
+                "❌ Detected concurrent edit to macports/Portfile during MacPorts export; "
+                "aborting before replacing tarball or Portfile so your edits are preserved."
+            )
 
         # Stage final tarball copy in destination directory, distinguish fresh vs pre-existing tarball,
         # defer HUP/INT/TERM across the two-file swap, remove newly created tar on second-step failure,

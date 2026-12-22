@@ -55,6 +55,21 @@ def validate_export_evidence(export_evidence: dict, actual_candidate_sha: str) -
         raise ValueError(
             f"candidate.pdf SHA-256 mismatch (evidence={expected_candidate_sha!r}, actual={actual_candidate_sha!r})"
         )
+    # B14-20: When structural inspection carries a pdfSha256, require it to match the exact candidate bytes!
+    structure = export_evidence.get('structure')
+    if isinstance(structure, dict) and structure.get('pdfSha256') is not None:
+        struct_sha = str(structure.get('pdfSha256') or '').strip().lower()
+        if struct_sha != actual_candidate_sha:
+            raise ValueError(
+                f"structure.pdfSha256 mismatch (inspected={struct_sha!r}, actual={actual_candidate_sha!r})"
+            )
+    # B14-28: Reject mixed-revision runner evidence when start/end runner commits disagree.
+    start_rc = str(export_evidence.get('runnerStartCommit') or '').strip()
+    end_rc = str(export_evidence.get('runnerEndCommit') or '').strip()
+    if start_rc and end_rc and start_rc != end_rc:
+        raise ValueError(
+            f"Mixed runner revision in app-export-evidence.json (start={start_rc!r}, end={end_rc!r})"
+        )
 
     raw_candidate_commit = str(export_evidence.get('candidateCommit') or '').strip()
     legacy_source_commit = str(export_evidence.get('sourceCommit') or '').strip()
@@ -120,14 +135,30 @@ def validate_export_evidence(export_evidence: dict, actual_candidate_sha: str) -
     }
 
 
-def main() -> int:
-    import fitz
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
     import os
     import tempfile
 
-    root = Path(__file__).resolve().parents[2]
+    fd, tmp = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def build_review_packet(root: Path) -> Path:
+    import fitz
+
     out = root / 'output/pdf/issue64-review'
-    items = out / 'items'; items.mkdir(exist_ok=True)
+    items = out / 'items'; items.mkdir(parents=True, exist_ok=True)
     cases = json.loads((root / 'docs/research/issue64/math-cases.json').read_text())
     reference_path = root / 'output/pdf/issue64-independent-reference.pdf'
     candidate_path = out / 'candidate.pdf'
@@ -173,23 +204,12 @@ def main() -> int:
     hints = ['核对 c 的平方。','核对大于号方向。','根号应覆盖 x²。','三个平方均为上标。','核对上下限、负指数和根号。','核对上下限与分母 2。','应有三行；分式和“条件概率”完整。','矩阵两行两列，分段函数两行。','右侧编号应为 (1)。','显示为 (1)，并对应上一条公式。','E 为粗体，ε 的下标为 0。','故意写错的命令不应成功导出。','三个变量的指数均为 2。']
     def uri_bytes(data: bytes, mime: str) -> str:
         return 'data:' + mime + ';base64,' + base64.b64encode(data).decode()
+    # B14-21: Render ALL crops and HTML into memory FIRST before modifying any visible output!
     crop_buffers: dict[Path, bytes] = {}
     def crop(document, page_number, box, filename, scale):
         path = items / filename
         pix = document[page_number].get_pixmap(matrix=fitz.Matrix(3,3),clip=fitz.Rect(box),alpha=False)
         png_bytes = pix.tobytes('png')
-        fd, tmp = tempfile.mkstemp(prefix=f'.{filename}.', suffix='.tmp', dir=str(items))
-        try:
-            with os.fdopen(fd, 'wb') as fh:
-                fh.write(png_bytes)
-                fh.flush()
-            os.replace(tmp, path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
         crop_buffers[path] = png_bytes
         return f'<button type="button" class="formula-image" aria-label="放大公式"><img alt="公式图像" style="width:{(box[2]-box[0])*scale}px" src="{uri_bytes(png_bytes,"image/png")}"></button>'
     rows=[]
@@ -222,18 +242,8 @@ def main() -> int:
     page_bytes = page.encode('utf-8')
     expected_page_sha = hashlib.sha256(page_bytes).hexdigest()
     index_path = out / 'index.html'
-    fd_idx, tmp_idx = tempfile.mkstemp(prefix='.index.html.', suffix='.tmp', dir=str(out))
-    try:
-        with os.fdopen(fd_idx, 'wb') as fh:
-            fh.write(page_bytes)
-            fh.flush()
-        os.replace(tmp_idx, index_path)
-    except BaseException:
-        try:
-            os.unlink(tmp_idx)
-        except OSError:
-            pass
-        raise
+    manifest_path = out / 'manifest.json'
+
     manifest_files = {
         str(reference_path.relative_to(root)): hashlib.sha256(reference_bytes).hexdigest(),
         str(candidate_path.relative_to(root)): actual_candidate_sha,
@@ -243,6 +253,27 @@ def main() -> int:
     for crop_path in sorted(crop_buffers.keys()):
         manifest_files[str(crop_path.relative_to(root))] = hashlib.sha256(crop_buffers[crop_path]).hexdigest()
     manifest={'layout':'one item per row; reference / actual output / feedback','candidateCommit':candidate_commit or 'unknown','candidateProvenance':candidate_provenance,'candidateExecutableSha256':executable_sha or None,'legacyUnverifiedSourceCommit':(legacy_source_commit if (legacy_source_commit and not candidate_commit) else None),'runnerCommit':runner_commit or None,'reviewerSignOff':False,'originalCases':len(cases),'referencePDF':str(reference_path.relative_to(root)),'referenceCropBoxes':reference_boxes,'candidateCropBoxes':candidate_boxes,'files':manifest_files}
+
+    # B14-21: Atomically invalidate any prior manifest approval BEFORE touching ANY visible file
+    # (crops or index.html) so an interruption or unreadable receipt mid-rebuild can NEVER leave
+    # an old `reviewerSignOff: true` beside newly written crops/HTML!
+    if manifest_path.exists():
+        rebuilding_manifest = {
+            'layout': manifest['layout'],
+            'candidateCommit': manifest['candidateCommit'],
+            'candidateProvenance': manifest['candidateProvenance'],
+            'candidateExecutableSha256': manifest['candidateExecutableSha256'],
+            'runnerCommit': manifest['runnerCommit'],
+            'reviewerSignOff': False,
+            'reviewStatus': 'rebuilding',
+        }
+        _atomic_write_bytes(manifest_path, (json.dumps(rebuilding_manifest, indent=2) + '\n').encode('utf-8'))
+
+    # Atomically publish all staged crops and index.html
+    for crop_path in sorted(crop_buffers.keys()):
+        _atomic_write_bytes(crop_path, crop_buffers[crop_path])
+    _atomic_write_bytes(index_path, page_bytes)
+
     receipt_path = out / 'human-review.json'
     manifest['reviewStatus'] = 'pending'
     if receipt_path.exists():
@@ -295,8 +326,15 @@ def main() -> int:
                     manifest['reviewStatus'] = 'partial'
             else:
                 manifest['reviewStatus'] = 'invalid'
-    (out/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
-    print(out/'index.html')
+
+    # Atomically write + fsync final manifest.json last so it can never be truncated mid-write!
+    _atomic_write_bytes(manifest_path, (json.dumps(manifest, indent=2) + '\n').encode('utf-8'))
+    return index_path
+
+
+def main() -> int:
+    root = Path(__file__).resolve().parents[2]
+    print(build_review_packet(root))
     return 0
 
 

@@ -93,32 +93,148 @@ active_capture_lstart=
 active_guard_pid=
 active_guard_lstart=
 active_wait_pid=
+declare -a unresolved_captures=()
 finished=0
 packaging_failed=0
 PS_BIN="${FLUX_PS_BIN:-/bin/ps}"
+PGREP_BIN="${FLUX_PGREP_BIN:-/usr/bin/pgrep}"
 
+# B14-15: Bound EVERY ps/pgrep invocation with a CLOCK_MONOTONIC deadline so slow or hung
+# process-inspection queries can never exceed capture or cleanup budgets.
+bounded_ps_field() {
+  local pid=$1 field=$2 budget_ms=${3:-400}
+  [ -n "$pid" ] || return 0
+  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+    my ($ps_bin, $pid, $field, $budget_ms) = @ARGV;
+    $budget_ms = 400 unless defined $budget_ms && $budget_ms =~ /^\d+$/ && $budget_ms > 0;
+    my $cpid;
+    $SIG{TERM} = sub { kill("KILL", $cpid) if defined $cpid; exit 143; };
+    $SIG{INT}  = sub { kill("KILL", $cpid) if defined $cpid; exit 130; };
+    pipe(my $r, my $w) or exit 0;
+    $cpid = fork();
+    if (!defined $cpid) { close($r); close($w); exit 0; }
+    if ($cpid == 0) {
+      close($r);
+      open(STDOUT, ">&", $w) or exit 127;
+      open(STDERR, ">", "/dev/null");
+      exec { $ps_bin } ($ps_bin, "-p", $pid, "-o", "${field}=");
+      exit 127;
+    }
+    close($w);
+    my $dl = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
+    my $reaped = 0;
+    while (1) {
+      my $wp = waitpid($cpid, WNOHANG);
+      if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+      last if clock_gettime(CLOCK_MONOTONIC) >= $dl;
+      sleep 0.01;
+    }
+    if (!$reaped) {
+      kill("KILL", $cpid);
+      waitpid($cpid, 0);
+      close($r);
+      exit 0;
+    }
+    my $status = $?;
+    local $/;
+    my $out = <$r> // "";
+    close($r);
+    exit 0 if $status != 0;
+    if ($field eq "lstart") {
+      $out =~ s/\s+/ /g;
+      $out =~ s/^ //;
+      $out =~ s/ $//;
+    } else {
+      $out =~ s/\s+//g;
+    }
+    print $out;
+    exit 0;
+  ' -- "${PS_BIN:-/bin/ps}" "$pid" "$field" "$budget_ms" 2>/dev/null || :
+}
+bounded_pgrep_children() {
+  local ppid=$1 budget_ms=${2:-400}
+  [ -n "$ppid" ] || return 0
+  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+    my ($pgrep_bin, $ppid, $budget_ms) = @ARGV;
+    $budget_ms = 400 unless defined $budget_ms && $budget_ms =~ /^\d+$/ && $budget_ms > 0;
+    my $cpid;
+    $SIG{TERM} = sub { kill("KILL", $cpid) if defined $cpid; exit 143; };
+    $SIG{INT}  = sub { kill("KILL", $cpid) if defined $cpid; exit 130; };
+    pipe(my $r, my $w) or exit 0;
+    $cpid = fork();
+    if (!defined $cpid) { close($r); close($w); exit 0; }
+    if ($cpid == 0) {
+      close($r);
+      open(STDOUT, ">&", $w) or exit 127;
+      open(STDERR, ">", "/dev/null");
+      exec { $pgrep_bin } ($pgrep_bin, "-P", $ppid);
+      exit 127;
+    }
+    close($w);
+    my $dl = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
+    my $reaped = 0;
+    while (1) {
+      my $wp = waitpid($cpid, WNOHANG);
+      if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+      last if clock_gettime(CLOCK_MONOTONIC) >= $dl;
+      sleep 0.01;
+    }
+    if (!$reaped) {
+      kill("KILL", $cpid);
+      waitpid($cpid, 0);
+      close($r);
+      exit 0;
+    }
+    my $status = $?;
+    local $/;
+    my $out = <$r> // "";
+    close($r);
+    exit 0 if $status != 0;
+    my @pids = ($out =~ /\b(\d+)\b/g);
+    print join("\n", @pids) if @pids;
+    exit 0;
+  ' -- "${PGREP_BIN:-/usr/bin/pgrep}" "$ppid" "$budget_ms" 2>/dev/null || :
+}
 pid_lstart() {
-  "${PS_BIN:-/bin/ps}" -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//'
+  bounded_ps_field "$1" lstart "${2:-400}"
 }
 pid_lstart_retry() {
-  local pid=$1 val i=0
+  local pid=$1 total_budget_ms=${2:-600} val i=0 now_ms rem_ms call_ms dl_ms
+  [ "$total_budget_ms" -gt 0 ] 2>/dev/null || return 0
+  dl_ms=$(( $(mono_now_ms) + total_budget_ms ))
   while [ "$i" -lt 4 ]; do
-    val=$(pid_lstart "$pid")
+    now_ms=$(mono_now_ms)
+    rem_ms=$(( dl_ms - now_ms ))
+    [ "$rem_ms" -gt 0 ] || break
+    call_ms=$(( rem_ms < 250 ? rem_ms : 250 ))
+    val=$(pid_lstart "$pid" "$call_ms")
     if [ -n "$val" ]; then printf '%s' "$val"; return 0; fi
     kill -0 "$pid" 2>/dev/null || return 0
+    now_ms=$(mono_now_ms)
+    rem_ms=$(( dl_ms - now_ms ))
+    [ "$rem_ms" -gt 50 ] || break
     sleep 0.05
     i=$((i+1))
   done
 }
 pid_ppid() {
-  "${PS_BIN:-/bin/ps}" -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' '
+  bounded_ps_field "$1" ppid "${2:-400}"
 }
 pid_ppid_retry() {
-  local pid=$1 val i=0
+  local pid=$1 total_budget_ms=${2:-600} val i=0 now_ms rem_ms call_ms dl_ms
+  [ "$total_budget_ms" -gt 0 ] 2>/dev/null || return 0
+  dl_ms=$(( $(mono_now_ms) + total_budget_ms ))
   while [ "$i" -lt 4 ]; do
-    val=$(pid_ppid "$pid")
+    now_ms=$(mono_now_ms)
+    rem_ms=$(( dl_ms - now_ms ))
+    [ "$rem_ms" -gt 0 ] || break
+    call_ms=$(( rem_ms < 250 ? rem_ms : 250 ))
+    val=$(pid_ppid "$pid" "$call_ms")
     if [ -n "$val" ]; then printf '%s' "$val"; return 0; fi
     kill -0 "$pid" 2>/dev/null || return 0
+    now_ms=$(mono_now_ms)
+    rem_ms=$(( dl_ms - now_ms ))
+    [ "$rem_ms" -gt 50 ] || break
     sleep 0.05
     i=$((i+1))
   done
@@ -128,14 +244,24 @@ mono_now_ms() {
 }
 WAIT_TIMED_OUT=0
 WAIT_EXIT_CODE=0
-# B13-32: Enforce ONE absolute CLOCK_MONOTONIC deadline where BOTH ps status queries AND sleeps
+# B13-32 & B14-15: Enforce ONE absolute CLOCK_MONOTONIC deadline where BOTH ps status queries AND sleeps
 # are bounded by the remaining budget so slow or blocked ps reads can never overrun cleanup waits.
-wait_bounded() {
-  local pid=$1 max_ticks=$2
+wait_bounded_ms() {
+  local pid=$1 budget_ms=$2
   WAIT_TIMED_OUT=0
   WAIT_EXIT_CODE=0
   [ -n "$pid" ] || return 0
-  local budget_ms=$(( max_ticks * 200 ))
+  if ! [[ "$budget_ms" =~ ^[0-9]+$ ]] || [ "$budget_ms" -le 0 ]; then
+    if kill -0 "$pid" 2>/dev/null; then
+      WAIT_TIMED_OUT=1
+      WAIT_EXIT_CODE=124
+      return 124
+    fi
+    local fast_rc=0
+    wait "$pid" 2>/dev/null || fast_rc=$?
+    WAIT_EXIT_CODE=$fast_rc
+    return 0
+  fi
   local poll_rc=0
   /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
     my ($pid, $budget_ms, $ps_bin) = @ARGV;
@@ -200,17 +326,32 @@ wait_bounded() {
   WAIT_EXIT_CODE=$rc
   return 0
 }
-# B13-28: Terminate owned subtrees TOP-DOWN using a pre-signal verified (pid, lstart) snapshot
-# WITHOUT ever suspending children via SIGSTOP, so a transient ps outage can never leave a process
-# stranded in stopped (T) state AND a live parent can never fork new commands after its children die!
+wait_bounded() {
+  local pid=$1 max_ticks=$2
+  wait_bounded_ms "$pid" $(( max_ticks * 200 ))
+}
+# B13-28 & B14-15: Terminate owned subtrees TOP-DOWN using a pre-signal verified (pid, lstart) snapshot
+# under a bounded cleanup allowance WITHOUT ever suspending children via SIGSTOP.
+_stop_remaining_ms() {
+  local dl_ms=${1:-0} now_ms rem_ms
+  if [ "$dl_ms" -le 0 ] 2>/dev/null; then printf '300'; return 0; fi
+  now_ms=$(mono_now_ms)
+  rem_ms=$(( dl_ms - now_ms ))
+  if [ "$rem_ms" -le 0 ]; then printf '0'; return 1; fi
+  if [ "$rem_ms" -gt 300 ]; then rem_ms=300; fi
+  printf '%s' "$rem_ms"
+  return 0
+}
 _collect_tree_snapshot() {
-  local node=$1 expected_lstart=$2 expected_ppid=${3:-}
-  local cur_lstart cur_ppid child child_lstart
+  local node=$1 expected_lstart=$2 expected_ppid=${3:-} stop_dl_ms=${4:-0}
+  local cur_lstart cur_ppid child child_lstart q_ms
   [ -n "$node" ] && [ -n "$expected_lstart" ] || return 0
-  cur_lstart=$(pid_lstart "$node")
+  q_ms=$(_stop_remaining_ms "$stop_dl_ms") || return 0
+  cur_lstart=$(pid_lstart "$node" "$q_ms")
   [ "$cur_lstart" = "$expected_lstart" ] || return 0
   if [ -n "$expected_ppid" ]; then
-    cur_ppid=$(pid_ppid "$node")
+    q_ms=$(_stop_remaining_ms "$stop_dl_ms") || return 0
+    cur_ppid=$(pid_ppid "$node" "$q_ms")
     if [ -z "$cur_ppid" ]; then
       return 0
     fi
@@ -220,14 +361,17 @@ _collect_tree_snapshot() {
     fi
   fi
   _TREE_NODES+=("${node}|${expected_lstart}|${expected_ppid}")
-  for child in $(/usr/bin/pgrep -P "$node" 2>/dev/null); do
-    child_lstart=$(pid_lstart "$child")
-    [ -n "$child_lstart" ] && _collect_tree_snapshot "$child" "$child_lstart" "$node"
+  q_ms=$(_stop_remaining_ms "$stop_dl_ms") || return 0
+  for child in $(bounded_pgrep_children "$node" "$q_ms"); do
+    q_ms=$(_stop_remaining_ms "$stop_dl_ms") || break
+    child_lstart=$(pid_lstart "$child" "$q_ms")
+    [ -n "$child_lstart" ] && _collect_tree_snapshot "$child" "$child_lstart" "$node" "$stop_dl_ms"
   done
 }
 _signal_verified_node() {
-  local sig=$1 node=$2 expected_lstart=$3 expected_ppid=${4:-} cur_lstart cur_ppid
-  cur_lstart=$(pid_lstart_retry "$node")
+  local sig=$1 node=$2 expected_lstart=$3 expected_ppid=${4:-} stop_dl_ms=${5:-0} cur_lstart cur_ppid q_ms
+  q_ms=$(_stop_remaining_ms "$stop_dl_ms") || return 0
+  cur_lstart=$(pid_lstart_retry "$node" "$q_ms")
   if [ -z "$cur_lstart" ]; then
     return 0
   fi
@@ -236,7 +380,8 @@ _signal_verified_node() {
     return 0
   fi
   if [ -n "$expected_ppid" ]; then
-    cur_ppid=$(pid_ppid_retry "$node")
+    q_ms=$(_stop_remaining_ms "$stop_dl_ms") || return 0
+    cur_ppid=$(pid_ppid_retry "$node" "$q_ms")
     if [ -z "$cur_ppid" ] || [ "$cur_ppid" != "$expected_ppid" ]; then
       [ -n "${safe:-}" ] && [ -d "${safe:-}" ] && echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
       return 0
@@ -245,12 +390,13 @@ _signal_verified_node() {
   kill "-$sig" "$node" 2>/dev/null || :
 }
 stop_tree() {
-  local pid=$1 expected_lstart=${2:-} expected_ppid=${3:-}
+  local pid=$1 expected_lstart=${2:-} expected_ppid=${3:-} budget_ms=${4:-1500}
   [ -n "$pid" ] && [ -n "$expected_lstart" ] || return 0
+  local stop_dl_ms=$(( $(mono_now_ms) + budget_ms ))
   local -a _TREE_NODES=()
-  _collect_tree_snapshot "$pid" "$expected_lstart" "$expected_ppid"
+  _collect_tree_snapshot "$pid" "$expected_lstart" "$expected_ppid" "$stop_dl_ms"
   [ "${#_TREE_NODES[@]}" -gt 0 ] || return 0
-  local entry node nlstart nppid idx=0 any_alive=0 child child_lstart
+  local entry node nlstart nppid idx=0 any_alive=0 child child_lstart q_ms
   # Pass 1: SIGTERM top-down (root first, requiring ppid match on root; snapshotted descendants by lstart).
   for entry in "${_TREE_NODES[@]}"; do
     node="${entry%%|*}"
@@ -258,9 +404,9 @@ stop_tree() {
     nlstart="${rest%%|*}"
     nppid="${rest#*|}"
     if [ "$idx" -eq 0 ]; then
-      _signal_verified_node TERM "$node" "$nlstart" "$nppid"
+      _signal_verified_node TERM "$node" "$nlstart" "$nppid" "$stop_dl_ms"
     else
-      _signal_verified_node TERM "$node" "$nlstart" ""
+      _signal_verified_node TERM "$node" "$nlstart" "" "$stop_dl_ms"
     fi
     idx=$((idx + 1))
   done
@@ -270,9 +416,11 @@ stop_tree() {
     node="${entry%%|*}"
     if kill -0 "$node" 2>/dev/null; then
       any_alive=1
-      for child in $(/usr/bin/pgrep -P "$node" 2>/dev/null); do
-        child_lstart=$(pid_lstart "$child")
-        [ -n "$child_lstart" ] && _signal_verified_node KILL "$child" "$child_lstart" ""
+      q_ms=$(_stop_remaining_ms "$stop_dl_ms") || break
+      for child in $(bounded_pgrep_children "$node" "$q_ms"); do
+        q_ms=$(_stop_remaining_ms "$stop_dl_ms") || break
+        child_lstart=$(pid_lstart "$child" "$q_ms")
+        [ -n "$child_lstart" ] && _signal_verified_node KILL "$child" "$child_lstart" "" "$stop_dl_ms"
       done
     fi
   done
@@ -285,9 +433,9 @@ stop_tree() {
       nppid="${rest#*|}"
       if kill -0 "$node" 2>/dev/null; then
         if [ "$idx" -eq 0 ]; then
-          _signal_verified_node KILL "$node" "$nlstart" "$nppid"
+          _signal_verified_node KILL "$node" "$nlstart" "$nppid" "$stop_dl_ms"
         else
-          _signal_verified_node KILL "$node" "$nlstart" ""
+          _signal_verified_node KILL "$node" "$nlstart" "" "$stop_dl_ms"
         fi
       fi
       idx=$((idx + 1))
@@ -303,39 +451,64 @@ capture() {
   if [ "${IN_BASELINE:-0}" = 1 ] && [ -f "$raw/baseline.stop" ]; then
     exit 143
   fi
-  local label=$1 pid pid_start guard guard_start self_pid status=0 began=$SECONDS
+  local label=$1 pid pid_start="" guard guard_start="" self_pid status=0 began=$SECONDS
   local budget_sec="${CAPTURE_BUDGET_SEC:-5}"
   shift
   self_pid=$(exec /bin/sh -c 'echo $PPID')
-  local wait_ticks
-  wait_ticks=$(/usr/bin/perl -e 'my $b = shift; $b = 5 unless defined $b && $b =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $b > 0; $b = 5 if $b > 5; my $t = int(($b + 1.5) / 0.2) + 1; print($t < 2 ? 2 : $t);' "$budget_sec")
-  local unverified_ticks
-  unverified_ticks=$(/usr/bin/perl -e 'my $b = shift; $b = 5 unless defined $b && $b =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $b > 0; $b = 5 if $b > 5; my $t = int($b / 0.2) + 1; print($t < 2 ? 2 : $t);' "$budget_sec")
+  # B14-15: Start ONE CLOCK_MONOTONIC capture budget BEFORE launch so identity lookups subtract from it!
+  local cap_budget_ms cap_deadline_ms rem_ms id_budget_ms watch_sec wait_ms
+  cap_budget_ms=$(/usr/bin/perl -e 'my $b = shift; $b = 5 unless defined $b && $b =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $b > 0; $b = 5 if $b > 5; print int($b * 1000);' "$budget_sec")
+  cap_deadline_ms=$(( $(mono_now_ms) + cap_budget_ms ))
   printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
   (ulimit -f 32; "$@") <&0 > "$raw/$label.txt" 2>&1 & pid=$!
   active_capture_pid="$pid"
-  pid_start=$(pid_lstart_retry "$pid")
+  rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
+  if [ "$rem_ms" -gt 0 ]; then
+    id_budget_ms=$(( rem_ms < 400 ? rem_ms : 400 ))
+    pid_start=$(pid_lstart_retry "$pid" "$id_budget_ms")
+  fi
   active_capture_lstart="$pid_start"
   if [ -n "$pid_start" ]; then
-    (trap - INT TERM; /usr/bin/perl -MTime::HiRes=sleep -e 'my $b = shift; $b = 5 unless defined $b && $b =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $b > 0; $b = 5 if $b > 5; sleep($b);' "$budget_sec"; if [ "$(pid_lstart "$pid")" = "$pid_start" ] && [ "$(pid_ppid "$pid")" = "$self_pid" ]; then
+    rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
+    [ "$rem_ms" -gt 0 ] || rem_ms=0
+    watch_sec=$(/usr/bin/perl -e 'my $ms = shift; printf "%.3f", ($ms > 0 ? $ms / 1000.0 : 0);' "$rem_ms")
+    (trap - INT TERM; /usr/bin/perl -MTime::HiRes=sleep -e 'my $b = shift; sleep($b) if defined $b && $b > 0;' "$watch_sec"; if [ "$(pid_lstart "$pid" 400)" = "$pid_start" ] && [ "$(pid_ppid "$pid" 400)" = "$self_pid" ]; then
        : > "$raw/$label.timeout"
-       stop_tree "$pid" "$pid_start" "$self_pid"
+       stop_tree "$pid" "$pid_start" "$self_pid" 1500
      fi) </dev/null >/dev/null 2>&1 & guard=$!
     active_guard_pid="$guard"
-    guard_start=$(pid_lstart_retry "$guard")
+    rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
+    if [ "$rem_ms" -gt 0 ]; then
+      id_budget_ms=$(( rem_ms < 300 ? rem_ms : 300 ))
+      guard_start=$(pid_lstart_retry "$guard" "$id_budget_ms")
+    fi
     active_guard_lstart="$guard_start"
-    wait_bounded "$pid" "$wait_ticks" || :
-    if [ "$WAIT_TIMED_OUT" -eq 1 ]; then status=124; else status="$WAIT_EXIT_CODE"; fi
+    rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
+    wait_ms=$(( (rem_ms > 0 ? rem_ms : 0) + 1500 ))
+    wait_bounded_ms "$pid" "$wait_ms" || :
+    if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+      status=124
+      : > "$raw/$label.timeout"
+      # B14-16: Retain timed-out capture identity for final cleanup instead of forgetting it!
+      unresolved_captures+=("${pid}|${pid_start}|${self_pid}|${label}")
+    else
+      status="$WAIT_EXIT_CODE"
+    fi
     active_capture_pid=; active_capture_lstart=
-    stop_tree "$guard" "$guard_start" "$self_pid"; wait_bounded "$guard" 10 || :
+    stop_tree "$guard" "$guard_start" "$self_pid" 1500; wait_bounded "$guard" 10 || :
+    if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+      unresolved_captures+=("${guard}|${guard_start}|${self_pid}|guard-${label}")
+    fi
     active_guard_pid=; active_guard_lstart=
   else
-    # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29).
-    wait_bounded "$pid" "$unverified_ticks" || :
+    # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29, B14-15).
+    rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
+    wait_bounded_ms "$pid" "$rem_ms" || :
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
       status=124
       : > "$raw/$label.timeout"
       printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
+      unresolved_captures+=("${pid}||${self_pid}|${label}")
     else
       status="$WAIT_EXIT_CODE"
     fi
@@ -354,34 +527,62 @@ capture_stdout_only() {
   if [ "${IN_BASELINE:-0}" = 1 ] && [ -f "$raw/baseline.stop" ]; then
     exit 143
   fi
-  local label=$1 pid pid_start guard guard_start self_pid status=0 began=$SECONDS
+  local label=$1 pid pid_start="" guard guard_start="" self_pid status=0 began=$SECONDS
+  local budget_sec="${CAPTURE_BUDGET_SEC:-5}"
   shift
   self_pid=$(exec /bin/sh -c 'echo $PPID')
+  local cap_budget_ms cap_deadline_ms rem_ms id_budget_ms watch_sec wait_ms
+  cap_budget_ms=$(/usr/bin/perl -e 'my $b = shift; $b = 5 unless defined $b && $b =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $b > 0; $b = 5 if $b > 5; print int($b * 1000);' "$budget_sec")
+  cap_deadline_ms=$(( $(mono_now_ms) + cap_budget_ms ))
   printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
   (ulimit -f 32; "$@") <&0 > "$raw/$label.txt" 2> "$raw/$label.stderr" & pid=$!
   active_capture_pid="$pid"
-  pid_start=$(pid_lstart_retry "$pid")
+  rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
+  if [ "$rem_ms" -gt 0 ]; then
+    id_budget_ms=$(( rem_ms < 400 ? rem_ms : 400 ))
+    pid_start=$(pid_lstart_retry "$pid" "$id_budget_ms")
+  fi
   active_capture_lstart="$pid_start"
   if [ -n "$pid_start" ]; then
-    (trap - INT TERM; sleep 5; if [ "$(pid_lstart "$pid")" = "$pid_start" ] && [ "$(pid_ppid "$pid")" = "$self_pid" ]; then
+    rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
+    [ "$rem_ms" -gt 0 ] || rem_ms=0
+    watch_sec=$(/usr/bin/perl -e 'my $ms = shift; printf "%.3f", ($ms > 0 ? $ms / 1000.0 : 0);' "$rem_ms")
+    (trap - INT TERM; /usr/bin/perl -MTime::HiRes=sleep -e 'my $b = shift; sleep($b) if defined $b && $b > 0;' "$watch_sec"; if [ "$(pid_lstart "$pid" 400)" = "$pid_start" ] && [ "$(pid_ppid "$pid" 400)" = "$self_pid" ]; then
        : > "$raw/$label.timeout"
-       stop_tree "$pid" "$pid_start" "$self_pid"
+       stop_tree "$pid" "$pid_start" "$self_pid" 1500
      fi) </dev/null >/dev/null 2>&1 & guard=$!
     active_guard_pid="$guard"
-    guard_start=$(pid_lstart_retry "$guard")
+    rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
+    if [ "$rem_ms" -gt 0 ]; then
+      id_budget_ms=$(( rem_ms < 300 ? rem_ms : 300 ))
+      guard_start=$(pid_lstart_retry "$guard" "$id_budget_ms")
+    fi
     active_guard_lstart="$guard_start"
-    wait_bounded "$pid" 35 || :
-    if [ "$WAIT_TIMED_OUT" -eq 1 ]; then status=124; else status="$WAIT_EXIT_CODE"; fi
+    rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
+    wait_ms=$(( (rem_ms > 0 ? rem_ms : 0) + 1500 ))
+    wait_bounded_ms "$pid" "$wait_ms" || :
+    if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+      status=124
+      : > "$raw/$label.timeout"
+      unresolved_captures+=("${pid}|${pid_start}|${self_pid}|${label}")
+    else
+      status="$WAIT_EXIT_CODE"
+    fi
     active_capture_pid=; active_capture_lstart=
-    stop_tree "$guard" "$guard_start" "$self_pid"; wait_bounded "$guard" 10 || :
+    stop_tree "$guard" "$guard_start" "$self_pid" 1500; wait_bounded "$guard" 10 || :
+    if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+      unresolved_captures+=("${guard}|${guard_start}|${self_pid}|guard-${label}")
+    fi
     active_guard_pid=; active_guard_lstart=
   else
-    # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29).
-    wait_bounded "$pid" 25 || :
+    # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29, B14-15).
+    rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
+    wait_bounded_ms "$pid" "$rem_ms" || :
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
       status=124
       : > "$raw/$label.timeout"
       printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
+      unresolved_captures+=("${pid}||${self_pid}|${label}")
     else
       status="$WAIT_EXIT_CODE"
     fi
@@ -494,6 +695,9 @@ finalize() {
   fi
   active_wait_pid=
   if [ -n "$active_capture_pid" ]; then
+    if [ -z "$active_capture_lstart" ] && [ "$(pid_ppid "$active_capture_pid" 400)" = "$$" ]; then
+      active_capture_lstart=$(pid_lstart "$active_capture_pid" 400)
+    fi
     stop_tree "$active_capture_pid" "$active_capture_lstart" "$$"
     wait_bounded "$active_capture_pid" 15 || :
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
@@ -502,6 +706,9 @@ finalize() {
   fi
   active_capture_pid=; active_capture_lstart=
   if [ -n "$active_guard_pid" ]; then
+    if [ -z "$active_guard_lstart" ] && [ "$(pid_ppid "$active_guard_pid" 400)" = "$$" ]; then
+      active_guard_lstart=$(pid_lstart "$active_guard_pid" 400)
+    fi
     stop_tree "$active_guard_pid" "$active_guard_lstart" "$$"
     wait_bounded "$active_guard_pid" 15 || :
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
@@ -509,6 +716,34 @@ finalize() {
     fi
   fi
   active_guard_pid=; active_guard_lstart=
+  # B14-16: Retry identity-verified cleanup on every previously timed-out capture that was still alive!
+  if [ "${#unresolved_captures[@]}" -gt 0 ]; then
+    local urec upid ustart uppid ulabel urest
+    for urec in "${unresolved_captures[@]}"; do
+      upid="${urec%%|*}"
+      urest="${urec#*|}"
+      ustart="${urest%%|*}"
+      urest="${urest#*|}"
+      uppid="${urest%%|*}"
+      ulabel="${urest#*|}"
+      [ -n "$upid" ] || continue
+      if kill -0 "$upid" 2>/dev/null; then
+        if [ -n "$ustart" ]; then
+          stop_tree "$upid" "$ustart" "$uppid" 1500
+          wait_bounded "$upid" 10 || :
+        else
+          wait_bounded "$upid" 5 || :
+        fi
+        if [ "$WAIT_TIMED_OUT" -eq 1 ] || kill -0 "$upid" 2>/dev/null; then
+          printf '%s cleanupSurvivor=true\n' "$ulabel" >> "$safe/checks.txt"
+          echo 'unresolvedCaptureSurvivor=true' >> "$safe/session.txt"
+        fi
+      else
+        wait "$upid" 2>/dev/null || :
+      fi
+    done
+    unresolved_captures=()
+  fi
   if [ -n "$stream_pid" ] && [ "$stream_dead" = 0 ]; then
     stop_tree "$stream_pid" "$stream_lstart" "$$"
     wait_bounded "$stream_pid" 15 || :
@@ -682,10 +917,10 @@ trap on_exit EXIT
 printf 'collector=%s\nsession=%s\nstartUTC=%s\nrequestedSeconds=%s\nlocation=%s\n' "$VERSION" "$session" "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$duration" "$([ "$app" = /Applications/FluxMarkdown.app ] && echo applications || echo other)" > "$safe/session.txt"
 predicate='subsystem == "org.sparkle-project.Sparkle" OR (subsystem == "com.markdownquicklook.app" AND category == "Updater") OR process == "Autoupdate" OR process == "Updater" OR ((process == "launchd" OR process == "amfid" OR process == "syspolicyd" OR process == "taskgated-helper" OR process == "sandboxd") AND (eventMessage CONTAINS[c] "com.xykong.Markdown" OR eventMessage CONTAINS[c] "FluxMarkdown" OR eventMessage CONTAINS[c] "Autoupdate"))'
 (ulimit -f 8192; exec /usr/bin/log stream --style compact --level debug --predicate "$predicate") > "$raw/events.log" 2>&1 & stream_pid=$!
-stream_lstart=$(pid_lstart_retry "$stream_pid")
+stream_lstart=$(pid_lstart_retry "$stream_pid" 800)
 metadata initial
 baseline & baseline_pid=$!
-baseline_lstart=$(pid_lstart_retry "$baseline_pid")
+baseline_lstart=$(pid_lstart_retry "$baseline_pid" 800)
 sleep 1
 if kill -0 "$stream_pid" 2>/dev/null; then
   echo 'stream=running-coverage-unconfirmed' >> "$safe/session.txt"

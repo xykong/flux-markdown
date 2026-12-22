@@ -729,3 +729,57 @@ test('B13-27: mixed active + higher expired generation inventory enforces max ob
   assert.equal(resEvent.status, 'pending-prepared');
   assert.equal(atFloor.generation, 6);
 });
+
+test('B14-06: initialize_baseline=true combined with resolve_pending=retry on stale state is rejected without promoting obsolete cursor', async () => {
+  const issue = {
+    title: 'Hosting request',
+    state: 'open',
+    labels: [{ name: 'hosting-request' }],
+    html_url: 'https://github.com/xykong/flux-markdown/issues/5412',
+  };
+  const c1 = { id: 1, user: { login: 'u1' }, body: 'first', updated_at: '2026-04-12T01:00:00Z', html_url: 'https://example.com/c1' };
+  const c2 = { id: 2, user: { login: 'u2' }, body: 'second', updated_at: '2026-04-12T02:00:00Z', html_url: 'https://example.com/c2' };
+  const sent = [];
+
+  // Stale generation 2 restored with comment 1 pending, while authoritative floor is 5 (both c1 and c2 already delivered).
+  const staleState = {
+    version: 1,
+    generation: 2,
+    metadata: JSON.stringify({ state: 'open', labels: ['hosting-request'], title: 'Hosting request' }),
+    comments: {},
+    pending: {
+      eventKind: 'comment_created',
+      action: 'created',
+      url: c1.html_url,
+      body: 'first',
+      text: 'first\n' + c1.html_url,
+      nextState: { commentId: '1', updatedAt: c1.updated_at },
+    },
+  };
+
+  assert.throws(
+    () => prepareNextDelivery(structuredClone(staleState), issue, [c1, c2], () => {}, {
+      allowBaselineInit: true,
+      resolvePending: 'retry',
+      authoritativeGeneration: { known: true, maxGeneration: 5, expiredMaxGeneration: 0, expiredCount: 0, artifactCount: 1 },
+    }),
+    /Refusing to combine initialize_baseline=true with resolve_pending=retry/i
+  );
+
+  // Clean baseline rebuild (initialize_baseline=true, resolve_pending=none) advances generation above 5
+  // and commits both comments so the next automatic run sends NOTHING!
+  const rebuilt = structuredClone(staleState);
+  const res = prepareNextDelivery(rebuilt, issue, [c1, c2], () => {}, {
+    allowBaselineInit: true,
+    resolvePending: 'none',
+    authoritativeGeneration: { known: true, maxGeneration: 5, expiredMaxGeneration: 0, expiredCount: 0, artifactCount: 1 },
+  });
+  assert.equal(res.status, 'baseline-initialized');
+  assert.equal(rebuilt.generation, 6);
+  const autoNext = await reconcile(rebuilt, issue, [c1, c2], async (text) => sent.push(text), () => {}, {
+    allowBaselineInit: false,
+    authoritativeGeneration: { known: true, maxGeneration: 6, expiredMaxGeneration: 0, expiredCount: 0, artifactCount: 1 },
+  });
+  assert.equal(autoNext.status, 'up-to-date');
+  assert.deepEqual(sent, []);
+});

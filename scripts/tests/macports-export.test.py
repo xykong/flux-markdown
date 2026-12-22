@@ -69,12 +69,20 @@ class MacPortsExportTests(unittest.TestCase):
         dummy_commit = "a" * 40
         with tempfile.TemporaryDirectory(prefix="flux-mp-fin-") as d:
             tmp = Path(d)
+            repo = tmp / "repo"
+            repo.mkdir()
+            git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            git_env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
+            subprocess.run(["git", "init", "-b", "master"], cwd=repo, env=git_env, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, env=git_env, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, env=git_env, check=True)
             staged = tmp / "staged.tar.gz"
             final_tar = tmp / "out/FluxMarkdown-1.0.2-macports-source.tar.gz"
             final_tar.parent.mkdir(parents=True)
             staged.write_bytes(b"new-tarball-payload")
             final_tar.write_bytes(b"original-tarball-bytes")
-            portfile = tmp / "Portfile"
+            (repo / "macports").mkdir()
+            portfile = repo / "macports/Portfile"
             single_space_pf = (
                 "github.setup xykong flux-markdown 1.0.1 v\n"
                 "checksums rmd160 0000000000000000000000000000000000000000 \\\n"
@@ -82,6 +90,9 @@ class MacPortsExportTests(unittest.TestCase):
                 " size 123\n"
             )
             portfile.write_text(single_space_pf, encoding="utf-8")
+            subprocess.run(["git", "add", "macports/Portfile"], cwd=repo, env=git_env, check=True)
+            subprocess.run(["git", "commit", "-m", "init portfile"], cwd=repo, env=git_env, check=True, capture_output=True)
+            good_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=git_env, text=True).strip()
 
             # 1. Failing openssl dgst MUST leave existing final tarball and Portfile untouched!
             bad_bin = tmp / "badbin"
@@ -89,29 +100,38 @@ class MacPortsExportTests(unittest.TestCase):
             (bad_bin / "openssl").write_text("#!/bin/sh\nexit 41\n", encoding="utf-8")
             (bad_bin / "openssl").chmod(0o755)
             r_openssl = subprocess.run(
-                ["python3", "-", str(staged), str(final_tar), "1.0.2", str(portfile), dummy_commit],
+                ["python3", "-", str(staged), str(final_tar), "1.0.2", str(portfile), good_commit],
                 input=block,
-                env=dict(os.environ, PATH=f"{bad_bin}:{os.environ['PATH']}"),
+                env=dict(git_env, PATH=f"{bad_bin}:{os.environ['PATH']}"),
                 text=True, capture_output=True,
             )
             self.assertNotEqual(r_openssl.returncode, 0)
             self.assertEqual(final_tar.read_bytes(), b"original-tarball-bytes")
             self.assertEqual(portfile.read_text(encoding="utf-8"), single_space_pf)
 
-            # 2. Malformed Portfile (missing sha256) MUST abort BEFORE replacing final tarball!
-            malformed_pf = tmp / "MalformedPortfile"
+            # 2. Malformed Portfile (missing sha256) committed at pinned ref MUST abort BEFORE replacing final tarball!
+            bad_repo = tmp / "bad-repo"
+            bad_repo.mkdir()
+            subprocess.run(["git", "init", "-b", "master"], cwd=bad_repo, env=git_env, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=bad_repo, env=git_env, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=bad_repo, env=git_env, check=True)
+            (bad_repo / "macports").mkdir()
+            malformed_pf = bad_repo / "macports/Portfile"
             malformed_pf.write_text("github.setup xykong flux-markdown 1.0.1 v\nchecksums rmd160 0000000000000000000000000000000000000000 size 123\n", encoding="utf-8")
+            subprocess.run(["git", "add", "macports/Portfile"], cwd=bad_repo, env=git_env, check=True)
+            subprocess.run(["git", "commit", "-m", "malformed"], cwd=bad_repo, env=git_env, check=True, capture_output=True)
+            bad_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=bad_repo, env=git_env, text=True).strip()
             r_bad_pf = subprocess.run(
-                ["python3", "-", str(staged), str(final_tar), "1.0.2", str(malformed_pf), dummy_commit],
-                input=block, text=True, capture_output=True,
+                ["python3", "-", str(staged), str(final_tar), "1.0.2", str(malformed_pf), bad_commit],
+                input=block, env=git_env, text=True, capture_output=True,
             )
             self.assertNotEqual(r_bad_pf.returncode, 0)
             self.assertEqual(final_tar.read_bytes(), b"original-tarball-bytes")
 
             # 3. Single-space Portfile formatting updates all 4 fields AND replaces tarball cleanly!
             r_ok = subprocess.run(
-                ["python3", "-", str(staged), str(final_tar), "1.0.2", str(portfile), dummy_commit],
-                input=block, text=True, capture_output=True,
+                ["python3", "-", str(staged), str(final_tar), "1.0.2", str(portfile), good_commit],
+                input=block, env=git_env, text=True, capture_output=True,
             )
             self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
             self.assertEqual(final_tar.read_bytes(), b"new-tarball-payload")
@@ -126,12 +146,19 @@ class MacPortsExportTests(unittest.TestCase):
         script = (ROOT / "scripts/create_macports_tarball.sh").read_text(encoding="utf-8")
         pattern = r'python3 - "\$STAGED_TARBALL" "\$TARBALL_PATH" "\$VERSION" "\$PORTFILE" "\$ARCHIVE_COMMIT" <<\'PYEOF\'\n(.*?)\nPYEOF'
         block = re.findall(pattern, script, re.DOTALL)[0]
-        dummy_commit = "a" * 40
         with tempfile.TemporaryDirectory(prefix="flux-mp-b515-") as d:
             tmp = Path(d)
+            repo = tmp / "repo"
+            repo.mkdir()
+            git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            git_env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
+            subprocess.run(["git", "init", "-b", "master"], cwd=repo, env=git_env, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, env=git_env, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, env=git_env, check=True)
             staged = tmp / "staged.tar.gz"
             staged.write_bytes(b"fresh-tarball-bytes")
-            portfile = tmp / "Portfile"
+            (repo / "macports").mkdir()
+            portfile = repo / "macports/Portfile"
             portfile.write_text(
                 "github.setup xykong flux-markdown 1.0.1 v\n"
                 "checksums rmd160 0000000000000000000000000000000000000000 \\\n"
@@ -139,6 +166,9 @@ class MacPortsExportTests(unittest.TestCase):
                 " size 123\n",
                 encoding="utf-8",
             )
+            subprocess.run(["git", "add", "macports/Portfile"], cwd=repo, env=git_env, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, env=git_env, check=True, capture_output=True)
+            pin_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=git_env, text=True).strip()
             # 1. Fresh tarball (no pre-existing final_tar): fail 2nd os.replace (Portfile) -> fresh tarball MUST be unlinked!
             fresh_tar = tmp / "out1/FluxMarkdown-1.0.2-macports-source.tar.gz"
             fault1 = tmp / "fault1"
@@ -157,9 +187,9 @@ class MacPortsExportTests(unittest.TestCase):
                 encoding="utf-8",
             )
             r1 = subprocess.run(
-                ["python3", "-", str(staged), str(fresh_tar), "1.0.2", str(portfile), dummy_commit],
+                ["python3", "-", str(staged), str(fresh_tar), "1.0.2", str(portfile), pin_commit],
                 input=block,
-                env=dict(os.environ, PYTHONPATH=str(fault1)),
+                env=dict(git_env, PYTHONPATH=str(fault1)),
                 text=True, capture_output=True,
             )
             self.assertNotEqual(r1.returncode, 0)
@@ -185,9 +215,9 @@ class MacPortsExportTests(unittest.TestCase):
                 encoding="utf-8",
             )
             r2 = subprocess.run(
-                ["python3", "-", str(staged), str(existing_tar), "1.0.2", str(portfile), dummy_commit],
+                ["python3", "-", str(staged), str(existing_tar), "1.0.2", str(portfile), pin_commit],
                 input=block,
-                env=dict(os.environ, PYTHONPATH=str(fault2)),
+                env=dict(git_env, PYTHONPATH=str(fault2)),
                 text=True, capture_output=True,
             )
             self.assertNotEqual(r2.returncode, 0)

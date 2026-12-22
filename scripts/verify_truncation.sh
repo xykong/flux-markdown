@@ -41,24 +41,82 @@ QL_PID=""
 QL_LSTART=""
 
 PS_BIN="${FLUX_PS_BIN:-/bin/ps}"
+mono_now_ms() {
+    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC) * 1000)'
+}
+# B14-15: Bound every ps identity query with a CLOCK_MONOTONIC deadline so a slow/hung ps
+# can never block before wait_bounded starts or during trap cleanup.
+bounded_ps_field() {
+    local pid=$1 field=$2 budget_ms=${3:-400}
+    [ -n "$pid" ] || return 0
+    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+        my ($ps_bin, $pid, $field, $budget_ms) = @ARGV;
+        $budget_ms = 400 unless defined $budget_ms && $budget_ms =~ /^\d+$/ && $budget_ms > 0;
+        pipe(my $r, my $w) or exit 0;
+        my $cpid = fork();
+        if (!defined $cpid) { close($r); close($w); exit 0; }
+        if ($cpid == 0) {
+            close($r);
+            open(STDOUT, ">&", $w) or exit 127;
+            open(STDERR, ">", "/dev/null");
+            exec { $ps_bin } ($ps_bin, "-p", $pid, "-o", "${field}=");
+            exit 127;
+        }
+        close($w);
+        my $dl = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
+        my $reaped = 0;
+        while (1) {
+            my $wp = waitpid($cpid, WNOHANG);
+            if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+            last if clock_gettime(CLOCK_MONOTONIC) >= $dl;
+            sleep 0.01;
+        }
+        if (!$reaped) {
+            kill("KILL", $cpid);
+            waitpid($cpid, 0);
+            close($r);
+            exit 0;
+        }
+        my $status = $?;
+        local $/;
+        my $out = <$r> // "";
+        close($r);
+        exit 0 if $status != 0;
+        if ($field eq "lstart") {
+            $out =~ s/\s+/ /g;
+            $out =~ s/^ //;
+            $out =~ s/ $//;
+        } else {
+            $out =~ s/\s+//g;
+        }
+        print $out;
+        exit 0;
+    ' -- "${PS_BIN:-/bin/ps}" "$pid" "$field" "$budget_ms" 2>/dev/null || true
+}
 pid_lstart() {
-    "${PS_BIN:-/bin/ps}" -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//' || true
+    bounded_ps_field "$1" lstart "${2:-400}"
 }
 pid_lstart_retry() {
-    local pid=$1 val i=0
+    local pid=$1 total_budget_ms=${2:-600} val i=0 now_ms rem_ms call_ms dl_ms
+    [ "$total_budget_ms" -gt 0 ] 2>/dev/null || return 0
+    dl_ms=$(( $(mono_now_ms) + total_budget_ms ))
     while [ "$i" -lt 4 ]; do
-        val=$(pid_lstart "$pid")
+        now_ms=$(mono_now_ms)
+        rem_ms=$(( dl_ms - now_ms ))
+        [ "$rem_ms" -gt 0 ] || break
+        call_ms=$(( rem_ms < 250 ? rem_ms : 250 ))
+        val=$(pid_lstart "$pid" "$call_ms")
         if [ -n "$val" ]; then printf '%s' "$val"; return 0; fi
         kill -0 "$pid" 2>/dev/null || return 0
+        now_ms=$(mono_now_ms)
+        rem_ms=$(( dl_ms - now_ms ))
+        [ "$rem_ms" -gt 50 ] || break
         sleep 0.05
         i=$((i+1))
     done
 }
 pid_ppid() {
-    "${PS_BIN:-/bin/ps}" -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' ' || true
-}
-mono_now_ms() {
-    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC) * 1000)'
+    bounded_ps_field "$1" ppid "${2:-400}"
 }
 WAIT_TIMED_OUT=0
 WAIT_EXIT_CODE=0
@@ -135,13 +193,13 @@ safe_stop_owned() {
     local pid=$1 expected_lstart=${2:-} cur_lstart cur_ppid
     SAFE_STOP_SIGNAL=""
     [ -n "$pid" ] && [ -n "$expected_lstart" ] || return 1
-    cur_lstart=$(pid_lstart "$pid")
-    cur_ppid=$(pid_ppid "$pid")
+    cur_lstart=$(pid_lstart "$pid" 400)
+    cur_ppid=$(pid_ppid "$pid" 400)
     if [ "$cur_lstart" = "$expected_lstart" ] && [ "$cur_ppid" = "$$" ]; then
         if kill -TERM "$pid" 2>/dev/null; then
             SAFE_STOP_SIGNAL="TERM"
             sleep 0.1
-            if [ "$(pid_lstart "$pid")" = "$expected_lstart" ] && [ "$(pid_ppid "$pid")" = "$$" ]; then
+            if [ "$(pid_lstart "$pid" 400)" = "$expected_lstart" ] && [ "$(pid_ppid "$pid" 400)" = "$$" ]; then
                 if kill -KILL "$pid" 2>/dev/null; then
                     SAFE_STOP_SIGNAL="KILL"
                 fi
@@ -206,7 +264,7 @@ fi
 echo "Starting log stream for token $PROBE_TOKEN..."
 "$LOG_BIN" stream --predicate "subsystem == \"com.markdownquicklook.app\" AND category == \"MarkdownPreview\" AND eventMessage CONTAINS \"$PROBE_TOKEN\"" --style compact --timeout 10 > "$LOG_FILE" 2> "$LOG_ERR" &
 LOG_PID=$!
-LOG_LSTART=$(pid_lstart_retry "$LOG_PID")
+LOG_LSTART=$(pid_lstart_retry "$LOG_PID" 600)
 
 echo "Waiting for log stream to attach..."
 sleep 2
@@ -222,7 +280,7 @@ fi
 echo "Triggering QuickLook for probe copy $PROBE_FILE (expected readLimit=$EXPECTED_READ_LIMIT)..."
 "$QLMANAGE_BIN" -p "$PROBE_FILE" > /dev/null 2> "$QL_ERR" &
 QL_PID=$!
-QL_LSTART=$(pid_lstart_retry "$QL_PID")
+QL_LSTART=$(pid_lstart_retry "$QL_PID" 600)
 
 echo "Waiting for preview generation..."
 sleep 5

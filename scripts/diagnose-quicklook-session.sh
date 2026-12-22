@@ -202,57 +202,127 @@ stream_pid=;stream_lstart=
 samples_pid=;samples_lstart=
 capture_pid=;capture_lstart=
 watchdog_pid=;watchdog_lstart=
+declare -a unresolved_captures=()
 finished=0;stop_reason=duration;archive_failed=0
 in_prompt_read=0;interrupted_rc=0
 
-# Avoid `ps | tr | sed` pipelines AND nested function subshells in process-identity helpers:
-# if SIGINT kills `ps`, propagate exit 130 immediately so macOS bash 3.2 WCE can never drop Ctrl+C!
+PS_BIN="${FLUX_PS_BIN:-/bin/ps}"
+PGREP_BIN="${FLUX_PGREP_BIN:-/usr/bin/pgrep}"
+mono_now_ms(){
+ /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC) * 1000)'
+}
+# B14-15: Bound EVERY ps and pgrep query with a CLOCK_MONOTONIC deadline while immediately
+# propagating SIGINT (130) so Ctrl+C is never dropped AND slow/hung ps cannot exceed budgets!
 PID_LSTART=""
 PID_PPID=""
-read_pid_lstart(){
- local raw rc=0
- PID_LSTART=""
- raw=$(/bin/ps -p "$1" -o lstart= 2>/dev/null) || rc=$?
+_BOUNDED_OUT=""
+_run_bounded_inspect(){
+ local budget_ms=$1; shift
+ _BOUNDED_OUT=""
+ local rc=0
+ _BOUNDED_OUT=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+  my ($budget_ms, $bin, @args) = @ARGV;
+  $budget_ms = 400 unless defined $budget_ms && $budget_ms =~ /^\d+$/ && $budget_ms > 0;
+  my $int_hit = 0;
+  my $cpid;
+  $SIG{INT}  = sub { $int_hit = 130; kill("KILL", $cpid) if defined $cpid; };
+  $SIG{TERM} = sub { $int_hit = 143; kill("KILL", $cpid) if defined $cpid; };
+  pipe(my $r, my $w) or exit 1;
+  $cpid = fork();
+  if (!defined $cpid) { close($r); close($w); exit 1; }
+  if ($cpid == 0) {
+   close($r);
+   open(STDOUT, ">&", $w) or exit 127;
+   open(STDERR, ">", "/dev/null");
+   exec { $bin } ($bin, @args);
+   exit 127;
+  }
+  close($w);
+  my $dl = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
+  my $reaped = 0;
+  while (1) {
+   my $wp = waitpid($cpid, WNOHANG);
+   if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+   if ($int_hit || clock_gettime(CLOCK_MONOTONIC) >= $dl) { last; }
+   sleep 0.01;
+  }
+  if (!$reaped) {
+   kill("KILL", $cpid);
+   waitpid($cpid, 0);
+   close($r);
+   exit($int_hit ? $int_hit : 124);
+  }
+  my $status = $?;
+  local $/;
+  my $out = <$r> // "";
+  close($r);
+  exit $int_hit if $int_hit;
+  exit 1 if $status != 0;
+  print $out;
+  exit 0;
+ ' -- "$budget_ms" "$@" 2>/dev/null) || rc=$?
  if [ "$rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
- [ "$rc" -eq 0 ] || return 0
+ return "$rc"
+}
+read_pid_lstart(){
+ local pid=$1 budget_ms=${2:-400}
+ PID_LSTART=""
+ _run_bounded_inspect "$budget_ms" "${PS_BIN:-/bin/ps}" -p "$pid" -o lstart= || return 0
  set -f
  # shellcheck disable=SC2086
- set -- $raw
+ set -- $_BOUNDED_OUT
  set +f
  PID_LSTART="$*"
 }
 read_pid_lstart_retry(){
- local pid=$1 i=0
+ local pid=$1 total_budget_ms=${2:-600} i=0 now_ms rem_ms call_ms dl_ms
  PID_LSTART=""
+ [ "$total_budget_ms" -gt 0 ] 2>/dev/null || return 0
+ dl_ms=$(( $(mono_now_ms) + total_budget_ms ))
  while [ "$i" -lt 4 ]; do
-  read_pid_lstart "$pid"
+  now_ms=$(mono_now_ms)
+  rem_ms=$(( dl_ms - now_ms ))
+  [ "$rem_ms" -gt 0 ] || break
+  call_ms=$(( rem_ms < 250 ? rem_ms : 250 ))
+  read_pid_lstart "$pid" "$call_ms"
   [ -n "$PID_LSTART" ] && return 0
   kill -0 "$pid" 2>/dev/null || return 0
+  now_ms=$(mono_now_ms)
+  rem_ms=$(( dl_ms - now_ms ))
+  [ "$rem_ms" -gt 50 ] || break
   sleep 0.05
   i=$((i+1))
  done
 }
 read_pid_ppid(){
- local raw rc=0
+ local pid=$1 budget_ms=${2:-400}
  PID_PPID=""
- raw=$(/bin/ps -p "$1" -o ppid= 2>/dev/null) || rc=$?
- if [ "$rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
- [ "$rc" -eq 0 ] || return 0
- PID_PPID="${raw//[[:space:]]/}"
+ _run_bounded_inspect "$budget_ms" "${PS_BIN:-/bin/ps}" -p "$pid" -o ppid= || return 0
+ PID_PPID="${_BOUNDED_OUT//[[:space:]]/}"
 }
-pid_lstart(){ read_pid_lstart "$1"; printf '%s' "$PID_LSTART"; }
-PS_BIN="${FLUX_PS_BIN:-/bin/ps}"
+pid_lstart(){ read_pid_lstart "$1" "${2:-400}"; printf '%s' "$PID_LSTART"; }
 WAIT_TIMED_OUT=0
 WAIT_EXIT_CODE=0
 active_wait_pid=
-# B13-32: Absolute CLOCK_MONOTONIC deadline bounding BOTH ps queries AND sleeps by remaining budget,
+# B13-32 & B14-15: Absolute CLOCK_MONOTONIC deadline bounding BOTH ps queries AND sleeps by remaining budget,
 # while preserving immediate SIGINT (130) and SIGTERM (143) responsiveness.
-wait_bounded(){
- local pid=$1 max_ticks=$2
+wait_bounded_ms(){
+ local pid=$1 budget_ms=$2
  WAIT_TIMED_OUT=0
  WAIT_EXIT_CODE=0
  [ -n "$pid" ] || return 0
- local budget_ms=$(( max_ticks * 200 ))
+ if ! [[ "$budget_ms" =~ ^[0-9]+$ ]] || [ "$budget_ms" -le 0 ]; then
+  if kill -0 "$pid" 2>/dev/null; then
+   WAIT_TIMED_OUT=1
+   WAIT_EXIT_CODE=124
+   return 124
+  fi
+  local fast_rc=0
+  wait "$pid" 2>/dev/null || fast_rc=$?
+  if [ "$fast_rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
+  WAIT_EXIT_CODE=$fast_rc
+  return 0
+ fi
  local poll_rc=0
  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
   my ($pid, $budget_ms, $ps_bin) = @ARGV;
@@ -322,11 +392,29 @@ wait_bounded(){
  WAIT_EXIT_CODE=$rc
  return 0
 }
+wait_bounded(){
+ local pid=$1 max_ticks=$2
+ wait_bounded_ms "$pid" $(( max_ticks * 200 ))
+}
+_stop_remaining_ms(){
+ local dl_ms=${1:-0} now_ms rem_ms
+ if [ "$dl_ms" -le 0 ] 2>/dev/null; then printf '300'; return 0; fi
+ now_ms=$(mono_now_ms)
+ rem_ms=$(( dl_ms - now_ms ))
+ if [ "$rem_ms" -le 0 ]; then printf '0'; return 1; fi
+ if [ "$rem_ms" -gt 300 ]; then rem_ms=300; fi
+ printf '%s' "$rem_ms"
+ return 0
+}
 stop_tree(){
- local pid=$1 expected_lstart=${2:-} expected_ppid=${3:-} cur_lstart cur_ppid child child_lstart children="" pg_rc=0
+ local pid=$1 expected_lstart=${2:-} expected_ppid=${3:-} stop_dl_ms=${4:-0} cur_lstart cur_ppid child child_lstart children="" q_ms
  local health_file="${CAPTURE_HEALTH_LOG:-${safe:+$safe/collection-health.txt}}"
  [ -n "$pid" ] && [ -n "$expected_lstart" ] || return 0
- read_pid_lstart "$pid"; cur_lstart="$PID_LSTART"
+ if [ "$stop_dl_ms" -le 0 ] 2>/dev/null; then
+  stop_dl_ms=$(( $(mono_now_ms) + 1500 ))
+ fi
+ q_ms=$(_stop_remaining_ms "$stop_dl_ms") || return 0
+ read_pid_lstart "$pid" "$q_ms"; cur_lstart="$PID_LSTART"
  if [ -z "$cur_lstart" ]; then
   return 0
  fi
@@ -335,20 +423,25 @@ stop_tree(){
   return 0
  fi
  if [ -n "$expected_ppid" ]; then
-  read_pid_ppid "$pid"; cur_ppid="$PID_PPID"
+  q_ms=$(_stop_remaining_ms "$stop_dl_ms") || return 0
+  read_pid_ppid "$pid" "$q_ms"; cur_ppid="$PID_PPID"
   [ -n "$cur_ppid" ] || return 0
   if [ "$cur_ppid" != "$expected_ppid" ]; then
    [ -n "$health_file" ] && [ -d "$(/usr/bin/dirname "$health_file")" ] && printf 'cleanup-identity-mismatch=yes\n' >> "$health_file"
    return 0
   fi
  fi
- children=$(/usr/bin/pgrep -P "$pid" 2>/dev/null) || pg_rc=$?
- if [ "$pg_rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
+ q_ms=$(_stop_remaining_ms "$stop_dl_ms") || return 0
+ if _run_bounded_inspect "$q_ms" "${PGREP_BIN:-/usr/bin/pgrep}" -P "$pid"; then
+  children="$_BOUNDED_OUT"
+ fi
  for child in $children; do
-  read_pid_lstart "$child"; child_lstart="$PID_LSTART"
-  [ -n "$child_lstart" ] && stop_tree "$child" "$child_lstart" "$pid"
+  q_ms=$(_stop_remaining_ms "$stop_dl_ms") || break
+  read_pid_lstart "$child" "$q_ms"; child_lstart="$PID_LSTART"
+  [ -n "$child_lstart" ] && stop_tree "$child" "$child_lstart" "$pid" "$stop_dl_ms"
  done
- read_pid_lstart "$pid"; cur_lstart="$PID_LSTART"
+ q_ms=$(_stop_remaining_ms "$stop_dl_ms") || return 0
+ read_pid_lstart "$pid" "$q_ms"; cur_lstart="$PID_LSTART"
  if [ -z "$cur_lstart" ]; then
   return 0
  fi
@@ -357,7 +450,8 @@ stop_tree(){
   return 0
  fi
  if [ -n "$expected_ppid" ]; then
-  read_pid_ppid "$pid"; cur_ppid="$PID_PPID"
+  q_ms=$(_stop_remaining_ms "$stop_dl_ms") || return 0
+  read_pid_ppid "$pid" "$q_ms"; cur_ppid="$PID_PPID"
   [ -n "$cur_ppid" ] || return 0
   if [ "$cur_ppid" != "$expected_ppid" ]; then
    [ -n "$health_file" ] && [ -d "$(/usr/bin/dirname "$health_file")" ] && printf 'cleanup-identity-mismatch=yes\n' >> "$health_file"
@@ -369,12 +463,14 @@ stop_tree(){
   sleep 0.1 || term_sleep_rc=$?
   if [ "$term_sleep_rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
   # Re-verify BOTH lstart and parent PID after sleep before escalating to SIGKILL (B11-24).
-  read_pid_lstart "$pid"
+  q_ms=$(_stop_remaining_ms "$stop_dl_ms") || return 0
+  read_pid_lstart "$pid" "$q_ms"
   if [ "$PID_LSTART" = "$expected_lstart" ]; then
    if [ -z "$expected_ppid" ]; then
     kill -KILL "$pid" 2>/dev/null || :
    else
-    read_pid_ppid "$pid"
+    q_ms=$(_stop_remaining_ms "$stop_dl_ms") || return 0
+    read_pid_ppid "$pid" "$q_ms"
     if [ "$PID_PPID" = "$expected_ppid" ]; then
      kill -KILL "$pid" 2>/dev/null || :
     elif [ -n "$PID_PPID" ]; then
@@ -386,31 +482,67 @@ stop_tree(){
 }
 capture(){
  local name=$1 limit=$2 health_file="${CAPTURE_HEALTH_LOG:-$safe/collection-health.txt}";shift 2
- local status=0 max_ticks=$(( (limit + 2) * 5 )) self_pid="" self_rc=0 timed_out=no out_lim=no
+ local status=0 self_pid="" self_rc=0 timed_out=no out_lim=no wait_timed_out=0
+ local cap_budget_ms=$(( limit * 1000 )) cap_deadline_ms rem_ms id_budget_ms watch_sec wait_ms
  self_pid=$(exec /bin/sh -c 'echo $PPID') || self_rc=$?
  if [ "$self_rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
  [ -n "$self_pid" ] || self_pid="$$"
+ # B14-15: Start ONE CLOCK_MONOTONIC capture budget BEFORE launching so ps queries subtract from it!
+ cap_deadline_ms=$(( $(mono_now_ms) + cap_budget_ms ))
  (ulimit -f 128;exec "$@") > "$raw/$name.txt" 2> "$raw/$name.stderr" & capture_pid=$!
- read_pid_lstart_retry "$capture_pid"; capture_lstart="$PID_LSTART"
+ capture_lstart=""
+ rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
+ if [ "$rem_ms" -gt 0 ]; then
+  id_budget_ms=$(( rem_ms < 400 ? rem_ms : 400 ))
+  read_pid_lstart_retry "$capture_pid" "$id_budget_ms"; capture_lstart="$PID_LSTART"
+ fi
  if [ -n "$capture_lstart" ]; then
-  (trap - INT TERM; sleep "$limit"; if [ "$(pid_lstart "$capture_pid")" = "$capture_lstart" ] && [ "$(read_pid_ppid "$capture_pid"; printf '%s' "$PID_PPID")" = "$self_pid" ]; then touch "$raw/$name.timeout";stop_tree "$capture_pid" "$capture_lstart" "$self_pid";fi) </dev/null >/dev/null 2>&1 & watchdog_pid=$!
-  read_pid_lstart_retry "$watchdog_pid"; watchdog_lstart="$PID_LSTART"
-  wait_bounded "$capture_pid" "$max_ticks" || :
-  if [ "$WAIT_TIMED_OUT" -eq 1 ]; then status=124; else status="$WAIT_EXIT_CODE"; fi
-  stop_tree "$watchdog_pid" "$watchdog_lstart" "$self_pid"
-  wait_bounded "$watchdog_pid" 10 || :
- else
-  # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29).
-  wait_bounded "$capture_pid" $(( limit * 5 )) || :
+  rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
+  [ "$rem_ms" -gt 0 ] || rem_ms=0
+  watch_sec=$(/usr/bin/perl -e 'my $ms = shift; printf "%.3f", ($ms > 0 ? $ms / 1000.0 : 0);' "$rem_ms")
+  (trap - INT TERM; /usr/bin/perl -MTime::HiRes=sleep -e 'my $b = shift; sleep($b) if defined $b && $b > 0;' "$watch_sec"; if [ "$(pid_lstart "$capture_pid" 400)" = "$capture_lstart" ] && [ "$(read_pid_ppid "$capture_pid" 400; printf '%s' "$PID_PPID")" = "$self_pid" ]; then touch "$raw/$name.timeout";stop_tree "$capture_pid" "$capture_lstart" "$self_pid";fi) </dev/null >/dev/null 2>&1 & watchdog_pid=$!
+  watchdog_lstart=""
+  rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
+  if [ "$rem_ms" -gt 0 ]; then
+   id_budget_ms=$(( rem_ms < 300 ? rem_ms : 300 ))
+   read_pid_lstart_retry "$watchdog_pid" "$id_budget_ms"; watchdog_lstart="$PID_LSTART"
+  fi
+  rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
+  wait_ms=$(( (rem_ms > 0 ? rem_ms : 0) + 2000 ))
+  wait_bounded_ms "$capture_pid" "$wait_ms" || :
   if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
    status=124
+   wait_timed_out=1
+   touch "$raw/$name.timeout"
+   # B14-16: Retain timed-out capture identity for final cleanup instead of forgetting it!
+   unresolved_captures+=("${capture_pid}|${capture_lstart}|${self_pid}|${name}")
+  else
+   status="$WAIT_EXIT_CODE"
+  fi
+  stop_tree "$watchdog_pid" "$watchdog_lstart" "$self_pid"
+  wait_bounded "$watchdog_pid" 10 || :
+  if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+   unresolved_captures+=("${watchdog_pid}|${watchdog_lstart}|${self_pid}|watchdog-${name}")
+  fi
+ else
+  # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29, B14-15).
+  rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
+  wait_bounded_ms "$capture_pid" "$rem_ms" || :
+  if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+   status=124
+   wait_timed_out=1
    touch "$raw/$name.timeout"
    printf '%s identity-unverified-timeout=yes\n' "$name" >> "$health_file"
+   unresolved_captures+=("${capture_pid}||${self_pid}|${name}")
   else
    status="$WAIT_EXIT_CODE"
   fi
  fi
- if [ -f "$raw/$name.timeout" ]; then status=124; timed_out=yes; fi
+ # B14-16: Derive timeout=yes from BOTH the watchdog marker and wait_bounded timeout!
+ if [ -f "$raw/$name.timeout" ] || [ "$wait_timed_out" -eq 1 ] || [ "$status" -eq 124 ]; then
+  status=124
+  timed_out=yes
+ fi
  if [ "$status" = 153 ]; then out_lim=yes; fi
  capture_pid=;capture_lstart=;watchdog_pid=;watchdog_lstart=
  printf '%s exit=%s timeout=%s output-limit=%s\n' "$name" "$status" "$timed_out" "$out_lim" >> "$health_file"
@@ -430,8 +562,39 @@ finish(){
  [ "$finished" = 0 ] || return;finished=1
  trap '' INT TERM
  if [ -n "$active_wait_pid" ];then kill -TERM "$active_wait_pid" 2>/dev/null || :; wait "$active_wait_pid" 2>/dev/null || :; active_wait_pid=; fi
- if [ -n "$capture_pid" ];then stop_tree "$capture_pid" "$capture_lstart" "$$";wait_bounded "$capture_pid" 15 || :;[ "$WAIT_TIMED_OUT" -eq 0 ] || printf 'capture-cleanup-timeout=yes\n' >> "$safe/collection-health.txt";capture_pid=;capture_lstart=;fi
- if [ -n "$watchdog_pid" ];then stop_tree "$watchdog_pid" "$watchdog_lstart" "$$";wait_bounded "$watchdog_pid" 15 || :;[ "$WAIT_TIMED_OUT" -eq 0 ] || printf 'watchdog-cleanup-timeout=yes\n' >> "$safe/collection-health.txt";watchdog_pid=;watchdog_lstart=;fi
+ if [ -n "$capture_pid" ];then
+  if [ -z "$capture_lstart" ];then read_pid_ppid "$capture_pid" 400; if [ "$PID_PPID" = "$$" ];then read_pid_lstart "$capture_pid" 400; capture_lstart="$PID_LSTART"; fi; fi
+  stop_tree "$capture_pid" "$capture_lstart" "$$";wait_bounded "$capture_pid" 15 || :;[ "$WAIT_TIMED_OUT" -eq 0 ] || printf 'capture-cleanup-timeout=yes\n' >> "$safe/collection-health.txt";capture_pid=;capture_lstart=;fi
+ if [ -n "$watchdog_pid" ];then
+  if [ -z "$watchdog_lstart" ];then read_pid_ppid "$watchdog_pid" 400; if [ "$PID_PPID" = "$$" ];then read_pid_lstart "$watchdog_pid" 400; watchdog_lstart="$PID_LSTART"; fi; fi
+  stop_tree "$watchdog_pid" "$watchdog_lstart" "$$";wait_bounded "$watchdog_pid" 15 || :;[ "$WAIT_TIMED_OUT" -eq 0 ] || printf 'watchdog-cleanup-timeout=yes\n' >> "$safe/collection-health.txt";watchdog_pid=;watchdog_lstart=;fi
+ # B14-16: Retry identity-verified cleanup on every previously timed-out capture that was still alive!
+ if [ "${#unresolved_captures[@]}" -gt 0 ]; then
+  local urec upid ustart uppid uname urest
+  for urec in "${unresolved_captures[@]}"; do
+   upid="${urec%%|*}"
+   urest="${urec#*|}"
+   ustart="${urest%%|*}"
+   urest="${urest#*|}"
+   uppid="${urest%%|*}"
+   uname="${urest#*|}"
+   [ -n "$upid" ] || continue
+   if kill -0 "$upid" 2>/dev/null; then
+    if [ -n "$ustart" ]; then
+     stop_tree "$upid" "$ustart" "$uppid"
+     wait_bounded "$upid" 10 || :
+    else
+     wait_bounded "$upid" 5 || :
+    fi
+    if [ "$WAIT_TIMED_OUT" -eq 1 ] || kill -0 "$upid" 2>/dev/null; then
+     printf '%s cleanup-survivor=yes\n' "$uname" >> "$safe/collection-health.txt"
+    fi
+   else
+    wait "$upid" 2>/dev/null || :
+   fi
+  done
+  unresolved_captures=()
+ fi
  if [ -n "$samples_pid" ];then
   sample_state=stopped;kill -0 "$samples_pid" 2>/dev/null || sample_state=exited-early
   stop_tree "$samples_pid" "$samples_lstart" "$$"
@@ -509,7 +672,7 @@ trap 'on_signal terminated 143' TERM
 trap 'finish' EXIT
 predicate="(subsystem == 'com.markdownquicklook.app' AND (eventMessage CONTAINS '$self_token' OR eventMessage CONTAINS '$finder_token')) OR ((process == 'pkd' OR process == 'sandboxd' OR process == 'amfid' OR process == 'syspolicyd') AND eventMessage CONTAINS 'com.xykong.Markdown')"
 (ulimit -f 4096;exec /usr/bin/log stream --style ndjson --level debug --predicate "$predicate") > "$raw/events.jsonl" 2> "$raw/stream.stderr" & stream_pid=$!
-read_pid_lstart_retry "$stream_pid"; stream_lstart="$PID_LSTART"
+read_pid_lstart_retry "$stream_pid" 800; stream_lstart="$PID_LSTART"
 (
  ulimit -f 1024
  sample=0
@@ -521,7 +684,7 @@ read_pid_lstart_retry "$stream_pid"; stream_lstart="$PID_LSTART"
   sleep 2
  done
 ) > "$raw/processes.txt" 2> "$raw/processes.stderr" & samples_pid=$!
-read_pid_lstart_retry "$samples_pid"; samples_lstart="$PID_LSTART"
+read_pid_lstart_retry "$samples_pid" 800; samples_lstart="$PID_LSTART"
 capture baseline 8 "$exe" --quicklook-diagnostics || :
 if ! /usr/bin/grep -qx -- '- diagnosticSessionSchema: 2' "$raw/baseline.txt";then
  echo 'This app does not advertise stage tracing. Missing stages will remain unconfirmed; no repair is needed just to collect.'

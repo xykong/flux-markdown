@@ -392,15 +392,34 @@ else
     fi
     if [ -f "$APPCAST_FILE" ]; then
         python3 - "$APPCAST_FILE" "$build" <<'PY'
-import sys, xml.etree.ElementTree as ET
+import re, sys, xml.etree.ElementTree as ET
 path, new_build = sys.argv[1], int(sys.argv[2])
 NS = {'s': 'http://www.andymatuschak.org/xml-namespaces/sparkle'}
+SPARKLE_VER_ATTR = f"{{{NS['s']}}}version"
 root = ET.parse(path).getroot()
 max_build = 0
-for item in root.findall('./channel/item'):
-    val = item.findtext('s:version', namespaces=NS)
-    if val and val.isdigit():
-        max_build = max(max_build, int(val))
+for idx, item in enumerate(root.findall('./channel/item'), start=1):
+    ver_elem = item.find('s:version', namespaces=NS)
+    enclosures = item.findall('enclosure')
+    attr_vals = [e.attrib[SPARKLE_VER_ATTR] for e in enclosures if SPARKLE_VER_ATTR in e.attrib]
+    raw_candidates = []
+    if ver_elem is not None:
+        raw_candidates.append(ver_elem.text or '')
+    raw_candidates.extend(attr_vals)
+    if not raw_candidates:
+        continue
+    parsed = set()
+    for raw_val in raw_candidates:
+        trimmed = raw_val.strip()
+        if not re.fullmatch(r'[0-9]+', trimmed):
+            sys.exit(f"❌ Error: Historical appcast item #{idx} has invalid <sparkle:version> ({raw_val!r}); refusing release.")
+        parsed.add(int(trimmed))
+    if len(parsed) != 1:
+        sys.exit(f"❌ Error: Historical appcast item #{idx} has conflicting sparkle:version values ({raw_candidates!r}); refusing release.")
+    item_build = next(iter(parsed))
+    if item_build == new_build:
+        sys.exit(f"❌ Error: New Sparkle build ({new_build}) duplicates historical appcast build ({item_build}).")
+    max_build = max(max_build, item_build)
 if new_build <= max_build:
     sys.exit(f"❌ Error: New Sparkle build ({new_build}) must exceed highest published appcast build ({max_build}).")
 PY
@@ -630,10 +649,11 @@ if cl_sha != prep.get('changelog_sha256'):
 PY_PREPUSH
 python3 scripts/release-manifest.py verify-history --prep-only "$TAG_COMMIT" "$APPROVED_PUSH_COMMIT"
 
-# B13-01: On --resume when HEAD has a post-tag Portfile commit, validate that outgoing Portfile
+# B13-01 & B14-03: On --resume when HEAD has a post-tag Portfile commit, validate that outgoing Portfile
 # blob against the retained verified digest AND staged tarball BEFORE pushing it to origin/master.
-# If the binding is missing or mismatched (e.g. previous exporter check rejected the blob), hold back
-# the branch update to TAG_COMMIT until regeneration passes verify-portfile-blob!
+# If the binding is missing or mismatched, hold back the branch push to TAG_COMMIT—and if remote master
+# ALREADY sits at our permitted post-tag head APPROVED_PUSH_COMMIT, defer any branch update (never attempt
+# a non-fast-forward rewind!) until local MacPorts regeneration and verification complete.
 INITIAL_MASTER_PUSH_COMMIT="$APPROVED_PUSH_COMMIT"
 PORTFILE_DIGEST_FILE="build/artifacts/.portfile-verified-v${NEW_FULL_VERSION}.sha256"
 if [ "$APPROVED_PUSH_COMMIT" != "$TAG_COMMIT" ]; then
@@ -643,7 +663,7 @@ if [ "$APPROVED_PUSH_COMMIT" != "$TAG_COMMIT" ]; then
     fi
     if [[ "$RETAINED_PORTFILE_SHA" =~ ^[0-9a-f]{64}$ ]] \
         && [ -f "build/artifacts/FluxMarkdown-${NEW_FULL_VERSION}-macports-source.tar.gz" ] \
-        && python3 scripts/release-manifest.py verify-portfile-blob "$APPROVED_PUSH_COMMIT" "$NEW_FULL_VERSION" "$RETAINED_PORTFILE_SHA" >/dev/null 2>&1; then
+        && python3 scripts/release-manifest.py verify-portfile-blob "$APPROVED_PUSH_COMMIT" "$NEW_FULL_VERSION" "$RETAINED_PORTFILE_SHA" "$TAG_COMMIT" >/dev/null 2>&1; then
         INITIAL_MASTER_PUSH_COMMIT="$APPROVED_PUSH_COMMIT"
     else
         echo "ℹ️  Holding back unverified post-tag Portfile commit ${APPROVED_PUSH_COMMIT:0:12} until MacPorts regeneration verifies it."
@@ -651,16 +671,21 @@ if [ "$APPROVED_PUSH_COMMIT" != "$TAG_COMMIT" ]; then
     fi
 fi
 
-# Atomically push the EXACT pinned verified commit OID and EXACT tag object OID (never mutable names) to origin (B9-02, B10-06, B13-01).
+# Atomically push the EXACT pinned verified commit OID and EXACT tag object OID (never mutable names) to origin (B9-02, B10-06, B13-01, B14-03).
 REMOTE_MASTER_BEFORE_PUSH=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
+EXPECTED_REMOTE_MASTER_AFTER_INITIAL="$INITIAL_MASTER_PUSH_COMMIT"
 if [ "$INITIAL_MASTER_PUSH_COMMIT" = "$TAG_COMMIT" ] && [ -n "$REMOTE_MASTER_BEFORE_PUSH" ] && [ "$REMOTE_MASTER_BEFORE_PUSH" = "$TAG_COMMIT" ]; then
     git push origin "${TAG_OBJECT_OID}:refs/tags/$TAG"
+elif [ "$INITIAL_MASTER_PUSH_COMMIT" = "$TAG_COMMIT" ] && [ "$APPROVED_PUSH_COMMIT" != "$TAG_COMMIT" ] && [ -n "$REMOTE_MASTER_BEFORE_PUSH" ] && [ "$REMOTE_MASTER_BEFORE_PUSH" = "$APPROVED_PUSH_COMMIT" ]; then
+    echo "ℹ️  Remote origin/master already matches permitted post-tag head ${APPROVED_PUSH_COMMIT:0:12}; deferring branch update until MacPorts regeneration completes."
+    git push origin "${TAG_OBJECT_OID}:refs/tags/$TAG"
+    EXPECTED_REMOTE_MASTER_AFTER_INITIAL="$APPROVED_PUSH_COMMIT"
 else
     git push --atomic origin "${INITIAL_MASTER_PUSH_COMMIT}:refs/heads/master" "${TAG_OBJECT_OID}:refs/tags/$TAG"
 fi
 REMOTE_MASTER_OID=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
-if [ -z "$REMOTE_MASTER_OID" ] || [ "$REMOTE_MASTER_OID" != "$INITIAL_MASTER_PUSH_COMMIT" ]; then
-    echo "❌ Remote origin/master (${REMOTE_MASTER_OID:-<empty>}) does not match pushed commit ($INITIAL_MASTER_PUSH_COMMIT)." >&2
+if [ -z "$REMOTE_MASTER_OID" ] || [ "$REMOTE_MASTER_OID" != "$EXPECTED_REMOTE_MASTER_AFTER_INITIAL" ]; then
+    echo "❌ Remote origin/master (${REMOTE_MASTER_OID:-<empty>}) does not match expected commit ($EXPECTED_REMOTE_MASTER_AFTER_INITIAL)." >&2
     exit 1
 fi
 REMOTE_TAG_INFO=$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
@@ -705,7 +730,7 @@ fi
 VERSIONED_ARTIFACT_DIR="build/artifacts/v${NEW_FULL_VERSION}"
 mkdir -p "$VERSIONED_ARTIFACT_DIR"
 VERSIONED_DMG_PATH="${VERSIONED_ARTIFACT_DIR}/FluxMarkdown.dmg"
-RELEASE_HOLDING_LOCK=1 RELEASE_PACKAGE_COMMIT="$TAG_COMMIT" RELEASE_DMG_OUTPUT="$VERSIONED_DMG_PATH" ./scripts/create_dmg.sh
+RELEASE_HOLDING_LOCK=1 RELEASE_PACKAGE_COMMIT="$TAG_COMMIT" RELEASE_APP_COMMIT="$TAG_COMMIT" RELEASE_DMG_OUTPUT="$VERSIONED_DMG_PATH" ./scripts/create_dmg.sh
 
 if [ ! -f "$VERSIONED_DMG_PATH" ]; then
     echo "❌ Error: Versioned DMG not found at $VERSIONED_DMG_PATH" >&2
@@ -721,7 +746,13 @@ echo "📦 Building MacPorts source tarball..."
 MACPORTS_TARBALL="build/artifacts/FluxMarkdown-${NEW_FULL_VERSION}-macports-source.tar.gz"
 PORTFILE_PUSH_COMMIT="$APPROVED_PUSH_COMMIT"
 PORTFILE_DIGEST_FILE="build/artifacts/.portfile-verified-v${NEW_FULL_VERSION}.sha256"
-rm -f "$PORTFILE_DIGEST_FILE" || true
+# B14-02: Refuse to overwrite or commit concurrent working-tree / staged edits to macports/Portfile.
+if [ -n "$(git status --porcelain=v1 -- macports/Portfile)" ]; then
+    echo "❌ Error: macports/Portfile has local unstaged or staged edits; preserving your changes and aborting release preparation." >&2
+    exit 1
+fi
+# B14-03: Preserve the last verified tarball and digest receipt until a replacement pair and
+# manifest are durable; write the new digest atomically only after export succeeds!
 if FLUX_PORTFILE_DIGEST_OUT="$PORTFILE_DIGEST_FILE" ./scripts/create_macports_tarball.sh "$NEW_FULL_VERSION" --commit "$TAG_COMMIT"; then
     echo "✅ MacPorts tarball created: $MACPORTS_TARBALL"
     EXPECTED_PORTFILE_SHA=""
@@ -739,11 +770,10 @@ if FLUX_PORTFILE_DIGEST_OUT="$PORTFILE_DIGEST_FILE" ./scripts/create_macports_ta
             git add -- macports/Portfile
             git commit --only -m "chore(macports): update Portfile checksums for $TAG" -- macports/Portfile
             PORTFILE_PUSH_COMMIT=$(git rev-parse --verify HEAD)
-            # B12-05 & B12-14: Verify prep-only post-tag history (no appcast changes) AND validate
-            # the exact committed Portfile Git blob against both the frozen exporter digest and the
-            # final tarball BEFORE pushing to origin/master!
+            # B12-05, B12-14, B14-02: Verify prep-only post-tag history AND validate the exact committed
+            # Portfile Git blob against independent tag derivation, frozen exporter digest, and final tarball!
             python3 scripts/release-manifest.py verify-history --prep-only "$TAG_COMMIT" "$PORTFILE_PUSH_COMMIT"
-            python3 scripts/release-manifest.py verify-portfile-blob "$PORTFILE_PUSH_COMMIT" "$NEW_FULL_VERSION" "$EXPECTED_PORTFILE_SHA"
+            python3 scripts/release-manifest.py verify-portfile-blob "$PORTFILE_PUSH_COMMIT" "$NEW_FULL_VERSION" "$EXPECTED_PORTFILE_SHA" "$TAG_COMMIT"
             git push origin "${PORTFILE_PUSH_COMMIT}:refs/heads/master"
             REMOTE_AFTER_PF=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
             if [ -z "$REMOTE_AFTER_PF" ] || [ "$REMOTE_AFTER_PF" != "$PORTFILE_PUSH_COMMIT" ]; then
@@ -752,8 +782,8 @@ if FLUX_PORTFILE_DIGEST_OUT="$PORTFILE_DIGEST_FILE" ./scripts/create_macports_ta
             fi
             echo "✅ macports/Portfile committed"
         else
-            python3 scripts/release-manifest.py verify-portfile-blob "$PORTFILE_PUSH_COMMIT" "$NEW_FULL_VERSION" "$EXPECTED_PORTFILE_SHA"
-            if [ "$PORTFILE_PUSH_COMMIT" != "$INITIAL_MASTER_PUSH_COMMIT" ]; then
+            python3 scripts/release-manifest.py verify-portfile-blob "$PORTFILE_PUSH_COMMIT" "$NEW_FULL_VERSION" "$EXPECTED_PORTFILE_SHA" "$TAG_COMMIT"
+            if [ "$PORTFILE_PUSH_COMMIT" != "$REMOTE_MASTER_OID" ]; then
                 git push origin "${PORTFILE_PUSH_COMMIT}:refs/heads/master"
                 REMOTE_AFTER_PF=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
                 if [ -z "$REMOTE_AFTER_PF" ] || [ "$REMOTE_AFTER_PF" != "$PORTFILE_PUSH_COMMIT" ]; then
@@ -763,9 +793,10 @@ if FLUX_PORTFILE_DIGEST_OUT="$PORTFILE_DIGEST_FILE" ./scripts/create_macports_ta
             fi
         fi
     fi
-    # Retain $PORTFILE_DIGEST_FILE ONLY after verification succeeds (removed cleanly once manifest is written, or kept for --resume verification).
+    # Retain $PORTFILE_DIGEST_FILE until manifest is durable (removed cleanly below after manifest write).
 else
-    rm -f "$PORTFILE_DIGEST_FILE" || true
+    # Keep any previously verified $PORTFILE_DIGEST_FILE intact so --resume still recognizes an
+    # already-pushed verified Portfile commit without trying to rewind origin/master (B14-03).
     echo "❌ MacPorts tarball creation failed; release preparation stopped" >&2
     exit 1
 fi

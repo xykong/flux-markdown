@@ -2,6 +2,14 @@ import AppKit
 
 private final class RegisterOnlyAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // B14-14: Emit per-run completion acknowledgment on stdout once AppKit launch succeeds so
+        // scripts/install.sh (`open -W -n -g -o ... --env FLUX_REGISTER_ONLY_ACK_TOKEN=...`)
+        // confirms real host startup in a sandbox-safe way instead of trusting launcher dispatch alone.
+        let env = ProcessInfo.processInfo.environment
+        if let token = env["FLUX_REGISTER_ONLY_ACK_TOKEN"], !token.isEmpty {
+            FileHandle.standardOutput.write(Data("flux_register_only_ack=\(token)\n".utf8))
+            fflush(stdout)
+        }
         NSApplication.shared.terminate(nil)
     }
 }
@@ -89,6 +97,7 @@ case .registerOnly:
     // noninteractive registration never creates or migrates writable preference/follow-up stores (H8-08).
     AppDelegate.isRegisterOnlyLaunch = true
     let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
     let delegate = RegisterOnlyAppDelegate()
     app.delegate = delegate
     withExtendedLifetime(delegate) {

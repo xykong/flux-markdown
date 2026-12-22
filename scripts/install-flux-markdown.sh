@@ -27,8 +27,14 @@ defaults_bin="${FLUX_DEFAULTS_BIN:-/usr/bin/defaults}"
 lsregister_bin="${FLUX_LSREGISTER_BIN:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
 pluginkit_bin="${FLUX_PLUGINKIT_BIN:-/usr/bin/pluginkit}"
 lock_timeout="${FLUX_INSTALL_LOCK_TIMEOUT:-60}"
+# B14-11: Shared per-user lock (FD 8) acquired BEFORE destination-directory lock (FD 9) so two
+# installers targeting different APP_DIRs never overlap Quick Look preference/election writes!
+ql_user_lock_file="${FLUX_QL_USER_LOCK_FILE:-${HOME}/Library/Caches/com.xykong.Markdown/ql-transaction.flock}"
+ql_user_unresolved_file="${ql_user_lock_file}.unresolved-owner"
+ql_user_lock_acquired=false
 lock_file="$app_dir/.flux-install.flock"
 lock_acquired=false
+txn_file="$app_dir/.flux-install.txn.json"
 work=""
 placed=false
 staged_object_id=""
@@ -122,6 +128,11 @@ use POSIX qw(:sys_wait_h :errno_h);
 my ($timeout, $out_path, $err_path, $unresolved_path, $marker_path, @cmd) = @ARGV;
 $timeout = 15 unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout > 0 && $timeout <= 120;
 
+# B14-12: Refuse to launch another helper or overwrite an existing unresolved ownership marker!
+if (defined $unresolved_path && length($unresolved_path) && (-e $unresolved_path || -l $unresolved_path)) {
+    exit 125;
+}
+
 my $interrupted_sig = 0;
 my %sig_num = (HUP => 1, INT => 2, TERM => 15);
 for my $s (keys %sig_num) {
@@ -136,6 +147,7 @@ my $pid = fork();
 die "fork failed: $!\n" unless defined $pid;
 if ($pid == 0) {
     close($gate_w);
+    POSIX::close(8);
     POSIX::close(9);
     POSIX::setpgid(0, 0);
     $SIG{HUP} = "DEFAULT";
@@ -314,11 +326,17 @@ run_bounded_cmd_streams() {
     local out_file="$1"
     local err_file="$2"
     shift 2
+    if [ "$unresolved_child_ownership" = true ]; then
+        return 125
+    fi
     local rc=0
     /usr/bin/perl -e "$PERL_GROUP_SUPERVISOR" -- "$timeout_sec" "$out_file" "$err_file" "$lock_unresolved_file" "" "$@" || rc=$?
     if [ "$rc" -eq 125 ]; then
         unresolved_child_ownership=true
         keep_work_on_exit=true
+        if [ -f "$lock_unresolved_file" ] && [ ! -e "$ql_user_unresolved_file" ] && [ ! -L "$ql_user_unresolved_file" ]; then
+            cp -f "$lock_unresolved_file" "${ql_user_unresolved_file}.tmp.$$" 2>/dev/null && mv -f "${ql_user_unresolved_file}.tmp.$$" "$ql_user_unresolved_file" 2>/dev/null || true
+        fi
     fi
     return "$rc"
 }
@@ -396,29 +414,32 @@ function run(argv) {
     var d = $.NSData.dataWithContentsOfFile(argv[0]);
     if (!d || d.isNil()) return 'corrupt';
     var j = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding)));
-    if (!j || typeof j !== 'object') return 'corrupt';
+    if (!j || typeof j !== 'object' || Array.isArray(j)) return 'corrupt';
+    var hasOwn = Object.prototype.hasOwnProperty;
+    var hasState = hasOwn.call(j, 'pluginElectionRollbackState');
+    var hasWrote = hasOwn.call(j, 'wrotePluginElection');
+    var hasPrior = hasOwn.call(j, 'priorPluginElection');
+    // B14-13: Distinguish missing legacy fields from present-but-ill-typed fields (null/number/object/array).
+    if (hasState && typeof j.pluginElectionRollbackState !== 'string') return 'corrupt';
+    if (hasWrote && typeof j.wrotePluginElection !== 'boolean') return 'corrupt';
+    if (hasPrior && typeof j.priorPluginElection !== 'string') return 'corrupt';
     var validPrior = (j.priorPluginElection === 'disabled' || j.priorPluginElection === 'default' || j.priorPluginElection === 'absent');
     var mappedPrior = (j.priorPluginElection === 'disabled') ? 'disabled' : 'default';
-    var st = j.pluginElectionRollbackState;
-    if (typeof st === 'string') {
+    if (hasState) {
+        var st = j.pluginElectionRollbackState;
         if (st === 'retired' || st === 'not-needed') {
             if (j.wrotePluginElection === true && st === 'not-needed') return 'unknown';
             return 'retired';
         }
-        if (st === 'retired-ledger-failed') {
-            // H13-22: Native helper verified election rollback before ledger retirement write failed;
-            // re-verify live state against prior election (no-op if already restored).
+        if (st === 'retired-ledger-failed' || st === 'pending') {
             if (j.wrotePluginElection === true && validPrior) return 'wrote:' + mappedPrior;
             return 'unknown';
         }
-        if (st === 'pending') {
-            if (j.wrotePluginElection === true && validPrior) return 'wrote:' + mappedPrior;
-            return 'unknown';
-        }
-        if (st === 'unknown') return 'unknown';
         return 'unknown';
     }
-    if (typeof st === 'undefined' && typeof j.wrotePluginElection === 'undefined') return 'retired';
+    if (!hasWrote) {
+        return hasPrior ? 'unknown' : 'retired';
+    }
     if (j.wrotePluginElection === false) return 'retired';
     if (j.wrotePluginElection === true && validPrior) return 'wrote:' + mappedPrior;
     return 'unknown';
@@ -492,45 +513,11 @@ JXA_ELEC
     return 0
 }
 
-# OS-managed exclusive flock(2) on inherited FD 9 with CLOCK_MONOTONIC deadline (B11-30).
-acquire_lock() {
-    mkdir -p "$app_dir"
-    if [ -L "$lock_file" ] || [ -d "$lock_file" ]; then
-        printf 'Refusing unsafe installer lock path: %s\n' "$lock_file" >&2
-        return 1
-    fi
-    exec 9<>"$lock_file"
-    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
-        my $timeout = shift @ARGV;
-        die "invalid lock timeout\n" unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout >= 0;
-        my $contention_file = $ENV{FLUX_LOCK_CONTENTION_FILE} // "";
-        open(my $fh, "+<&=", 9) or die "fdopen 9 failed: $!\n";
-        my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout;
-        my $marked = 0;
-        while (1) {
-            exit 0 if flock($fh, LOCK_EX | LOCK_NB);
-            if (!$marked && length($contention_file)) {
-                if (open(my $cf, ">", $contention_file)) {
-                    print $cf "contended\n";
-                    close($cf);
-                }
-                $marked = 1;
-            }
-            exit 11 if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
-            sleep 0.05;
-        }
-    ' "$lock_timeout"; then
-        { exec 9>&-; } 2>/dev/null || true
-        printf 'Timed out waiting for concurrent FluxMarkdown installer lock: %s\n' "$lock_file" >&2
-        return 1
-    fi
-    lock_acquired=true
-    # B13-11: Treat any existing but symlinked, unreadable, empty, or malformed unresolved-owner
-    # marker as unresolved (fail closed) instead of allowing a competing install to proceed!
-    if [ -e "$lock_unresolved_file" ] || [ -L "$lock_unresolved_file" ]; then
-        if [ -L "$lock_unresolved_file" ] || [ ! -f "$lock_unresolved_file" ]; then
-            printf 'Invalid installer ownership marker %s; resolve manually before retrying.\n' "$lock_unresolved_file" >&2
-            release_lock
+check_unresolved_owner_marker() {
+    local marker_path="$1"
+    if [ -e "$marker_path" ] || [ -L "$marker_path" ]; then
+        if [ -L "$marker_path" ] || [ ! -f "$marker_path" ]; then
+            printf 'Invalid installer ownership marker %s; resolve manually before retrying.\n' "$marker_path" >&2
             return 1
         fi
         if ! /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:errno_h -e '
@@ -557,11 +544,99 @@ acquire_lock() {
                 exit 1 if clock_gettime(CLOCK_MONOTONIC) >= $dl;
                 sleep 0.05;
             }
-        ' -- "$lock_unresolved_file" "$lock_timeout"; then
-            printf 'Previous installer helper ownership marker (%s) is active or invalid; refusing overlapping install.\n' "$lock_unresolved_file" >&2
-            release_lock
+        ' -- "$marker_path" "$lock_timeout"; then
+            printf 'Previous installer helper ownership marker (%s) is active or invalid; refusing overlapping install.\n' "$marker_path" >&2
             return 1
         fi
+    fi
+    return 0
+}
+
+# OS-managed exclusive flock(2): ALWAYS acquire shared per-user Quick Look lock (FD 8) BEFORE
+# destination-directory lock (FD 9) so different APP_DIR installs serialize Quick Look mutations (B11-30, B14-11).
+acquire_lock() {
+    local ql_lock_dir
+    ql_lock_dir=$(/usr/bin/dirname "$ql_user_lock_file")
+    if [ -L "$ql_lock_dir" ]; then
+        printf 'Refusing symlinked Quick Look user lock directory: %s\n' "$ql_lock_dir" >&2
+        return 1
+    fi
+    (umask 077 && mkdir -p "$ql_lock_dir")
+    if [ -L "$ql_lock_dir" ] || [ ! -d "$ql_lock_dir" ]; then
+        printf 'Refusing unsafe Quick Look user lock directory: %s\n' "$ql_lock_dir" >&2
+        return 1
+    fi
+    if [ -L "$ql_user_lock_file" ] || [ -d "$ql_user_lock_file" ]; then
+        printf 'Refusing unsafe Quick Look user lock path: %s\n' "$ql_user_lock_file" >&2
+        return 1
+    fi
+    exec 8<>"$ql_user_lock_file"
+    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
+        my $timeout = shift @ARGV;
+        die "invalid lock timeout\n" unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout >= 0;
+        my $contention_file = $ENV{FLUX_LOCK_CONTENTION_FILE} // "";
+        open(my $fh, "+<&=", 8) or die "fdopen 8 failed: $!\n";
+        my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout;
+        my $marked = 0;
+        while (1) {
+            exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+            if (!$marked && length($contention_file)) {
+                if (open(my $cf, ">", $contention_file)) {
+                    print $cf "contended\n";
+                    close($cf);
+                }
+                $marked = 1;
+            }
+            exit 11 if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
+            sleep 0.05;
+        }
+    ' "$lock_timeout"; then
+        { exec 8>&-; } 2>/dev/null || true
+        printf 'Timed out waiting for shared per-user Quick Look installer lock: %s\n' "$ql_user_lock_file" >&2
+        return 1
+    fi
+    ql_user_lock_acquired=true
+    if ! check_unresolved_owner_marker "$ql_user_unresolved_file"; then
+        release_lock
+        return 1
+    fi
+
+    mkdir -p "$app_dir"
+    if [ -L "$lock_file" ] || [ -d "$lock_file" ]; then
+        printf 'Refusing unsafe installer lock path: %s\n' "$lock_file" >&2
+        release_lock
+        return 1
+    fi
+    exec 9<>"$lock_file"
+    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
+        my $timeout = shift @ARGV;
+        die "invalid lock timeout\n" unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout >= 0;
+        my $contention_file = $ENV{FLUX_LOCK_CONTENTION_FILE} // "";
+        open(my $fh, "+<&=", 9) or die "fdopen 9 failed: $!\n";
+        my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout;
+        my $marked = 0;
+        while (1) {
+            exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+            if (!$marked && length($contention_file)) {
+                if (open(my $cf, ">", $contention_file)) {
+                    print $cf "contended\n";
+                    close($cf);
+                }
+                $marked = 1;
+            }
+            exit 11 if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
+            sleep 0.05;
+        }
+    ' "$lock_timeout"; then
+        { exec 9>&-; } 2>/dev/null || true
+        printf 'Timed out waiting for concurrent FluxMarkdown installer lock: %s\n' "$lock_file" >&2
+        release_lock
+        return 1
+    fi
+    lock_acquired=true
+    if ! check_unresolved_owner_marker "$lock_unresolved_file"; then
+        release_lock
+        return 1
     fi
     return 0
 }
@@ -574,13 +649,84 @@ release_lock() {
         { exec 9>&-; } 2>/dev/null || true
         lock_acquired=false
     fi
+    if [ "$ql_user_lock_acquired" = true ]; then
+        if [ "$unresolved_child_ownership" != true ]; then
+            /usr/bin/perl -MFcntl=:flock -e 'open(my $fh, "+<&=", 8) && flock($fh, LOCK_UN);' 2>/dev/null || true
+        fi
+        { exec 8>&-; } 2>/dev/null || true
+        ql_user_lock_acquired=false
+    fi
 }
 
-# Classify domain presence distinctly into ok / absent / failed using bounded command execution (B11-05).
+# B14-10: Reconcile any interrupted two-step placement transaction record under the installer lock
+# so a SIGKILL between backup move and exclusive placement automatically restores the prior bundle!
+reconcile_interrupted_install_txn() {
+    if [ ! -e "$txn_file" ] && [ ! -L "$txn_file" ]; then
+        return 0
+    fi
+    if [ -L "$txn_file" ] || [ ! -f "$txn_file" ]; then
+        printf 'Invalid interrupted-install transaction record %s; resolve manually.\n' "$txn_file" >&2
+        return 1
+    fi
+    local txn_fields=""
+    txn_fields=$(/usr/bin/osascript -l JavaScript - "$txn_file" <<'JXA_TXN' 2>/dev/null || echo 'CORRUPT'
+ObjC.import('Foundation');
+function run(argv) {
+    var d = $.NSData.dataWithContentsOfFile(argv[0]);
+    if (!d || d.isNil()) return 'CORRUPT';
+    var j = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding)));
+    if (!j || typeof j !== 'object' || Array.isArray(j)) return 'CORRUPT';
+    if (typeof j.target !== 'string' || typeof j.backup !== 'string' || typeof j.backup_id !== 'string') return 'CORRUPT';
+    return j.target + '\t' + j.backup + '\t' + j.backup_id;
+}
+JXA_TXN
+    )
+    if [ "$txn_fields" = "CORRUPT" ] || [ -z "$txn_fields" ]; then
+        printf 'Corrupt interrupted-install transaction record %s; inspect and recover manually.\n' "$txn_file" >&2
+        return 1
+    fi
+    local rec_target="" rec_backup="" rec_backup_id=""
+    IFS=$'\t' read -r rec_target rec_backup rec_backup_id <<< "$txn_fields"
+    if [ "$rec_target" != "$target" ]; then
+        printf 'Interrupted-install transaction target mismatch (%s != %s); inspect manually.\n' "$rec_target" "$target" >&2
+        return 1
+    fi
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        if [ -d "$rec_backup" ] && [ ! -L "$rec_backup" ]; then
+            local cur_bak_id=""
+            cur_bak_id=$(/usr/bin/stat -f '%d:%i' "$rec_backup" 2>/dev/null || true)
+            if [ -n "$cur_bak_id" ] && [ "$cur_bak_id" = "$rec_backup_id" ] && validate_flux_bundle_at_path "$rec_backup"; then
+                if /usr/bin/osascript -l JavaScript - "$rec_backup" "$target" <<'JXA_TXN_RESTORE'
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function run(argv) {
+    var rc = $.renameatx_np(-2, argv[0], -2, argv[1], 4);
+    if (rc !== 0) throw Error('txn restore RENAME_EXCL failed rc=' + rc);
+}
+JXA_TXN_RESTORE
+                then
+                    rm -f "$txn_file" || true
+                    printf 'Recovered previous FluxMarkdown bundle from interrupted installation.\n' >&2
+                    return 0
+                fi
+            fi
+        fi
+        printf 'Interrupted installation left %s missing and backup %s could not be verified/restored.\n' "$target" "$rec_backup" >&2
+        return 1
+    fi
+    rm -f "$txn_file" || true
+    return 0
+}
+
+# Classify domain presence distinctly into ok / absent / failed using bounded command execution (B11-05, B14-12).
 ql_domain_listed() {
     local dom_file="$work/ql-domains-snap.out"
     local dom_rc=0
     run_bounded_cmd "$dom_file" "$defaults_bin" domains || dom_rc=$?
+    if [ "$dom_rc" -eq 125 ]; then
+        rm -f "$dom_file" || true
+        return 125
+    fi
     if [ "$dom_rc" -ne 0 ] || [ ! -f "$dom_file" ]; then
         rm -f "$dom_file" || true
         return 2
@@ -606,6 +752,12 @@ snapshot_ql_keys() {
     run_bounded_cmd "$export_out_file" "$defaults_bin" export "$ql_domain" "$ql_snap_plist" || export_rc=$?
     [ -f "$export_out_file" ] && export_err=$(cat "$export_out_file" 2>/dev/null || true)
     rm -f "$export_out_file" || true
+    # B14-12: Propagate supervisor rc=125 immediately BEFORE inspecting export output or querying domains!
+    if [ "$export_rc" -eq 125 ]; then
+        unresolved_child_ownership=true
+        keep_work_on_exit=true
+        return 125
+    fi
     if [ "$export_rc" -eq 0 ]; then
         if [ ! -s "$ql_snap_plist" ] || ! /usr/libexec/PlistBuddy -c 'Print' "$ql_snap_plist" >/dev/null 2>&1; then
             printf 'Quick Look preference snapshot produced an invalid or empty plist.\n' >&2
@@ -661,10 +813,15 @@ snapshot_ql_keys() {
         return 0
     fi
 
-    # Distinguish a genuinely absent domain from a transient/permission export failure.
+    # Distinguish a genuinely absent domain from a transient/permission export failure (propagating rc=125 immediately, B14-12).
     if printf '%s\n' "$export_err" | /usr/bin/grep -qi 'does not exist'; then
         local listed_rc=0
         ql_domain_listed || listed_rc=$?
+        if [ "$listed_rc" -eq 125 ]; then
+            unresolved_child_ownership=true
+            keep_work_on_exit=true
+            return 125
+        fi
         if [ "$listed_rc" -eq 1 ]; then
             ql_snapshot_state="absent"
             return 0
@@ -1220,6 +1377,7 @@ JXA_RESTORE_EXCL
                     then
                         restored_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
                         if [ -n "$prev_id" ] && [ "$restored_id" = "$prev_id" ]; then
+                            rm -f "$txn_file" || true
                             local rereg_ok=true
                             if [ "$unresolved_child_ownership" = true ]; then
                                 rereg_ok=false
@@ -1323,6 +1481,7 @@ trap 'on_signal 15' TERM
 trap cleanup EXIT
 
 acquire_lock
+reconcile_interrupted_install_txn
 verify_replaceable_target "$target"
 work=$(umask 077 && mktemp -d "$app_dir/.flux-install.XXXXXX")
 # Resolve snapshot errors BEFORE copying, placing, modifying preferences, or starting repair.
@@ -1351,18 +1510,80 @@ fi
 editor_state=$(cat "$editor_state_out")
 rm -f "$editor_state_out" "$editor_state_err" || true
 
-# Only move a previously verified FluxMarkdown bundle; if destination was initially absent,
-# go straight to RENAME_EXCL so an unrelated directory created during staging is NEVER discarded (B11-01, B12-03).
+# B14-10: For an existing verified target, prefer same-FS atomic RENAME_SWAP (0x2) so the public
+# bundle path is NEVER absent even under SIGKILL; if RENAME_SWAP is unsupported (or disabled in tests),
+# persist an identity-bound transaction record before the first move so restart reconciles it!
+swap_completed=false
 if [ "$initial_target_state" = "present" ]; then
     pre_move_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
     if [ "$pre_move_id" != "$initial_target_id" ]; then
         printf 'Target %s changed during staging (%s != %s); aborting without touching it.\n' "$target" "${pre_move_id:-absent}" "$initial_target_id" >&2
         exit 1
     fi
-    mv "$target" "$work/previous.app"
-    moved_prev_id=$(/usr/bin/stat -f '%d:%i' "$work/previous.app" 2>/dev/null || true)
-    if [ "$moved_prev_id" != "$initial_target_id" ] || ! validate_flux_bundle_at_path "$work/previous.app"; then
-        if /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" <<'JXA_RESTORE_RACE'
+    if [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
+        swap_rc=0
+        /usr/bin/osascript -l JavaScript - "$work/FluxMarkdown.app" "$target" "$work/previous.app" "$initial_target_id" <<'JXA_SWAP' >/dev/null 2>&1 || swap_rc=$?
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+ObjC.bindFunction('rename', ['int', ['string', 'string']]);
+function devIno(path) {
+    var attrs = $.NSFileManager.defaultManager.attributesOfItemAtPathError(path, null);
+    if (!attrs || attrs.isNil()) return '';
+    var d = attrs.objectForKey($.NSFileSystemNumber);
+    var i = attrs.objectForKey($.NSFileSystemFileNumber);
+    if (!d || d.isNil() || !i || i.isNil()) return '';
+    return String(ObjC.unwrap(d)) + ':' + String(ObjC.unwrap(i));
+}
+function run(argv) {
+    var staged = argv[0], target = argv[1], prev = argv[2], expectedId = argv[3];
+    if ($.renameatx_np(-2, staged, -2, target, 2) !== 0) {
+        $.exit(1);
+    }
+    if (devIno(staged) !== expectedId) {
+        $.renameatx_np(-2, staged, -2, target, 2);
+        $.exit(2);
+    }
+    if ($.rename(staged, prev) !== 0) {
+        $.renameatx_np(-2, staged, -2, target, 2);
+        $.exit(3);
+    }
+}
+JXA_SWAP
+        if [ "$swap_rc" -eq 0 ]; then
+            placed=true
+            if ! validate_flux_bundle_at_path "$work/previous.app"; then
+                /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" <<'JXA_UNSWAP' >/dev/null 2>&1 || true
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function run(argv) { $.renameatx_np(-2, argv[0], -2, argv[1], 2); }
+JXA_UNSWAP
+                placed=false
+                printf 'Target %s failed bundle validation during atomic swap; restored untouched and aborting.\n' "$target" >&2
+                exit 1
+            fi
+            swap_completed=true
+        elif [ "$swap_rc" -eq 2 ]; then
+            printf 'Target %s changed during atomic swap; restored untouched and aborting.\n' "$target" >&2
+            exit 1
+        fi
+    fi
+    if [ "$swap_completed" != true ]; then
+        /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+            my ($txn, $target, $backup, $bak_id, $staged, $stg_id) = @ARGV;
+            my $tmp = "$txn.tmp.$$";
+            open(my $fh, ">", $tmp) or die "txn open failed: $!\n";
+            my $json = JSON::PP->new->canonical->encode({
+                target => $target, backup => $backup, backup_id => $bak_id, staged => $staged, staged_id => $stg_id
+            });
+            print $fh "$json\n" or die "txn write failed: $!\n";
+            $fh->flush() and defined($fh->sync()) or die "txn fsync failed: $!\n";
+            close($fh) or die "txn close failed: $!\n";
+            rename($tmp, $txn) or die "txn rename failed: $!\n";
+        ' -- "$txn_file" "$target" "$work/previous.app" "$initial_target_id" "$work/FluxMarkdown.app" "$staged_object_id"
+        mv "$target" "$work/previous.app"
+        moved_prev_id=$(/usr/bin/stat -f '%d:%i' "$work/previous.app" 2>/dev/null || true)
+        if [ "$moved_prev_id" != "$initial_target_id" ] || ! validate_flux_bundle_at_path "$work/previous.app"; then
+            if /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" <<'JXA_RESTORE_RACE'
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
 function run(argv) {
@@ -1370,15 +1591,18 @@ function run(argv) {
     if (rc !== 0) throw Error('restore race failed rc=' + rc);
 }
 JXA_RESTORE_RACE
-        then
-            printf 'Target %s changed or failed bundle validation after backup move (%s != %s); restored untouched and aborting.\n' "$target" "$moved_prev_id" "$initial_target_id" >&2
-        else
-            keep_work_on_exit=true
-            printf 'Target %s changed or failed bundle validation after backup move (%s != %s); preserved moved directory at %s/previous.app.\n' "$target" "$moved_prev_id" "$initial_target_id" "$work" >&2
+            then
+                rm -f "$txn_file" || true
+                printf 'Target %s changed or failed bundle validation after backup move (%s != %s); restored untouched and aborting.\n' "$target" "$moved_prev_id" "$initial_target_id" >&2
+            else
+                keep_work_on_exit=true
+                printf 'Target %s changed or failed bundle validation after backup move (%s != %s); preserved moved directory at %s/previous.app.\n' "$target" "$moved_prev_id" "$initial_target_id" "$work" >&2
+            fi
+            exit 1
         fi
-        exit 1
     fi
 fi
+if [ "$swap_completed" != true ]; then
 # Atomic exclusive placement via macOS renameatx_np(RENAME_EXCL) so a concurrent non-locked
 # writer recreating FluxMarkdown.app fails cleanly instead of nesting FluxMarkdown.app/FluxMarkdown.app (P2-01).
 if ! /usr/bin/osascript -l JavaScript - "$work/FluxMarkdown.app" "$target" <<'JXA_PLACE'
@@ -1394,6 +1618,8 @@ JXA_PLACE
 then
     printf 'Atomic exclusive placement of %s failed (target may have been recreated concurrently); aborting.\n' "$target" >&2
     exit 1
+fi
+rm -f "$txn_file" || true
 fi
 placed=true
 placed_object_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)

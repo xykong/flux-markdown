@@ -23,12 +23,19 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+import atexit
+
+_ISOLATED_QL_LOCK_DIR = tempfile.mkdtemp(prefix='flux-r13-qllock-')
+atexit.register(shutil.rmtree, _ISOLATED_QL_LOCK_DIR, True)
+
+
 def clean_git_env(**extra: str) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     env['LC_ALL'] = 'C'
     env['GIT_CONFIG_NOSYSTEM'] = '1'
     env['GIT_CONFIG_GLOBAL'] = '/dev/null'
     env['GIT_TERMINAL_PROMPT'] = '0'
+    env.setdefault('FLUX_QL_USER_LOCK_FILE', str(Path(_ISOLATED_QL_LOCK_DIR) / 'ql-user.flock'))
     env.update(extra)
     return env
 
@@ -97,8 +104,46 @@ def make_disposable_app(
     return app_path
 
 
-def make_defaults_shim(path: Path, store: Path, *, write_log: Path | None = None, slow_write_sec: float = 0.0) -> Path:
+def make_open_ack_shim(path: Path) -> Path:
+    """B14-14: Simulate macOS `open -W -n -g -o <ack_file> --env FLUX_REGISTER_ONLY_ACK_TOKEN=<tok>`."""
+    path.write_text(
+        '#!/bin/bash\n'
+        'ack_file=""; ack_token=""\n'
+        'while [ "$#" -gt 0 ]; do\n'
+        '  case "$1" in\n'
+        '    -o|--stdout) ack_file="$2"; shift 2 ;;\n'
+        '    --env)\n'
+        '      case "$2" in\n'
+        '        FLUX_REGISTER_ONLY_ACK_TOKEN=*) ack_token="${2#FLUX_REGISTER_ONLY_ACK_TOKEN=}" ;;\n'
+        '      esac\n'
+        '      shift 2 ;;\n'
+        '    *) shift ;;\n'
+        '  esac\n'
+        'done\n'
+        'if [ -n "$ack_file" ] && [ -n "$ack_token" ]; then\n'
+        '  printf "flux_register_only_ack=%s\\n" "$ack_token" > "$ack_file"\n'
+        'fi\n'
+        'exit 0\n',
+        encoding='utf-8',
+    )
+    path.chmod(0o755)
+    return path
+
+
+def make_defaults_shim(
+    path: Path,
+    store: Path,
+    *,
+    write_log: Path | None = None,
+    slow_write_sec: float = 0.0,
+    slow_write_marker: Path | None = None,
+) -> Path:
     log_snip = f'    open({str(write_log)!r}, "a").write(" ".join(sys.argv[1:]) + "\\n")\n' if write_log else ''
+    marker_snip = (
+        f'    pathlib.Path({str(slow_write_marker)!r}).write_text("started", encoding="utf-8")\n'
+        if slow_write_marker
+        else ''
+    )
     sleep_snip = f'    import time; time.sleep({slow_write_sec})\n' if slow_write_sec > 0 else ''
     path.write_text(
         f'#!/usr/bin/env python3\n'
@@ -117,6 +162,7 @@ def make_defaults_shim(path: Path, store: Path, *, write_log: Path | None = None
         f'    sys.exit(0)\n'
         f'if cmd == "write":\n'
         f'{log_snip}'
+        f'{marker_snip}'
         f'{sleep_snip}'
         f'    d = plistlib.loads(store.read_bytes()) if store.exists() else {{}}\n'
         f'    key, kind = sys.argv[3], sys.argv[4]\n'
@@ -156,9 +202,17 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             for name in ('release.sh', 'release-repo-guard.sh', 'release-manifest.py'):
                 shutil.copy2(ROOT / 'scripts' / name, repo / 'scripts' / name)
                 (repo / 'scripts' / name).chmod(0o755)
-            # Fail build-release-remotely.sh right after initial push to verify rejected Portfile was NOT pushed!
+            # Fail build-release-remotely.sh right after initial push to verify rejected Portfile was NOT pushed,
+            # while recording a marker file so preflight failures cannot pass silently (B14-17)!
+            builder_marker = tmp / 'builder.ran'
             br = repo / 'scripts/build-release-remotely.sh'
-            br.write_text('#!/bin/bash\necho "simulated remote build failure" >&2\nexit 1\n', encoding='utf-8')
+            br.write_text(
+                f'#!/bin/bash\n'
+                f'echo "builder-invoked" > "{builder_marker}"\n'
+                f'echo "simulated remote build failure" >&2\n'
+                f'exit 1\n',
+                encoding='utf-8',
+            )
             br.chmod(0o755)
             (repo / 'appcast.xml').write_text(
                 '<?xml version="1.0"?><rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><language>en</language></channel></rss>\n',
@@ -167,7 +221,14 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             (repo / '.version').write_text('1.2.3\n', encoding='utf-8')
             (repo / 'CHANGELOG.md').write_text('# Changelog\n\n## [1.2.3] - 2026-12-23\n- Fix\n', encoding='utf-8')
             (repo / 'macports').mkdir()
-            (repo / 'macports/Portfile').write_text('github.setup xykong flux-markdown 1.2.2 v\n', encoding='utf-8')
+            (repo / 'macports/Portfile').write_text(
+                'PortSystem 1.0\n'
+                'github.setup        xykong flux-markdown 1.2.2 v\n'
+                'checksums           rmd160  ' + ('0' * 40) + ' \\\n'
+                '                    sha256  ' + ('0' * 64) + ' \\\n'
+                '                    size    100\n',
+                encoding='utf-8',
+            )
             git_run(repo, 'add', '.')
             git_run(repo, 'commit', '-m', 'chore(release): bump version to 1.2.3')
             tag_commit = git_run(repo, 'rev-parse', 'HEAD')
@@ -176,7 +237,11 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
 
             # Simulate a previously committed Portfile that failed verify-portfile-blob (no verified digest binding!).
             (repo / 'macports/Portfile').write_text(
-                'github.setup xykong flux-markdown 1.2.3 v\nchecksums rmd160 ' + ('a' * 40) + ' sha256 ' + ('b' * 64) + ' size 999\n',
+                'PortSystem 1.0\n'
+                'github.setup        xykong flux-markdown 1.2.3 v\n'
+                'checksums           rmd160  ' + ('a' * 40) + ' \\\n'
+                '                    sha256  ' + ('b' * 64) + ' \\\n'
+                '                    size    999\n',
                 encoding='utf-8',
             )
             git_run(repo, 'add', 'macports/Portfile')
@@ -212,11 +277,16 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
                 encoding='utf-8',
             )
             (shims / 'git').chmod(0o755)
+            # B14-17: Implement the real `gh api repos/xykong/flux-markdown --jq .full_name` preflight query
+            # AND fail closed on unexpected gh invocations so preflight errors can never masquerade as holdback!
             (shims / 'gh').write_text(
                 '#!/bin/bash\n'
+                'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown" ]; then echo "xykong/flux-markdown"; exit 0; fi\n'
+                'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown/releases?per_page=1" ]; then echo "[]"; exit 0; fi\n'
                 'if [ "$1" = "repo" ] && [ "$2" = "view" ]; then echo "xykong/flux-markdown"; exit 0; fi\n'
                 'if [ "$1" = "release" ] && [ "$2" = "view" ]; then echo "release not found" >&2; exit 1; fi\n'
-                'exit 0\n',
+                'echo "unexpected gh invocation: $*" >&2\n'
+                'exit 99\n',
                 encoding='utf-8',
             )
             (shims / 'gh').chmod(0o755)
@@ -232,9 +302,54 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=30,
             )
             self.assertNotEqual(res.returncode, 0, 'Simulated build failure must abort resume')
+            self.assertTrue(builder_marker.is_file(), f'Resume must reach build-release-remotely.sh (stdout={res.stdout!r}, stderr={res.stderr!r})')
+            self.assertIn('simulated remote build failure', res.stderr)
             remote_master = git_run(origin, 'rev-parse', 'refs/heads/master')
             self.assertEqual(remote_master, tag_commit, 'Rejected unverified Portfile commit MUST NOT be pushed to origin/master')
             self.assertNotEqual(remote_master, rejected_head)
+
+            # B14-17 positive control: supply a verified Portfile successor derived from tag_commit + tarball
+            # and confirm resume DOES push that verified successor to origin/master!
+            git_run(repo, 'reset', '--hard', tag_commit)
+            tarball = art / 'FluxMarkdown-1.2.3-macports-source.tar.gz'
+            tar_bytes = b'verified-macports-tarball-payload'
+            tarball.write_bytes(tar_bytes)
+            rmd160 = subprocess.check_output(['openssl', 'dgst', '-rmd160', str(tarball)], text=True).strip().split()[-1]
+            sha256 = hashlib.sha256(tar_bytes).hexdigest()
+            t_size = len(tar_bytes)
+            verified_portfile = (
+                'PortSystem 1.0\n'
+                'github.setup        xykong flux-markdown 1.2.3 v\n'
+                f'checksums           rmd160  {rmd160} \\\n'
+                f'                    sha256  {sha256} \\\n'
+                f'                    size    {t_size}\n'
+            )
+            (repo / 'macports/Portfile').write_text(verified_portfile, encoding='utf-8')
+            git_run(repo, 'add', 'macports/Portfile')
+            git_run(repo, 'commit', '-m', 'chore(macports): verified portfile checksums')
+            verified_head = git_run(repo, 'rev-parse', 'HEAD')
+            (art / '.portfile-verified-v1.2.3.sha256').write_text(
+                hashlib.sha256(verified_portfile.encode('utf-8')).hexdigest() + '\n',
+                encoding='utf-8',
+            )
+            builder_marker.unlink()
+            res_pos = subprocess.run(
+                ['/bin/bash', str(repo / 'scripts/release.sh'), '--resume'],
+                cwd=repo,
+                env=clean_git_env(
+                    PATH=f'{shims}:{os.environ["PATH"]}',
+                    RELEASE_REMOTE_BUILD='1',
+                    RELEASE_PREPARE_ONLY='1',
+                ),
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(res_pos.returncode, 0)
+            self.assertTrue(builder_marker.is_file(), f'Positive control must reach builder (stderr={res_pos.stderr!r})')
+            self.assertEqual(
+                git_run(origin, 'rev-parse', 'refs/heads/master'),
+                verified_head,
+                'Positive control: verified Portfile successor MUST be pushed to origin/master',
+            )
 
     def test_b13_15_latest_only_unpublished_manifest_blocks_next_preparation(self):
         with tempfile.TemporaryDirectory(prefix='flux-b13-15-') as d:
@@ -619,7 +734,7 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             finally:
                 marker.chmod(0o600)
 
-        # 6. B13-12: Hanging legacy no-ledger rollback write is bounded by FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS!
+        # 6. B13-12 & B14-18: Hanging legacy no-ledger rollback write is bounded by FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS!
         with tempfile.TemporaryDirectory(prefix='flux-b13-12-') as d:
             tmp = Path(d)
             apps = tmp / 'Applications'
@@ -627,20 +742,29 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             make_disposable_app(apps / 'FluxMarkdown.app', marker='old', with_nested=True)
             prefs = tmp / 'prefs.plist'
             prefs.write_bytes(plistlib.dumps({'displayOrder': ['com.other.QL'], 'userHasOrdered': False}))
-            defaults_shim = make_defaults_shim(tmp / 'defaults', prefs, slow_write_sec=10.0)
+            slow_write_started = tmp / 'slow-write.started'
+            mutated_marker = tmp / 'prefs-mutated.ok'
+            defaults_shim = make_defaults_shim(
+                tmp / 'defaults',
+                prefs,
+                slow_write_sec=10.0,
+                slow_write_marker=slow_write_started,
+            )
             noop = tmp / 'noop'
             noop.write_text('#!/bin/bash\nexit 0\n', encoding='utf-8')
             noop.chmod(0o755)
-            # Repair mutates prefs directly (without slow write) and exits 42 without writing a ledger;
-            # then legacy rollback calls slow defaults_shim -> MUST time out boundedly!
+            # B14-18: Pass paths via positional argv (never embedded Python repr inside single quotes!)
+            # and verify BOTH preference mutation AND slow rollback invocation actually executed!
             src = make_disposable_app(
                 tmp / 'src/FluxMarkdown.app',
                 marker='new',
                 exe_body=(
                     f'#!/bin/bash\n'
                     f'if [ "$1" = "--default-md-state" ]; then echo "{{}}"; exit 0; fi\n'
-                    f'/usr/bin/python3 -c \'import pathlib, plistlib; '
-                    f'pathlib.Path({str(prefs)!r}).write_bytes(plistlib.dumps({{"displayOrder":["com.xykong.Markdown.QuickLook","com.other.QL"],"userHasOrdered":True}}))\'\n'
+                    f'/usr/bin/python3 -c \'import pathlib, plistlib, sys; '
+                    f'pathlib.Path(sys.argv[1]).write_bytes(plistlib.dumps({{"displayOrder":["com.xykong.Markdown.QuickLook","com.other.QL"],"userHasOrdered":True}})); '
+                    f'pathlib.Path(sys.argv[2]).write_text("mutated", encoding="utf-8")\' '
+                    f'"{prefs}" "{mutated_marker}"\n'
                     f'exit 42\n'
                 ),
             )
@@ -648,6 +772,7 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             r = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src), '--appdir', str(apps)],
                 env=clean_git_env(
+                    FLUX_QL_USER_LOCK_FILE=str(tmp / 'ql-user.flock'),
                     FLUX_DEFAULTS_BIN=str(defaults_shim), FLUX_LSREGISTER_BIN=str(noop), FLUX_PLUGINKIT_BIN=str(noop),
                     FLUX_QL_ALLOW_LEGACY_NO_LEDGER_ROLLBACK='1',
                     FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS='0.5',
@@ -656,7 +781,9 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             )
             elapsed = time.monotonic() - t0
             self.assertEqual(r.returncode, 42)
-            self.assertLess(elapsed, 8.0, f'Legacy rollback write must be bounded, took {elapsed:.2f}s')
+            self.assertTrue(mutated_marker.is_file(), 'Repair helper must actually mutate preferences before failing')
+            self.assertTrue(slow_write_started.is_file(), 'Legacy rollback must actually invoke the slow defaults write')
+            self.assertLess(elapsed, 4.5, f'Legacy rollback write must be bounded well below 10s sleep, took {elapsed:.2f}s')
 
     # MARK: - B13-06, B13-07, B13-09, B13-10, B13-11, B13-13, B13-14: Dev installer hardening
 
@@ -729,9 +856,8 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             self.assertGreaterEqual(log_text.count('lsregister -f'), 2, f'Restored app must be re-registered via lsregister:\n{log_text}')
             self.assertIn(f'pluginkit -a {ext_path}', log_text, f'Restored appex must be re-registered via pluginkit -a:\n{log_text}')
 
-            # B13-14: Now let open succeed, but stall duti -> must time out boundedly AND leave new-app installed!
-            (tools / 'open').write_text('#!/bin/bash\nexit 0\n', encoding='utf-8')
-            (tools / 'open').chmod(0o755)
+            # B13-14 & B14-14: Now let open succeed with valid per-run host ack, but stall duti -> must time out boundedly AND leave new-app installed!
+            make_open_ack_shim(tools / 'open')
             (tools / 'duti').write_text('#!/bin/bash\nsleep 30\n', encoding='utf-8')
             (tools / 'duti').chmod(0o755)
             t0 = time.monotonic()
@@ -740,6 +866,7 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
                 env=clean_git_env(
                     PATH=f'{tools}:/usr/bin:/bin:/usr/sbin:/sbin',
                     FLUX_INSTALL_APPDIR=str(apps),
+                    FLUX_QL_USER_LOCK_FILE=str(tmp / 'ql-user.flock'),
                     FLUX_DEFAULTS_BIN=str(defaults_shim), FLUX_LSREGISTER_BIN=str(ls_shim), FLUX_PLUGINKIT_BIN=str(pk_shim),
                     FLUX_INSTALL_CMD_TIMEOUT_SECONDS='0.3',
                 ),
@@ -750,8 +877,8 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             self.assertEqual((apps / 'FluxMarkdown.app/Contents/Resources/marker').read_text(encoding='utf-8'), 'new-app')
             self.assertIn('timed out', r_duti.stderr.lower())
 
-        # 3. B13-10 & B13-13: Fractional timeout (0.4) bounds priority writer AND surviving same-group worker in
-        #    verify_ql_election_enabled is reaped on normal leader exit!
+        # 3. B13-10, B13-13 & B14-18: Fractional timeout (0.4) bounds priority writer AND surviving same-group
+        #    worker in verify_ql_election_enabled (2nd -m call!) is reaped on normal leader exit!
         with tempfile.TemporaryDirectory(prefix='flux-b13-10-13-') as d:
             tmp = Path(d)
             apps = tmp / 'Applications'
@@ -759,18 +886,30 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             new_src = make_disposable_app(tmp / 'src/FluxMarkdown.app', marker='new', with_nested=True)
             prefs = tmp / 'prefs.plist'
             prefs.write_bytes(plistlib.dumps({'displayOrder': ['com.other.QL'], 'userHasOrdered': False}))
-            slow_defaults = make_defaults_shim(tmp / 'defaults', prefs, slow_write_sec=4.0)
+            slow_write_started = tmp / 'slow-prio-write.started'
+            slow_defaults = make_defaults_shim(
+                tmp / 'defaults',
+                prefs,
+                slow_write_sec=4.0,
+                slow_write_marker=slow_write_started,
+            )
             noop = tmp / 'noop'
             noop.write_text('#!/bin/bash\nexit 0\n', encoding='utf-8')
             noop.chmod(0o755)
             stray_pid_file = tmp / 'stray.pid'
+            pk_count_file = tmp / 'pk-m-count'
             ext_path = apps / 'FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex'
             pk_stray = tmp / 'pk-stray'
+            # B14-18: Count -m queries so we spawn the stray worker specifically on the 2nd `-m` query
+            # (verify_ql_election_enabled, NOT initial pre-install snapshot!), passing paths via sys.argv!
             pk_stray.write_text(
                 f'#!/bin/bash\n'
                 f'if [ "$1" = "-m" ]; then\n'
-                f'  if [ ! -f "{stray_pid_file}" ]; then\n'
-                f'    /usr/bin/python3 -c \'import os, time; open({str(stray_pid_file)!r}, "w").write(str(os.getpid())); time.sleep(30)\' >/dev/null 2>&1 &\n'
+                f'  n=0; [ -f "{pk_count_file}" ] && n=$(cat "{pk_count_file}")\n'
+                f'  n=$((n + 1)); echo "$n" > "{pk_count_file}"\n'
+                f'  if [ "$n" -eq 2 ]; then\n'
+                f'    /usr/bin/python3 -c \'import os, pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding="utf-8"); time.sleep(30)\' "{stray_pid_file}" >/dev/null 2>&1 &\n'
+                f'    sleep 0.1\n'
                 f'  fi\n'
                 f'  echo "+    com.xykong.Markdown.QuickLook(1.2.3) Path = {ext_path}"\n'
                 f'  exit 0\n'
@@ -781,26 +920,38 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             pk_stray.chmod(0o755)
             tools = tmp / 'tools'
             tools.mkdir()
-            for tname in ('qlmanage', 'open', 'duti'):
+            for tname in ('qlmanage', 'duti'):
                 (tools / tname).write_text('#!/bin/bash\nexit 0\n', encoding='utf-8')
                 (tools / tname).chmod(0o755)
+            make_open_ack_shim(tools / 'open')
             t0 = time.monotonic()
             r = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(new_src)],
                 env=clean_git_env(
                     PATH=f'{tools}:/usr/bin:/bin:/usr/sbin:/sbin',
                     FLUX_INSTALL_APPDIR=str(apps),
+                    FLUX_QL_USER_LOCK_FILE=str(tmp / 'ql-user.flock'),
                     FLUX_DEFAULTS_BIN=str(slow_defaults), FLUX_LSREGISTER_BIN=str(noop), FLUX_PLUGINKIT_BIN=str(pk_stray),
                     FLUX_INSTALL_CMD_TIMEOUT_SECONDS='0.4',
                 ),
                 capture_output=True, text=True, timeout=20,
             )
             elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 12.0, f'Fractional timeout 0.4s must bound priority writer (took {elapsed:.2f}s)')
-            if stray_pid_file.is_file():
-                spid = int(stray_pid_file.read_text(encoding='utf-8').strip())
+            self.assertEqual(r.returncode, 0, f'Best-effort priority timeout should degrade cleanly: {r.stderr}')
+            self.assertIn('could not be confirmed', r.stdout, 'Timed-out priority write must report unconfirmed priority')
+            self.assertIn('Failed to verify QuickLook displayOrder priority', r.stderr)
+            self.assertTrue(slow_write_started.is_file(), 'Priority write slow path must actually have started')
+            self.assertLess(elapsed, 3.8, f'Fractional timeout 0.4s must abort BEFORE the full 4.0s sleep (took {elapsed:.2f}s)')
+            self.assertTrue(stray_pid_file.is_file(), 'B14-18: Verification pluginkit -m query must have spawned the stray worker')
+            spid = int(stray_pid_file.read_text(encoding='utf-8').strip())
+            try:
                 with self.assertRaises(ProcessLookupError, msg='B13-10: Stray worker left by normal pluginkit exit must be reaped'):
                     os.kill(spid, 0)
+            finally:
+                try:
+                    os.kill(spid, signal.SIGKILL)
+                except OSError:
+                    pass
 
         # 4. B13-11: Empty .flux-install.unresolved-owner blocks dev install (fail closed)!
         with tempfile.TemporaryDirectory(prefix='flux-b13-11d-') as d:
@@ -1043,7 +1194,7 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             slow_ps.write_text('#!/bin/bash\nsleep 3\n', encoding='utf-8')
             slow_ps.chmod(0o755)
             # Extract wait_bounded from diagnose-update.sh and run with 3 ticks (600ms budget) against slow_ps!
-            wb_src = u_src[u_src.index('WAIT_TIMED_OUT=0'):u_src.index('# B13-28:')]
+            wb_src = u_src[u_src.index('WAIT_TIMED_OUT=0'):u_src.index('# B13-28')]
             t0 = time.monotonic()
             r_wb = subprocess.run(
                 ['/bin/bash', '-c', f'PS_BIN="{slow_ps}"\n{wb_src}\nsleep 20 &\np=$!\nwait_bounded "$p" 3; rc=$?; kill -9 "$p" 2>/dev/null; wait "$p" 2>/dev/null; exit $rc'],
@@ -1086,7 +1237,22 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
                 except OSError:
                     pass
 
-        # 4. B13-34: Double SIGTERM to monitor-memory.py while probe ignores TERM still kills probe, writes samples.json, releases lock!
+        # 4. B13-34 & B14-19: Double SIGTERM to monitor-memory.py while probe ignores TERM still kills probe,
+        #    writes samples.json, releases lock — asserted BEFORE emergency fallback teardown, with negative control!
+        def _ps_lstart(pid: int) -> str:
+            r_ps = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'lstart='], capture_output=True, text=True, timeout=5)
+            return ' '.join(r_ps.stdout.split()) if r_ps.returncode == 0 else ''
+
+        def _probe_alive_with_identity(pid: int, expected_lstart: str) -> bool:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+            cur = _ps_lstart(pid)
+            return bool(cur) and cur == expected_lstart
+
         with tempfile.TemporaryDirectory(prefix='flux-b13-34-') as d:
             tmp = Path(d)
             out_dir = tmp / 'mon-out'
@@ -1106,28 +1272,38 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
                 env=clean_git_env(FLUX_MONITOR_MAX_SECONDS='30'),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
+            ppid = None
+            probe_lstart = ''
+            emergency_killed = False
             try:
                 dl = time.monotonic() + 10.0
                 while time.monotonic() < dl and not probe_pid_f.is_file():
                     time.sleep(0.05)
                 self.assertTrue(probe_pid_f.is_file(), 'Stub probe did not start')
                 ppid = int(probe_pid_f.read_text(encoding='utf-8').strip())
+                probe_lstart = _ps_lstart(ppid)
+                self.assertTrue(probe_lstart, 'Must observe original probe lstart before signaling')
                 os.kill(mon.pid, signal.SIGTERM)
                 time.sleep(0.4)
                 # Send a SECOND SIGTERM while monitor is inside finally -> p.wait(timeout=10)!
                 os.kill(mon.pid, signal.SIGTERM)
                 mon.communicate(timeout=20)
+                # B14-19: Assert disappearance IMMEDIATELY after monitor exits, BEFORE finally fallback!
+                self.assertFalse(
+                    _probe_alive_with_identity(ppid, probe_lstart),
+                    'B14-19: Monitor itself must terminate and reap probe BEFORE test teardown runs',
+                )
             finally:
                 if mon.poll() is None:
                     mon.kill()
                     mon.wait(timeout=5)
-                if probe_pid_f.is_file():
+                if ppid is not None and probe_lstart and _probe_alive_with_identity(ppid, probe_lstart):
+                    emergency_killed = True
                     try:
-                        os.kill(int(probe_pid_f.read_text(encoding='utf-8').strip()), signal.SIGKILL)
-                    except (OSError, ValueError):
+                        os.kill(ppid, signal.SIGKILL)
+                    except OSError:
                         pass
-            with self.assertRaises(ProcessLookupError, msg='Double SIGTERM must still escalate to SIGKILL and reap probe'):
-                os.kill(ppid, 0)
+            self.assertFalse(emergency_killed, 'Emergency teardown must not have had to kill a surviving probe')
             self.assertTrue((out_dir / 'samples.json').is_file(), 'samples.json must be persisted despite double SIGTERM')
             samples = json.loads((out_dir / 'samples.json').read_text(encoding='utf-8'))
             self.assertEqual(samples['terminatedBySignal'], int(signal.SIGTERM))
@@ -1135,6 +1311,38 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             with (out_dir / '.monitor.lock').open('a+b') as lf:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+            # B14-19 negative control: a fake monitor that writes samples.json while leaving child alive MUST be detected!
+            fake_out = tmp / 'fake-mon-out'
+            fake_out.mkdir()
+            fake_pid_f = tmp / 'fake-probe.pid'
+            fake_mon = tmp / 'fake-monitor.py'
+            fake_mon.write_text(
+                f'#!/usr/bin/env python3\n'
+                f'import json, pathlib, subprocess, sys\n'
+                f'p = subprocess.Popen([sys.executable, "-c", "import os, pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)", {str(fake_pid_f)!r}], start_new_session=True)\n'
+                f'pathlib.Path({str(fake_out / "samples.json")!r}).write_text(json.dumps({{"terminatedBySignal": 15}}))\n',
+                encoding='utf-8',
+            )
+            fake_mon.chmod(0o755)
+            subprocess.run([sys.executable, str(fake_mon)], check=True, timeout=10)
+            dl = time.monotonic() + 5.0
+            while time.monotonic() < dl and not fake_pid_f.is_file():
+                time.sleep(0.05)
+            self.assertTrue(fake_pid_f.is_file())
+            fpid = int(fake_pid_f.read_text(encoding='utf-8').strip())
+            flstart = _ps_lstart(fpid)
+            try:
+                self.assertTrue(
+                    _probe_alive_with_identity(fpid, flstart),
+                    'Negative control: survivor check MUST detect a child left alive after fake monitor exited',
+                )
+            finally:
+                if flstart and _probe_alive_with_identity(fpid, flstart):
+                    try:
+                        os.kill(fpid, signal.SIGKILL)
+                    except OSError:
+                        pass
 
         # 5. B13-43: diagnose-update.sh accepts leading-zero decimal durations (08, 010) in base 10!
         with tempfile.TemporaryDirectory(prefix='flux-b13-43-') as d:
@@ -1219,51 +1427,76 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
                     except (OSError, ValueError):
                         pass
 
-        # 8. B13-33: verify_truncation.sh retains QL_PID/QL_LSTART across transient ps outage and kills it in cleanup() once ps recovers!
+        # 8. B13-33 & B14-01 (P1): verify_truncation.sh retains QL_PID/QL_LSTART across transient ps outage and
+        #    kills it in cleanup() once ps recovers, using ONLY a dedicated fixture WORK_DIR so an inherited
+        #    WORK_DIR env var is NEVER touched or deleted (and stderr has zero unbound-variable warnings)!
         with tempfile.TemporaryDirectory(prefix='flux-b13-33-') as d:
             tmp = Path(d)
             vt_src = (ROOT / 'scripts/verify_truncation.sh').read_text(encoding='utf-8')
             vt_helpers = vt_src[vt_src.index('PS_BIN='):vt_src.index('trap cleanup EXIT')]
-            ps_fail_flag = tmp / 'ps-fail'
-            ps_fail_flag.write_text('1', encoding='utf-8')
-            ps_shim = tmp / 'ps-flaky'
-            ps_shim.write_text(
-                f'#!/bin/bash\n'
-                f'if [ -f "{ps_fail_flag}" ]; then exit 1; fi\n'
-                f'exec /bin/ps "$@"\n',
-                encoding='utf-8',
-            )
-            ps_shim.chmod(0o755)
-            child_pid_f = tmp / 'ql.pid'
-            vt_harness = tmp / 'harness-b13-33.sh'
-            vt_harness.write_text(
-                f'#!/bin/bash\nset -u\n'
-                f'QL_PID=""; QL_LSTART=""; LOG_PID=""; LOG_LSTART=""; TEST_FILE=""; LOG_FILE=""\n'
-                f'FLUX_PS_BIN="{ps_shim}"\n'
-                f'{vt_helpers}\n'
-                f'trap cleanup EXIT\n'
-                f'/bin/sleep 30 &\n'
-                f'QL_PID=$!\n'
-                f'echo "$QL_PID" > "{child_pid_f}"\n'
-                f'QL_LSTART=$(/bin/ps -p "$QL_PID" -o lstart= | tr -s " " | sed "s/^ *//;s/ *$//")\n'
-                f'# Simulate transient ps outage during normal stop (fails safe_stop_owned -> retains QL_PID/QL_LSTART!)\n'
-                f'if safe_stop_owned "$QL_PID" "$QL_LSTART"; then QL_PID=""; QL_LSTART=""; fi\n'
-                f'# Recover ps before exit -> trap cleanup MUST still have QL_PID/QL_LSTART and stop it!\n'
-                f'rm -f "{ps_fail_flag}"\n',
-                encoding='utf-8',
-            )
-            vt_harness.chmod(0o755)
-            r33 = subprocess.run(['/bin/bash', str(vt_harness)], capture_output=True, text=True, timeout=15)
-            self.assertEqual(r33.returncode, 0, r33.stderr)
-            qpid = int(child_pid_f.read_text(encoding='utf-8').strip())
-            try:
-                with self.assertRaises(ProcessLookupError, msg='B13-33: Retained QL_PID must be killed on trap cleanup after ps recovers'):
-                    os.kill(qpid, 0)
-            finally:
+            sentinel_dir = tmp / 'sentinel-work'
+            sentinel_dir.mkdir()
+            sentinel_file = sentinel_dir / 'keep.txt'
+            sentinel_file.write_text('keep-unrelated-work', encoding='utf-8')
+
+            for case_name, outer_work_dir in (('unset-work-dir', None), ('exported-sentinel-work-dir', str(sentinel_dir))):
+                case_tmp = tmp / case_name
+                case_tmp.mkdir()
+                vt_work = case_tmp / 'dedicated-work'
+                vt_work.mkdir()
+                ps_fail_flag = case_tmp / 'ps-fail'
+                ps_fail_flag.write_text('1', encoding='utf-8')
+                ps_shim = case_tmp / 'ps-flaky'
+                ps_shim.write_text(
+                    f'#!/bin/bash\n'
+                    f'if [ -f "{ps_fail_flag}" ]; then exit 1; fi\n'
+                    f'exec /bin/ps "$@"\n',
+                    encoding='utf-8',
+                )
+                ps_shim.chmod(0o755)
+                child_pid_f = case_tmp / 'ql.pid'
+                vt_harness = case_tmp / 'harness-b13-33.sh'
+                vt_harness.write_text(
+                    f'#!/bin/bash\nset -u\n'
+                    f'WORK_DIR="{vt_work}"\n'
+                    f'QL_PID=""; QL_LSTART=""; LOG_PID=""; LOG_LSTART=""; TEST_FILE=""; LOG_FILE=""\n'
+                    f'FLUX_PS_BIN="{ps_shim}"\n'
+                    f'{vt_helpers}\n'
+                    f'trap cleanup EXIT\n'
+                    f'/bin/sleep 30 &\n'
+                    f'QL_PID=$!\n'
+                    f'echo "$QL_PID" > "{child_pid_f}"\n'
+                    f'QL_LSTART=$(/bin/ps -p "$QL_PID" -o lstart= | tr -s " " | sed "s/^ *//;s/ *$//")\n'
+                    f'# Simulate transient ps outage during normal stop (fails safe_stop_owned -> retains QL_PID/QL_LSTART!)\n'
+                    f'if safe_stop_owned "$QL_PID" "$QL_LSTART"; then QL_PID=""; QL_LSTART=""; fi\n'
+                    f'# Recover ps before exit -> trap cleanup MUST still have QL_PID/QL_LSTART and stop it!\n'
+                    f'rm -f "{ps_fail_flag}"\n',
+                    encoding='utf-8',
+                )
+                vt_harness.chmod(0o755)
+                run_env = clean_git_env()
+                run_env.pop('WORK_DIR', None)
+                if outer_work_dir is not None:
+                    run_env['WORK_DIR'] = outer_work_dir
+                r33 = subprocess.run(['/bin/bash', str(vt_harness)], env=run_env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(r33.returncode, 0, f'{case_name}: {r33.stderr}')
+                unexpected_err = [
+                    ln for ln in r33.stderr.splitlines()
+                    if ln.strip() and 'Terminated: 15' not in ln
+                ]
+                self.assertEqual(unexpected_err, [], f'{case_name}: cleanup must produce zero unexpected stderr (got {r33.stderr!r})')
+                self.assertTrue(sentinel_file.is_file(), f'{case_name}: sibling sentinel directory MUST NOT be removed!')
+                self.assertEqual(sentinel_file.read_text(encoding='utf-8'), 'keep-unrelated-work')
+                self.assertFalse(vt_work.exists(), f'{case_name}: dedicated fixture WORK_DIR should be removed by cleanup')
+                qpid = int(child_pid_f.read_text(encoding='utf-8').strip())
                 try:
-                    os.kill(qpid, signal.SIGKILL)
-                except OSError:
-                    pass
+                    with self.assertRaises(ProcessLookupError, msg=f'{case_name}: Retained QL_PID must be killed on trap cleanup after ps recovers'):
+                        os.kill(qpid, 0)
+                finally:
+                    try:
+                        os.kill(qpid, signal.SIGKILL)
+                    except OSError:
+                        pass
 
 
 if __name__ == '__main__':

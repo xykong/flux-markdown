@@ -24,12 +24,19 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+import atexit
+
+_ISOLATED_QL_LOCK_DIR = tempfile.mkdtemp(prefix='flux-r12-qllock-')
+atexit.register(shutil.rmtree, _ISOLATED_QL_LOCK_DIR, True)
+
+
 def clean_git_env(**extra: str) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     env['LC_ALL'] = 'C'
     env['GIT_CONFIG_NOSYSTEM'] = '1'
     env['GIT_CONFIG_GLOBAL'] = '/dev/null'
     env['GIT_TERMINAL_PROMPT'] = '0'
+    env.setdefault('FLUX_QL_USER_LOCK_FILE', str(Path(_ISOLATED_QL_LOCK_DIR) / 'ql-user.flock'))
     env.update(extra)
     return env
 

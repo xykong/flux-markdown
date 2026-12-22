@@ -150,10 +150,26 @@ if "-m" in args:
 sys.exit(0)
 """, encoding="utf-8")
     pluginkit_shim.chmod(0o755)
-    for tool in ("qlmanage", "open", "duti", "swift"):
+    for tool in ("qlmanage", "duti", "swift"):
         t = shims / tool
         t.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
         t.chmod(0o755)
+    open_shim = shims / "open"
+    open_shim.write_text(
+        '#!/bin/bash\n'
+        'ack_file=""; ack_token=""\n'
+        'while [ "$#" -gt 0 ]; do\n'
+        '  case "$1" in\n'
+        '    -o|--stdout) ack_file="$2"; shift 2 ;;\n'
+        '    --env) case "$2" in FLUX_REGISTER_ONLY_ACK_TOKEN=*) ack_token="${2#FLUX_REGISTER_ONLY_ACK_TOKEN=}" ;; esac; shift 2 ;;\n'
+        '    *) shift ;;\n'
+        '  esac\n'
+        'done\n'
+        'if [ -n "$ack_file" ] && [ -n "$ack_token" ]; then printf "flux_register_only_ack=%s\\n" "$ack_token" > "$ack_file"; fi\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    open_shim.chmod(0o755)
 
     # Copy install.sh into the temp dir, fixing PROJECT_ROOT and routing /usr/bin/codesign to our shim.
     script_text = install_script.read_text(encoding="utf-8")
@@ -167,6 +183,7 @@ sys.exit(0)
         os.environ,
         PATH=f"{shims}:/usr/bin:/bin:/usr/sbin:/sbin",
         FLUX_INSTALL_APPDIR=str(apps),
+        FLUX_QL_USER_LOCK_FILE=str(base / "ql-user.flock"),
         FLUX_DEFAULTS_BIN=str(defaults_shim),
         FLUX_LSREGISTER_BIN=str(noop),
         FLUX_PLUGINKIT_BIN=str(pluginkit_shim),

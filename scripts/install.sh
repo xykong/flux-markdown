@@ -37,8 +37,13 @@ LOCK_TIMEOUT="${FLUX_INSTALL_LOCK_TIMEOUT:-60}"
 TEMP_QUICKLOOK_ENTITLEMENTS=""
 STAGE_DIR=""
 SWIFT_TMP_DIR=""
+# B14-11: Shared per-user Quick Look transaction lock (FD 8) acquired BEFORE directory lock (FD 9)!
+QL_USER_LOCK_FILE="${FLUX_QL_USER_LOCK_FILE:-${HOME}/Library/Caches/com.xykong.Markdown/ql-transaction.flock}"
+QL_USER_UNRESOLVED_FILE="${QL_USER_LOCK_FILE}.unresolved-owner"
+QL_USER_LOCK_ACQUIRED=false
 LOCK_FILE="$APP_DIR/.flux-install.flock"
 LOCK_ACQUIRED=false
+TXN_FILE="$APP_DIR/.flux-install.txn.json"
 TARGET_APP="$APP_DIR/FluxMarkdown.app"
 STAGED_OBJECT_ID=""
 PLACED=false
@@ -96,6 +101,11 @@ use POSIX qw(:sys_wait_h :errno_h);
 my ($timeout, $out_path, $err_path, $unresolved_path, @cmd) = @ARGV;
 $timeout = 15 unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout > 0 && $timeout <= 120;
 
+# B14-12: Refuse to launch another helper or overwrite an existing unresolved ownership marker!
+if (defined $unresolved_path && length($unresolved_path) && (-e $unresolved_path || -l $unresolved_path)) {
+    exit 125;
+}
+
 my $interrupted_sig = 0;
 my %sig_num = (HUP => 1, INT => 2, TERM => 15);
 for my $s (keys %sig_num) {
@@ -110,6 +120,7 @@ my $pid = fork();
 die "fork failed: $!\n" unless defined $pid;
 if ($pid == 0) {
     close($gate_w);
+    POSIX::close(8);
     POSIX::close(9);
     POSIX::setpgid(0, 0);
     $SIG{HUP} = "DEFAULT";
@@ -295,6 +306,8 @@ def _py_install_signal_deferral():
 _py_install_signal_deferral()
 
 def run_supervised_bytes(argv, timeout_val, unresolved_path):
+    if unresolved_path and (_os.path.exists(unresolved_path) or _os.path.islink(unresolved_path)):
+        return (125, b"", b"")
     perl_src = _os.environ["FLUX_INSTALL_PERL_SUPERVISOR"]
     t_str = f"{timeout_val:g}" if (_m.isfinite(timeout_val) and 0 < timeout_val <= 120) else "15"
     out_fd, out_p = _tf.mkstemp(prefix=".flux-sup-out-")
@@ -333,11 +346,17 @@ export FLUX_INSTALL_PY_RUNNER="$PY_SUPERVISED_RUNNER"
 run_bounded_cmd() {
     local out_file="$1"
     shift
+    if [ "$UNRESOLVED_CHILD_OWNERSHIP" = true ]; then
+        return 125
+    fi
     local rc=0
     /usr/bin/perl -e "$PERL_GROUP_SUPERVISOR" -- "$CMD_TIMEOUT" "$out_file" "$out_file" "$LOCK_UNRESOLVED_FILE" "$@" || rc=$?
     if [ "$rc" -eq 125 ]; then
         UNRESOLVED_CHILD_OWNERSHIP=true
         KEEP_STAGE_ON_EXIT=true
+        if [ -f "$LOCK_UNRESOLVED_FILE" ] && [ ! -e "$QL_USER_UNRESOLVED_FILE" ] && [ ! -L "$QL_USER_UNRESOLVED_FILE" ]; then
+            cp -f "$LOCK_UNRESOLVED_FILE" "${QL_USER_UNRESOLVED_FILE}.tmp.$$" 2>/dev/null && mv -f "${QL_USER_UNRESOLVED_FILE}.tmp.$$" "$QL_USER_UNRESOLVED_FILE" 2>/dev/null || true
+        fi
     fi
     return "$rc"
 }
@@ -606,9 +625,19 @@ except Exception as exc:
     sys.stderr.write(f"⚠️  Quick Look election rollback journal unreadable ({exc}); preserving evidence.\n")
     raise SystemExit(1)
 
+# B14-13: Strictly validate root object, field types, and permitted combinations; treat empty `{}`
+# or malformed election markers as unresolved (exit 1) without altering user election!
+if not isinstance(journal, dict):
+    sys.stderr.write("⚠️  Quick Look election rollback journal root is not a JSON object; preserving evidence.\n")
+    raise SystemExit(1)
+wrote = journal.get("wroteElection")
 prior = journal.get("priorElection")
-if journal.get("wroteElection") != "use" or prior not in ("disabled", "default"):
-    raise SystemExit(0)
+if type(wrote) is not str or type(prior) is not str:
+    sys.stderr.write(f"⚠️  Quick Look election rollback journal has missing or ill-typed fields (wroteElection={wrote!r}, priorElection={prior!r}); preserving evidence.\n")
+    raise SystemExit(1)
+if wrote != "use" or prior not in ("disabled", "default"):
+    sys.stderr.write(f"⚠️  Quick Look election rollback journal has invalid state combination (wroteElection={wrote!r}, priorElection={prior!r}); preserving evidence.\n")
+    raise SystemExit(1)
 
 undo_flag = "ignore" if prior == "disabled" else "default"
 
@@ -678,45 +707,11 @@ PY
     return "$rc"
 }
 
-# OS-managed exclusive flock(2) on inherited FD 9 with CLOCK_MONOTONIC deadline (B11-30).
-acquire_install_lock() {
-    mkdir -p "$APP_DIR"
-    if [ -L "$LOCK_FILE" ] || [ -d "$LOCK_FILE" ]; then
-        echo "❌ Refusing unsafe installer lock path: $LOCK_FILE" >&2
-        return 1
-    fi
-    exec 9<>"$LOCK_FILE"
-    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
-        my $timeout = shift @ARGV;
-        die "invalid lock timeout\n" unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout >= 0;
-        my $contention_file = $ENV{FLUX_LOCK_CONTENTION_FILE} // "";
-        open(my $fh, "+<&=", 9) or die "fdopen 9 failed: $!\n";
-        my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout;
-        my $marked = 0;
-        while (1) {
-            exit 0 if flock($fh, LOCK_EX | LOCK_NB);
-            if (!$marked && length($contention_file)) {
-                if (open(my $cf, ">", $contention_file)) {
-                    print $cf "contended\n";
-                    close($cf);
-                }
-                $marked = 1;
-            }
-            exit 11 if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
-            sleep 0.05;
-        }
-    ' "$LOCK_TIMEOUT"; then
-        { exec 9>&-; } 2>/dev/null || true
-        echo "❌ Timed out waiting for concurrent installer lock: $LOCK_FILE" >&2
-        return 1
-    fi
-    LOCK_ACQUIRED=true
-    # Gate against any prior unresolved child process group AND fail closed on invalid/unreadable
-    # ownership markers before starting a new install (B12-08, B12-09, B13-11).
-    if [ -e "$LOCK_UNRESOLVED_FILE" ] || [ -L "$LOCK_UNRESOLVED_FILE" ]; then
-        if [ -L "$LOCK_UNRESOLVED_FILE" ] || [ ! -f "$LOCK_UNRESOLVED_FILE" ]; then
-            echo "❌ Invalid installer ownership marker $LOCK_UNRESOLVED_FILE; resolve manually before retrying." >&2
-            release_install_lock
+check_unresolved_owner_marker() {
+    local marker_path="$1"
+    if [ -e "$marker_path" ] || [ -L "$marker_path" ]; then
+        if [ -L "$marker_path" ] || [ ! -f "$marker_path" ]; then
+            echo "❌ Invalid installer ownership marker $marker_path; resolve manually before retrying." >&2
             return 1
         fi
         if ! /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:errno_h -e '
@@ -743,11 +738,99 @@ acquire_install_lock() {
                 exit 1 if clock_gettime(CLOCK_MONOTONIC) >= $dl;
                 sleep 0.05;
             }
-        ' -- "$LOCK_UNRESOLVED_FILE" "$LOCK_TIMEOUT"; then
-            echo "❌ A previous installer helper ownership marker ($LOCK_UNRESOLVED_FILE) is active or invalid; refusing overlapping install." >&2
-            release_install_lock
+        ' -- "$marker_path" "$LOCK_TIMEOUT"; then
+            echo "❌ A previous installer helper ownership marker ($marker_path) is active or invalid; refusing overlapping install." >&2
             return 1
         fi
+    fi
+    return 0
+}
+
+# OS-managed exclusive flock(2): ALWAYS acquire shared per-user Quick Look lock (FD 8) BEFORE
+# destination-directory lock (FD 9) so different APP_DIR installs serialize Quick Look mutations (B11-30, B14-11).
+acquire_install_lock() {
+    local ql_lock_dir
+    ql_lock_dir=$(/usr/bin/dirname "$QL_USER_LOCK_FILE")
+    if [ -L "$ql_lock_dir" ]; then
+        echo "❌ Refusing symlinked Quick Look user lock directory: $ql_lock_dir" >&2
+        return 1
+    fi
+    (umask 077 && mkdir -p "$ql_lock_dir")
+    if [ -L "$ql_lock_dir" ] || [ ! -d "$ql_lock_dir" ]; then
+        echo "❌ Refusing unsafe Quick Look user lock directory: $ql_lock_dir" >&2
+        return 1
+    fi
+    if [ -L "$QL_USER_LOCK_FILE" ] || [ -d "$QL_USER_LOCK_FILE" ]; then
+        echo "❌ Refusing unsafe Quick Look user lock path: $QL_USER_LOCK_FILE" >&2
+        return 1
+    fi
+    exec 8<>"$QL_USER_LOCK_FILE"
+    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
+        my $timeout = shift @ARGV;
+        die "invalid lock timeout\n" unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout >= 0;
+        my $contention_file = $ENV{FLUX_LOCK_CONTENTION_FILE} // "";
+        open(my $fh, "+<&=", 8) or die "fdopen 8 failed: $!\n";
+        my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout;
+        my $marked = 0;
+        while (1) {
+            exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+            if (!$marked && length($contention_file)) {
+                if (open(my $cf, ">", $contention_file)) {
+                    print $cf "contended\n";
+                    close($cf);
+                }
+                $marked = 1;
+            }
+            exit 11 if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
+            sleep 0.05;
+        }
+    ' "$LOCK_TIMEOUT"; then
+        { exec 8>&-; } 2>/dev/null || true
+        echo "❌ Timed out waiting for shared per-user Quick Look installer lock: $QL_USER_LOCK_FILE" >&2
+        return 1
+    fi
+    QL_USER_LOCK_ACQUIRED=true
+    if ! check_unresolved_owner_marker "$QL_USER_UNRESOLVED_FILE"; then
+        release_install_lock
+        return 1
+    fi
+
+    mkdir -p "$APP_DIR"
+    if [ -L "$LOCK_FILE" ] || [ -d "$LOCK_FILE" ]; then
+        echo "❌ Refusing unsafe installer lock path: $LOCK_FILE" >&2
+        release_install_lock
+        return 1
+    fi
+    exec 9<>"$LOCK_FILE"
+    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
+        my $timeout = shift @ARGV;
+        die "invalid lock timeout\n" unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout >= 0;
+        my $contention_file = $ENV{FLUX_LOCK_CONTENTION_FILE} // "";
+        open(my $fh, "+<&=", 9) or die "fdopen 9 failed: $!\n";
+        my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout;
+        my $marked = 0;
+        while (1) {
+            exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+            if (!$marked && length($contention_file)) {
+                if (open(my $cf, ">", $contention_file)) {
+                    print $cf "contended\n";
+                    close($cf);
+                }
+                $marked = 1;
+            }
+            exit 11 if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
+            sleep 0.05;
+        }
+    ' "$LOCK_TIMEOUT"; then
+        { exec 9>&-; } 2>/dev/null || true
+        echo "❌ Timed out waiting for concurrent installer lock: $LOCK_FILE" >&2
+        release_install_lock
+        return 1
+    fi
+    LOCK_ACQUIRED=true
+    if ! check_unresolved_owner_marker "$LOCK_UNRESOLVED_FILE"; then
+        release_install_lock
+        return 1
     fi
     return 0
 }
@@ -760,6 +843,58 @@ release_install_lock() {
         { exec 9>&-; } 2>/dev/null || true
         LOCK_ACQUIRED=false
     fi
+    if [ "$QL_USER_LOCK_ACQUIRED" = true ]; then
+        if [ "$UNRESOLVED_CHILD_OWNERSHIP" != true ]; then
+            /usr/bin/perl -MFcntl=:flock -e 'open(my $fh, "+<&=", 8) && flock($fh, LOCK_UN);' 2>/dev/null || true
+        fi
+        { exec 8>&-; } 2>/dev/null || true
+        QL_USER_LOCK_ACQUIRED=false
+    fi
+}
+
+# B14-10: Reconcile any interrupted two-step placement transaction record under the installer lock!
+reconcile_interrupted_install_txn() {
+    if [ ! -e "$TXN_FILE" ] && [ ! -L "$TXN_FILE" ]; then
+        return 0
+    fi
+    if [ -L "$TXN_FILE" ] || [ ! -f "$TXN_FILE" ]; then
+        echo "❌ Invalid interrupted-install transaction record $TXN_FILE; resolve manually." >&2
+        return 1
+    fi
+    python3 - "$TXN_FILE" "$TARGET_APP" <<'PY_TXN_REC'
+import ctypes, json, os, plistlib, sys
+from pathlib import Path
+
+txn_path, target_app = Path(sys.argv[1]), sys.argv[2]
+try:
+    rec = json.loads(txn_path.read_text(encoding="utf-8"))
+except Exception as exc:
+    sys.exit(f"❌ Corrupt interrupted-install transaction record {txn_path}: {exc}")
+if not isinstance(rec, dict) or rec.get("target") != target_app or not isinstance(rec.get("backup"), str) or not isinstance(rec.get("backup_id"), str):
+    sys.exit(f"❌ Malformed interrupted-install transaction record {txn_path}; inspect manually.")
+
+if not os.path.lexists(target_app):
+    bak = rec["backup"]
+    if not os.path.isdir(bak) or os.path.islink(bak):
+        sys.exit(f"❌ Interrupted installation left {target_app} absent and backup {bak} is missing.")
+    st = os.lstat(bak)
+    cur_id = f"{st.st_dev}:{st.st_ino}"
+    if cur_id != rec["backup_id"]:
+        sys.exit(f"❌ Interrupted installation backup identity mismatch ({cur_id} != {rec['backup_id']}).")
+    info_p = Path(bak) / "Contents/Info.plist"
+    if not info_p.is_file() or plistlib.loads(info_p.read_bytes()).get("CFBundleIdentifier") != "com.xykong.Markdown":
+        sys.exit(f"❌ Interrupted installation backup {bak} is not a valid FluxMarkdown bundle.")
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    libc.renameatx_np.restype = ctypes.c_int
+    rc = libc.renameatx_np(-2, os.fsencode(bak), -2, os.fsencode(target_app), 0x00000004)
+    if rc != 0:
+        err = ctypes.get_errno()
+        sys.exit(f"❌ Failed to restore interrupted installation backup {bak} -> {target_app} ({os.strerror(err)}).")
+    sys.stderr.write("ℹ️  Recovered previous FluxMarkdown bundle from interrupted installation.\n")
+
+txn_path.unlink(missing_ok=True)
+PY_TXN_REC
 }
 
 snapshot_ql_keys() {
@@ -779,6 +914,9 @@ def run_bounded_bytes(args: list[str]) -> tuple[int, bytes, bytes]:
 
 domain = "com.apple.preferences.extensions.QuickLook"
 res_rc, res_out, res_err = run_bounded_bytes([defaults_bin, "export", domain, "-"])
+# B14-12: Propagate supervisor rc=125 immediately BEFORE inspecting output or launching defaults domains!
+if res_rc == 125:
+    raise SystemExit(125)
 
 if res_rc == 0:
     if not res_out:
@@ -822,6 +960,8 @@ if res_rc == 0:
 err_text = (res_err.decode("utf-8", "replace") + "\n" + res_out.decode("utf-8", "replace")).strip()
 if "does not exist" in err_text.lower():
     dom_rc, dom_out, _ = run_bounded_bytes([defaults_bin, "domains"])
+    if dom_rc == 125:
+        raise SystemExit(125)
     if dom_rc == 0:
         listed = {item.strip() for item in dom_out.decode("utf-8", "replace").split(",") if item.strip()}
         if domain not in listed:
@@ -1157,6 +1297,7 @@ PY_RESTORE_EXCL
                     then
                         restored_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
                         if [ -n "$prev_id" ] && [ "$restored_id" = "$prev_id" ]; then
+                            rm -f "$TXN_FILE" || true
                             local rereg_ok=true
                             if [ "$UNRESOLVED_CHILD_OWNERSHIP" = true ]; then
                                 rereg_ok=false
@@ -1288,6 +1429,7 @@ echo "📋 Configuration: $CONFIGURATION"
 echo "📋 Acquiring installer lock and staging bundle on target volume..."
 
 acquire_install_lock
+reconcile_interrupted_install_txn
 verify_replaceable_target "$TARGET_APP"
 STAGE_DIR=$(umask 077 && mktemp -d "$APP_DIR/.flux-dev-install.XXXXXX")
 QL_PREFS_SNAPSHOT="$STAGE_DIR/ql-prefs-snapshot.json"
@@ -1366,18 +1508,82 @@ fi
 echo "🔓 Removing quarantine attribute and swapping into $APP_DIR..."
 /usr/bin/xattr -cr "$INSTALLED_APP_PATH"
 STAGED_OBJECT_ID=$(/usr/bin/stat -f '%d:%i' "$INSTALLED_APP_PATH")
-# Only move a previously verified FluxMarkdown bundle; if destination was initially absent,
-# go straight to RENAME_EXCL so an unrelated directory created during staging is NEVER discarded (B11-01).
+# B14-10: For an existing verified target, prefer same-FS atomic RENAME_SWAP (0x2) so TARGET_APP
+# is never absent even under SIGKILL; fall back to persisted transaction record + RENAME_EXCL if unsupported!
+SWAP_COMPLETED=false
 if [ "$INITIAL_TARGET_STATE" = "present" ]; then
     PRE_MOVE_ID=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
     if [ "$PRE_MOVE_ID" != "$INITIAL_TARGET_ID" ]; then
         echo "❌ Target $TARGET_APP changed during staging (${PRE_MOVE_ID:-absent} != $INITIAL_TARGET_ID); aborting without touching it." >&2
         exit 1
     fi
-    mv "$TARGET_APP" "$STAGE_DIR/previous.app"
-    MOVED_PREV_ID=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR/previous.app" 2>/dev/null || true)
-    if [ "$MOVED_PREV_ID" != "$INITIAL_TARGET_ID" ] || ! validate_flux_bundle_at_path "$STAGE_DIR/previous.app"; then
-        if python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" <<'PY_RESTORE_RACE'
+    if [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
+        SWAP_RC=0
+        python3 - "$INSTALLED_APP_PATH" "$TARGET_APP" "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" <<'PY_SWAP' || SWAP_RC=$?
+import ctypes, os, sys
+staged, target, prev_path, expected_id = sys.argv[1:5]
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+libc.renameatx_np.restype = ctypes.c_int
+RENAME_SWAP = 0x00000002
+if libc.renameatx_np(-2, os.fsencode(staged), -2, os.fsencode(target), RENAME_SWAP) != 0:
+    raise SystemExit(1)
+try:
+    st = os.lstat(staged)
+    got_id = f"{st.st_dev}:{st.st_ino}"
+except OSError:
+    got_id = ""
+if got_id != expected_id:
+    libc.renameatx_np(-2, os.fsencode(staged), -2, os.fsencode(target), RENAME_SWAP)
+    raise SystemExit(2)
+try:
+    os.rename(staged, prev_path)
+except OSError:
+    libc.renameatx_np(-2, os.fsencode(staged), -2, os.fsencode(target), RENAME_SWAP)
+    raise SystemExit(3)
+PY_SWAP
+        if [ "$SWAP_RC" -eq 0 ]; then
+            PLACED=true
+            if ! validate_flux_bundle_at_path "$STAGE_DIR/previous.app"; then
+                python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" <<'PY_UNSWAP' >/dev/null 2>&1 || true
+import ctypes, os, sys
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+libc.renameatx_np.restype = ctypes.c_int
+libc.renameatx_np(-2, os.fsencode(sys.argv[1]), -2, os.fsencode(sys.argv[2]), 0x00000002)
+PY_UNSWAP
+                PLACED=false
+                echo "❌ Target $TARGET_APP failed bundle validation during atomic swap; restored untouched and aborting." >&2
+                exit 1
+            fi
+            SWAP_COMPLETED=true
+        elif [ "$SWAP_RC" -eq 2 ]; then
+            echo "❌ Target $TARGET_APP changed during atomic swap; restored untouched and aborting." >&2
+            exit 1
+        fi
+    fi
+    if [ "$SWAP_COMPLETED" != true ]; then
+        python3 - "$TXN_FILE" "$TARGET_APP" "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "$INSTALLED_APP_PATH" "$STAGED_OBJECT_ID" <<'PY_TXN_WRITE'
+import json, os, sys, tempfile
+from pathlib import Path
+txn, target, bak, bak_id, staged, stg_id = sys.argv[1:7]
+p = Path(txn)
+fd, tmp = tempfile.mkstemp(prefix=".txn.", suffix=".tmp", dir=str(p.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"target": target, "backup": bak, "backup_id": bak_id, "staged": staged, "staged_id": stg_id}, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, p)
+except BaseException:
+    try: os.unlink(tmp)
+    except OSError: pass
+    raise
+PY_TXN_WRITE
+        mv "$TARGET_APP" "$STAGE_DIR/previous.app"
+        MOVED_PREV_ID=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR/previous.app" 2>/dev/null || true)
+        if [ "$MOVED_PREV_ID" != "$INITIAL_TARGET_ID" ] || ! validate_flux_bundle_at_path "$STAGE_DIR/previous.app"; then
+            if python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" <<'PY_RESTORE_RACE'
 import ctypes, os, sys
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
@@ -1386,15 +1592,18 @@ rc = libc.renameatx_np(-2, os.fsencode(sys.argv[1]), -2, os.fsencode(sys.argv[2]
 if rc != 0:
     raise SystemExit(1)
 PY_RESTORE_RACE
-        then
-            echo "❌ Target $TARGET_APP changed or failed bundle validation after backup move ($MOVED_PREV_ID != $INITIAL_TARGET_ID); restored untouched and aborting." >&2
-        else
-            KEEP_STAGE_ON_EXIT=true
-            echo "❌ Target $TARGET_APP changed or failed bundle validation after backup move ($MOVED_PREV_ID != $INITIAL_TARGET_ID); preserved moved directory at $STAGE_DIR/previous.app." >&2
+            then
+                rm -f "$TXN_FILE" || true
+                echo "❌ Target $TARGET_APP changed or failed bundle validation after backup move ($MOVED_PREV_ID != $INITIAL_TARGET_ID); restored untouched and aborting." >&2
+            else
+                KEEP_STAGE_ON_EXIT=true
+                echo "❌ Target $TARGET_APP changed or failed bundle validation after backup move ($MOVED_PREV_ID != $INITIAL_TARGET_ID); preserved moved directory at $STAGE_DIR/previous.app." >&2
+            fi
+            exit 1
         fi
-        exit 1
     fi
 fi
+if [ "$SWAP_COMPLETED" != true ]; then
 # Atomic exclusive placement via macOS renameatx_np(RENAME_EXCL) so a concurrent non-locked
 # writer recreating FluxMarkdown.app fails cleanly instead of nesting FluxMarkdown.app/FluxMarkdown.app (P2-01).
 if ! python3 - "$INSTALLED_APP_PATH" "$TARGET_APP" <<'PY'
@@ -1412,6 +1621,8 @@ if rc != 0:
 PY
 then
     exit 1
+fi
+rm -f "$TXN_FILE" || true
 fi
 PLACED=true
 PLACED_OBJECT_ID=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
@@ -1581,12 +1792,26 @@ QLM_CACHE_OUT="$STAGE_DIR/qlmanage-cache.out"
 run_bounded_cmd "$QLM_CACHE_OUT" qlmanage -r cache
 rm -f "$QLM_CACHE_OUT" || true
 
-# 6. Launch app once to complete system registration (supervised with bounded group helper, B13-14)
+# 6. Launch a dedicated bounded registration instance and require per-run completion
+# acknowledgment from RegisterOnlyAppDelegate.applicationDidFinishLaunching before committing (B13-14, B14-14).
 echo "🚀 Launching application to complete registration..."
 OPEN_REG_OUT="$STAGE_DIR/open-register.out"
-run_bounded_cmd "$OPEN_REG_OUT" open -g "$TARGET_APP" --args --register-only
+REG_ACK_FILE="$STAGE_DIR/register-only.ack"
+REG_ACK_TOKEN=$(/usr/bin/uuidgen | /usr/bin/tr '[:upper:]' '[:lower:]')
+rm -f "$REG_ACK_FILE" || true
+# B14-14: Use `open -W -n -g -o <ack_file> --env FLUX_REGISTER_ONLY_ACK_TOKEN=<token>` so the
+# launched host process acknowledges `applicationDidFinishLaunching` over stdout (sandbox-safe)
+# and we never commit solely because `open` exited 0 while the host failed during startup.
+run_bounded_cmd "$OPEN_REG_OUT" open -W -n -g \
+    -o "$REG_ACK_FILE" \
+    --env "FLUX_REGISTER_ONLY_ACK_TOKEN=$REG_ACK_TOKEN" \
+    "$TARGET_APP" --args --register-only
 rm -f "$OPEN_REG_OUT" || true
-sleep 2
+if [ ! -f "$REG_ACK_FILE" ] || ! /usr/bin/grep -Fqx "flux_register_only_ack=$REG_ACK_TOKEN" "$REG_ACK_FILE"; then
+    echo "❌ Registration launch did not confirm host startup completion (missing per-run ack); rolling back." >&2
+    exit 1
+fi
+rm -f "$REG_ACK_FILE" || true
 
 # Re-verify target object identity before committing and discarding backup (P2-01).
 FINAL_OBJECT_ID=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)

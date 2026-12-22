@@ -209,6 +209,59 @@ final class UpdateErrorPresentationTests: XCTestCase {
         XCTAssertTrue(diagnostics.summary().contains("SUSparkleErrorDomain:4005"))
     }
 
+    /// Non-presenting Sparkle `SPUUserDriver` that suppresses checking/progress windows during XCTest
+    /// while forwarding real updater failures into `UpdateErrorUserDriver` under test (B14-26).
+    private final class NonPresentingSparkleTestUserDriver: NSObject, SPUUserDriver {
+        private let errorDriver: UpdateErrorUserDriver
+        var checkingUIInvocations = 0
+
+        init(errorDriver: UpdateErrorUserDriver) {
+            self.errorDriver = errorDriver
+            super.init()
+        }
+
+        func show(_ request: SPUUpdatePermissionRequest, reply: @escaping (SUUpdatePermissionResponse) -> Void) {
+            reply(SUUpdatePermissionResponse(automaticUpdateChecks: false, sendSystemProfile: false))
+        }
+
+        func showUserInitiatedUpdateCheck(cancellation: @escaping () -> Void) {
+            checkingUIInvocations += 1
+        }
+
+        func showUpdateFound(with appcastItem: SUAppcastItem, state: SPUUserUpdateState, reply: @escaping (SPUUserUpdateChoice) -> Void) {
+            reply(.dismiss)
+        }
+
+        func showUpdateReleaseNotes(with downloadData: SPUDownloadData) {}
+        func showUpdateReleaseNotesFailedToDownloadWithError(_ error: Error) {}
+
+        func showUpdateNotFoundWithError(_ error: Error, acknowledgement: @escaping () -> Void) {
+            acknowledgement()
+        }
+
+        func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) {
+            errorDriver.showUpdaterError(error, acknowledgement: acknowledgement)
+        }
+
+        func showDownloadInitiated(cancellation: @escaping () -> Void) {}
+        func showDownloadDidReceiveExpectedContentLength(_ expectedContentLength: UInt64) {}
+        func showDownloadDidReceiveData(ofLength length: UInt64) {}
+        func showDownloadDidStartExtractingUpdate() {}
+        func showExtractionReceivedProgress(_ progress: Double) {}
+
+        func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
+            reply(.dismiss)
+        }
+
+        func showInstallingUpdate(withApplicationTerminated applicationTerminated: Bool, retryTerminatingApplication: @escaping () -> Void) {}
+
+        func showUpdateInstalledAndRelaunched(_ relaunched: Bool, acknowledgement: @escaping () -> Void) {
+            acknowledgement()
+        }
+
+        func dismissUpdateInstallation() {}
+    }
+
     func testRealFailedCheckCanBeRepeatedAfterAcknowledgement() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let contents = root.appendingPathComponent("UpdateTest.app/Contents")
@@ -228,23 +281,67 @@ final class UpdateErrorPresentationTests: XCTestCase {
         let delegate = UpdateDelegate(diagnostics: diagnostics, clearPending: {})
         ErrorFeedback.updateDiagnosticsProvider = { diagnostics }
 
+        let visibleWindowsBefore = Set(NSApp.windows.filter(\.isVisible).map { ObjectIdentifier($0) })
         var alerts = 0
-        let driver = makeDriver(hostBundle: bundle, presentRecovery: { _ in
+        let recoveryDriver = makeDriver(hostBundle: bundle, presentRecovery: { _ in
             alerts += 1
             return .alertThirdButtonReturn
         }, targetVersionProvider: { delegate.targetVersion })
-        let updater = SPUUpdater(hostBundle: bundle, applicationBundle: bundle, userDriver: driver, delegate: delegate)
+        let silentDriver = NonPresentingSparkleTestUserDriver(errorDriver: recoveryDriver)
+        let updater = SPUUpdater(hostBundle: bundle, applicationBundle: bundle, userDriver: silentDriver, delegate: delegate)
         try updater.start()
+
+        var seenSessionIDs: [UUID] = []
         for expectedAlerts in 1...2 {
+            // B14-25: Clear isolated last-failure record between attempts so cycle 1 can NEVER
+            // satisfy cycle 2's diagnostic assertion, and assert a fresh distinct frozen session ID per cycle.
+            defaults.removeObject(forKey: "lastUpdateFailure.v1")
+            let previousSessionID = diagnostics.latestSession?.id
             updater.checkForUpdates()
             let deadline = Date().addingTimeInterval(10)
-            while (alerts < expectedAlerts || !updater.canCheckForUpdates || diagnostics.summary().contains("No recorded update failure")), Date() < deadline {
+            while (alerts < expectedAlerts
+                   || !updater.canCheckForUpdates
+                   || diagnostics.summary().contains("No recorded update failure")
+                   || diagnostics.latestSession?.id == previousSessionID
+                   || diagnostics.latestSession?.failure == nil), Date() < deadline {
+                // B14-26: No Sparkle checking/progress windows may become visible while checking!
+                let newlyVisible = NSApp.windows.filter { $0.isVisible && !visibleWindowsBefore.contains(ObjectIdentifier($0)) }
+                XCTAssertTrue(newlyVisible.isEmpty, "Unexpected visible update window during XCTest: \(newlyVisible.map(\.title))")
                 RunLoop.main.run(until: Date().addingTimeInterval(0.02))
             }
             XCTAssertEqual(alerts, expectedAlerts)
             XCTAssertTrue(updater.canCheckForUpdates, "Acknowledgement must release the update cycle")
-            XCTAssertFalse(diagnostics.summary().contains("No recorded update failure"), "Real Sparkle failures must reach the diagnostic delegate")
+            XCTAssertFalse(diagnostics.summary().contains("No recorded update failure"), "Cycle \(expectedAlerts) must record a fresh diagnostic failure")
+            let session = try XCTUnwrap(diagnostics.latestSession, "Cycle \(expectedAlerts) must persist a frozen update session")
+            XCTAssertNotNil(session.failure, "Cycle \(expectedAlerts) session must record failure category")
+            XCTAssertFalse(seenSessionIDs.contains(session.id), "Cycle \(expectedAlerts) must produce a distinct session ID")
+            seenSessionIDs.append(session.id)
         }
+        XCTAssertEqual(seenSessionIDs.count, 2)
+        XCTAssertGreaterThanOrEqual(silentDriver.checkingUIInvocations, 2, "Test driver must intercept Sparkle checking UI for both checks")
+        let visibleAfter = NSApp.windows.filter { $0.isVisible && !visibleWindowsBefore.contains(ObjectIdentifier($0)) }
+        XCTAssertTrue(visibleAfter.isEmpty, "No test-owned update windows may remain visible")
+
+        // B14-25 negative control: suppressing the second diagnostic write is caught when last-failure is cleared!
+        defaults.removeObject(forKey: "lastUpdateFailure.v1")
+        XCTAssertTrue(diagnostics.summary().contains("No recorded update failure"),
+                      "Clearing isolated lastUpdateFailure.v1 must detect missing diagnostic record on a suppressed second cycle")
+
+        // B14-26 delayed-failure control: even when error delivery is delayed behind an active check,
+        // non-presenting driver produces both acknowledgements with zero visible windows.
+        var delayedAcks = 0
+        let delayedRecovery = makeDriver(hostBundle: bundle, presentRecovery: { _ in .alertThirdButtonReturn })
+        let delayedSilent = NonPresentingSparkleTestUserDriver(errorDriver: delayedRecovery)
+        for _ in 1...2 {
+            delayedSilent.showUserInitiatedUpdateCheck(cancellation: {})
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            let midVisible = NSApp.windows.filter { $0.isVisible && !visibleWindowsBefore.contains(ObjectIdentifier($0)) }
+            XCTAssertTrue(midVisible.isEmpty, "Delayed update check must never pop a visible Sparkle checking window")
+            delayedSilent.showUpdaterError(NSError(domain: "SUSparkleErrorDomain", code: 4005)) {
+                delayedAcks += 1
+            }
+        }
+        XCTAssertEqual(delayedAcks, 2)
         withExtendedLifetime(delegate) {}
     }
 }

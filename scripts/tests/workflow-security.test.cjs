@@ -946,6 +946,13 @@ test('B7-22: label-merged-pr excludes lazy blockquotes, >=5-space list code, HTM
   assert.deepEqual(await runBody('This change is not intended to fix #42, but it resolves #43.'), [43]);
   assert.deepEqual(await runBody('This patch does not aim to close #42; it fixes #98.'), [98]);
   assert.deepEqual(await runBody('This change is intended to fix #99.'), [99]);
+
+  // B14-23: Carry negation across coordinated clauses (`neither ... nor`, `does not ... or fix`)
+  // while still labeling a subsequent independent positive clause!
+  assert.deepEqual(await runBody('This will neither fix #10 nor resolve #11.'), []);
+  assert.deepEqual(await runBody('Does not fully address or fix #10.'), []);
+  assert.deepEqual(await runBody('This will neither fix #10 nor resolve #11. Fixes #12.'), [12]);
+  assert.deepEqual(await runBody('Does not address #10 or fix #11, but resolves #13.'), [13]);
 });
 
 test('feishu-upstream-watch workflow records authoritative generation artifacts outside evictable cache (B10-22)', () => {

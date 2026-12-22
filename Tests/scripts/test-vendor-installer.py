@@ -108,6 +108,10 @@ elif cmd == "delete":
         )
         self.pluginkit_shim.chmod(0o755)
 
+        self.ql_user_lock_file = self.base / 'ql-user.flock'
+        self._prev_ql_user_lock = os.environ.get('FLUX_QL_USER_LOCK_FILE')
+        os.environ['FLUX_QL_USER_LOCK_FILE'] = str(self.ql_user_lock_file)
+
         # Shared blocked-system-tool PATH so NO dev installer test can ever leak real
         # qlmanage, open, duti, or swift invocations onto the live host (B5-06).
         self.blocked_tools_dir = self.base / 'blocked-tools'
@@ -120,7 +124,27 @@ elif cmd == "delete":
         self.safe_dev_path = f'{self.blocked_tools_dir}:/usr/bin:/bin:/usr/sbin:/sbin'
 
     def tearDown(self):
+        if self._prev_ql_user_lock is None:
+            os.environ.pop('FLUX_QL_USER_LOCK_FILE', None)
+        else:
+            os.environ['FLUX_QL_USER_LOCK_FILE'] = self._prev_ql_user_lock
         self.temp.cleanup()
+
+    def write_open_ack_shim(self, path):
+        path.write_text(
+            '#!/bin/bash\n'
+            'ack_file=""; ack_token=""\n'
+            'while [ "$#" -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            '    -o|--stdout) ack_file="$2"; shift 2 ;;\n'
+            '    --env) case "$2" in FLUX_REGISTER_ONLY_ACK_TOKEN=*) ack_token="${2#FLUX_REGISTER_ONLY_ACK_TOKEN=}" ;; esac; shift 2 ;;\n'
+            '    *) shift ;;\n'
+            '  esac\n'
+            'done\n'
+            'if [ -n "$ack_file" ] && [ -n "$ack_token" ]; then printf "flux_register_only_ack=%s\\n" "$ack_token" > "$ack_file"; fi\n'
+            'exit 0\n'
+        )
+        path.chmod(0o755)
 
     def app(self, parent, marker, failure=False, mutate_prefs=False, delay=0.0,
             enter_signal=None, wait_release=None, with_nested_bundle=False):
@@ -503,10 +527,11 @@ elif cmd == "delete":
                             ls_shim.chmod(0o755)
                             lsregister_used = ls_shim
 
-                        for tool in ('qlmanage', 'open', 'duti'):
+                        for tool in ('qlmanage', 'duti'):
                             t = sig_dir / tool
                             t.write_text('#!/bin/bash\nexit 0\n')
                             t.chmod(0o755)
+                        self.write_open_ack_shim(sig_dir / 'open')
 
                         defaults_used = self.defaults_shim
                         if boundary == 'during-prefs':
@@ -563,6 +588,8 @@ elif cmd == "delete":
                             FLUX_LSREGISTER_BIN=str(lsregister_used),
                             FLUX_PLUGINKIT_BIN=str(self.pluginkit_shim),
                         )
+                        if boundary == 'after-move-old':
+                            env['FLUX_TEST_DISABLE_RENAME_SWAP'] = '1'
                         cmd = (
                             ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src), '--appdir', str(self.apps)]
                             if installer == 'vendor'
@@ -614,14 +641,16 @@ elif cmd == "delete":
                     f'exit "$rc"\n'
                 )
                 mv_shim.chmod(0o755)
-                for tool in ('qlmanage', 'open', 'duti'):
+                for tool in ('qlmanage', 'duti'):
                     t = shim_dir / tool
                     t.write_text('#!/bin/bash\nexit 0\n')
                     t.chmod(0o755)
+                self.write_open_ack_shim(shim_dir / 'open')
 
                 env = dict(
                     os.environ,
                     PATH=f'{shim_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
+                    FLUX_TEST_DISABLE_RENAME_SWAP='1',
                     FLUX_TEST_RECEIPT=str(shim_dir / 'receipt'),
                     FLUX_INSTALL_APPDIR=str(self.apps),
                     FLUX_DEFAULTS_BIN=str(self.defaults_shim),
@@ -646,10 +675,11 @@ elif cmd == "delete":
         src = self.app(self.base / 'dev-partial-src', 'new', with_nested_bundle=True)
         tool_dir = self.base / 'dev-partial-tools'
         tool_dir.mkdir()
-        for tool in ('qlmanage', 'open', 'duti'):
+        for tool in ('qlmanage', 'duti'):
             s = tool_dir / tool
             s.write_text('#!/bin/bash\nexit 0\n')
             s.chmod(0o755)
+        self.write_open_ack_shim(tool_dir / 'open')
         # Fail ONLY the write of userHasOrdered=true with exit 17 after displayOrder succeeds!
         fail_flag = tool_dir / 'fail-user-ordered'
         fail_flag.write_text('1')
@@ -827,10 +857,11 @@ elif cmd == "delete":
         src = self.app(self.base / 'b502-src', 'new', with_nested_bundle=True)
         tool_dir = self.base / 'b502-tools'
         tool_dir.mkdir()
-        for tool in ('qlmanage', 'open'):
+        for tool in ('qlmanage',):
             s = tool_dir / tool
             s.write_text('#!/bin/bash\nexit 0\n')
             s.chmod(0o755)
+        self.write_open_ack_shim(tool_dir / 'open')
         duti_log = tool_dir / 'duti.log'
         pid_file = tool_dir / 'installer.pid'
         duti_shim = tool_dir / 'duti'
@@ -872,10 +903,11 @@ elif cmd == "delete":
         src = self.app(self.base / 'b503-src', 'new', with_nested_bundle=True)
         tool_dir = self.base / 'b503-tools'
         tool_dir.mkdir()
-        for tool in ('qlmanage', 'open', 'duti'):
+        for tool in ('qlmanage', 'duti'):
             s = tool_dir / tool
             s.write_text('#!/bin/bash\nexit 0\n')
             s.chmod(0o755)
+        self.write_open_ack_shim(tool_dir / 'open')
         counter_file = tool_dir / 'export-count'
         concurrent_defaults = tool_dir / 'defaults'
         concurrent_defaults.write_text(

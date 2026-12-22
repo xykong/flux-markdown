@@ -323,19 +323,38 @@ build_int = int(build)
 max_other_build = 0
 matches = []
 
-for item in items:
+SPARKLE_VER_ATTR = f"{{{NS['s']}}}version"
+for idx, item in enumerate(items, start=1):
     enclosures = item.findall('enclosure')
     if len(enclosures) > 1:
         sys.exit(f"❌ Appcast item {item.findtext('s:shortVersionString', namespaces=NS)!r} contains multiple <enclosure> elements")
-    item_ver = item.findtext('s:shortVersionString', namespaces=NS)
-    item_build = item.findtext('s:version', namespaces=NS)
+    raw_ver = item.findtext('s:shortVersionString', namespaces=NS)
+    item_ver = (raw_ver or '').strip()
+    ver_elem = item.find('s:version', namespaces=NS)
+    attr_vals = [e.attrib[SPARKLE_VER_ATTR] for e in enclosures if SPARKLE_VER_ATTR in e.attrib]
     if item_ver == version:
         matches.append(item)
     else:
-        if item_build == build:
-            sys.exit(f"❌ Duplicate Sparkle build number {build}: already used by version {item_ver!r}")
-        if item_build and item_build.isdigit():
-            max_other_build = max(max_other_build, int(item_build))
+        # B14-05: Trim XML whitespace and require canonical ASCII decimal builds on every declared
+        # <sparkle:version> element or enclosure attribute so padded/multiline entries never evade checks.
+        raw_candidates = []
+        if ver_elem is not None:
+            raw_candidates.append(ver_elem.text or '')
+        raw_candidates.extend(attr_vals)
+        if not raw_candidates:
+            continue
+        parsed = set()
+        for raw_build in raw_candidates:
+            trimmed_build = raw_build.strip()
+            if not re.fullmatch(r'[0-9]+', trimmed_build):
+                sys.exit(f"❌ Historical appcast item #{idx} ({raw_ver!r}) has invalid <sparkle:version> ({raw_build!r}); refusing appcast update")
+            parsed.add(int(trimmed_build))
+        if len(parsed) != 1:
+            sys.exit(f"❌ Historical appcast item #{idx} ({raw_ver!r}) has conflicting sparkle:version values ({raw_candidates!r}); refusing appcast update")
+        other_build_int = next(iter(parsed))
+        if other_build_int == build_int:
+            sys.exit(f"❌ Duplicate Sparkle build number {build_int}: already used by version {item_ver!r} (raw {raw_candidates[0]!r})")
+        max_other_build = max(max_other_build, other_build_int)
 
 if not matches:
     if allow_backfill != "1" and max_other_build > 0 and build_int <= max_other_build:

@@ -348,15 +348,32 @@ if existing is not None:
         or (prev_lt_commit is not None and cur_local_commit is not None and prev_lt_commit != cur_local_commit)
     )
     if new_incarnation:
-        # B12-17: Preserve any unresolved GitHub release_id from the prior incarnation across rotation
-        # so consecutive retries after a tag change NEVER lose reconciliation of an unknown/pending DELETE!
+        # B12-17 & B14-04: Preserve unresolved GitHub release IDs across rotation while subtracting
+        # every release ID already confirmed reconciled (404/deleted) so a previously confirmed-absent
+        # replacement ID is NEVER re-added from an aggregate status!
+        prior_reconciled_ids = [
+            int(x) for x in (existing.get("reconciled_release_ids") or [])
+            if isinstance(x, int) and x > 0
+        ]
+        prior_id_statuses = existing.get("release_id_statuses") if isinstance(existing.get("release_id_statuses"), dict) else {}
+        for k_id, v_st in prior_id_statuses.items():
+            if str(k_id).isdigit() and int(k_id) > 0 and v_st == "deleted":
+                kid_int = int(k_id)
+                if kid_int not in prior_reconciled_ids:
+                    prior_reconciled_ids.append(kid_int)
+        prior_reconciled_set = set(prior_reconciled_ids)
         prior_unresolved_ids = [
             int(x) for x in (existing.get("unresolved_release_ids") or [])
-            if isinstance(x, int) and x > 0
+            if isinstance(x, int) and x > 0 and int(x) not in prior_reconciled_set
         ]
         prior_gh_st = (existing.get("steps") or {}).get("github_release")
         if prior_gh_st in ("pending", "unknown", "still-present"):
-            if isinstance(prev_id, int) and prev_id > 0 and prev_id not in prior_unresolved_ids:
+            if (
+                isinstance(prev_id, int)
+                and prev_id > 0
+                and prev_id not in prior_reconciled_set
+                and prev_id not in prior_unresolved_ids
+            ):
                 prior_unresolved_ids.append(prev_id)
         label = f"id{prev_id}" if prev_id is not None else "tagonly"
         archive_path = target.parent / f"delete-recovery-{safe_repo}-v{version}-{label}-{attempt_id}.json"
@@ -366,11 +383,17 @@ if existing is not None:
                 shutil.copyfile(src_to_archive, archive_path)
         existing = None
     else:
-        prior_unresolved_ids = [
-            int(x) for x in (existing.get("unresolved_release_ids") or [])
+        prior_reconciled_ids = [
+            int(x) for x in (existing.get("reconciled_release_ids") or [])
             if isinstance(x, int) and x > 0
         ]
+        prior_reconciled_set = set(prior_reconciled_ids)
+        prior_unresolved_ids = [
+            int(x) for x in (existing.get("unresolved_release_ids") or [])
+            if isinstance(x, int) and x > 0 and int(x) not in prior_reconciled_set
+        ]
 else:
+    prior_reconciled_ids = []
     prior_unresolved_ids = []
 
 # Preserve immutable pre-deletion snapshot for this incarnation and merge last-known non-null
@@ -445,10 +468,27 @@ if note:
     entry["note"] = note
 transitions.append(entry)
 
-reconciled_ids = [
-    int(x) for x in (existing.get("reconciled_release_ids") or [])
-    if isinstance(x, int) and x > 0
-] if existing is not None else []
+reconciled_ids = list(prior_reconciled_ids)
+if existing is not None:
+    for x in (existing.get("reconciled_release_ids") or []):
+        if isinstance(x, int) and x > 0 and x not in reconciled_ids:
+            reconciled_ids.append(x)
+# Also incorporate cross-archive reconciled IDs supplied by the startup scanner so normalized
+# unresolved state never retains an ID already confirmed deleted in an archive (B14-04).
+env_extra_reconciled = os.environ.get("FLUX_ALL_RECONCILED_RELEASE_IDS", "").strip()
+for tok in env_extra_reconciled.split(","):
+    tok = tok.strip()
+    if tok.isdigit() and int(tok) > 0 and int(tok) not in reconciled_ids:
+        reconciled_ids.append(int(tok))
+
+id_statuses = {}
+if existing is not None and isinstance(existing.get("release_id_statuses"), dict):
+    for k_id, v_st in existing["release_id_statuses"].items():
+        if str(k_id).isdigit() and isinstance(v_st, str):
+            id_statuses[str(k_id)] = v_st
+for rid in reconciled_ids:
+    id_statuses[str(rid)] = "deleted"
+
 if note == "reconcile-confirmed-404" or note == "readback-confirmed-404":
     reconciled_target = os.environ.get("FLUX_RECONCILED_RELEASE_ID", "").strip()
     if reconciled_target.isdigit() and int(reconciled_target) > 0:
@@ -456,17 +496,25 @@ if note == "reconcile-confirmed-404" or note == "readback-confirmed-404":
         prior_unresolved_ids = [x for x in prior_unresolved_ids if x != rid_int]
         if rid_int not in reconciled_ids:
             reconciled_ids.append(rid_int)
+        id_statuses[str(rid_int)] = "deleted"
     elif isinstance(final_release_id, int) and final_release_id > 0:
         prior_unresolved_ids = [x for x in prior_unresolved_ids if x != final_release_id]
         if final_release_id not in reconciled_ids:
             reconciled_ids.append(final_release_id)
+        id_statuses[str(final_release_id)] = "deleted"
     # B13-16: When reconciling the LAST remaining unresolved ID leaves no pending IDs,
     # commit steps.github_release="deleted" atomically in the SAME journal replacement!
+    reconciled_set = set(reconciled_ids)
+    prior_unresolved_ids = [x for x in prior_unresolved_ids if x not in reconciled_set]
     if note == "reconcile-confirmed-404" and not prior_unresolved_ids and gh_st == "deleted":
         effective_gh_st = "deleted"
 elif effective_gh_st in ("pending", "unknown", "still-present") and isinstance(final_release_id, int) and final_release_id > 0:
     if final_release_id not in prior_unresolved_ids and final_release_id not in reconciled_ids:
         prior_unresolved_ids.append(final_release_id)
+    if final_release_id not in reconciled_ids:
+        id_statuses[str(final_release_id)] = effective_gh_st
+reconciled_set = set(reconciled_ids)
+prior_unresolved_ids = [x for x in prior_unresolved_ids if x not in reconciled_set]
 
 payload = json.dumps({
     "version": version,
@@ -475,6 +523,7 @@ payload = json.dumps({
     "release_id": final_release_id,
     "unresolved_release_ids": prior_unresolved_ids,
     "reconciled_release_ids": reconciled_ids,
+    "release_id_statuses": id_statuses,
     "release_draft": final_release_draft,
     "release_body": final_release_body,
     "release_assets": final_release_assets,
@@ -641,16 +690,24 @@ for cand in candidates:
 
 for uid in unresolved_ids:
     print(f"ID:{uid}")
+for rid in sorted(reconciled):
+    print(f"RECONCILED:{rid}")
 if missing_id_unresolved:
     print("MISSING_ID")
 PY_PRIOR_UNRES
 )
+PRIOR_RECONCILED_CSV=""
 while IFS= read -r line; do
     case "$line" in
         ID:*) PRIOR_UNRESOLVED_RELEASE_IDS+=("${line#ID:}") ;;
+        RECONCILED:*)
+            _rec_id="${line#RECONCILED:}"
+            PRIOR_RECONCILED_CSV="${PRIOR_RECONCILED_CSV:+${PRIOR_RECONCILED_CSV},}${_rec_id}"
+            ;;
         MISSING_ID) PRIOR_UNRESOLVED_MISSING_ID=true ;;
     esac
 done <<< "$PRIOR_SCAN_OUT"
+export FLUX_ALL_RECONCILED_RELEASE_IDS="$PRIOR_RECONCILED_CSV"
 
 if [ "$PRIOR_UNRESOLVED_MISSING_ID" = true ]; then
     echo "❌ Prior delete recovery journal has an unresolved GitHub release state without a positive release_id; refusing automatic tag deletion (manual recovery required). Inspect $DELETE_RECOVERY_FILE" >&2

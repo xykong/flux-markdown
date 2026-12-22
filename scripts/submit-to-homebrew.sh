@@ -300,18 +300,74 @@ fi
 git fetch upstream master
 
 BRANCH="add-flux-markdown-${CASK_VERSION}"
-# B10-15: Inspect existing open PR & fork branch before rebuilding so a failure between push and PR
-# creation resumes idempotently without non-fast-forward rejection or duplicate PRs.
-EXISTING_PR_URL=$(gh pr list --repo Homebrew/homebrew-cask --head "${GITHUB_USER}:${BRANCH}" --state open --json url --jq '.[0].url // ""' 2>/dev/null || true)
-if [ -n "$EXISTING_PR_URL" ]; then
-    echo "✅ Open Homebrew PR already exists for ${GITHUB_USER}:${BRANCH}: $EXISTING_PR_URL"
+UPSTREAM_MASTER_OID=$(git rev-parse --verify upstream/master)
+# B10-15 & B14-22: Inspect existing open PR metadata AND verify its base branch, exact head commit,
+# single-file diff, and Casks/f/flux-markdown.rb bytes against the freshly frozen cask before exiting 0!
+EXISTING_PR_JSON=$(gh pr list --repo Homebrew/homebrew-cask --head "${GITHUB_USER}:${BRANCH}" --state open --json url,number,baseRefName,headRefOid 2>/dev/null || true)
+EXISTING_PR_META=$(python3 - "$EXISTING_PR_JSON" <<'PY_OPEN_PR'
+import json, sys
+raw = sys.argv[1].strip()
+if not raw:
+    raise SystemExit(0)
+try:
+    items = json.loads(raw)
+except Exception:
+    raise SystemExit(0)
+if not isinstance(items, list) or not items:
+    raise SystemExit(0)
+pr = items[0] if isinstance(items[0], dict) else {}
+url = str(pr.get("url") or "").strip()
+if not url:
+    raise SystemExit(0)
+num = str(pr.get("number") or "").strip()
+base = str(pr.get("baseRefName") or "").strip()
+head_oid = str(pr.get("headRefOid") or "").strip()
+print(f"{url}\t{num}\t{base}\t{head_oid}")
+PY_OPEN_PR
+)
+if [ -n "$EXISTING_PR_META" ]; then
+    IFS=$'\t' read -r EXISTING_PR_URL EXISTING_PR_NUM EXISTING_PR_BASE EXISTING_PR_HEAD_OID <<< "$EXISTING_PR_META"
+    if [ "$EXISTING_PR_BASE" != "master" ] || ! [[ "$EXISTING_PR_HEAD_OID" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "❌ Open Homebrew PR ($EXISTING_PR_URL) has unexpected base='$EXISTING_PR_BASE' or headRefOid='$EXISTING_PR_HEAD_OID'; inspect manually before retrying." >&2
+        exit 1
+    fi
+    # Fetch exact PR head commit (preferring fork branch, falling back to upstream PR ref).
+    if ! git cat-file -e "${EXISTING_PR_HEAD_OID}^{commit}" 2>/dev/null; then
+        git fetch origin "$BRANCH" >/dev/null 2>&1 || true
+    fi
+    if ! git cat-file -e "${EXISTING_PR_HEAD_OID}^{commit}" 2>/dev/null && [ -n "$EXISTING_PR_NUM" ]; then
+        git fetch upstream "pull/${EXISTING_PR_NUM}/head" >/dev/null 2>&1 || true
+    fi
+    if ! git cat-file -e "${EXISTING_PR_HEAD_OID}^{commit}" 2>/dev/null; then
+        echo "❌ Could not fetch commit $EXISTING_PR_HEAD_OID for open Homebrew PR $EXISTING_PR_URL to verify its cask bytes." >&2
+        exit 1
+    fi
+    PR_MERGE_BASE=$(git merge-base "$UPSTREAM_MASTER_OID" "$EXISTING_PR_HEAD_OID" 2>/dev/null || true)
+    if [ -z "$PR_MERGE_BASE" ]; then
+        echo "❌ Open Homebrew PR $EXISTING_PR_URL ($EXISTING_PR_HEAD_OID) shares no history with upstream/master." >&2
+        exit 1
+    fi
+    PR_DIFF_FILES=$(git diff --name-only "${PR_MERGE_BASE}..${EXISTING_PR_HEAD_OID}")
+    if [ "$PR_DIFF_FILES" != "Casks/f/flux-markdown.rb" ]; then
+        echo "❌ Open Homebrew PR $EXISTING_PR_URL ($EXISTING_PR_HEAD_OID) touches unexpected files ('$PR_DIFF_FILES'); inspect manually." >&2
+        exit 1
+    fi
+    PR_CASK_TMP="$WORK_DIR/open-pr-cask.rb"
+    if ! git show "${EXISTING_PR_HEAD_OID}:Casks/f/flux-markdown.rb" > "$PR_CASK_TMP" 2>/dev/null; then
+        echo "❌ Open Homebrew PR $EXISTING_PR_URL ($EXISTING_PR_HEAD_OID) is missing Casks/f/flux-markdown.rb." >&2
+        exit 1
+    fi
+    if ! cmp -s "$FROZEN_CASK" "$PR_CASK_TMP"; then
+        echo "❌ Open Homebrew PR $EXISTING_PR_URL (head $EXISTING_PR_HEAD_OID) differs from the freshly verified frozen cask; update or close that PR manually." >&2
+        exit 1
+    fi
+    echo "✅ Open Homebrew PR already exists and matches frozen cask (${GITHUB_USER}:${BRANCH}, head ${EXISTING_PR_HEAD_OID:0:12}): $EXISTING_PR_URL"
     exit 0
 fi
 
 KEEP_WORK_ON_EXIT=1
 REUSE_REMOTE_BRANCH=0
 VERIFIED_PR_OID=""
-UPSTREAM_MASTER_OID=$(git rev-parse --verify upstream/master)
 if [ -n "$(git ls-remote --heads origin "$BRANCH")" ]; then
     echo "ℹ️  Found existing fork branch origin/$BRANCH; verifying whether it matches the checked cask..."
     git fetch origin "$BRANCH"

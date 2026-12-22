@@ -125,6 +125,46 @@ def strip_tcl_comments(text: str) -> str:
     return '\n'.join(out_lines)
 
 
+def _sub_non_comment_lines(raw: str, pattern: str, repl: str) -> tuple[str, int]:
+    total = 0
+    out_lines = []
+    for ln in raw.splitlines(keepends=True):
+        if re.match(r'^[ \t]*#', ln):
+            out_lines.append(ln)
+            continue
+        m_inline = re.search(r';[ \t]*#.*$', ln)
+        if m_inline:
+            code_part = ln[:m_inline.start()]
+            comment_part = ln[m_inline.start():]
+        else:
+            code_part = ln
+            comment_part = ''
+        updated_code, count = re.subn(pattern, repl, code_part)
+        total += count
+        out_lines.append(updated_code + comment_part)
+    return ''.join(out_lines), total
+
+
+def derive_expected_portfile_bytes(tag_commit: str, version: str, rmd160: str, sha256: str, size: int) -> bytes:
+    """Independently derive the exact expected macports/Portfile bytes from tag_commit:macports/Portfile (B14-02)."""
+    try:
+        tag_pf_bytes = git_bytes('show', f'{tag_commit}:macports/Portfile')
+    except subprocess.CalledProcessError:
+        sys.exit(f'Missing required macports/Portfile at tag commit {tag_commit[:12]}; refusing release')
+    text = tag_pf_bytes.decode('utf-8')
+    checks = [
+        ('github.setup', r'^([ \t]*github\.setup[ \t]+xykong[ \t]+flux-markdown[ \t]+)\S+([ \t]+v\b)', rf'\g<1>{version}\g<2>'),
+        ('rmd160', r'(\brmd160[ \t]+)[0-9a-f]+', rf'\g<1>{rmd160}'),
+        ('sha256', r'(\bsha256[ \t]+)[0-9a-f]+', rf'\g<1>{sha256}'),
+        ('size', r'(\bsize[ \t]+)[0-9]+', rf'\g<1>{size}'),
+    ]
+    for field_name, pattern, repl in checks:
+        text, count = _sub_non_comment_lines(text, pattern, repl)
+        if count != 1:
+            sys.exit(f'Tag macports/Portfile expected exactly 1 non-comment replacement for {field_name} (got {count})')
+    return text.encode('utf-8')
+
+
 def build_manifest(version: str, require_prep: bool = False, target_commit=None, preferred_dmg_path=None) -> dict:
     tag = 'v' + version
     tag_oid = git_text('rev-parse', '--verify', f'refs/tags/{tag}')
@@ -184,6 +224,14 @@ def build_manifest(version: str, require_prep: bool = False, target_commit=None,
         sys.exit(f'macports/Portfile sha256 mismatch: expected [{tarball_sha256!r}], found {sha_matches!r}')
     if [int(s) for s in size_matches] != [tarball_size]:
         sys.exit(f'macports/Portfile size mismatch: expected [{tarball_size}], found {size_matches!r}')
+    # B14-02: Verify complete Portfile bytes match independent derivation from tag commit blob so
+    # unrelated packaging edits can never sneak into a checksum-only Portfile commit.
+    expected_pf_bytes = derive_expected_portfile_bytes(commit, version, tarball_rmd160, tarball_sha256, tarball_size)
+    if pf_bytes != expected_pf_bytes:
+        sys.exit(
+            f'macports/Portfile differs outside generated checksum/version fields relative to tag commit {commit[:12]}; '
+            'refusing release manifest'
+        )
 
     manifest = {
         'version': version,
@@ -228,8 +276,8 @@ def build_manifest(version: str, require_prep: bool = False, target_commit=None,
     return manifest
 
 
-def verify_portfile_blob(commit_oid: str, version: str, expected_portfile_sha256: str | None = None) -> None:
-    """Validate committed macports/Portfile blob at commit_oid against the staged tarball and optional frozen digest (B12-14)."""
+def verify_portfile_blob(commit_oid: str, version: str, expected_portfile_sha256: str | None = None, tag_commit: str | None = None) -> None:
+    """Validate committed macports/Portfile blob at commit_oid against independent tag derivation, tarball, and optional frozen digest (B12-14, B14-02)."""
     tarball_path = Path(f'build/artifacts/FluxMarkdown-{version}-macports-source.tar.gz')
     if not tarball_path.is_file():
         sys.exit(f'Missing MacPorts tarball {tarball_path} while validating committed Portfile')
@@ -237,11 +285,18 @@ def verify_portfile_blob(commit_oid: str, version: str, expected_portfile_sha256
     tarball_sha256 = hashlib.sha256(tarball_bytes).hexdigest()
     tarball_rmd160 = compute_rmd160(tarball_bytes)
     tarball_size = len(tarball_bytes)
+    resolved_tag_commit = tag_commit or git_text('rev-parse', '--verify', f'refs/tags/v{version}^{{commit}}')
+    expected_pf_bytes = derive_expected_portfile_bytes(resolved_tag_commit, version, tarball_rmd160, tarball_sha256, tarball_size)
     try:
         pf_bytes = git_bytes('show', f'{commit_oid}:macports/Portfile')
     except subprocess.CalledProcessError:
         sys.exit(f'Missing macports/Portfile at commit {commit_oid[:12]}')
     actual_pf_sha256 = hashlib.sha256(pf_bytes).hexdigest()
+    if pf_bytes != expected_pf_bytes:
+        sys.exit(
+            f'Committed macports/Portfile blob mismatch at {commit_oid[:12]}: differs from expected '
+            f'tag-derived Portfile ({resolved_tag_commit[:12]}) or contains unauthorized changes; refusing push'
+        )
     if expected_portfile_sha256 and actual_pf_sha256 != expected_portfile_sha256:
         sys.exit(
             f'Committed macports/Portfile at {commit_oid[:12]} (sha256={actual_pf_sha256}) differs from '
@@ -275,11 +330,12 @@ def main(argv=None) -> int:
             target_commit = git_text('rev-parse', '--verify', rest[1]) if len(rest) == 2 else None
             verify_post_tag_history(tag_commit, target_commit, prep_only=prep_only)
             return 0
-    if args and args[0] == 'verify-portfile-blob' and len(args) in (3, 4):
+    if args and args[0] == 'verify-portfile-blob' and len(args) in (3, 4, 5):
         commit_oid = git_text('rev-parse', '--verify', args[1])
         ver = args[2]
-        expected_sha = args[3] if len(args) == 4 and args[3] else None
-        verify_portfile_blob(commit_oid, ver, expected_sha)
+        expected_sha = args[3] if len(args) >= 4 and args[3] else None
+        tag_commit = git_text('rev-parse', '--verify', args[4]) if len(args) == 5 and args[4] else None
+        verify_portfile_blob(commit_oid, ver, expected_sha, tag_commit)
         return 0
 
     version = Path('.version').read_text(encoding='utf-8').strip()

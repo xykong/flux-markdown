@@ -25,6 +25,12 @@ import zlib
 ROOT = Path(__file__).resolve().parents[2]
 
 
+import atexit
+
+_ISOLATED_QL_LOCK_DIR = tempfile.mkdtemp(prefix='flux-r8-qllock-')
+atexit.register(shutil.rmtree, _ISOLATED_QL_LOCK_DIR, True)
+
+
 def clean_git_env(**extra: str) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') and k != 'GH_REPO'}
     # B10-36: Isolate system/global git config (e.g. gpgSign/hooks) and disable interactive prompts.
@@ -33,6 +39,7 @@ def clean_git_env(**extra: str) -> dict[str, str]:
     env['GIT_TERMINAL_PROMPT'] = '0'
     env['LC_ALL'] = 'C'
     env['PYTHONDONTWRITEBYTECODE'] = '1'
+    env.setdefault('FLUX_QL_USER_LOCK_FILE', str(Path(_ISOLATED_QL_LOCK_DIR) / 'ql-user.flock'))
     env.update(extra)
     return env
 

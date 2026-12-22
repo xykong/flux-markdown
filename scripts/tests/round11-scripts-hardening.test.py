@@ -22,12 +22,19 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+import atexit
+
+_ISOLATED_QL_LOCK_DIR = tempfile.mkdtemp(prefix='flux-r11-qllock-')
+atexit.register(shutil.rmtree, _ISOLATED_QL_LOCK_DIR, True)
+
+
 def clean_git_env(base=None, **overrides):
     src = os.environ if base is None else base
     env = {k: v for k, v in src.items() if not k.startswith('GIT_')}
     env['GIT_CONFIG_NOSYSTEM'] = '1'
     env['GIT_CONFIG_GLOBAL'] = '/dev/null'
     env['GIT_TERMINAL_PROMPT'] = '0'
+    env.setdefault('FLUX_QL_USER_LOCK_FILE', str(Path(_ISOLATED_QL_LOCK_DIR) / 'ql-user.flock'))
     env.update(overrides)
     return env
 
@@ -174,10 +181,21 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
                     pk_shim = make_pluginkit_shim(tmp / 'pk', pk_state, target / 'Contents/PlugIns/MarkdownPreview.appex')
                     tools = tmp / 'tools'
                     tools.mkdir()
-                    for name in ('qlmanage', 'open', 'duti', 'noop'):
+                    for name in ('qlmanage', 'duti', 'noop'):
                         t = tools / name
                         t.write_text('#!/bin/bash\nexit 0\n', encoding='utf-8')
                         t.chmod(0o755)
+                    (tools / 'open').write_text(
+                        '#!/bin/bash\n'
+                        'ack_file=""; ack_token=""\n'
+                        'while [ "$#" -gt 0 ]; do\n'
+                        '  case "$1" in -o|--stdout) ack_file="$2"; shift 2 ;; --env) case "$2" in FLUX_REGISTER_ONLY_ACK_TOKEN=*) ack_token="${2#FLUX_REGISTER_ONLY_ACK_TOKEN=}" ;; esac; shift 2 ;; *) shift ;; esac\n'
+                        'done\n'
+                        'if [ -n "$ack_file" ] && [ -n "$ack_token" ]; then printf "flux_register_only_ack=%s\\n" "$ack_token" > "$ack_file"; fi\n'
+                        'exit 0\n',
+                        encoding='utf-8',
+                    )
+                    (tools / 'open').chmod(0o755)
 
                     env = clean_git_env(
                         PATH=f'{tools}:/usr/bin:/bin:/usr/sbin:/sbin',
@@ -288,10 +306,21 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
             noop_pk.chmod(0o755)
             tools = tmp / 'tools'
             tools.mkdir()
-            for name in ('qlmanage', 'open', 'duti', 'noop'):
+            for name in ('qlmanage', 'duti', 'noop'):
                 t = tools / name
                 t.write_text('#!/bin/bash\nexit 0\n', encoding='utf-8')
                 t.chmod(0o755)
+            (tools / 'open').write_text(
+                '#!/bin/bash\n'
+                'ack_file=""; ack_token=""\n'
+                'while [ "$#" -gt 0 ]; do\n'
+                '  case "$1" in -o|--stdout) ack_file="$2"; shift 2 ;; --env) case "$2" in FLUX_REGISTER_ONLY_ACK_TOKEN=*) ack_token="${2#FLUX_REGISTER_ONLY_ACK_TOKEN=}" ;; esac; shift 2 ;; *) shift ;; esac\n'
+                'done\n'
+                'if [ -n "$ack_file" ] && [ -n "$ack_token" ]; then printf "flux_register_only_ack=%s\\n" "$ack_token" > "$ack_file"; fi\n'
+                'exit 0\n',
+                encoding='utf-8',
+            )
+            (tools / 'open').chmod(0o755)
             res = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(src)],
                 cwd=ROOT,
@@ -416,10 +445,21 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
             hung_defaults.chmod(0o755)
             tools = tmp / 'tools'
             tools.mkdir()
-            for name in ('qlmanage', 'open', 'duti'):
+            for name in ('qlmanage', 'duti'):
                 tool = tools / name
                 tool.write_text('#!/bin/bash\nexit 0\n', encoding='utf-8')
                 tool.chmod(0o755)
+            (tools / 'open').write_text(
+                '#!/bin/bash\n'
+                'ack_file=""; ack_token=""\n'
+                'while [ "$#" -gt 0 ]; do\n'
+                '  case "$1" in -o|--stdout) ack_file="$2"; shift 2 ;; --env) case "$2" in FLUX_REGISTER_ONLY_ACK_TOKEN=*) ack_token="${2#FLUX_REGISTER_ONLY_ACK_TOKEN=}" ;; esac; shift 2 ;; *) shift ;; esac\n'
+                'done\n'
+                'if [ -n "$ack_file" ] && [ -n "$ack_token" ]; then printf "flux_register_only_ack=%s\\n" "$ack_token" > "$ack_file"; fi\n'
+                'exit 0\n',
+                encoding='utf-8',
+            )
+            (tools / 'open').chmod(0o755)
             t1 = time.monotonic()
             r_d = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(src_d)],
@@ -1231,7 +1271,7 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
                 safe_u = tmp / 'safe-u'
                 safe_u.mkdir()
                 u_src = (ROOT / 'scripts/diagnose-update.sh').read_text(encoding='utf-8')
-                u_helper = u_src[u_src.index('pid_lstart()'):u_src.index('process_snapshot()')]
+                u_helper = u_src[u_src.index('PS_BIN='):u_src.index('process_snapshot()')]
                 subprocess.run(
                     ['/bin/bash', '-c', f'safe={shlex.quote(str(safe_u))}\n{u_helper}\nstop_tree {sleeper.pid} {shlex.quote(lstart)} 1'],
                     env=clean_git_env(LC_ALL='C'),
@@ -1243,7 +1283,7 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
                 safe_q = tmp / 'safe-q'
                 safe_q.mkdir()
                 q_src = (ROOT / 'scripts/diagnose-quicklook-session.sh').read_text(encoding='utf-8')
-                q_funcs_start = q_src.index('read_pid_lstart()')
+                q_funcs_start = q_src.index('PS_BIN=')
                 q_funcs_end = q_src.index('capture(){')
                 q_helper = q_src[q_funcs_start:q_funcs_end]
                 subprocess.run(

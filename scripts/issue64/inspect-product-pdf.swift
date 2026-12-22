@@ -1,11 +1,14 @@
+import CryptoKit
 import Foundation
 import PDFKit
 
 guard CommandLine.arguments.count == 2,
-      let document = PDFDocument(url: URL(fileURLWithPath: CommandLine.arguments[1])) else {
+      let pdfBytes = try? Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])),
+      let document = PDFDocument(data: pdfBytes) else {
     fputs("Expected a readable issue-64 PDF path\n", stderr)
     exit(2)
 }
+let pdfSha256 = SHA256.hash(data: pdfBytes).map { String(format: "%02x", $0) }.joined()
 var links: [[String: Any]] = []
 for index in 0..<document.pageCount {
     guard let page = document.page(at: index) else { exit(1) }
@@ -30,5 +33,8 @@ guard document.pageCount == 2, links.count == 1,
     fputs("Issue-64 PDF page or equation-reference structure changed\n", stderr)
     exit(1)
 }
-let data = try JSONSerialization.data(withJSONObject: ["pages": document.pageCount, "internalLinks": links], options: [.prettyPrinted, .sortedKeys])
+let data = try JSONSerialization.data(
+    withJSONObject: ["pages": document.pageCount, "internalLinks": links, "pdfSha256": pdfSha256],
+    options: [.prettyPrinted, .sortedKeys]
+)
 print(String(decoding: data, as: UTF8.self))

@@ -10,11 +10,11 @@ on:
         type: boolean
         default: false
       initialize_baseline:
-        description: Explicitly initialize or reset the baseline cursor after cache eviction
+        description: Explicitly initialize or reset the baseline cursor after cache eviction (must be used with resolve_pending=none)
         type: boolean
         default: false
       resolve_pending:
-        description: Reconcile an interrupted delivery after checking Feishu (none, delivered, retry, or reprepare for legacy v1 records)
+        description: Reconcile an interrupted delivery after checking Feishu (none, delivered, retry, or reprepare for legacy v1 records; cannot be combined with initialize_baseline=true on stale state)
         type: choice
         default: none
         options:

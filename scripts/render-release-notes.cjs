@@ -206,6 +206,54 @@ function extractUserFacingFromSection(sectionRaw, fullReferences) {
         }
         if (t.type === 'heading_open' && t.map) {
             pendingSubheading = secLines.slice(t.map[0], t.map[1]).join('\n').trimEnd();
+        } else if (t.type === 'blockquote_open' && t.map) {
+            // B14-07: Preserve top-level blockquotes (e.g. upgrade notices / compatibility callouts).
+            let depth = 0;
+            let j = i;
+            let endLine = t.map[1];
+            while (j < secTokens.length) {
+                const cur = secTokens[j];
+                if (cur.type === 'blockquote_open') depth++;
+                if (cur.map && cur.map[1] > endLine) endLine = cur.map[1];
+                if (cur.type === 'blockquote_close') {
+                    depth--;
+                    if (depth === 0) break;
+                }
+                j++;
+            }
+            const quoteBlock = secLines.slice(t.map[0], endLine).join('\n').trimEnd();
+            if (quoteBlock) {
+                flushSubheading();
+                keptBlocks.push(quoteBlock);
+            }
+            i = j;
+        } else if (t.type === 'table_open' && t.map) {
+            // B14-07: Preserve top-level Markdown tables.
+            let depth = 0;
+            let j = i;
+            let endLine = t.map[1];
+            while (j < secTokens.length) {
+                const cur = secTokens[j];
+                if (cur.type === 'table_open') depth++;
+                if (cur.map && cur.map[1] > endLine) endLine = cur.map[1];
+                if (cur.type === 'table_close') {
+                    depth--;
+                    if (depth === 0) break;
+                }
+                j++;
+            }
+            const tableBlock = secLines.slice(t.map[0], endLine).join('\n').trimEnd();
+            if (tableBlock) {
+                flushSubheading();
+                keptBlocks.push(tableBlock);
+            }
+            i = j;
+        } else if (t.type === 'hr' && t.map) {
+            const hrBlock = secLines.slice(t.map[0], t.map[1]).join('\n').trimEnd();
+            if (hrBlock) {
+                flushSubheading();
+                keptBlocks.push(hrBlock);
+            }
         } else if ((t.type === 'fence' || t.type === 'code_block') && t.map) {
             const codeBlock = secLines.slice(t.map[0], t.map[1]).join('\n').trimEnd();
             if (codeBlock) {
@@ -218,16 +266,19 @@ function extractUserFacingFromSection(sectionRaw, fullReferences) {
                 flushSubheading();
                 keptBlocks.push(para);
             }
+        } else if (!t.type.endsWith('_close')) {
+            throw new Error(`Unsupported top-level Markdown block '${t.type}' in CHANGELOG section.`);
         }
     }
 
-    // B12-36: Join extracted blocks with a single blank line without running a global newline collapse
-    // that would corrupt interior blank lines inside fenced or indented code blocks.
+    // B12-36 & B14-07: Join extracted blocks with a single blank line without collapsing interior
+    // blank lines OR stripping leading indentation from a leading indented code block!
     const rawJoined = keptBlocks
         .map((blk) => blk.replace(/^\n+/, '').replace(/\n+$/, ''))
-        .filter(Boolean)
+        .filter((blk) => blk.trim().length > 0)
         .join('\n\n')
-        .trim();
+        .replace(/^\n+/, '')
+        .replace(/\n+$/, '');
     const markdown = rawJoined ? appendReferencedDefinitions(rawJoined, mergedReferences) : '';
     return { markdown, userItemCount };
 }
@@ -317,9 +368,17 @@ function isPureArtworkInline(inlineTok) {
             sawImage = true;
         } else if (c.type === 'html_inline' && /^<\s*img\b[^>]*>$/i.test((c.content || '').trim())) {
             sawImage = true;
+        } else if (c.type === 'text') {
+            const trimmed = (c.content || '').trim();
+            if (!trimmed) continue;
+            // With html: false, standalone raw HTML artwork (<img ...> or wrapped <p><img ...></p>)
+            // tokenizes as text; recognize only pure image/comment artwork fragments without enabling HTML rendering (B14-08).
+            if (isPureArtworkHtmlBlock(trimmed)) {
+                sawImage = true;
+            } else {
+                return false;
+            }
         } else if (c.type === 'softbreak' || c.type === 'hardbreak') {
-            continue;
-        } else if (c.type === 'text' && !(c.content || '').trim()) {
             continue;
         } else {
             return false;
@@ -332,10 +391,48 @@ function isPureArtworkHtmlBlock(rawContent) {
     const trimmed = String(rawContent || '').trim();
     if (!trimmed) return true;
     if (/^<!--[\s\S]*-->$/.test(trimmed)) return true;
-    if (/^(?:<\s*(?:p|div|figure|center)\b[^>]*>\s*)?<\s*img\b[^>]*>(?:\s*<\/\s*(?:p|div|figure|center)\s*>)?$/i.test(trimmed)) {
+    if (/^(?:<\s*(?:p|div|figure|center)\b[^>]*>\s*)?<\s*img\b[^>]*\/?>(?:\s*<\/\s*(?:p|div|figure|center)\s*>)?$/i.test(trimmed)) {
         return true;
     }
     return false;
+}
+
+/// Strips ONLY leading pure celebration artwork prefix blocks (Markdown image paragraphs or
+/// standalone raw HTML `<img>` / wrapper / HTML comment blocks at the very top of a GitHub Release
+/// body) while leaving all remaining release-note Markdown intact and keeping `html: false` (B14-08).
+function stripAllowedArtworkPrefix(markdownText) {
+    const normalized = String(markdownText || '').replace(/\r\n/g, '\n');
+    const lines = normalized.split('\n');
+    const tokens = mdSafe.parse(normalized, {});
+    let dropBeforeLine = 0;
+    let i = 0;
+    while (i < tokens.length) {
+        const t = tokens[i];
+        if (t.level !== 0) {
+            i++;
+            continue;
+        }
+        if (t.type === 'html_block' && t.map && isPureArtworkHtmlBlock(t.content)) {
+            dropBeforeLine = Math.max(dropBeforeLine, t.map[1]);
+            i++;
+            continue;
+        }
+        if (t.type === 'paragraph_open' && t.map) {
+            const inlineTok = tokens[i + 1];
+            const closeTok = tokens[i + 2];
+            if (inlineTok && inlineTok.type === 'inline' && closeTok && closeTok.type === 'paragraph_close') {
+                const rawPara = lines.slice(t.map[0], t.map[1]).join('\n').trim();
+                if (isPureArtworkInline(inlineTok) || isPureArtworkHtmlBlock(rawPara)) {
+                    dropBeforeLine = Math.max(dropBeforeLine, t.map[1]);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    if (dropBeforeLine === 0) return normalized;
+    return lines.slice(dropBeforeLine).join('\n').replace(/^\n+/, '');
 }
 
 function collectNormalizedSemantics(markdownText) {
@@ -392,27 +489,36 @@ function collectNormalizedSemantics(markdownText) {
         return out.trim();
     }
 
+    // B14-08: Emit full structural token stream (container type, heading level, list nesting,
+    // ordered-list start, item boundaries, table cells/alignment, code blocks, text, and hrefs)
+    // so changing `- fixed` into `> fixed`, `## fixed`, or `1. fixed` is ALWAYS rejected!
     for (let i = 0; i < tokens.length; i++) {
         const t = tokens[i];
         if (t.type === 'inline') {
             walkInline(t);
             const normalized = renderInlinePreservingCodeWhitespace(t.children || []);
             items.push(normalized);
-            if (!isPureArtworkInline(t) && normalized) {
-                blocks.push(`inline:${normalized}`);
-            }
+            blocks.push(`inline@${t.level}:${normalized}`);
         } else if (t.type === 'fence') {
             // Preserve fenced command/code blocks with language info & exact content (B10-09).
             const info = (t.info || '').trim();
             const content = String(t.content || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
-            blocks.push(`fence:${info}:${content}`);
+            blocks.push(`fence@${t.level}:${info}:${content}`);
         } else if (t.type === 'code_block') {
             const content = String(t.content || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
-            blocks.push(`code_block:${content}`);
+            blocks.push(`code_block@${t.level}:${content}`);
         } else if (t.type === 'html_block') {
-            if (!isPureArtworkHtmlBlock(t.content)) {
-                blocks.push(`html:${String(t.content || '').trim()}`);
-            }
+            blocks.push(`html@${t.level}:${String(t.content || '').trim()}`);
+        } else if (t.type === 'heading_open' || t.type === 'heading_close') {
+            blocks.push(`${t.type}@${t.level}:${t.tag}`);
+        } else if (t.type === 'ordered_list_open') {
+            const startAttr = t.attrGet('start') || '1';
+            blocks.push(`ordered_list_open@${t.level}:start=${startAttr}`);
+        } else if (t.type === 'th_open' || t.type === 'td_open') {
+            const styleAttr = t.attrGet('style') || '';
+            blocks.push(`${t.type}@${t.level}:${styleAttr}`);
+        } else {
+            blocks.push(`${t.type}@${t.level}:${t.tag || ''}`);
         }
     }
     links.sort((a, b) => (a.href === b.href ? a.text.localeCompare(b.text) : a.href.localeCompare(b.href)));
@@ -450,16 +556,19 @@ function verifyReleaseNotesParity(notesMarkdown, stagedChangelog, version) {
     return { sparkleHtml, links: fromGitHub.links, handles: fromGitHub.handles };
 }
 
-/// Validates an already-published GitHub release body against frozen notes: allows approved
-/// celebration artwork while comparing ordered rendered blocks including fenced/indented code
-/// blocks and exact multiplicity (B9-16, B10-09).
+/// Validates an already-published GitHub release body against frozen notes: normalizes ONLY an
+/// allowed leading celebration artwork prefix (keeping HTML rendering disabled), then compares the
+/// full structural Markdown token stream including container types, heading levels, list nesting,
+/// item boundaries, code blocks, inline text, and link destinations (B9-16, B10-09, B12-21, B14-08).
 function verifyPublishedReleaseBody(publishedBody, frozenNotesMarkdown, version) {
-    const trimmed = String(publishedBody || '').trim();
-    if (!trimmed) {
+    const rawPublished = String(publishedBody || '');
+    if (!rawPublished.trim()) {
         throw new Error(`Published GitHub release body for v${version} is empty; refusing to mark GitHub channel complete.`);
     }
-    const expected = collectNormalizedSemantics(frozenNotesMarkdown);
-    const actual = collectNormalizedSemantics(trimmed);
+    const strippedPublished = stripAllowedArtworkPrefix(rawPublished);
+    const strippedFrozen = stripAllowedArtworkPrefix(String(frozenNotesMarkdown || ''));
+    const expected = collectNormalizedSemantics(strippedFrozen);
+    const actual = collectNormalizedSemantics(strippedPublished);
     const actualHrefs = new Set(actual.links.map((l) => l.href));
     for (const entry of expected.links) {
         if (entry.href && !actualHrefs.has(entry.href)) {
@@ -468,22 +577,19 @@ function verifyPublishedReleaseBody(publishedBody, frozenNotesMarkdown, version)
     }
     const actualHandles = new Set(actual.handles);
     for (const handle of expected.handles) {
-        if (!actualHandles.has(handle) && !trimmed.includes(handle)) {
+        if (!actualHandles.has(handle) && !strippedPublished.includes(handle)) {
             throw new Error(`Published GitHub release body for v${version} is missing required attribution ${handle}; manual review required.`);
         }
     }
-    // B12-21: After stripping ONLY pure artwork blocks (already excluded by collectNormalizedSemantics),
-    // require the complete remaining ordered block sequence — including exact multiplicity — to match
-    // the frozen release notes so duplicate bullets or extra ordinary prose are always rejected!
     if (actual.blocks.length !== expected.blocks.length) {
         throw new Error(
-            `Published GitHub release body for v${version} has ${actual.blocks.length} non-artwork block(s) instead of frozen ${expected.blocks.length}; manual review required.`
+            `Published GitHub release body for v${version} has ${actual.blocks.length} structural token(s) instead of frozen ${expected.blocks.length}; manual review required.`
         );
     }
     for (let idx = 0; idx < expected.blocks.length; idx++) {
         if (actual.blocks[idx] !== expected.blocks[idx]) {
             throw new Error(
-                `Published GitHub release body for v${version} diverged at non-artwork block #${idx + 1} ` +
+                `Published GitHub release body for v${version} diverged structurally at token #${idx + 1} ` +
                 `(expected ${expected.blocks[idx].slice(0, 80)}, got ${actual.blocks[idx].slice(0, 80)}); manual review required.`
             );
         }

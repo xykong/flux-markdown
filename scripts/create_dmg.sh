@@ -15,9 +15,11 @@ HOLDING_LOCK="${RELEASE_HOLDING_LOCK:-0}"
 ACQUIRED_LOCAL_LOCK=false
 TMP_DIR=""
 TMP_BUILD_DIR=""
+TMP_COMMIT_SRC_DIR=""
 TMP_DMG=""
 TMP_BG_DIR=""
 VERIFY_MOUNT=""
+PINNED_OID=""
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -72,6 +74,9 @@ cleanup() {
     if [ -n "$TMP_BUILD_DIR" ] && [ -d "$TMP_BUILD_DIR" ]; then
         rm -rf "$TMP_BUILD_DIR"
     fi
+    if [ -n "$TMP_COMMIT_SRC_DIR" ] && [ -d "$TMP_COMMIT_SRC_DIR" ]; then
+        rm -rf "$TMP_COMMIT_SRC_DIR"
+    fi
     if [ "$ACQUIRED_LOCAL_LOCK" = true ]; then
         release_checkout_release_lock
         ACQUIRED_LOCAL_LOCK=false
@@ -100,7 +105,18 @@ if [ "$HOLDING_LOCK" != "1" ]; then
     ACQUIRED_LOCAL_LOCK=true
 fi
 
-EXPECTED_VERSION="$(tr -d '[:space:]' < .version 2>/dev/null || true)"
+# B14-09: Resolve --commit and its .version BEFORE building or validating any app so standalone
+# `create_dmg.sh --commit A` in checkout B never mixes B's app/version with A's installer.
+if [ -n "$PACKAGE_COMMIT" ]; then
+    PINNED_OID=$(git rev-parse --verify "${PACKAGE_COMMIT}^{commit}")
+    EXPECTED_VERSION="$(git show "${PINNED_OID}:.version" | tr -d '[:space:]')"
+    if [ -z "$EXPECTED_VERSION" ]; then
+        echo "❌ Could not read .version from pinned commit ${PINNED_OID}" >&2
+        exit 1
+    fi
+else
+    EXPECTED_VERSION="$(tr -d '[:space:]' < .version 2>/dev/null || true)"
+fi
 if [ "$HOLDING_LOCK" != "1" ] && [ -n "$EXPECTED_VERSION" ]; then
     python3 - "$DMG_OUTPUT" "$EXPECTED_VERSION" <<'PY_FROZEN_DMG'
 import hashlib, json, os, sys
@@ -192,17 +208,44 @@ fi
 echo "🚀 Starting DMG creation for ${APP_NAME}..."
 
 # 1. Ensure a fresh Release build into an isolated invocation-private output directory so
-# ambient CONFIGURATION=Debug or stale DerivedData Release bundles can never leak in (B9-07).
+# ambient CONFIGURATION=Debug, stale DerivedData Release bundles, or a mismatched checkout
+# under --commit can never leak in (B9-07, B14-09).
 echo "📦 Building application..."
 APP_PATH="${RELEASE_APP_PATH:-}"
+if [ -n "$APP_PATH" ] && [ -n "$PINNED_OID" ]; then
+    SUPPLIED_COMMIT="${RELEASE_APP_COMMIT:-}"
+    if [ -z "$SUPPLIED_COMMIT" ]; then
+        echo "❌ Refusing to pair supplied RELEASE_APP_PATH with --commit ${PINNED_OID:0:12} without matching RELEASE_APP_COMMIT provenance." >&2
+        exit 1
+    fi
+    SUPPLIED_OID=$(git rev-parse --verify "${SUPPLIED_COMMIT}^{commit}" 2>/dev/null || true)
+    if [ "$SUPPLIED_OID" != "$PINNED_OID" ]; then
+        echo "❌ Supplied RELEASE_APP_COMMIT (${SUPPLIED_OID:-$SUPPLIED_COMMIT}) does not match --commit ${PINNED_OID}; refusing mixed-revision DMG." >&2
+        exit 1
+    fi
+fi
 if [ -z "$APP_PATH" ]; then
     HOST_ARCH="$(uname -m)"
     TMP_BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/flux-dmg-build.XXXXXX")
-    make check_toolchain generate
-    xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Release \
-        -destination "platform=macOS,arch=${HOST_ARCH}" \
-        CONFIGURATION_BUILD_DIR="$TMP_BUILD_DIR" \
-        build -quiet
+    if [ -n "$PINNED_OID" ]; then
+        TMP_COMMIT_SRC_DIR=$(mktemp -d "${TMPDIR:-/tmp}/flux-dmg-src.XXXXXX")
+        echo "📂 Extracting isolated source tree for pinned commit ${PINNED_OID:0:12}..."
+        git archive "$PINNED_OID" | tar -x -C "$TMP_COMMIT_SRC_DIR"
+        (
+            cd "$TMP_COMMIT_SRC_DIR"
+            make check_toolchain generate
+            xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Release \
+                -destination "platform=macOS,arch=${HOST_ARCH}" \
+                CONFIGURATION_BUILD_DIR="$TMP_BUILD_DIR" \
+                build -quiet
+        )
+    else
+        make check_toolchain generate
+        xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Release \
+            -destination "platform=macOS,arch=${HOST_ARCH}" \
+            CONFIGURATION_BUILD_DIR="$TMP_BUILD_DIR" \
+            build -quiet
+    fi
     APP_PATH="$TMP_BUILD_DIR/${APP_BUNDLE}"
 fi
 
@@ -229,7 +272,6 @@ cp -R "$APP_PATH" "$TMP_DIR/"
 mkdir -p "$TMP_DIR/.background"
 BG_TIFF_PATH="assets/dmg/background.tiff"
 if [ -n "$PACKAGE_COMMIT" ]; then
-    PINNED_OID=$(git rev-parse --verify "${PACKAGE_COMMIT}^{commit}")
     TMP_BG_DIR=$(mktemp -d)
     git show "${PINNED_OID}:scripts/install-flux-markdown.sh" > "$TMP_DIR/install-flux-markdown.sh"
     chmod 0755 "$TMP_DIR/install-flux-markdown.sh"
