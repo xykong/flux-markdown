@@ -11,6 +11,7 @@ final class Round6HostAppTests: XCTestCase {
     private var savedAttachmentJobsDir: URL?
     private var savedAttachmentStagingDir: URL?
     private var savedErrorPrefProvider: (() -> AppearancePreference)!
+    private var savedLanguageProvider: (() -> String)!
     private var isolatedDefaultsNames: [String] = []
 
     override func setUp() {
@@ -18,6 +19,7 @@ final class Round6HostAppTests: XCTestCase {
         savedAttachmentJobsDir = FeedbackAttachmentJob.directoryOverride
         savedAttachmentStagingDir = IncidentDraft.attachmentDirectoryOverride
         savedErrorPrefProvider = ErrorFeedback.preferenceProvider
+        savedLanguageProvider = DiagnosticEnvironment.defaultLanguageProvider
 
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("r6-host-\(UUID().uuidString)", isDirectory: true)
@@ -28,12 +30,14 @@ final class Round6HostAppTests: XCTestCase {
 
         let pref = makeIsolatedPreference(in: root)
         ErrorFeedback.preferenceProvider = { pref }
+        DiagnosticEnvironment.defaultLanguageProvider = { pref.uiLanguage }
     }
 
     override func tearDown() {
         FeedbackAttachmentJob.directoryOverride = savedAttachmentJobsDir
         IncidentDraft.attachmentDirectoryOverride = savedAttachmentStagingDir
         ErrorFeedback.preferenceProvider = savedErrorPrefProvider
+        DiagnosticEnvironment.defaultLanguageProvider = savedLanguageProvider
         for name in isolatedDefaultsNames {
             UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
         }
@@ -539,27 +543,33 @@ final class Round6HostAppTests: XCTestCase {
         )
     }
 
-    // MARK: - H6-13: Headless/CLI in-process localization bootstrap does not mutate UserDefaults.standard
+    // MARK: - H6-13 / B7-35: Headless/CLI in-process localization bootstrap uses isolated defaults and never mutates AppleLanguages
 
-    func testH6_13_InProcessLocalizationBootstrapDoesNotMutateAppleLanguages() {
+    func testH6_13_InProcessLocalizationBootstrapDoesNotMutateAppleLanguages() throws {
         let key = "AppleLanguages"
+        let suiteName = "flux.r6.h6-13.\(UUID().uuidString)"
+        let isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        isolatedDefaultsNames.append(suiteName)
         let sentinel = ["fr"]
-        let hadExisting = UserDefaults.standard.object(forKey: key)
-        UserDefaults.standard.set(sentinel, forKey: key)
+        isolatedDefaults.set(sentinel, forKey: key)
+
+        LocalizationManager.resetForTesting(defaults: isolatedDefaults)
         defer {
-            if let hadExisting {
-                UserDefaults.standard.set(hadExisting, forKey: key)
-            } else {
-                UserDefaults.standard.removeObject(forKey: key)
-            }
-            LocalizationManager.apply(languageCode: "system")
+            LocalizationManager.resetForTesting(defaults: .standard)
         }
 
         LocalizationManager.bootstrapInProcess(initialPreference: "system")
-        XCTAssertEqual(UserDefaults.standard.stringArray(forKey: key), sentinel, "bootstrapInProcess(system) must NEVER remove AppleLanguages")
+        XCTAssertEqual(isolatedDefaults.persistentDomain(forName: suiteName)?[key] as? [String], sentinel,
+                       "bootstrapInProcess(system) must NEVER remove AppleLanguages")
 
         LocalizationManager.bootstrapInProcess(initialPreference: "de")
-        XCTAssertEqual(UserDefaults.standard.stringArray(forKey: key), sentinel, "bootstrapInProcess(de) must NEVER overwrite AppleLanguages")
+        XCTAssertEqual(isolatedDefaults.persistentDomain(forName: suiteName)?[key] as? [String], sentinel,
+                       "bootstrapInProcess(de) must NEVER overwrite AppleLanguages")
+
+        // Positive control: GUI bootstrap DOES write to the injected defaults store (never UserDefaults.standard).
+        LocalizationManager.resetForTesting(defaults: isolatedDefaults)
+        LocalizationManager.bootstrap(initialPreference: "de")
+        XCTAssertEqual(isolatedDefaults.persistentDomain(forName: suiteName)?[key] as? [String], ["de"])
     }
 
     // MARK: - H6-14: Quick Look repair & self-test CLI failures emit actionable guidance & prefilled feedback URL

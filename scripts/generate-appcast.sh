@@ -315,6 +315,22 @@ if len(matches) > 1:
     raise SystemExit(0)
 
 item = matches[0]
+# Enforce cardinality == 1 for EVERY managed scalar field AND validate title + enclosure MIME type
+# so duplicate conflicting elements (e.g., two minimumSystemVersion tags) never compare identical (B7-10).
+required_single_tags = [
+    ('title', None),
+    ('link', None),
+    ('pubDate', None),
+    ('description', None),
+    ('s:version', NS),
+    ('s:shortVersionString', NS),
+    ('s:minimumSystemVersion', NS),
+    ('enclosure', None),
+]
+cardinality_ok = all(
+    len(item.findall(tag, namespaces=ns) if ns else item.findall(tag)) == 1
+    for tag, ns in required_single_tags
+)
 enclosures = item.findall('enclosure')
 enc = enclosures[0] if len(enclosures) == 1 else None
 norm_desc = " ".join((item.findtext('description') or "").split())
@@ -328,13 +344,16 @@ if valid_pub_date:
         valid_pub_date = False
 
 if (
-    valid_pub_date
+    cardinality_ok
+    and valid_pub_date
+    and (item.findtext('title') or '').strip() == f'Version {version}'
     and item.findtext('s:version', namespaces=NS) == build
     and item.findtext('s:minimumSystemVersion', namespaces=NS) == '11.0'
     and item.findtext('link') == release_url
     and enc is not None
     and enc.get('url') == url
     and enc.get('length') == length
+    and enc.get('type') == 'application/octet-stream'
     and enc.get(f'{{{NS["s"]}}}edSignature') == sig
     and norm_desc == norm_expected
 ):

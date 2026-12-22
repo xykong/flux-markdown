@@ -3,6 +3,18 @@ import AppKit
 import UniformTypeIdentifiers
 
 final class DocumentOpenSupportTests: XCTestCase {
+    private var isolation: TestEnvironmentIsolationGuard!
+
+    override func setUp() {
+        super.setUp()
+        isolation = TestEnvironmentIsolationGuard(label: "doc-open")
+    }
+
+    override func tearDown() {
+        isolation?.tearDown()
+        isolation = nil
+        super.tearDown()
+    }
 
     private func fileInode(at url: URL) throws -> ino_t {
         var st = stat()

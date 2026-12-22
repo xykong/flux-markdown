@@ -19,7 +19,32 @@ for info in "$output_app/Contents/Info.plist" "$output_app/Contents/PlugIns/Mark
 done
 entitlements=$(mktemp)
 trap 'rm -f "$entitlements"' EXIT
-/usr/bin/sed "s|\$HOME|$HOME|g" "$preview_entitlements" > "$entitlements"
+# Expand $HOME safely via plistlib (never sed) so paths containing `&` or non-ASCII chars never corrupt XML (B7-20).
+python3 - "$preview_entitlements" "$entitlements" "$HOME" <<'PY_ENT'
+import plistlib, sys
+from pathlib import Path
+
+src, dst, home = sys.argv[1:4]
+with Path(src).open("rb") as f:
+    data = plistlib.load(f)
+
+def expand(val):
+    if isinstance(val, str):
+        return val.replace("$HOME", home)
+    if isinstance(val, list):
+        return [expand(x) for x in val]
+    if isinstance(val, dict):
+        return {k: expand(v) for k, v in val.items()}
+    return val
+
+expanded = expand(data)
+with Path(dst).open("wb") as f:
+    plistlib.dump(expanded, f, fmt=plistlib.FMT_XML, sort_keys=True)
+with Path(dst).open("rb") as f:
+    reloaded = plistlib.load(f)
+if reloaded != expanded:
+    sys.exit("Rendered Quick Look entitlements failed readback validation")
+PY_ENT
 launcher="$output_app/Contents/PlugIns/MarkdownPreview.appex/Contents/XPCServices/FluxMarkdownSearchLauncher.xpc"
 [ -d "$launcher" ] || { echo 'Missing FluxMarkdownSearchLauncher.xpc in acceptance bundle' >&2; exit 1; }
 [ -d "$output_app/Contents/PlugIns/MarkdownPreview.appex" ] || { echo 'Missing MarkdownPreview.appex in acceptance bundle' >&2; exit 1; }

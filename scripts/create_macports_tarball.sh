@@ -165,8 +165,18 @@ content = re.sub(
     flags=re.DOTALL
 )
 
+# Strip lazy updaterController & testing hook added for H7-21.
 content = re.sub(
-    r'[ \t]*CommandGroup\(after: \.appInfo\) \{\s*\n[ \t]*CheckForUpdatesView\(updaterController: appDelegate\.updaterController\)\s*\n[ \t]*\}\s*\n',
+    r'[ \t]*///[^\n]*updater[^\n]*\n[ \t]*static var updaterFactoryForTesting:[^\n]*\n[ \t]*private var _updaterController:[^\n]*\n\n[ \t]*///[^\n]*\n[ \t]*var updaterController: AppUpdaterController\? \{.*?\n    \}\n',
+    '',
+    content,
+    flags=re.DOTALL
+)
+content = re.sub(r'[ \t]*_ = updaterController\n', '', content)
+content = re.sub(r'[ \t]*os_log\("Sparkle updater controller initialized"[^\n]*\n', '', content)
+
+content = re.sub(
+    r'[ \t]*CommandGroup\(after: \.appInfo\) \{\s*\n(?:[ \t]*if let updater = appDelegate\.updaterController \{\s*\n)?[ \t]*CheckForUpdatesView\(updaterController: (?:appDelegate\.updaterController|updater)\)\s*\n(?:[ \t]*\}\s*\n)?[ \t]*\}\s*\n',
     '',
     content
 )

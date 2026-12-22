@@ -223,10 +223,10 @@ restore_ql_keys_if_changed() {
     #   `[target_ql_id] + prior_others` result, so zero-write failures never overwrite concurrent
     #   external user edits!
     if [ -f "$ledger_file" ]; then
-        /usr/bin/osascript -l JavaScript - "$defaults_bin" "$ql_domain" "$ledger_file" "$after_plist" "$after_state" <<'JXA_LEDGER'
+        /usr/bin/osascript -l JavaScript - "$defaults_bin" "$ql_domain" "$ledger_file" "$after_plist" "$after_state" "$work/ql-ledger-verify.plist" <<'JXA_LEDGER'
 ObjC.import('Foundation');
 function run(argv) {
-    var defaultsBin = argv[0], domain = argv[1], ledgerPath = argv[2], afterPath = argv[3], afterState = argv[4];
+    var defaultsBin = argv[0], domain = argv[1], ledgerPath = argv[2], afterPath = argv[3], afterState = argv[4], verifyPath = argv[5];
     var fm = $.NSFileManager.defaultManager;
     var ledgerData = $.NSData.dataWithContentsOfFile(ledgerPath);
     if (!ledgerData || ledgerData.isNil()) throw Error('Could not read change ledger');
@@ -243,30 +243,88 @@ function run(argv) {
     }
     function runCmd(args) {
         var task = $.NSTask.alloc.init;
+        var outPipe = $.NSPipe.pipe;
+        var errPipe = $.NSPipe.pipe;
         task.executableURL = $.NSURL.fileURLWithPath(defaultsBin);
         task.arguments = $(args);
+        task.standardOutput = outPipe;
+        task.standardError = errPipe;
         task.launchAndReturnError(null);
-        task.waitUntilExit();
-        return Number(task.terminationStatus);
+        task.waitUntilExit;
+        var outStr = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(outPipe.fileHandleForReading.readDataToEndOfFile, $.NSUTF8StringEncoding)) || '';
+        var errStr = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(errPipe.fileHandleForReading.readDataToEndOfFile, $.NSUTF8StringEncoding)) || '';
+        return { status: Number(task.terminationStatus), output: outStr + '\n' + errStr };
     }
     var errors = [];
+    var checkOrder = false;
+    var checkFlag = false;
     if (ledger.wroteDisplayOrder && arraysEq(live.displayOrder, ledger.writtenDisplayOrder)) {
+        checkOrder = true;
         if (ledger.hasPreDisplayOrder && Array.isArray(ledger.preDisplayOrder)) {
             var args = ['write', domain, 'displayOrder', '-array'].concat(ledger.preDisplayOrder);
-            if (runCmd(args) !== 0) errors.push('displayOrder restore failed');
+            if (runCmd(args).status !== 0) errors.push('displayOrder restore failed');
         } else {
-            runCmd(['delete', domain, 'displayOrder']);
+            var delOrder = runCmd(['delete', domain, 'displayOrder']);
+            if (delOrder.status !== 0 && delOrder.output.toLowerCase().indexOf('does not exist') === -1) {
+                errors.push('displayOrder delete failed (rc=' + delOrder.status + ')');
+            }
         }
     }
-    if (ledger.wroteUserHasOrdered && live.userHasOrdered === true) {
+    function asBool(v) {
+        if (v === true || v === 1) return true;
+        if (v === false || v === 0) return false;
+        return null;
+    }
+    if (ledger.wroteUserHasOrdered && asBool(live.userHasOrdered) === true) {
         if (ledger.hasPreUserHasOrdered && typeof ledger.preUserHasOrdered === 'boolean') {
             if (ledger.preUserHasOrdered !== true) {
-                if (runCmd(['write', domain, 'userHasOrdered', '-bool', ledger.preUserHasOrdered ? 'true' : 'false']) !== 0) {
+                checkFlag = true;
+                if (runCmd(['write', domain, 'userHasOrdered', '-bool', ledger.preUserHasOrdered ? 'true' : 'false']).status !== 0) {
                     errors.push('userHasOrdered restore failed');
                 }
             }
         } else {
-            runCmd(['delete', domain, 'userHasOrdered']);
+            checkFlag = true;
+            var delFlag = runCmd(['delete', domain, 'userHasOrdered']);
+            if (delFlag.status !== 0 && delFlag.output.toLowerCase().indexOf('does not exist') === -1) {
+                errors.push('userHasOrdered delete failed (rc=' + delFlag.status + ')');
+            }
+        }
+    }
+    // Re-export and verify every key we restored (both write and delete) before claiming recovery succeeded (B7-15).
+    if (errors.length === 0 && (checkOrder || checkFlag)) {
+        var exp = runCmd(['export', domain, verifyPath]);
+        var verified = {};
+        if (exp.status === 0 && fm.fileExistsAtPath(verifyPath)) {
+            var vp = $.NSDictionary.dictionaryWithContentsOfFile(verifyPath);
+            if (!vp || vp.isNil()) {
+                errors.push('readback plist unreadable');
+            } else {
+                verified = ObjC.deepUnwrap(vp) || {};
+            }
+        } else if (exp.output.toLowerCase().indexOf('does not exist') !== -1) {
+            var doms = runCmd(['domains']);
+            if (doms.status !== 0 || doms.output.indexOf(domain) !== -1) {
+                errors.push('readback export failed');
+            }
+        } else {
+            errors.push('readback export failed (rc=' + exp.status + ')');
+        }
+        if (errors.length === 0) {
+            if (checkOrder) {
+                if (ledger.hasPreDisplayOrder && Array.isArray(ledger.preDisplayOrder)) {
+                    if (!arraysEq(verified.displayOrder, ledger.preDisplayOrder)) errors.push('displayOrder readback mismatch');
+                } else if (Object.prototype.hasOwnProperty.call(verified, 'displayOrder')) {
+                    errors.push('displayOrder still present after delete');
+                }
+            }
+            if (checkFlag) {
+                if (ledger.hasPreUserHasOrdered && typeof ledger.preUserHasOrdered === 'boolean') {
+                    if (asBool(verified.userHasOrdered) !== ledger.preUserHasOrdered) errors.push('userHasOrdered readback mismatch');
+                } else if (Object.prototype.hasOwnProperty.call(verified, 'userHasOrdered')) {
+                    errors.push('userHasOrdered still present after delete');
+                }
+            }
         }
     }
     if (errors.length > 0) throw Error(errors.join('; '));
@@ -275,9 +333,9 @@ JXA_LEDGER
         return $?
     fi
 
-    # Fallback without ledger (e.g. test stub): verify live displayOrder actually promoted
-    # target_ql_id to index 0 (when it was not already at index 0) before touching either key,
-    # so zero-write failures never overwrite concurrent external user edits (P2-02).
+    # Fallback without ledger (e.g. legacy binary or test stub): verify live displayOrder matches the
+    # EXACT element-by-element expected promoted sequence `[targetId] + origOrder.filter(x != targetId)`
+    # so user-driven reorders/additions (e.g. [Flux, B, A, C]) are never overwritten (B7-14, P2-02).
     if [ "$after_has_order" = true ] && { [ "$ql_has_display_order" != "$after_has_order" ] || [ "$ql_orig_display_order_xml" != "$after_order_xml" ]; }; then
         if /usr/bin/osascript -l JavaScript - "$ql_snap_plist" "$ql_has_display_order" "$after_plist" "$target_ql_id" <<'JXA_MATCH'
 ObjC.import('Foundation');
@@ -294,8 +352,16 @@ function run(argv) {
     var after = $.NSDictionary.dictionaryWithContentsOfFile(afterPath);
     if (!after || after.isNil()) throw Error('no-after');
     var actual = (ObjC.deepUnwrap(after) || {}).displayOrder;
-    if (!Array.isArray(actual) || actual.length === 0 || actual[0] !== targetId || origOrder[0] === targetId) {
+    if (!Array.isArray(actual) || actual.length === 0 || origOrder[0] === targetId) {
         throw Error('not-repair-promoted');
+    }
+    var expected = [targetId];
+    for (var i = 0; i < origOrder.length; i++) {
+        if (origOrder[i] !== targetId) expected.push(origOrder[i]);
+    }
+    if (actual.length !== expected.length) throw Error('not-exact-promoted-order');
+    for (var j = 0; j < expected.length; j++) {
+        if (actual[j] !== expected[j]) throw Error('not-exact-promoted-order');
     }
 }
 JXA_MATCH
@@ -447,12 +513,32 @@ cleanup() {
         if [ "$keep_work" = false ]; then
             if [ -e "$work/previous.app" ] || [ -L "$work/previous.app" ]; then
                 if [ ! -e "$target" ] && [ ! -L "$target" ]; then
-                    if mv "$work/previous.app" "$target"; then
-                        if [ -d "$target/Contents/PlugIns/MarkdownPreview.appex" ]; then
-                            "$lsregister_bin" -f "$target" >/dev/null 2>&1 || true
-                            "$pluginkit_bin" -a "$target/Contents/PlugIns/MarkdownPreview.appex" >/dev/null 2>&1 || true
+                    local prev_id restored_id
+                    prev_id=$(/usr/bin/stat -f '%d:%i' "$work/previous.app" 2>/dev/null || true)
+                    # Atomic exclusive restore via renameatx_np(RENAME_EXCL) + dev:ino check so a
+                    # concurrent installer creating target cannot cause previous.app nesting (B7-18).
+                    if /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" <<'JXA_RESTORE_EXCL'
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function run(argv) {
+    var rc = $.renameatx_np(-2, argv[0], -2, argv[1], 4);
+    if (rc !== 0) {
+        throw Error('renameatx_np RENAME_EXCL restore failed for ' + argv[1] + ' (rc=' + rc + ')');
+    }
+}
+JXA_RESTORE_EXCL
+                    then
+                        restored_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
+                        if [ -n "$prev_id" ] && [ "$restored_id" = "$prev_id" ]; then
+                            if [ -d "$target/Contents/PlugIns/MarkdownPreview.appex" ]; then
+                                "$lsregister_bin" -f "$target" >/dev/null 2>&1 || true
+                                "$pluginkit_bin" -a "$target/Contents/PlugIns/MarkdownPreview.appex" >/dev/null 2>&1 || true
+                            fi
+                            printf '%s\n' 'Registration failed; previous application restored.' >&2
+                        else
+                            keep_work=true
+                            printf 'Restored %s identity mismatch (%s != %s).\n' "$target" "$restored_id" "$prev_id" >&2
                         fi
-                        printf '%s\n' 'Registration failed; previous application restored.' >&2
                     else
                         keep_work=true
                         printf 'Registration failed and restoring the previous application failed; backup preserved at %s/previous.app\n' "$work" >&2

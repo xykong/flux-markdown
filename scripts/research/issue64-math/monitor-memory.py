@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 import uuid
-from process_identity import web_content_pid
+from process_identity import normalize_lstart, process_lstart, web_content_pid
 
 root = Path(__file__).resolve().parents[3]
 out = Path(sys.argv[2]); out.mkdir(parents=True, exist_ok=True)
@@ -44,8 +44,12 @@ signal.signal(signal.SIGINT, _handle_signal)
 
 def processes():
     # Fetch pid, rss, stat, lstart (5 whitespace tokens: Day Mon DD HH:MM:SS YYYY), and comm
-    # in ONE atomic ps snapshot on every sample so PID reuse is caught immediately (P2-13).
-    rows = subprocess.check_output(['ps', '-eo', 'pid=,rss=,stat=,lstart=,comm='], text=True).splitlines()
+    # in ONE atomic LC_ALL=C ps snapshot on every sample so PID reuse is caught immediately (P2-13, B7-27).
+    rows = subprocess.check_output(
+        ['ps', '-eo', 'pid=,rss=,stat=,lstart=,comm='],
+        text=True,
+        env=dict(os.environ, LC_ALL='C'),
+    ).splitlines()
     table = {}
     for row in rows:
         parts = row.split(None, 8)
@@ -56,7 +60,7 @@ def processes():
             rss = int(parts[1])
         except ValueError:
             continue
-        started_at = ' '.join(parts[3:8]).strip()
+        started_at = normalize_lstart(' '.join(parts[3:8]))
         if not started_at:
             continue
         table[pid] = {
@@ -85,6 +89,8 @@ try:
     reported_pid = None
     verified_pid = None
     verified_started_at = None
+    previously_verified_pid = None
+    previously_verified_started_at = None
     identity_verified = False
     identity_failure_reason = None
     pid_reused = False
@@ -97,11 +103,14 @@ try:
         p = subprocess.Popen([sys.argv[1], 'flux-renderer://bundle/index.html', str(bundle), str(workload),
                               str(root / 'Tests/fixtures/issues/64/markdown-preview-test.md'), '175'],
                              stdout=stdout, stderr=stderr, env=env)
+        probe_started_at = process_lstart(p.pid)
         start = time.monotonic()
         try:
             def inspect_reported(reported: int, procs: dict) -> None:
-                global reported_pid, verified_pid, verified_started_at, identity_verified, identity_failure_reason, pid_reused
+                global reported_pid, verified_pid, verified_started_at, previously_verified_pid, previously_verified_started_at, identity_verified, identity_failure_reason, pid_reused
                 if reported_pid is not None and reported != reported_pid:
+                    identity_verified = False
+                    identity_failure_reason = f'WebContent process changed from {reported_pid} to {reported}'
                     raise RuntimeError('WebContent process changed')
                 reported_pid = reported
                 proc_info = procs.get(reported)
@@ -110,6 +119,10 @@ try:
                         identity_failure_reason = 'reported PID not observed alive in process table'
                     return
                 if not proc_info['state'].startswith('Z') and 'com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent' not in proc_info['executable']:
+                    if identity_verified:
+                        pid_reused = True
+                    identity_verified = False
+                    identity_failure_reason = f"Reported PID {reported} is not a WebContent executable ({proc_info['executable']})"
                     raise RuntimeError('Reported PID is not a WebContent executable')
                 if identity_verified:
                     if not proc_info['state'].startswith('Z') and proc_info['startedAt'] != verified_started_at:
@@ -125,13 +138,17 @@ try:
                     if started_at:
                         verified_pid = reported
                         verified_started_at = started_at
+                        previously_verified_pid = reported
+                        previously_verified_started_at = started_at
                         identity_verified = True
                         identity_failure_reason = None
                         if not (out / 'process-identity.json').exists():
                             write_json_atomic(out / 'process-identity.json', {
                                 'runId': run_id,
                                 'probePid': p.pid,
+                                'probeStartedAt': probe_started_at,
                                 'webContentPid': verified_pid,
+                                'identityVerified': True,
                                 'source': 'owned WKWebView SPI',
                                 'startedAt': started_at,
                                 'selectedFromNewProcesses': False,
@@ -171,6 +188,7 @@ try:
                     write_json_atomic(out / 'process-identity.json', {
                         'runId': run_id,
                         'probePid': p.pid,
+                        'probeStartedAt': probe_started_at,
                         'webContentPid': final_reported,
                         'identityVerified': False,
                         'identityFailureReason': identity_failure_reason or 'process exited before live verification',
@@ -180,6 +198,12 @@ try:
                     })
         except BaseException as exc:
             process_error = exc
+            # Revoke current verification on ANY identity/monitor exception so saved JSON never claims
+            # identityVerified=true after rejecting a conflict (B7-30).
+            if not isinstance(exc, SystemExit):
+                identity_verified = False
+                if not identity_failure_reason:
+                    identity_failure_reason = str(exc)
             raise
         finally:
             if p.poll() is None:
@@ -192,17 +216,32 @@ try:
             if exit_code is None:
                 exit_code = p.returncode
 
+            final_verified = identity_verified and not pid_reused and (process_error is None or isinstance(process_error, SystemExit))
+            if not final_verified and (out / 'process-identity.json').exists():
+                try:
+                    existing_id = json.loads((out / 'process-identity.json').read_text(encoding='utf-8'))
+                    existing_id['identityVerified'] = False
+                    existing_id['identityFailureReason'] = identity_failure_reason or (str(process_error) if process_error else None)
+                    write_json_atomic(out / 'process-identity.json', existing_id)
+                except (OSError, ValueError):
+                    pass
+
             live_samples = [s for s in samples if s.get('processExists')]
             # Always persist samples.json before exiting so fast-failing/interrupted runs leave
-            # complete structured evidence without hiding workload exit codes (B5-29, B5-30, P2-13).
+            # complete structured evidence without hiding workload exit codes or monitor errors (B5-29, B5-30, P2-13, B7-30).
             write_json_atomic(out / 'samples.json', {
                 'runId': run_id,
                 'exit': exit_code,
-                'webpid': verified_pid if identity_verified else reported_pid,
+                'probeExit': exit_code,
+                'monitorStatus': 'ok' if (process_error is None and final_verified) else 'error',
+                'monitorError': str(process_error) if (process_error is not None and not isinstance(process_error, SystemExit)) else None,
+                'webpid': verified_pid if final_verified else reported_pid,
                 'reportedPid': reported_pid,
-                'startedAt': verified_started_at,
-                'identityVerified': identity_verified and not pid_reused,
-                'identityEstablished': identity_verified and not pid_reused,
+                'previouslyVerifiedPid': previously_verified_pid,
+                'previouslyVerifiedStartedAt': previously_verified_started_at,
+                'startedAt': verified_started_at if final_verified else None,
+                'identityVerified': final_verified,
+                'identityEstablished': final_verified,
                 'identityFailureReason': identity_failure_reason,
                 'pidReused': pid_reused,
                 'liveSampleCount': len(live_samples),

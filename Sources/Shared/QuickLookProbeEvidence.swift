@@ -35,7 +35,8 @@ enum QuickLookProbeEvidence {
         return "\(prefix)\(token).md"
     }
     static func probeInfo(for url: URL) -> (token: String, nonce: String?)? {
-        guard url.pathExtension == "md" else { return nil }
+        let ext = url.pathExtension.lowercased()
+        guard ext == "md" || ext == "tsv" else { return nil }
         let name = url.deletingPathExtension().lastPathComponent
         guard name.hasPrefix(prefix) else { return nil }
         let rest = String(name.dropFirst(prefix.count))

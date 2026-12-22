@@ -73,7 +73,15 @@ function run(args){
             if(msg.indexOf('com.xykong.Markdown')>=0 && /\/(pkd|sandboxd|amfid|syspolicyd)$/.test(e.processImagePath||''))out.systemCandidateRecords++;
             return;
         }
-        if(e.subsystem!=='com.markdownquicklook.app'||stages.indexOf(m[6])<0||!uuid.test(m[4]))return;
+        var belongsToSession=(m[1]===cfg.selfToken||m[1]===cfg.finderToken);
+        if(e.subsystem!=='com.markdownquicklook.app'){
+            if(belongsToSession)out.capture.invalidRecords++;
+            return;
+        }
+        if(stages.indexOf(m[6])<0||!uuid.test(m[4])){
+            if(belongsToSession||!uuid.test(m[1]))out.capture.invalidRecords++;
+            return;
+        }
         var target=m[1]===cfg.selfToken?out.selfTest:m[1]===cfg.finderToken?out.finder:null;
         if(!target)return;
         if(canonical(e.processImagePath)!==canonical(cfg.expectedExecutable)||m[2]!==cfg.version||m[3]!==cfg.build){target.identityMismatches++;target.status='identity-mismatch';return;}
@@ -192,10 +200,39 @@ stream_pid=;stream_lstart=
 samples_pid=;samples_lstart=
 capture_pid=;capture_lstart=
 watchdog_pid=;watchdog_lstart=
-finished=0;stop_reason=duration
+finished=0;stop_reason=duration;archive_failed=0
 
 pid_lstart(){ /bin/ps -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//'; }
+pid_lstart_retry(){
+ local pid=$1 val i=0
+ while [ "$i" -lt 4 ]; do
+  val=$(pid_lstart "$pid")
+  if [ -n "$val" ]; then printf '%s' "$val"; return 0; fi
+  kill -0 "$pid" 2>/dev/null || return 0
+  sleep 0.05
+  i=$((i+1))
+ done
+}
 pid_ppid(){ /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' '; }
+wait_bounded(){
+ local pid=$1 max_ticks=$2 ticks=0 stat=""
+ [ -n "$pid" ] || return 0
+ while kill -0 "$pid" 2>/dev/null; do
+  # Break immediately when the child is already a zombie (kill -0 succeeds on zombies until wait reaps them).
+  stat=$(/bin/ps -p "$pid" -o stat= 2>/dev/null | /usr/bin/tr -d ' ')
+  if [ -z "$stat" ] || [ "${stat#Z}" != "$stat" ]; then
+   break
+  fi
+  if [ "$ticks" -ge "$max_ticks" ]; then
+   return 124
+  fi
+  sleep 0.2
+  ticks=$((ticks+1))
+ done
+ local rc=0
+ wait "$pid" 2>/dev/null || rc=$?
+ return "$rc"
+}
 stop_tree(){
  local pid=$1 expected_lstart=${2:-} expected_ppid=${3:-} cur_lstart cur_ppid child child_lstart
  [ -n "$pid" ] && [ -n "$expected_lstart" ] || return 0
@@ -223,12 +260,24 @@ stop_tree(){
 }
 capture(){
  local name=$1 limit=$2;shift 2
+ local status=0 max_ticks=$(( (limit + 2) * 5 ))
  (ulimit -f 128;exec "$@") > "$raw/$name.txt" 2> "$raw/$name.stderr" & capture_pid=$!
- capture_lstart=$(pid_lstart "$capture_pid")
- (sleep "$limit"; if [ -n "$capture_lstart" ] && [ "$(pid_lstart "$capture_pid")" = "$capture_lstart" ]; then touch "$raw/$name.timeout";stop_tree "$capture_pid" "$capture_lstart";fi) 2>/dev/null & watchdog_pid=$!
- watchdog_lstart=$(pid_lstart "$watchdog_pid")
- local status=0;wait "$capture_pid" 2>/dev/null || status=$?
- stop_tree "$watchdog_pid" "$watchdog_lstart" "$$";wait "$watchdog_pid" 2>/dev/null || :
+ capture_lstart=$(pid_lstart_retry "$capture_pid")
+ if [ -n "$capture_lstart" ]; then
+  (trap - INT TERM; sleep "$limit"; if [ "$(pid_lstart "$capture_pid")" = "$capture_lstart" ]; then touch "$raw/$name.timeout";stop_tree "$capture_pid" "$capture_lstart";fi) </dev/null >/dev/null 2>&1 & watchdog_pid=$!
+  watchdog_lstart=$(pid_lstart_retry "$watchdog_pid")
+  wait_bounded "$capture_pid" "$max_ticks" || status=$?
+  stop_tree "$watchdog_pid" "$watchdog_lstart" "$$"
+  wait_bounded "$watchdog_pid" 10 || :
+ else
+  # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29).
+  wait_bounded "$capture_pid" $(( limit * 5 )) || status=$?
+  if [ "$status" = 124 ]; then
+   touch "$raw/$name.timeout"
+   printf '%s identity-unverified-timeout=yes\n' "$name" >> "$safe/collection-health.txt"
+  fi
+ fi
+ [ ! -f "$raw/$name.timeout" ] || status=124
  capture_pid=;capture_lstart=;watchdog_pid=;watchdog_lstart=
  printf '%s exit=%s timeout=%s output-limit=%s\n' "$name" "$status" "$([ -f "$raw/$name.timeout" ] && echo yes || echo no)" "$([ "$status" = 153 ] && echo yes || echo no)" >> "$safe/collection-health.txt"
  return "$status"
@@ -236,17 +285,23 @@ capture(){
 finish(){
  [ "$finished" = 0 ] || return;finished=1
  trap '' INT TERM
- if [ -n "$capture_pid" ];then stop_tree "$capture_pid" "$capture_lstart" "$$";wait "$capture_pid" 2>/dev/null || :;capture_pid=;capture_lstart=;fi
- if [ -n "$watchdog_pid" ];then stop_tree "$watchdog_pid" "$watchdog_lstart" "$$";wait "$watchdog_pid" 2>/dev/null || :;watchdog_pid=;watchdog_lstart=;fi
+ if [ -n "$capture_pid" ];then stop_tree "$capture_pid" "$capture_lstart" "$$";wait_bounded "$capture_pid" 15 || printf 'capture-cleanup-timeout=yes\n' >> "$safe/collection-health.txt";capture_pid=;capture_lstart=;fi
+ if [ -n "$watchdog_pid" ];then stop_tree "$watchdog_pid" "$watchdog_lstart" "$$";wait_bounded "$watchdog_pid" 15 || printf 'watchdog-cleanup-timeout=yes\n' >> "$safe/collection-health.txt";watchdog_pid=;watchdog_lstart=;fi
  if [ -n "$samples_pid" ];then
   sample_state=stopped;kill -0 "$samples_pid" 2>/dev/null || sample_state=exited-early
-  stop_tree "$samples_pid" "$samples_lstart" "$$";wait "$samples_pid" 2>/dev/null || :
+  stop_tree "$samples_pid" "$samples_lstart" "$$"
+  if ! wait_bounded "$samples_pid" 15; then sample_state=cleanup-timeout; fi
   samples_pid=;samples_lstart=
   printf 'process-sampling=%s\n' "$sample_state" >> "$safe/collection-health.txt"
  fi
  if [ -n "$stream_pid" ];then
   if kill -0 "$stream_pid" 2>/dev/null;then stop_tree "$stream_pid" "$stream_lstart" "$$";stream_state=stopped;else stream_state=exited-early;fi
-  stream_exit=0;wait "$stream_pid" 2>/dev/null || stream_exit=$?
+  stream_exit=0
+  if ! wait_bounded "$stream_pid" 15; then
+   stream_exit=124
+   stream_state=unavailable
+   printf 'stream-cleanup-timeout=yes\n' >> "$safe/collection-health.txt"
+  fi
   stream_pid=;stream_lstart=
   if [ "$stream_state" = exited-early ] && [ "$stream_exit" != 0 ];then stream_state=unavailable;fi
   [ "$stream_exit" != 153 ] || stream_state=output-limit
@@ -271,19 +326,25 @@ A rendered stage verifies fixture DOM, not physical screen presentation; the obs
 Raw logs, paths, document content and credentials are excluded. Raw evidence remains in the local raw folder; do not upload it.
 No report has been sent. GitHub requires sign-in and a final user submission. Keep this folder if upload fails and retry attaching the same ZIP.
 TXT
- if capture archive 8 /usr/bin/zip -q -X -j "$output/shareable.zip" "$safe/report.json" "$safe/collection-health.txt" "$safe/README.txt";then
+ local zip_tmp="$output/shareable.zip.tmp"
+ /bin/rm -f "$zip_tmp"
+ if capture archive 8 /usr/bin/zip -q -X -j "$zip_tmp" "$safe/report.json" "$safe/collection-health.txt" "$safe/README.txt" \
+    && /usr/bin/zip -T "$zip_tmp" >/dev/null 2>&1 \
+    && [ "$(/usr/bin/unzip -Z1 "$zip_tmp" 2>/dev/null | /usr/bin/wc -l | /usr/bin/tr -d ' ')" = "3" ] \
+    && /bin/mv -f "$zip_tmp" "$output/shareable.zip";then
   printf '\nPrepared, not sent: %s/shareable.zip\nInspect %s/shareable before attaching it. Do not upload raw/.\n' "$output" "$output"
  else
-  /bin/rm -f "$output/shareable.zip"
+  archive_failed=1
+  /bin/rm -f "$zip_tmp" "$output/shareable.zip"
   printf '\nZIP creation failed. Share the inspected files in %s instead; the report is preserved.\n' "$safe" >&2
  fi
 }
 trap 'stop_reason=interrupted;finish;exit 130' INT
 trap 'stop_reason=terminated;finish;exit 143' TERM
-trap finish EXIT
+trap 'finish' EXIT
 predicate="(subsystem == 'com.markdownquicklook.app' AND (eventMessage CONTAINS '$self_token' OR eventMessage CONTAINS '$finder_token')) OR ((process == 'pkd' OR process == 'sandboxd' OR process == 'amfid' OR process == 'syspolicyd') AND eventMessage CONTAINS 'com.xykong.Markdown')"
 (ulimit -f 4096;exec /usr/bin/log stream --style ndjson --level debug --predicate "$predicate") > "$raw/events.jsonl" 2> "$raw/stream.stderr" & stream_pid=$!
-stream_lstart=$(pid_lstart "$stream_pid")
+stream_lstart=$(pid_lstart_retry "$stream_pid")
 (
  ulimit -f 1024
  sample=0
@@ -295,7 +356,7 @@ stream_lstart=$(pid_lstart "$stream_pid")
   sleep 2
  done
 ) > "$raw/processes.txt" 2> "$raw/processes.stderr" & samples_pid=$!
-samples_lstart=$(pid_lstart "$samples_pid")
+samples_lstart=$(pid_lstart_retry "$samples_pid")
 capture baseline 8 "$exe" --quicklook-diagnostics || :
 if ! /usr/bin/grep -qx -- '- diagnosticSessionSchema: 2' "$raw/baseline.txt";then
  echo 'This app does not advertise stage tracing. Missing stages will remain unconfirmed; no repair is needed just to collect.'
@@ -322,3 +383,4 @@ while [ $((SECONDS-start)) -lt "$duration" ];do
  else sleep 1;fi
 done
 finish
+[ "$archive_failed" = 0 ] || exit 1

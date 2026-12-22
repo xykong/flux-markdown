@@ -1,11 +1,11 @@
 /* Compact inline error actions: executable recovery, direct safe report, and optional review dialog. */
-.error-feedback-region { position: relative; min-height: 26px; padding-top: 28px; }
+.error-feedback-region { position: relative; box-sizing: border-box; min-width: 0; max-width: 100%; min-height: 26px; padding-top: 28px; }
 .error-feedback-region-inline { display: inline-block; max-width: 100%; vertical-align: baseline; }
-.error-feedback-controls { position: absolute; top: 0; right: 0; z-index: 20; font: 13px/1.5 system-ui; text-align: start; display: inline-flex; align-items: center; gap: 4px; }
+.error-feedback-controls { position: absolute; top: 0; right: 0; z-index: 20; max-width: 100%; font: 13px/1.5 system-ui; text-align: start; display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px; }
 .error-feedback-controls > button {
     -webkit-appearance: none; appearance: none;
     display: inline-flex; align-items: center; justify-content: center; gap: 3px;
-    box-sizing: border-box; width: max-content; min-width: 0; height: 26px;
+    box-sizing: border-box; width: max-content; min-width: 0; max-width: 100%; height: 26px;
     margin: 0; padding: 3px 6px; border: 1px solid transparent; border-radius: 5px;
     background: transparent; color: #bd2424; font: 600 12px/18px system-ui;
     white-space: nowrap; text-indent: 0; cursor: pointer; outline: none; box-shadow: none;

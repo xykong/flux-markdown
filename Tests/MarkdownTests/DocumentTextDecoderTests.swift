@@ -2,6 +2,19 @@ import XCTest
 import UniformTypeIdentifiers
 
 final class DocumentTextDecoderTests: XCTestCase {
+    private var isolation: TestEnvironmentIsolationGuard!
+
+    override func setUp() {
+        super.setUp()
+        isolation = TestEnvironmentIsolationGuard(label: "doc-decoder")
+    }
+
+    override func tearDown() {
+        isolation?.tearDown()
+        isolation = nil
+        super.tearDown()
+    }
+
     private func cfEncoding(_ encoding: CFStringEncodings) -> String.Encoding {
         String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(encoding.rawValue)))
     }

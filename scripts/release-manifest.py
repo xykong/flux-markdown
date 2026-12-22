@@ -105,7 +105,7 @@ def strip_tcl_comments(text: str) -> str:
     return '\n'.join(out_lines)
 
 
-def build_manifest(version: str) -> dict:
+def build_manifest(version: str, require_prep: bool = False) -> dict:
     tag = 'v' + version
     commit = git_text('rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}')
     verify_post_tag_history(commit)
@@ -117,15 +117,19 @@ def build_manifest(version: str) -> dict:
     tag_changelog_sha256 = hashlib.sha256(tag_changelog_bytes).hexdigest()
 
     tarball_path = f'build/artifacts/FluxMarkdown-{version}-macports-source.tar.gz'
-    paths = [
-        'build/artifacts/FluxMarkdown.dmg',
-        tarball_path,
-        'release_notes_tmp.md',
-    ]
+    dmg_path = 'build/artifacts/FluxMarkdown.dmg'
+    notes_path = 'release_notes_tmp.md'
+
+    # Read each artifact ONCE into memory and reuse its exact digest everywhere so concurrent
+    # replacements between Portfile verification and manifest hashing can never mix inputs (B7-01).
+    dmg_bytes = Path(dmg_path).read_bytes()
+    dmg_sha256 = hashlib.sha256(dmg_bytes).hexdigest()
     tarball_bytes = Path(tarball_path).read_bytes()
     tarball_sha256 = hashlib.sha256(tarball_bytes).hexdigest()
     tarball_rmd160 = compute_rmd160(tarball_bytes)
     tarball_size = len(tarball_bytes)
+    notes_bytes = Path(notes_path).read_bytes()
+    notes_sha256 = hashlib.sha256(notes_bytes).hexdigest()
 
     # Require macports/Portfile to exist and match version, rmd160, sha256, and size exactly once
     # outside Tcl comments on the exact same tarball bytes (P2-11, B5-16).
@@ -154,17 +158,34 @@ def build_manifest(version: str) -> dict:
         'tag_changelog_sha256': tag_changelog_sha256,
         'macports_portfile_sha256': hashlib.sha256(pf_bytes).hexdigest(),
         'macports_tarball_rmd160': tarball_rmd160,
-        'sha256': {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in paths},
+        'sha256': {
+            dmg_path: dmg_sha256,
+            tarball_path: tarball_sha256,
+            notes_path: notes_sha256,
+        },
     }
 
     prep_file = Path(f'build/artifacts/prep-v{version}.json')
+    if require_prep and not prep_file.is_file():
+        sys.exit(f'Missing required preparation evidence {prep_file}; refusing to create release manifest without frozen prep record')
     if prep_file.is_file():
         prep = json.loads(prep_file.read_text(encoding='utf-8'))
-        if prep.get('version') != version or prep.get('commit') != commit:
+        if prep.get('version') != version or prep.get('tag') != tag or prep.get('commit') != commit:
             sys.exit(f'Preparation metadata mismatch in {prep_file}')
-        if prep.get('notes_sha256') != manifest['sha256']['release_notes_tmp.md']:
+        if prep.get('changelog_sha256') and prep.get('changelog_sha256') != tag_changelog_sha256:
+            sys.exit(f'Tag CHANGELOG.md digest differs from frozen preparation metadata in {prep_file}')
+        if prep.get('notes_sha256') != notes_sha256:
             sys.exit(f'release_notes_tmp.md digest differs from frozen preparation metadata in {prep_file}')
+        versioned_notes_path = prep.get('notes_path')
+        if versioned_notes_path:
+            vp = Path(versioned_notes_path)
+            if not vp.is_file():
+                sys.exit(f'Missing versioned release notes recorded in {prep_file}: {vp}')
+            if hashlib.sha256(vp.read_bytes()).hexdigest() != prep.get('notes_sha256'):
+                sys.exit(f'Versioned release notes {vp} digest differs from frozen preparation metadata in {prep_file}')
         manifest['prep_notes_sha256'] = prep['notes_sha256']
+        if prep.get('changelog_sha256'):
+            manifest['prep_changelog_sha256'] = prep['changelog_sha256']
 
     return manifest
 
@@ -180,11 +201,20 @@ def main(argv=None) -> int:
     if not re.fullmatch(r'\d+\.\d+\.\d+', version):
         sys.exit(f'Invalid version in .version: {version!r}')
 
-    manifest = build_manifest(version)
     versioned_record = Path(f'build/artifacts/release-manifest-v{version}.json')
     latest_record = Path('build/artifacts/release-manifest.json')
 
     if args == ['write']:
+        # Formal manifest creation MUST bind to a verified prep-v<version>.json record (B7-05)
+        # and refuses non-identical overwrite of an existing versioned manifest (B7-01).
+        manifest = build_manifest(version, require_prep=True)
+        if versioned_record.is_file():
+            existing = json.loads(versioned_record.read_text(encoding='utf-8'))
+            if existing != manifest:
+                sys.exit(
+                    f'Existing {versioned_record} differs from newly built manifest; '
+                    'refusing to overwrite frozen release evidence'
+                )
         payload = json.dumps(manifest, indent=2, sort_keys=True) + '\n'
         _atomic_write_text(versioned_record, payload)
         _atomic_write_text(latest_record, payload)
@@ -194,6 +224,8 @@ def main(argv=None) -> int:
         if not record.is_file():
             sys.exit(f'Missing {versioned_record} (and {latest_record})')
         stored = json.loads(record.read_text(encoding='utf-8'))
+        require_prep = ('prep_notes_sha256' in stored) or ('prep_changelog_sha256' in stored)
+        manifest = build_manifest(version, require_prep=require_prep)
         if stored != manifest:
             sys.exit('Prepared release changed: refusing publication')
         if versioned_record.is_file() and latest_record.is_file():

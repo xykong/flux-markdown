@@ -55,16 +55,22 @@ function collectTargets(text) {
   const tokens = md.parse(text, env);
   const targets = [];
 
-  function walk(list) {
+  function walk(list, inheritedLine = null) {
     for (const tok of list || []) {
+      const tokLine = tok.map ? tok.map[0] + 1 : inheritedLine;
       if (tok.type === 'link_open') {
         const href = tok.attrGet('href');
         if (typeof href === 'string' && href.trim()) {
-          targets.push({ href: href.trim(), line: tok.map ? tok.map[0] + 1 : null });
+          targets.push({ href: href.trim(), line: tokLine });
+        }
+      } else if (tok.type === 'image') {
+        const src = tok.attrGet('src');
+        if (typeof src === 'string' && src.trim()) {
+          targets.push({ href: src.trim(), line: tokLine });
         }
       }
       if (tok.children && tok.children.length > 0) {
-        walk(tok.children);
+        walk(tok.children, tokLine);
       }
     }
   }
@@ -125,7 +131,7 @@ for (const filePath of files) {
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
 
-    if (href.startsWith('#') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href)) {
+    if (href.startsWith('#') || href.startsWith('//') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href)) {
       continue;
     }
     const targetPath = href.split('#', 1)[0].split('?', 1)[0];

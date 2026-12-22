@@ -1,5 +1,5 @@
 import unittest
-from process_identity import web_content_pid
+from process_identity import normalize_lstart, web_content_pid
 from diagnostic_summary import leak_summary
 
 class ProcessIdentityTests(unittest.TestCase):
@@ -12,6 +12,13 @@ class ProcessIdentityTests(unittest.TestCase):
             with self.assertRaises(ValueError): web_content_pid(trace)
     def test_repeated_same_identity_is_valid(self):
         self.assertEqual(web_content_pid('PROBE_WEB_CONTENT_PID 34\nPROBE_WEB_CONTENT_PID 34\n'), 34)
+    def test_normalize_lstart_collapses_single_digit_day_padding(self):
+        self.assertEqual(
+            normalize_lstart('Tue Dec  1 10:00:00 2026\n'),
+            normalize_lstart('Tue Dec 1 10:00:00 2026'),
+        )
+        self.assertEqual(normalize_lstart('Tue Dec 22 10:00:00 2026'), 'Tue Dec 22 10:00:00 2026')
+        self.assertNotEqual(normalize_lstart('Tue Dec  1 10:00:00 2026'), normalize_lstart('Tue Dec  1 10:00:01 2026'))
 
 class LeakSummaryTests(unittest.TestCase):
     def test_zero_one_and_multiple_leaks(self):
@@ -19,5 +26,10 @@ class LeakSummaryTests(unittest.TestCase):
             self.assertEqual(leak_summary(f'Process 34: {count} {word} for {count*32} total leaked bytes.'), {'pid':34,'count':count,'bytes':count*32})
     def test_missing_summary_is_not_treated_as_zero(self):
         self.assertIsNone(leak_summary('Permission denied'))
+    def test_rejects_duplicate_and_contradictory_summaries(self):
+        dup = 'Process 34: 0 leaks for 0 total leaked bytes.\nProcess 34: 4 leaks for 128 total leaked bytes.\n'
+        self.assertIsNone(leak_summary(dup))
+        self.assertIsNone(leak_summary('Process 34: 0 leaks for 128 total leaked bytes.'))
+        self.assertIsNone(leak_summary('Process 34: 2 leaks for 0 total leaked bytes.'))
 
 if __name__ == '__main__': unittest.main()

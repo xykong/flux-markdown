@@ -17,6 +17,12 @@ private final class R2AttachmentMockProtocol: URLProtocol {
         lock.unlock()
     }
 
+    static func currentPostCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return postCount
+    }
+
     override class func canInit(with request: URLRequest) -> Bool {
         request.url?.host == "t.xykong.cc"
     }
@@ -169,11 +175,50 @@ final class Round2FeedbackConsentTests: XCTestCase {
         try Data("v2-MUTATED-SECRET".utf8).write(to: img)
 
         controller.perform(NSSelectorFromString("openPage"))
-        try await Task.sleep(nanoseconds: 250_000_000)
+        // Wait deterministically for async re-preparation to complete (never pass on nil/stale state, B7-37).
+        var rebuiltURL: URL?
+        var rebuiltSHA: String?
+        for _ in 0..<200 {
+            if let currentURL = draft.attachmentURL,
+               let currentSHA = draft.attachmentZipSHA256,
+               currentURL != reviewedURL,
+               currentSHA != reviewedSHA {
+                rebuiltURL = currentURL
+                rebuiltSHA = currentSHA
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
 
-        XCTAssertEqual(R2AttachmentMockProtocol.postCount, 0, "Changed resource between review and Continue must NOT POST without renewed confirmation")
-        XCTAssertNotEqual(draft.attachmentURL, reviewedURL, "Each preparation must use a fresh immutable ZIP path")
-        XCTAssertNotEqual(draft.attachmentZipSHA256, reviewedSHA, "Updated reviewed SHA must reflect the new package pending renewed confirmation")
+        XCTAssertEqual(R2AttachmentMockProtocol.currentPostCount(), 0, "Changed resource between review and Continue must NOT POST without renewed confirmation")
+        let finalURL = try XCTUnwrap(rebuiltURL, "Re-preparation must produce a non-nil replacement ZIP URL")
+        let finalSHA = try XCTUnwrap(rebuiltSHA, "Re-preparation must produce a non-nil replacement ZIP SHA-256")
+        XCTAssertNotEqual(finalURL, reviewedURL, "Each preparation must use a fresh immutable ZIP path")
+        XCTAssertNotEqual(finalSHA, reviewedSHA, "Updated reviewed SHA must reflect the new package pending renewed confirmation")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: finalURL.path), "Rebuilt ZIP must exist on disk")
+
+        // Verify the rebuilt ZIP actually contains the updated resource bytes.
+        let zipRead = Process()
+        let outPipe = Pipe()
+        zipRead.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        zipRead.arguments = ["-p", finalURL.path, "shot.png"]
+        zipRead.standardOutput = outPipe
+        try zipRead.run()
+        zipRead.waitUntilExit()
+        XCTAssertEqual(zipRead.terminationStatus, 0)
+        XCTAssertEqual(String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8), "v2-MUTATED-SECRET")
+
+        // Negative control (B7-37): if a referenced resource becomes unreadable/deleted before Continue,
+        // re-preparation fails closed (attachmentURL/SHA cleared, ZERO POSTs).
+        try FileManager.default.removeItem(at: img)
+        controller.perform(NSSelectorFromString("openPage"))
+        for _ in 0..<150 {
+            if draft.attachmentURL == nil && draft.attachmentZipSHA256 == nil { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(R2AttachmentMockProtocol.currentPostCount(), 0, "Deleted/unreadable resource must never POST")
+        XCTAssertNil(draft.attachmentURL, "Deleted/unreadable resource must clear attachmentURL rather than reusing stale ZIP")
+        XCTAssertNil(draft.attachmentZipSHA256, "Deleted/unreadable resource must clear attachmentZipSHA256")
     }
 
     // MARK: - S1-02 / S2-03: Explicit sample selection replaces older full document and refreshes open panel

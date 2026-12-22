@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from diagnostic_summary import leak_summary
+from process_identity import normalize_lstart, process_lstart, process_ppid
 
 here = Path(__file__).resolve().parent
 out = Path(sys.argv[2]).resolve()
@@ -30,13 +31,16 @@ with (out / 'monitor.log').open('w') as log:
             raise TimeoutError('Clear phase not observed')
         time.sleep(10)
         identity = json.loads((out / 'process-identity.json').read_text())
+        if identity.get('identityVerified') is False:
+            raise RuntimeError(f"WebContent identity not verified: {identity.get('identityFailureReason') or 'unknown'}")
         pid = identity['webContentPid']
+        expected_start = normalize_lstart(identity.get('startedAt'))
         results = {}
         for tool, args in [('vmmap', ['-summary']), ('leaks', ['--noContent', '--nostacks'])]:
             if monitor.poll() is not None:
                 raise RuntimeError('Workload ended before diagnostics completed')
-            current_start = subprocess.check_output(['ps', '-p', str(pid), '-o', 'lstart='], text=True).strip()
-            if not identity.get('startedAt') or current_start != identity['startedAt']:
+            current_start = process_lstart(pid)
+            if not expected_start or not current_start or current_start != expected_start:
                 raise RuntimeError('WebContent process identity expired or PID was reused')
             with (out / (tool + '.txt')).open('w') as capture:
                 run = subprocess.run(['/usr/bin/' + tool, *args, str(pid)], stdout=capture, stderr=subprocess.STDOUT, timeout=30)
@@ -81,8 +85,13 @@ with (out / 'monitor.log').open('w') as log:
                     import os
                     import signal
                     try:
-                        os.kill(json.loads(identity_file.read_text())['probePid'], signal.SIGKILL)
-                    except (OSError, KeyError, ValueError):
+                        saved = json.loads(identity_file.read_text())
+                        probe_pid = int(saved['probePid'])
+                        probe_start = normalize_lstart(saved.get('probeStartedAt'))
+                        # Only signal probePid if its lstart and parent PID still match this monitor (B7-26).
+                        if probe_start and process_lstart(probe_pid) == probe_start and process_ppid(probe_pid) == monitor.pid:
+                            os.kill(probe_pid, signal.SIGKILL)
+                    except (OSError, KeyError, TypeError, ValueError):
                         pass
                 monitor.kill()
                 monitor.wait(timeout=5)

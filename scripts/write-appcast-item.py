@@ -62,6 +62,39 @@ def _extract_item_blocks(xml_text: str):
     return skeleton, items
 
 
+def _validate_managed_target_item(raw_item: str, target_version: str) -> None:
+    """Reject duplicate/conflicting managed fields on a target appcast <item> (B7-10)."""
+    node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw_item}</rss>')[0]
+    ns = {'s': SPARKLE}
+    for tag, use_ns in (
+        ('title', False),
+        ('link', False),
+        ('pubDate', False),
+        ('description', False),
+        ('s:version', True),
+        ('s:shortVersionString', True),
+        ('s:minimumSystemVersion', True),
+        ('enclosure', False),
+    ):
+        found = node.findall(tag, namespaces=ns) if use_ns else node.findall(tag)
+        if len(found) > 1:
+            raise ValueError(f'Target appcast item for {target_version} contains duplicate <{tag}> elements ({len(found)})')
+    sv = node.findall('s:shortVersionString', namespaces=ns)
+    if len(sv) != 1 or (sv[0].text or '').strip() != target_version:
+        raise ValueError(f'Target appcast item shortVersionString mismatch for {target_version}')
+    titles = node.findall('title')
+    if titles and (titles[0].text or '').strip() != f'Version {target_version}':
+        raise ValueError(f'Target appcast item title must be "Version {target_version}" (got {(titles[0].text or "")!r})')
+    min_sys = node.findall('s:minimumSystemVersion', namespaces=ns)
+    if min_sys and (min_sys[0].text or '').strip() != '11.0':
+        raise ValueError(f'Target appcast item minimumSystemVersion must be 11.0 (got {(min_sys[0].text or "")!r})')
+    enclosures = node.findall('enclosure')
+    if enclosures:
+        enc_type = enclosures[0].get('type')
+        if enc_type is not None and enc_type != 'application/octet-stream':
+            raise ValueError(f'Target appcast item enclosure MIME type must be application/octet-stream (got {enc_type!r})')
+
+
 def verify_baseline_diff(
     current_path: Path,
     baseline_path: Path,
@@ -77,6 +110,8 @@ def verify_baseline_diff(
     curr_targets = [raw for ver, raw in curr_items if ver == target_version]
     if require_target and len(curr_targets) != 1:
         raise ValueError(f'Expected exactly 1 appcast item for target version {target_version} (found {len(curr_targets)})')
+    if len(curr_targets) == 1:
+        _validate_managed_target_item(curr_targets[0], target_version)
     if base_text == curr_text:
         return
     if base_skel != curr_skel:

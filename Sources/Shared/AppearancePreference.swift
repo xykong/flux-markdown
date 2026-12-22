@@ -55,6 +55,13 @@ public enum DefaultCopyFormat: String, CaseIterable, Identifiable {
 
 public class AppearancePreference: ObservableObject {
     public static let shared = AppearancePreference()
+
+    /// Reads the persisted UI language preference without initializing `shared`, creating
+    /// Application Support directories, or triggering one-time App Group migration (B7-33).
+    public static func readOnlyUILanguage(from fileURL: URL? = nil) -> String {
+        let snapshot = SharedPreferenceStore.readOnlySnapshot(from: fileURL)
+        return validatedUILanguage(snapshot["uiLanguage"] as? String)
+    }
     
     // Key for UserDefaults
     private let key = "preferredAppearanceMode"

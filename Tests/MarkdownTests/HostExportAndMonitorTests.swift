@@ -3,6 +3,19 @@ import WebKit
 import XCTest
 
 final class HostExportAndMonitorTests: XCTestCase {
+    private var isolation: TestEnvironmentIsolationGuard!
+
+    override func setUp() {
+        super.setUp()
+        isolation = TestEnvironmentIsolationGuard(label: "host-export")
+    }
+
+    override func tearDown() {
+        isolation?.tearDown()
+        isolation = nil
+        super.tearDown()
+    }
+
     private func projectRoot() -> URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

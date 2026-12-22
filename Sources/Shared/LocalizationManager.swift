@@ -33,6 +33,19 @@ public enum LocalizationManager {
         SwizzleBundleStorage.activeLanguage
     }
 
+    /// Injectable defaults backing store so tests can verify `bootstrap` / `bootstrapInProcess`
+    /// without mutating `UserDefaults.standard` (B7-35).
+    static var defaultsStore: UserDefaults = .standard
+
+    /// Resets bootstrap state in tests so isolated suites can exercise both `bootstrap` and
+    /// `bootstrapInProcess` deterministically without polluting process state (B7-35).
+    static func resetForTesting(defaults: UserDefaults = .standard) {
+        didBootstrap = false
+        launchPreference = "system"
+        defaultsStore = defaults
+        SwizzleBundleStorage.set(bundle: nil, language: nil)
+    }
+
     /// Install the bundle subclass, persist `AppleLanguages` so AppKit /
     /// SwiftUI / Sparkle pick up the chosen language on this process run, and
     /// apply the initial preference to our own `NSLocalizedString` lookups.
@@ -63,13 +76,13 @@ public enum LocalizationManager {
     /// Pin AppleLanguages for this app's domain so AppKit / SwiftUI / Sparkle
     /// honor the picker on next launch. Pass `"system"` to clear the override
     /// and fall back to the OS-level setting.
-    public static func applyAppleLanguages(for preference: String) {
+    public static func applyAppleLanguages(for preference: String, defaults: UserDefaults? = nil) {
         let key = "AppleLanguages"
-        let defaults = UserDefaults.standard
+        let targetDefaults = defaults ?? defaultsStore
         if let dir = lprojName(for: preference) {
-            defaults.set([dir], forKey: key)
+            targetDefaults.set([dir], forKey: key)
         } else {
-            defaults.removeObject(forKey: key)
+            targetDefaults.removeObject(forKey: key)
         }
     }
 

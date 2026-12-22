@@ -255,16 +255,32 @@ try:
     os.replace(stage_priv, priv_target)
     if deferred_sig:
         sys.stderr.write("⚠️  Interrupted between private and public key activation; rolling back both keys...\n")
-        restore_both()
+        if not restore_both():
+            sys.stderr.write(
+                f"❌ Key pair rollback incomplete after signal {deferred_sig[0]}; "
+                f"recover consistent keys from backup: {backup_dir or '<no backup>'}\n"
+            )
+            raise SystemExit(1)
         raise SystemExit(128 + deferred_sig[0])
 
     os.replace(stage_pub, pub_target)
     os.chmod(priv_target, 0o600)
     os.chmod(pub_target, 0o644)
 
-    # Confirm actual disk bytes of BOTH active files belong to the exact new generation.
+    # Record immutable generation metadata atomically after both keys verify identical on disk (B7-12).
     if priv_target.read_bytes() != new_priv_bytes or pub_target.read_bytes() != new_pub_bytes:
         raise RuntimeError("Post-activation disk verification failed for candidate key pair")
+    gen_dir = priv_target.parent / "generations"
+    gen_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    import hashlib, json, time
+    gen_id = f"{int(time.time())}-{hashlib.sha256(new_pub_bytes).hexdigest()[:12]}"
+    gen_meta = json.dumps({
+        "generation": gen_id,
+        "private_sha256": hashlib.sha256(new_priv_bytes).hexdigest(),
+        "public_sha256": hashlib.sha256(new_pub_bytes).hexdigest(),
+        "backup_dir": str(backup_dir) if backup_dir else None,
+    }, indent=2, sort_keys=True) + "\n"
+    atomic_write(priv_target.parent / "active-generation.json", gen_meta.encode("utf-8"), 0o600)
 except SystemExit:
     raise
 except BaseException as exc:

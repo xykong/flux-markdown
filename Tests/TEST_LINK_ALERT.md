@@ -43,7 +43,8 @@
    ```
    分别点击以下链接：
    - 子目录阅读流链接：[linked.md](fixtures/reading-workflow/linked.md) — 应在主应用中直接打开并支持应用内返回/前进历史
-   - 宽表格文档链接：[wide.md](fixtures/reading-workflow/wide.md) — 应在主应用中直接打开并验证水平滚动/宽表排版，同时支持返回/前进历史
+   - Mermaid 大图专注查看文档：[wide.md](fixtures/reading-workflow/wide.md) — 应在主应用中直接打开，进入专注查看后验收适应窗口、100% 横向平移与关闭返回，并支持应用内返回/前进历史
+   - 真实宽表格文档链接：[wide-table.md](fixtures/reading-workflow/wide-table.md) — 应在主应用中直接打开，验收窄窗口与正常窗口下 14 列 Markdown 表格（含表头与表体）的独立横向滚动与不溢出排版，同时支持返回/前进历史
    - 本地图片测试文档：[images-test.md](fixtures/images-test.md) — 应在主应用中直接打开并支持返回/前进历史
    - 外部链接：[FluxMarkdown 仓库](https://github.com/xykong/flux-markdown) — 应在系统默认浏览器中打开（不进入应用内文档返回/前进历史）
 

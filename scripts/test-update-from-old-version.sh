@@ -162,5 +162,8 @@ rmdir "$MOUNT_DIR"
 SUCCESS=1
 echo ""
 echo "✅ Verified isolated old version ready at: $ISOLATED_APP"
+echo "⚠️  ACCOUNT ISOLATION WARNING (B7-36): Launching this copy keeps CFBundleIdentifier=com.xykong.Markdown"
+echo "   and shares user defaults, Sparkle caches, and launchd job labels with the installed app."
+echo "   Only launch inside a dedicated test macOS user account or snapshot VM."
 echo "   Launch with: open '$ISOLATED_APP'"
 echo "   Cleanup:     rm -rf '$WORK_DIR'"

@@ -109,26 +109,63 @@ extension FeedbackFollowUpTests {
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         XCTAssertGreaterThan(window.contentView!.fittingSize.width, 0)
         XCTAssertFalse(window.contentView!.hasAmbiguousLayout)
-        let output = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("build/issue-feedback/evidence").path
+        let runID = UUID().uuidString
+        let evidenceRoot: URL
+        let keepEvidence: Bool
+        if let configured = ProcessInfo.processInfo.environment["FLUX_TEST_EVIDENCE_DIR"], !configured.isEmpty {
+            evidenceRoot = URL(fileURLWithPath: configured, isDirectory: true).appendingPathComponent("run-\(runID)", isDirectory: true)
+            keepEvidence = true
+        } else {
+            evidenceRoot = FileManager.default.temporaryDirectory.appendingPathComponent("flux-feedback-evidence-\(runID)", isDirectory: true)
+            keepEvidence = false
+        }
+        defer {
+            if !keepEvidence { try? FileManager.default.removeItem(at: evidenceRoot) }
+        }
         do {
-            try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: evidenceRoot, withIntermediateDirectories: true)
             let view = window.contentView!
             let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
             view.cacheDisplay(in: view.bounds, to: bitmap)
-            try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: output).appendingPathComponent("materials-view-cache.png"))
+            let viewCachePNG = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            let viewCacheURL = evidenceRoot.appendingPathComponent("materials-view-cache.png")
+            try viewCachePNG.write(to: viewCacheURL)
+            let cacheAttachment = XCTAttachment(data: viewCachePNG, uniformTypeIdentifier: "public.png")
+            cacheAttachment.name = "materials-view-cache-\(runID).png"
+            cacheAttachment.lifetime = .keepAlways
+            add(cacheAttachment)
+
+            var nativeStatus = "not-captured-single-screen"
             if NSScreen.screens.count > 1 {
+                let nativeURL = evidenceRoot.appendingPathComponent("materials.png")
                 let capture = Process(); capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-                capture.arguments = ["-x", "-o", "-l", String(window.windowNumber), URL(fileURLWithPath: output).appendingPathComponent("materials.png").path]
+                capture.arguments = ["-x", "-o", "-l", String(window.windowNumber), nativeURL.path]
                 try capture.run(); capture.waitUntilExit()
-                if capture.terminationStatus != 0 { print("NOTE native pixel capture unavailable; layout assertions remain verified") }
+                if capture.terminationStatus == 0, let nativeData = try? Data(contentsOf: nativeURL) {
+                    nativeStatus = "captured"
+                    let nativeAttachment = XCTAttachment(data: nativeData, uniformTypeIdentifier: "public.png")
+                    nativeAttachment.name = "materials-native-\(runID).png"
+                    nativeAttachment.lifetime = .keepAlways
+                    add(nativeAttachment)
+                } else {
+                    nativeStatus = "capture-failed-\(capture.terminationStatus)"
+                }
             }
+            let manifest: [String: Any] = [
+                "runId": runID,
+                "viewCacheStatus": "captured",
+                "nativePixelCaptureStatus": nativeStatus,
+                "layoutVerified": true,
+            ]
+            let manifestData = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
+            try manifestData.write(to: evidenceRoot.appendingPathComponent("capture-status.json"))
         }
         window.close()
         _ = registry.beginDocument()
         XCTAssertNil(registry.sourceContext)
         XCTAssertNil(registry.receive(action))
     }
-    @MainActor func testControllerClickAcknowledgesOnlyThatCommentAndFailedOpenPreservesBadge() throws {
+    @MainActor func testControllerClickAcknowledgesOnlyThatCommentAndFailedOpenPreservesBadge() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("state.json"), id = UUID(), date = Date()
@@ -149,6 +186,7 @@ extension FeedbackFollowUpTests {
         let clicked = try XCTUnwrap(controller.state.unread.first)
         controller.open(clicked); XCTAssertEqual(controller.unreadCount, 2)
         accepted = true; controller.open(clicked)
+        await controller.waitForPersistenceForTesting()
         XCTAssertEqual(opened?.fragment, "issuecomment-1")
         XCTAssertEqual(controller.state.unread.map(\.reply.id), [2])
         XCTAssertEqual(try FeedbackFollowUpState.load(from: file).unread.map(\.reply.id), [2])

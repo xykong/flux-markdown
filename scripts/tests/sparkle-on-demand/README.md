@@ -7,11 +7,13 @@ and relaunches it. The real EdDSA and application signature checks remain enable
 service. This models a registered agent that needs an explicit demand to launch;
 it does not emulate all macOS 26 launchd policies.
 
-Run only in a developer login session with no other FluxMarkdown update underway.
-The disposable bundles use the real bundle ID to validate a real published target;
-user defaults, Sparkle caches and job labels are therefore shared. Do not run two
-controls concurrently or change the installed application. The test host is
-intentionally re-signed and is not an unmodified release reproduction.
+Run ONLY in a dedicated isolated test macOS user account or snapshot VM with no
+other FluxMarkdown installation or update underway (never in a primary daily-driver
+login session). The disposable bundles use the real bundle ID to validate a real
+published target; user defaults, Sparkle caches and launchd job labels are therefore
+shared across the account. Do not run two controls concurrently or change the
+installed application. The test host is intentionally re-signed and is not an
+unmodified release reproduction.
 
 Prepare separate output directories using an old official application (with its
 original feed/public key), SDK framework with Headers, and selected runtime:

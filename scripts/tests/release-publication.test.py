@@ -12,8 +12,24 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def clean_git_env(base=None, **overrides):
+    """Strip ALL GIT_* override vars (GIT_DIR, GIT_INDEX_FILE, GIT_WORK_TREE, etc.)
+    so isolated temp-repo tests never leak into or mutate an outer git repo (B7-34)."""
+    src = os.environ if base is None else base
+    env = {k: v for k, v in src.items() if not k.startswith('GIT_')}
+    env['GIT_CONFIG_NOSYSTEM'] = '1'
+    env['GIT_CONFIG_GLOBAL'] = '/dev/null'
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    env.update(overrides)
+    return env
+
+
 def git(cwd, *args):
-    return subprocess.check_output(['git', *args], cwd=cwd, text=True).strip()
+    return subprocess.check_output(['git', *args], cwd=cwd, env=clean_git_env(), text=True).strip()
+
+
+def git_run(cwd, *args, check=True, capture_output=True):
+    return subprocess.run(['git', *args], cwd=cwd, env=clean_git_env(), check=check, capture_output=capture_output, text=True)
 
 
 class PublicationTests(unittest.TestCase):
@@ -36,10 +52,15 @@ class PublicationTests(unittest.TestCase):
             (self.root / 'scripts' / name).chmod(0o755)
 
         # Create a real local git repository on master with exact tag v1.0.1 and real release-manifest.py!
-        subprocess.run(['git', 'init', '-b', 'master'], cwd=self.root, check=True, capture_output=True)
-        subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=self.root, check=True)
-        subprocess.run(['git', 'config', 'user.name', 'Test Maintainer'], cwd=self.root, check=True)
-        subprocess.run(['git', 'remote', 'add', 'origin', 'https://github.com/xykong/flux-markdown.git'], cwd=self.root, check=True)
+        git_run(self.root, 'init', '-b', 'master')
+        resolved_git_dir = Path(git(self.root, 'rev-parse', '--absolute-git-dir')).resolve()
+        self.assertTrue(
+            str(resolved_git_dir).startswith(str(self.root.resolve())),
+            f'Temp repo git-dir escaped temp root: {resolved_git_dir}',
+        )
+        git_run(self.root, 'config', 'user.email', 'test@example.com')
+        git_run(self.root, 'config', 'user.name', 'Test Maintainer')
+        git_run(self.root, 'remote', 'add', 'origin', 'https://github.com/xykong/flux-markdown.git')
 
         (self.root / '.version').write_text('1.0.1\n')
         (self.root / 'CHANGELOG.md').write_text('## [Unreleased]\n_无待发布的变更_\n\n## [1.0.1] - 2026-11-08\n- Fix\n')
@@ -50,12 +71,23 @@ class PublicationTests(unittest.TestCase):
             '<sparkle:shortVersionString>1.0.0</sparkle:shortVersionString></item>\n'
             '</channel></rss>\n'
         )
-        subprocess.run(['git', 'add', '.version', 'CHANGELOG.md', 'appcast.xml'], cwd=self.root, check=True)
-        subprocess.run(['git', 'commit', '-m', 'chore(release): bump version to 1.0.1'], cwd=self.root, check=True, capture_output=True)
-        subprocess.run(['git', 'tag', 'v1.0.1'], cwd=self.root, check=True)
+        git_run(self.root, 'add', '.version', 'CHANGELOG.md', 'appcast.xml')
+        git_run(self.root, 'commit', '-m', 'chore(release): bump version to 1.0.1')
+        git_run(self.root, 'tag', 'v1.0.1')
         self.tag_commit = git(self.root, 'rev-parse', 'refs/tags/v1.0.1^{commit}')
 
-        (self.root / 'release_notes_tmp.md').write_text('notes\n')
+        notes_text = 'notes\n'
+        (self.root / 'release_notes_tmp.md').write_text(notes_text)
+        (self.root / 'build/artifacts/release-notes-v1.0.1.md').write_text(notes_text)
+        changelog_bytes = (self.root / 'CHANGELOG.md').read_bytes()
+        (self.root / 'build/artifacts/prep-v1.0.1.json').write_text(json.dumps({
+            'version': '1.0.1',
+            'tag': 'v1.0.1',
+            'commit': self.tag_commit,
+            'notes_path': 'build/artifacts/release-notes-v1.0.1.md',
+            'notes_sha256': hashlib.sha256(notes_text.encode('utf-8')).hexdigest(),
+            'changelog_sha256': hashlib.sha256(changelog_bytes).hexdigest(),
+        }, indent=2) + '\n', encoding='utf-8')
         (self.root / 'build/artifacts/FluxMarkdown.dmg').write_bytes(b'dmg-bytes')
         tar_bytes = b'tar-bytes'
         (self.root / 'build/artifacts/FluxMarkdown-1.0.1-macports-source.tar.gz').write_bytes(tar_bytes)
@@ -70,14 +102,14 @@ class PublicationTests(unittest.TestCase):
             encoding='utf-8',
         )
         # Generate real versioned & shared release manifests with REAL release-manifest.py!
-        subprocess.run([sys.executable, 'scripts/release-manifest.py', 'write'], cwd=self.root, check=True)
+        subprocess.run([sys.executable, 'scripts/release-manifest.py', 'write'], cwd=self.root, env=clean_git_env(), check=True)
 
         for script in ['verify-release-entitlements.sh', 'update-homebrew-cask.sh']:
             self.write_script('scripts/' + script, 'exit 0')
-        # Use REAL write-appcast-item.py in the generate-appcast mock so commits, retry dedup & baseline checks run for real (P3-14).
+        # Use REAL write-appcast-item.py in the generate-appcast mock so commits, retry dedup & baseline checks run for real (P3-14, B7-10).
         self.write_script('scripts/generate-appcast.sh', f'''
 VER=$(tr -d '[:space:]' < .version)
-ITEM="<item><title>Version $VER</title><sparkle:version>1</sparkle:version><sparkle:shortVersionString>$VER</sparkle:shortVersionString></item>"
+ITEM="<item><title>Version $VER</title><link>https://github.com/xykong/flux-markdown/releases/tag/v$VER</link><pubDate>Mon, 08 Nov 2026 00:00:00 +0000</pubDate><description><![CDATA[<p>notes</p>]]></description><sparkle:version>1</sparkle:version><sparkle:shortVersionString>$VER</sparkle:shortVersionString><sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion><enclosure url=\\"https://github.com/xykong/flux-markdown/releases/download/v$VER/FluxMarkdown.dmg\\" length=\\"9\\" type=\\"application/octet-stream\\" sparkle:edSignature=\\"sig\\"/></item>"
 printf '%s' "$ITEM" | "{sys.executable}" scripts/write-appcast-item.py appcast.xml "$VER"
 ''')
 
@@ -133,6 +165,19 @@ def load_state():
 def save_state(state):
     state_file.write_text(json.dumps(state), encoding='utf-8')
 
+def _asset_entry(state, name, idx):
+    meta = state.get('asset_meta', {}).get(name, {})
+    p = assets_dir / name
+    size = meta.get('size', p.stat().st_size if p.is_file() else 0)
+    asset_id = meta.get('id', 100 + idx)
+    return {
+        'id': asset_id,
+        'name': name,
+        'state': meta.get('state', 'uploaded'),
+        'size': size,
+        'updated_at': meta.get('updated_at', '2026-11-08T00:00:00Z'),
+    }
+
 def to_view_json(state):
     return {
         'databaseId': state['id'],
@@ -141,7 +186,7 @@ def to_view_json(state):
         'isPrerelease': state['prerelease'],
         'targetCommitish': state.get('target_commitish', 'master'),
         'body': state['body'],
-        'assets': [{'name': name} for name in sorted(state['assets'])],
+        'assets': [_asset_entry(state, name, i) for i, name in enumerate(sorted(state['assets']))],
     }
 
 def to_api_json(state):
@@ -152,7 +197,7 @@ def to_api_json(state):
         'prerelease': state['prerelease'],
         'target_commitish': state.get('target_commitish', 'master'),
         'body': state['body'],
-        'assets': [{'name': name} for name in sorted(state['assets'])],
+        'assets': [_asset_entry(state, name, i) for i, name in enumerate(sorted(state['assets']))],
     }
 
 def collect_positional_files(argv, skip_opts_with_value):
@@ -199,6 +244,27 @@ if args[:2] == ['api', '-X'] and len(args) >= 4 and args[2] == 'DELETE' and args
         state_file.unlink()
     if assets_dir.exists():
         shutil.rmtree(assets_dir)
+    raise SystemExit(0)
+
+if args and args[0] == 'api' and any(tok.startswith('repos/xykong/flux-markdown/releases/assets/') for tok in args):
+    st = load_state()
+    if st is None:
+        sys.stderr.write('gh: Not Found (HTTP 404)\\n')
+        raise SystemExit(1)
+    endpoint = next(tok for tok in args if tok.startswith('repos/xykong/flux-markdown/releases/assets/'))
+    req_id = int(endpoint.rsplit('/', 1)[-1])
+    matched_name = None
+    for idx, name in enumerate(sorted(st['assets'])):
+        if _asset_entry(st, name, idx)['id'] == req_id:
+            matched_name = name
+            break
+    if not matched_name or not (assets_dir / matched_name).is_file():
+        sys.stderr.write(f'gh: Not Found asset {req_id}\\n')
+        raise SystemExit(1)
+    if os.environ.get('CORRUPT_REMOTE_ASSET') == '1' and matched_name == 'FluxMarkdown.dmg':
+        sys.stdout.buffer.write(b'corrupted')
+    else:
+        sys.stdout.buffer.write((assets_dir / matched_name).read_bytes())
     raise SystemExit(0)
 
 if len(args) >= 2 and args[0] == 'api' and args[1].startswith('repos/xykong/flux-markdown/releases/'):
@@ -301,7 +367,7 @@ raise SystemExit(99)
 ''', encoding='utf-8')
         mock_gh_py.chmod(0o755)
         self.write_script('bin/gh', f'exec "{sys.executable}" "{mock_gh_py}" "$@"')
-        self.env = dict(os.environ, PATH=str(self.root / 'bin') + ':' + os.environ['PATH'])
+        self.env = clean_git_env(PATH=str(self.root / 'bin') + ':' + os.environ['PATH'])
 
     def seed_mock_release(self, *, release_id=777, draft=True, assets=None):
         assets = list(assets or [])
@@ -337,9 +403,12 @@ raise SystemExit(99)
         gh_log = (self.root / 'gh.log').read_text()
         self.assertIn('--repo xykong/flux-markdown', gh_log)
         self.assertNotIn('attacker/other-fork', gh_log)
-        self.assertIn('release download v1.0.1', gh_log)
+        self.assertTrue(
+            ('release download v1.0.1' in gh_log) or ('releases/assets/' in gh_log),
+            f'Expected asset download call in gh.log: {gh_log}',
+        )
         self.assertIn('api -X PATCH repos/xykong/flux-markdown/releases/777 -F draft=false', gh_log)
-        self.assertIn('homebrew updater completed', (self.root / 'build/artifacts/publication-status-v1.0.1.txt').read_text())
+        self.assertIn('github=complete sparkle=complete homebrew=complete', (self.root / 'build/artifacts/publication-status-v1.0.1.txt').read_text())
 
     def test_fresh_release_rejects_corrupted_remote_asset_before_promotion(self):
         result = self.run_publish({'CORRUPT_REMOTE_ASSET': '1'})
@@ -384,7 +453,7 @@ raise SystemExit(99)
         # Retry with FAIL_PUSH=0 sees consistent published release, deduplicates appcast.xml, and finishes cleanly!
         retried = self.run_publish({'FAIL_PUSH': '0'})
         self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
-        self.assertIn('homebrew updater completed', (self.root / 'build/artifacts/publication-status-v1.0.1.txt').read_text())
+        self.assertIn('github=complete sparkle=complete homebrew=complete', (self.root / 'build/artifacts/publication-status-v1.0.1.txt').read_text())
         self.assertEqual(git(self.root, 'rev-list', '--count', f'{self.tag_commit}..HEAD'), '1')
         appcast_text = (self.root / 'appcast.xml').read_text()
         self.assertEqual(appcast_text.count('<sparkle:shortVersionString>1.0.1</sparkle:shortVersionString>'), 1)
@@ -396,7 +465,7 @@ raise SystemExit(99)
     def test_preflight_refusal_overwrites_stale_prior_success_status(self):
         status_file = self.root / 'build/artifacts/publication-status.txt'
         status_file.write_text('github and sparkle complete; homebrew updater completed\n')
-        subprocess.run(['git', 'checkout', '-b', 'feature/not-master'], cwd=self.root, check=True, capture_output=True)
+        git_run(self.root, 'checkout', '-b', 'feature/not-master')
         result = self.run_publish()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('incomplete: preflight', status_file.read_text())
@@ -415,7 +484,7 @@ raise SystemExit(99)
         self.assertFalse((self.root / 'mock_release_state.json').exists())
 
     def test_mismatched_origin_remote_is_rejected(self):
-        subprocess.run(['git', 'remote', 'set-url', 'origin', 'https://github.com/other/fork.git'], cwd=self.root, check=True)
+        git_run(self.root, 'remote', 'set-url', 'origin', 'https://github.com/other/fork.git')
         result = self.run_publish()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('does not match target repository', result.stderr)
@@ -423,32 +492,32 @@ raise SystemExit(99)
     def test_release_manifest_catches_change_plus_revert_whitespace_path_and_unauthorized_merge(self):
         # 1. Change + revert pair after tag disappears from net diff, must STILL be caught per commit!
         (self.root / 'README.md').write_text('sneaky\n')
-        subprocess.run(['git', 'add', 'README.md'], cwd=self.root, check=True)
-        subprocess.run(['git', 'commit', '-m', 'add readme'], cwd=self.root, check=True, capture_output=True)
-        subprocess.run(['git', 'rm', 'README.md'], cwd=self.root, check=True, capture_output=True)
-        subprocess.run(['git', 'commit', '-m', 'revert readme'], cwd=self.root, check=True, capture_output=True)
-        res = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, capture_output=True, text=True)
+        git_run(self.root, 'add', 'README.md')
+        git_run(self.root, 'commit', '-m', 'add readme')
+        git_run(self.root, 'rm', 'README.md')
+        git_run(self.root, 'commit', '-m', 'revert readme')
+        res = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, env=clean_git_env(), capture_output=True, text=True)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('README.md', res.stderr)
 
         # Reset back to tag, then test leading-space filename ' appcast.xml'
-        subprocess.run(['git', 'reset', '--hard', self.tag_commit], cwd=self.root, check=True, capture_output=True)
+        git_run(self.root, 'reset', '--hard', self.tag_commit)
         (self.root / ' appcast.xml').write_text('not real appcast\n')
-        subprocess.run(['git', 'add', ' appcast.xml'], cwd=self.root, check=True)
-        subprocess.run(['git', 'commit', '-m', 'space filename'], cwd=self.root, check=True, capture_output=True)
-        res2 = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, capture_output=True, text=True)
+        git_run(self.root, 'add', ' appcast.xml')
+        git_run(self.root, 'commit', '-m', 'space filename')
+        res2 = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, env=clean_git_env(), capture_output=True, text=True)
         self.assertNotEqual(res2.returncode, 0)
         self.assertIn(' appcast.xml', res2.stderr)
 
         # Reset back to tag, then test a TRUE 2-parent merge commit touching ONLY allowed appcast.xml (P3-14).
-        subprocess.run(['git', 'reset', '--hard', self.tag_commit], cwd=self.root, check=True, capture_output=True)
-        subprocess.run(['git', 'checkout', '-b', 'side-merge'], cwd=self.root, check=True, capture_output=True)
+        git_run(self.root, 'reset', '--hard', self.tag_commit)
+        git_run(self.root, 'checkout', '-b', 'side-merge')
         (self.root / 'appcast.xml').write_text((self.root / 'appcast.xml').read_text() + '\n')
-        subprocess.run(['git', 'add', 'appcast.xml'], cwd=self.root, check=True)
-        subprocess.run(['git', 'commit', '-m', 'side appcast touch'], cwd=self.root, check=True, capture_output=True)
-        subprocess.run(['git', 'checkout', 'master'], cwd=self.root, check=True, capture_output=True)
-        subprocess.run(['git', 'merge', '--no-ff', 'side-merge', '-m', 'merge side'], cwd=self.root, check=True, capture_output=True)
-        res3 = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, capture_output=True, text=True)
+        git_run(self.root, 'add', 'appcast.xml')
+        git_run(self.root, 'commit', '-m', 'side appcast touch')
+        git_run(self.root, 'checkout', 'master')
+        git_run(self.root, 'merge', '--no-ff', 'side-merge', '-m', 'merge side')
+        res3 = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, env=clean_git_env(), capture_output=True, text=True)
         self.assertNotEqual(res3.returncode, 0)
         self.assertIn('merge commit', res3.stderr)
 
@@ -456,16 +525,16 @@ raise SystemExit(99)
         # P2-06: Commit an unrelated historical item edit to appcast.xml AFTER tag v1.0.1 -> must be rejected against tag baseline!
         appcast = self.root / 'appcast.xml'
         appcast.write_text(appcast.read_text().replace('<title>v1.0.0</title>', '<title>TAMPERED</title>'))
-        subprocess.run(['git', 'add', 'appcast.xml'], cwd=self.root, check=True)
-        subprocess.run(['git', 'commit', '-m', 'tamper historical appcast item'], cwd=self.root, check=True, capture_output=True)
+        git_run(self.root, 'add', 'appcast.xml')
+        git_run(self.root, 'commit', '-m', 'tamper historical appcast item')
         result = self.run_publish()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Unexpected edits to unrelated historical items', result.stderr)
 
     def test_multiple_origin_push_urls_are_rejected(self):
         # P2-05: Second remote.origin.pushurl must be rejected even when first matches target repo.
-        subprocess.run(['git', 'config', '--add', 'remote.origin.pushurl', 'https://github.com/xykong/flux-markdown.git'], cwd=self.root, check=True)
-        subprocess.run(['git', 'config', '--add', 'remote.origin.pushurl', 'https://github.com/other/mirror.git'], cwd=self.root, check=True)
+        git_run(self.root, 'config', '--add', 'remote.origin.pushurl', 'https://github.com/xykong/flux-markdown.git')
+        git_run(self.root, 'config', '--add', 'remote.origin.pushurl', 'https://github.com/other/mirror.git')
         result = self.run_publish()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('origin push URL', result.stderr)
@@ -540,7 +609,7 @@ raise SystemExit(99)
         push_log = (self.root / 'git-push.log').read_text()
         self.assertIn(f'--force-with-lease=refs/tags/v1.0.1:{self.tag_commit}', push_log)
         # Local tag should be gone
-        check = subprocess.run(['git', 'rev-parse', '--verify', 'refs/tags/v1.0.1'], cwd=self.root, capture_output=True)
+        check = git_run(self.root, 'rev-parse', '--verify', 'refs/tags/v1.0.1', check=False)
         self.assertNotEqual(check.returncode, 0)
 
     def test_release_manifest_verifies_macports_portfile_version_rmd160_size_and_sha256(self):
@@ -551,24 +620,24 @@ raise SystemExit(99)
         tar_rmd = subprocess.check_output(['/usr/bin/openssl', 'dgst', '-rmd160'], input=tar_bytes).decode('utf-8').strip().split()[-1]
         pf = self.root / 'macports/Portfile'
         orig_pf = pf.read_text(encoding='utf-8')
-        ok = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, capture_output=True, text=True)
+        ok = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, env=clean_git_env(), capture_output=True, text=True)
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
 
         # Mismatched rmd160 MUST be rejected (B5-16)!
         pf.write_text(orig_pf.replace(tar_rmd, 'a' * 40), encoding='utf-8')
-        bad_rmd = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, capture_output=True, text=True)
+        bad_rmd = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, env=clean_git_env(), capture_output=True, text=True)
         self.assertNotEqual(bad_rmd.returncode, 0)
         self.assertIn('rmd160 mismatch', bad_rmd.stderr)
 
         # Mismatched sha256 MUST be rejected!
         pf.write_text(orig_pf.replace(tar_sha, 'f' * 64), encoding='utf-8')
-        bad = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, capture_output=True, text=True)
+        bad = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, env=clean_git_env(), capture_output=True, text=True)
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn('sha256 mismatch', bad.stderr)
 
         # Missing macports/Portfile MUST be rejected (B5-16)!
         pf.unlink()
-        missing = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, capture_output=True, text=True)
+        missing = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, env=clean_git_env(), capture_output=True, text=True)
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn('Missing required macports/Portfile', missing.stderr)
 
@@ -728,7 +797,7 @@ raise SystemExit(99)
         orig_gh = self.root / 'bin/gh'
         (p204_bin / 'gh').write_text(
             f'#!/bin/bash\n'
-            f'if [ "$1" = "release" ] && [ "$2" = "download" ]; then\n'
+            f'if ( [ "$1" = "release" ] && [ "$2" = "download" ] ) || ( [ "$1" = "api" ] && [[ "$*" == *"releases/assets/"* ]] ); then\n'
             f'  python3 -c "import pathlib; p=pathlib.Path({str(self.root / "appcast.xml")!r}); p.write_text(p.read_text().replace(\'<sparkle:version>1</sparkle:version>\', \'<sparkle:version>0</sparkle:version>\', 1))"\n'
             f'fi\n'
             f'exec "{orig_gh}" "$@"\n',

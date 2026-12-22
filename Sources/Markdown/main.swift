@@ -40,7 +40,7 @@ case .quickLookDiagnostics:
     exit(0)
 
 case .quickLookSelfTest(let probeToken):
-    LocalizationManager.bootstrapInProcess(initialPreference: AppearancePreference.shared.uiLanguage)
+    LocalizationManager.bootstrapInProcess(initialPreference: AppearancePreference.readOnlyUILanguage())
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
     DispatchQueue.main.async {
@@ -55,7 +55,7 @@ case .quickLookSelfTest(let probeToken):
     app.run()
 
 case .exportPDF(let inputPath, let outputPath):
-    LocalizationManager.bootstrapInProcess(initialPreference: AppearancePreference.shared.uiLanguage)
+    LocalizationManager.bootstrapInProcess(initialPreference: AppearancePreference.readOnlyUILanguage())
     // Preserve raw CLI path strings without Foundation's lexical `symlink/..` collapse (H6-01),
     // and arm the wall-clock deadline before AppKit startup and async POSIX path resolution.
     let exporter = CLIExporter(
@@ -75,7 +75,7 @@ case .exportPDF(let inputPath, let outputPath):
 
 case .registerOnly:
     AppDelegate.isRegisterOnlyLaunch = true
-    LocalizationManager.bootstrapInProcess(initialPreference: AppearancePreference.shared.uiLanguage)
+    LocalizationManager.bootstrapInProcess(initialPreference: AppearancePreference.readOnlyUILanguage())
     _ = LaunchRestorationApplication.shared
     MarkdownApp.main()
 

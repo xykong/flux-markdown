@@ -43,7 +43,10 @@ def main():
         '-framework', 'ServiceManagement', source / 'OnDemand.m',
         '-o', output / 'OnDemand.dylib')
     run('codesign', '--force', '--deep', '--sign', '-', app)
-    print('Prepared only. See README.md before launching:', app)
+    print('Prepared only (NOT launched). Account isolation warning (B7-36):')
+    print('  This bundle keeps CFBundleIdentifier=com.xykong.Markdown and auto-accepts updates;')
+    print('  launching it shares defaults, Sparkle caches, and launchd jobs with the installed app.')
+    print('  Run ONLY in an isolated test macOS user account or snapshot VM. See README.md:', app)
 
 
 if __name__ == '__main__':

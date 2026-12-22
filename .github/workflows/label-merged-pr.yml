@@ -32,22 +32,311 @@ jobs:
             const prBody = (pr.body || '').replace(/\r\n?/g, '\n');
             const prNumber = pr.number;
 
-            // Strip Markdown non-prose (fenced code blocks including those nested in list items,
-            // 4-space/tab indented code blocks, blockquotes, HTML comments, and single-/multi-line
-            // balanced inline code spans) in CommonMark left-to-right lexical order so examples inside
-            // list fences, multiline backticks, or inline code containing `<!--` never mislabel issues (P2-10).
-            const stripInlineProseInParagraph = (paragraph) => {
+            // Extract visible Markdown prose paragraphs following CommonMark block & inline rules
+            // without checking out PR code or running shell commands:
+            // - Blockquotes (including lazy continuation lines per CommonMark §5.1)
+            // - Indented code blocks (4+ spaces / tab) & list marker >=5-space code blocks (§5.2)
+            // - Fenced code blocks (top-level & nested inside lists, §4.5)
+            // - All 7 CommonMark HTML block types (<pre>, <script>, <style>, <textarea>, comments,
+            //   PIs, declarations, CDATA, block tags, standalone open/close tags, §4.6)
+            // - Link reference definitions ([ref]: url "title", §4.7)
+            // - Inline code spans (§6.1), images (excluded), links (label text only, never dest/title),
+            //   autolinks (visible URI), and raw inline HTML tags (excluding attributes, §6.6)
+            // - Strict per-paragraph matching so keywords never bridge across separate paragraphs (B7-22).
+            const BLOCK_HTML_TAGS = new Set([
+              'address','article','aside','base','basefont','blockquote','body','caption','center',
+              'col','colgroup','dd','details','dialog','dir','div','dl','dt','fieldset','figcaption',
+              'figure','footer','form','frame','frameset','h1','h2','h3','h4','h5','h6','head',
+              'header','hr','html','iframe','legend','li','link','main','menu','menuitem','nav',
+              'noframes','ol','optgroup','option','p','param','search','section','summary','table',
+              'tbody','td','tfoot','th','thead','title','tr','track','ul'
+            ]);
+
+            const expandLeadingColumns = (line) => {
+              let col = 0;
+              let idx = 0;
+              while (idx < line.length) {
+                if (line[idx] === ' ') { col += 1; idx += 1; }
+                else if (line[idx] === '\t') { col += 4 - (col % 4); idx += 1; }
+                else break;
+              }
+              return { col, idx };
+            };
+
+            const stripColumns = (line, cols) => {
+              let col = 0;
+              let idx = 0;
+              while (idx < line.length && col < cols) {
+                if (line[idx] === ' ') {
+                  col += 1;
+                  idx += 1;
+                } else if (line[idx] === '\t') {
+                  const nextCol = col + (4 - (col % 4));
+                  if (nextCol > cols) {
+                    return ' '.repeat(nextCol - cols) + line.slice(idx + 1);
+                  }
+                  col = nextCol;
+                  idx += 1;
+                } else {
+                  break;
+                }
+              }
+              return line.slice(idx);
+            };
+
+            const isThematicBreak = (line) => {
+              const { col, idx } = expandLeadingColumns(line);
+              if (col > 3) return false;
+              const rest = line.slice(idx);
+              return /^(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(rest);
+            };
+
+            const isSetextUnderline = (line) => {
+              const { col, idx } = expandLeadingColumns(line);
+              if (col > 3) return false;
+              return /^(?:=+|-+)[ \t]*$/.test(line.slice(idx));
+            };
+
+            const matchOpenFence = (line) => {
+              const { col, idx } = expandLeadingColumns(line);
+              if (col > 3) return null;
+              const m = line.slice(idx).match(/^(`{3,}|~{3,})(.*)$/);
+              if (!m) return null;
+              if (m[1][0] === '`' && m[2].includes('`')) return null;
+              return { ch: m[1][0], len: m[1].length };
+            };
+
+            const matchListItem = (line) => {
+              const { col, idx } = expandLeadingColumns(line);
+              if (col > 3) return null;
+              const rest = line.slice(idx);
+              const m = rest.match(/^([-+*]|\d{1,9}[.)])(?:([ \t]+)(.*))?$/);
+              if (!m) return null;
+              const marker = m[1];
+              const ws = m[2] || '';
+              const after = m[3] || '';
+              if (ws === '' && after !== '') return null;
+              const markerEndCol = col + marker.length;
+              let wsEndCol = markerEndCol;
+              for (let k = 0; k < ws.length; k++) {
+                wsEndCol += ws[k] === '\t' ? (4 - (wsEndCol % 4)) : 1;
+              }
+              const wsCols = wsEndCol - markerEndCol;
+              // CommonMark §5.2: blank first line or >=5 spaces after marker -> contentIndent = marker + 1,
+              // leaving >=4 spaces on the first line so it parses as an indented code block.
+              if (!after.trim() || wsCols >= 5) {
+                const contentIndent = markerEndCol + 1;
+                const firstLine = after.trim() ? (' '.repeat(Math.max(0, wsCols - 1)) + after) : '';
+                return { contentIndent, firstLine };
+              }
+              return { contentIndent: wsEndCol, firstLine: after };
+            };
+
+            const matchHtmlBlockType = (line, inParagraph) => {
+              const { col, idx } = expandLeadingColumns(line);
+              if (col > 3) return 0;
+              const s = line.slice(idx);
+              if (/^<(?:pre|script|style|textarea)(?:[\s>]|$)/i.test(s)) return 1;
+              if (s.startsWith('<!--')) return 2;
+              if (s.startsWith('<?')) return 3;
+              if (/^<![A-Za-z]/.test(s)) return 4;
+              if (s.startsWith('<![CDATA[')) return 5;
+              const t6 = s.match(/^<\/?([A-Za-z][A-Za-z0-9-]*)(?:[\s/>]|$)/);
+              if (t6 && BLOCK_HTML_TAGS.has(t6[1].toLowerCase())) return 6;
+              if (!inParagraph) {
+                if (/^<[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*\/?>[ \t]*$/.test(s)) return 7;
+                if (/^<\/[A-Za-z][A-Za-z0-9-]*\s*>[ \t]*$/.test(s)) return 7;
+              }
+              return 0;
+            };
+
+            const htmlBlockEndsOnLine = (type, line) => {
+              if (type === 1) return /<\/(?:pre|script|style|textarea)>/i.test(line);
+              if (type === 2) return line.includes('-->');
+              if (type === 3) return line.includes('?>');
+              if (type === 4) return line.includes('>');
+              if (type === 5) return line.includes(']]>');
+              return false;
+            };
+
+            const isBlockquoteLine = (line) => {
+              const { col, idx } = expandLeadingColumns(line);
+              return col <= 3 && line[idx] === '>';
+            };
+
+            const isAtxHeading = (line) => {
+              const { col, idx } = expandLeadingColumns(line);
+              return col <= 3 && /^#{1,6}(?:[ \t]|$)/.test(line.slice(idx));
+            };
+
+            const interruptsParagraph = (line) => {
+              if (!line.trim()) return true;
+              if (isBlockquoteLine(line)) return true;
+              if (isAtxHeading(line)) return true;
+              if (isThematicBreak(line)) return true;
+              if (matchOpenFence(line)) return true;
+              if (matchListItem(line)) return true;
+              const htmlType = matchHtmlBlockType(line, true);
+              return htmlType >= 1 && htmlType <= 6;
+            };
+
+            // Parse a CommonMark §4.7 link reference definition starting at lines[startIdx].
+            // Returns next line index if matched, else -1.
+            const consumeLinkRefDef = (lines, startIdx) => {
+              const { col, idx } = expandLeadingColumns(lines[startIdx]);
+              if (col > 3 || lines[startIdx][idx] !== '[') return -1;
+              // Gather label across up to 4 non-blank lines ending with ]:
+              let combined = lines[startIdx].slice(idx);
+              let endLine = startIdx;
+              const findLabelEnd = (s) => {
+                for (let k = 1; k < s.length; k++) {
+                  if (s[k] === '\\' && k + 1 < s.length) { k++; continue; }
+                  if (s[k] === '[') return -1;
+                  if (s[k] === ']') return k;
+                }
+                return -1;
+              };
+              let closeBracket = findLabelEnd(combined);
+              while (closeBracket === -1 && endLine + 1 < lines.length && endLine - startIdx < 3) {
+                if (!lines[endLine + 1].trim()) return -1;
+                endLine++;
+                combined += '\n' + lines[endLine];
+                closeBracket = findLabelEnd(combined);
+              }
+              if (closeBracket <= 1 || combined[closeBracket + 1] !== ':') return -1;
+              if (!combined.slice(1, closeBracket).trim()) return -1;
+
+              let rest = combined.slice(closeBracket + 2).trim();
+              if (!rest) {
+                if (endLine + 1 >= lines.length || !lines[endLine + 1].trim()) return -1;
+                endLine++;
+                rest = lines[endLine].trim();
+              }
+              // Parse destination: <...> or non-whitespace token.
+              let afterDest = '';
+              if (rest.startsWith('<')) {
+                const gt = rest.indexOf('>');
+                if (gt === -1) return -1;
+                afterDest = rest.slice(gt + 1).trim();
+              } else {
+                const sp = rest.search(/[ \t]/);
+                if (sp === -1) {
+                  afterDest = '';
+                } else {
+                  afterDest = rest.slice(sp).trim();
+                }
+              }
+              if (afterDest) {
+                // Must be a valid title on the same line (quotes or parens), else not a link ref def.
+                if (!/^(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\))$/.test(afterDest)) {
+                  return -1;
+                }
+                return endLine + 1;
+              }
+              // Optional title on the following line.
+              if (endLine + 1 < lines.length) {
+                const nxt = lines[endLine + 1].trim();
+                if (/^(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\))$/.test(nxt)) {
+                  return endLine + 2;
+                }
+              }
+              return endLine + 1;
+            };
+
+            const parseInlineLinkTail = (text, openParenIdx) => {
+              let j = openParenIdx + 1;
+              const n = text.length;
+              while (j < n && /[ \t\n]/.test(text[j])) j++;
+              if (j >= n) return -1;
+              if (text[j] === ')') return j + 1;
+              // Destination
+              if (text[j] === '<') {
+                j++;
+                while (j < n && text[j] !== '>' && text[j] !== '\n') {
+                  if (text[j] === '\\' && j + 1 < n) j += 2;
+                  else j++;
+                }
+                if (j >= n || text[j] !== '>') return -1;
+                j++;
+              } else {
+                let parens = 0;
+                while (j < n && !/[ \t\n]/.test(text[j])) {
+                  if (text[j] === '\\' && j + 1 < n) { j += 2; continue; }
+                  if (text[j] === '(') { parens++; j++; continue; }
+                  if (text[j] === ')') {
+                    if (parens === 0) break;
+                    parens--;
+                    j++;
+                    continue;
+                  }
+                  j++;
+                }
+              }
+              const beforeWs = j;
+              while (j < n && /[ \t\n]/.test(text[j])) j++;
+              if (j < n && text[j] === ')') return j + 1;
+              // Optional title (must be preceded by whitespace)
+              if (j > beforeWs && j < n && (text[j] === '"' || text[j] === "'" || text[j] === '(')) {
+                const closeCh = text[j] === '(' ? ')' : text[j];
+                j++;
+                while (j < n && text[j] !== closeCh) {
+                  if (text[j] === '\\' && j + 1 < n) j += 2;
+                  else j++;
+                }
+                if (j >= n || text[j] !== closeCh) return -1;
+                j++;
+                while (j < n && /[ \t\n]/.test(text[j])) j++;
+                if (j < n && text[j] === ')') return j + 1;
+              }
+              return -1;
+            };
+
+            const findMatchingBracket = (text, openIdx) => {
+              const n = text.length;
+              let depth = 0;
+              let j = openIdx;
+              while (j < n) {
+                if (text[j] === '\\' && j + 1 < n) { j += 2; continue; }
+                if (text[j] === '`') {
+                  let end = j;
+                  while (end < n && text[end] === '`') end++;
+                  const run = end - j;
+                  let k = end;
+                  let matched = -1;
+                  while (k < n) {
+                    if (text[k] === '`') {
+                      let m = k;
+                      while (m < n && text[m] === '`') m++;
+                      if (m - k === run) { matched = m; break; }
+                      k = m;
+                    } else k++;
+                  }
+                  j = matched !== -1 ? matched : end;
+                  continue;
+                }
+                if (text[j] === '[') depth++;
+                else if (text[j] === ']') {
+                  depth--;
+                  if (depth === 0) return j;
+                }
+                j++;
+              }
+              return -1;
+            };
+
+            const extractInlineProse = (paragraph) => {
               let out = '';
               let i = 0;
               const n = paragraph.length;
               while (i < n) {
-                if (paragraph[i] === '\\' && i + 1 < n) {
-                  out += paragraph.slice(i, i + 2);
+                const ch = paragraph[i];
+                if (ch === '\\' && i + 1 < n) {
+                  out += paragraph[i + 1];
                   i += 2;
                   continue;
                 }
-                // Consume inline code spans BEFORE HTML comments so `` `<!--` `` never opens a comment!
-                if (paragraph[i] === '`') {
+                // Code spans take precedence over links and inline HTML.
+                if (ch === '`') {
                   let end = i;
                   while (end < n && paragraph[end] === '`') end++;
                   const len = end - i;
@@ -57,14 +346,9 @@ jobs:
                     if (paragraph[j] === '`') {
                       let k = j;
                       while (k < n && paragraph[k] === '`') k++;
-                      if (k - j === len) {
-                        matched = k;
-                        break;
-                      }
+                      if (k - j === len) { matched = k; break; }
                       j = k;
-                    } else {
-                      j++;
-                    }
+                    } else j++;
                   }
                   if (matched !== -1) {
                     out += ' ';
@@ -75,16 +359,70 @@ jobs:
                   i = end;
                   continue;
                 }
-                if (paragraph.startsWith('<!--', i)) {
-                  const closeIdx = paragraph.indexOf('-->', i + 4);
-                  if (closeIdx === -1) {
-                    break;
+                // Images `![alt](dest "title")` / `![alt][ref]`: omit alt, dest, and title.
+                if (ch === '!' && i + 1 < n && paragraph[i + 1] === '[') {
+                  const closeBracket = findMatchingBracket(paragraph, i + 1);
+                  if (closeBracket !== -1) {
+                    if (paragraph[closeBracket + 1] === '(') {
+                      const tailEnd = parseInlineLinkTail(paragraph, closeBracket + 1);
+                      if (tailEnd !== -1) { out += ' '; i = tailEnd; continue; }
+                    } else if (paragraph[closeBracket + 1] === '[') {
+                      const refEnd = findMatchingBracket(paragraph, closeBracket + 1);
+                      if (refEnd !== -1) { out += ' '; i = refEnd + 1; continue; }
+                    }
                   }
-                  out += ' ';
-                  i = closeIdx + 3;
-                  continue;
                 }
-                out += paragraph[i++];
+                // Links `[label](dest "title")` / `[label][ref]`: keep ONLY parsed visible label text.
+                if (ch === '[') {
+                  const closeBracket = findMatchingBracket(paragraph, i);
+                  if (closeBracket !== -1) {
+                    if (paragraph[closeBracket + 1] === '(') {
+                      const tailEnd = parseInlineLinkTail(paragraph, closeBracket + 1);
+                      if (tailEnd !== -1) {
+                        out += extractInlineProse(paragraph.slice(i + 1, closeBracket));
+                        i = tailEnd;
+                        continue;
+                      }
+                    } else if (paragraph[closeBracket + 1] === '[') {
+                      const refEnd = findMatchingBracket(paragraph, closeBracket + 1);
+                      if (refEnd !== -1) {
+                        out += extractInlineProse(paragraph.slice(i + 1, closeBracket));
+                        i = refEnd + 1;
+                        continue;
+                      }
+                    }
+                  }
+                }
+                // HTML comments, processing instructions, declarations, CDATA, autolinks, and raw HTML tags.
+                if (ch === '<') {
+                  if (paragraph.startsWith('<!--', i)) {
+                    const closeIdx = paragraph.indexOf('-->', i + 4);
+                    if (closeIdx !== -1) { out += ' '; i = closeIdx + 3; continue; }
+                  }
+                  if (paragraph.startsWith('<?', i)) {
+                    const closeIdx = paragraph.indexOf('?>', i + 2);
+                    if (closeIdx !== -1) { out += ' '; i = closeIdx + 2; continue; }
+                  }
+                  if (paragraph.startsWith('<![CDATA[', i)) {
+                    const closeIdx = paragraph.indexOf(']]>', i + 9);
+                    if (closeIdx !== -1) { out += ' '; i = closeIdx + 3; continue; }
+                  }
+                  const rest = paragraph.slice(i);
+                  const autoUri = rest.match(/^<(https?:\/\/[^\s<>]+)>/i);
+                  if (autoUri) {
+                    out += autoUri[1];
+                    i += autoUri[0].length;
+                    continue;
+                  }
+                  const htmlTag = rest.match(/^<(?:\/[A-Za-z][A-Za-z0-9-]*\s*|[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*\/?|![A-Za-z][^>]*)>/);
+                  if (htmlTag) {
+                    out += ' ';
+                    i += htmlTag[0].length;
+                    continue;
+                  }
+                }
+                out += ch;
+                i++;
               }
               return out;
             };
@@ -107,66 +445,81 @@ jobs:
                   i++;
                   continue;
                 }
-                // Blockquotes are quoted context, not direct PR linking prose.
-                if (/^[ ]{0,3}>/.test(rawLine)) {
+                // Setext heading underline closes the active paragraph as a heading block.
+                if (current.length > 0 && isSetextUnderline(rawLine)) {
                   flush();
                   i++;
                   continue;
                 }
-                // Indented code block (only outside an active paragraph).
-                if (current.length === 0 && /^(?: {4}|\t)/.test(rawLine)) {
-                  i++;
-                  while (i < n && (!lines[i].trim() || /^(?: {4}|\t)/.test(lines[i]))) i++;
-                  continue;
-                }
-                // Block-level HTML comment starting on its own line.
-                if (current.length === 0 && /^[ ]{0,3}<!--/.test(rawLine)) {
-                  const closeOnSame = rawLine.indexOf('-->', rawLine.indexOf('<!--') + 4);
-                  if (closeOnSame !== -1) {
-                    const tail = rawLine.slice(closeOnSame + 3).trim();
-                    if (tail) paragraphs.push(tail);
-                    i++;
-                    continue;
-                  }
+                // Blockquotes (including CommonMark §5.1 lazy continuation lines) are quoted context.
+                if (isBlockquoteLine(rawLine)) {
+                  flush();
                   i++;
                   while (i < n) {
-                    const endIdx = lines[i].indexOf('-->');
-                    if (endIdx !== -1) {
-                      const tail = lines[i].slice(endIdx + 3).trim();
-                      if (tail) paragraphs.push(tail);
-                      i++;
-                      break;
-                    }
+                    if (!lines[i].trim()) { i++; break; }
+                    if (isBlockquoteLine(lines[i])) { i++; continue; }
+                    if (interruptsParagraph(lines[i])) break;
+                    // Lazy continuation line belonging to the blockquote paragraph.
                     i++;
+                  }
+                  continue;
+                }
+                // Indented code block (only outside an active paragraph).
+                const { col: leadCol } = expandLeadingColumns(rawLine);
+                if (current.length === 0 && leadCol >= 4) {
+                  i++;
+                  while (i < n && (!lines[i].trim() || expandLeadingColumns(lines[i]).col >= 4)) i++;
+                  continue;
+                }
+                // CommonMark §4.6 HTML blocks (types 1..7).
+                const htmlType = matchHtmlBlockType(rawLine, current.length > 0);
+                if (htmlType > 0) {
+                  flush();
+                  if (htmlType <= 5) {
+                    while (i < n) {
+                      const done = htmlBlockEndsOnLine(htmlType, lines[i]);
+                      i++;
+                      if (done) break;
+                    }
+                  } else {
+                    i++;
+                    while (i < n && lines[i].trim()) i++;
                   }
                   continue;
                 }
                 // Top-level fenced code block.
-                const openFence = rawLine.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
-                if (openFence && (openFence[1][0] === '~' || !openFence[2].includes('`'))) {
+                const openFence = matchOpenFence(rawLine);
+                if (openFence) {
                   flush();
-                  const fc = openFence[1][0];
-                  const fl = openFence[1].length;
-                  const closeRe = new RegExp(`^[ ]{0,3}${fc}{${fl},}[ \\t]*$`);
+                  const closeRe = new RegExp(`^[ ]{0,3}${openFence.ch}{${openFence.len},}[ \\t]*$`);
                   i++;
                   while (i < n) {
-                    if (closeRe.test(lines[i])) {
-                      i++;
-                      break;
-                    }
+                    if (closeRe.test(lines[i])) { i++; break; }
                     i++;
                   }
                   continue;
                 }
-                // List item container: strip list marker + content indent and recurse so fenced/indented
-                // code blocks inside list items (e.g. `- ~~~text\n  Fixes #43\n  ~~~`) are properly stripped!
-                const listMatch = rawLine.match(/^([ ]{0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)(.*)$/);
-                if (listMatch) {
+                // Thematic break.
+                if (isThematicBreak(rawLine)) {
                   flush();
-                  const contentIndent = listMatch[1].length;
-                  const itemLines = [listMatch[2]];
                   i++;
-                  const stripIndentRe = new RegExp(`^(?:[ ]{1,${contentIndent}}|\\t)`);
+                  continue;
+                }
+                // Link reference definition (only outside an active paragraph).
+                if (current.length === 0) {
+                  const refEnd = consumeLinkRefDef(lines, i);
+                  if (refEnd !== -1) {
+                    i = refEnd;
+                    continue;
+                  }
+                }
+                // List item container with exact CommonMark §5.2 indent & code-block rules.
+                const listItem = matchListItem(rawLine);
+                if (listItem) {
+                  flush();
+                  const { contentIndent, firstLine } = listItem;
+                  const itemLines = [firstLine];
+                  i++;
                   while (i < n) {
                     const nextLine = lines[i];
                     if (!nextLine.trim()) {
@@ -174,21 +527,22 @@ jobs:
                       i++;
                       continue;
                     }
-                    // Stop if another top-level block starts with indent < contentIndent.
-                    const leadingSpaces = nextLine.match(/^ */)[0].length;
-                    if (leadingSpaces < contentIndent && !nextLine.startsWith('\t')) {
+                    const nextCol = expandLeadingColumns(nextLine).col;
+                    if (nextCol < contentIndent) {
                       break;
                     }
-                    itemLines.push(nextLine.replace(stripIndentRe, ''));
+                    itemLines.push(stripColumns(nextLine, contentIndent));
                     i++;
                   }
                   paragraphs.push(...extractProseParagraphs(itemLines));
                   continue;
                 }
                 // ATX heading isolates its own prose block.
-                if (/^[ ]{0,3}#{1,6}(?:[ \t]|$)/.test(rawLine)) {
+                if (isAtxHeading(rawLine)) {
                   flush();
-                  paragraphs.push(rawLine);
+                  const { idx } = expandLeadingColumns(rawLine);
+                  const headingBody = rawLine.slice(idx).replace(/^#{1,6}[ \t]*/, '').replace(/[ \t]+#+[ \t]*$/, '');
+                  if (headingBody.trim()) paragraphs.push(headingBody);
                   i++;
                   continue;
                 }
@@ -199,24 +553,21 @@ jobs:
               return paragraphs;
             };
 
-            const stripMarkdownNonProse = (text) => {
-              return extractProseParagraphs(text.split('\n'))
-                .map(stripInlineProseInParagraph)
-                .join('\n');
-            };
+            const proseParagraphs = extractProseParagraphs(prBody.split('\n')).map(extractInlineProse);
 
-            const strippedBody = stripMarkdownNonProse(prBody);
-
-            // Match explicit word-bounded keywords while rejecting preceding negations
-            // (e.g., "does not fix #12", "won't close #13", "not resolve #14").
+            // Match explicit word-bounded keywords PER PARAGRAPH (never bridging across paragraph boundaries)
+            // while rejecting preceding negations (e.g., "does not fix #12", "won't close #13", "not resolve #14").
             const negationRe = /\b(?:not|no|never|without|doesn['’]t|does\s+not|don['’]t|do\s+not|didn['’]t|did\s+not|won['’]t|will\s+not|cannot|can['’]t)\s+$/i;
             const pattern = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\s+(?:(?:https:\/\/github\.com\/xykong\/flux-markdown\/issues\/|xykong\/flux-markdown#)|#)(\d+)\b/gi;
             const issueSet = new Set();
-            for (const match of strippedBody.matchAll(pattern)) {
-              const prefix = strippedBody.slice(Math.max(0, match.index - 32), match.index);
-              if (negationRe.test(prefix)) continue;
-              const num = parseInt(match[1], 10);
-              if (num > 0) issueSet.add(num);
+            for (const paragraph of proseParagraphs) {
+              pattern.lastIndex = 0;
+              for (const match of paragraph.matchAll(pattern)) {
+                const prefix = paragraph.slice(Math.max(0, match.index - 32), match.index);
+                if (negationRe.test(prefix)) continue;
+                const num = parseInt(match[1], 10);
+                if (num > 0) issueSet.add(num);
+              }
             }
             const issueNumbers = [...issueSet];
 

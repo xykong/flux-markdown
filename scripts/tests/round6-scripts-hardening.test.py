@@ -17,10 +17,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class Round6ScriptsHardeningTests(unittest.TestCase):
     def test_p2_05_p2_06_release_sh_changelog_extraction_and_category_filter(self):
-        # Extract the exact inline Python script from scripts/release.sh and test all edge cases!
+        # Extract the exact inline Node/markdown-it extractor from scripts/release.sh and test all edge cases (P2-05, P2-06, B7-11)!
         sh_text = (ROOT / 'scripts/release.sh').read_text(encoding='utf-8')
-        m = re.search(r"python3 - \"\$CHANGELOG_FILE\" \"\$NEW_FULL_VERSION\" \"\$DATE_STR\" \"\$TEMP_CHANGELOG\" > \"\$TMP_NOTES\" <<'PY'\n(.*?)\nPY", sh_text, re.S)
-        self.assertIsNotNone(m, 'Could not locate inline changelog extractor in scripts/release.sh')
+        m = re.search(r"node - \"\$CHANGELOG_FILE\" \"\$NEW_FULL_VERSION\" \"\$DATE_STR\" \"\$TEMP_CHANGELOG\" > \"\$TMP_NOTES\" <<'NODE_CHANGELOG'\n(.*?)\nNODE_CHANGELOG", sh_text, re.S)
+        self.assertIsNotNone(m, 'Could not locate inline markdown-it changelog extractor in scripts/release.sh')
         extractor = m.group(1)
 
         with tempfile.TemporaryDirectory(prefix='flux-r6-cl-') as d:
@@ -30,13 +30,13 @@ class Round6ScriptsHardeningTests(unittest.TestCase):
             # 1. Empty ## [Unreleased] immediately followed by ## [1.0.1] MUST fail (never borrow old release!)
             cl1 = tmp / 'empty-adj.md'
             cl1.write_text('## [Unreleased]\n## [1.0.1] - 2026-01-01\n- old only\n', encoding='utf-8')
-            r1 = subprocess.run([sys.executable, '-c', extractor, str(cl1), '1.0.2', '2026-12-22', str(out_cl)], capture_output=True, text=True)
+            r1 = subprocess.run(['node', '-', str(cl1), '1.0.2', '2026-12-22', str(out_cl)], input=extractor, cwd=ROOT, capture_output=True, text=True)
             self.assertNotEqual(r1.returncode, 0, 'Empty Unreleased adjacent to prior heading must fail')
 
             # 2. Duplicate version with date (`## [1.0.2] - 2026-01-01`) MUST be rejected!
             cl2 = tmp / 'dup-ver.md'
             cl2.write_text('## [Unreleased]\n- **Feature**: new\n\n## [1.0.2] - 2026-01-01\n- existing\n', encoding='utf-8')
-            r2 = subprocess.run([sys.executable, '-c', extractor, str(cl2), '1.0.2', '2026-12-22', str(out_cl)], capture_output=True, text=True)
+            r2 = subprocess.run(['node', '-', str(cl2), '1.0.2', '2026-12-22', str(out_cl)], input=extractor, cwd=ROOT, capture_output=True, text=True)
             self.assertNotEqual(r2.returncode, 0, 'Duplicate version section with date must be rejected')
 
             # 3. `**ASCII**: Backtick fix` MUST be kept (not filtered by substring `CI`!), while
@@ -49,7 +49,7 @@ class Round6ScriptsHardeningTests(unittest.TestCase):
                 '- **Test**: internal harness tweak\n',
                 encoding='utf-8',
             )
-            r3 = subprocess.run([sys.executable, '-c', extractor, str(cl3), '1.0.3', '2026-12-22', str(out_cl)], capture_output=True, text=True)
+            r3 = subprocess.run(['node', '-', str(cl3), '1.0.3', '2026-12-22', str(out_cl)], input=extractor, cwd=ROOT, capture_output=True, text=True)
             self.assertEqual(r3.returncode, 0, r3.stderr)
             self.assertIn('ASCII', r3.stdout)
             self.assertNotIn('内部', r3.stdout)
@@ -58,12 +58,12 @@ class Round6ScriptsHardeningTests(unittest.TestCase):
             # 4. Only internal items (full-width + ASCII) -> MUST fail as no user-facing entries!
             cl4 = tmp / 'only-internal.md'
             cl4.write_text('## [Unreleased]\n- **内部**：构建变化\n- **Test**: internal\n', encoding='utf-8')
-            r4 = subprocess.run([sys.executable, '-c', extractor, str(cl4), '1.0.4', '2026-12-22', str(out_cl)], capture_output=True, text=True)
+            r4 = subprocess.run(['node', '-', str(cl4), '1.0.4', '2026-12-22', str(out_cl)], input=extractor, cwd=ROOT, capture_output=True, text=True)
             self.assertNotEqual(r4.returncode, 0, 'Only internal items must fail release note extraction')
 
     def test_p2_10_label_merged_pr_strips_list_fences_multiline_code_and_code_html_comments(self):
         yml = (ROOT / '.github/workflows/label-merged-pr.yml').read_text(encoding='utf-8')
-        m = re.search(r"const stripInlineProseInParagraph = .*?const issueNumbers = \[\.\.\.issueSet\];", yml, re.S)
+        m = re.search(r"const BLOCK_HTML_TAGS = .*?const issueNumbers = \[\.\.\.issueSet\];", yml, re.S)
         self.assertIsNotNone(m)
         harness = (
             "const prBody = process.argv[1].replace(/\\r\\n?/g, '\\n');\n"
@@ -128,11 +128,20 @@ class Round6ScriptsHardeningTests(unittest.TestCase):
             )
             self.assertNotEqual(r_bad.returncode, 0, 'Unrelated window log must NOT pass truncation verification')
 
-            # Exact structured FluxQuickLookTruncation truncated=true matching fileSize > readLimit MUST pass!
+            # Exact structured token-correlated MarkdownPreview FluxQuickLookTruncation event with real 2 MiB limit MUST pass (B7-25)!
             big = tmp / 'big.md'
-            big.write_bytes(b'x' * 2048)
+            big_size = 2 * 1024 * 1024 + 64
+            big.write_bytes(b'x' * big_size)
             fake_log_ok = tmp / 'log-ok'
-            fake_log_ok.write_text('#!/bin/bash\nsleep 2.5\necho "FluxQuickLookTruncation truncated=true readLimit=1024 fileSize=2048"\nexit 0\n', encoding='utf-8')
+            fake_log_ok.write_text(
+                f'#!/bin/bash\n'
+                f'TOKEN=$(printf "%s" "$*" | sed -nE \'s/.*CONTAINS "([0-9A-Fa-f-]+)".*/\\1/p\')\n'
+                f'TS=$(date "+%Y-%m-%d %H:%M:%S.000")\n'
+                f'sleep 2.5\n'
+                f'echo "$TS Df MarkdownPreview[1234:567] [com.markdownquicklook.app:MarkdownPreview] FluxQuickLookTruncation token=$TOKEN attempt=11111111-1111-4111-8111-111111111111 truncated=true readLimit=2097152 fileSize={big_size}"\n'
+                f'exit 0\n',
+                encoding='utf-8',
+            )
             fake_log_ok.chmod(0o755)
             r_ok = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/verify_truncation.sh'), str(big)],

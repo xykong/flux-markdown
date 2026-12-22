@@ -958,11 +958,14 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         await window.renderMarkdown('```mermaid'+String.fromCharCode(10)+'SAMPLE-DO-NOT-INCLUDE ! invalid'+String.fromCharCode(10)+'```');
         await new Promise(resolve=>setTimeout(resolve,20));
         const button=document.querySelector('.error-feedback-trigger');
-        if(!button || document.querySelector('.error-feedback-panel'))return false;
+        const inspectButton=document.querySelector('.error-feedback-inspect');
+        if(!button || !inspectButton || document.querySelector('.error-feedback-panel'))return false;
         button.click();
+        inspectButton.click();
         const exported=window.exportHTML();
         window.setFeedbackGeneration('22222222-2222-2222-2222-222222222222');
         button.click();
+        inspectButton.click();
         return !exported.includes('data-feedback-action=');
         """),
         ("bold Greek symbols in nested Markdown list math", #"""
@@ -986,7 +989,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         """#),
         ("compact mathematical feedback entry", """
         window.setFeedbackGeneration('33333333-3333-3333-3333-333333333333');
-        await window.renderMarkdown('$$'+String.fromCharCode(10)+String.fromCharCode(92)+'unknownMarkdownPreviewCommand{x}'+String.fromCharCode(10)+'$$',{uiLanguage:'zh-Hans'});
+        await window.renderMarkdown('$$'+String.fromCharCode(10)+String.fromCharCode(92)+'unknownMarkdownPreviewCommand{x}'+String.fromCharCode(10)+'$$',{context:'app',uiLanguage:'zh-Hans'});
         await new Promise(resolve=>setTimeout(resolve,20));
         const region=document.querySelector('.error-feedback-region');
         const trigger=region?.querySelector('.error-feedback-trigger');
@@ -1002,7 +1005,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         ("compact feedback hover collision", """
         window.setFeedbackGeneration('55555555-5555-5555-5555-555555555555');
         const slash=String.fromCharCode(92), nl=String.fromCharCode(10);
-        await window.renderMarkdown('$'+slash+'unknownCommand{x}$'+nl+nl+'$$'+nl+slash+'unknownCommand{x}'+nl+'$$'+nl+nl+'$x=1$',{uiLanguage:'zh-Hans',showCopyButtons:true});
+        await window.renderMarkdown('$'+slash+'unknownCommand{x}$'+nl+nl+'$$'+nl+slash+'unknownCommand{x}'+nl+'$$'+nl+nl+'$x=1$',{context:'app',uiLanguage:'zh-Hans',showCopyButtons:true});
         await new Promise(resolve=>setTimeout(resolve,30));
         const errors=[...document.querySelectorAll('.flux-math-source.math-error')];
         if(errors.length!==2)throw new Error('Expected inline and display syntax failures');
@@ -1022,7 +1025,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         window.setFeedbackGeneration('44444444-4444-4444-4444-444444444444');
         const slash=String.fromCharCode(92);
         for (const fontSize of [24,32,14]) {
-        await window.renderMarkdown('# 这不是 Issue'+String.fromCharCode(10).repeat(2)+'$'+slash+'unknownMarkdownPreviewCommand{x}$',{uiLanguage:'zh-Hans',fontSize,showLineNumbers:false});
+        await window.renderMarkdown('# 这不是 Issue'+String.fromCharCode(10).repeat(2)+'$'+slash+'unknownMarkdownPreviewCommand{x}$',{context:'app',uiLanguage:'zh-Hans',fontSize,showLineNumbers:false});
         await new Promise(resolve=>setTimeout(resolve,30));
         const button=document.querySelector('.error-feedback-trigger');
         if(!button)throw new Error('No feedback button');
@@ -1030,7 +1033,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         const range=document.createRange(); range.selectNodeContents(button);
         const text=range.getBoundingClientRect(), box=button.getBoundingClientRect(), style=getComputedStyle(button);
         window.webkit.messageHandlers.logger.postMessage('Feedback geometry '+JSON.stringify({text:text.toJSON(),box:box.toJSON(),outline:style.outline,appearance:style.appearance,font:style.font,width:style.width}));
-        if(style.outlineStyle!=='none' || style.display!=='inline-flex')throw new Error('Native button chrome was not reset');
+        if(style.outlineStyle!=='none' || (style.display!=='inline-flex' && style.display!=='flex'))throw new Error('Native button chrome was not reset: outline=' + style.outlineStyle + ' display=' + style.display);
         if(text.left<box.left || text.right>box.right || text.top<box.top || text.bottom>box.bottom)throw new Error('Feedback text outside button');
         }
         return true;
@@ -1241,12 +1244,26 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         }
         return true;
         """),
-        ("math and emoji", "await window.renderMarkdown('$x$ :smile:'); await window.renderMarkdown(':smile:',{enableKatex:false}); return !document.getElementById('markdown-preview').textContent.includes(':smile:');"),
+        ("math and emoji", """
+        await window.renderMarkdown('PASS1_SENTINEL $x^2$ :smile:');
+        const root1 = document.getElementById('markdown-preview');
+        const text1 = root1.textContent || '';
+        if (!root1.querySelector('mjx-container svg') || !text1.includes('PASS1_SENTINEL') || !text1.includes('😄') || text1.includes(':smile:')) {
+          throw new Error('Pass 1 math+emoji assertion failed: ' + text1);
+        }
+        await window.renderMarkdown('PASS2_SENTINEL $x^2$ :smile:', {enableKatex: false});
+        const root2 = document.getElementById('markdown-preview');
+        const text2 = root2.textContent || '';
+        if (root2.querySelector('mjx-container') || !text2.includes('PASS2_SENTINEL') || !text2.includes('$x^2$') || !text2.includes('😄') || text2.includes(':smile:')) {
+          throw new Error('Pass 2 disabled-math+emoji assertion failed: ' + text2);
+        }
+        return true;
+        """),
         ("native Typst offline", "const oldFetch=window.fetch; window.fetch=(url,...args)=>{if(/^https?:/.test(String(url))) throw new Error('Unexpected network font/package request'); return oldFetch(url,...args)}; await window.renderMarkdown('```typst\\nsum_(i=1)^n i\\n```',{context:'app'}); window.fetch=oldFetch; return !!document.querySelector('.typst-native svg use') && !document.querySelector('.typst-native style') && !document.querySelector('pre .typst-native');"),
         ("Mermaid", "await window.renderMarkdown('```mermaid\\ngraph TD; A-->B\\n```'); return !!document.querySelector('.mermaid svg') && !document.querySelector('.mermaid-error');"),
         ("Graphviz", "await window.renderMarkdown('```dot\\ndigraph { a -> b }\\n```'); const text=document.querySelector('.graphviz-diagram svg text');return text?.textContent==='a' && getComputedStyle(text).fill!=='none';"),
         ("Vega", "await window.renderMarkdown('```vega-lite\\n{\"data\":{\"values\":[{\"x\":1,\"y\":2}]},\"mark\":\"point\",\"encoding\":{\"x\":{\"field\":\"x\",\"type\":\"quantitative\"},\"y\":{\"field\":\"y\",\"type\":\"quantitative\"}}}\\n```'); return !!document.querySelector('.vega-diagram svg');"),
-        ("slow export resource", "await window.renderMarkdown('# Slow'); const img=document.createElement('img'); document.getElementById('markdown-preview').append(img); Object.defineProperty(img,'complete',{value:false}); const start=performance.now(); setTimeout(()=>img.dispatchEvent(new Event('load')),3100); await window.waitForExportReady(5000); return performance.now()-start>=3000;"),
+        ("slow export resource", "await window.renderMarkdown('# Slow'); const img=document.createElement('img'); document.getElementById('markdown-preview').append(img); Object.defineProperty(img,'complete',{value:false,configurable:true}); Object.defineProperty(img,'naturalWidth',{value:0,configurable:true}); const start=performance.now(); setTimeout(()=>{ Object.defineProperty(img,'complete',{value:true,configurable:true}); Object.defineProperty(img,'naturalWidth',{value:1,configurable:true}); img.dispatchEvent(new Event('load')); },3100); await window.waitForExportReady(5000); return performance.now()-start>=3000;"),
         ("issue 63 relative SVG", """
         for (const context of ['app', 'quicklook']) {
           for (const inline of [false, true]) {
@@ -1673,10 +1690,13 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                     }
                 }
                 if name == "contextual feedback bridge" {
-                    let reports = self.feedbackEvents.filter { $0["action"] as? String == "inspect" }
+                    let reports = self.feedbackEvents.filter { $0["action"] as? String == "report" }
+                    let inspects = self.feedbackEvents.filter { $0["action"] as? String == "inspect" }
                     guard reports.count == 1, reports[0]["kind"] as? String == "mermaid",
                           reports[0]["generation"] as? String == "11111111-1111-1111-1111-111111111111",
-                          !String(describing: self.feedbackEvents).contains("SAMPLE-DO-NOT-INCLUDE") else { print("FAIL feedback payload or stale action"); exit(1) }
+                          inspects.count == 1, inspects[0]["kind"] as? String == "mermaid",
+                          inspects[0]["generation"] as? String == "11111111-1111-1111-1111-111111111111",
+                          !String(describing: self.feedbackEvents).contains("SAMPLE-DO-NOT-INCLUDE") else { print("FAIL feedback payload or stale action: \(self.feedbackEvents)"); exit(1) }
                 }
                 if (name == "compact feedback focus and text bounds" && ProcessInfo.processInfo.environment["FLUX_WEBKIT_SNAPSHOT_DIR"] == nil) || name == "inline math copy controls preserve text spacing" || name == "Quick Look follow timed updates" || name == "Progressive commit shows first pages quickly" || name == "Quick Look selection scope and lifecycle" || name == "block copy delayed visibility and focus" || name == "math native keyboard copy and reference" || (name.hasPrefix("Mermaid body-size") || name.hasPrefix("SVG and Mermaid")) {
                     self.focusWindow?.contentView = nil

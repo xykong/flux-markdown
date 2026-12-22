@@ -69,6 +69,19 @@ span.math-inline-overflow {
     max-width: 100%;
     margin-inline-start: 0;
 }
+.math-copy-host > .block-copy-tools[data-copy-state="error"] > .error-feedback-region {
+    flex: 1 1 100%;
+    min-width: 0;
+    max-width: 100%;
+    padding-top: 0;
+}
+.math-copy-host > .block-copy-tools[data-copy-state="error"] > .error-feedback-region > .error-feedback-controls {
+    position: static;
+    width: 100%;
+    max-width: 100%;
+    margin-bottom: 4px;
+    justify-content: flex-end;
+}
 .math-copy-host .block-copy-error,
 .math-copy-host .block-copy-error button {
     box-sizing: border-box;

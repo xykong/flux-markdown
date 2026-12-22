@@ -227,6 +227,16 @@ public class SharedPreferenceStore {
         self.init(fileURL: url, alwaysReload: alwaysReload)
     }
 
+    /// Reads an existing shared-preferences plist snapshot WITHOUT creating directories,
+    /// acquiring write locks, or running App Group migration (B7-33).
+    /// Safe for non-interactive CLI/diagnostic entrypoints (`--export-pdf`, `--quicklook-self-test`,
+    /// `--register-only`, `CLIErrorGuidance`) and isolated test environments.
+    public static func readOnlySnapshot(from fileURL: URL? = nil) -> [String: Any] {
+        let targetURL = fileURL ?? defaultFileURL()
+        guard FileManager.default.fileExists(atPath: targetURL.path) else { return [:] }
+        return loadValidatedSnapshot(from: targetURL).dict ?? [:]
+    }
+
     /// Creates a store backed by a specific file URL (for testing).
     public init(fileURL: URL, alwaysReload: Bool = false) {
         self.fileURL = fileURL

@@ -63,7 +63,17 @@ import WebKit
     }
 }
 
-@MainActor private final class JourneyProbeDocument:NSDocument,WKScriptMessageHandler {
+private final class WeakJourneyMessageProxy: NSObject, WKScriptMessageHandler {
+    weak var target: JourneyProbeDocument?
+    init(target: JourneyProbeDocument) { self.target = target }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        MainActor.assumeIsolated {
+            target?.handleScriptMessage(message)
+        }
+    }
+}
+
+@MainActor private final class JourneyProbeDocument:NSDocument {
     static var store:ReadingJourneyStore?
     static var loaded:((JourneyProbeDocument,[String:Any])->Void)?
     var webView:WKWebView?
@@ -71,23 +81,35 @@ import WebKit
     override class var readableTypes:[String]{["public.plain-text"]}
     override func read(from url:URL,ofType typeName:String)throws {
         let text=try String(contentsOf:url,encoding:.utf8)
-        DispatchQueue.main.async {self.markdown=text;self.startRenderer()}
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.markdown=text;self.startRenderer()
+        }
     }
     override func makeWindowControllers() {}
     override func showWindows() {}
+    override func close() {
+        // Explicitly unregister the WKScriptMessageHandler and break references on close (B7-41).
+        webView?.stopLoading()
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "logger")
+        webView = nil
+        super.close()
+    }
     private func startRenderer() {
         let root=URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("web-renderer/dist")
-        let config=WKWebViewConfiguration();config.userContentController.add(self,name:"logger")
+        let config=WKWebViewConfiguration();config.userContentController.add(WeakJourneyMessageProxy(target: self),name:"logger")
         config.setURLSchemeHandler(RendererBundleSchemeHandler(rootDirectory:root),forURLScheme:RendererBundleSchemeHandler.scheme)
         let view=WKWebView(frame:NSRect(x:0,y:0,width:1000,height:700),configuration:config);webView=view
         view.load(URLRequest(url:RendererBundleSchemeHandler.rendererURL()))
     }
-    func userContentController(_ userContentController:WKUserContentController,didReceive message:WKScriptMessage) {
+    func handleScriptMessage(_ message:WKScriptMessage) {
         guard message.body as? String=="rendererReady",let webView,let fileURL,let store=Self.store else{return}
-        webView.callAsyncJavaScript("await window.renderMarkdown(text,{context:'app'});",arguments:["text":markdown],in:nil,in:.page){result in
+        webView.callAsyncJavaScript("await window.renderMarkdown(text,{context:'app'});",arguments:["text":markdown],in:nil,in:.page){ [weak self] result in
+            guard let self, let webView = self.webView else { return }
             if case .failure = result {Self.loaded?(self,["failed":true]);return}
             ReadingJourneyBridge.restore(webView,url:fileURL,store:store)
-            webView.callAsyncJavaScript("const p=document.createElement('div');p.style.cssText='position:fixed;visibility:hidden;width:100px;zoom:2';document.body.append(p);const legacy=p.getBoundingClientRect().width<150;p.remove();const zoom=document.getElementById('markdown-preview').style.getPropertyValue('zoom');const heading=document.getElementById('journey-destination');return {top:heading ? (heading.getBoundingClientRect().top+scrollY)*(legacy ? Number(zoom) : 1)-scrollY : null,zoom};",arguments:[:],in:nil,in:.page){result in
+            webView.callAsyncJavaScript("const p=document.createElement('div');p.style.cssText='position:fixed;visibility:hidden;width:100px;zoom:2';document.body.append(p);const legacy=p.getBoundingClientRect().width<150;p.remove();const zoom=document.getElementById('markdown-preview').style.getPropertyValue('zoom');const heading=document.getElementById('journey-destination');return {top:heading ? (heading.getBoundingClientRect().top+scrollY)*(legacy ? Number(zoom) : 1)-scrollY : null,zoom};",arguments:[:],in:nil,in:.page){ [weak self] result in
+                guard let self else { return }
                 if case .success(let value)=result,let value=value as? [String:Any]{Self.loaded?(self,value)}else{Self.loaded?(self,["failed":true])}
             }
         }
@@ -111,6 +133,11 @@ import WebKit
             completionHandler(nil, false, error)
         }
     }
+    func closeAndReleaseAll() {
+        let docs = openedDocs
+        openedDocs.removeAll()
+        docs.forEach { $0.close() }
+    }
 }
 
 extension ReadingWorkflowTests {
@@ -119,7 +146,7 @@ extension ReadingWorkflowTests {
         let store=ReadingJourneyStore(defaults:defaults),controller=JourneyProbeController()
         let directory=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
-        defer{defaults.removePersistentDomain(forName:name);try? FileManager.default.removeItem(at:directory);JourneyProbeDocument.store=nil;JourneyProbeDocument.loaded=nil;controller.documents.filter{$0 is JourneyProbeDocument}.forEach{$0.close()}}
+        defer{defaults.removePersistentDomain(forName:name);try? FileManager.default.removeItem(at:directory);JourneyProbeDocument.store=nil;JourneyProbeDocument.loaded=nil;controller.closeAndReleaseAll()}
         let a=directory.appendingPathComponent("origin.txt"),b=directory.appendingPathComponent("linked.txt")
         try ((0..<40).map{"Paragraph \($0)"}.joined(separator:"\n\n")+"\n\n## Journey Destination\n\n"+String(repeating:"After target.\n\n",count:40)).write(to:a,atomically:true,encoding:.utf8)
         try "# Linked\n\nLinked document.".write(to:b,atomically:true,encoding:.utf8)
@@ -128,13 +155,17 @@ extension ReadingWorkflowTests {
         store.followedLink(from:a,state:state,to:b)
         let complete=expectation(description:"real document back and forward")
         var phase=0
+        weak var weakDocA: JourneyProbeDocument?
+        weak var weakDocB: JourneyProbeDocument?
         JourneyProbeDocument.loaded={document,value in
             if phase==0 {
+                weakDocA = document
                 XCTAssertEqual(document.fileURL?.path,a.path)
                 XCTAssertEqual(value["zoom"] as? String,"1.5")
                 XCTAssertEqual((value["top"] as? Double) ?? -100,120,accuracy:3)
                 phase=1;store.navigate(1,from:a,state:state,controller:controller)
             } else {
+                weakDocB = document
                 XCTAssertEqual(document.fileURL?.path,b.path)
                 XCTAssertEqual(value["zoom"] as? String,"1")
                 complete.fulfill()
@@ -142,5 +173,16 @@ extension ReadingWorkflowTests {
         }
         store.navigate(-1,from:b,state:.initial,controller:controller)
         wait(for:[complete],timeout:30)
+
+        // Verify probe documents and their WKWebView handlers deallocate cleanly with zero retain cycle (B7-41).
+        JourneyProbeDocument.store = nil
+        JourneyProbeDocument.loaded = nil
+        controller.closeAndReleaseAll()
+        for _ in 0..<40 {
+            if weakDocA == nil && weakDocB == nil { break }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        XCTAssertNil(weakDocA, "Origin JourneyProbeDocument retained after close (WKUserContentController cycle)")
+        XCTAssertNil(weakDocB, "Linked JourneyProbeDocument retained after close (WKUserContentController cycle)")
     }
 }

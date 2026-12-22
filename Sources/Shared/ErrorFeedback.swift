@@ -897,3 +897,18 @@ final class DocumentErrorRecoveryAttempter: NSObject {
         unsafeBitCast(implementation, to: RecoveryCallback.self)(target, selector, recovered, contextInfo)
     }
 }
+
+extension DiagramBlockerEngine {
+    var failureKind: FailureKind {
+        switch self {
+        case .mermaid: return .mermaid
+        case .vega: return .vega
+        case .graphviz: return .graphviz
+        case .typst: return .typst
+        }
+    }
+
+    static func failureKind(for engine: DiagramBlockerEngine?) -> FailureKind {
+        engine?.failureKind ?? .diagram
+    }
+}

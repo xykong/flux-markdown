@@ -115,6 +115,20 @@ jobs:
           python3 scripts/tests/quicklook-session.test.py
           python3 scripts/tests/update-diagnostics.test.py
           python3 scripts/tests/round2-scripts-hardening.test.py
+          python3 scripts/tests/round6-scripts-hardening.test.py
+          python3 scripts/tests/round7-scripts-hardening.test.py
+          python3 scripts/research/issue64-math/test_process_identity.py
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+          ci = Path('.github/workflows/ci.yml').read_text(encoding='utf-8')
+          missing = [
+              p.as_posix() for p in sorted(Path('scripts/tests').glob('*.test.py'))
+              if p.as_posix() not in ci
+          ]
+          if missing:
+              sys.exit(f'CI missing standalone Python test file(s): {missing}')
+          PY
           python3 Tests/scripts/test-vendor-installer.py
           bash scripts/test-install-signing.sh
           bash scripts/test-feedback-follow-up.sh

@@ -17,6 +17,22 @@ VALID_PUBKEY = base64.b64encode(bytes(range(32))).decode('ascii')
 CANONICAL_FEED = 'https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml'
 
 
+def clean_git_env(base=None, **overrides):
+    """Strip ALL GIT_* override vars (GIT_DIR, GIT_INDEX_FILE, GIT_WORK_TREE, etc.)
+    so temp-repo tests never leak into or mutate an outer git repo (B7-34)."""
+    src = os.environ if base is None else base
+    env = {k: v for k, v in src.items() if not k.startswith('GIT_')}
+    env['GIT_CONFIG_NOSYSTEM'] = '1'
+    env['GIT_CONFIG_GLOBAL'] = '/dev/null'
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    env.update(overrides)
+    return env
+
+
+def git_run(cwd, *args, check=True, capture_output=True):
+    return subprocess.run(['git', *args], cwd=cwd, env=clean_git_env(), check=check, capture_output=capture_output, text=True)
+
+
 def write_entitlements(path: Path, data: dict) -> Path:
     path.write_bytes(plistlib.dumps(data))
     return path
@@ -386,21 +402,23 @@ exit 99
             (repo / 'build/artifacts/FluxMarkdown.dmg').write_bytes(b'not-a-dmg')
 
             tap.mkdir()
-            subprocess.run(['git', 'init', '-b', 'feature/wrong'], cwd=tap, check=True, capture_output=True)
-            subprocess.run(['git', 'config', 'user.email', 't@e.com'], cwd=tap, check=True)
-            subprocess.run(['git', 'config', 'user.name', 'T'], cwd=tap, check=True)
+            git_run(tap, 'init', '-b', 'feature/wrong')
+            resolved_tap_git = Path(git_run(tap, 'rev-parse', '--absolute-git-dir').stdout.strip()).resolve()
+            self.assertTrue(str(resolved_tap_git).startswith(str(tap.resolve())))
+            git_run(tap, 'config', 'user.email', 't@e.com')
+            git_run(tap, 'config', 'user.name', 'T')
             (tap / 'Casks').mkdir()
             (tap / 'Drafts').mkdir()
             (tap / 'Casks/flux-markdown.rb').write_text('original-tap\n')
             (tap / 'Drafts/flux-markdown-official.rb').write_text('original-official\n')
-            subprocess.run(['git', 'add', '.'], cwd=tap, check=True)
-            subprocess.run(['git', 'commit', '-m', 'init'], cwd=tap, check=True, capture_output=True)
+            git_run(tap, 'add', '.')
+            git_run(tap, 'commit', '-m', 'init')
 
             # Wrong branch must fail BEFORE touching either cask file!
             res = subprocess.run(
                 ['/bin/bash', 'scripts/update-homebrew-cask.sh'],
                 cwd=repo,
-                env=dict(os.environ, HOMEBREW_TAP_DIR=str(tap), FLUX_ALLOW_LOCAL_TAP_ORIGIN='1'),
+                env=clean_git_env(HOMEBREW_TAP_DIR=str(tap), FLUX_ALLOW_LOCAL_TAP_ORIGIN='1'),
                 capture_output=True, text=True
             )
             self.assertNotEqual(res.returncode, 0)
@@ -409,24 +427,24 @@ exit 99
             self.assertEqual((tap / 'Drafts/flux-markdown-official.rb').read_text(), 'original-official\n')
 
             # B5-14: On master without FLUX_ALLOW_LOCAL_TAP_ORIGIN=1, mismatched or dual tap push URLs MUST be rejected!
-            subprocess.run(['git', 'branch', '-m', 'master'], cwd=tap, check=True)
-            subprocess.run(['git', 'remote', 'add', 'origin', 'https://github.com/wrong/homebrew-tap.git'], cwd=tap, check=True)
+            git_run(tap, 'branch', '-m', 'master')
+            git_run(tap, 'remote', 'add', 'origin', 'https://github.com/wrong/homebrew-tap.git')
             res_wrong_origin = subprocess.run(
                 ['/bin/bash', 'scripts/update-homebrew-cask.sh'],
                 cwd=repo,
-                env=dict(os.environ, HOMEBREW_TAP_DIR=str(tap)),
+                env=clean_git_env(HOMEBREW_TAP_DIR=str(tap)),
                 capture_output=True, text=True
             )
             self.assertNotEqual(res_wrong_origin.returncode, 0)
             self.assertIn('xykong/homebrew-tap', res_wrong_origin.stderr)
 
-            subprocess.run(['git', 'remote', 'set-url', 'origin', 'https://github.com/xykong/homebrew-tap.git'], cwd=tap, check=True)
-            subprocess.run(['git', 'config', '--add', 'remote.origin.pushurl', 'https://github.com/xykong/homebrew-tap.git'], cwd=tap, check=True)
-            subprocess.run(['git', 'config', '--add', 'remote.origin.pushurl', 'https://github.com/other/mirror-tap.git'], cwd=tap, check=True)
+            git_run(tap, 'remote', 'set-url', 'origin', 'https://github.com/xykong/homebrew-tap.git')
+            git_run(tap, 'config', '--add', 'remote.origin.pushurl', 'https://github.com/xykong/homebrew-tap.git')
+            git_run(tap, 'config', '--add', 'remote.origin.pushurl', 'https://github.com/other/mirror-tap.git')
             res_dual_push = subprocess.run(
                 ['/bin/bash', 'scripts/update-homebrew-cask.sh'],
                 cwd=repo,
-                env=dict(os.environ, HOMEBREW_TAP_DIR=str(tap)),
+                env=clean_git_env(HOMEBREW_TAP_DIR=str(tap)),
                 capture_output=True, text=True
             )
             self.assertNotEqual(res_dual_push.returncode, 0)
@@ -437,7 +455,7 @@ exit 99
             res2 = subprocess.run(
                 ['/bin/bash', 'scripts/update-homebrew-cask.sh'],
                 cwd=repo,
-                env=dict(os.environ, HOMEBREW_TAP_DIR=str(tap), FLUX_ALLOW_LOCAL_TAP_ORIGIN='1'),
+                env=clean_git_env(HOMEBREW_TAP_DIR=str(tap), FLUX_ALLOW_LOCAL_TAP_ORIGIN='1'),
                 capture_output=True, text=True
             )
             self.assertNotEqual(res2.returncode, 0)
@@ -448,7 +466,7 @@ exit 99
                 res_arg = subprocess.run(
                     ['/bin/bash', 'scripts/update-homebrew-cask.sh', *bad_args],
                     cwd=repo,
-                    env=dict(os.environ, HOMEBREW_TAP_DIR=str(tap), FLUX_ALLOW_LOCAL_TAP_ORIGIN='1'),
+                    env=clean_git_env(HOMEBREW_TAP_DIR=str(tap), FLUX_ALLOW_LOCAL_TAP_ORIGIN='1'),
                     capture_output=True, text=True
                 )
                 self.assertEqual(res_arg.returncode, 2, f'Args {bad_args} must fail with exit 2: {res_arg.stderr}')
@@ -491,11 +509,13 @@ exit 99
             )
 
             # Set up bare origin and tap repo on master with real official draft shape (including livecheck :stable).
-            subprocess.run(['git', 'init', '--bare', '-b', 'master', str(origin)], check=True, capture_output=True)
-            subprocess.run(['git', 'init', '-b', 'master', str(tap)], check=True, capture_output=True)
-            subprocess.run(['git', 'config', 'user.email', 't@e.com'], cwd=tap, check=True)
-            subprocess.run(['git', 'config', 'user.name', 'T'], cwd=tap, check=True)
-            subprocess.run(['git', 'remote', 'add', 'origin', str(origin)], cwd=tap, check=True)
+            subprocess.run(['git', 'init', '--bare', '-b', 'master', str(origin)], env=clean_git_env(), check=True, capture_output=True)
+            subprocess.run(['git', 'init', '-b', 'master', str(tap)], env=clean_git_env(), check=True, capture_output=True)
+            resolved_tap_git = Path(git_run(tap, 'rev-parse', '--absolute-git-dir').stdout.strip()).resolve()
+            self.assertTrue(str(resolved_tap_git).startswith(str(tap.resolve())))
+            git_run(tap, 'config', 'user.email', 't@e.com')
+            git_run(tap, 'config', 'user.name', 'T')
+            git_run(tap, 'remote', 'add', 'origin', str(origin))
             (tap / 'Casks').mkdir()
             (tap / 'Drafts').mkdir()
             (tap / 'Casks/flux-markdown.rb').write_text(
@@ -514,12 +534,12 @@ exit 99
                 '  end\n'
                 'end\n'
             )
-            subprocess.run(['git', 'add', '.'], cwd=tap, check=True)
-            subprocess.run(['git', 'commit', '-m', 'init'], cwd=tap, check=True, capture_output=True)
-            subprocess.run(['git', 'push', '-u', 'origin', 'master'], cwd=tap, check=True, capture_output=True)
+            git_run(tap, 'add', '.')
+            git_run(tap, 'commit', '-m', 'init')
+            git_run(tap, 'push', '-u', 'origin', 'master')
 
             # P3-11: Explicit empty version argument ("") must be rejected (not silently fall back to .version).
-            env = dict(os.environ, HOMEBREW_TAP_DIR=str(tap), CI='1', FLUX_ALLOW_LOCAL_TAP_ORIGIN='1')
+            env = clean_git_env(HOMEBREW_TAP_DIR=str(tap), CI='1', FLUX_ALLOW_LOCAL_TAP_ORIGIN='1')
             r_empty = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', ''], cwd=repo, env=env, capture_output=True, text=True)
             self.assertNotEqual(r_empty.returncode, 0)
             r_dup_empty = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '', '1.2.3'], cwd=repo, env=env, capture_output=True, text=True)
@@ -541,9 +561,9 @@ exit 99
             self.assertIn('url :stable', official_text)
 
             # 2. Commit and push prepared diff; second render is idempotent and exits 0!
-            subprocess.run(['git', 'add', 'Casks/flux-markdown.rb', 'Drafts/flux-markdown-official.rb'], cwd=tap, check=True)
-            subprocess.run(['git', 'commit', '-m', 'chore(cask): update flux-markdown to v1.2.3'], cwd=tap, check=True, capture_output=True)
-            subprocess.run(['git', 'push', 'origin', 'master'], cwd=tap, check=True, capture_output=True)
+            git_run(tap, 'add', 'Casks/flux-markdown.rb', 'Drafts/flux-markdown-official.rb')
+            git_run(tap, 'commit', '-m', 'chore(cask): update flux-markdown to v1.2.3')
+            git_run(tap, 'push', 'origin', 'master')
             r2 = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.3'], cwd=repo, env=env, capture_output=True, text=True)
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
             self.assertIn('Both cask files match the published tap', r2.stdout)
@@ -579,7 +599,7 @@ exit 99
             r_fail = subprocess.run(
                 ['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.4'],
                 cwd=repo,
-                env=dict(env, PYTHONPATH=str(fault_dir)),
+                env=clean_git_env(env, PYTHONPATH=str(fault_dir)),
                 capture_output=True, text=True
             )
             self.assertNotEqual(r_fail.returncode, 0)
@@ -599,7 +619,7 @@ exit 99
             self.assertIn('version "1.2.4"', (tap / 'Drafts/flux-markdown-official.rb').read_text())
             self.assertIn(f'sha256 "{sha_124}"', (tap / 'Drafts/flux-markdown-official.rb').read_text())
             # Unrelated edit to tap cask must STILL be rejected!
-            subprocess.run(['git', 'checkout', '--', '.'], cwd=tap, check=True)
+            git_run(tap, 'checkout', '--', '.')
             (tap / 'Casks/flux-markdown.rb').write_text(orig_tap_before_fail + '# unrelated local edit\n')
             r_dirty = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.4'], cwd=repo, env=env, capture_output=True, text=True)
             self.assertNotEqual(r_dirty.returncode, 0)
@@ -984,7 +1004,7 @@ exit 99
         # B5-17 & B5-18: release.sh changelog extractor rejects duplicate Unreleased & internal-only + nested sub-bullets.
         rel_sh = (ROOT / 'scripts/release.sh').read_text(encoding='utf-8')
         m_rel = re.search(
-            r'python3 - "\$CHANGELOG_FILE" "\$NEW_FULL_VERSION" "\$DATE_STR" "\$TEMP_CHANGELOG" > "\$TMP_NOTES" <<\'PY\'\n(.*?)\nPY',
+            r'node - "\$CHANGELOG_FILE" "\$NEW_FULL_VERSION" "\$DATE_STR" "\$TEMP_CHANGELOG" > "\$TMP_NOTES" <<\'NODE_CHANGELOG\'\n(.*?)\nNODE_CHANGELOG',
             rel_sh, re.S,
         )
         self.assertIsNotNone(m_rel)
@@ -992,18 +1012,18 @@ exit 99
             tmp = Path(d)
             dup = tmp / 'dup.md'
             dup.write_text('## [Unreleased]\n- User fix\n\n## [Unreleased]\n- Other\n', encoding='utf-8')
-            r_dup = subprocess.run([sys.executable, '-c', m_rel.group(1), str(dup), '2.0.1', '2026-12-22', str(tmp / 'out1.md')], capture_output=True, text=True)
+            r_dup = subprocess.run(['node', '-', str(dup), '2.0.1', '2026-12-22', str(tmp / 'out1.md')], input=m_rel.group(1), cwd=ROOT, capture_output=True, text=True)
             self.assertNotEqual(r_dup.returncode, 0)
             self.assertIn('exactly 1', r_dup.stderr)
 
             internal_only = tmp / 'internal.md'
             internal_only.write_text('## [Unreleased]\n- **Build**: internal\n  - Internal detail\n', encoding='utf-8')
-            r_int = subprocess.run([sys.executable, '-c', m_rel.group(1), str(internal_only), '2.0.1', '2026-12-22', str(tmp / 'out2.md')], capture_output=True, text=True)
+            r_int = subprocess.run(['node', '-', str(internal_only), '2.0.1', '2026-12-22', str(tmp / 'out2.md')], input=m_rel.group(1), cwd=ROOT, capture_output=True, text=True)
             self.assertNotEqual(r_int.returncode, 0, f'Internal bullet with nested sub-bullet must fail: {r_int.stdout}')
 
             mixed = tmp / 'mixed.md'
             mixed.write_text('## [Unreleased]\n- **Build**: internal\n  - Secret child\n- **Fix**: visible change\n', encoding='utf-8')
-            r_mix = subprocess.run([sys.executable, '-c', m_rel.group(1), str(mixed), '2.0.1', '2026-12-22', str(tmp / 'out3.md')], capture_output=True, text=True)
+            r_mix = subprocess.run(['node', '-', str(mixed), '2.0.1', '2026-12-22', str(tmp / 'out3.md')], input=m_rel.group(1), cwd=ROOT, capture_output=True, text=True)
             self.assertEqual(r_mix.returncode, 0, r_mix.stderr)
             self.assertNotIn('Secret child', r_mix.stdout)
             self.assertIn('visible change', r_mix.stdout)

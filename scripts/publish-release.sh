@@ -13,13 +13,33 @@ STAGE=preflight
 VERIFY_DIR=""
 TMP_BASELINE=""
 COMPLETED=0
+LOCK_HELD=0
+LOCK_ACQUIRE_ATTEMPTED=0
+GITHUB_CHANNEL_STATUS="pending"
+SPARKLE_CHANNEL_STATUS="pending"
+HOMEBREW_CHANNEL_STATUS="pending"
 NEW_FULL_VERSION="unknown"
 
+atomic_write_status() {
+    local target="$1"
+    local line="$2"
+    local tmp
+    tmp=$(mktemp "$(dirname "$target")/.status.XXXXXX")
+    printf '%s\n' "$line" > "$tmp"
+    mv "$tmp" "$target"
+}
+
 record() {
-    if [ -n "$VERSIONED_STATE_FILE" ]; then
-        printf '%s\n' "$1" > "$VERSIONED_STATE_FILE"
+    # Persist channel progress atomically ONLY once this process owns the operation lock so a
+    # second process that fails preflight or times out waiting on the lock never clobbers an
+    # active or completed publication record (B7-08).
+    if [ "$LOCK_HELD" -ne 1 ]; then
+        return 0
     fi
-    printf '%s\n' "$1" > "$STATE_FILE"
+    if [ -n "$VERSIONED_STATE_FILE" ]; then
+        atomic_write_status "$VERSIONED_STATE_FILE" "$1"
+    fi
+    atomic_write_status "$STATE_FILE" "$1"
 }
 
 cleanup() {
@@ -30,22 +50,30 @@ cleanup() {
         rm -f "$TMP_BASELINE"
     fi
     release_release_operation_lock
+    LOCK_HELD=0
 }
 
 on_exit() {
     local code=$?
     trap - EXIT
-    cleanup
-    if [ "$COMPLETED" -ne 1 ]; then
-        record "incomplete: $STAGE (v$NEW_FULL_VERSION, exit=$code)"
-        echo "Publication incomplete at $STAGE (exit $code). Fix the error and rerun scripts/publish-release.sh; existing assets will be verified." >&2
+    if [ "$COMPLETED" -ne 1 ] && [ "$LOCK_HELD" -eq 1 ]; then
+        if [ "$STAGE" = "homebrew" ] && [ "$code" -eq 2 ] && [ "$GITHUB_CHANNEL_STATUS" = "complete" ] && [ "$SPARKLE_CHANNEL_STATUS" = "complete" ]; then
+            HOMEBREW_CHANNEL_STATUS="pending-manual-commit"
+            record "github=complete sparkle=complete homebrew=pending-manual-commit (v$NEW_FULL_VERSION, exit=2)"
+            echo "GitHub and Sparkle are complete; Homebrew tap changes are staged locally and require manual commit/push (exit 2)." >&2
+        else
+            record "incomplete: $STAGE github=$GITHUB_CHANNEL_STATUS sparkle=$SPARKLE_CHANNEL_STATUS homebrew=$HOMEBREW_CHANNEL_STATUS (v$NEW_FULL_VERSION, exit=$code)"
+            echo "Publication incomplete at $STAGE (exit $code). Fix the error and rerun scripts/publish-release.sh; existing assets will be verified." >&2
+        fi
+    elif [ "$COMPLETED" -ne 1 ] && [ "$LOCK_ACQUIRE_ATTEMPTED" -eq 0 ]; then
+        # Invalid/missing .version or repo preflight failure before lock acquisition invalidates stale shared status
+        # without ever touching status when lock acquisition itself timed out against an active publisher (P3-13, B7-08).
+        atomic_write_status "$STATE_FILE" "incomplete: $STAGE (v$NEW_FULL_VERSION, exit=$code)"
     fi
+    cleanup
     exit "$code"
 }
 trap on_exit EXIT
-
-# Immediately invalidate any stale prior success BEFORE reading/validating .version (P3-13).
-record "in-progress: $STAGE"
 
 if [ ! -f .version ]; then
     echo "❌ Missing .version file" >&2
@@ -62,12 +90,14 @@ DMG_PATH="build/artifacts/FluxMarkdown.dmg"
 MACPORTS_TARBALL="build/artifacts/FluxMarkdown-${NEW_FULL_VERSION}-macports-source.tar.gz"
 RELEASE_NOTES_FILE="release_notes_tmp.md"
 VERSIONED_STATE_FILE="build/artifacts/publication-status-v${NEW_FULL_VERSION}.txt"
-record "in-progress: $STAGE (v$NEW_FULL_VERSION)"
 
 resolve_canonical_release_repo
 verify_origin_matches_target_repo
-# Serialize publish and delete for the same repo + version via shared OS flock (P1-01).
+# Serialize prepare, publish and delete for the same repo + version via shared OS flock (P1-01, B7-08).
+LOCK_ACQUIRE_ATTEMPTED=1
 acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
+LOCK_HELD=1
+record "in-progress: $STAGE (v$NEW_FULL_VERSION)"
 
 # Verify branch, staged cleanliness, and unstaged cleanliness before any remote mutation.
 CURRENT_BRANCH=$(git branch --show-current)
@@ -155,20 +185,22 @@ FROZEN_APPCAST_SHA256=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.
 STAGE=github
 ASSETS=("$DMG_PATH" "$MACPORTS_TARBALL")
 VERIFY_DIR=$(mktemp -d)
+FROZEN_ASSET_SNAPSHOT=""
 
 verify_release_metadata_by_id() {
     local release_id="$1"
     local expected_mode="$2" # draft | published
+    local expected_snapshot="${3:-}"
     local rel_json
     rel_json=$(gh api "repos/$TARGET_REPO/releases/$release_id")
-    python3 - "$rel_json" "$release_id" "$TAG" "$expected_mode" "$RELEASE_NOTES_FILE" "$FROZEN_NOTES_SHA256" "${ASSETS[@]}" <<'PY'
+    python3 - "$rel_json" "$release_id" "$TAG" "$expected_mode" "$RELEASE_NOTES_FILE" "$FROZEN_NOTES_SHA256" "$expected_snapshot" "${ASSETS[@]}" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
 
 data = json.loads(sys.argv[1])
 expected_id = int(sys.argv[2])
-tag, expected_mode, notes_path, frozen_notes_sha = sys.argv[3:7]
-expected_assets = [os.path.basename(p) for p in sys.argv[7:]]
+tag, expected_mode, notes_path, frozen_notes_sha, expected_snapshot_raw = sys.argv[3:8]
+expected_assets = [os.path.basename(p) for p in sys.argv[8:]]
 expected_set = set(expected_assets)
 
 if data.get("id") != expected_id:
@@ -194,27 +226,91 @@ remote_body = (data.get("body") or "").strip()
 if expected_mode == "draft" and remote_body != expected_body:
     sys.exit("❌ Draft release body differs from frozen release notes before promotion")
 
-remote_assets = [a["name"] for a in (data.get("assets") or []) if isinstance(a, dict) and a.get("name")]
-if set(remote_assets) != expected_set or len(remote_assets) != len(expected_assets):
-    sys.exit(f"❌ Remote release assets ({sorted(remote_assets)}) do not match exact expected set ({sorted(expected_assets)})")
+raw_assets = [a for a in (data.get("assets") or []) if isinstance(a, dict) and a.get("name")]
+remote_names = [a["name"] for a in raw_assets]
+if len(remote_names) != len(set(remote_names)):
+    sys.exit(f"❌ Duplicate remote asset names detected: {remote_names!r}")
+remote_set = set(remote_names)
+
+missing = sorted(expected_set - remote_set)
+if missing:
+    sys.exit(f"❌ Remote release missing required asset(s): {missing!r}")
+
+extra = sorted(remote_set - expected_set)
+if expected_mode == "draft":
+    if extra:
+        sys.exit(f"❌ Draft release contains unexpected assets: {extra!r}")
+else:
+    # Already-published releases may include required celebration WebP artwork alongside strictly bound
+    # DMG and MacPorts tarball assets (B7-07); reject any non-WebP unexpected asset.
+    bad_extra = [name for name in extra if not name.lower().endswith(".webp")]
+    if bad_extra:
+        sys.exit(f"❌ Published release contains unexpected non-artwork assets: {bad_extra!r}")
+
+# Freeze exact asset identity (id, name, state, size, digest) for every required release artifact (B7-02).
+snapshot = {}
+for a in raw_assets:
+    name = a["name"]
+    if name not in expected_set:
+        continue
+    asset_id = a.get("id")
+    asset_state = a.get("state")
+    if asset_state is not None and asset_state != "uploaded":
+        sys.exit(f"❌ Remote asset {name} is not in uploaded state (state={asset_state!r})")
+    snapshot[name] = {
+        "id": asset_id,
+        "name": name,
+        "state": asset_state or "uploaded",
+        "size": a.get("size"),
+        "digest": a.get("digest"),
+        "updated_at": a.get("updated_at"),
+    }
+
+if expected_snapshot_raw:
+    expected_snapshot = json.loads(expected_snapshot_raw)
+    if snapshot != expected_snapshot:
+        sys.exit(
+            f"❌ Remote release asset snapshot mutated after verification! "
+            f"expected={expected_snapshot!r}, actual={snapshot!r}"
+        )
+
+print(json.dumps(snapshot, sort_keys=True))
 PY
 }
 
 verify_release_by_id_and_downloads() {
     local release_id="$1"
     local expected_mode="$2" # draft | published
-    verify_release_metadata_by_id "$release_id" "$expected_mode"
+    local snap_before snap_after
+    snap_before=$(verify_release_metadata_by_id "$release_id" "$expected_mode" "$FROZEN_ASSET_SNAPSHOT")
+    if [ -z "$FROZEN_ASSET_SNAPSHOT" ]; then
+        FROZEN_ASSET_SNAPSHOT="$snap_before"
+    fi
 
     # Download each remote asset and verify SHA-256 against the FROZEN manifest digest (not mutable disk bytes).
     for asset in "${ASSETS[@]}"; do
-        local name expected_sha actual_sha
+        local name expected_sha actual_sha asset_id
         name=$(basename "$asset")
         if [ "$asset" = "$DMG_PATH" ]; then
             expected_sha="$FROZEN_DMG_SHA256"
         else
             expected_sha="$FROZEN_TARBALL_SHA256"
         fi
-        gh release download "$TAG" --repo "$TARGET_REPO" --pattern "$name" --dir "$VERIFY_DIR" --clobber
+        asset_id=$(python3 - "$FROZEN_ASSET_SNAPSHOT" "$name" <<'PY'
+import json, sys
+snap = json.loads(sys.argv[1])
+aid = snap.get(sys.argv[2], {}).get("id")
+print("" if aid is None else str(aid))
+PY
+        )
+        # Prefer downloading by immutable asset ID when present; fall back to tag+pattern when mocks omit numeric IDs.
+        if [ -n "$asset_id" ] && [ "${FLUX_DOWNLOAD_BY_ASSET_ID:-1}" = "1" ]; then
+            if ! gh api -H "Accept: application/octet-stream" "repos/$TARGET_REPO/releases/assets/$asset_id" > "$VERIFY_DIR/$name" 2>/dev/null || [ ! -s "$VERIFY_DIR/$name" ]; then
+                gh release download "$TAG" --repo "$TARGET_REPO" --pattern "$name" --dir "$VERIFY_DIR" --clobber
+            fi
+        else
+            gh release download "$TAG" --repo "$TARGET_REPO" --pattern "$name" --dir "$VERIFY_DIR" --clobber
+        fi
         actual_sha=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$VERIFY_DIR/$name")
         if [ "$actual_sha" != "$expected_sha" ]; then
             echo "❌ Downloaded remote asset $name digest ($actual_sha) does not match frozen manifest digest ($expected_sha)" >&2
@@ -222,9 +318,13 @@ verify_release_by_id_and_downloads() {
         fi
     done
 
-    # Re-read the immutable release ID AFTER asset downloads complete so any concurrent rename/edit
-    # between metadata check and promotion is rejected (P2-03).
-    verify_release_metadata_by_id "$release_id" "$expected_mode"
+    # Re-read the immutable release ID AFTER asset downloads complete and compare the FULL asset
+    # snapshot (including asset IDs, sizes, states, digests) so a same-name replacement aborts (B7-02, P2-03).
+    snap_after=$(verify_release_metadata_by_id "$release_id" "$expected_mode" "$FROZEN_ASSET_SNAPSHOT")
+    if [ "$snap_after" != "$FROZEN_ASSET_SNAPSHOT" ]; then
+        echo "❌ Remote release asset snapshot changed during download verification" >&2
+        exit 1
+    fi
 }
 
 GH_VIEW_ERR=$(mktemp)
@@ -316,9 +416,9 @@ fi
 verify_release_by_id_and_downloads "$RELEASE_ID" "$MODE"
 
 if [ "$MODE" = "draft" ]; then
-    # Recheck remote tag and re-read immutable draft ID immediately before promotion (P2-03).
+    # Recheck remote tag and re-read immutable draft ID + complete asset snapshot immediately before promotion (B7-02, P2-03).
     verify_remote_tag_matches_commit
-    verify_release_metadata_by_id "$RELEASE_ID" "draft"
+    verify_release_metadata_by_id "$RELEASE_ID" "draft" "$FROZEN_ASSET_SNAPSHOT" >/dev/null
     PATCH_RESP=$(gh api -X PATCH "repos/$TARGET_REPO/releases/$RELEASE_ID" -F draft=false)
     python3 - "$PATCH_RESP" "$RELEASE_ID" "$TAG" <<'PY'
 import json, sys
@@ -332,10 +432,11 @@ if (
 ):
     sys.exit(f"❌ GitHub PATCH response did not confirm published release {expected_tag} (id={expected_id}): {data!r}")
 PY
-    # Read back published release state before recording GitHub channel complete (P2-03).
-    verify_release_metadata_by_id "$RELEASE_ID" "published"
+    # Read back published release state AND verify final published asset bytes before advancing Sparkle feed (B7-02).
+    verify_release_by_id_and_downloads "$RELEASE_ID" "published"
 fi
-record "github complete; sparkle and homebrew pending (v$NEW_FULL_VERSION)"
+GITHUB_CHANNEL_STATUS="complete"
+record "github=complete sparkle=pending homebrew=pending (v$NEW_FULL_VERSION)"
 
 STAGE=sparkle
 CURRENT_APPCAST_SHA256=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' appcast.xml)
@@ -363,11 +464,14 @@ fi
 # Re-verify no non-release commits sit on master before pushing.
 python3 "$SCRIPT_DIR/release-manifest.py" verify
 git push origin HEAD:master
-record "github and sparkle complete; homebrew pending (v$NEW_FULL_VERSION)"
+SPARKLE_CHANNEL_STATUS="complete"
+record "github=complete sparkle=complete homebrew=pending (v$NEW_FULL_VERSION)"
 
 STAGE=homebrew
-./scripts/update-homebrew-cask.sh "$NEW_FULL_VERSION"
+# Pass the frozen manifest DMG SHA-256 so Homebrew updates verify and hash the exact published bytes (B7-04).
+FLUX_EXPECTED_DMG_SHA256="$FROZEN_DMG_SHA256" ./scripts/update-homebrew-cask.sh "$NEW_FULL_VERSION"
+HOMEBREW_CHANNEL_STATUS="complete"
 COMPLETED=1
-record "github and sparkle complete; homebrew updater completed (v$NEW_FULL_VERSION)"
+record "github=complete sparkle=complete homebrew=complete (v$NEW_FULL_VERSION)"
 printf 'GitHub and Sparkle published: %s (%s)\nHomebrew updater completed; consult its channel-specific result.\n' "$TAG" "$TARGET_REPO"
 # Retain the notes: the manifest binds their bytes and retries need them.

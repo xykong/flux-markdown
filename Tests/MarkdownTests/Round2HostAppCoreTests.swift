@@ -2,6 +2,18 @@ import AppKit
 import XCTest
 
 final class Round2HostAppCoreTests: XCTestCase {
+    private var isolation: TestEnvironmentIsolationGuard!
+
+    override func setUp() {
+        super.setUp()
+        isolation = TestEnvironmentIsolationGuard(label: "r2-host")
+    }
+
+    override func tearDown() {
+        isolation?.tearDown()
+        isolation = nil
+        super.tearDown()
+    }
 
     // MARK: - S1-01 & S1-31: CLI launch-arg prefix filtering, `--` preservation, unknown long flags & --register-only
 

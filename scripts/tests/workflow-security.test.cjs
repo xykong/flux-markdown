@@ -824,3 +824,52 @@ test('B5-21: classify-issues joins split output_text parts without newlines and 
   await runScript(refusalGithub, context, {}, refusalFetch, makeEnv('Crash', 'Repro'));
   assert.deepEqual(refusalLabels, [], 'Mixed refusal + output_text must fail closed with zero labels');
 });
+
+test('B7-22: label-merged-pr excludes lazy blockquotes, >=5-space list code, HTML blocks/attrs, link titles, ref-defs, and cross-paragraph matches', async () => {
+  const wf = parseWorkflowYaml('label-merged-pr.yml');
+  const script = wf.jobs['mark-pending-release-on-merge'].steps[0].with.script;
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runScript = new AsyncFunction('github', 'context', 'core', script);
+
+  const runBody = async (body) => {
+    const labeled = [];
+    const github = {
+      rest: {
+        issues: {
+          get: async ({ issue_number }) => ({ data: { number: issue_number, labels: [] } }),
+          addLabels: async ({ issue_number, labels }) => { labeled.push([issue_number, labels]); },
+        },
+      },
+    };
+    const context = {
+      repo: { owner: 'xykong', repo: 'flux-markdown' },
+      payload: {
+        repository: { default_branch: 'master' },
+        pull_request: { number: 600, merged: true, base: { ref: 'master' }, body },
+      },
+    };
+    await runScript(github, context, { setFailed: (m) => { throw new Error(m); } });
+    return labeled.map(([n]) => n);
+  };
+
+  // Lazy blockquote continuation (#53 excluded, #54 included)
+  assert.deepEqual(await runBody('> Example\nFixes #53\n\nFixes #54'), [54]);
+  // List marker with >=5 spaces -> indented code block inside list item (#63 excluded)
+  assert.deepEqual(await runBody('-     Fixes #63\n-   Fixes #64'), [64]);
+  // HTML blocks (<pre>, <details>, <div>) excluded
+  assert.deepEqual(await runBody('<pre>\nFixes #51\n</pre>\n\n<div>\nFixes #52\n</div>\n\nFixes #55'), [55]);
+  // Link titles (double/single/paren quotes), reference definitions, images, and inline HTML attrs excluded
+  assert.deepEqual(
+    await runBody(
+      '[manual](guide.md "Fixes #58")\n' +
+      "[manual](guide.md 'Fixes #59')\n" +
+      '[manual](guide.md (Fixes #60))\n' +
+      '![Fixes #61](img.png "Fixes #62")\n' +
+      '<a title="Fixes #65">doc</a>\n\n' +
+      '[ref]: guide.md "Fixes #66"\n\n' +
+      'Fixes\n\n#67\n\n' +
+      'Fixes [#70](https://github.com/xykong/flux-markdown/issues/70) and Fixes <https://github.com/xykong/flux-markdown/issues/71>'
+    ),
+    [70, 71]
+  );
+});

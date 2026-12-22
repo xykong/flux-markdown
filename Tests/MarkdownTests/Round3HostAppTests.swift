@@ -6,8 +6,16 @@ import AppKit
 final class Round3HostAppTests: XCTestCase {
 
     private var tempDirs: [URL] = []
+    private var isolation: TestEnvironmentIsolationGuard!
+
+    override func setUp() {
+        super.setUp()
+        isolation = TestEnvironmentIsolationGuard(label: "r3host")
+    }
 
     override func tearDown() {
+        isolation?.tearDown()
+        isolation = nil
         FeedbackAttachmentJob.directoryOverride = nil
         ErrorFeedback.reportPrepared = nil
         SafePasteboard.writerOverride = nil

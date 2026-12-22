@@ -9,7 +9,24 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SOURCE_APP="${1:-}"
 WORK_DIR=""
 HTTP_PID=""
+HTTP_LSTART=""
 SUCCESS=0
+
+pid_lstart() {
+    LC_ALL=C /bin/ps -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//'
+}
+pid_ppid() {
+    LC_ALL=C /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' '
+}
+stop_owned_http_server() {
+    [ -n "$HTTP_PID" ] && [ -n "$HTTP_LSTART" ] || return 0
+    if [ "$(pid_lstart "$HTTP_PID")" = "$HTTP_LSTART" ] && [ "$(pid_ppid "$HTTP_PID")" = "$$" ]; then
+        kill -TERM "$HTTP_PID" >/dev/null 2>&1 || true
+        wait "$HTTP_PID" 2>/dev/null || true
+    fi
+    HTTP_PID=""
+    HTTP_LSTART=""
+}
 
 SIGNAL_EXIT=0
 cleanup() {
@@ -19,10 +36,7 @@ cleanup() {
         code="$SIGNAL_EXIT"
     fi
     if [ "$SUCCESS" -ne 1 ]; then
-        if [ -n "$HTTP_PID" ]; then
-            kill "$HTTP_PID" >/dev/null 2>&1 || true
-            wait "$HTTP_PID" 2>/dev/null || true
-        fi
+        stop_owned_http_server
         if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
             rm -rf "$WORK_DIR"
         fi
@@ -147,15 +161,17 @@ SERVER_INFO="$WORK_DIR/server.json"
 SERVER_PID_FILE="$WORK_DIR/server.pid"
 
 python3 -c '
-import functools, http.server, json, os, pathlib, socketserver, sys
+import functools, http.server, json, os, pathlib, socketserver, subprocess, sys
 serve_dir, info_path, pid_path = sys.argv[1:4]
 handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=serve_dir)
 class QuietServer(socketserver.TCPServer):
     allow_reuse_address = True
 with QuietServer(("127.0.0.1", 0), handler) as httpd:
     port = httpd.server_address[1]
-    pathlib.Path(pid_path).write_text(str(os.getpid()), encoding="utf-8")
-    pathlib.Path(info_path).write_text(json.dumps({"host": "127.0.0.1", "port": port}), encoding="utf-8")
+    pid = os.getpid()
+    lstart = " ".join(subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "lstart="], text=True, env=dict(os.environ, LC_ALL="C")).split())
+    pathlib.Path(pid_path).write_text(str(pid), encoding="utf-8")
+    pathlib.Path(info_path).write_text(json.dumps({"host": "127.0.0.1", "port": port, "pid": pid, "lstart": lstart}), encoding="utf-8")
     httpd.serve_forever()
 ' "$SERVE_DIR" "$SERVER_INFO" "$SERVER_PID_FILE" >/dev/null 2>&1 &
 HTTP_PID=$!
@@ -164,6 +180,7 @@ PORT=""
 for _ in $(seq 1 50); do
     if [ -s "$SERVER_INFO" ]; then
         PORT=$(python3 -c 'import json, pathlib, sys; print(json.loads(pathlib.Path(sys.argv[1]).read_text())["port"])' "$SERVER_INFO")
+        HTTP_LSTART=$(python3 -c 'import json, pathlib, sys; print(json.loads(pathlib.Path(sys.argv[1]).read_text()).get("lstart", ""))' "$SERVER_INFO")
         break
     fi
     sleep 0.05
@@ -390,28 +407,52 @@ fi
 /usr/bin/codesign --verify --deep --strict "$OLD_APP"
 
 if [ "${FLUX_LOCAL_UPDATE_STOP_SERVER:-0}" = "1" ]; then
-    kill "$HTTP_PID" >/dev/null 2>&1 || true
-    wait "$HTTP_PID" 2>/dev/null || true
-    HTTP_PID=""
+    stop_owned_http_server
+else
+    # Generate identity-checked cleanup helper so stale PIDs are never signaled after reuse (B7-26).
+    cat > "$WORK_DIR/stop-server.sh" <<STOP_EOF
+#!/bin/bash
+set -euo pipefail
+export LC_ALL=C
+python3 - "$SERVER_INFO" <<'PY'
+import json, os, pathlib, signal, subprocess, sys
+info = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
+pid = int(info['pid'])
+expected_lstart = ' '.join(str(info.get('lstart', '')).split())
+if not expected_lstart:
+    sys.exit(0)
+try:
+    cur_lstart = ' '.join(subprocess.check_output(['/bin/ps', '-p', str(pid), '-o', 'lstart='], text=True, stderr=subprocess.DEVNULL).split())
+    cur_cmd = subprocess.check_output(['/bin/ps', '-p', str(pid), '-o', 'args='], text=True, stderr=subprocess.DEVNULL)
+except subprocess.CalledProcessError:
+    sys.exit(0)
+if cur_lstart == expected_lstart and 'SimpleHTTPRequestHandler' in cur_cmd:
+    os.kill(pid, signal.SIGTERM)
+PY
+STOP_EOF
+    chmod 700 "$WORK_DIR/stop-server.sh"
 fi
 
 SUCCESS=1
 echo "✅ Isolated local update fixture prepared (zero mutations to repo or /Applications)."
+echo "⚠️  ACCOUNT ISOLATION WARNING (B7-36): The prepared bundle keeps CFBundleIdentifier=com.xykong.Markdown."
+echo "   Preparing it is read-only, but LAUNCHING it shares user defaults, Sparkle caches, and launchd jobs"
+echo "   with the installed app. Only launch it in a dedicated test macOS user account or snapshot VM."
 echo ""
 echo "   Disposable old app: $OLD_APP (v$OLD_VERSION, build $OLD_BUILD)"
 echo "   Signed update zip:  $UPDATE_ZIP (v$ORIG_VERSION, build $ORIG_BUILD, $UPDATE_SIZE bytes)"
 echo "   Local appcast:      $APPCAST_PATH"
 echo "   Loopback feed URL:  $APPCAST_FEED_URI"
 if [ -n "$HTTP_PID" ]; then
-    echo "   Loopback server PID: $HTTP_PID"
+    echo "   Loopback server PID: $HTTP_PID (start: $HTTP_LSTART)"
 fi
 echo ""
-echo "🧪 To run manually:"
+echo "🧪 To run manually (inside an isolated test account / VM only):"
 echo "   open '$OLD_APP'"
 echo ""
 echo "🗑️  Cleanup when finished:"
 if [ -n "$HTTP_PID" ]; then
-    echo "   kill $HTTP_PID 2>/dev/null || true; rm -rf '$WORK_DIR'"
+    echo "   '$WORK_DIR/stop-server.sh' && rm -rf '$WORK_DIR'"
 else
     echo "   rm -rf '$WORK_DIR'"
 fi

@@ -49,11 +49,17 @@ test('signed payload and business status are checked', async () => {
   await assert.rejects(sendMessage({}, { url: 'https://open.feishu.cn/open-apis/bot/v2/hook/example', fetchImpl: async () => ({ ok: true, json: async () => ({ code: 19024 }) }) }), /19024/);
 });
 
-test('transient HTTP failures retry; timeout and business errors do not', async () => {
+test('429 rate limits retry; 5xx, timeout and business errors do not auto-resend (B7-23)', async () => {
   let calls = 0;
-  const opts = { url: 'https://open.feishu.cn/open-apis/bot/v2/hook/example', sleep: async () => {}, fetchImpl: async () => { calls++; return calls < 3 ? { ok: false, status: 503 } : { ok: true, json: async () => ({ StatusCode: 0 }) }; } };
+  const opts = { url: 'https://open.feishu.cn/open-apis/bot/v2/hook/example', sleep: async () => {}, fetchImpl: async () => { calls++; return calls < 3 ? { ok: false, status: 429 } : { ok: true, json: async () => ({ StatusCode: 0 }) }; } };
   await sendMessage({}, opts);
   assert.equal(calls, 3);
+  calls = 0;
+  await assert.rejects(
+    sendMessage({}, { ...opts, fetchImpl: async () => { calls++; return { ok: false, status: 503 }; } }),
+    /HTTP 503; delivery unknown \(not automatically resent\)/
+  );
+  assert.equal(calls, 1, '5xx response must never be auto-resent because gateway may have accepted downstream');
   calls = 0;
   await assert.rejects(sendMessage({}, { ...opts, fetchImpl: async () => { calls++; throw new Error('secret URL'); } }), /network/);
   assert.equal(calls, 1);

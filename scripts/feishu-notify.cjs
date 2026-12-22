@@ -271,7 +271,12 @@ async function sendMessage(message, { url, secret = '', fetchImpl = fetch, now =
       throw new Error('Feishu network request failed; delivery unknown (not automatically resent)');
     }
     if (!response.ok) {
-      if ((response.status === 429 || response.status >= 500) && attempt < 2) { await sleep(1000 * 2 ** attempt); continue; }
+      // Only auto-retry explicit pre-acceptance rate limits (429). A 5xx gateway/upstream error may occur
+      // AFTER downstream acceptance, so resending automatically could deliver duplicates (B7-23).
+      if (response.status === 429 && attempt < 2) { await sleep(1000 * 2 ** attempt); continue; }
+      if (response.status >= 500) {
+        throw new Error(`Feishu HTTP ${response.status}; delivery unknown (not automatically resent)`);
+      }
       throw new Error(`Feishu HTTP ${response.status}`);
     }
     let result;

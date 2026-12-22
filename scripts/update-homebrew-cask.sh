@@ -83,6 +83,7 @@ TAP_LOCK_FILE="$TAP_DIR/.flux-cask-update.flock"
 TAP_LOCK_ACQUIRED=false
 TAP_LOCK_TIMEOUT="${FLUX_HOMEBREW_LOCK_TIMEOUT:-60}"
 verify_mount=""
+DMG_SNAPSHOT_DIR=""
 
 release_tap_lock() {
     if [ "$TAP_LOCK_ACQUIRED" = true ]; then
@@ -92,14 +93,24 @@ release_tap_lock() {
     fi
 }
 
-cleanup_mount() {
+unmount_dmg() {
     if [ -n "${verify_mount:-}" ] && [ -d "$verify_mount" ]; then
         hdiutil detach "$verify_mount" -quiet >/dev/null 2>&1 || true
         rmdir "$verify_mount" 2>/dev/null || true
+        verify_mount=""
     fi
+    if [ -n "${DMG_SNAPSHOT_DIR:-}" ] && [ -d "$DMG_SNAPSHOT_DIR" ]; then
+        rm -rf "$DMG_SNAPSHOT_DIR" 2>/dev/null || true
+        DMG_SNAPSHOT_DIR=""
+    fi
+}
+
+cleanup_all() {
+    unmount_dmg
     release_tap_lock
 }
-trap cleanup_mount EXIT
+# Keep FD 7 tap lock held through rendering, atomic replacement, commit, push, and remote readback (B7-03).
+trap cleanup_all EXIT
 
 if [ -L "$TAP_LOCK_FILE" ] || [ -d "$TAP_LOCK_FILE" ]; then
     echo "❌ Refusing unsafe Homebrew tap lock path: $TAP_LOCK_FILE" >&2
@@ -148,9 +159,30 @@ done
 echo "🍺 Updating Homebrew Cask for v$VERSION..."
 echo ""
 
-SHA256=$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')
+# Snapshot the DMG into a private read-only copy so hashing and mounting inspect the exact same
+# immutable bytes, and bind against FLUX_EXPECTED_DMG_SHA256 (or versioned release manifest) (B7-04).
+DMG_SNAPSHOT_DIR=$(mktemp -d)
+DMG_SNAPSHOT="$DMG_SNAPSHOT_DIR/FluxMarkdown.dmg"
+cp "$DMG_PATH" "$DMG_SNAPSHOT"
+chmod 0444 "$DMG_SNAPSHOT"
+
+SHA256=$(shasum -a 256 "$DMG_SNAPSHOT" | awk '{print $1}')
 if ! [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
-    echo "❌ Error: Failed to calculate valid 64-hex SHA256 for $DMG_PATH (got: '$SHA256')" >&2
+    echo "❌ Error: Failed to calculate valid 64-hex SHA256 for $DMG_SNAPSHOT (got: '$SHA256')" >&2
+    exit 1
+fi
+EXPECTED_DMG_SHA="${FLUX_EXPECTED_DMG_SHA256:-}"
+if [ -z "$EXPECTED_DMG_SHA" ] && [ -f "build/artifacts/release-manifest-v${VERSION}.json" ]; then
+    EXPECTED_DMG_SHA=$(python3 - "build/artifacts/release-manifest-v${VERSION}.json" <<'PY'
+import json, sys
+from pathlib import Path
+m = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+print(m.get('sha256', {}).get('build/artifacts/FluxMarkdown.dmg', ''))
+PY
+    )
+fi
+if [ -n "$EXPECTED_DMG_SHA" ] && [ "$SHA256" != "$EXPECTED_DMG_SHA" ]; then
+    echo "❌ Error: DMG snapshot SHA-256 ($SHA256) does not match frozen release SHA-256 ($EXPECTED_DMG_SHA); refusing cask update." >&2
     exit 1
 fi
 echo "✅ Calculated SHA256: $SHA256"
@@ -190,13 +222,13 @@ PY_RESUME
     fi
 fi
 
-if ! hdiutil imageinfo "$DMG_PATH" >/dev/null 2>&1; then
+if ! hdiutil imageinfo "$DMG_SNAPSHOT" >/dev/null 2>&1; then
     echo "❌ Invalid DMG; refusing cask update" >&2
     exit 1
 fi
 
 verify_mount=$(mktemp -d)
-hdiutil attach "$DMG_PATH" -mountpoint "$verify_mount" -nobrowse -readonly -quiet
+hdiutil attach "$DMG_SNAPSHOT" -mountpoint "$verify_mount" -nobrowse -readonly -quiet
 if [ ! -x "$verify_mount/install-flux-markdown.sh" ]; then
     echo "❌ DMG lacks the executable vendor installer; refusing migration" >&2
     exit 1
@@ -212,17 +244,18 @@ if [ "$MOUNTED_ID" != "com.xykong.Markdown" ] || [ "$MOUNTED_VER" != "$VERSION" 
     echo "❌ Mounted DMG app mismatch (id='$MOUNTED_ID', version='$MOUNTED_VER', expected com.xykong.Markdown / $VERSION)" >&2
     exit 1
 fi
-cleanup_mount
-trap - EXIT
+# Unmount the snapshot only — keep FD 7 tap lock AND EXIT trap active through commit & remote verification (B7-03).
+unmount_dmg
 
 # 2. Render AND strictly validate BOTH cask files in memory BEFORE writing either file atomically.
 echo "🔧 Rendering, validating, and converging BOTH tap cask and official cask draft..."
-python3 - "$VERSION" "$SHA256" "$CASK_FILE" "$OFFICIAL_CASK_FILE" <<'PY_CASK'
+DIGESTS_FILE=$(mktemp)
+python3 - "$VERSION" "$SHA256" "$CASK_FILE" "$OFFICIAL_CASK_FILE" "$DIGESTS_FILE" <<'PY_CASK'
 from __future__ import annotations
 
-import os, pathlib, re, signal, stat, sys, tempfile
+import hashlib, os, pathlib, re, signal, stat, sys, tempfile
 
-version, checksum, tap_path_str, official_path_str = sys.argv[1:5]
+version, checksum, tap_path_str, official_path_str, digests_out_path = sys.argv[1:6]
 expected_download_url = 'https://github.com/xykong/flux-markdown/releases/download/v#{version}/FluxMarkdown.dmg'
 expected_tap_livecheck_url = 'https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml'
 
@@ -503,9 +536,20 @@ finally:
 if deferred_sig:
     raise SystemExit(128 + deferred_sig[0])
 
-# Verify BOTH cask files on disk match the exact expected version & SHA-256 after swap (P2-08).
-validate_rendered_cask(str(tap_path), tap_path.read_text(encoding="utf-8"), role="tap")
-validate_rendered_cask(str(official_path), official_path.read_text(encoding="utf-8"), role="official")
+# Verify BOTH cask files on disk match the exact rendered bytes & record exact SHA-256 digests (B7-03, P2-08).
+actual_tap_bytes = tap_path.read_bytes()
+actual_official_bytes = official_path.read_bytes()
+if actual_tap_bytes != expected_tap_bytes:
+    sys.exit(f"❌ Post-swap digest mismatch on {tap_path}")
+if actual_official_bytes != updated_official_bytes:
+    sys.exit(f"❌ Post-swap digest mismatch on {official_path}")
+validate_rendered_cask(str(tap_path), actual_tap_bytes.decode("utf-8"), role="tap")
+validate_rendered_cask(str(official_path), actual_official_bytes.decode("utf-8"), role="official")
+pathlib.Path(digests_out_path).write_text(
+    f"RENDERED_TAP_SHA256={hashlib.sha256(expected_tap_bytes).hexdigest()}\n"
+    f"RENDERED_OFFICIAL_SHA256={hashlib.sha256(updated_official_bytes).hexdigest()}\n",
+    encoding="utf-8",
+)
 
 if need_tap:
     print(f"✅ Tap cask updated: {tap_path}")
@@ -518,9 +562,25 @@ else:
     print(f"✅ Official cask already up to date: {official_path}")
 PY_CASK
 
+# Load exact rendered SHA-256 digests so commit and remote verification bind to OUR rendered bytes (B7-03).
+# shellcheck disable=SC1090
+source "$DIGESTS_FILE"
+rm -f "$DIGESTS_FILE"
+
+verify_worktree_matches_rendered() {
+    local cur_tap cur_off
+    cur_tap=$(shasum -a 256 "$TAP_DIR/$CASK_REL" | awk '{print $1}')
+    cur_off=$(shasum -a 256 "$TAP_DIR/$OFFICIAL_REL" | awk '{print $1}')
+    if [ "$cur_tap" != "$RENDERED_TAP_SHA256" ] || [ "$cur_off" != "$RENDERED_OFFICIAL_SHA256" ]; then
+        echo "❌ Cask files changed on disk after rendering (expected tap=$RENDERED_TAP_SHA256 official=$RENDERED_OFFICIAL_SHA256, got tap=$cur_tap official=$cur_off); refusing commit/push." >&2
+        exit 1
+    fi
+}
+
 echo ""
 
 cd "$TAP_DIR"
+verify_worktree_matches_rendered
 
 TARGET_FILES=("$CASK_REL" "$OFFICIAL_REL")
 CHANGED_FILES=()
@@ -560,6 +620,7 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
         echo ""
 
         if [[ $REPLY =~ ^[Yy]$ ]]; then
+            verify_worktree_matches_rendered
             git add -- "${CHANGED_FILES[@]}"
             "${COMMIT_CMD[@]}"
             git push origin HEAD:master
@@ -572,10 +633,12 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
     fi
 fi
 
-# Even when no local diff existed, verify remote origin/master matches BOTH cask files.
+# Verify BOTH remote origin/master blobs match our EXACT rendered SHA-256 digests (B7-03).
 git fetch origin master
-if ! git diff --quiet FETCH_HEAD -- "${TARGET_FILES[@]}"; then
-    echo "❌ Cask files differ from the published tap; commit/push the prepared changes before reporting success." >&2
+REMOTE_TAP_SHA=$(git show "FETCH_HEAD:$CASK_REL" | shasum -a 256 | awk '{print $1}')
+REMOTE_OFF_SHA=$(git show "FETCH_HEAD:$OFFICIAL_REL" | shasum -a 256 | awk '{print $1}')
+if [ "$REMOTE_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$REMOTE_OFF_SHA" != "$RENDERED_OFFICIAL_SHA256" ]; then
+    echo "❌ Remote published tap cask blobs do not match rendered v$VERSION digests; commit/push the prepared changes before reporting success." >&2
     exit 2
 fi
 echo "✅ Both cask files match the published tap."

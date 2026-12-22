@@ -5,19 +5,6 @@ enum DiagramBlockerEngine: String, Codable, Equatable {
     case vega
     case graphviz
     case typst
-
-    var failureKind: FailureKind {
-        switch self {
-        case .mermaid: return .mermaid
-        case .vega: return .vega
-        case .graphviz: return .graphviz
-        case .typst: return .typst
-        }
-    }
-
-    static func failureKind(for engine: DiagramBlockerEngine?) -> FailureKind {
-        engine?.failureKind ?? .diagram
-    }
 }
 
 enum RendererExportFailure: Error {

@@ -86,12 +86,42 @@ stream_dead=0
 baseline_pid=
 baseline_lstart=
 finished=0
+packaging_failed=0
 
 pid_lstart() {
   /bin/ps -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//'
 }
+pid_lstart_retry() {
+  local pid=$1 val i=0
+  while [ "$i" -lt 4 ]; do
+    val=$(pid_lstart "$pid")
+    if [ -n "$val" ]; then printf '%s' "$val"; return 0; fi
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.05
+    i=$((i+1))
+  done
+}
 pid_ppid() {
   /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' '
+}
+wait_bounded() {
+  local pid=$1 max_ticks=$2 ticks=0 stat=""
+  [ -n "$pid" ] || return 0
+  while kill -0 "$pid" 2>/dev/null; do
+    # Break immediately when the child is already a zombie (kill -0 succeeds on zombies until wait reaps them).
+    stat=$(/bin/ps -p "$pid" -o stat= 2>/dev/null | /usr/bin/tr -d ' ')
+    if [ -z "$stat" ] || [ "${stat#Z}" != "$stat" ]; then
+      break
+    fi
+    if [ "$ticks" -ge "$max_ticks" ]; then
+      return 124
+    fi
+    sleep 0.2
+    ticks=$((ticks+1))
+  done
+  local rc=0
+  wait "$pid" 2>/dev/null || rc=$?
+  return "$rc"
 }
 # Recursively stop only live descendants whose (pid, ppid, lstart) identity still matches.
 # Prevents signaling a recycled PID after a background child has already exited.
@@ -127,14 +157,23 @@ capture() {
   self_pid=$(exec /bin/sh -c 'echo $PPID')
   printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
   (ulimit -f 32; "$@") <&0 > "$raw/$label.txt" 2>&1 & pid=$!
-  pid_start=$(pid_lstart "$pid")
-  (sleep 5; if [ -n "$pid_start" ] && [ "$(pid_lstart "$pid")" = "$pid_start" ]; then
-     : > "$raw/$label.timeout"
-     stop_tree "$pid" "$pid_start"
-   fi) & guard=$!
-  guard_start=$(pid_lstart "$guard")
-  wait "$pid" 2>/dev/null || status=$?
-  stop_tree "$guard" "$guard_start" "$self_pid"; wait "$guard" 2>/dev/null || :
+  pid_start=$(pid_lstart_retry "$pid")
+  if [ -n "$pid_start" ]; then
+    (trap - INT TERM; sleep 5; if [ "$(pid_lstart "$pid")" = "$pid_start" ]; then
+       : > "$raw/$label.timeout"
+       stop_tree "$pid" "$pid_start"
+     fi) </dev/null >/dev/null 2>&1 & guard=$!
+    guard_start=$(pid_lstart_retry "$guard")
+    wait_bounded "$pid" 35 || status=$?
+    stop_tree "$guard" "$guard_start" "$self_pid"; wait_bounded "$guard" 10 || :
+  else
+    # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29).
+    wait_bounded "$pid" 25 || status=$?
+    if [ "$status" = 124 ]; then
+      : > "$raw/$label.timeout"
+      printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
+    fi
+  fi
   [ ! -f "$raw/$label.timeout" ] || status=124
   printf '%s exit=%s elapsed=%s bytes=%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" >> "$raw/checks.txt"
   # Labels are internal constants only. No arbitrary command output enters the manifest.
@@ -150,14 +189,23 @@ capture_stdout_only() {
   self_pid=$(exec /bin/sh -c 'echo $PPID')
   printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
   (ulimit -f 32; "$@") <&0 > "$raw/$label.txt" 2> "$raw/$label.stderr" & pid=$!
-  pid_start=$(pid_lstart "$pid")
-  (sleep 5; if [ -n "$pid_start" ] && [ "$(pid_lstart "$pid")" = "$pid_start" ]; then
-     : > "$raw/$label.timeout"
-     stop_tree "$pid" "$pid_start"
-   fi) & guard=$!
-  guard_start=$(pid_lstart "$guard")
-  wait "$pid" 2>/dev/null || status=$?
-  stop_tree "$guard" "$guard_start" "$self_pid"; wait "$guard" 2>/dev/null || :
+  pid_start=$(pid_lstart_retry "$pid")
+  if [ -n "$pid_start" ]; then
+    (trap - INT TERM; sleep 5; if [ "$(pid_lstart "$pid")" = "$pid_start" ]; then
+       : > "$raw/$label.timeout"
+       stop_tree "$pid" "$pid_start"
+     fi) </dev/null >/dev/null 2>&1 & guard=$!
+    guard_start=$(pid_lstart_retry "$guard")
+    wait_bounded "$pid" 35 || status=$?
+    stop_tree "$guard" "$guard_start" "$self_pid"; wait_bounded "$guard" 10 || :
+  else
+    # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29).
+    wait_bounded "$pid" 25 || status=$?
+    if [ "$status" = 124 ]; then
+      : > "$raw/$label.timeout"
+      printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
+    fi
+  fi
   [ ! -f "$raw/$label.timeout" ] || status=124
   printf '%s exit=%s elapsed=%s bytes=%s stderrBytes=%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" "$(/usr/bin/stat -f %z "$raw/$label.stderr")" >> "$raw/checks.txt"
   printf '%s exit=%s elapsed=%s sinceStart=%s\n' "$label" "$status" "$((SECONDS-began))" "$((SECONDS-start))" >> "$safe/checks.txt"
@@ -243,12 +291,12 @@ finalize() {
   trap '' INT TERM
   if [ -n "$stream_pid" ] && [ "$stream_dead" = 0 ]; then
     stop_tree "$stream_pid" "$stream_lstart" "$$"
-    wait "$stream_pid" 2>/dev/null || :
+    wait_bounded "$stream_pid" 15 || echo 'streamCleanupTimeout=true' >> "$safe/session.txt"
   fi
   stream_pid=; stream_lstart=
   if [ -n "$baseline_pid" ]; then
     stop_tree "$baseline_pid" "$baseline_lstart" "$$"
-    wait "$baseline_pid" 2>/dev/null || :
+    wait_bounded "$baseline_pid" 15 || echo 'baselineCleanupTimeout=true' >> "$safe/session.txt"
   fi
   baseline_pid=; baseline_lstart=
   printf 'stop=%s\nelapsed=%s\nendUTC=%s\nbaselineComplete=%s\n' "$stop_reason" "$((SECONDS-start))" "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$([ -f "$raw/baseline.complete" ] && echo yes || echo no)" >> "$safe/session.txt"
@@ -374,19 +422,36 @@ NOTE
   # Explicitly label the private evidence directory; it is never in the zip.
   printf 'PRIVATE RAW DATA — do not attach by default. May contain paths, URLs and unrelated activity.\n' > "$raw/README.txt"
   # Unfinished checks are visible as missing completions; stream readiness never implies system-log access.
-  if /usr/bin/ditto --norsrc --noextattr -c -k --keepParent "$safe" "$output/shareable.zip"; then
+  # Write to a temp archive, verify integrity, then atomically replace; propagate failure exit status (B7-31).
+  local zip_tmp="$output/shareable.zip.tmp"
+  /bin/rm -f "$zip_tmp"
+  if /usr/bin/ditto --norsrc --noextattr -c -k --keepParent "$safe" "$zip_tmp" \
+     && /usr/bin/unzip -tq "$zip_tmp" >/dev/null 2>&1 \
+     && /bin/mv -f "$zip_tmp" "$output/shareable.zip"; then
     printf '\nFinished. Attach only: %s/shareable.zip\nPrivate raw evidence: %s/raw (do not attach by default)\n' "$output" "$output"
-  else echo "Packaging failed; safe files remain at $safe" >&2; fi
+  else
+    packaging_failed=1
+    /bin/rm -f "$zip_tmp" "$output/shareable.zip"
+    echo "Packaging failed; safe files remain at $safe" >&2
+  fi
+}
+on_exit() {
+  local rc=$?
+  finalize
+  if [ "$packaging_failed" != 0 ] && [ "$rc" = 0 ]; then
+    exit 1
+  fi
+  exit "$rc"
 }
 trap 'stop_reason=interrupted; exit 0' INT TERM
-trap finalize EXIT
+trap on_exit EXIT
 printf 'collector=%s\nsession=%s\nstartUTC=%s\nrequestedSeconds=%s\nlocation=%s\n' "$VERSION" "$session" "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$duration" "$([ "$app" = /Applications/FluxMarkdown.app ] && echo applications || echo other)" > "$safe/session.txt"
 predicate='subsystem == "org.sparkle-project.Sparkle" OR (subsystem == "com.markdownquicklook.app" AND category == "Updater") OR process == "Autoupdate" OR process == "Updater" OR ((process == "launchd" OR process == "amfid" OR process == "syspolicyd" OR process == "taskgated-helper" OR process == "sandboxd") AND (eventMessage CONTAINS[c] "com.xykong.Markdown" OR eventMessage CONTAINS[c] "FluxMarkdown" OR eventMessage CONTAINS[c] "Autoupdate"))'
 (ulimit -f 8192; exec /usr/bin/log stream --style compact --level debug --predicate "$predicate") > "$raw/events.log" 2>&1 & stream_pid=$!
-stream_lstart=$(pid_lstart "$stream_pid")
+stream_lstart=$(pid_lstart_retry "$stream_pid")
 metadata initial
 baseline & baseline_pid=$!
-baseline_lstart=$(pid_lstart "$baseline_pid")
+baseline_lstart=$(pid_lstart_retry "$baseline_pid")
 sleep 1
 if kill -0 "$stream_pid" 2>/dev/null; then
   echo 'stream=running-coverage-unconfirmed' >> "$safe/session.txt"

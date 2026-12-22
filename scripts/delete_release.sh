@@ -237,9 +237,81 @@ if (
 PY
 fi
 
+# Persist a structured step-by-step recovery record BEFORE the first remote mutation so any
+# interruption after deleting the GitHub release leaves full identity/body/asset/tag evidence (B7-09).
+mkdir -p build/artifacts
+DELETE_RECOVERY_FILE="build/artifacts/delete-recovery-v${VERSION}.json"
+update_delete_recovery() {
+    local gh_status="$1"
+    local remote_tag_status="$2"
+    local local_tag_status="$3"
+    python3 - "$DELETE_RECOVERY_FILE" "$VERSION" "$TAG" "$TARGET_REPO" "${RELEASE_ID:-}" "${RELEASE_DRAFT:-}" "${RECHECK_JSON:-}" "${REMOTE_TAG_OID:-}" "${LOCAL_TAG_OID:-}" "${LOCAL_TAG_COMMIT:-}" "$gh_status" "$remote_tag_status" "$local_tag_status" <<'PY_DEL_REC'
+import json, os, sys, tempfile
+from pathlib import Path
+
+out_path, version, tag, repo, rid, draft, rel_json, remote_oid, local_oid, local_commit, gh_st, rt_st, lt_st = sys.argv[1:14]
+body = ""
+assets = []
+if rel_json:
+    try:
+        parsed = json.loads(rel_json)
+        body = parsed.get("body") or ""
+        assets = [
+            {"id": a.get("id"), "name": a.get("name"), "size": a.get("size")}
+            for a in (parsed.get("assets") or [])
+            if isinstance(a, dict)
+        ]
+    except Exception:
+        pass
+payload = json.dumps({
+    "version": version,
+    "tag": tag,
+    "repo": repo,
+    "release_id": int(rid) if rid.isdigit() else None,
+    "release_draft": draft == "true" if draft in ("true", "false") else None,
+    "release_body": body,
+    "release_assets": assets,
+    "remote_tag_oid": remote_oid or None,
+    "local_tag_oid": local_oid or None,
+    "local_tag_commit": local_commit or None,
+    "steps": {
+        "github_release": gh_st,
+        "remote_tag": rt_st,
+        "local_tag": lt_st,
+    },
+}, indent=2, sort_keys=True) + "\n"
+target = Path(out_path)
+fd, tmp = tempfile.mkstemp(prefix=".delete-rec-", suffix=".tmp", dir=str(target.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, target)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY_DEL_REC
+}
+
+GH_STEP_STATUS=$([ "$HAS_GH_RELEASE" = true ] && echo "pending" || echo "skipped")
+REMOTE_TAG_STEP_STATUS=$([ "$HAS_REMOTE_TAG" = true ] && echo "pending" || echo "skipped")
+LOCAL_TAG_STEP_STATUS=$([ "$HAS_LOCAL_TAG" = true ] && echo "pending" || echo "skipped")
+update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS"
+
 if [ "$HAS_GH_RELEASE" = true ]; then
     echo "🗑️  Deleting verified GitHub Release id=$RELEASE_ID (draft=$RELEASE_DRAFT) on $TARGET_REPO..."
     gh api -X DELETE "repos/$TARGET_REPO/releases/$RELEASE_ID"
+    # Confirm deletion by readback before marking github_release deleted (B7-09).
+    if gh api "repos/$TARGET_REPO/releases/$RELEASE_ID" >/dev/null 2>&1; then
+        echo "❌ GitHub Release id=$RELEASE_ID still present after DELETE; inspect $DELETE_RECOVERY_FILE" >&2
+        exit 1
+    fi
+    GH_STEP_STATUS="deleted"
+    update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS"
     echo "   ✅ GitHub Release id=$RELEASE_ID deleted."
 else
     echo "   ⚠️  GitHub Release not found (skipping)."
@@ -247,7 +319,14 @@ fi
 
 if [ "$HAS_REMOTE_TAG" = true ]; then
     echo "🗑️  Deleting Remote Tag refs/tags/$TAG (expected oid=$REMOTE_TAG_OID)..."
-    git push --force-with-lease="refs/tags/$TAG:$REMOTE_TAG_OID" origin ":refs/tags/$TAG"
+    if ! git push --force-with-lease="refs/tags/$TAG:$REMOTE_TAG_OID" origin ":refs/tags/$TAG"; then
+        REMOTE_TAG_STEP_STATUS="failed"
+        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS"
+        echo "❌ Failed to delete remote tag refs/tags/$TAG; inspect recovery log: $DELETE_RECOVERY_FILE" >&2
+        exit 1
+    fi
+    REMOTE_TAG_STEP_STATUS="deleted"
+    update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS"
     echo "   ✅ Remote tag deleted."
 else
     echo "   ⚠️  Remote tag not found (skipping)."
@@ -256,13 +335,19 @@ fi
 if [ "$HAS_LOCAL_TAG" = true ]; then
     echo "🗑️  Deleting Local Tag refs/tags/$TAG (expected oid=$LOCAL_TAG_OID)..."
     git update-ref -d "refs/tags/$TAG" "$LOCAL_TAG_OID"
+    if git rev-parse --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+        echo "❌ Local tag refs/tags/$TAG still exists after update-ref -d; inspect $DELETE_RECOVERY_FILE" >&2
+        exit 1
+    fi
+    LOCAL_TAG_STEP_STATUS="deleted"
+    update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS"
     echo "   ✅ Local tag deleted (pointed to $LOCAL_TAG_COMMIT)."
 else
     echo "   ⚠️  Local tag not found (skipping)."
 fi
 
 echo ""
-echo "✅ Release $TAG deletion steps completed on $TARGET_REPO."
+echo "✅ Release $TAG deletion steps completed on $TARGET_REPO (audit log: $DELETE_RECOVERY_FILE)."
 echo ""
 echo "ℹ️  Local Git history was NOT modified (no destructive git reset --hard)."
 if [ -n "$LOCAL_TAG_COMMIT" ]; then

@@ -162,9 +162,15 @@ snap = json.loads(Path(snap_path).read_text(encoding="utf-8"))
 journal = None
 if journal_path and Path(journal_path).is_file():
     try:
-        journal = json.loads(Path(journal_path).read_text(encoding="utf-8"))
-    except Exception:
-        journal = None
+        parsed_journal = json.loads(Path(journal_path).read_text(encoding="utf-8"))
+        if not isinstance(parsed_journal, dict):
+            raise ValueError("journal root is not an object")
+        journal = parsed_journal
+    except Exception as exc:
+        # Refuse unconditional rollback when an existing write journal is truncated/corrupt
+        # so external user preference changes are never overwritten blindly (B7-16).
+        sys.stderr.write(f"⚠️  Quick Look preference write journal is corrupt/unreadable ({exc}); refusing automatic rollback and preserving evidence.\n")
+        raise SystemExit(1)
 
 if journal is None and snap.get("state") not in ("ok", "absent"):
     sys.stderr.write("⚠️  Quick Look preference rollback refused: initial snapshot was incomplete.\n")
@@ -299,6 +305,7 @@ cleanup() {
         status=1
     fi
     local keep_stage="$KEEP_STAGE_ON_EXIT"
+    local can_restore_previous=true
     if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
         if [ "$INSTALL_COMPLETED" != true ]; then
             if { [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; } && [ -n "$STAGED_OBJECT_ID" ]; then
@@ -309,17 +316,42 @@ cleanup() {
                         PLACED=true
                     else
                         keep_stage=true
+                        can_restore_previous=false
                         echo "❌ Failed to remove staged $TARGET_APP during rollback; preserving previous app backup at $STAGE_DIR/previous.app" >&2
                     fi
                 elif [ "$PLACED" = true ]; then
                     keep_stage=true
+                    can_restore_previous=false
                     echo "⚠️  $TARGET_APP ownership changed during rollback; leaving current target untouched and preserving backup at $STAGE_DIR/previous.app" >&2
                 fi
             fi
-            if [ "$keep_stage" = false ] && { [ -e "$STAGE_DIR/previous.app" ] || [ -L "$STAGE_DIR/previous.app" ]; }; then
+            # Decouple preserving diagnostic files (`keep_stage`) from restoring `previous.app` (B7-13),
+            # and restore using atomic RENAME_EXCL + dev:ino verification (B7-18).
+            if [ "$can_restore_previous" = true ] && { [ -e "$STAGE_DIR/previous.app" ] || [ -L "$STAGE_DIR/previous.app" ]; }; then
                 if [ ! -e "$TARGET_APP" ] && [ ! -L "$TARGET_APP" ]; then
-                    if mv "$STAGE_DIR/previous.app" "$TARGET_APP"; then
-                        echo "⚠️  Installation failed; previous $TARGET_APP restored." >&2
+                    local prev_id restored_id
+                    prev_id=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR/previous.app" 2>/dev/null || true)
+                    if python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" <<'PY_RESTORE_EXCL'
+import ctypes, os, sys
+AT_FDCWD = -2
+RENAME_EXCL = 0x00000004
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+libc.renameatx_np.restype = ctypes.c_int
+rc = libc.renameatx_np(AT_FDCWD, os.fsencode(sys.argv[1]), AT_FDCWD, os.fsencode(sys.argv[2]), RENAME_EXCL)
+if rc != 0:
+    err = ctypes.get_errno()
+    sys.stderr.write(f"⚠️  Atomic exclusive restore of {sys.argv[2]} failed ({os.strerror(err)}, errno={err}).\n")
+    raise SystemExit(1)
+PY_RESTORE_EXCL
+                    then
+                        restored_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
+                        if [ -n "$prev_id" ] && [ "$restored_id" = "$prev_id" ]; then
+                            echo "⚠️  Installation failed; previous $TARGET_APP restored." >&2
+                        else
+                            keep_stage=true
+                            echo "⚠️  Restored $TARGET_APP identity mismatch ($restored_id != $prev_id)." >&2
+                        fi
                     else
                         keep_stage=true
                         echo "❌ Installation failed and automatic restore failed; previous app preserved at $STAGE_DIR/previous.app" >&2
@@ -418,7 +450,33 @@ if [ "$INSTALL_MODE" = "development" ]; then
 
     echo "🔏 Re-signing staged development install..."
     TEMP_QUICKLOOK_ENTITLEMENTS=$(mktemp)
-    /usr/bin/sed "s|\$HOME|$HOME|g" "$QUICKLOOK_ENTITLEMENTS" > "$TEMP_QUICKLOOK_ENTITLEMENTS"
+    # Expand $HOME safely via plistlib (never sed) so paths containing `&` or non-ASCII characters
+    # cannot corrupt XML entitlement strings (B7-20).
+    python3 - "$QUICKLOOK_ENTITLEMENTS" "$TEMP_QUICKLOOK_ENTITLEMENTS" "$HOME" <<'PY_ENT'
+import plistlib, sys
+from pathlib import Path
+
+src, dst, home = sys.argv[1:4]
+with Path(src).open("rb") as f:
+    data = plistlib.load(f)
+
+def expand(val):
+    if isinstance(val, str):
+        return val.replace("$HOME", home)
+    if isinstance(val, list):
+        return [expand(x) for x in val]
+    if isinstance(val, dict):
+        return {k: expand(v) for k, v in val.items()}
+    return val
+
+expanded = expand(data)
+with Path(dst).open("wb") as f:
+    plistlib.dump(expanded, f, fmt=plistlib.FMT_XML, sort_keys=True)
+with Path(dst).open("rb") as f:
+    reloaded = plistlib.load(f)
+if reloaded != expanded:
+    sys.exit("Rendered Quick Look entitlements failed readback validation")
+PY_ENT
     SEARCH_LAUNCHER_PATH="$QUICKLOOK_EXTENSION_PATH/Contents/XPCServices/FluxMarkdownSearchLauncher.xpc"
     SEARCH_LAUNCHER_ENTITLEMENTS="$PROJECT_ROOT/Sources/SearchLauncher/SearchLauncher.entitlements"
     [ -d "$SEARCH_LAUNCHER_PATH" ] || { echo "❌ Missing SearchLauncher XPC inside staged bundle" >&2; exit 1; }
@@ -481,13 +539,29 @@ PRIORITY_OK=false
 if python3 - "$DEFAULTS_BIN" "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" <<'PY'
 from __future__ import annotations
 
-import json, plistlib, subprocess, sys
+import json, os, plistlib, subprocess, sys, tempfile
 from pathlib import Path
 
 defaults_bin, snap_path, write_marker = sys.argv[1:4]
 domain = "com.apple.preferences.extensions.QuickLook"
 target = "com.xykong.Markdown.QuickLook"
 snap = json.loads(Path(snap_path).read_text(encoding="utf-8"))
+
+def write_journal_atomic(path_str: str, payload: dict) -> None:
+    target_path = Path(path_str)
+    fd, tmp = tempfile.mkstemp(prefix=".ql-journal-", suffix=".tmp", dir=str(target_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, sort_keys=True))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 # Classify the second export cleanly into ok / absent / failed (never treat arbitrary failure as empty domain) (P2-01).
 res = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True)
@@ -532,11 +606,11 @@ journal = {
     "wroteUserHasOrdered": False,
     "writtenUserHasOrdered": None,
 }
-Path(write_marker).write_text(json.dumps(journal), encoding="utf-8")
+write_journal_atomic(write_marker, journal)
 subprocess.run([defaults_bin, "write", domain, "displayOrder", "-array", *new_order], check=True)
 journal["wroteUserHasOrdered"] = True
 journal["writtenUserHasOrdered"] = True
-Path(write_marker).write_text(json.dumps(journal), encoding="utf-8")
+write_journal_atomic(write_marker, journal)
 subprocess.run([defaults_bin, "write", domain, "userHasOrdered", "-bool", "true"], check=True)
 verify = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True, check=True)
 updated_data = plistlib.loads(verify.stdout)

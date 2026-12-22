@@ -345,8 +345,9 @@ enum DiagnosticEnvironment {
     }
 
     /// Injectable fallback language provider used only when a caller does not explicitly pass
-    /// `languagePreference`. Tests can replace this to assert `AppearancePreference.shared` is never touched (B5-35).
-    static var defaultLanguageProvider: () -> String = { AppearancePreference.shared.uiLanguage }
+    /// `languagePreference`. Uses a non-migrating read-only snapshot by default so CLI/diagnostic
+    /// paths never create Application Support directories or mutate preferences (B5-35, B7-33).
+    static var defaultLanguageProvider: () -> String = { AppearancePreference.readOnlyUILanguage() }
 
     static func current(defaults: UserDefaults = .standard, bundle: Bundle = .main, languagePreference: String? = nil) -> [String: String] {
         func list(_ strings: [String]?) -> String { strings?.prefix(20).joined(separator: ",") ?? "none" }
