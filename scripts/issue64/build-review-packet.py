@@ -39,25 +39,35 @@ if export_evidence.get('candidatePDFSha256') != actual_candidate_sha:
     raise SystemExit(
         f"candidate.pdf SHA-256 mismatch (evidence={export_evidence.get('candidatePDFSha256')!r}, actual={actual_candidate_sha!r})"
     )
-candidate_commit = str(export_evidence.get('candidateCommit') or '').strip()
-if not candidate_commit:
-    legacy_source = str(export_evidence.get('sourceCommit') or '').strip()
-    if legacy_source and export_evidence.get('candidateProvenance') != 'unknown':
-        candidate_commit = legacy_source
+raw_candidate_commit = str(export_evidence.get('candidateCommit') or '').strip()
+legacy_source_commit = str(export_evidence.get('sourceCommit') or '').strip()
+raw_provenance = str(export_evidence.get('candidateProvenance') or '').strip()
 runner_commit = str(export_evidence.get('runnerCommit') or '').strip()
-candidate_provenance = str(export_evidence.get('candidateProvenance') or ('verified' if candidate_commit else 'unknown')).strip()
 executable_sha = str(export_evidence.get('executableSha256') or '').strip()
-if not candidate_commit and not executable_sha:
-    raise SystemExit('Missing both candidateCommit and executableSha256 in app-export-evidence.json')
+
+# Follow the exporter's provenance rule strictly (B9-32): never promote legacy `sourceCommit`
+# or an unproven `candidateCommit` to verified candidate provenance when `executableSha256` or
+# a `verified-build-record:` provenance marker is absent.
+if raw_candidate_commit and executable_sha and raw_provenance.startswith('verified-build-record:'):
+    candidate_commit = raw_candidate_commit
+    candidate_provenance = raw_provenance
+else:
+    candidate_commit = ''
+    candidate_provenance = 'unknown'
+
+if not candidate_commit and not executable_sha and not legacy_source_commit:
+    raise SystemExit('Missing candidateCommit, executableSha256, and sourceCommit in app-export-evidence.json')
 if candidate_commit:
     candidate_display = candidate_commit[:7]
     if runner_commit and runner_commit != candidate_commit:
         candidate_display += f'（验证脚本：{runner_commit[:7]}）'
-else:
+elif executable_sha:
     candidate_display = f'未知提交（可执行文件 sha256:{executable_sha[:12]}'
     if runner_commit:
         candidate_display += f'，验证脚本：{runner_commit[:7]}'
     candidate_display += '）'
+else:
+    candidate_display = '未知提交（缺少可执行文件摘要与构建证明；历史 sourceCommit 未核验）'
 # PDF-point viewports, checked against the original complete pages. No formula is re-typeset here.
 reference_boxes = {
 'M01': (64,157,114,176), 'M02': (64,196,99,214), 'M03': (64,230,114,251),
@@ -105,7 +115,7 @@ for path,label,name in [(reference_path,'独立参照 PDF','reference.pdf'),(out
     links.append(f'<a download="{name}" href="{uri(path,"application/pdf")}">{label}</a>')
 page=page.replace('__ROWS__',''.join(rows)).replace('__LINKS__',''.join(links)).replace('__CANDIDATE_COMMIT__',html.escape(candidate_display))
 (out/'index.html').write_text(page)
-manifest={'layout':'one item per row; reference / actual output / feedback','candidateCommit':candidate_commit or 'unknown','candidateProvenance':candidate_provenance,'candidateExecutableSha256':executable_sha or None,'runnerCommit':runner_commit or None,'reviewerSignOff':False,'originalCases':len(cases),'referencePDF':str(reference_path.relative_to(root)),'referenceCropBoxes':reference_boxes,'candidateCropBoxes':candidate_boxes,'files':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in [reference_path,out/'candidate.pdf',out/'app-export-evidence.json',out/'index.html',*sorted(items.glob('*.png'))]}}
+manifest={'layout':'one item per row; reference / actual output / feedback','candidateCommit':candidate_commit or 'unknown','candidateProvenance':candidate_provenance,'candidateExecutableSha256':executable_sha or None,'legacyUnverifiedSourceCommit':(legacy_source_commit if (legacy_source_commit and not candidate_commit) else None),'runnerCommit':runner_commit or None,'reviewerSignOff':False,'originalCases':len(cases),'referencePDF':str(reference_path.relative_to(root)),'referenceCropBoxes':reference_boxes,'candidateCropBoxes':candidate_boxes,'files':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in [reference_path,out/'candidate.pdf',out/'app-export-evidence.json',out/'index.html',*sorted(items.glob('*.png'))]}}
 receipt_path = out / 'human-review.json'
 manifest['reviewStatus'] = 'pending'
 if receipt_path.exists():

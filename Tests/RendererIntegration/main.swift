@@ -406,11 +406,17 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         await window.renderMarkdown('## Export\\n\\n```mermaid\\nflowchart LR; A[Standalone diagram]-->B[Native PNG and SVG];\\n```',{context:'app',uiLanguage:'en'});
         await window.waitForExportReady();
         const tools=document.querySelector('.mermaid .diagram-tools');
-        for(const action of ['copy','png','svg']) {
+        const actions=['copy','png','svg'];
+        for(let idx=0;idx<actions.length;idx++) {
+          const action=actions[idx];
+          const expectedCount=idx+1;
+          const expectedStatus=action==='copy'?'copied':'saved';
           tools.querySelector('[data-diagram-action='+action+']').click();
-          const end=performance.now()+12000, expected=action==='copy'?'copied':'saved';
-          while(window.__workflowResults.length<(['copy','png','svg'].indexOf(action)+1) && performance.now()<end)await new Promise(r=>setTimeout(r,50));
-          if(window.__workflowResults.at(-1)?.status!==expected)throw new Error('native artifact missing acknowledgement: '+action);
+          const end=performance.now()+12000;
+          while(window.__workflowResults.length<expectedCount && performance.now()<end)await new Promise(r=>setTimeout(r,50));
+          if(window.__workflowResults.length!==expectedCount)throw new Error('native artifact timed out or wrong result count for '+action+': '+JSON.stringify(window.__workflowResults));
+          const latest=window.__workflowResults[idx];
+          if(!latest || latest.status!==expectedStatus || latest.action!==action || !latest.id)throw new Error('native artifact acknowledgement mismatch for '+action+': '+JSON.stringify(latest));
         }
         return true;
         """),
@@ -1284,11 +1290,18 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         ("QuickLook Typst path", "await window.renderMarkdown('```typst\\na/b\\n```',{context:'quicklook'});return !!document.querySelector('.typst-transpiled mjx-container svg');"),
         ("Mermaid math label lazy KaTeX and RTL HTML export", """
         await window.renderMarkdown('```mermaid\\nflowchart LR\\nA[\"$$E=mc^2$$\"]-->B\\n```',{context:'app'});
-        const mermaidOk = !!document.querySelector('.mermaid svg');
+        const mermaidSvg = document.querySelector('.mermaid svg');
+        if (!mermaidSvg) throw new Error('Mermaid SVG missing for math label');
+        const mathNode = mermaidSvg.querySelector('.katex, .katex-html, math, mjx-container');
+        const mathRect = mathNode ? mathNode.getBoundingClientRect() : null;
+        const svgText = mermaidSvg.textContent || '';
+        if (!mathNode || !mathRect || mathRect.width <= 0 || mathRect.height <= 0 || svgText.includes('$$')) {
+          throw new Error('Mermaid math label did not render formula with non-zero box: ' + JSON.stringify({hasMath:!!mathNode, rect:mathRect?{w:mathRect.width,h:mathRect.height}:null, svgText}));
+        }
         await window.renderMarkdown('# مرحبا بالعالم\\n\\nهذا نص عربي للاختبار الكامل.',{context:'app',theme:'dark',uiLanguage:'ar'});
         const exported = window.exportHTML();
         const exportOk = exported.includes('id=\"markdown-preview\"') && exported.includes('dir=\"rtl\"') && exported.includes('data-theme=\"dark\"');
-        return mermaidOk && exportOk;
+        return exportOk;
         """),
         ("export excludes application controls", "await window.renderMarkdown('# Export\\n\\n**Bold**',{context:'app',theme:'light'});const html=window.exportHTML();return html.includes('<strong>Bold</strong>')&&!html.includes('id=\"reading-controls\"')&&!html.includes('id=\"toc-container\"');"),
         ("wide reading layout", """
@@ -1469,10 +1482,50 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         )
         images.allowedFileURLs = allowed
         config.setURLSchemeHandler(images, forURLScheme: "local-md")
-        webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600), configuration: config)
-        webView.load(URLRequest(url: RendererBundleSchemeHandler.rendererURL()))
-        // The 2 MiB Follow and progressive-commit cases take about 70 s on a shared CI runner.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 240) { fputs("FAIL integration timeout\n", stderr); exit(1) }
+        // Block external http:// and https:// network requests by default during offline WebKit
+        // integration runs so protocol-relative / srcset remote URL assertions never trigger real
+        // DNS or HTTP traffic (B9-48).
+        let launchWebView: () -> Void = {
+            self.webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600), configuration: config)
+            self.webView.load(URLRequest(url: RendererBundleSchemeHandler.rendererURL()))
+            // The 2 MiB Follow and progressive-commit cases take about 70 s on a shared CI runner.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 240) { fputs("FAIL integration timeout\n", stderr); exit(1) }
+        }
+        if ProcessInfo.processInfo.environment["FLUX_WEBKIT_ALLOW_NETWORK"] == "1" {
+            launchWebView()
+        } else {
+            let blockExternalRules = #"[{"trigger":{"url-filter":"^https?://.*"},"action":{"type":"block"}}]"#
+            WKContentRuleListStore.default().compileContentRuleList(
+                forIdentifier: "FluxRendererIntegrationBlockExternal",
+                encodedContentRuleList: blockExternalRules
+            ) { list, error in
+                if let error {
+                    fputs("FAIL content rule list compile: \(error)\n", stderr)
+                    exit(1)
+                }
+                if let list {
+                    config.userContentController.add(list)
+                }
+                launchWebView()
+            }
+        }
+    }
+    private var workflowDiagramArtifacts: [(id: String, action: String, status: String, destination: URL)] = []
+    private var caseAcquiredFocus = false
+    private func releaseFocusWindowIfAcquired() {
+        let prev = previousApplication
+        let shouldRestore = caseAcquiredFocus && NSApplication.shared.isActive
+        previousApplication = nil
+        caseAcquiredFocus = false
+        if let win = focusWindow {
+            win.contentView = nil
+            win.orderOut(nil)
+            focusWindow = nil
+        }
+        if shouldRestore {
+            prev?.activate(options: [.activateIgnoringOtherApps])
+        }
+        app.setActivationPolicy(.prohibited)
     }
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard RendererBridgePolicy.accepts(message) else { print("FAIL bridge origin"); exit(1) }
@@ -1489,7 +1542,8 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                         guard let data=self.diagramPasteboard.data(forType:.png),NSBitmapImageRep(data:data) != nil else{print("FAIL PNG clipboard readback");exit(1)}
                         try! data.write(to:destination)
                     }
-                    self.webView.callAsyncJavaScript("window.diagramActionResult(id,generation,status);window.__workflowResults=(window.__workflowResults||[]).concat({id,status});",arguments:["id":request.id,"generation":request.generation,"status":status],in:nil,in:.page,completionHandler:nil)
+                    self.workflowDiagramArtifacts.append((id: request.id, action: request.action, status: status, destination: destination))
+                    self.webView.callAsyncJavaScript("window.diagramActionResult(id,generation,status);window.__workflowResults=(window.__workflowResults||[]).concat({id,action,status});",arguments:["id":request.id,"action":request.action,"generation":request.generation,"status":status],in:nil,in:.page,completionHandler:nil)
                 }
             }
             return
@@ -1578,6 +1632,9 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
             imageScheme.limits = .hostApp
             imageScheme.allowedFileURLs = defaultAllowedURLs
         }
+        if name == "Reading workflow diagram native artifacts" {
+            workflowDiagramArtifacts.removeAll()
+        }
         if name == "editor-style line references" {
             receivedLinks.removeAll()
             webView.evaluateJavaScript("window.__nativeLinksReceived = 0;", completionHandler: nil)
@@ -1608,6 +1665,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
             }
             window.setFrame(frame, display: false)
             previousApplication = NSWorkspace.shared.frontmostApplication
+            caseAcquiredFocus = true
             app.setActivationPolicy(.accessory)
             window.contentView = webView
             window.makeKeyAndOrderFront(nil)
@@ -1677,6 +1735,27 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                     }
                     return
                 }
+                if name == "Reading workflow diagram native artifacts" {
+                    // Verify all 3 distinct actions (copy, png, svg) traversed native bridge AND read
+                    // back generated PNG & SVG bytes so a stalled SVG click can never reuse PNG (B9-47).
+                    guard self.workflowDiagramArtifacts.count == 3,
+                          self.workflowDiagramArtifacts.map(\.action) == ["copy", "png", "svg"],
+                          Set(self.workflowDiagramArtifacts.map(\.id)).count == 3 else {
+                        fputs("FAIL diagram native artifacts mismatch: \(self.workflowDiagramArtifacts)\n", stderr); exit(1)
+                    }
+                    let pngArtifact = self.workflowDiagramArtifacts[1]
+                    guard let pngData = try? Data(contentsOf: pngArtifact.destination),
+                          let pngRep = NSBitmapImageRep(data: pngData),
+                          pngRep.pixelsWide > 0, pngRep.pixelsHigh > 0 else {
+                        fputs("FAIL exported PNG readback invalid at \(pngArtifact.destination.path)\n", stderr); exit(1)
+                    }
+                    let svgArtifact = self.workflowDiagramArtifacts[2]
+                    guard let svgData = try? Data(contentsOf: svgArtifact.destination),
+                          let svgText = String(data: svgData, encoding: .utf8),
+                          svgText.contains("<svg"), svgText.contains("</svg>") else {
+                        fputs("FAIL exported SVG readback invalid at \(svgArtifact.destination.path)\n", stderr); exit(1)
+                    }
+                }
                 if name == "native production clipboard byte boundaries", self.boundaryRequestCount != 7 {
                     print("FAIL boundary requests did not traverse native bridge"); exit(1)
                 }
@@ -1684,7 +1763,10 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                     guard self.mathPasteboard.string(forType: .string) == #"\(\frac{x}{2}\)"# else { print("FAIL mathematical clipboard source"); exit(1) }
                     self.mathPasteboard.releaseGlobally()
                 }
-                if name == "editor-style line references" {
+                if name == "Reading workflow diagram native artifacts" {
+            workflowDiagramArtifacts.removeAll()
+        }
+        if name == "editor-style line references" {
                     guard self.receivedLinks == ["notes.md:12", "src/Foo.java:57:4"] else {
                         print("FAIL real native linkClicked bridge mismatch: \(self.receivedLinks)"); exit(1)
                     }
@@ -1699,28 +1781,31 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                           !String(describing: self.feedbackEvents).contains("SAMPLE-DO-NOT-INCLUDE") else { print("FAIL feedback payload or stale action: \(self.feedbackEvents)"); exit(1) }
                 }
                 if (name == "compact feedback focus and text bounds" && ProcessInfo.processInfo.environment["FLUX_WEBKIT_SNAPSHOT_DIR"] == nil) || name == "inline math copy controls preserve text spacing" || name == "Quick Look follow timed updates" || name == "Progressive commit shows first pages quickly" || name == "Quick Look selection scope and lifecycle" || name == "block copy delayed visibility and focus" || name == "math native keyboard copy and reference" || (name.hasPrefix("Mermaid body-size") || name.hasPrefix("SVG and Mermaid")) {
-                    self.focusWindow?.contentView = nil
-                    self.focusWindow?.orderOut(nil)
-                    self.focusWindow = nil
-                    self.previousApplication?.activate(options: [.activateIgnoringOtherApps])
-                    app.setActivationPolicy(.prohibited)
+                    self.releaseFocusWindowIfAcquired()
                 }
                 if (name == "compact feedback focus and text bounds" || name == "compact feedback hover collision"), let directory = ProcessInfo.processInfo.environment["FLUX_WEBKIT_SNAPSHOT_DIR"] {
                     self.webView.takeSnapshot(with: nil) { image, error in
-                        guard let image, let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff), let png = bitmap.representation(using: .png, properties: [:]) else { print("FAIL feedback snapshot: \(String(describing: error))"); exit(1) }
+                        guard let image, let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff), let png = bitmap.representation(using: .png, properties: [:]) else {
+                            self.releaseFocusWindowIfAcquired()
+                            print("FAIL feedback snapshot: \(String(describing: error))"); exit(1)
+                        }
                         do {
                             let folder = URL(fileURLWithPath: directory)
                             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                             try png.write(to: folder.appendingPathComponent(name == "compact feedback hover collision" ? "feedback-hover.png" : "feedback-focus.png"))
-                        } catch { print("FAIL feedback snapshot save: \(error)"); exit(1) }
-                        self.focusWindow?.contentView = nil; self.focusWindow?.orderOut(nil); self.focusWindow = nil
-                        self.previousApplication?.activate(options: [.activateIgnoringOtherApps]); app.setActivationPolicy(.prohibited)
+                        } catch {
+                            self.releaseFocusWindowIfAcquired()
+                            print("FAIL feedback snapshot save: \(error)"); exit(1)
+                        }
+                        self.releaseFocusWindowIfAcquired()
                         print("PASS \(name) with snapshot"); self.index += 1; self.next()
                     }
                     return
                 }
                 print("PASS \(name)"); self.index += 1; self.next()
-            default: print("FAIL \(name): \(result)"); exit(1)
+            default:
+                self.releaseFocusWindowIfAcquired()
+                print("FAIL \(name): \(result)"); exit(1)
             }
         }
     }

@@ -48,12 +48,14 @@ signal.signal(signal.SIGTERM, _handle_signal)
 signal.signal(signal.SIGINT, _handle_signal)
 
 
-def processes():
+def processes(timeout: float = 5.0):
     # Fetch pid, rss, stat, lstart (5 whitespace tokens: Day Mon DD HH:MM:SS YYYY), and comm
-    # in ONE atomic LC_ALL=C ps snapshot on every sample so PID reuse is caught immediately (P2-13, B7-27).
+    # in ONE atomic LC_ALL=C ps snapshot on every sample with a hard timeout so a hung `ps`
+    # can never block cleanup or bypass the overall monitor deadline (P2-13, B7-27, B9-29).
     rows = subprocess.check_output(
         ['ps', '-eo', 'pid=,rss=,stat=,lstart=,comm='],
         text=True,
+        timeout=max(0.5, float(timeout)),
         env=dict(os.environ, LC_ALL='C'),
     ).splitlines()
     table = {}
@@ -111,19 +113,36 @@ try:
         p = None
         probe_started_at = None
         post_exit_identified = False
+        try:
+            max_probe_seconds = int(os.environ.get('FLUX_MONITOR_MAX_SECONDS', '175'))
+            if max_probe_seconds < 1:
+                max_probe_seconds = 175
+        except ValueError:
+            max_probe_seconds = 175
+        try:
+            grace_seconds = float(os.environ.get('FLUX_MONITOR_GRACE_SECONDS', '20'))
+            if grace_seconds < 0:
+                grace_seconds = 20.0
+        except ValueError:
+            grace_seconds = 20.0
         start = time.monotonic()
+        monitor_deadline = start + max_probe_seconds + grace_seconds
         try:
             in_launch_critical_section = True
             try:
                 p = subprocess.Popen([sys.argv[1], 'flux-renderer://bundle/index.html', str(bundle), str(workload),
-                                      str(root / 'Tests/fixtures/issues/64/markdown-preview-test.md'), '175'],
+                                      str(root / 'Tests/fixtures/issues/64/markdown-preview-test.md'), str(max_probe_seconds)],
                                      stdout=stdout, stderr=stderr, env=env)
             finally:
                 in_launch_critical_section = False
             if deferred_signal is not None:
                 raise SystemExit(128 + deferred_signal)
-            probe_started_at = process_lstart(p.pid)
+            remaining = monitor_deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
+            probe_started_at = process_lstart(p.pid, timeout=min(5.0, max(0.5, remaining)))
             start = time.monotonic()
+            monitor_deadline = start + max_probe_seconds + grace_seconds
 
             def inspect_reported(reported: int, procs: dict, *, post_exit: bool = False) -> None:
                 global reported_pid, verified_pid, verified_started_at, previously_verified_pid, previously_verified_started_at, identity_verified, identity_failure_reason, pid_reused, post_exit_identified
@@ -179,9 +198,12 @@ try:
                         identity_failure_reason = 'missing lstart in ps snapshot'
 
             while p.poll() is None:
+                remaining = monitor_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
                 trace = (out / 'stderr.log').read_text(encoding='utf-8', errors='replace')
                 reported = web_content_pid(trace)
-                procs = processes()
+                procs = processes(timeout=min(5.0, max(0.5, remaining)))
                 if p.poll() is not None:
                     break
                 if reported is not None:
@@ -198,14 +220,17 @@ try:
                     samples.append({'seconds': round(time.monotonic() - start, 2),
                                     'rssKiB': proc_info['rssKiB'] if alive else 0,
                                     'processExists': alive, 'phase': phases[-1] if phases else 'startup'})
-                time.sleep(1)
+                remaining_after = monitor_deadline - time.monotonic()
+                if remaining_after <= 0:
+                    raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
+                time.sleep(min(1.0, remaining_after))
 
             # Read final trace after process exit so fast-failing workloads still record identity/exit code (P3-22, B5-29).
-            exit_code = p.wait()
+            exit_code = p.wait(timeout=max(1.0, min(5.0, max(0.5, monitor_deadline - time.monotonic()))))
             final_trace = (out / 'stderr.log').read_text(encoding='utf-8', errors='replace')
             final_reported = web_content_pid(final_trace)
             if final_reported is not None:
-                inspect_reported(final_reported, processes(), post_exit=True)
+                inspect_reported(final_reported, processes(timeout=5.0), post_exit=True)
                 if not identity_verified and not (out / 'process-identity.json').exists():
                     write_json_atomic(out / 'process-identity.json', {
                         'runId': run_id,

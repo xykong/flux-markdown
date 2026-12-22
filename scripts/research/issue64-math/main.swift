@@ -122,8 +122,13 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
             fputs("PROBE_WEB_CONTENT_PID \(pid.int32Value)\n", stderr)
         }
         fputs("Page loaded\n",stderr)
-        webView.callAsyncJavaScript(script, arguments: ["source":source, "probeZoom":webView.pageZoom,
-            "probeTheme":ProcessInfo.processInfo.environment["FLUX_MATH_PROBE_THEME"] ?? "system"], in: nil, in: .page) { result in
+        webView.callAsyncJavaScript(script, arguments: [
+            "source": source,
+            "probeZoom": webView.pageZoom,
+            "probeWidth": Double(webView.frame.width),
+            "probeHeight": Double(webView.frame.height),
+            "probeTheme": ProcessInfo.processInfo.environment["FLUX_MATH_PROBE_THEME"] ?? "system",
+        ], in: nil, in: .page) { result in
             switch result {
             case .success(let value):
                 if JSONSerialization.isValidJSONObject(value), let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]) { print(String(data: data, encoding: .utf8)!) }

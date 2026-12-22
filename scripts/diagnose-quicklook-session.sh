@@ -137,7 +137,7 @@ function run(args){
         out.visibleOutcomeMismatch=false;
     }
     out.baseline={};
-    if(cfg.baselinePath){var b=readLimited(cfg.baselinePath);out.capture.baselineRead=b.state;b.text.split('\n').forEach(function(line){var m=line.match(/^- (installedCopyEnabled|installedCopyRegistered|registeredCopies|otherRegisteredCopies|signature|diagnosticSessionSchema|registrationQuery): (true|false|valid|invalid|failed|\d{1,5})$/);if(m)out.baseline[m[1]]=m[2];});}
+    if(cfg.baselinePath){var b=readLimited(cfg.baselinePath);out.capture.baselineRead=b.state;b.text.split('\n').forEach(function(line){var m=line.match(/^- (installedCopyEnabled|installedCopyRegistered|registeredCopies|otherRegisteredCopies|signature|diagnosticSessionSchema|registrationQuery): ([^\s]+)$/);if(!m)return;var k=m[1],v=m[2],ok=false;if(k==='installedCopyEnabled'||k==='installedCopyRegistered')ok=/^(true|false)$/.test(v);else if(k==='registeredCopies'||k==='otherRegisteredCopies'||k==='diagnosticSessionSchema')ok=/^\d{1,5}$/.test(v);else if(k==='signature')ok=/^(valid|invalid|timeout|launch-failed|failed|unknown)$/.test(v);else if(k==='registrationQuery')ok=/^(true|false|ok|valid|invalid|failed|timeout|unavailable|unknown|\d{1,5})$/.test(v);if(ok)out.baseline[k]=v;});}
     out.processEvidence={expectedExtensionObserved:false,otherExtensionObserved:false,finderObserved:false,quickLookHostObserved:false,samples:0};
     if(cfg.samplesPath){var p=readLimited(cfg.samplesPath);out.capture.samplesRead=p.state;p.text.split('\n').forEach(function(line){if(/^sample=\d+$/.test(line)){out.processEvidence.samples++;return;}var m=line.match(/^\s*(\d+)\s+(\/.*)$/);if(!m)return;var path=canonical(m[2]);if(path===canonical(cfg.expectedExecutable))out.processEvidence.expectedExtensionObserved=true;else if(/\/MarkdownPreview.appex\/Contents\/MacOS\/MarkdownPreview$/.test(path))out.processEvidence.otherExtensionObserved=true;if(path==='/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder')out.processEvidence.finderObserved=true;if(/\/QuickLookUIService.xpc\/Contents\/MacOS\/QuickLookUIService$/.test(path))out.processEvidence.quickLookHostObserved=true;});}
     out.environment={};
@@ -201,30 +201,58 @@ samples_pid=;samples_lstart=
 capture_pid=;capture_lstart=
 watchdog_pid=;watchdog_lstart=
 finished=0;stop_reason=duration;archive_failed=0
+in_prompt_read=0;interrupted_rc=0
 
-pid_lstart(){ /bin/ps -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//'; }
-pid_lstart_retry(){
- local pid=$1 val i=0
+# Avoid `ps | tr | sed` pipelines AND nested function subshells in process-identity helpers:
+# if SIGINT kills `ps`, propagate exit 130 immediately so macOS bash 3.2 WCE can never drop Ctrl+C!
+PID_LSTART=""
+PID_PPID=""
+read_pid_lstart(){
+ local raw rc=0
+ PID_LSTART=""
+ raw=$(/bin/ps -p "$1" -o lstart= 2>/dev/null) || rc=$?
+ if [ "$rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
+ [ "$rc" -eq 0 ] || return 0
+ set -f
+ # shellcheck disable=SC2086
+ set -- $raw
+ set +f
+ PID_LSTART="$*"
+}
+read_pid_lstart_retry(){
+ local pid=$1 i=0
+ PID_LSTART=""
  while [ "$i" -lt 4 ]; do
-  val=$(pid_lstart "$pid")
-  if [ -n "$val" ]; then printf '%s' "$val"; return 0; fi
+  read_pid_lstart "$pid"
+  [ -n "$PID_LSTART" ] && return 0
   kill -0 "$pid" 2>/dev/null || return 0
   sleep 0.05
   i=$((i+1))
  done
 }
-pid_ppid(){ /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' '; }
+read_pid_ppid(){
+ local raw rc=0
+ PID_PPID=""
+ raw=$(/bin/ps -p "$1" -o ppid= 2>/dev/null) || rc=$?
+ if [ "$rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
+ [ "$rc" -eq 0 ] || return 0
+ PID_PPID="${raw//[[:space:]]/}"
+}
+pid_lstart(){ read_pid_lstart "$1"; printf '%s' "$PID_LSTART"; }
 WAIT_TIMED_OUT=0
 WAIT_EXIT_CODE=0
 wait_bounded(){
- local pid=$1 max_ticks=$2 ticks=0 stat=""
+ local pid=$1 max_ticks=$2 ticks=0 stat="" stat_rc=0
  WAIT_TIMED_OUT=0
  WAIT_EXIT_CODE=0
  [ -n "$pid" ] || return 0
  while kill -0 "$pid" 2>/dev/null; do
   # Only break early when ps explicitly confirms zombie state (Z*).
   # Treat empty/unavailable ps output as unknown and keep ticking until exit or max_ticks (B8-13).
-  stat=$(/bin/ps -p "$pid" -o stat= 2>/dev/null | /usr/bin/tr -d ' ')
+  stat_rc=0
+  stat=$(/bin/ps -p "$pid" -o stat= 2>/dev/null) || stat_rc=$?
+  if [ "$stat_rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
+  stat="${stat//[[:space:]]/}"
   if [ -n "$stat" ] && [ "${stat#Z}" != "$stat" ]; then
    break
   fi
@@ -233,47 +261,56 @@ wait_bounded(){
    WAIT_EXIT_CODE=124
    return 124
   fi
-  sleep 0.2
+  local sleep_rc=0
+  sleep 0.2 || sleep_rc=$?
+  if [ "$sleep_rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
   ticks=$((ticks+1))
  done
  local rc=0
  wait "$pid" 2>/dev/null || rc=$?
+ if [ "$rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
  WAIT_EXIT_CODE=$rc
  return 0
 }
 stop_tree(){
- local pid=$1 expected_lstart=${2:-} expected_ppid=${3:-} cur_lstart cur_ppid child child_lstart
+ local pid=$1 expected_lstart=${2:-} expected_ppid=${3:-} cur_lstart cur_ppid child child_lstart children="" pg_rc=0
  [ -n "$pid" ] && [ -n "$expected_lstart" ] || return 0
- cur_lstart=$(pid_lstart "$pid")
+ read_pid_lstart "$pid"; cur_lstart="$PID_LSTART"
  [ "$cur_lstart" = "$expected_lstart" ] || return 0
  if [ -n "$expected_ppid" ]; then
-  cur_ppid=$(pid_ppid "$pid")
+  read_pid_ppid "$pid"; cur_ppid="$PID_PPID"
   [ "$cur_ppid" = "$expected_ppid" ] || return 0
  fi
- for child in $(/usr/bin/pgrep -P "$pid" 2>/dev/null); do
-  child_lstart=$(pid_lstart "$child")
+ children=$(/usr/bin/pgrep -P "$pid" 2>/dev/null) || pg_rc=$?
+ if [ "$pg_rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
+ for child in $children; do
+  read_pid_lstart "$child"; child_lstart="$PID_LSTART"
   [ -n "$child_lstart" ] && stop_tree "$child" "$child_lstart" "$pid"
  done
- cur_lstart=$(pid_lstart "$pid")
+ read_pid_lstart "$pid"; cur_lstart="$PID_LSTART"
  [ "$cur_lstart" = "$expected_lstart" ] || return 0
  if kill -TERM "$pid" 2>/dev/null; then
   sleep 0.1
   # Re-verify process identity after sleep before escalating to SIGKILL so recycled PIDs are never killed.
-  if [ "$(pid_lstart "$pid")" = "$expected_lstart" ]; then
-   if [ -z "$expected_ppid" ] || [ "$(pid_ppid "$pid")" = "$expected_ppid" ]; then
+  read_pid_lstart "$pid"
+  if [ "$PID_LSTART" = "$expected_lstart" ]; then
+   if [ -z "$expected_ppid" ]; then
     kill -KILL "$pid" 2>/dev/null || :
+   else
+    read_pid_ppid "$pid"
+    [ "$PID_PPID" != "$expected_ppid" ] || kill -KILL "$pid" 2>/dev/null || :
    fi
   fi
  fi
 }
 capture(){
- local name=$1 limit=$2;shift 2
+ local name=$1 limit=$2 health_file="${CAPTURE_HEALTH_LOG:-$safe/collection-health.txt}";shift 2
  local status=0 max_ticks=$(( (limit + 2) * 5 ))
  (ulimit -f 128;exec "$@") > "$raw/$name.txt" 2> "$raw/$name.stderr" & capture_pid=$!
- capture_lstart=$(pid_lstart_retry "$capture_pid")
+ read_pid_lstart_retry "$capture_pid"; capture_lstart="$PID_LSTART"
  if [ -n "$capture_lstart" ]; then
   (trap - INT TERM; sleep "$limit"; if [ "$(pid_lstart "$capture_pid")" = "$capture_lstart" ]; then touch "$raw/$name.timeout";stop_tree "$capture_pid" "$capture_lstart";fi) </dev/null >/dev/null 2>&1 & watchdog_pid=$!
-  watchdog_lstart=$(pid_lstart_retry "$watchdog_pid")
+  read_pid_lstart_retry "$watchdog_pid"; watchdog_lstart="$PID_LSTART"
   wait_bounded "$capture_pid" "$max_ticks" || :
   if [ "$WAIT_TIMED_OUT" -eq 1 ]; then status=124; else status="$WAIT_EXIT_CODE"; fi
   stop_tree "$watchdog_pid" "$watchdog_lstart" "$$"
@@ -284,15 +321,25 @@ capture(){
   if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
    status=124
    touch "$raw/$name.timeout"
-   printf '%s identity-unverified-timeout=yes\n' "$name" >> "$safe/collection-health.txt"
+   printf '%s identity-unverified-timeout=yes\n' "$name" >> "$health_file"
   else
    status="$WAIT_EXIT_CODE"
   fi
  fi
  [ ! -f "$raw/$name.timeout" ] || status=124
  capture_pid=;capture_lstart=;watchdog_pid=;watchdog_lstart=
- printf '%s exit=%s timeout=%s output-limit=%s\n' "$name" "$status" "$([ -f "$raw/$name.timeout" ] && echo yes || echo no)" "$([ "$status" = 153 ] && echo yes || echo no)" >> "$safe/collection-health.txt"
+ printf '%s exit=%s timeout=%s output-limit=%s\n' "$name" "$status" "$([ -f "$raw/$name.timeout" ] && echo yes || echo no)" "$([ "$status" = 153 ] && echo yes || echo no)" >> "$health_file"
  return "$status"
+}
+verify_shareable_zip(){
+ local z=$1 members name
+ /usr/bin/zip -T "$z" >/dev/null 2>&1 || return 1
+ members=$(/usr/bin/unzip -Z1 "$z" 2>/dev/null | LC_ALL=C /usr/bin/sort) || return 1
+ [ "$members" = "$(printf 'README.txt\ncollection-health.txt\nreport.json')" ] || return 1
+ for name in README.txt collection-health.txt report.json; do
+  /usr/bin/unzip -p "$z" "$name" 2>/dev/null | /usr/bin/cmp -s - "$safe/$name" || return 1
+ done
+ return 0
 }
 finish(){
  [ "$finished" = 0 ] || return;finished=1
@@ -347,9 +394,10 @@ No report has been sent. GitHub requires sign-in and a final user submission. Ke
 TXT
  local zip_tmp="$output/shareable.zip.tmp"
  /bin/rm -f "$zip_tmp"
- if capture archive 8 /usr/bin/zip -q -X -j "$zip_tmp" "$safe/report.json" "$safe/collection-health.txt" "$safe/README.txt" \
-    && /usr/bin/zip -T "$zip_tmp" >/dev/null 2>&1 \
-    && [ "$(/usr/bin/unzip -Z1 "$zip_tmp" 2>/dev/null | /usr/bin/wc -l | /usr/bin/tr -d ' ')" = "3" ] \
+ # Freeze shareable/collection-health.txt BEFORE archiving: route archive capture status outside
+ # shareable/ and verify every extracted ZIP member matches shareable/ byte-for-byte (B9-55).
+ if CAPTURE_HEALTH_LOG="$raw/archive-health.txt" capture archive 8 /usr/bin/zip -q -X -j "$zip_tmp" "$safe/report.json" "$safe/collection-health.txt" "$safe/README.txt" \
+    && verify_shareable_zip "$zip_tmp" \
     && /bin/mv -f "$zip_tmp" "$output/shareable.zip";then
   printf '\nPrepared, not sent: %s/shareable.zip\nInspect %s/shareable before attaching it. Do not upload raw/.\n' "$output" "$output"
  else
@@ -358,12 +406,24 @@ TXT
   printf '\nZIP creation failed. Share the inspected files in %s instead; the report is preserved.\n' "$safe" >&2
  fi
 }
-trap 'stop_reason=interrupted;finish;exit 130' INT
-trap 'stop_reason=terminated;finish;exit 143' TERM
+# In macOS bash 3.2, `read -t 1` leaves SIGALRM armed while a signal trap runs; if `finish`
+# takes >=1s inside the INT/TERM trap, SIGALRM siglongjmps out of `finish` back into the loop!
+# Defer `finish` until `read` returns and disarms alarm(0) when interrupted during the prompt read.
+on_signal(){
+ stop_reason=$1
+ interrupted_rc=$2
+ if [ "$in_prompt_read" = 1 ]; then
+  return 0
+ fi
+ finish
+ exit "$interrupted_rc"
+}
+trap 'on_signal interrupted 130' INT
+trap 'on_signal terminated 143' TERM
 trap 'finish' EXIT
 predicate="(subsystem == 'com.markdownquicklook.app' AND (eventMessage CONTAINS '$self_token' OR eventMessage CONTAINS '$finder_token')) OR ((process == 'pkd' OR process == 'sandboxd' OR process == 'amfid' OR process == 'syspolicyd') AND eventMessage CONTAINS 'com.xykong.Markdown')"
 (ulimit -f 4096;exec /usr/bin/log stream --style ndjson --level debug --predicate "$predicate") > "$raw/events.jsonl" 2> "$raw/stream.stderr" & stream_pid=$!
-stream_lstart=$(pid_lstart_retry "$stream_pid")
+read_pid_lstart_retry "$stream_pid"; stream_lstart="$PID_LSTART"
 (
  ulimit -f 1024
  sample=0
@@ -375,7 +435,7 @@ stream_lstart=$(pid_lstart_retry "$stream_pid")
   sleep 2
  done
 ) > "$raw/processes.txt" 2> "$raw/processes.stderr" & samples_pid=$!
-samples_lstart=$(pid_lstart_retry "$samples_pid")
+read_pid_lstart_retry "$samples_pid"; samples_lstart="$PID_LSTART"
 capture baseline 8 "$exe" --quicklook-diagnostics || :
 if ! /usr/bin/grep -qx -- '- diagnosticSessionSchema: 2' "$raw/baseline.txt";then
  echo 'This app does not advertise stage tracing. Missing stages will remain unconfirmed; no repair is needed just to collect.'
@@ -396,10 +456,22 @@ fi
 printf 'Observation: %ss. Choose 1 rendered / 2 plain text / 3 blank / 4 error / 5 not checked (Ctrl+C keeps partial evidence).\n' "$duration"
 start=$SECONDS
 while [ $((SECONDS-start)) -lt "$duration" ];do
- if [ -t 0 ] && read -r -n 1 -t 1 answer;then
-  case "$answer" in 1) observed=rendered;;2) observed=plain-text;;3) observed=blank;;4) observed=error;;5) observed=not-checked;;*) continue;;esac
-  stop_reason=user-finished;break
- else sleep 1;fi
+ [ "$interrupted_rc" = 0 ] || break
+ if [ -t 0 ];then
+  in_prompt_read=1
+  read_rc=0
+  read -r -n 1 -t 1 answer || read_rc=$?
+  in_prompt_read=0
+  [ "$interrupted_rc" = 0 ] || break
+  if [ "$read_rc" -eq 0 ];then
+   case "$answer" in 1) observed=rendered;;2) observed=plain-text;;3) observed=blank;;4) observed=error;;5) observed=not-checked;;*) continue;;esac
+   stop_reason=user-finished;break
+  fi
+ else
+  sleep 1
+  [ "$interrupted_rc" = 0 ] || break
+ fi
 done
 finish
+[ "$interrupted_rc" = 0 ] || exit "$interrupted_rc"
 [ "$archive_failed" = 0 ] || exit 1

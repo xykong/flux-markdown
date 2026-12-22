@@ -11,12 +11,18 @@ SPARKLE = 'http://www.andymatuschak.org/xml-namespaces/sparkle'
 DEFAULT_MAX_ITEMS = 15
 
 
+def _read_exact_text(path: Path) -> str:
+    """Read UTF-8 text preserving exact original CRLF/LF line endings (B9-73)."""
+    return path.read_bytes().decode('utf-8')
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 bytes preserving exact CRLF/LF line endings (B9-73)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-            handle.write(text)
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(text.encode('utf-8'))
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_name, path)
@@ -31,7 +37,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 def prune_items(xml_text, max_items):
     if max_items is None or max_items <= 0:
         return xml_text
-    matches = list(re.finditer(r'[ \t]*<item\b[^>]*>.*?</item>[ \t]*\n?', xml_text, re.S))
+    matches = list(re.finditer(r'[ \t]*<item\b[^>]*>.*?</item>[ \t]*(?:\r?\n)?', xml_text, re.S))
     if len(matches) > max_items:
         kept = []
         pos = 0
@@ -42,8 +48,9 @@ def prune_items(xml_text, max_items):
             pos = match.end()
         kept.append(xml_text[pos:])
         xml_text = ''.join(kept)
-    # Collapse blank or whitespace-only lines left by removed trailing items.
-    return re.sub(r'(?:[ \t]*\n){2,}([ \t]*</channel>)', r'\n\1', xml_text)
+    eol = '\r\n' if '\r\n' in xml_text else '\n'
+    # Collapse blank or whitespace-only lines left by removed trailing items while preserving file EOL style.
+    return re.sub(r'(?:[ \t]*\r?\n){2,}([ \t]*</channel>)', lambda m: eol + m.group(1), xml_text)
 
 
 def _extract_item_blocks(xml_text: str):
@@ -57,8 +64,8 @@ def _extract_item_blocks(xml_text: str):
         raw = m.group(0)
         node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw}</rss>')[0]
         items.append((node.findtext(version_tag), raw))
-    skeleton = re.sub(r'[ \t]*<item\b[^>]*>.*?</item>[ \t]*\n?', '', xml_text, flags=re.S)
-    skeleton = re.sub(r'(?:[ \t]*\n)+', '\n', skeleton).strip()
+    skeleton = re.sub(r'[ \t]*<item\b[^>]*>.*?</item>[ \t]*(?:\r?\n)?', '', xml_text, flags=re.S)
+    skeleton = re.sub(r'(?:[ \t]*\r?\n)+', '\n', skeleton).strip()
     return skeleton, items
 
 
@@ -103,8 +110,8 @@ def verify_baseline_diff(
     require_target: bool = False,
 ) -> None:
     """Verify current_path differs from baseline_path ONLY by target_version and optional retention pruning."""
-    base_text = baseline_path.read_text(encoding='utf-8')
-    curr_text = current_path.read_text(encoding='utf-8')
+    base_text = _read_exact_text(baseline_path)
+    curr_text = _read_exact_text(current_path)
     base_skel, base_items = _extract_item_blocks(base_text)
     curr_skel, curr_items = _extract_item_blocks(curr_text)
     curr_targets = [raw for ver, raw in curr_items if ver == target_version]
@@ -133,8 +140,11 @@ def verify_baseline_diff(
 
 
 def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS):
-    original = path.read_text(encoding='utf-8')
+    original = _read_exact_text(path)
+    eol = '\r\n' if '\r\n' in original else '\n'
     item_clean = item.strip('\r\n')
+    if eol == '\r\n':
+        item_clean = item_clean.replace('\r\n', '\n').replace('\n', '\r\n')
     root = ET.fromstring(original)
     incoming = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{item_clean}</rss>')
     if len(incoming) != 1 or incoming[0].tag != 'item':
@@ -146,16 +156,15 @@ def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS):
     if len(blocks) != len(root.findall('./channel/item')):
         raise ValueError('Ambiguous appcast item boundaries')
 
-    # Preserve all unrelated bytes, including older signatures and descriptions,
-    # while removing any existing item for `version` together with its separating
-    # blank lines so rewriting the same version is byte-for-byte idempotent.
+    # Preserve all unrelated bytes (including exact CRLF/LF line endings of historical items),
+    # while removing any existing item for `version` together with its separating blank lines (B9-73).
     def keep_other(match):
         node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{match[0]}</rss>')[0]
         return '' if node.findtext(version_tag) == version else match[0]
 
-    updated = re.sub(r'(?:[ \t]*\n)*[ \t]*<item\b[^>]*>.*?</item>', keep_other, original, flags=re.S)
+    updated = re.sub(r'(?:[ \t]*\r?\n)*[ \t]*<item\b[^>]*>.*?</item>', keep_other, original, flags=re.S)
     updated, count = re.subn(r'(<language>.*?</language>)',
-                            lambda match: match[0] + '\n\n' + item_clean,
+                            lambda match: match[0] + eol + eol + item_clean,
                             updated, count=1, flags=re.S)
     if count != 1:
         raise ValueError('Missing appcast language insertion point')
@@ -165,7 +174,7 @@ def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS):
 
 
 def prune_file(path, max_items=DEFAULT_MAX_ITEMS):
-    original = path.read_text(encoding='utf-8')
+    original = _read_exact_text(path)
     ET.fromstring(original)
     updated = prune_items(original, max_items)
     ET.fromstring(updated)

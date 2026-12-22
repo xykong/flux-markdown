@@ -40,30 +40,22 @@ private final class R7GitHubMockProtocol: URLProtocol {
 /// Regression tests for Round 7 Wave R7-3 (Host App, UI & CLI):
 /// H7-02..H7-15, H7-19..H7-27, plus host halves of B7-14, B7-17, B7-19.
 final class Round7HostAppTests: XCTestCase {
+    private var iso: TestEnvironmentIsolationGuard!
     private var tempDirs: [URL] = []
     private var isolatedDefaultsNames: [String] = []
-    private var savedErrorPrefProvider: (() -> AppearancePreference)!
-    private var savedDiagLangProvider: (() -> String)!
 
     override func setUp() {
         super.setUp()
-        savedErrorPrefProvider = ErrorFeedback.preferenceProvider
-        savedDiagLangProvider = DiagnosticEnvironment.defaultLanguageProvider
-
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("r7-host-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        tempDirs.append(root)
-
-        let pref = makeIsolatedPreference(in: root)
-        ErrorFeedback.preferenceProvider = { pref }
-        DiagnosticEnvironment.defaultLanguageProvider = { "en" }
+        // Full isolation guard isolates preferences, update diagnostics, Quick Look, and
+        // FeedbackAttachmentJob/IncidentDraft directories so tests never touch real FeedbackUploads (B9-05, B9-42).
+        iso = TestEnvironmentIsolationGuard(label: "r7-host")
+        iso.preference.uiLanguage = "en"
     }
 
     override func tearDown() {
-        ErrorFeedback.preferenceProvider = savedErrorPrefProvider
-        DiagnosticEnvironment.defaultLanguageProvider = savedDiagLangProvider
         R7GitHubMockProtocol.reset()
+        iso?.tearDown()
+        iso = nil
         for name in isolatedDefaultsNames {
             UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
         }
@@ -431,9 +423,15 @@ final class Round7HostAppTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(fuFD, 0)
         XCTAssertEqual(flock(fuFD, LOCK_EX), 0)
 
-        let ctrl = FeedbackFollowUpController(file: followUpFile, defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
+        let mockCfg = URLSessionConfiguration.ephemeral
+        mockCfg.protocolClasses = [R7GitHubMockProtocol.self]
+        let mockSession = URLSession(configuration: mockCfg)
+        defer { mockSession.invalidateAndCancel() }
+        R7GitHubMockProtocol.handler = { _ in (200, Data("[]".utf8)) }
+
+        let ctrl = FeedbackFollowUpController(file: followUpFile, session: mockSession, defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
         ctrl.enable(false)
-        // Re-enable only persistence path via untrack/register without network
+        // Re-enable only persistence path via untrack/register without real network (B9-41)
         ctrl.enable(true)
         let inc = ErrorIncident(kind: .renderer, source: .app)
         ctrl.register(inc)
@@ -445,6 +443,7 @@ final class Round7HostAppTests: XCTestCase {
 
         _ = flock(fuFD, LOCK_UN)
         Darwin.close(fuFD)
+        ctrl.enable(false)
         await ctrl.waitForPersistenceForTesting()
         let savedState = try XCTUnwrap(try FeedbackFollowUpState.loadIfPresent(from: followUpFile))
         XCTAssertTrue(savedState.reports.contains(where: { $0.incident == inc.id }))
@@ -499,8 +498,10 @@ final class Round7HostAppTests: XCTestCase {
         let ctrl2 = FeedbackFollowUpController(file: file, session: session, defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
         ctrl2.refresh(force: true)
         await waitAsync(until: { ctrl2.state.unread.count == 2 }, timeout: 3.0)
+        await ctrl2.waitForPersistenceForTesting()
         XCTAssertEqual(ctrl2.state.unread.count, 2)
         XCTAssertEqual(ctrl2.state.unread.first?.reply.author, ErrorFeedback.text("Unknown author"))
+        session.invalidateAndCancel()
     }
 
     // MARK: - H7-15: Clearing settings history preserves manually edited diagnostic text

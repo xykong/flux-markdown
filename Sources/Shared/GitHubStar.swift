@@ -6,9 +6,12 @@ enum GitHubStar {
     static let repository = URL(string: "https://github.com/xykong/flux-markdown")!
 
     @discardableResult
-    static func openRepository(using open: (URL) -> Bool = { NSWorkspace.shared.open($0) }) -> Bool {
+    static func openRepository(
+        using open: (URL) -> Bool = { NSWorkspace.shared.open($0) },
+        notificationCenter: NotificationCenter = .default
+    ) -> Bool {
         let success = open(repository)
-        if success { NotificationCenter.default.post(name: didOpenRepository, object: nil) }
+        if success { notificationCenter.post(name: didOpenRepository, object: nil) }
         return success
     }
 

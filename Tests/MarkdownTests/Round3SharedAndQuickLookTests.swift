@@ -6,10 +6,19 @@ import WebKit
 /// (R3-01..R3-19, H01, H02, H05, H09, H14, H18, H22).
 final class Round3SharedAndQuickLookTests: XCTestCase {
 
+    private var iso: TestEnvironmentIsolationGuard!
     private var tempDirs: [URL] = []
 
+    override func setUp() {
+        super.setUp()
+        // Isolate global preference/error/attachment providers so ErrorFeedback.capture never triggers
+        // real shared-preferences first-run migration in user home directory (B9-05).
+        iso = TestEnvironmentIsolationGuard(label: "r3-s2")
+    }
+
     override func tearDown() {
-        FeedbackAttachmentJob.directoryOverride = nil
+        iso?.tearDown()
+        iso = nil
         for dir in tempDirs {
             try? FileManager.default.removeItem(at: dir)
         }

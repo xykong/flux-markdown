@@ -208,6 +208,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -260,6 +261,41 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
         sha256 = hashlib.sha256(data).hexdigest()
         size = len(data)
         rmd160 = compute_rmd160(data)
+
+        # B9-09: Respect any frozen release manifest for this version; never silently overwrite a
+        # frozen tarball or Portfile with rebuilt bytes whose timestamps/digest differ.
+        manifest_candidates = [
+            final_tarball.parent / f"release-manifest-v{version}.json",
+            final_tarball.parent / "release-manifest.json",
+        ]
+        tarball_rel_key = f"build/artifacts/FluxMarkdown-{version}-macports-source.tar.gz"
+        for mf_path in manifest_candidates:
+            if not mf_path.is_file():
+                continue
+            try:
+                mf = json.loads(mf_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                sys.exit(f"❌ Frozen manifest {mf_path} is unreadable ({exc}); refusing to overwrite {final_tarball}")
+            if mf.get("version") != version:
+                continue
+            frozen_sha = (mf.get("sha256") or {}).get(tarball_rel_key)
+            if not frozen_sha:
+                continue
+            if sha256 == frozen_sha and final_tarball.is_file() and hashlib.sha256(final_tarball.read_bytes()).hexdigest() == frozen_sha:
+                print(f"✅ Rebuilt tarball matches frozen manifest {mf_path} (sha256={frozen_sha}); existing tarball and Portfile preserved unchanged.")
+                raise SystemExit(0)
+            alt_fd, alt_path = tempfile.mkstemp(
+                prefix=f".FluxMarkdown-{version}-rebuilt-mismatch-",
+                suffix=".tar.gz",
+                dir=str(final_tarball.parent),
+            )
+            os.close(alt_fd)
+            shutil.copyfile(staged_tarball, alt_path)
+            sys.exit(
+                f"❌ Refusing to overwrite frozen MacPorts tarball for v{version}: "
+                f"manifest {mf_path} binds sha256={frozen_sha}, rebuilt sha256={sha256}. "
+                f"Existing tarball and macports/Portfile left untouched; rebuilt copy saved at {alt_path}."
+            )
 
         # Require macports/Portfile to exist BEFORE replacing final_tarball, perform comment-aware
         # Tcl substitution, and validate rendered Portfile using comment-stripped checks identical

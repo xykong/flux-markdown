@@ -259,6 +259,19 @@ extension FeedbackAttachmentTests {
                 try PrivateFileWriter.writeAtomic(png, to: root.appendingPathComponent("upload-native-dialog.png"))
             }
         }
+        // Revoke uploaded test object and verify remote removal BEFORE temp directory cleanup so
+        // delete_token is never discarded while a live remote object remains (B9-63).
+        if let keepDir = ProcessInfo.processInfo.environment["FLUX_LIVE_ATTACHMENT_KEEP_RECEIPTS_DIR"], !keepDir.isEmpty {
+            let protectedDir = URL(fileURLWithPath: keepDir, isDirectory: true)
+            try FileManager.default.createDirectory(at: protectedDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let savedJob = protectedDir.appendingPathComponent("pending-revoke-\(draft.incident.id.uuidString).json")
+            try PrivateFileWriter.writeAtomic(try JSONEncoder().encode(job), to: savedJob)
+        } else {
+            let liveClient = FeedbackAttachmentClient()
+            try await liveClient.delete(receipt)
+            let afterDelete = try await liveClient.lookup(size: receipt.size, sha256: receipt.sha256, key: job.key)
+            XCTAssertNil(afterDelete, "Revoked live public test attachment must read back absent (404)")
+        }
     }
 }
 
@@ -363,5 +376,17 @@ extension FeedbackAttachmentTests {
         let path=root.appendingPathComponent("private-live-summary.json")
         let data=try JSONSerialization.data(withJSONObject:["form":url.absoluteString,"reference":receipt.reference,"id":receipt.id,"sha256":receipt.sha256],options:.prettyPrinted)
         try PrivateFileWriter.writeAtomic(data,to:path)
+        // Revoke uploaded private fixture and verify 404 readback before temp cleanup, unless explicitly retained (B9-63).
+        if let keepDir = ProcessInfo.processInfo.environment["FLUX_LIVE_ATTACHMENT_KEEP_RECEIPTS_DIR"], !keepDir.isEmpty {
+            let protectedDir = URL(fileURLWithPath: keepDir, isDirectory: true)
+            try FileManager.default.createDirectory(at: protectedDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let savedJob = protectedDir.appendingPathComponent("pending-revoke-\(draft.incident.id.uuidString).json")
+            try PrivateFileWriter.writeAtomic(try JSONEncoder().encode(job), to: savedJob)
+        } else {
+            let liveClient = FeedbackAttachmentClient()
+            try await liveClient.delete(receipt)
+            let afterDelete = try await liveClient.lookup(size: receipt.size, sha256: receipt.sha256, key: job.key)
+            XCTAssertNil(afterDelete, "Revoked live private test attachment must read back absent (404)")
+        }
     }
 }

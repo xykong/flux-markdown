@@ -73,7 +73,29 @@ function extractLeadingCategoryFromInline(inlineToken) {
     return m ? m[1].trim() : null;
 }
 
+function hasVisibleInlineContent(inlineToken) {
+    if (!inlineToken || !Array.isArray(inlineToken.children) || inlineToken.children.length === 0) {
+        return false;
+    }
+    for (const c of inlineToken.children) {
+        if (c.type === 'text' || c.type === 'code_inline') {
+            if ((c.content || '').trim().length > 0) return true;
+        } else if (c.type === 'image') {
+            const src = c.attrGet ? (c.attrGet('src') || '').trim() : '';
+            const alt = (c.content || '').trim();
+            if (src.length > 0 || alt.length > 0) return true;
+        } else if (c.type === 'html_inline') {
+            if ((c.content || '').trim().length > 0) return true;
+        }
+    }
+    return false;
+}
+
 function isUserFacingInline(inlineToken) {
+    // Reject empty/whitespace-only list items that have no visible user-facing content (B9-13).
+    if (!hasVisibleInlineContent(inlineToken)) return false;
+    const rawTrimmed = (inlineToken.content || '').trim();
+    if (PLACEHOLDERS.has(rawTrimmed)) return false;
     const category = extractLeadingCategoryFromInline(inlineToken);
     if (!category) return true;
     const parts = category.split(/[/&+,、|·]+/).map((t) => t.trim().toLowerCase()).filter(Boolean);
@@ -255,6 +277,26 @@ function renderReleaseNotes(changelog, version) {
         `<p><a href="https://github.com/xykong/flux-markdown/releases/tag/v${version}">查看完整更新日志</a></p>`;
 }
 
+function decodeHtmlEntities(raw) {
+    return String(raw || '')
+        .replace(/&amp;/g, '&')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;|&apos;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>');
+}
+
+function extractHtmlLinkHrefs(htmlText) {
+    const hrefs = new Set();
+    const re = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+    let m;
+    while ((m = re.exec(htmlText)) !== null) {
+        const rawHref = m[1] !== undefined ? m[1] : m[2];
+        hrefs.add(decodeHtmlEntities(rawHref));
+    }
+    return hrefs;
+}
+
 function collectNormalizedSemantics(markdownText) {
     const tokens = mdSafe.parse(markdownText, {});
     const items = [];
@@ -271,7 +313,9 @@ function collectNormalizedSemantics(markdownText) {
                 activeText = '';
             } else if (c.type === 'link_close') {
                 if (activeHref !== null) {
-                    links.push(`${activeText.trim()}|${activeHref}`);
+                    // Store structured { text, href } pairs so `|` in link text or `&` in query
+                    // parameters never corrupt link verification (B9-14).
+                    links.push({ text: activeText.trim(), href: activeHref });
                 }
                 activeHref = null;
                 activeText = '';
@@ -291,9 +335,10 @@ function collectNormalizedSemantics(markdownText) {
             items.push(rendered.replace(/\s+/g, ' ').trim());
         }
     }
+    links.sort((a, b) => (a.href === b.href ? a.text.localeCompare(b.text) : a.href.localeCompare(b.href)));
     return {
         items,
-        links: links.sort(),
+        links,
         handles: [...handles].sort(),
         html: mdSafe.render(markdownText),
     };
@@ -310,11 +355,10 @@ function verifyReleaseNotesParity(notesMarkdown, stagedChangelog, version) {
         );
     }
     const sparkleHtml = renderReleaseNotes(stagedChangelog, version);
+    const renderedHrefs = extractHtmlLinkHrefs(sparkleHtml);
     for (const entry of fromGitHub.links) {
-        const sep = entry.indexOf('|');
-        const href = entry.slice(sep + 1);
-        if (href && !sparkleHtml.includes(href)) {
-            throw new Error(`Link destination ${href} missing from rendered Sparkle HTML for v${version}`);
+        if (entry.href && !renderedHrefs.has(entry.href)) {
+            throw new Error(`Link destination ${entry.href} missing from rendered Sparkle HTML for v${version}`);
         }
     }
     for (const handle of fromGitHub.handles) {
@@ -325,11 +369,44 @@ function verifyReleaseNotesParity(notesMarkdown, stagedChangelog, version) {
     return { sparkleHtml, links: fromGitHub.links, handles: fromGitHub.handles };
 }
 
+/// Validates an already-published GitHub release body against frozen notes: allows approved top
+/// celebration artwork or minor metadata additions while rejecting empty bodies or dropped
+/// items, links, or attribution handles (B9-16).
+function verifyPublishedReleaseBody(publishedBody, frozenNotesMarkdown, version) {
+    const trimmed = String(publishedBody || '').trim();
+    if (!trimmed) {
+        throw new Error(`Published GitHub release body for v${version} is empty; refusing to mark GitHub channel complete.`);
+    }
+    const expected = collectNormalizedSemantics(frozenNotesMarkdown);
+    const actual = collectNormalizedSemantics(trimmed);
+    const actualHrefs = new Set(actual.links.map((l) => l.href));
+    for (const entry of expected.links) {
+        if (entry.href && !actualHrefs.has(entry.href)) {
+            throw new Error(`Published GitHub release body for v${version} is missing required link ${entry.href}; manual review required.`);
+        }
+    }
+    const actualHandles = new Set(actual.handles);
+    for (const handle of expected.handles) {
+        if (!actualHandles.has(handle) && !trimmed.includes(handle)) {
+            throw new Error(`Published GitHub release body for v${version} is missing required attribution ${handle}; manual review required.`);
+        }
+    }
+    const actualItemSet = new Set(actual.items);
+    const missingItems = expected.items.filter((item) => item && !actualItemSet.has(item));
+    if (missingItems.length > 0) {
+        throw new Error(
+            `Published GitHub release body for v${version} is missing ${missingItems.length} frozen release-note item(s); manual review required.`
+        );
+    }
+    return true;
+}
+
 module.exports = {
     extractReleaseNotes,
     extractUnreleasedAndBump,
     renderReleaseNotes,
     verifyReleaseNotesParity,
+    verifyPublishedReleaseBody,
 };
 
 if (require.main === module) {
@@ -352,6 +429,14 @@ if (require.main === module) {
             const notesMarkdown = fs.readFileSync(notesPath, 'utf8');
             const stagedChangelog = fs.readFileSync(stagedChangelogPath, 'utf8');
             verifyReleaseNotesParity(notesMarkdown, stagedChangelog, version);
+        } else if (args[0] === '--verify-published-body') {
+            const [, publishedBodyPath, frozenNotesPath, version] = args;
+            if (!publishedBodyPath || !frozenNotesPath || !version) {
+                throw new Error('Usage: render-release-notes.cjs --verify-published-body <publishedBody.md> <frozenNotes.md> <version>');
+            }
+            const publishedBody = fs.readFileSync(publishedBodyPath, 'utf8');
+            const frozenNotes = fs.readFileSync(frozenNotesPath, 'utf8');
+            verifyPublishedReleaseBody(publishedBody, frozenNotes, version);
         } else {
             const [file, version] = args;
             process.stdout.write(renderReleaseNotes(fs.readFileSync(file, 'utf8'), version));

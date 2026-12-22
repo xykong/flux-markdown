@@ -100,9 +100,16 @@ extension UsageTelemetryTests {
             let config = URLSessionConfiguration.ephemeral
             config.protocolClasses = [UsageTestProtocol.self]
             let store = UsageTelemetry(directory: root, configuration: config)
-            let id = store.transaction { $0.installationID }!
-            let delivered = expectation(description: "request \(status)")
+            let now = Date()
+            // Pre-seed one bucket synchronously and drive flush(now:completion:) as the exact
+            // completion barrier for BOTH 200 and 503 so assertions run strictly AFTER HTTP
+            // response processing finishes (B9-68).
+            store.transaction {
+                $0.record(source: "app", version: "1.0.1", os: "12.0", at: now, seconds: 10, views: 1)
+            }
+            var requestSeen = false
             UsageTestProtocol.handler = { request in
+                requestSeen = true
                 XCTAssertEqual(request.url?.path, "/v4/snapshots")
                 let stream = request.httpBodyStream
                 var body = request.httpBody ?? Data()
@@ -118,20 +125,26 @@ extension UsageTelemetryTests {
                 let snapshot = (payload["snapshots"] as! [[String: Any]])[0]
                 XCTAssertNil(snapshot["acknowledged"])
                 XCTAssertEqual(snapshot["documents_viewed"] as? Int, 1)
-                let ack = try! JSONSerialization.data(withJSONObject: ["accepted": [snapshot["bucket_id"] as! String: snapshot["sequence"] as! Int]])
-                delivered.fulfill()
+                var ackPayload: [String: Any] = ["accepted": [snapshot["bucket_id"] as! String: snapshot["sequence"] as! Int]]
+                if let lifecycle = payload["lifecycle"] as? [String: Any], let eventID = lifecycle["event_id"] as? String {
+                    ackPayload["lifecycle_ack"] = ["event_id": eventID, "status": "accepted"]
+                }
+                let ack = try! JSONSerialization.data(withJSONObject: ackPayload)
                 return (status, ack)
             }
-            store.record(source: "app", seconds: 10, views: 1, installationID: id)
-            wait(for: [delivered], timeout: 3)
-            if status == 200 {
-                let acknowledged = expectation(for: NSPredicate { _, _ in
-                    store.transaction { $0.buckets.first?.acknowledged == 1 } == true
-                }, evaluatedWith: nil)
-                wait(for: [acknowledged], timeout: 3)
+            let flushCompleted = expectation(description: "flush completed for HTTP \(status)")
+            var flushSucceeded: Bool?
+            store.flush(now: now) { ok in
+                flushSucceeded = ok
+                flushCompleted.fulfill()
             }
-            XCTAssertEqual(store.transaction { $0.buckets.first?.documents_viewed }, 1)
-            if status == 503 { XCTAssertEqual(store.transaction { $0.buckets.first?.acknowledged }, 0) }
+            wait(for: [flushCompleted], timeout: 5)
+            store.drainQueueForTesting()
+            XCTAssertTrue(requestSeen, "Stub URLProtocol must have received the POST for HTTP \(status)")
+            XCTAssertEqual(flushSucceeded, status == 200)
+            let reloaded = UsageTelemetry(directory: root, configuration: config)
+            XCTAssertEqual(reloaded.transaction { $0.buckets.first?.documents_viewed }, 1)
+            XCTAssertEqual(reloaded.transaction { $0.buckets.first?.acknowledged }, status == 200 ? 1 : 0)
         }
         UsageTestProtocol.handler = nil
     }
@@ -186,8 +199,17 @@ extension UsageTelemetryTests {
         let banner = try XCTUnwrap(view.subviews.compactMap { $0 as? NSStackView }.first)
         let buttons = banner.arrangedSubviews.compactMap { $0 as? NSStackView }.flatMap(\.arrangedSubviews).compactMap { $0 as? NSButton }
         try XCTUnwrap(buttons.first).performClick(nil)
-        XCTAssertFalse(store.enabled)
-        XCTAssertEqual(store.transaction { $0.buckets.count }, 0)
+        // Await async preference write & banner removal before asserting persistence and cleanup (B9-46).
+        let optedOut = expectation(for: NSPredicate { _, _ in
+            !store.enabled
+                && store.transaction { $0.buckets.isEmpty } == true
+                && banner.superview == nil
+        }, evaluatedWith: nil)
+        wait(for: [optedOut], timeout: 5)
+        store.drainQueueForTesting()
+        let persisted = UsageTelemetry(directory: root, configuration: config)
+        XCTAssertFalse(persisted.enabled)
+        XCTAssertEqual(persisted.transaction { $0.buckets.count }, 0)
     }
 }
 

@@ -55,28 +55,31 @@ unknown arbitrary text password=hunter2
         for raw, category in [('Timeout: installation data was never received', 'installationDataTimeout'), ('Agent Invalidating without having the chance to reply to installer', 'agentInvalidated'), ('pending spawn, domain in on-demand-only mode: com.xykong.Markdown-sparkle-progress', 'onDemandPending')]:
             self.assertIn(category, self.summarize('2026-11-02 19:33:01.089 E launchd[1:1] ' + raw + '\n'))
 
+    def _isolated_env(self, root: Path):
+        fake_home = root / 'fake-home'
+        (fake_home / 'Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle').mkdir(parents=True, exist_ok=True)
+        (fake_home / 'Library/Logs/DiagnosticReports').mkdir(parents=True, exist_ok=True)
+        (fake_home / 'Library/Application Support/FluxMarkdown').mkdir(parents=True, exist_ok=True)
+        return fake_home, dict(os.environ, HOME=str(fake_home))
+
     def run_session(self, *, fail_stream=False, hang=False, interrupt=False, waiting=False, flood=False):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
+            fake_home, iso_env = self._isolated_env(root)
             app = root / 'Private User' / 'FluxMarkdown.app'
             (app / 'Contents').mkdir(parents=True)
             (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
                 'CFBundleIdentifier':'com.xykong.Markdown', 'CFBundleShortVersionString':'1.38.608', 'CFBundleVersion':'608'}))
             # Substitute only in a disposable test copy. Production has no executable override.
             script = TOOL.read_text().replace('sleep 5;', 'sleep 1;')
-            incident = root / 'incidents.json'
+            incident = fake_home / 'Library/Application Support/FluxMarkdown/error-incidents.json'
             incident.write_text(json.dumps([{'kind':'update', 'date':time.time()-978307200,
                 'environment':{'appVersion':'1.38.608','targetVersion':'1.42.645','private':'secret'},
                 'codes':[{'domain':'SUSparkleErrorDomain','code':4005}], 'notes':'/Users/secret'}]))
-            script = script.replace('$HOME/Library/Application Support/FluxMarkdown/error-incidents.json', str(incident))
-            cache = root / 'private-cache'
-            cache.mkdir()
+            cache = fake_home / 'Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle'
             (cache / 'private-update.dmg').write_bytes(b'test archive')
-            crashes = root / 'private-crashes'
-            crashes.mkdir()
+            crashes = fake_home / 'Library/Logs/DiagnosticReports'
             (crashes / 'Updater-secret.ips').write_text('{"exception":{"type":"EXC_BAD_ACCESS"},"namespace":"SIGNAL","private":"/Users/secret"}\n')
-            script = script.replace('$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle', str(cache))
-            script = script.replace('$HOME/Library/Logs/DiagnosticReports', str(crashes))
             commands = {
                 '/usr/bin/log': 'exit 77' if fail_stream else 'while true; do echo "2026-11-02 19:33:01.089 E Autoupdate[123:1] Error: Timeout: agent connection was never initiated /Users/secret"; sleep 0.1; done',
                 '/bin/launchctl': 'echo "state = waiting"' if waiting else 'echo "state = running"; echo "pid = 123"; echo "last exit code = 0"',
@@ -91,7 +94,7 @@ unknown arbitrary text password=hunter2
                 script = script.replace(command, str(shim))
             tool = root / 'diagnose.sh'
             tool.write_text(script)
-            proc = subprocess.Popen(['bash', str(tool), '--duration', '4', '--app', str(app), '--output', str(root)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            proc = subprocess.Popen(['bash', str(tool), '--duration', '4', '--app', str(app), '--output', str(root)], env=iso_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
             if interrupt:
                 time.sleep(1.5)
                 os.kill(proc.pid, signal.SIGTERM)
@@ -153,11 +156,12 @@ unknown arbitrary text password=hunter2
     def test_incident_summary_stderr_never_leaks_into_shareable_json(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
+            fake_home, iso_env = self._isolated_env(root)
             app = root / 'FluxMarkdown.app'
             (app / 'Contents').mkdir(parents=True)
             (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
                 'CFBundleIdentifier': 'com.xykong.Markdown', 'CFBundleShortVersionString': '1.38.608', 'CFBundleVersion': '608'}))
-            incident = root / 'incidents.json'
+            incident = fake_home / 'Library/Application Support/FluxMarkdown/error-incidents.json'
             incident.write_text(json.dumps([{'kind': 'update', 'date': time.time() - 978307200,
                 'environment': {'appVersion': '1.38.608', 'targetVersion': '1.42.645'},
                 'codes': [{'domain': 'SUSparkleErrorDomain', 'code': 4005}]}]))
@@ -169,7 +173,6 @@ unknown arbitrary text password=hunter2
             )
             shim.chmod(0o700)
             script = TOOL.read_text().replace('sleep 5;', 'sleep 1;')
-            script = script.replace('$HOME/Library/Application Support/FluxMarkdown/error-incidents.json', str(incident))
             script = script.replace('/usr/bin/osascript', str(shim))
             for cmd, body in [('/usr/bin/log', 'exit 77'), ('/bin/launchctl', 'echo "state = waiting"'), ('/usr/bin/codesign', 'exit 0')]:
                 s = root / ('s-' + Path(cmd).name)
@@ -178,7 +181,7 @@ unknown arbitrary text password=hunter2
                 script = script.replace(cmd, str(s))
             tool = root / 'diagnose.sh'
             tool.write_text(script)
-            r = subprocess.run(['bash', str(tool), '--duration', '1', '--app', str(app), '--output', str(root)], capture_output=True, text=True, timeout=18)
+            r = subprocess.run(['bash', str(tool), '--duration', '1', '--app', str(app), '--output', str(root)], env=iso_env, capture_output=True, text=True, timeout=18)
             self.assertEqual(r.returncode, 0, r.stderr)
             folder = next(root.glob('flux-update-session.*'))
             with zipfile.ZipFile(folder / 'shareable.zip') as z:
@@ -191,11 +194,12 @@ unknown arbitrary text password=hunter2
         for case in ('symlink', 'oversized'):
             with tempfile.TemporaryDirectory() as d:
                 root = Path(d)
+                fake_home, iso_env = self._isolated_env(root)
                 app = root / 'FluxMarkdown.app'
                 (app / 'Contents').mkdir(parents=True)
                 (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
                     'CFBundleIdentifier': 'com.xykong.Markdown', 'CFBundleShortVersionString': '1.38.608', 'CFBundleVersion': '608'}))
-                incident = root / 'incidents.json'
+                incident = fake_home / 'Library/Application Support/FluxMarkdown/error-incidents.json'
                 if case == 'symlink':
                     real_file = root / 'real-incidents.json'
                     real_file.write_text(json.dumps([{'kind': 'update', 'date': time.time() - 978307200}]))
@@ -203,7 +207,6 @@ unknown arbitrary text password=hunter2
                 else:
                     incident.write_text('[' + (' ' * 70000) + ']')
                 script = TOOL.read_text().replace('sleep 5;', 'sleep 1;')
-                script = script.replace('$HOME/Library/Application Support/FluxMarkdown/error-incidents.json', str(incident))
                 for cmd, body in [('/usr/bin/log', 'exit 77'), ('/bin/launchctl', 'echo "state = waiting"'), ('/usr/bin/codesign', 'exit 0')]:
                     s = root / ('s-' + Path(cmd).name)
                     s.write_text('#!/bin/bash\n' + body + '\n')
@@ -211,7 +214,7 @@ unknown arbitrary text password=hunter2
                     script = script.replace(cmd, str(s))
                 tool = root / 'diagnose.sh'
                 tool.write_text(script)
-                r = subprocess.run(['bash', str(tool), '--duration', '1', '--app', str(app), '--output', str(root)], capture_output=True, text=True, timeout=18)
+                r = subprocess.run(['bash', str(tool), '--duration', '1', '--app', str(app), '--output', str(root)], env=iso_env, capture_output=True, text=True, timeout=18)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 folder = next(root.glob('flux-update-session.*'))
                 with zipfile.ZipFile(folder / 'shareable.zip') as z:

@@ -683,14 +683,15 @@ raise SystemExit(99)
         mock_bin.mkdir()
         gh_log = self.root / 'p101a-gh.log'
         git_log = self.root / 'p101a-git.log'
-        real_git = shutil.which('git')
+        # Delegate to the isolated fixture `bin/git` (never parent PATH `git` hitting real GitHub, B9-36).
+        orig_git = self.root / 'bin/git'
         (mock_bin / 'git').write_text(
             f'#!/bin/bash\n'
             f'echo "$*" >> "{git_log}"\n'
             f'if [ "$1" = "ls-remote" ]; then\n'
             f'  if [ -f "{state_flag}.seen1" ]; then touch "{state_flag}"; else touch "{state_flag}.seen1"; fi\n'
             f'fi\n'
-            f'exec "{real_git}" "$@"\n',
+            f'exec "{orig_git}" "$@"\n',
             encoding='utf-8',
         )
         (mock_bin / 'git').chmod(0o755)
@@ -718,9 +719,11 @@ raise SystemExit(99)
         env_a = dict(self.env, PATH=f"{mock_bin}:{self.env['PATH']}")
         res_a = subprocess.run(
             ['/bin/bash', 'scripts/delete_release.sh', '1.0.1'],
-            cwd=self.root, env=env_a, input='y\n', text=True, capture_output=True
+            cwd=self.root, env=env_a, input='y\n', text=True, capture_output=True, timeout=30
         )
         self.assertNotEqual(res_a.returncode, 0, 'Late draft->published flip during ls-remote must abort deletion')
+        self.assertTrue(state_flag.exists(), 'Second ls-remote marker must have fired to simulate late draft->published flip')
+        self.assertIn('draft=False', res_a.stderr, 'Abort must come from draft state flip, not an earlier query failure')
         self.assertNotIn('-X DELETE', gh_log.read_text(encoding='utf-8'))
         git_lines = git_log.read_text(encoding='utf-8').splitlines()
         self.assertFalse(any(line.startswith('push ') for line in git_lines), f'Unexpected git push: {git_lines}')

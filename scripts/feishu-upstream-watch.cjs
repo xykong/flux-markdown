@@ -103,11 +103,24 @@ function writeFileAtomic(file, content) {
  *   'cleared'  - pending record was resolved and removed
  *   'replay'   - structured pending record is preserved intact for verbatim retry delivery
  */
+function hasValidCursorTransition(pending) {
+  if (!pending || typeof pending !== 'object') return false;
+  const ns = pending.nextState;
+  if (!ns || typeof ns !== 'object') return false;
+  const hasMeta = typeof ns.metadata === 'string' && ns.metadata.length > 0;
+  const hasComment =
+    (typeof ns.commentId === 'string' || typeof ns.commentId === 'number') &&
+    String(ns.commentId).trim().length > 0 &&
+    typeof ns.updatedAt === 'string' &&
+    ns.updatedAt.trim().length > 0;
+  return hasMeta || hasComment;
+}
+
 function resolvePendingIfRequested(state, issue, comments, save, resolvePending, legacyCursor = '') {
   if (!state.pending) return 'none';
   const action = String(resolvePending || '').trim().toLowerCase();
   const isStructured = typeof state.pending === 'object' && typeof state.pending.text === 'string' && state.pending.text.length > 0;
-  const hasNextState = typeof state.pending === 'object' && state.pending.nextState && typeof state.pending.nextState === 'object';
+  const hasNextState = hasValidCursorTransition(state.pending);
   const target = typeof state.pending === 'string' ? state.pending : (state.pending?.url || 'unknown');
   if (!action || action === 'none') {
     throw new Error(`Delivery pending manual verification: ${target}`);
@@ -184,9 +197,9 @@ function resolvePendingIfRequested(state, issue, comments, save, resolvePending,
     return 'cleared';
   }
   if (action === 'retry') {
-    if (!isStructured) {
+    if (!isStructured || !hasNextState) {
       throw new Error(
-        `Legacy pending record (${target}) has no saved message payload or cursor transition to replay verbatim; ` +
+        `Pending record (${target}) lacks a complete message payload and valid cursor transition (nextState) to replay safely; ` +
         `if not delivered, re-run with resolve_pending=reprepare; if already delivered, re-run with ` +
         `resolve_pending=delivered AND explicit legacy_cursor confirmation.`
       );
@@ -333,13 +346,17 @@ async function deliverPending(state, send, save) {
   if (!state.pending || typeof state.pending !== 'object' || !state.pending.text) {
     throw new Error('No prepared pending delivery found');
   }
+  if (!hasValidCursorTransition(state.pending)) {
+    throw new Error(
+      `Pending delivery (${state.pending.url || 'unknown'}) lacks a valid cursor transition (nextState); ` +
+      `refusing to send without advancing cursor. Use resolve_pending=reprepare or resolve_pending=delivered with legacy_cursor.`
+    );
+  }
   const pending = state.pending;
   await send(pending.text, pending);
-  if (pending.nextState) {
-    if (pending.nextState.metadata !== undefined) state.metadata = pending.nextState.metadata;
-    if (pending.nextState.commentId !== undefined) {
-      state.comments[pending.nextState.commentId] = pending.nextState.updatedAt;
-    }
+  if (pending.nextState.metadata !== undefined) state.metadata = pending.nextState.metadata;
+  if (pending.nextState.commentId !== undefined) {
+    state.comments[String(pending.nextState.commentId)] = pending.nextState.updatedAt;
   }
   delete state.pending;
   save();

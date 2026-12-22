@@ -87,23 +87,22 @@ private final class R4HostAttachmentProtocol: URLProtocol {
 }
 
 final class Round4HostAppTests: XCTestCase {
-    private var savedJobsDir: URL?
-    private var savedStagingDir: URL?
-    private var defaultIsolatedRoot: URL?
+    private var iso: TestEnvironmentIsolationGuard!
 
     override func setUpWithError() throws {
         try super.setUpWithError()
-        savedJobsDir = FeedbackAttachmentJob.directoryOverride
-        savedStagingDir = IncidentDraft.attachmentDirectoryOverride
-        let root = try makeTempDir("isolation")
-        defaultIsolatedRoot = root
-        FeedbackAttachmentJob.directoryOverride = root.appendingPathComponent("jobs", isDirectory: true)
-        IncidentDraft.attachmentDirectoryOverride = root.appendingPathComponent("staging", isDirectory: true)
+        // Full isolation guard prevents ErrorFeedback.capture and preference saves from touching
+        // real user preferences or live attachment directories (B9-05).
+        iso = TestEnvironmentIsolationGuard(label: "r4-host")
     }
 
     override func tearDownWithError() throws {
-        FeedbackAttachmentJob.directoryOverride = savedJobsDir
-        IncidentDraft.attachmentDirectoryOverride = savedStagingDir
+        ErrorFeedback.supplementProvider = nil
+        IncidentNotice.copyReportWriter = nil
+        IncidentNotice.saveReportDestinationProvider = nil
+        R4HostAttachmentProtocol.reset()
+        iso?.tearDown()
+        iso = nil
         try super.tearDownWithError()
     }
 
@@ -120,15 +119,6 @@ final class Round4HostAppTests: XCTestCase {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [R4HostAttachmentProtocol.self]
         return FeedbackAttachmentClient(configuration: config)
-    }
-
-    override func tearDown() {
-        FeedbackAttachmentJob.directoryOverride = nil
-        ErrorFeedback.supplementProvider = nil
-        IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        R4HostAttachmentProtocol.reset()
-        super.tearDown()
     }
 
     // MARK: - H01: Description edit preserves resource digests & stops when on-disk resource bytes change
@@ -325,7 +315,11 @@ final class Round4HostAppTests: XCTestCase {
         let suite = "Round4HostAppTests.h05.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { UserDefaults().removePersistentDomain(forName: suite) }
-        let controller = FeedbackFollowUpController(file: dir.appendingPathComponent("fu.json"), defaults: defaults)
+        let mockConfig = URLSessionConfiguration.ephemeral
+        mockConfig.protocolClasses = [R4HostAttachmentProtocol.self]
+        let mockSession = URLSession(configuration: mockConfig)
+        defer { mockSession.invalidateAndCancel() }
+        let controller = FeedbackFollowUpController(file: dir.appendingPathComponent("fu.json"), session: mockSession, defaults: defaults)
         controller.attachmentClientProvider = { self.makeIsolatedClient() }
         controller.deleteAttachmentJob(jobA)
         try await Task.sleep(nanoseconds: 150_000_000)
@@ -654,12 +648,18 @@ final class Round4HostAppTests: XCTestCase {
         try FileManager.default.createDirectory(at: fakeApp, withIntermediateDirectories: true)
 
         for (code, expected) in [(Int32(-15), "timeout"), (Int32(-1), "launch-failed"), (Int32(1), "invalid"), (Int32(0), "valid")] {
-            let summary = QuickLookRegistration.diagnosticSummary(appURL: fakeApp) { exec, _ in
-                if exec.hasSuffix("codesign") {
-                    return RegistrationCommandResult(status: code, output: "")
-                }
-                return RegistrationCommandResult(status: 0, output: "")
-            }
+            let summary = QuickLookRegistration.diagnosticSummary(
+                appURL: fakeApp,
+                runner: { exec, _ in
+                    if exec.hasSuffix("codesign") {
+                        return RegistrationCommandResult(status: code, output: "")
+                    }
+                    return RegistrationCommandResult(status: 0, output: "")
+                },
+                orderProvider: { [] },
+                editorProvider: { _ in nil },
+                defaultsStore: iso.defaults
+            )
             XCTAssertTrue(summary.contains("- signature: \(expected)"), "Expected '- signature: \(expected)' in:\n\(summary)")
             let sanitized = IncidentQuickLookCheck.sanitize(["signature": expected])
             XCTAssertEqual(sanitized["signature"], expected, "Sanitizer must allow signature=\(expected)")

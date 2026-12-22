@@ -10,15 +10,26 @@ case "$configuration" in
     Release) app_entitlements=Sources/Markdown/MarkdownRelease.entitlements; preview_entitlements=Sources/MarkdownPreview/MarkdownPreviewRelease.entitlements ;;
     *) echo 'Configuration must be Debug or Release' >&2; exit 2 ;;
 esac
-[ ! -e "$output_app" ] || { echo 'Output already exists' >&2; exit 2; }
-/usr/bin/ditto "$source_app" "$output_app"
-version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$output_app/Contents/Info.plist")
+[ ! -e "$output_app" ] && [ ! -L "$output_app" ] || { echo 'Output already exists' >&2; exit 2; }
+output_parent=$(dirname "$output_app")
+mkdir -p "$output_parent"
+stage_dir=$(umask 077 && mktemp -d "$output_parent/.flux-acceptance-stage.XXXXXX")
+staged_app="$stage_dir/$(basename "$output_app")"
+entitlements=$(mktemp)
+cleanup() {
+    rm -f "$entitlements"
+    rm -rf "$stage_dir"
+}
+trap cleanup EXIT
+
+# Stage copy, plist edits, nested bundle checks, signing, and strict deep verification
+# inside a private staging directory before atomically placing at output_app (B9-24).
+/usr/bin/ditto "$source_app" "$staged_app"
+version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$staged_app/Contents/Info.plist")
 display="$version-dev-$(date '+%Y%m%d-%H%M%S')"
-for info in "$output_app/Contents/Info.plist" "$output_app/Contents/PlugIns/MarkdownPreview.appex/Contents/Info.plist"; do
+for info in "$staged_app/Contents/Info.plist" "$staged_app/Contents/PlugIns/MarkdownPreview.appex/Contents/Info.plist"; do
     /usr/libexec/PlistBuddy -c "Set :FMDisplayVersion $display" "$info" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :FMDisplayVersion string $display" "$info"
 done
-entitlements=$(mktemp)
-trap 'rm -f "$entitlements"' EXIT
 # Expand $HOME safely via plistlib (never sed) so paths containing `&` or non-ASCII chars never corrupt XML (B7-20).
 python3 - "$preview_entitlements" "$entitlements" "$HOME" <<'PY_ENT'
 import plistlib, sys
@@ -45,11 +56,26 @@ with Path(dst).open("rb") as f:
 if reloaded != expanded:
     sys.exit("Rendered Quick Look entitlements failed readback validation")
 PY_ENT
-launcher="$output_app/Contents/PlugIns/MarkdownPreview.appex/Contents/XPCServices/FluxMarkdownSearchLauncher.xpc"
+launcher="$staged_app/Contents/PlugIns/MarkdownPreview.appex/Contents/XPCServices/FluxMarkdownSearchLauncher.xpc"
 [ -d "$launcher" ] || { echo 'Missing FluxMarkdownSearchLauncher.xpc in acceptance bundle' >&2; exit 1; }
-[ -d "$output_app/Contents/PlugIns/MarkdownPreview.appex" ] || { echo 'Missing MarkdownPreview.appex in acceptance bundle' >&2; exit 1; }
+[ -d "$staged_app/Contents/PlugIns/MarkdownPreview.appex" ] || { echo 'Missing MarkdownPreview.appex in acceptance bundle' >&2; exit 1; }
 /usr/bin/codesign --force --sign - --entitlements Sources/SearchLauncher/SearchLauncher.entitlements "$launcher"
-/usr/bin/codesign --force --sign - --entitlements "$entitlements" "$output_app/Contents/PlugIns/MarkdownPreview.appex"
-/usr/bin/codesign --force --sign - --entitlements "$app_entitlements" "$output_app"
-/usr/bin/codesign --verify --deep --strict "$output_app"
+/usr/bin/codesign --force --sign - --entitlements "$entitlements" "$staged_app/Contents/PlugIns/MarkdownPreview.appex"
+/usr/bin/codesign --force --sign - --entitlements "$app_entitlements" "$staged_app"
+/usr/bin/codesign --verify --deep --strict "$staged_app"
+
+if ! /usr/bin/osascript -l JavaScript - "$staged_app" "$output_app" <<'JXA_PLACE'
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function run(argv) {
+    var rc = $.renameatx_np(-2, argv[0], -2, argv[1], 4);
+    if (rc !== 0) {
+        throw Error('renameatx_np RENAME_EXCL failed for ' + argv[1] + ' (rc=' + rc + ')');
+    }
+}
+JXA_PLACE
+then
+    echo 'Output already exists or exclusive placement failed' >&2
+    exit 2
+fi
 printf '%s\n' "$display"

@@ -851,11 +851,29 @@ final class Round7SharedAndQuickLookTests: XCTestCase {
 
         let window = IncidentReportWindow(draft: draft2)
         defer { window.window?.close() }
-        // Wait for any async prep
-        spinMainRunLoop(until: { !window.isPreparingForTesting }, timeout: 2.0)
-        // Because persisted job has resourceCount=1 and draft2 is an explicit selection with 0 resources,
-        // it MUST NOT adopt the old job1 ZIP containing secret.png!
-        XCTAssertNotEqual(draft2.attachmentZipSHA256, job1.zipSHA256, "Removing resources must never silently reuse the previous ZIP containing removed images")
+        // Wait for async prep and explicitly assert it completed with a verified non-nil ZIP
+        // that omits the removed secret.png member (B9-67).
+        spinMainRunLoop(until: { !window.isPreparingForTesting && draft2.attachmentURL != nil }, timeout: 5.0)
+        XCTAssertFalse(window.isPreparingForTesting, "Async attachment preparation must finish before assertions")
+        let newZipURL = try XCTUnwrap(draft2.attachmentURL, "Prepared ZIP URL must be non-nil after removing resources")
+        let newZipSHA = try XCTUnwrap(draft2.attachmentZipSHA256, "Prepared ZIP SHA-256 must be non-nil after removing resources")
+        XCTAssertNotEqual(newZipSHA, job1.zipSHA256, "Removing resources must never silently reuse the previous ZIP containing removed images")
+
+        let listProc = Process()
+        listProc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        listProc.arguments = ["-Z1", newZipURL.path]
+        let listPipe = Pipe()
+        listProc.standardOutput = listPipe
+        listProc.standardError = listPipe
+        try listProc.run()
+        let listData = listPipe.fileHandleForReading.readDataToEndOfFile()
+        listProc.waitUntilExit()
+        XCTAssertEqual(listProc.terminationStatus, 0, "Generated ZIP must be readable")
+        let entries = String(decoding: listData, as: UTF8.self)
+            .split(separator: "\n")
+            .map(String.init)
+        XCTAssertFalse(entries.isEmpty, "Generated ZIP must contain the Markdown document")
+        XCTAssertFalse(entries.contains(where: { $0.hasSuffix("secret.png") }), "Removed secret.png must NOT be present in new ZIP: \(entries)")
     }
 
     @MainActor

@@ -7,6 +7,7 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     var hostWindow: NSWindow?
     var invocation = 0
     var didStart = false
+    var invocationResults: [[String: Any]] = []
     let script = try! String(contentsOfFile: CommandLine.arguments[3], encoding: .utf8)
     let source = try! String(contentsOfFile: CommandLine.arguments[4], encoding: .utf8)
     func start() {
@@ -39,14 +40,36 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         webView.callAsyncJavaScript(script, arguments: ["source":source, "invocation":invocation], in: nil, in: .page) { result in
             switch result {
             case .success(let value):
+                guard let dict = value as? [String: Any] else {
+                    fputs("Invocation \(self.invocation) did not return a JSON object: \(String(describing: value))\n", stderr)
+                    exit(1)
+                }
+                let expectsPlain = (self.invocation == 0 || self.invocation >= 31)
+                if expectsPlain {
+                    let heading = dict["heading"] as? String ?? ""
+                    let math = (dict["math"] as? NSNumber)?.intValue ?? -1
+                    let stages = (dict["stages"] as? NSNumber)?.intValue ?? -1
+                    guard heading == "Plain", math == 0, stages == 0 else {
+                        fputs("Plain render assertion failed at invocation \(self.invocation): heading=\(heading) math=\(math) stages=\(stages)\n", stderr)
+                        exit(1)
+                    }
+                } else {
+                    let count = (dict["count"] as? NSNumber)?.intValue ?? -1
+                    guard count == 1000 else {
+                        fputs("Math render assertion failed at invocation \(self.invocation): count=\(count)\n", stderr)
+                        exit(1)
+                    }
+                }
+                self.invocationResults.append(dict)
                 if self.invocation < 33 {
                     fputs("JS: MEMPHASE native-completed-\(self.invocation)\n", stderr)
                     self.invocation += 1
                     DispatchQueue.main.asyncAfter(deadline: .now() + (self.invocation == 32 ? 10 : 0.1)) { self.nextInvocation() }
                     return
                 }
-                if JSONSerialization.isValidJSONObject(value), let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]) { print(String(data: data, encoding: .utf8)!) }
-                else { print(String(describing:value)) }
+                let summary: [String: Any] = ["final": dict, "invocations": self.invocationResults]
+                if JSONSerialization.isValidJSONObject(summary), let data = try? JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys]) { print(String(data: data, encoding: .utf8)!) }
+                else { print(String(describing: summary)) }
                 if ProcessInfo.processInfo.environment["FLUX_MATH_PROBE_CLOSE_WAIT"] == "1" {
                     self.view.configuration.userContentController.removeScriptMessageHandler(forName: "trace")
                     self.view.navigationDelegate = nil

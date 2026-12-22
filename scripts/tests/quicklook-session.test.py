@@ -163,7 +163,9 @@ class LifecycleTests(unittest.TestCase):
             try:
                 deadline=time.time()+10
                 while not any('installedCopyEnabled' in f.read_text() for f in p.glob('flux-quicklook-session.*/raw/baseline.txt')) and time.time()<deadline:time.sleep(.05)
-                proc.send_signal(signal.SIGINT);out,err=proc.communicate(timeout=10)
+                # Deliver SIGINT to the session process group (just like terminal Ctrl+C) so macOS bash 3.2
+                # WCE does not drop the INT trap when a foreground child is executing.
+                os.killpg(proc.pid, signal.SIGINT);out,err=proc.communicate(timeout=10)
                 self.assertEqual(proc.returncode,130,out+err)
                 folder,report=self.check_zip(p);self.assertEqual(report['finder']['status'],'unconfirmed')
                 self.assertEqual(report['baseline']['installedCopyEnabled'],'false')

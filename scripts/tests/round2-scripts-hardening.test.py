@@ -859,14 +859,16 @@ exit 99
             # so use an unused high PID that does not exist in procs -> webpid is accepted and child exits 7!).
             fake_probe = tmp / 'fake-probe'
             fake_probe.write_text(
-                '#!/bin/bash\n'
-                'echo "PROBE_WEB_CONTENT_PID 999999" >&2\n'
-                'sleep 1.2\n'
-                'exit 7\n'
+                f'#!/bin/bash\n'
+                f'echo "PROBE_WEB_CONTENT_PID 999999" >&2\n'
+                f'i=0\n'
+                f'while [ ! -f "{out}/process-identity.json" ] && [ "$i" -lt 80 ]; do sleep 0.05; i=$((i+1)); done\n'
+                f'sleep 1.2\n'
+                f'exit 7\n'
             )
             fake_probe.chmod(0o755)
-            # Note: monitor calls `ps -p webpid -o lstart=` once when webpid is first discovered; use a mock `ps` wrapper in PATH
-            # that reports our fake WebContent executable cleanly so monitor records samples.json and propagates exit 7!
+            # Emit full 9-column `ps -eo pid=,rss=,stat=,lstart=,comm=` format so monitor-memory.py
+            # genuinely verifies identity AND captures >= 1 live sample before probe exits 7 (B9-58).
             mock_bin = tmp / 'bin'
             mock_bin.mkdir()
             ps_shim = mock_bin / 'ps'
@@ -876,18 +878,21 @@ exit 99
                 '  echo "Mon Dec 22 00:00:00 2026"\n'
                 '  exit 0\n'
                 'fi\n'
-                'echo "999999 4096 S /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent"\n'
+                'echo "999999 4096 S Mon Dec 22 00:00:00 2026 /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent"\n'
             )
             ps_shim.chmod(0o755)
             env = dict(os.environ, PATH=f'{mock_bin}:{os.environ["PATH"]}')
             res = subprocess.run(
                 [sys.executable, str(ROOT / 'scripts/research/issue64-math/monitor-memory.py'), str(fake_probe), str(out)],
-                env=env, capture_output=True, text=True
+                env=env, capture_output=True, text=True, timeout=20
             )
             self.assertEqual(res.returncode, 7, res.stdout + res.stderr)
             samples = json.loads((out / 'samples.json').read_text(encoding='utf-8'))
             self.assertEqual(samples['exit'], 7)
             self.assertEqual(samples['webpid'], 999999)
+            self.assertTrue(samples['identityVerified'], f'Expected live identity verification: {samples}')
+            self.assertGreaterEqual(samples['liveSampleCount'], 1, f'Expected >= 1 live sample: {samples}')
+            self.assertEqual(samples['monitorStatus'], 'error', f'Non-zero exit 7 must report monitorStatus=error: {samples}')
 
             # P3-21: Reusing an output directory containing pre-existing process-identity.json MUST be refused!
             res_reuse = subprocess.run(

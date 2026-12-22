@@ -236,19 +236,78 @@ function run(argv) {
         for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
         return true;
     }
+    var cmdSeq = 0;
+    var envDict = $.NSProcessInfo.processInfo.environment;
+    var timeoutRaw = envDict.objectForKey('FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS');
+    var cmdTimeoutSec = 15.0;
+    if (timeoutRaw && !timeoutRaw.isNil()) {
+        var parsedTimeout = Number(ObjC.unwrap(timeoutRaw));
+        if (isFinite(parsedTimeout) && parsedTimeout > 0 && parsedTimeout <= 120) {
+            cmdTimeoutSec = parsedTimeout;
+        }
+    }
     function runCmd(args) {
+        // Redirect stdout/stderr to private temp files inside the staging work directory instead
+        // of NSPipe so large output (e.g. `defaults domains`) can NEVER deadlock waitUntilExit,
+        // and bound runtime so the installer lock is always released (B9-23).
+        cmdSeq += 1;
+        var outFile = livePath + '.cmd-' + cmdSeq + '.out';
+        var errFile = livePath + '.cmd-' + cmdSeq + '.err';
+        if (fm.fileExistsAtPath(outFile)) fm.removeItemAtPathError(outFile, null);
+        if (fm.fileExistsAtPath(errFile)) fm.removeItemAtPathError(errFile, null);
+        fm.createFileAtPathContentsAttributes(outFile, $.NSData.data, $({ NSFilePosixPermissions: 0o600 }));
+        fm.createFileAtPathContentsAttributes(errFile, $.NSData.data, $({ NSFilePosixPermissions: 0o600 }));
+        var outHandle = $.NSFileHandle.fileHandleForWritingAtPath(outFile);
+        var errHandle = $.NSFileHandle.fileHandleForWritingAtPath(errFile);
+        if (!outHandle || outHandle.isNil() || !errHandle || errHandle.isNil()) {
+            if (fm.fileExistsAtPath(outFile)) fm.removeItemAtPathError(outFile, null);
+            if (fm.fileExistsAtPath(errFile)) fm.removeItemAtPathError(errFile, null);
+            return { status: 127, output: 'failed to open rollback command temp files', timedOut: false };
+        }
         var task = $.NSTask.alloc.init;
-        var outPipe = $.NSPipe.pipe;
-        var errPipe = $.NSPipe.pipe;
         task.executableURL = $.NSURL.fileURLWithPath(defaultsBin);
         task.arguments = $(args);
-        task.standardOutput = outPipe;
-        task.standardError = errPipe;
-        task.launchAndReturnError(null);
-        task.waitUntilExit;
-        var outStr = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(outPipe.fileHandleForReading.readDataToEndOfFile, $.NSUTF8StringEncoding)) || '';
-        var errStr = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(errPipe.fileHandleForReading.readDataToEndOfFile, $.NSUTF8StringEncoding)) || '';
-        return { status: Number(task.terminationStatus), output: outStr + '\n' + errStr };
+        task.standardOutput = outHandle;
+        task.standardError = errHandle;
+        var launched = false;
+        try {
+            launched = Boolean(task.launchAndReturnError(null));
+        } catch (e) {
+            launched = false;
+        }
+        if (!launched) {
+            try { outHandle.closeFile; } catch (e) {}
+            try { errHandle.closeFile; } catch (e) {}
+            if (fm.fileExistsAtPath(outFile)) fm.removeItemAtPathError(outFile, null);
+            if (fm.fileExistsAtPath(errFile)) fm.removeItemAtPathError(errFile, null);
+            return { status: 127, output: 'failed to launch defaults command', timedOut: false };
+        }
+        var deadline = Date.now() + Math.round(cmdTimeoutSec * 1000);
+        var timedOut = false;
+        while (task.isRunning) {
+            if (Date.now() >= deadline) {
+                timedOut = true;
+                try { task.terminate; } catch (e) {}
+                var killDeadline = Date.now() + 1000;
+                while (task.isRunning && Date.now() < killDeadline) {
+                    $.NSThread.sleepForTimeInterval(0.05);
+                }
+                break;
+            }
+            $.NSThread.sleepForTimeInterval(0.05);
+        }
+        try { outHandle.closeFile; } catch (e) {}
+        try { errHandle.closeFile; } catch (e) {}
+        var outData = $.NSData.dataWithContentsOfFile(outFile);
+        var errData = $.NSData.dataWithContentsOfFile(errFile);
+        var outStr = (outData && !outData.isNil()) ? (ObjC.unwrap($.NSString.alloc.initWithDataEncoding(outData, $.NSUTF8StringEncoding)) || '') : '';
+        var errStr = (errData && !errData.isNil()) ? (ObjC.unwrap($.NSString.alloc.initWithDataEncoding(errData, $.NSUTF8StringEncoding)) || '') : '';
+        if (fm.fileExistsAtPath(outFile)) fm.removeItemAtPathError(outFile, null);
+        if (fm.fileExistsAtPath(errFile)) fm.removeItemAtPathError(errFile, null);
+        if (timedOut) {
+            return { status: 124, output: 'command timed out after ' + cmdTimeoutSec + 's\n' + outStr + '\n' + errStr, timedOut: true };
+        }
+        return { status: Number(task.terminationStatus), output: outStr + '\n' + errStr, timedOut: false };
     }
     function readLivePlist(outPath) {
         if (fm.fileExistsAtPath(outPath)) fm.removeItemAtPathError(outPath, null);
@@ -646,11 +705,28 @@ if [ "$placed_object_id" != "$staged_object_id" ]; then
 fi
 
 repair_started=true
-FLUX_QL_CHANGE_LEDGER="$work/ql-changes.json" "$target/Contents/MacOS/FluxMarkdown" --repair-quicklook --editor-state "$editor_state"
+repair_output=$(FLUX_QL_CHANGE_LEDGER="$work/ql-changes.json" "$target/Contents/MacOS/FluxMarkdown" --repair-quicklook --editor-state "$editor_state")
+if [ -n "$repair_output" ]; then
+    printf '%s\n' "$repair_output"
+fi
 final_object_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
 if [ "$final_object_id" != "$staged_object_id" ]; then
     printf 'Target %s identity changed during repair (%s != %s); aborting.\n' "$target" "$final_object_id" "$staged_object_id" >&2
     exit 1
 fi
+editor_verification=$(printf '%s\n' "$repair_output" | /usr/bin/awk -F= '$1 == "editor_verification" { val = $2 } END { print val }')
 install_completed=true
-printf '%s\n' 'FluxMarkdown installed and Quick Look registered. Existing editor preferences preserved.'
+case "$editor_verification" in
+    preserved)
+        printf '%s\n' 'FluxMarkdown installed and Quick Look registered. Existing editor preferences preserved.'
+        ;;
+    no-prior-editor)
+        printf '%s\n' 'FluxMarkdown installed and Quick Look registered. No prior Markdown editor preference was recorded.'
+        ;;
+    third-party-changed)
+        printf '%s\n' 'FluxMarkdown installed and Quick Look registered. Existing editor preference could not be restored automatically; check "Open With" in Finder.'
+        ;;
+    *)
+        printf '%s\n' 'FluxMarkdown installed and Quick Look registered. Editor preference preservation could not be confirmed; check "Open With" in Finder if needed.'
+        ;;
+esac

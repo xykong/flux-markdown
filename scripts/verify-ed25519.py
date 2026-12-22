@@ -74,6 +74,9 @@ def _ed25519_pem(pub: bytes) -> str:
     )
 
 
+SUBPROCESS_TIMEOUT_SECONDS = 60
+
+
 def _run_openssl_verify(openssl_bin: str, payload_path: Path, sig: bytes, pub: bytes) -> tuple[int, str]:
     with tempfile.TemporaryDirectory(prefix="flux-ed25519-") as tmp:
         pub_file = Path(tmp) / "pub.pem"
@@ -96,6 +99,7 @@ def _run_openssl_verify(openssl_bin: str, payload_path: Path, sig: bytes, pub: b
             ],
             capture_output=True,
             text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
         )
         return res.returncode, (res.stdout + "\n" + res.stderr).strip()
 
@@ -110,16 +114,19 @@ def _preflight_openssl(openssl_bin: str) -> bool:
     # LibreSSL does not support pkeyutl -rawin for Ed25519; confirm OpenSSL + real vector check.
     if "LibreSSL" in ver.stdout or ver.returncode != 0:
         return False
-    with tempfile.TemporaryDirectory(prefix="flux-ed25519-preflight-") as tmp:
-        probe_payload = Path(tmp) / "rfc8032-v2.bin"
-        probe_payload.write_bytes(RFC8032_MSG)
-        rc, _ = _run_openssl_verify(openssl_bin, probe_payload, RFC8032_SIG, RFC8032_PUB)
-        if rc != 0:
-            return False
-        # Negative control: mutated signature must fail.
-        bad_sig = bytes([RFC8032_SIG[0] ^ 0xFF]) + RFC8032_SIG[1:]
-        bad_rc, _ = _run_openssl_verify(openssl_bin, probe_payload, bad_sig, RFC8032_PUB)
-        return bad_rc != 0
+    try:
+        with tempfile.TemporaryDirectory(prefix="flux-ed25519-preflight-") as tmp:
+            probe_payload = Path(tmp) / "rfc8032-v2.bin"
+            probe_payload.write_bytes(RFC8032_MSG)
+            rc, _ = _run_openssl_verify(openssl_bin, probe_payload, RFC8032_SIG, RFC8032_PUB)
+            if rc != 0:
+                return False
+            # Negative control: mutated signature must fail.
+            bad_sig = bytes([RFC8032_SIG[0] ^ 0xFF]) + RFC8032_SIG[1:]
+            bad_rc, _ = _run_openssl_verify(openssl_bin, probe_payload, bad_sig, RFC8032_PUB)
+            return bad_rc != 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def _find_openssl_candidates(explicit: str | None) -> list[str]:
@@ -142,26 +149,35 @@ def _verify_with_cryptokit(payload_path: Path, sig_b64: str, pub_b64: str) -> in
     swift_bin = shutil.which("swift") or "/usr/bin/swift"
     if not Path(swift_bin).is_file() or not os.access(swift_bin, os.X_OK):
         return 2
-    with tempfile.TemporaryDirectory(prefix="flux-cryptokit-") as tmp:
-        script_file = Path(tmp) / "verify.swift"
-        script_file.write_text(CRYPTOKIT_SWIFT, encoding="utf-8")
-        res = subprocess.run(
-            [swift_bin, str(script_file), str(payload_path), sig_b64, pub_b64],
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode == 0 and "CRYPTOKIT_RESULT=VALID" in res.stdout:
-            return 0
-        if res.returncode == 1 and "CRYPTOKIT_RESULT=INVALID" in res.stderr:
-            sys.stderr.write("VERIFICATION_RESULT=INVALID\n")
-            return 1
-        sys.stderr.write(f"CryptoKit verifier tool error (rc={res.returncode}): {res.stderr.strip()}\n")
+    try:
+        with tempfile.TemporaryDirectory(prefix="flux-cryptokit-") as tmp:
+            script_file = Path(tmp) / "verify.swift"
+            script_file.write_text(CRYPTOKIT_SWIFT, encoding="utf-8")
+            res = subprocess.run(
+                [swift_bin, str(script_file), str(payload_path), sig_b64, pub_b64],
+                capture_output=True,
+                text=True,
+                timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            )
+            if res.returncode == 0 and "CRYPTOKIT_RESULT=VALID" in res.stdout:
+                return 0
+            if res.returncode == 1 and "CRYPTOKIT_RESULT=INVALID" in res.stderr:
+                sys.stderr.write("VERIFICATION_RESULT=INVALID\n")
+                return 1
+            sys.stderr.write(f"CryptoKit verifier tool error (rc={res.returncode}): {res.stderr.strip()}\n")
+            return 2
+    except (OSError, subprocess.SubprocessError) as exc:
+        sys.stderr.write(f"CryptoKit verifier I/O or subprocess error: {exc}\n")
         return 2
 
 
 def verify(payload_path: Path, sig_b64: str, pub_b64: str, backend: str = "auto", openssl_bin: str | None = None) -> int:
-    if not payload_path.is_file():
-        sys.stderr.write(f"Payload file not found: {payload_path}\n")
+    try:
+        if not payload_path.is_file():
+            sys.stderr.write(f"Payload file not found: {payload_path}\n")
+            return 2
+    except OSError as exc:
+        sys.stderr.write(f"Cannot inspect payload file {payload_path}: {exc}\n")
         return 2
     try:
         sig = base64.b64decode(sig_b64, validate=True)
@@ -176,7 +192,11 @@ def verify(payload_path: Path, sig_b64: str, pub_b64: str, backend: str = "auto"
     if backend in ("auto", "openssl"):
         for candidate in _find_openssl_candidates(openssl_bin):
             if _preflight_openssl(candidate):
-                rc, detail = _run_openssl_verify(candidate, payload_path, sig, pub)
+                try:
+                    rc, detail = _run_openssl_verify(candidate, payload_path, sig, pub)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    sys.stderr.write(f"OpenSSL backend I/O or subprocess error ({candidate}): {exc}\n")
+                    return 2
                 if rc == 0:
                     return 0
                 detail_lower = detail.lower()
@@ -232,7 +252,11 @@ def main(argv=None) -> int:
     parser.add_argument("--backend", choices=("auto", "openssl", "cryptokit"), default="auto")
     parser.add_argument("--openssl", dest="openssl_bin", default=None)
     args = parser.parse_args(argv)
-    return verify(args.payload, args.signature_b64, args.public_key_b64, backend=args.backend, openssl_bin=args.openssl_bin)
+    try:
+        return verify(args.payload, args.signature_b64, args.public_key_b64, backend=args.backend, openssl_bin=args.openssl_bin)
+    except (OSError, subprocess.SubprocessError) as exc:
+        sys.stderr.write(f"Ed25519 verification tool/I/O error: {exc}\n")
+        return 2
 
 
 if __name__ == "__main__":

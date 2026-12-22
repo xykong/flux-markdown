@@ -879,4 +879,17 @@ test('B7-22: label-merged-pr excludes lazy blockquotes, >=5-space list code, HTM
   assert.deepEqual(await runBody('**Fixes** #44'), [44]);
   assert.deepEqual(await runBody('Fixes **#43**'), [43]);
   assert.deepEqual(await runBody('Does __not__ fix #49\n\n_Closes_ #50 and Resolves __#51__ and foo_bar fixes #52'), [50, 51, 52]);
+
+  // B9-33: Lazy paragraph continuation inside a list item preserves negation across lines,
+  // while a blank line or sibling list item still starts a separate block.
+  assert.deepEqual(await runBody('- Does not\nfix #42'), []);
+  assert.deepEqual(await runBody('- Does not\n\nfix #42'), [42]);
+  assert.deepEqual(await runBody('- Does not\n- fix #42'), [42]);
+  assert.deepEqual(await runBody('- Regular item\nfixes #73'), [73]);
+
+  // B9-34: Shortcut reference image alt text is stripped when its reference definition exists,
+  // while an ordinary visible shortcut reference link keeps its visible label text.
+  assert.deepEqual(await runBody('![Fixes #12]\n\n[Fixes #12]: image.png'), []);
+  assert.deepEqual(await runBody('![Fixes #13][]\n\n[fixes #13]: image.png'), []);
+  assert.deepEqual(await runBody('[Fixes #14]\n\n[fixes #14]: https://example.org'), [14]);
 });

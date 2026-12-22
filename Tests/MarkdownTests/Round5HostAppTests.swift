@@ -6,17 +6,20 @@ import XCTest
 /// Comprehensive regression tests for Round 5 Codex Slice 1 Host App & UI findings
 /// (H5-02..H5-07, H5-14..H5-21, H5-23, H5-25..H5-32).
 final class Round5HostAppTests: XCTestCase {
+    private var iso: TestEnvironmentIsolationGuard!
     private var tempDirs: [URL] = []
     private var isolatedSuites: [String] = []
-    private var savedErrorPrefProvider: (() -> AppearancePreference)!
 
     override func setUp() {
         super.setUp()
-        savedErrorPrefProvider = ErrorFeedback.preferenceProvider
+        // Full isolation guard isolates ErrorFeedback.preferenceProvider, updateDiagnosticsProvider,
+        // DiagnosticEnvironment.defaultLanguageProvider, and attachment paths (B9-05, B9-40).
+        iso = TestEnvironmentIsolationGuard(label: "r5-host")
     }
 
     override func tearDown() {
-        ErrorFeedback.preferenceProvider = savedErrorPrefProvider
+        iso?.tearDown()
+        iso = nil
         for name in isolatedSuites {
             UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
         }
@@ -372,15 +375,21 @@ final class Round5HostAppTests: XCTestCase {
 
     @MainActor
     func testH5_26_to_H5_32_HostUIFixes() throws {
-        ErrorFeedback.preferenceProvider = { try! self.makeIsolatedPreferences("h5-ui") }
-
-        // H5-26: StarReminderSession pauses cleanly on WebContent loss.
-        let reminder = StarReminderSession()
+        // H5-26: StarReminderSession pauses cleanly on WebContent loss (isolated store & NotificationCenter, B9-65).
+        let standardBefore = UserDefaults.standard.data(forKey: StarReminderStore.key)
+        let isolatedStarStore = StarReminderStore(
+            defaults: makeIsolatedDefaults("star"),
+            now: Date(),
+            notificationCenter: NotificationCenter()
+        )
+        let reminder = StarReminderSession(store: isolatedStarStore)
+        defer { reminder.invalidate() }
         reminder.rendered()
         XCTAssertTrue(reminder.isReadyForTesting)
         reminder.pauseForRendererLoss()
         XCTAssertFalse(reminder.isReadyForTesting)
         XCTAssertEqual(reminder.stableSecondsForTesting, 0)
+        XCTAssertEqual(UserDefaults.standard.data(forKey: StarReminderStore.key), standardBefore)
 
         // H5-27, H5-28, H5-29: PDFFontSizeAccessoryView rounds initial/submitted size, auto-sizes, sets a11y label & value.
         let accessory = PDFFontSizeAccessoryView(initialFontSize: 16.8)

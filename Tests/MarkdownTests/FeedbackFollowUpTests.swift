@@ -69,6 +69,8 @@ final class FeedbackFollowUpTests: XCTestCase {
             if controller.unreadCount == 1 { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
+        // Await background persistence completion BEFORE reading disk or cleaning up root (B9-44).
+        await controller.waitForPersistenceForTesting()
         XCTAssertEqual(controller.state.reports.first?.issue?.number, 73)
         XCTAssertEqual(controller.unreadCount, 1)
         XCTAssertTrue(FeedbackGitHubFixture.calls.contains { $0.contains("/issues?") && $0.contains("per_page=100") })
@@ -122,8 +124,11 @@ extension FeedbackFollowUpTests {
         window.contentView?.layoutSubtreeIfNeeded()
         window.display()
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-        XCTAssertGreaterThan(window.contentView!.fittingSize.width, 0)
-        XCTAssertFalse(window.contentView!.hasAmbiguousLayout)
+        let widthOK = window.contentView!.fittingSize.width > 0
+        let hasAmbiguous = window.contentView!.hasAmbiguousLayout
+        let layoutVerified = widthOK && !hasAmbiguous
+        XCTAssertTrue(widthOK)
+        XCTAssertFalse(hasAmbiguous)
         let runID = UUID().uuidString
         let evidenceRoot: URL
         let keepEvidence: Bool
@@ -166,11 +171,12 @@ extension FeedbackFollowUpTests {
                     nativeStatus = "capture-failed-\(capture.terminationStatus)"
                 }
             }
+            // Derive layoutVerified from the exact computed checks above so evidence never contradicts assertions (B9-60).
             let manifest: [String: Any] = [
                 "runId": runID,
                 "viewCacheStatus": "captured",
                 "nativePixelCaptureStatus": nativeStatus,
-                "layoutVerified": true,
+                "layoutVerified": layoutVerified,
             ]
             let manifestData = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
             try manifestData.write(to: evidenceRoot.appendingPathComponent("capture-status.json"))
@@ -220,12 +226,26 @@ extension FeedbackFollowUpTests {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { UserDefaults().removePersistentDomain(forName: suite) }
         defaults.set(true, forKey: "feedback.followReplies")
+        let counterLock = NSLock()
         var now = Date(), mode = 0, requests = 0, conditionalRequests = 0
+        var received429 = 0, received503 = 0
         FeedbackGitHubFixture.handler = { request in
+            counterLock.lock()
             requests += 1
-            if mode == 2 { return (429, ["Retry-After":"1200"], ["message":"rate limited"]) }
-            if mode == 3 { return (503, [:], ["message":"offline"]) }
-            if request.value(forHTTPHeaderField: "If-None-Match") == "fixture-page" { conditionalRequests += 1; return (304, [:], []) }
+            let currentMode = mode
+            counterLock.unlock()
+            if currentMode == 2 {
+                counterLock.lock(); received429 += 1; counterLock.unlock()
+                return (429, ["Retry-After":"1200"], ["message":"rate limited"])
+            }
+            if currentMode == 3 {
+                counterLock.lock(); received503 += 1; counterLock.unlock()
+                return (503, [:], ["message":"offline"])
+            }
+            if request.value(forHTTPHeaderField: "If-None-Match") == "fixture-page" {
+                counterLock.lock(); conditionalRequests += 1; counterLock.unlock()
+                return (304, [:], [])
+            }
             let page = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!.queryItems!.first { $0.name == "page" }!.value!
             let rows: [[String: Any]] = page == "1" ? (1...100).map { ["id":$0, "body":"Reply", "user":["login":"other"], "created_at":"2026-11-17T07:00:00Z"] } : [["id":101, "body":"Last page", "user":["login":"maintainer"], "created_at":"2026-11-17T07:00:00Z"]]
             return (200, ["ETag":"fixture-page"], rows)
@@ -238,20 +258,59 @@ extension FeedbackFollowUpTests {
             defaults: defaults,
             attachmentJobsProvider: { [] }
         )
-        func settle() async throws { try await Task.sleep(nanoseconds: 150_000_000) }
-        controller.refresh(force: true); try await settle()
-        XCTAssertEqual(controller.unreadCount, 101, "all pages merged")
-        now.addTimeInterval(301); mode = 1; controller.refresh(force: true); try await settle()
-        // First incremental path differs from the initial cursor; next recheck reuses its ETag.
-        now.addTimeInterval(301); controller.refresh(force: true); try await settle()
-        XCTAssertGreaterThan(conditionalRequests, 0)
+        func waitFor(_ predicate: @escaping () -> Bool, timeout: TimeInterval = 5.0) async -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !predicate() && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            return predicate()
+        }
+        func currentCounts() -> (req: Int, cond: Int, r429: Int, r503: Int) {
+            counterLock.lock(); defer { counterLock.unlock() }
+            return (requests, conditionalRequests, received429, received503)
+        }
+
+        // 1. Initial paginated fetch (2 pages -> 101 unread replies)
+        controller.refresh(force: true)
+        let gotAll = await waitFor { controller.unreadCount == 101 && !controller.isRefreshingForTesting }
+        XCTAssertTrue(gotAll, "all pages merged")
+        await controller.waitForPersistenceForTesting()
+
+        // 2. First incremental path establishes ETag; next recheck sends conditional If-None-Match -> 304
+        now.addTimeInterval(301)
+        counterLock.lock(); mode = 1; counterLock.unlock()
+        let beforeInc = currentCounts().req
+        controller.refresh(force: true)
+        let incDone = await waitFor { currentCounts().req > beforeInc && !controller.isRefreshingForTesting }
+        XCTAssertTrue(incDone)
+        now.addTimeInterval(301)
+        controller.refresh(force: true)
+        let condDone = await waitFor { currentCounts().cond > 0 && !controller.isRefreshingForTesting }
+        XCTAssertTrue(condDone, "Expected conditional If-None-Match request")
         XCTAssertEqual(controller.unreadCount, 101, "304 and duplicate pages never acknowledge")
-        now.addTimeInterval(301); mode = 2; controller.refresh(force: true); try await settle()
-        let afterLimit = requests
-        now.addTimeInterval(301); controller.refresh(force: true); try await settle()
-        XCTAssertEqual(requests, afterLimit, "Retry-After not bypassed by Check Now")
+
+        // 3. Rate limit (HTTP 429 + Retry-After: 1200) -> explicitly verify 429 was received,
+        // then verify Check Now inside Retry-After window sends ZERO requests (B9-70)!
+        now.addTimeInterval(301)
+        counterLock.lock(); mode = 2; counterLock.unlock()
+        controller.refresh(force: true)
+        let hit429 = await waitFor { currentCounts().r429 == 1 && !controller.isRefreshingForTesting }
+        XCTAssertTrue(hit429, "Rate-limit refresh must actually receive HTTP 429")
+        let afterLimit = currentCounts().req
+        now.addTimeInterval(301)
+        controller.refresh(force: true)
+        let settledCooldown = await waitFor { !controller.isRefreshingForTesting }
+        XCTAssertTrue(settledCooldown)
+        XCTAssertEqual(currentCounts().req, afterLimit, "Retry-After not bypassed by Check Now")
         XCTAssertEqual(controller.unreadCount, 101)
-        now.addTimeInterval(1201); mode = 3; controller.refresh(force: true); try await settle()
+
+        // 4. After Retry-After expires -> offline HTTP 503 MUST actually be received while preserving 101 unread!
+        now.addTimeInterval(1201)
+        counterLock.lock(); mode = 3; counterLock.unlock()
+        controller.refresh(force: true)
+        let hit503 = await waitFor { currentCounts().r503 == 1 && !controller.isRefreshingForTesting }
+        XCTAssertTrue(hit503, "Post-cooldown refresh must actually receive HTTP 503")
+        await controller.waitForPersistenceForTesting()
         XCTAssertEqual(controller.unreadCount, 101)
         XCTAssertEqual(try FeedbackFollowUpState.load(from: file).unread.count, 101)
     }
@@ -279,6 +338,8 @@ extension FeedbackFollowUpTests {
             if controller.state.reports.first?.issue != nil { break }
             try await Task.sleep(nanoseconds: 100_000_000)
         }
+        // Await persistence before reading disk or cleaning up root (B9-44).
+        await controller.waitForPersistenceForTesting()
         XCTAssertEqual(controller.state.reports.first?.issue?.number, 73)
         XCTAssertEqual(controller.state.reports.first?.issue?.author, "syutheoria")
         XCTAssertEqual(try FeedbackFollowUpState.load(from: file).reports.first?.issue?.number, 73)

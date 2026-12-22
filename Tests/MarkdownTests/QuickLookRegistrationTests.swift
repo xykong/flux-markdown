@@ -85,10 +85,19 @@ final class QuickLookRegistrationDiagnosticTests: XCTestCase {
         XCTAssertEqual(report["installedCopyEnabled"], "false")
         XCTAssertEqual(report["otherRegisteredCopies"], "1")
     }
-    func testDiagnosticOutputDoesNotIncludeRegistrationPathsOrClaimRuntimeSuccess() {
-        let text = QuickLookRegistration.diagnosticSummary(appURL: URL(fileURLWithPath: "/tmp/private-name.app"), runner: { _,_ in
-            RegistrationCommandResult(status: 0, output: "+ com.xykong.Markdown.QuickLook(1.0) id date /Users/private-person/MarkdownPreview.appex")
-        })
+    func testDiagnosticOutputDoesNotIncludeRegistrationPathsOrClaimRuntimeSuccess() throws {
+        let suite = "FluxMarkdown.QLDiagTest.\(UUID().uuidString)"
+        let isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let text = QuickLookRegistration.diagnosticSummary(
+            appURL: URL(fileURLWithPath: "/tmp/private-name.app"),
+            runner: { _, _ in
+                RegistrationCommandResult(status: 0, output: "+ com.xykong.Markdown.QuickLook(1.0) id date /Users/private-person/MarkdownPreview.appex")
+            },
+            orderProvider: { [QuickLookRegistration.identifier] },
+            editorProvider: { _ in "com.example.Editor" },
+            defaultsStore: isolatedDefaults
+        )
         XCTAssertFalse(text.contains("private-person"))
         XCTAssertFalse(text.contains("private-name"))
         XCTAssertTrue(text.contains("unknown-registration-is-not-runtime-proof"))

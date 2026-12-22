@@ -277,6 +277,42 @@ test('v1 state migration preserves cursor for new comments, checkpoints clean v1
   });
   assert.equal(reprepared.hasPending, true);
   assert.equal(reprepared.url, comment.html_url);
+
+  // B9-35: Pending object with `{url, text}` but NO valid `nextState` cursor transition MUST be
+  // rejected on BOTH `resolvePending: 'retry'` AND `deliverPending` (preserving pending intact so
+  // it can never clear without advancing the cursor and re-queue the same notification on the next run).
+  const cursorlessPending = {
+    version: 1,
+    metadata: JSON.stringify({ state: 'open', labels: ['triage'], title: 'Add flux-markdown' }),
+    comments: {},
+    pending: { url: comment.html_url, text: 'Some cached text without cursor' },
+  };
+  assert.throws(
+    () => prepareNextDelivery(cursorlessPending, issue, [comment], () => {}, {
+      allowBaselineInit: false,
+      resolvePending: 'retry',
+    }),
+    /cursor transition \(nextState\)/i
+  );
+  assert.ok(cursorlessPending.pending, 'Failed retry on cursorless pending must preserve pending record');
+});
+
+test('deliverPending refuses cursorless pending record without sending or clearing (B9-35)', async () => {
+  const cursorless = {
+    version: 1,
+    metadata: JSON.stringify({ state: 'open', labels: ['triage'], title: 'Add flux-markdown' }),
+    comments: {},
+    pending: { url: comment.html_url, text: 'Cursorless payload' },
+  };
+  let sentCount = 0;
+  let savedCount = 0;
+  await assert.rejects(
+    () => deliverPending(cursorless, async () => { sentCount++; }, () => { savedCount++; }),
+    /cursor transition \(nextState\)/i
+  );
+  assert.equal(sentCount, 0, 'Must never send webhook for cursorless pending');
+  assert.equal(savedCount, 0, 'Must never save/clear cursorless pending');
+  assert.ok(cursorless.pending, 'Pending record must remain preserved for explicit operator recovery');
 });
 
 test('verifyRemoteCheckpoint refuses unconfirmed pending/committed cache save or byte mismatch (P2-12)', () => {

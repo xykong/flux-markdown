@@ -607,7 +607,11 @@ global.window = {
         self.assertIn("'candidateCommit': candidate_commit", script_text)
         self.assertIn("'candidateProvenance': candidate_provenance", script_text)
         # Execute the exact embedded provenance resolution block against two apps with distinct executable hashes!
-        m = re.search(r"python3 - \"\$ISSUE64_EXPORT\" \"\$ISSUE64_APP\" \"\$ISSUE64_INVALID_EXIT\" \"\$ISSUE64_INVALID_REASON\" <<'PY'\n(.*?)\nPY", script_text, re.S)
+        m = re.search(
+            r"python3 - \"\$ISSUE64_EXPORT\" \"\$FROZEN_APP\" \"\$ISSUE64_INVALID_EXIT\" \"\$ISSUE64_INVALID_REASON\" \"\$INITIAL_EXE_SHA\" \"\$INITIAL_INDEX_SHA\" <<'PY'\n(.*?)\nPY",
+            script_text,
+            re.S,
+        )
         self.assertIsNotNone(m)
         with tempfile.TemporaryDirectory(prefix='flux-r8-prov-') as d:
             tmp = Path(d)
@@ -616,7 +620,10 @@ global.window = {
                 (app / 'Contents/MacOS').mkdir(parents=True)
                 (app / 'Contents/Resources/dist').mkdir(parents=True)
                 (app / 'Contents/MacOS/FluxMarkdown').write_bytes(content)
-                (app / 'Contents/Resources/dist/index.html').write_bytes(b'<html>same</html>')
+                index_bytes = b'<html>same</html>'
+                (app / 'Contents/Resources/dist/index.html').write_bytes(index_bytes)
+                exe_sha = hashlib.sha256(content).hexdigest()
+                index_sha = hashlib.sha256(index_bytes).hexdigest()
                 out = tmp / f'out-{label}'
                 out.mkdir()
                 for f in ('valid.pdf', 'recovery.pdf'):
@@ -624,13 +631,12 @@ global.window = {
                 for f in ('structure.json', 'recovery-structure.json', 'asset-closure.json'):
                     (out / f).write_text('{}', encoding='utf-8')
                 if with_prov:
-                    exe_sha = hashlib.sha256(content).hexdigest()
                     Path(str(app) + '.provenance.json').write_text(json.dumps({
                         'commit': '1' * 40,
                         'executableSha256': exe_sha,
                     }), encoding='utf-8')
                 subprocess.run(
-                    [sys.executable, '-', str(out), str(app), '1', 'mathematics-blocker-prepare-export'],
+                    [sys.executable, '-', str(out), str(app), '1', 'mathematics-blocker-prepare-export', exe_sha, index_sha],
                     input=m.group(1), cwd=ROOT, text=True, check=True,
                 )
                 rep = json.loads((out / 'report.json').read_text(encoding='utf-8'))
@@ -641,6 +647,13 @@ global.window = {
                 else:
                     self.assertEqual(rep['candidateCommit'], '1' * 40)
                     self.assertIn('verified-build-record', rep['candidateProvenance'])
+                    # Negative control (B9-31): mutated executable hash must fail non-zero.
+                    bad = subprocess.run(
+                        [sys.executable, '-', str(out), str(app), '1', 'mathematics-blocker-prepare-export', '0' * 64, index_sha],
+                        input=m.group(1), cwd=ROOT, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertIn('Frozen candidate executable changed', bad.stderr)
 
     # MARK: - B8-20: generate_large_md.sh refuses overwrite without --force and exceeds 2 MiB
 
@@ -692,6 +705,7 @@ global.window = {
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             server_pid = None
+            server_lstart = ''
             try:
                 # Poll for server.json created right when loopback HTTP server enters serve_forever(),
                 # then send SIGTERM immediately BEFORE handoff!
@@ -702,6 +716,7 @@ global.window = {
                         try:
                             info = json.loads(infos[0].read_text(encoding='utf-8'))
                             server_pid = int(info['pid'])
+                            server_lstart = ' '.join(str(info.get('lstart', '')).split())
                             break
                         except (OSError, ValueError, KeyError):
                             pass
@@ -718,16 +733,32 @@ global.window = {
                         time.sleep(0.05)
                     except ProcessLookupError:
                         alive = False
+                        # Clear PID immediately once absence is confirmed so finally never signals a reused PID (B9-26).
+                        server_pid = None
                         break
                 self.assertFalse(alive, f'Loopback HTTP server pid={server_pid} leaked after early SIGTERM')
             finally:
                 if proc.poll() is None:
                     proc.kill()
                     proc.communicate(timeout=5)
-                if server_pid is not None:
+                if server_pid is not None and server_lstart:
+                    # Only signal fallback PID if lstart, SimpleHTTPRequestHandler, and work_root ALL still match (B9-26).
                     try:
-                        os.kill(server_pid, signal.SIGKILL)
-                    except ProcessLookupError:
+                        cur_lstart = ' '.join(
+                            subprocess.check_output(
+                                ['/bin/ps', '-p', str(server_pid), '-o', 'lstart='],
+                                text=True, stderr=subprocess.DEVNULL, timeout=5,
+                                env=dict(os.environ, LC_ALL='C'),
+                            ).split()
+                        )
+                        cur_args = subprocess.check_output(
+                            ['/bin/ps', '-p', str(server_pid), '-o', 'args='],
+                            text=True, stderr=subprocess.DEVNULL, timeout=5,
+                            env=dict(os.environ, LC_ALL='C'),
+                        )
+                        if cur_lstart == server_lstart and 'SimpleHTTPRequestHandler' in cur_args and str(work_root) in cur_args:
+                            os.kill(server_pid, signal.SIGKILL)
+                    except (OSError, subprocess.SubprocessError):
                         pass
 
     # MARK: - B8-26: test-update-simple.sh rejects equal/higher builds and mismatched version suffix
@@ -735,28 +766,37 @@ global.window = {
     def test_b8_26_test_update_simple_enforces_strict_downgrade_and_readback(self):
         with tempfile.TemporaryDirectory(prefix='flux-r8-simple-') as d:
             tmp = Path(d)
+            # Isolate TMPDIR inside a space-containing directory with a sibling sentinel so any
+            # space-splitting cleanup bug can never affect unrelated directories (B9-01).
+            space_tmp = tmp / 'run files'
+            space_tmp.mkdir()
+            sibling_dir = tmp / 'run'
+            sibling_dir.mkdir()
+            sibling_sentinel = sibling_dir / 'do-not-delete.txt'
+            sibling_sentinel.write_text('keep-me\n', encoding='utf-8')
+            iso_env = clean_git_env(TMPDIR=str(space_tmp))
             src = make_disposable_app(tmp / 'FluxMarkdown.app', version='1.6.90', build='90')
             # Equal build (90 == 90) -> MUST fail!
-            r_eq = subprocess.run(['/bin/bash', str(ROOT / 'scripts/test-update-simple.sh'), str(src), '1.6.90', '90'], capture_output=True, text=True)
+            r_eq = subprocess.run(['/bin/bash', str(ROOT / 'scripts/test-update-simple.sh'), str(src), '1.6.90', '90'], env=iso_env, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(r_eq.returncode, 0)
             # Higher build (95 > 90) -> MUST fail!
-            r_hi = subprocess.run(['/bin/bash', str(ROOT / 'scripts/test-update-simple.sh'), str(src), '1.6.95', '95'], capture_output=True, text=True)
+            r_hi = subprocess.run(['/bin/bash', str(ROOT / 'scripts/test-update-simple.sh'), str(src), '1.6.95', '95'], env=iso_env, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(r_hi.returncode, 0)
             # Mismatched third component -> MUST fail!
-            r_mis = subprocess.run(['/bin/bash', str(ROOT / 'scripts/test-update-simple.sh'), str(src), '1.6.88', '89'], capture_output=True, text=True)
+            r_mis = subprocess.run(['/bin/bash', str(ROOT / 'scripts/test-update-simple.sh'), str(src), '1.6.88', '89'], env=iso_env, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(r_mis.returncode, 0)
-            # Valid strict downgrade (default -> 0.0.89 / 89) -> MUST succeed and verify copy!
-            r_ok = subprocess.run(['/bin/bash', str(ROOT / 'scripts/test-update-simple.sh'), str(src)], capture_output=True, text=True)
+            # Valid strict downgrade (default -> 0.0.89 / 89) -> MUST succeed and verify copy inside isolated space TMPDIR!
+            r_ok = subprocess.run(['/bin/bash', str(ROOT / 'scripts/test-update-simple.sh'), str(src)], env=iso_env, capture_output=True, text=True, timeout=30)
             self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
-            m_copy = re.search(r'Copy path:\s+(\S+)', r_ok.stdout)
+            m_copy = re.search(r'Copy path:\s+(.+)$', r_ok.stdout, re.MULTILINE)
             self.assertIsNotNone(m_copy)
-            copy_app = Path(m_copy.group(1))
-            try:
-                copied_info = plistlib.loads((copy_app / 'Contents/Info.plist').read_bytes())
-                self.assertEqual(copied_info['CFBundleVersion'], '89')
-                self.assertEqual(copied_info['CFBundleShortVersionString'], '0.0.89')
-            finally:
-                shutil.rmtree(copy_app.parent, ignore_errors=True)
+            copy_app = Path(m_copy.group(1).strip())
+            self.assertEqual(copy_app.parent.parent.resolve(), space_tmp.resolve())
+            self.assertTrue(copy_app.parent.name.startswith('flux-simple-update-test.'))
+            copied_info = plistlib.loads((copy_app / 'Contents/Info.plist').read_bytes())
+            self.assertEqual(copied_info['CFBundleVersion'], '89')
+            self.assertEqual(copied_info['CFBundleShortVersionString'], '0.0.89')
+            self.assertTrue(sibling_sentinel.is_file(), 'Sibling sentinel must remain untouched')
 
     # MARK: - B8-27: math-reference-geometry.js rejects never-settling target and accepts target settling before deadline
 

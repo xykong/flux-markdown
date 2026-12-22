@@ -165,61 +165,119 @@ elif cmd == "write":
     if len(rows) != 4:
         raise SystemExit(f"❌ Expected exactly 4 codesign calls (XPC, appex, app, verify), got {len(rows)}:\n{rows}")
 
-    # Assert exact inside-out signing order: XPC -> appex -> host app -> --verify --strict --deep.
-    call0, call1, call2, call3 = [r[2:] for r in rows]
-    if not (
-        "--force" in call0
-        and "--deep" not in call0
-        and call0[-1].endswith("/Contents/PlugIns/MarkdownPreview.appex/Contents/XPCServices/FluxMarkdownSearchLauncher.xpc")
-        and call0[call0.index("--entitlements") + 1].endswith("/Sources/SearchLauncher/SearchLauncher.entitlements")
-    ):
-        raise SystemExit(f"❌ Call 0 must sign FluxMarkdownSearchLauncher.xpc first with SearchLauncher.entitlements: {call0}")
+    # Assert exact inside-out signing order, exact `--sign -` identity, and exact entitlements
+    # key/type/value equality for ALL THREE targets (B9-49).
+    def expand_home(val, home_dir):
+        if isinstance(val, str):
+            return val.replace("$HOME", home_dir)
+        if isinstance(val, list):
+            return [expand_home(x, home_dir) for x in val]
+        if isinstance(val, dict):
+            return {k: expand_home(v, home_dir) for k, v in val.items()}
+        return val
 
-    if not (
-        "--force" in call1
-        and "--deep" not in call1
-        and call1[-1].endswith("/Contents/PlugIns/MarkdownPreview.appex")
-    ):
-        raise SystemExit(f"❌ Call 1 must sign MarkdownPreview.appex second: {call1}")
-    # Parse rendered Quick Look entitlements via plistlib so valid XML-escaped paths like /Users/R&D
-    # (`&amp;` in XML) validate cleanly without false failures (B8-31).
-    ql_ent_parsed = plistlib.loads(pathlib.Path(rows[1][1]).read_bytes())
-    def collect_strings(obj):
-        if isinstance(obj, str):
-            return [obj]
-        if isinstance(obj, list):
-            out = []
-            for item in obj:
-                out.extend(collect_strings(item))
-            return out
-        if isinstance(obj, dict):
-            out = []
-            for val in obj.values():
-                out.extend(collect_strings(val))
-            return out
-        return []
-    all_ent_strings = collect_strings(ql_ent_parsed)
-    if any("$HOME" in s for s in all_ent_strings):
-        raise SystemExit("❌ QuickLook entitlements passed to codesign still contained unexpanded $HOME")
-    home_prefix = os.environ["HOME"].rstrip("/") + "/"
-    if not any(s.startswith(home_prefix) or s == os.environ["HOME"] for s in all_ent_strings):
-        raise SystemExit(f"❌ Expanded QuickLook entitlements missing current $HOME path ({os.environ['HOME']!r}): {all_ent_strings}")
+    def assert_plist_exact(actual_obj, expected_obj, label):
+        if type(actual_obj) is not type(expected_obj):
+            raise ValueError(f"{label}: type mismatch ({type(actual_obj).__name__} != {type(expected_obj).__name__})")
+        if isinstance(expected_obj, dict):
+            if set(actual_obj.keys()) != set(expected_obj.keys()):
+                raise ValueError(f"{label}: key mismatch ({sorted(actual_obj.keys())} != {sorted(expected_obj.keys())})")
+            for key in expected_obj:
+                assert_plist_exact(actual_obj[key], expected_obj[key], f"{label}.{key}")
+        elif isinstance(expected_obj, list):
+            if len(actual_obj) != len(expected_obj):
+                raise ValueError(f"{label}: list length mismatch ({len(actual_obj)} != {len(expected_obj)})")
+            for idx_item, (a_item, e_item) in enumerate(zip(actual_obj, expected_obj)):
+                assert_plist_exact(a_item, e_item, f"{label}[{idx_item}]")
+        else:
+            if actual_obj != expected_obj:
+                raise ValueError(f"{label}: value mismatch ({actual_obj!r} != {expected_obj!r})")
 
-    if not (
-        "--force" in call2
-        and "--deep" not in call2
-        and call2[-1].endswith("/FluxMarkdown.app")
-        and call2[call2.index("--entitlements") + 1].endswith("/Sources/Markdown/Markdown.entitlements")
-    ):
-        raise SystemExit(f"❌ Call 2 must sign FluxMarkdown.app third with Markdown.entitlements: {call2}")
+    def verify_codesign_recording(recorded_rows, expected_ent_map):
+        if len(recorded_rows) != 4:
+            raise ValueError(f"Expected exactly 4 codesign calls (XPC, appex, app, verify), got {len(recorded_rows)}")
+        expected_targets = [
+            ("xpc", "/Contents/PlugIns/MarkdownPreview.appex/Contents/XPCServices/FluxMarkdownSearchLauncher.xpc"),
+            ("appex", "/Contents/PlugIns/MarkdownPreview.appex"),
+            ("app", "/FluxMarkdown.app"),
+        ]
+        for idx_call, (name, suffix) in enumerate(expected_targets):
+            ent_dump_path = recorded_rows[idx_call][1]
+            argv = recorded_rows[idx_call][2:]
+            if "--force" not in argv or "--deep" in argv:
+                raise ValueError(f"Call {idx_call} ({name}) must include --force and forbid --deep: {argv}")
+            if "--sign" not in argv:
+                raise ValueError(f"Call {idx_call} ({name}) missing --sign flag: {argv}")
+            sign_idx = argv.index("--sign")
+            if sign_idx + 1 >= len(argv) or argv[sign_idx + 1] != "-":
+                raise ValueError(f"Call {idx_call} ({name}) must pass ad-hoc identity `--sign -`: {argv}")
+            if "--entitlements" not in argv:
+                raise ValueError(f"Call {idx_call} ({name}) missing --entitlements flag: {argv}")
+            if not argv[-1].endswith(suffix):
+                raise ValueError(f"Call {idx_call} ({name}) target mismatch (expected *{suffix}): {argv}")
+            if not ent_dump_path or not pathlib.Path(ent_dump_path).is_file():
+                raise ValueError(f"Call {idx_call} ({name}) missing captured entitlements dump")
+            actual_plist = plistlib.loads(pathlib.Path(ent_dump_path).read_bytes())
+            assert_plist_exact(actual_plist, expected_ent_map[name], f"{name}-entitlements")
+        verify_argv = recorded_rows[3][2:]
+        if not (
+            "--verify" in verify_argv
+            and "--strict" in verify_argv
+            and "--deep" in verify_argv
+            and verify_argv[-1].endswith("/FluxMarkdown.app")
+        ):
+            raise ValueError(f"Call 3 must run strict deep verification on FluxMarkdown.app last: {verify_argv}")
 
-    if not (
-        "--verify" in call3
-        and "--strict" in call3
-        and "--deep" in call3
-        and call3[-1].endswith("/FluxMarkdown.app")
-    ):
-        raise SystemExit(f"❌ Call 3 must run strict deep verification on FluxMarkdown.app last: {call3}")
+    expected_entitlements = {
+        "xpc": plistlib.loads((root_dir / "Sources/SearchLauncher/SearchLauncher.entitlements").read_bytes()),
+        "appex": expand_home(
+            plistlib.loads((root_dir / "Sources/MarkdownPreview/MarkdownPreview.entitlements").read_bytes()),
+            os.environ["HOME"],
+        ),
+        "app": plistlib.loads((root_dir / "Sources/Markdown/Markdown.entitlements").read_bytes()),
+    }
+    try:
+        verify_codesign_recording(rows, expected_entitlements)
+    except ValueError as exc:
+        raise SystemExit(f"❌ {exc}")
+
+    # Negative controls (B9-49): ensure our verifier rejects missing `--sign -` or dropped entitlement keys!
+    bad_no_sign = [list(r) for r in rows]
+    sign_pos = bad_no_sign[0].index("--sign")
+    del bad_no_sign[0][sign_pos:sign_pos + 2]
+    try:
+        verify_codesign_recording(bad_no_sign, expected_entitlements)
+        raise SystemExit("❌ Negative control failed: verifier accepted codesign call missing `--sign -`")
+    except ValueError:
+        pass
+
+    tampered_ent_path = base / "tampered-ent.plist"
+    tampered_dict = dict(expected_entitlements["app"])
+    if "com.apple.security.network.client" not in tampered_dict:
+        raise SystemExit("❌ Expected com.apple.security.network.client in Markdown.entitlements for negative control")
+    del tampered_dict["com.apple.security.network.client"]
+    tampered_ent_path.write_bytes(plistlib.dumps(tampered_dict))
+    bad_ent_rows = [list(r) for r in rows]
+    bad_ent_rows[2][1] = str(tampered_ent_path)
+    try:
+        verify_codesign_recording(bad_ent_rows, expected_entitlements)
+        raise SystemExit("❌ Negative control failed: verifier accepted host entitlements missing network.client key")
+    except ValueError:
+        pass
+
+    tampered_ql_path = base / "tampered-ql-ent.plist"
+    tampered_ql = dict(expected_entitlements["appex"])
+    if "com.apple.security.app-sandbox" not in tampered_ql:
+        raise SystemExit("❌ Expected com.apple.security.app-sandbox in MarkdownPreview.entitlements for negative control")
+    del tampered_ql["com.apple.security.app-sandbox"]
+    tampered_ql_path.write_bytes(plistlib.dumps(tampered_ql))
+    bad_ql_rows = [list(r) for r in rows]
+    bad_ql_rows[1][1] = str(tampered_ql_path)
+    try:
+        verify_codesign_recording(bad_ql_rows, expected_entitlements)
+        raise SystemExit("❌ Negative control failed: verifier accepted Quick Look entitlements missing app-sandbox key")
+    except ValueError:
+        pass
 PY
 
 echo "✅ install.sh development signing verified (static config + isolated inside-out XPC -> appex -> app -> verify execution)"

@@ -23,4 +23,4 @@ if(!location.search.includes('cold')) {
   measurements[size]={samplesMs:samples,domBytes:new TextEncoder().encode(root.innerHTML).length};
  }
 }
-return {engine,version:MathJax.version,startupMs,firstMs,sample,measurements,workerEnabled:MathJax.startup.document.options.enableSpeech,assistiveEnabled:MathJax.startup.document.options.enableAssistiveMml};
+return {engine,version:MathJax.version,viewport:[probeWidth,probeHeight],zoom:probeZoom,theme:probeTheme,startupMs,firstMs,sample,measurements,workerEnabled:MathJax.startup.document.options.enableSpeech,assistiveEnabled:MathJax.startup.document.options.enableAssistiveMml};

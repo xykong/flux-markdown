@@ -105,6 +105,7 @@ final class Round8HostAppTests: XCTestCase {
 
     func testH8_01_PendingSearchWaitsOnceOnHelpOverlayWithoutSpinLoop() {
         let coord = MarkdownWebView.Coordinator()
+        coord.appearancePreferences = iso.preference
         let webView = NativeMagnifyingWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300), configuration: WKWebViewConfiguration())
         let fileURL = iso.rootDirectory.appendingPathComponent("help-wait.md")
         coord.currentWebView = webView
@@ -151,6 +152,7 @@ final class Round8HostAppTests: XCTestCase {
 
     func testH8_02_PendingSearchDiscardsOnlyMatchingIDOnTimeoutErrorAndTeardown() {
         let coord = MarkdownWebView.Coordinator()
+        coord.appearancePreferences = iso.preference
         let webView = NativeMagnifyingWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300), configuration: WKWebViewConfiguration())
         let fileURL = iso.rootDirectory.appendingPathComponent("timeout-wait.md")
         coord.currentWebView = webView
@@ -210,7 +212,11 @@ final class Round8HostAppTests: XCTestCase {
     // MARK: - H8-03: Rapid Light -> Dark -> Light theme reversal reconciles to Light
 
     func testH8_03_RapidThemeReversalLightDarkLightReconcilesToLight() {
+        // Inject isolated preferences with a distinct non-default language so neither
+        // seedCommittedRenderForThemeTesting nor render() touches AppearancePreference.shared (B9-06).
+        iso.preference.uiLanguage = "de"
         let coord = MarkdownWebView.Coordinator()
+        coord.appearancePreferences = iso.preference
         let webView = NativeMagnifyingWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300), configuration: WKWebViewConfiguration())
         let fileURL = iso.rootDirectory.appendingPathComponent("theme.md")
         coord.currentWebView = webView
@@ -222,6 +228,7 @@ final class Round8HostAppTests: XCTestCase {
             appearanceMode: .light,
             resolvedTheme: "light"
         )
+        XCTAssertEqual(coord.appearancePreferences.uiLanguage, "de")
 
         var scripts: [String] = []
         var callbacks: [(Any?, Error?) -> Void] = []
@@ -287,27 +294,71 @@ final class Round8HostAppTests: XCTestCase {
 
     // MARK: - H8-05: Temporarily hiding the source window defers HTML save instead of dropping it
 
-    func testH8_05_HiddenWindowDefersHTMLSavePanelUntilWindowReturns() {
+    func testH8_05_HiddenWindowDefersHTMLSavePanelUntilWindowReturns() throws {
         let coord = MarkdownWebView.Coordinator()
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+        coord.appearancePreferences = iso.preference
+        let window = NSWindow(contentRect: NSRect(x: -10000, y: -10000, width: 400, height: 300),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
         let webView = NativeMagnifyingWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300), configuration: WKWebViewConfiguration())
         window.contentView = webView
         coord.currentWebView = webView
         let fileURL = iso.rootDirectory.appendingPathComponent("hidden-export.md")
         coord.currentFileURL = fileURL
+        _ = coord.errorRegistry.beginDocument()
 
-        // Order window out (hidden) while coordinator remains alive; exportPDF guard checks `webView.window != nil`, NOT `isVisible`.
+        // 1. Trigger real HTML export while the window is hidden -> MUST wait (0 panels), then
+        // present ONCE when the window becomes visible and write the frozen HTML snapshot (B9-66).
+        let dest = iso.rootDirectory.appendingPathComponent("deferred-out.html")
+        var panelPresentations = 0
+        var writtenHTML: String?
+        var writtenURL: URL?
+        coord.htmlExportProviderForTesting = { done in
+            done(.success("<html><body>deferred-ok</body></html>"))
+        }
+        coord.htmlSavePanelProviderForTesting = { _, choose in
+            panelPresentations += 1
+            choose(dest)
+        }
+        coord.htmlFileWriterForTesting = { html, url, done in
+            writtenHTML = html
+            writtenURL = url
+            done(.success(()))
+        }
+
         window.orderOut(nil)
         XCTAssertFalse(window.isVisible)
-        XCTAssertNotNil(webView.window)
+        coord.triggerExportHTMLForTesting()
+        XCTAssertTrue(waitUntil(timeout: 2.0) { coord.hasPendingHTMLSavePresentationForTesting },
+                      "Hidden window must defer HTML save panel instead of dropping or presenting immediately")
+        XCTAssertEqual(panelPresentations, 0, "Save panel must not open while window is hidden")
+        XCTAssertNil(writtenHTML)
 
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let src = (try? String(contentsOf: root.appendingPathComponent("Sources/Markdown/MarkdownWebView.swift"), encoding: .utf8)) ?? ""
-        XCTAssertFalse(src.contains("guard let self, let win, win.isVisible else { return }"),
-                       "HTML export must defer save panel when window is hidden instead of silently dropping")
-        XCTAssertFalse(src.contains("guard let webView, webView.window?.isVisible == true"),
-                       "Confirmed PDF export must proceed on non-closed hidden window instead of dropping")
+        // Show window & notify visibility -> deferred save panel presents ONCE and writes HTML!
+        window.orderFrontRegardless()
+        NotificationCenter.default.post(name: NSWindow.didExposeNotification, object: window)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { writtenHTML != nil },
+                      "Deferred HTML save must present and write once the window becomes visible")
+        XCTAssertEqual(panelPresentations, 1, "Deferred save panel must present exactly once")
+        XCTAssertEqual(writtenURL, dest)
+        XCTAssertEqual(writtenHTML, "<html><body>deferred-ok</body></html>")
+        XCTAssertFalse(coord.hasPendingHTMLSavePresentationForTesting)
+
+        // Posting another visibility notification must NOT re-present the save panel!
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(panelPresentations, 1)
+
+        // 2. Trigger a second HTML export while hidden, then CLOSE the window -> deferred save MUST cancel!
+        window.orderOut(nil)
+        XCTAssertFalse(window.isVisible)
+        coord.triggerExportHTMLForTesting()
+        XCTAssertTrue(waitUntil(timeout: 2.0) { coord.hasPendingHTMLSavePresentationForTesting })
+        window.close()
+        XCTAssertTrue(waitUntil(timeout: 2.0) { !coord.hasPendingHTMLSavePresentationForTesting },
+                      "Closing the hidden window must cancel the deferred HTML save presentation")
+        XCTAssertEqual(panelPresentations, 1, "Cancelled deferred save must never open a panel after close")
     }
 
     // MARK: - H8-06: PDF preflight/commit and DiagramExportBridge file writes run off main thread
@@ -389,6 +440,7 @@ final class Round8HostAppTests: XCTestCase {
 
     func testH8_07_And_H8_32_ExportSuccessRetiresSupersededNoticeAndLateFailureFreezesScopeA() throws {
         let coord = MarkdownWebView.Coordinator()
+        coord.appearancePreferences = iso.preference
         let webView = NativeMagnifyingWebView(frame: NSRect(x: 0, y: 0, width: 600, height: 400), configuration: WKWebViewConfiguration())
         let fileURL = iso.rootDirectory.appendingPathComponent("doc.md")
         coord.currentWebView = webView
@@ -480,6 +532,8 @@ final class Round8HostAppTests: XCTestCase {
         try "# Test".write(to: inputURL, atomically: true, encoding: .utf8)
 
         let releaseBlockedPref = DispatchSemaphore(value: 0)
+        let prefWorkerDone = DispatchSemaphore(value: 0)
+        let isolatedPrefsSnapshot = WebRendererHost.RenderingPreferences(from: iso.preference)
         let savedDefaultLang = DiagnosticEnvironment.defaultLanguageProvider
         var defaultLangCalledOnTimeout = false
         DiagnosticEnvironment.defaultLanguageProvider = {
@@ -489,6 +543,7 @@ final class Round8HostAppTests: XCTestCase {
         defer {
             DiagnosticEnvironment.defaultLanguageProvider = savedDefaultLang
             releaseBlockedPref.signal()
+            _ = prefWorkerDone.wait(timeout: .now() + 2)
         }
 
         let exited = expectation(description: "timeout exited once")
@@ -507,9 +562,11 @@ final class Round8HostAppTests: XCTestCase {
                 if count == 1 { exited.fulfill() }
             }
         )
+        // Return a preconstructed isolated snapshot after unblock (NEVER readOnly() against real user plist, B9-43).
         exporter.renderingPreferencesProvider = {
+            defer { prefWorkerDone.signal() }
             _ = releaseBlockedPref.wait(timeout: .now() + 5)
-            return WebRendererHost.RenderingPreferences.readOnly()
+            return isolatedPrefsSnapshot
         }
         exporter.run()
 
@@ -794,13 +851,16 @@ final class Round8HostAppTests: XCTestCase {
         try initial.save(to: file)
 
         let releaseFirstSave = DispatchSemaphore(value: 0)
+        let releaseIssue1Fetch = DispatchSemaphore(value: 0)
         let releaseIssue2Fetch = DispatchSemaphore(value: 0)
         var saveCount = 0
         var enteredFirstSaveFlag = false
+        var enteredIssue1Flag = false
         var enteredIssue2Flag = false
         let saveLock = NSLock()
         defer {
             releaseFirstSave.signal()
+            releaseIssue1Fetch.signal()
             releaseIssue2Fetch.signal()
         }
 
@@ -808,6 +868,8 @@ final class Round8HostAppTests: XCTestCase {
         Round8MockGitHubProtocol.handler = { req in
             let path = req.url?.path ?? ""
             if path.contains("/issues/101/comments") {
+                saveLock.lock(); enteredIssue1Flag = true; saveLock.unlock()
+                _ = releaseIssue1Fetch.wait(timeout: .now() + 5)
                 let rows: [[String: Any]] = [[
                     "id": 2,
                     "body": "brand new reply",
@@ -844,14 +906,17 @@ final class Round8HostAppTests: XCTestCase {
             }
         }
 
-        // Start refresh (fetches 101 -> merges reply #2 -> suspends on 102).
+        // Step 1: Start refresh and pause it on Issue 101's HTTP fetch (after initial disk load,
+        // BEFORE reply #2 has been received or merged anywhere in memory, B9-45!).
         controller.refresh(force: true)
-        let reachedIssue2 = await waitUntilAsync(timeout: 5.0) {
-            saveLock.lock(); defer { saveLock.unlock() }; return enteredIssue2Flag
+        let reachedIssue1 = await waitUntilAsync(timeout: 5.0) {
+            saveLock.lock(); defer { saveLock.unlock() }; return enteredIssue1Flag
         }
-        XCTAssertTrue(reachedIssue2)
+        XCTAssertTrue(reachedIssue1)
+        XCTAssertFalse(controller.state.unread.contains(where: { $0.reply.id == 2 }))
 
-        // Open existing unread reply #1 -> starts save #1 held on persistenceQueue.
+        // Step 2: Open existing unread reply #1 -> save #1 captures a snapshot WITHOUT reply #2
+        // and blocks on persistenceQueue via beforePersistWriteHook.
         let oldUnread = try XCTUnwrap(controller.state.unread.first(where: { $0.reply.id == 1 }))
         controller.open(oldUnread)
         let reachedFirstSave = await waitUntilAsync(timeout: 5.0) {
@@ -859,13 +924,29 @@ final class Round8HostAppTests: XCTestCase {
         }
         XCTAssertTrue(reachedFirstSave)
 
-        // Release save #1 while refresh is still paused on issue 102, then release issue 102.
-        releaseFirstSave.signal()
-        try await Task.sleep(nanoseconds: 100_000_000)
-        releaseIssue2Fetch.signal()
+        // Step 3: Release Issue 101 fetch WHILE stale save #1 (lacking reply #2) is still held ->
+        // refresh merges reply #2 into live memory and suspends on Issue 102!
+        releaseIssue1Fetch.signal()
+        let reachedIssue2 = await waitUntilAsync(timeout: 5.0) {
+            saveLock.lock(); defer { saveLock.unlock() }; return enteredIssue2Flag
+        }
+        XCTAssertTrue(reachedIssue2)
+        XCTAssertTrue(controller.state.unread.contains(where: { $0.reply.id == 2 }),
+                      "Reply #2 must be merged into memory before held stale save #1 completes")
 
+        // Step 4: Release stale save #1 while refresh is paused on 102 -> stale callback must NOT
+        // overwrite reply #2 in memory!
+        releaseFirstSave.signal()
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertTrue(controller.state.unread.contains(where: { $0.reply.id == 2 }),
+                      "Stale save #1 completion must NOT erase newly merged reply #2 from memory")
+
+        // Step 5: Release issue 102 and verify reply #2 survives in memory AND on disk.
+        releaseIssue2Fetch.signal()
         let replySurvived = await waitUntilAsync(timeout: 5.0) {
-            controller.state.unread.contains(where: { $0.reply.id == 2 }) && !controller.hasUnsavedSessionChanges
+            controller.state.unread.contains(where: { $0.reply.id == 2 })
+                && !controller.isRefreshingForTesting
+                && !controller.hasUnsavedSessionChanges
         }
         XCTAssertTrue(replySurvived)
         await controller.waitForPersistenceForTesting()
@@ -1065,7 +1146,13 @@ final class Round8HostAppTests: XCTestCase {
             }
             XCTAssertTrue(okPass2)
             let id2000Count = c.state.unread.filter { $0.reply.id == 2000 }.count
-            XCTAssertLessThanOrEqual(id2000Count, 1, "Boundary overlap must deduplicate by reply ID")
+            XCTAssertEqual(id2000Count, 1, "Boundary overlap reply #2000 must appear exactly once (neither duplicated nor dropped, B9-71)")
+            let expectedIDs = Set<Int64>(1...2001)
+            XCTAssertEqual(Set(c.state.unread.map(\.reply.id)), expectedIDs, "All 2,001 replies must be preserved in memory")
+            await c.waitForPersistenceForTesting()
+            let reloaded2001 = try FeedbackFollowUpState.load(from: f)
+            XCTAssertEqual(reloaded2001.unread.filter { $0.reply.id == 2000 }.count, 1)
+            XCTAssertEqual(Set(reloaded2001.unread.map(\.reply.id)), expectedIDs, "All 2,001 replies must persist cleanly on disk")
         }
     }
 
@@ -1073,8 +1160,13 @@ final class Round8HostAppTests: XCTestCase {
 
     @MainActor
     func testH8_19_StartNewReportRotatesUUIDWithoutUntrackingPreviousPendingReport() async throws {
+        Round8MockGitHubProtocol.lock.lock()
+        Round8MockGitHubProtocol.handler = { _ in (200, [:], Data("[]".utf8)) }
+        Round8MockGitHubProtocol.lock.unlock()
         let file = iso.rootDirectory.appendingPathComponent("h8-19.json")
-        let followUp = FeedbackFollowUpController(file: file, defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
+        let mockSession = makeMockSession()
+        defer { mockSession.invalidateAndCancel() }
+        let followUp = FeedbackFollowUpController(file: file, session: mockSession, defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
         let draft = GeneralFeedbackDraftStore()
         let firstIncident = draft.trackingIncident
 
@@ -1091,19 +1183,27 @@ final class Round8HostAppTests: XCTestCase {
         XCTAssertTrue(followUp.state.reports.contains(where: { $0.incident == firstIncident.id }),
                       "Previous pending report must stay tracked after starting a new report")
         XCTAssertTrue(followUp.state.reports.contains(where: { $0.incident == secondIncident.id }))
+        followUp.enable(false)
+        await followUp.waitForPersistenceForTesting()
     }
 
     // MARK: - H8-20: Deferred init and async review hydration stay off main thread and drop deleted job
 
     @MainActor
     func testH8_20_DeferredInitAndAsyncAttachmentReviewDropDeletedJobWithoutBlockingMain() throws {
+        Round8MockGitHubProtocol.lock.lock()
+        Round8MockGitHubProtocol.handler = { _ in (200, [:], Data("[]".utf8)) }
+        Round8MockGitHubProtocol.lock.unlock()
         let file = iso.rootDirectory.appendingPathComponent("h8-20.json")
+        let mockSession = makeMockSession()
+        defer { mockSession.invalidateAndCancel() }
         let enteredJobsScan = DispatchSemaphore(value: 0)
         let releaseJobsScan = DispatchSemaphore(value: 0)
         var scanRanOnMain = true
 
         let controller = FeedbackFollowUpController(
             file: file,
+            session: mockSession,
             defaults: makeIsolatedDefaults(),
             attachmentJobsProvider: {
                 scanRanOnMain = Thread.isMainThread

@@ -66,17 +66,22 @@ final class StarReminderTests: XCTestCase {
 final class StarReminderStoreTests: XCTestCase {
     private var defaults: UserDefaults!
     private var suite: String!
+    private var notificationCenter: NotificationCenter!
     private let now = Date(timeIntervalSince1970: 1_700_700_000)
     override func setUp() {
         suite = "FluxMarkdown.StarReminderTests.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suite)!
+        notificationCenter = NotificationCenter()
     }
-    override func tearDown() { defaults.removePersistentDomain(forName: suite) }
+    override func tearDown() {
+        notificationCenter = nil
+        defaults.removePersistentDomain(forName: suite)
+    }
     private func store() throws -> StarReminderStore {
         var state = StarReminderState(firstSeen: now.addingTimeInterval(-8 * 86400))
         for days in [-8.0, -7, 0] { state.recordReading(at: now.addingTimeInterval(days * 86400)) }
         defaults.set(try JSONEncoder().encode(state), forKey: StarReminderStore.key)
-        return StarReminderStore(defaults: defaults, now: now)
+        return StarReminderStore(defaults: defaults, now: now, notificationCenter: notificationCenter)
     }
     func testMultipleWindowsClaimOnlyOneDisplayAndDismissKeepsCooldown() throws {
         let store = try store(), first = UUID(), second = UUID()
@@ -87,18 +92,22 @@ final class StarReminderStoreTests: XCTestCase {
         store.dismiss(first)
         XCTAssertNil(store.owner)
         XCTAssertFalse(store.claim(second, now: now))
-        let restored = StarReminderStore(defaults: defaults, now: now)
+        let restored = StarReminderStore(defaults: defaults, now: now, notificationCenter: notificationCenter)
         XCTAssertEqual(restored.state.displayCount, 1)
     }
     func testSuccessfulBrowserHandoffStopsAndFailureDoesNot() throws {
+        // Isolate notifications from NotificationCenter.default so StarReminderStore.shared and
+        // UserDefaults.standard are NEVER touched during tests (B9-65).
+        let standardBefore = UserDefaults.standard.data(forKey: StarReminderStore.key)
         let store = try store()
         XCTAssertTrue(store.claim(UUID(), now: now))
-        XCTAssertFalse(GitHubStar.openRepository { _ in false })
+        XCTAssertFalse(GitHubStar.openRepository(using: { _ in false }, notificationCenter: notificationCenter))
         XCTAssertNotNil(store.owner)
         XCTAssertTrue(store.enabled)
-        XCTAssertTrue(GitHubStar.openRepository { _ in true })
+        XCTAssertTrue(GitHubStar.openRepository(using: { _ in true }, notificationCenter: notificationCenter))
         XCTAssertNil(store.owner)
         XCTAssertEqual(store.state.stopReason, .supportLinkOpened)
+        XCTAssertEqual(UserDefaults.standard.data(forKey: StarReminderStore.key), standardBefore)
     }
     func testSettingsDisableDismissesAndReenablePreservesUsage() throws {
         let store = try store()
@@ -113,7 +122,7 @@ final class StarReminderStoreTests: XCTestCase {
         XCTAssertEqual(store.state.displayCount, 0)
     }
     func testThirtySecondsAggregateAndCountOnlyOncePerDate() {
-        let store = StarReminderStore(defaults: defaults, now: now)
+        let store = StarReminderStore(defaults: defaults, now: now, notificationCenter: notificationCenter)
         store.recordReading(seconds: 29, now: now)
         XCTAssertEqual(store.state.activeDays, 0)
         store.recordReading(seconds: 1, now: now)

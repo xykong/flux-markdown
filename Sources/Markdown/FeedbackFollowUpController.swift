@@ -288,6 +288,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     var hasPendingTerminationPersistence: Bool {
         inFlightWriteCount > 0 || (hasUnsavedSessionChanges && !historyUnavailable)
     }
+    var isRefreshingForTesting: Bool { activeRefreshTask != nil }
 
     /// Computes initial and minimum window sizes that always fit compact displays (e.g. 640pt height) (H9-39).
     static func fittedWindowGeometry(forVisibleFrame visibleFrame: NSRect) -> (initialSize: NSSize, minSize: NSSize) {

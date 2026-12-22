@@ -64,41 +64,43 @@ def write_all(fh):
     fh.flush()
     os.fsync(fh.fileno())
 
-if not force:
-    # Exclusive atomic creation via O_CREAT | O_EXCL so concurrent calls cannot overwrite an existing file.
-    try:
-        fd = os.open(str(output_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    except FileExistsError:
-        sys.stderr.write(f"❌ Refusing to overwrite existing path (pass --force to replace): {output_path}\n")
+# Always stage into a private temporary file, fsync, and verify minimum byte size BEFORE
+# publishing to output_path so undersized generations NEVER clobber an existing file or leave
+# behind a partial/undersized target (B9-25).
+fd, tmp_name = tempfile.mkstemp(prefix=".large-md-", suffix=".tmp", dir=str(output_path.parent))
+published = False
+try:
+    with os.fdopen(fd, "wb") as fh:
+        write_all(fh)
+        final_size = os.fstat(fh.fileno()).st_size
+    if final_size < min_bytes:
+        sys.stderr.write(
+            f"❌ Generated file {output_path} is only {final_size} bytes (expected >= {min_bytes} bytes to exceed 2 MiB preview limit)\n"
+        )
         raise SystemExit(1)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            write_all(fh)
-    except BaseException:
-        try:
-            output_path.unlink()
-        except OSError:
-            pass
-        raise
-else:
-    fd, tmp_name = tempfile.mkstemp(prefix=".large-md-", suffix=".tmp", dir=str(output_path.parent))
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            write_all(fh)
+    os.chmod(tmp_name, 0o644)
+    if force:
         os.replace(tmp_name, output_path)
-    except BaseException:
+        published = True
+    else:
+        try:
+            # Atomic non-overwriting publish via hard-link + unlink of temp name.
+            os.link(tmp_name, output_path)
+            published = True
+        except FileExistsError:
+            sys.stderr.write(f"❌ Refusing to overwrite existing path (pass --force to replace): {output_path}\n")
+            raise SystemExit(1)
+        finally:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+finally:
+    if not published:
         try:
             os.unlink(tmp_name)
         except OSError:
             pass
-        raise
-
-final_size = output_path.stat().st_size
-if final_size < min_bytes:
-    sys.stderr.write(
-        f"❌ Generated file {output_path} is only {final_size} bytes (expected >= {min_bytes} bytes to exceed 2 MiB preview limit)\n"
-    )
-    raise SystemExit(1)
 
 print(f"DONE {output_path.resolve()} ({final_size} bytes)")
 PY_GEN

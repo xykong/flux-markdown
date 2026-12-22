@@ -9,19 +9,25 @@ final class StarReminderStore: ObservableObject {
     @Published private(set) var state: StarReminderState
     @Published var owner: UUID?
     private let defaults: UserDefaults
+    private let notificationCenter: NotificationCenter
     private var readingDate: Date?
     private var readingSeconds: TimeInterval = 0
     private var observer: NSObjectProtocol?
 
-    init(defaults: UserDefaults = .standard, now: Date = Date()) {
+    init(
+        defaults: UserDefaults = .standard,
+        now: Date = Date(),
+        notificationCenter: NotificationCenter = .default
+    ) {
         self.defaults = defaults
+        self.notificationCenter = notificationCenter
         state = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode(StarReminderState.self, from: $0) }
             ?? StarReminderState(firstSeen: now)
         save()
-        observer = NotificationCenter.default.addObserver(forName: GitHubStar.didOpenRepository,
+        observer = notificationCenter.addObserver(forName: GitHubStar.didOpenRepository,
             object: nil, queue: .main) { [weak self] _ in self?.stop(.supportLinkOpened) }
     }
-    deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+    deinit { if let observer { notificationCenter.removeObserver(observer) } }
     private func save() { if let data = try? JSONEncoder().encode(state) { defaults.set(data, forKey: Self.key) } }
     var enabled: Bool { state.stopReason == nil }
     func setEnabled(_ enabled: Bool) {

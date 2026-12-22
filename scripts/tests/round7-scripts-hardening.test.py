@@ -266,7 +266,7 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
                 f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown/releases?per_page=1" ]; then echo "[]"; exit 0; fi\n'
                 f'if [ "$1" = "release" ] && [ "$2" = "view" ]; then echo \'{{"databaseId":888,"tagName":"v1.0.1","isDraft":false,"targetCommitish":"master","body":"Saved body","assets":[{{"name":"FluxMarkdown.dmg"}}]}}\'; exit 0; fi\n'
                 f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown/releases/888" ]; then\n'
-                f'  if [ -f "{del_flag}" ]; then echo "Not Found" >&2; exit 1; fi\n'
+                f'  if [ -f "{del_flag}" ]; then printf "HTTP/2.0 404\\r\\n\\r\\n{{\\"message\\":\\"Not Found\\",\\"status\\":\\"404\\"}}\\n"; echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi\n'
                 f'  echo \'{{"id":888,"tag_name":"v1.0.1","draft":false,"body":"Saved body","assets":[{{"name":"FluxMarkdown.dmg"}}]}}\'; exit 0\n'
                 f'fi\n'
                 f'if [ "$1" = "api" ] && [ "$2" = "-X" ] && [ "$3" = "DELETE" ]; then touch "{del_flag}"; exit 0; fi\n'

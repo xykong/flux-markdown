@@ -110,21 +110,17 @@ private final class R4RecordingWebView: InteractiveWebView {
 }
 
 final class Round4SharedAndQuickLookTests: XCTestCase {
-    private var savedJobsDir: URL?
-    private var savedStagingDir: URL?
+    private var iso: TestEnvironmentIsolationGuard!
 
     override func setUpWithError() throws {
         try super.setUpWithError()
-        savedJobsDir = FeedbackAttachmentJob.directoryOverride
-        savedStagingDir = IncidentDraft.attachmentDirectoryOverride
-        let root = try makeTempDir("isolation")
-        FeedbackAttachmentJob.directoryOverride = root.appendingPathComponent("jobs", isDirectory: true)
-        IncidentDraft.attachmentDirectoryOverride = root.appendingPathComponent("staging", isDirectory: true)
+        // Isolate all global preference, update-diagnostics, Quick Look, and attachment providers (B9-05).
+        iso = TestEnvironmentIsolationGuard(label: "r4-s2")
     }
 
     override func tearDownWithError() throws {
-        FeedbackAttachmentJob.directoryOverride = savedJobsDir
-        IncidentDraft.attachmentDirectoryOverride = savedStagingDir
+        iso?.tearDown()
+        iso = nil
         try super.tearDownWithError()
     }
 
@@ -1282,10 +1278,17 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
 
     @MainActor
     func testS2_30UsageTelemetryTurnOffFailureThenRetryRemovesBannerAndPersistsOff() throws {
+        R4AttachmentProtocol.reset()
         let dir = try makeTempDir("s2-30-banner-retry")
         let telemetryDir = dir.appendingPathComponent("telemetry", isDirectory: true)
         let config = URLSessionConfiguration.ephemeral
+        // Intercept ALL telemetry requests so default XCTest never sends test views to t.xykong.cc (B9-04).
+        config.protocolClasses = [R4AttachmentProtocol.self]
         let telemetry = UsageTelemetry(directory: telemetryDir, configuration: config)
+        defer {
+            telemetry.drainQueueForTesting()
+            R4AttachmentProtocol.reset()
+        }
         XCTAssertTrue(telemetry.setEnabled(true))
 
         let session = UsageTelemetrySession(source: "quicklook", telemetry: telemetry)

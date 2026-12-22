@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Transaction, OS-flock concurrency, and 3-state preference rollback tests using isolated shims (never touches user prefs)."""
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 import pathlib
 import plistlib
@@ -604,16 +605,23 @@ elif cmd == "delete":
         # Fail ONLY the write of userHasOrdered=true with exit 17 after displayOrder succeeds!
         fail_flag = tool_dir / 'fail-user-ordered'
         fail_flag.write_text('1')
+        calls_log = tool_dir / 'defaults-calls.jsonl'
         partial_defaults = tool_dir / 'defaults'
         partial_defaults.write_text(
             f'#!/usr/bin/env python3\n'
-            f'import pathlib, subprocess, sys\n'
+            f'import json, pathlib, subprocess, sys\n'
             f'ff = pathlib.Path({str(fail_flag)!r})\n'
-            f'if len(sys.argv) > 5 and sys.argv[1] == "write" and sys.argv[3] == "userHasOrdered" and sys.argv[5] == "true" and ff.exists():\n'
+            f'log = pathlib.Path({str(calls_log)!r})\n'
+            f'args = sys.argv[1:]\n'
+            f'if len(args) > 4 and args[0] == "write" and args[2] == "userHasOrdered" and args[4] == "true" and ff.exists():\n'
             f'    ff.unlink()\n'
+            f'    with log.open("a", encoding="utf-8") as fh:\n'
+            f'        fh.write(json.dumps({{"args": args, "rc": 17}}) + "\\n")\n'
             f'    sys.stderr.write("Simulated partial userHasOrdered write error\\n")\n'
             f'    sys.exit(17)\n'
-            f'res = subprocess.run([{str(self.defaults_shim)!r}] + sys.argv[1:])\n'
+            f'res = subprocess.run([{str(self.defaults_shim)!r}] + args)\n'
+            f'with log.open("a", encoding="utf-8") as fh:\n'
+            f'    fh.write(json.dumps({{"args": args, "rc": res.returncode}}) + "\\n")\n'
             f'sys.exit(res.returncode)\n'
         )
         partial_defaults.chmod(0o755)
@@ -627,10 +635,21 @@ elif cmd == "delete":
         )
         res = subprocess.run(
             ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(src)],
-            cwd=ROOT, env=env, capture_output=True, text=True
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=30
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn('could not be confirmed', res.stdout)
+        # Verify the injected failure sentinel was actually consumed AND ordered writes/rollback ran (B9-50).
+        self.assertFalse(fail_flag.exists(), 'Injected userHasOrdered write failure sentinel was never consumed')
+        recorded = [json.loads(line) for line in calls_log.read_text(encoding='utf-8').splitlines() if line.strip()]
+        write_calls = [c for c in recorded if c['args'] and c['args'][0] == 'write']
+        self.assertGreaterEqual(len(write_calls), 3, f'Expected displayOrder write, failed userHasOrdered write, and rollback write: {write_calls}')
+        first_order_idx = next((i for i, c in enumerate(write_calls) if len(c['args']) >= 5 and c['args'][2] == 'displayOrder' and 'com.xykong.Markdown.QuickLook' in c['args'] and c['rc'] == 0), None)
+        self.assertIsNotNone(first_order_idx, f'Initial displayOrder write did not succeed: {write_calls}')
+        fail_flag_idx = next((i for i, c in enumerate(write_calls) if i > first_order_idx and len(c['args']) >= 5 and c['args'][2] == 'userHasOrdered' and c['args'][4] == 'true' and c['rc'] == 17), None)
+        self.assertIsNotNone(fail_flag_idx, f'Injected userHasOrdered rc=17 did not occur after displayOrder write: {write_calls}')
+        rollback_idx = next((i for i, c in enumerate(write_calls) if i > fail_flag_idx and len(c['args']) >= 5 and c['args'][2] == 'displayOrder' and c['args'][4:] == ['com.other.QuickLook'] and c['rc'] == 0), None)
+        self.assertIsNotNone(rollback_idx, f'Rollback displayOrder write did not occur after rc=17: {write_calls}')
         # displayOrder MUST be restored back to ['com.other.QuickLook'] (not left half-written)!
         prefs = plistlib.loads(self.prefs_file.read_bytes())
         self.assertEqual(prefs['displayOrder'], ['com.other.QuickLook'])

@@ -638,13 +638,22 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
     fi
 fi
 
-# Verify BOTH remote origin/master blobs match our EXACT rendered SHA-256 digests (B7-03).
+# Verify BOTH remote origin/master blobs match our EXACT rendered SHA-256 digests (B7-03),
+# distinguishing local unpushed commits (exit 3) from remote divergence/conflict (exit 4) (B9-17).
 git fetch origin master
 REMOTE_TAP_SHA=$(git show "FETCH_HEAD:$CASK_REL" | shasum -a 256 | awk '{print $1}')
 REMOTE_OFF_SHA=$(git show "FETCH_HEAD:$OFFICIAL_REL" | shasum -a 256 | awk '{print $1}')
 if [ "$REMOTE_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$REMOTE_OFF_SHA" != "$RENDERED_OFFICIAL_SHA256" ]; then
-    echo "❌ Remote published tap cask blobs do not match rendered v$VERSION digests; commit/push the prepared changes before reporting success." >&2
-    exit 2
+    LOCAL_HEAD_TAP_SHA=$(git show "HEAD:$CASK_REL" 2>/dev/null | shasum -a 256 | awk '{print $1}' || true)
+    LOCAL_HEAD_OFF_SHA=$(git show "HEAD:$OFFICIAL_REL" 2>/dev/null | shasum -a 256 | awk '{print $1}' || true)
+    if [ "$LOCAL_HEAD_TAP_SHA" = "$RENDERED_TAP_SHA256" ] && [ "$LOCAL_HEAD_OFF_SHA" = "$RENDERED_OFFICIAL_SHA256" ]; then
+        if git merge-base --is-ancestor FETCH_HEAD HEAD 2>/dev/null; then
+            echo "⚠️  Local homebrew-tap commit matches v$VERSION but has not been pushed to origin/master yet. Run: cd $(pwd) && git push origin HEAD:master" >&2
+            exit 3
+        fi
+    fi
+    echo "❌ Remote published tap cask blobs on origin/master diverge from rendered v$VERSION digests (remote tap=$REMOTE_TAP_SHA official=$REMOTE_OFF_SHA, expected tap=$RENDERED_TAP_SHA256 official=$RENDERED_OFFICIAL_SHA256). Inspect 'git diff FETCH_HEAD -- $CASK_REL $OFFICIAL_REL' before pushing." >&2
+    exit 4
 fi
 echo "✅ Both cask files match the published tap."
 

@@ -482,6 +482,8 @@ struct MarkdownWebView: NSViewRepresentable {
         /// Test hooks for deterministic HTML export write/save-panel verification (H8-05, H8-07, H8-32).
         var htmlFileWriterForTesting: ((String, URL, @escaping (Result<Void, Error>) -> Void) -> Void)?
         var htmlSavePanelProviderForTesting: ((String, @escaping (URL?) -> Void) -> Void)?
+        var htmlExportProviderForTesting: ((@escaping (Result<String, RendererExportFailure>) -> Void) -> Void)?
+        internal var hasPendingHTMLSavePresentationForTesting: Bool { pendingHTMLSavePresentation != nil }
         private let pollingInterval: TimeInterval = 2.0
         private var hasAppliedInitialZoomReset: Bool = false
         private let renderVersion = RenderVersionCounter()
@@ -901,9 +903,19 @@ struct MarkdownWebView: NSViewRepresentable {
         }
 
         @objc func handleExportHTML() {
+            performExportHTML(requireKeyWindow: true)
+        }
+
+        internal func triggerExportHTMLForTesting() {
+            performExportHTML(requireKeyWindow: false)
+        }
+
+        private func performExportHTML(requireKeyWindow: Bool) {
             guard let webView = currentWebView,
-                  let win = webView.window,
-                  win.isKeyWindow || win.windowController?.document === NSDocumentController.shared.currentDocument else { return }
+                  let win = webView.window else { return }
+            if requireKeyWindow {
+                guard win.isKeyWindow || win.windowController?.document === NSDocumentController.shared.currentDocument else { return }
+            }
             starReminder?.cancelOpportunity()
             clearPendingHTMLSavePresentation()
             nextExportAttemptSequence &+= 1
@@ -914,7 +926,10 @@ struct MarkdownWebView: NSViewRepresentable {
             let exportReadGen = requestedReadGeneration
             let defaultFilename = defaultExportFilename(extension: "html")
             let frozenSettings = ErrorFeedback.preferenceProvider().diagnosticSettings
-            exportHTML(webView: webView, expectedScope: exportScope) { [weak self, weak win, weak webView] result in
+            let runExport: (@escaping (Result<String, RendererExportFailure>) -> Void) -> Void = htmlExportProviderForTesting ?? { cb in
+                self.exportHTML(webView: webView, expectedScope: exportScope, completion: cb)
+            }
+            runExport { [weak self, weak win, weak webView] result in
                 DispatchQueue.main.async {
                     guard let self, let webView, self.currentWebView === webView,
                           self.currentFileURL == exportFileURL else { return }
@@ -1023,6 +1038,9 @@ struct MarkdownWebView: NSViewRepresentable {
                 center.addObserver(forName: NSWindow.didExposeNotification, object: window, queue: .main, using: resumeIfVisible),
                 center.addObserver(forName: NSWindow.didDeminiaturizeNotification, object: window, queue: .main, using: resumeIfVisible),
                 center.addObserver(forName: NSApplication.didUnhideNotification, object: nil, queue: .main, using: resumeIfVisible),
+                center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+                    self?.clearPendingHTMLSavePresentation()
+                },
             ]
         }
 

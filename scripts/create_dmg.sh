@@ -6,6 +6,7 @@ APP_BUNDLE="${APP_NAME}.app"
 DMG_NAME="FluxMarkdown.dmg"
 OUTPUT_DIR="build/artifacts"
 TMP_DIR=""
+TMP_BUILD_DIR=""
 TMP_DMG=""
 
 cleanup() {
@@ -14,6 +15,9 @@ cleanup() {
     fi
     if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
         rm -rf "$TMP_DIR"
+    fi
+    if [ -n "$TMP_BUILD_DIR" ] && [ -d "$TMP_BUILD_DIR" ]; then
+        rm -rf "$TMP_BUILD_DIR"
     fi
 }
 trap cleanup EXIT
@@ -25,16 +29,23 @@ fi
 
 echo "🚀 Starting DMG creation for ${APP_NAME}..."
 
-# 1. Ensure clean build
+# 1. Ensure a fresh Release build into an isolated invocation-private output directory so
+# ambient CONFIGURATION=Debug or stale DerivedData Release bundles can never leak in (B9-07).
 echo "📦 Building application..."
-if [ -z "${RELEASE_APP_PATH:-}" ]; then make app; fi
-
-# 2. Locate the built app
 EXPECTED_VERSION="$(tr -d '[:space:]' < .version 2>/dev/null || true)"
 APP_PATH="${RELEASE_APP_PATH:-}"
 if [ -z "$APP_PATH" ]; then
-    APP_PATH="$(xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Release -showBuildSettings -json 2>/dev/null | python3 -c 'import json,sys; s=next(x["buildSettings"] for x in json.load(sys.stdin) if x["target"]=="Markdown"); print(s["TARGET_BUILD_DIR"]+"/"+s["FULL_PRODUCT_NAME"])')"
+    HOST_ARCH="$(uname -m)"
+    TMP_BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/flux-dmg-build.XXXXXX")
+    make check_toolchain generate
+    xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Release \
+        -destination "platform=macOS,arch=${HOST_ARCH}" \
+        CONFIGURATION_BUILD_DIR="$TMP_BUILD_DIR" \
+        build -quiet
+    APP_PATH="$TMP_BUILD_DIR/${APP_BUNDLE}"
 fi
+
+# 2. Validate the exact built app
 [ -d "$APP_PATH" ] || { echo "Missing release application: $APP_PATH" >&2; exit 1; }
 actual_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Contents/Info.plist")
 [ "$actual_version" = "$EXPECTED_VERSION" ] || { echo 'Release application version mismatch' >&2; exit 1; }

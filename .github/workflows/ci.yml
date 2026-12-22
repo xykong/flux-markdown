@@ -118,6 +118,7 @@ jobs:
           python3 scripts/tests/round6-scripts-hardening.test.py
           python3 scripts/tests/round7-scripts-hardening.test.py
           python3 scripts/tests/round8-scripts-hardening.test.py
+          python3 scripts/tests/round9-scripts-hardening.test.py
           python3 scripts/research/issue64-math/test_process_identity.py
           python3 - <<'PY'
           from pathlib import Path

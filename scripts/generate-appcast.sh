@@ -333,8 +333,13 @@ cardinality_ok = all(
 )
 enclosures = item.findall('enclosure')
 enc = enclosures[0] if len(enclosures) == 1 else None
-norm_desc = " ".join((item.findtext('description') or "").split())
-norm_expected = " ".join(expected_html.split())
+# Compare CDATA HTML verbatim after trimming ONLY outer CDATA wrapper whitespace/line endings so
+# whitespace, double spaces, newlines, and indentation inside `<pre><code>` are never collapsed (B9-15).
+def normalize_cdata_wrapper(raw: str) -> str:
+    return raw.replace("\r\n", "\n").strip()
+
+norm_desc = normalize_cdata_wrapper(item.findtext('description') or "")
+norm_expected = normalize_cdata_wrapper(expected_html)
 pub_date_text = (item.findtext('pubDate') or "").strip()
 valid_pub_date = bool(RFC2822_ENGLISH_RE.match(pub_date_text))
 if valid_pub_date:

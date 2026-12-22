@@ -37,26 +37,26 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def verify_post_tag_history(tag_commit: str) -> None:
+def verify_post_tag_history(tag_commit: str, target_commit=None) -> None:
     branch = git_text('branch', '--show-current')
     if branch != 'master':
         sys.exit(f'Release manifest requires master branch (current: {branch or "detached"})')
-    subprocess.run(['git', 'merge-base', '--is-ancestor', tag_commit, 'HEAD'], check=True)
-    head_commit = git_text('rev-parse', 'HEAD')
+    head_commit = target_commit or git_text('rev-parse', 'HEAD')
+    subprocess.run(['git', 'merge-base', '--is-ancestor', tag_commit, head_commit], check=True)
     if head_commit == tag_commit:
         return
 
     # Reject any merge commits introduced after the release tag.
-    merges = [c for c in git_text('rev-list', '--merges', f'{tag_commit}..HEAD').splitlines() if c]
+    merges = [c for c in git_text('rev-list', '--merges', f'{tag_commit}..{head_commit}').splitlines() if c]
     if merges:
         sys.exit(
-            f'HEAD contains unauthorized merge commit(s) after tag ({", ".join(merges[:3])}); '
+            f'Target commit {head_commit[:12]} contains unauthorized merge commit(s) after tag ({", ".join(merges[:3])}); '
             'refusing publication from diverged branch'
         )
 
     # Inspect EVERY individual post-tag commit with exact NUL-delimited byte paths (no .strip() normalization)
     # so change+revert pairs and whitespace-padded filenames cannot bypass checks.
-    commits = [c for c in git_text('rev-list', f'{tag_commit}..HEAD').splitlines() if c]
+    commits = [c for c in git_text('rev-list', f'{tag_commit}..{head_commit}').splitlines() if c]
     for commit_sha in commits:
         raw_paths = git_bytes('diff-tree', '--no-commit-id', '--name-only', '-r', '-z', commit_sha)
         changed_paths = [p for p in raw_paths.split(b'\0') if p]
@@ -192,9 +192,10 @@ def build_manifest(version: str, require_prep: bool = False) -> dict:
 
 def main(argv=None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if len(args) == 2 and args[0] == 'verify-history':
+    if len(args) in (2, 3) and args[0] == 'verify-history':
         tag_commit = git_text('rev-parse', '--verify', args[1])
-        verify_post_tag_history(tag_commit)
+        target_commit = git_text('rev-parse', '--verify', args[2]) if len(args) == 3 else None
+        verify_post_tag_history(tag_commit, target_commit)
         return 0
 
     version = Path('.version').read_text(encoding='utf-8').strip()

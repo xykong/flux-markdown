@@ -144,6 +144,33 @@ if $RESUME; then
     # Serialize prepare/resume/publish/delete for the same repo + version via shared OS flock (B7-01).
     acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
 
+    # Prevent overwriting shared local DMG/notes while an earlier prepared version still has an
+    # unpublished manifest in build/artifacts/ (B9-08).
+    python3 - "$NEW_FULL_VERSION" <<'PY_UNPUB_GUARD'
+import json, re, sys
+from pathlib import Path
+
+new_ver = sys.argv[1]
+art_dir = Path("build/artifacts")
+if not art_dir.is_dir():
+    raise SystemExit(0)
+for mf in sorted(art_dir.glob("release-manifest-v*.json")):
+    m = re.fullmatch(r"release-manifest-v(\d+\.\d+\.\d+)\.json", mf.name)
+    if not m:
+        continue
+    other_ver = m.group(1)
+    if other_ver == new_ver:
+        continue
+    status_file = art_dir / f"publication-status-v{other_ver}.txt"
+    status_text = status_file.read_text(encoding="utf-8", errors="replace") if status_file.is_file() else ""
+    if "github=complete" in status_text and "sparkle=complete" in status_text:
+        continue
+    sys.exit(
+        f"❌ Refusing to prepare v{new_ver}: unpublished release manifest {mf} exists for v{other_ver}. "
+        f"Publish v{other_ver} with scripts/publish-release.sh or explicitly archive/remove its manifest first."
+    )
+PY_UNPUB_GUARD
+
     VERSIONED_MANIFEST="build/artifacts/release-manifest-v${NEW_FULL_VERSION}.json"
     PREP_FILE="build/artifacts/prep-v${NEW_FULL_VERSION}.json"
     INTENT_FILE="build/artifacts/prep-intent-v${NEW_FULL_VERSION}.json"
@@ -225,8 +252,9 @@ PY_RECOVER_INTENT
         echo "❌ Tag $TAG .version does not match $NEW_FULL_VERSION" >&2
         exit 1
     }
-    # Validate complete post-tag commit history BEFORE any push or build.
-    python3 scripts/release-manifest.py verify-history "$TAG_COMMIT"
+    # Pin approved commit OID and validate complete post-tag history against that exact OID BEFORE any push (B9-02).
+    APPROVED_PUSH_COMMIT=$(git rev-parse --verify HEAD)
+    python3 scripts/release-manifest.py verify-history "$TAG_COMMIT" "$APPROVED_PUSH_COMMIT"
 
     [ -f "$PREP_FILE" ] || {
         echo "❌ Missing per-version preparation metadata $PREP_FILE; recover frozen preparation evidence before resuming." >&2
@@ -264,6 +292,33 @@ else
     TAG="v$NEW_FULL_VERSION"
     # Serialize prepare/resume/publish/delete for the same repo + version via shared OS flock (B7-01).
     acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
+
+    # Prevent overwriting shared local DMG/notes while an earlier prepared version still has an
+    # unpublished manifest in build/artifacts/ (B9-08).
+    python3 - "$NEW_FULL_VERSION" <<'PY_UNPUB_GUARD'
+import json, re, sys
+from pathlib import Path
+
+new_ver = sys.argv[1]
+art_dir = Path("build/artifacts")
+if not art_dir.is_dir():
+    raise SystemExit(0)
+for mf in sorted(art_dir.glob("release-manifest-v*.json")):
+    m = re.fullmatch(r"release-manifest-v(\d+\.\d+\.\d+)\.json", mf.name)
+    if not m:
+        continue
+    other_ver = m.group(1)
+    if other_ver == new_ver:
+        continue
+    status_file = art_dir / f"publication-status-v{other_ver}.txt"
+    status_text = status_file.read_text(encoding="utf-8", errors="replace") if status_file.is_file() else ""
+    if "github=complete" in status_text and "sparkle=complete" in status_text:
+        continue
+    sys.exit(
+        f"❌ Refusing to prepare v{new_ver}: unpublished release manifest {mf} exists for v{other_ver}. "
+        f"Publish v{other_ver} with scripts/publish-release.sh or explicitly archive/remove its manifest first."
+    )
+PY_UNPUB_GUARD
     # Ensure monotonic Sparkle build number against previous .version and existing appcast.xml.
     if [ "$build" -le "$prev_build" ]; then
         echo "❌ Error: Computed build ($build) is not greater than previous build ($prev_build)." >&2
@@ -378,8 +433,40 @@ PY_INTENT
     fi
 
     git commit --only -m "chore(release): bump version to $NEW_FULL_VERSION" -- "${COMMIT_PATHS[@]}"
-    git tag "$TAG"
+    COMMITTED_HEAD=$(git rev-parse --verify HEAD)
+
+    # Verify committed HEAD:CHANGELOG.md matches pre-bump intent AND passes GitHub/Sparkle notes
+    # parity BEFORE creating the tag or retiring the intent record (B9-12).
+    python3 - "$INTENT_FILE" "$COMMITTED_HEAD" "$NEW_FULL_VERSION" "$VERSIONED_NOTES" <<'PY_VERIFY_COMMITTED_CL'
+import hashlib, json, subprocess, sys, tempfile
+from pathlib import Path
+
+intent_path, head_oid, version, notes_path = sys.argv[1:5]
+intent = json.loads(Path(intent_path).read_text(encoding='utf-8'))
+head_ver = subprocess.check_output(['git', 'show', f'{head_oid}:.version'], text=True).strip()
+if head_ver != version:
+    sys.exit(f"❌ Committed .version ({head_ver}) differs from intended version ({version}); aborting before tag.")
+cl_bytes = subprocess.check_output(['git', 'show', f'{head_oid}:CHANGELOG.md'])
+cl_sha = hashlib.sha256(cl_bytes).hexdigest()
+if cl_sha != intent.get('changelog_sha256'):
+    sys.exit(
+        f"❌ Committed CHANGELOG.md digest ({cl_sha}) differs from extracted intent ({intent.get('changelog_sha256')}); "
+        f"preserving {intent_path} and aborting before tagging."
+    )
+with tempfile.NamedTemporaryFile(prefix='.committed-cl-', suffix='.md', delete=False) as tf:
+    tf.write(cl_bytes)
+    tmp_cl = tf.name
+try:
+    res = subprocess.run(['node', 'scripts/render-release-notes.cjs', '--verify-parity', notes_path, tmp_cl, version], capture_output=True, text=True)
+    if res.returncode != 0:
+        sys.exit(f"❌ Committed CHANGELOG.md failed release-notes parity check: {res.stderr.strip() or res.stdout.strip()}")
+finally:
+    Path(tmp_cl).unlink(missing_ok=True)
+PY_VERIFY_COMMITTED_CL
+
+    git tag "$TAG" "$COMMITTED_HEAD"
     TAG_COMMIT=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+    APPROVED_PUSH_COMMIT="$TAG_COMMIT"
 
     # Persist immutable per-version preparation metadata atomically at tag creation and retire intent file.
     python3 - "build/artifacts/prep-v${NEW_FULL_VERSION}.json" "$NEW_FULL_VERSION" "$TAG" "$TAG_COMMIT" "$VERSIONED_NOTES" "$INTENT_FILE" <<'PY'
@@ -416,26 +503,36 @@ Path(intent_path).unlink(missing_ok=True)
 PY
 fi
 
-# Re-verify tagged version, commit, and CHANGELOG digest immediately before pushing (B8-03).
-python3 - "build/artifacts/prep-v${NEW_FULL_VERSION}.json" "$NEW_FULL_VERSION" "$TAG" "$TAG_COMMIT" <<'PY_PREPUSH'
+# Re-verify tagged version, pinned push OID, post-tag history, and CHANGELOG digest immediately before pushing (B8-03, B9-02).
+python3 - "build/artifacts/prep-v${NEW_FULL_VERSION}.json" "$NEW_FULL_VERSION" "$TAG" "$TAG_COMMIT" "$APPROVED_PUSH_COMMIT" "$RESUME" <<'PY_PREPUSH'
 import hashlib, json, subprocess, sys
 from pathlib import Path
 
-prep_path, version, tag, expected_commit = sys.argv[1:5]
+prep_path, version, tag, expected_tag_commit, approved_commit, is_resume = sys.argv[1:7]
 prep = json.loads(Path(prep_path).read_text(encoding='utf-8'))
 head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 tag_commit = subprocess.check_output(['git', 'rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}'], text=True).strip()
-if tag_commit != expected_commit or prep.get('commit') != tag_commit:
-    sys.exit(f"❌ Pre-push tag commit mismatch for {tag} (expected {expected_commit}, got {tag_commit})")
+if tag_commit != expected_tag_commit or prep.get('commit') != tag_commit:
+    sys.exit(f"❌ Pre-push tag commit mismatch for {tag} (expected {expected_tag_commit}, got {tag_commit})")
+if head != approved_commit:
+    sys.exit(f"❌ Local HEAD ({head}) moved away from approved commit ({approved_commit}) before push; aborting.")
+if is_resume != 'true' and approved_commit != tag_commit:
+    sys.exit(f"❌ Fresh release approved commit ({approved_commit}) must equal tag commit ({tag_commit}); aborting.")
 if subprocess.check_output(['git', 'show', f'refs/tags/{tag}:.version'], text=True).strip() != version:
     sys.exit(f"❌ Pre-push .version in {tag} does not match {version}")
 cl_sha = hashlib.sha256(subprocess.check_output(['git', 'show', f'refs/tags/{tag}:CHANGELOG.md'])).hexdigest()
 if cl_sha != prep.get('changelog_sha256'):
     sys.exit(f"❌ Pre-push CHANGELOG.md digest mismatch for {tag}")
 PY_PREPUSH
+python3 scripts/release-manifest.py verify-history "$TAG_COMMIT" "$APPROVED_PUSH_COMMIT"
 
-# Atomically synchronize master and tag to origin before building.
-git push --atomic origin HEAD:master "refs/tags/$TAG"
+# Atomically push the EXACT pinned approved commit OID (never mutable HEAD) and tag to origin (B9-02).
+git push --atomic origin "${APPROVED_PUSH_COMMIT}:refs/heads/master" "refs/tags/$TAG"
+REMOTE_MASTER_OID=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
+if [ -n "$REMOTE_MASTER_OID" ] && [ "$REMOTE_MASTER_OID" != "$APPROVED_PUSH_COMMIT" ]; then
+    echo "❌ Remote origin/master ($REMOTE_MASTER_OID) does not match pushed commit ($APPROVED_PUSH_COMMIT)." >&2
+    exit 1
+fi
 
 echo "🔨 Building project and DMG from exact tag $TAG..."
 if [ "${RELEASE_REMOTE_BUILD:-0}" = 1 ]; then
@@ -471,6 +568,11 @@ if [ ! -f "$DMG_PATH" ]; then
     echo "❌ Error: DMG not found at $DMG_PATH" >&2
     exit 1
 fi
+# Preserve a version-scoped copy alongside the shared DMG path so per-version artifacts remain intact (B9-08).
+VERSIONED_ARTIFACT_DIR="build/artifacts/v${NEW_FULL_VERSION}"
+mkdir -p "$VERSIONED_ARTIFACT_DIR"
+cp -f "$DMG_PATH" "$VERSIONED_ARTIFACT_DIR/FluxMarkdown.dmg"
+cp -f release_notes_tmp.md "$VERSIONED_ARTIFACT_DIR/release_notes.md"
 
 echo "📦 Building MacPorts source tarball..."
 MACPORTS_TARBALL="build/artifacts/FluxMarkdown-${NEW_FULL_VERSION}-macports-source.tar.gz"
@@ -486,7 +588,15 @@ if ./scripts/create_macports_tarball.sh "$NEW_FULL_VERSION"; then
         if ! git diff --quiet -- macports/Portfile || ! git diff --cached --quiet -- macports/Portfile; then
             git add -- macports/Portfile
             git commit --only -m "chore(macports): update Portfile checksums for $TAG" -- macports/Portfile
-            git push origin HEAD:master
+            PORTFILE_PUSH_COMMIT=$(git rev-parse --verify HEAD)
+            # Verify post-tag history against pinned Portfile commit OID BEFORE pushing (B9-02).
+            python3 scripts/release-manifest.py verify-history "$TAG_COMMIT" "$PORTFILE_PUSH_COMMIT"
+            git push origin "${PORTFILE_PUSH_COMMIT}:refs/heads/master"
+            REMOTE_AFTER_PF=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
+            if [ -n "$REMOTE_AFTER_PF" ] && [ "$REMOTE_AFTER_PF" != "$PORTFILE_PUSH_COMMIT" ]; then
+                echo "❌ Remote origin/master ($REMOTE_AFTER_PF) does not match pushed Portfile commit ($PORTFILE_PUSH_COMMIT)." >&2
+                exit 1
+            fi
             echo "✅ macports/Portfile committed"
         fi
     fi

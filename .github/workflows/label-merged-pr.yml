@@ -181,7 +181,11 @@ jobs:
             };
 
             // Parse a CommonMark §4.7 link reference definition starting at lines[startIdx].
+            // Records normalized labels in `definedRefLabels` so shortcut/collapsed reference images
+            // (`![Fixes #12]` with `[fixes #12]: img.png`) are stripped during inline parsing (B9-34).
             // Returns next line index if matched, else -1.
+            const definedRefLabels = new Set();
+            const normalizeRefLabel = (raw) => raw.trim().replace(/[ \t\r\n]+/g, ' ').toLowerCase();
             const consumeLinkRefDef = (lines, startIdx) => {
               const { col, idx } = expandLeadingColumns(lines[startIdx]);
               if (col > 3 || lines[startIdx][idx] !== '[') return -1;
@@ -226,20 +230,24 @@ jobs:
                   afterDest = rest.slice(sp).trim();
                 }
               }
+              const normalizedLabel = normalizeRefLabel(combined.slice(1, closeBracket));
               if (afterDest) {
                 // Must be a valid title on the same line (quotes or parens), else not a link ref def.
                 if (!/^(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\))$/.test(afterDest)) {
                   return -1;
                 }
+                definedRefLabels.add(normalizedLabel);
                 return endLine + 1;
               }
               // Optional title on the following line.
               if (endLine + 1 < lines.length) {
                 const nxt = lines[endLine + 1].trim();
                 if (/^(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\))$/.test(nxt)) {
+                  definedRefLabels.add(normalizedLabel);
                   return endLine + 2;
                 }
               }
+              definedRefLabels.add(normalizedLabel);
               return endLine + 1;
             };
 
@@ -359,7 +367,8 @@ jobs:
                   i = end;
                   continue;
                 }
-                // Images `![alt](dest "title")` / `![alt][ref]`: omit alt, dest, and title.
+                // Images `![alt](dest "title")`, `![alt][ref]`, `![alt][]`, and shortcut `![alt]`
+                // when `[alt]: ...` is a defined reference link: omit alt, dest, and title (B9-34).
                 if (ch === '!' && i + 1 < n && paragraph[i + 1] === '[') {
                   const closeBracket = findMatchingBracket(paragraph, i + 1);
                   if (closeBracket !== -1) {
@@ -369,6 +378,13 @@ jobs:
                     } else if (paragraph[closeBracket + 1] === '[') {
                       const refEnd = findMatchingBracket(paragraph, closeBracket + 1);
                       if (refEnd !== -1) { out += ' '; i = refEnd + 1; continue; }
+                    } else {
+                      const shortcutLabel = normalizeRefLabel(paragraph.slice(i + 2, closeBracket));
+                      if (shortcutLabel && definedRefLabels.has(shortcutLabel)) {
+                        out += ' ';
+                        i = closeBracket + 1;
+                        continue;
+                      }
                     }
                   }
                 }
@@ -532,25 +548,55 @@ jobs:
                     continue;
                   }
                 }
-                // List item container with exact CommonMark §5.2 indent & code-block rules.
+                // List item container with exact CommonMark §5.2 indent, code-block, and lazy
+                // paragraph continuation rules (so `- Does not\nfix #42` stays one paragraph, B9-33).
                 const listItem = matchListItem(rawLine);
                 if (listItem) {
                   flush();
                   const { contentIndent, firstLine } = listItem;
                   const itemLines = [firstLine];
                   i++;
+                  const lineOpensParagraph = (candidate) => {
+                    let cur = candidate;
+                    for (let depth = 0; depth < 8; depth++) {
+                      if (!cur.trim()) return false;
+                      if (expandLeadingColumns(cur).col >= 4) return false;
+                      if (isAtxHeading(cur) || isBlockquoteLine(cur) || isThematicBreak(cur) || matchOpenFence(cur)) return false;
+                      if (matchHtmlBlockType(cur, false) > 0) return false;
+                      const nested = matchListItem(cur);
+                      if (nested) {
+                        cur = nested.firstLine;
+                        continue;
+                      }
+                      return true;
+                    }
+                    return false;
+                  };
+                  let sawBlank = !firstLine.trim();
+                  let prevWasOpenParagraph = lineOpensParagraph(firstLine);
                   while (i < n) {
                     const nextLine = lines[i];
                     if (!nextLine.trim()) {
                       itemLines.push('');
+                      sawBlank = true;
+                      prevWasOpenParagraph = false;
                       i++;
                       continue;
                     }
                     const nextCol = expandLeadingColumns(nextLine).col;
                     if (nextCol < contentIndent) {
+                      if (!sawBlank && prevWasOpenParagraph && !interruptsParagraph(nextLine) && !isSetextUnderline(nextLine)) {
+                        itemLines.push(nextLine.trimStart());
+                        i++;
+                        continue;
+                      }
                       break;
                     }
-                    itemLines.push(stripColumns(nextLine, contentIndent));
+                    const stripped = stripColumns(nextLine, contentIndent);
+                    itemLines.push(stripped);
+                    sawBlank = false;
+                    const continuesPara = prevWasOpenParagraph && !interruptsParagraph(stripped) && !isSetextUnderline(stripped);
+                    prevWasOpenParagraph = continuesPara || (!prevWasOpenParagraph && lineOpensParagraph(stripped));
                     i++;
                   }
                   paragraphs.push(...extractProseParagraphs(itemLines));

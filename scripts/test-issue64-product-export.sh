@@ -9,12 +9,29 @@ ISSUE64_APP="$1"
 ISSUE64_EXPORT="$2"
 mkdir "$ISSUE64_EXPORT"
 ISSUE64_EXPORT=$(cd "$ISSUE64_EXPORT" && pwd)
+SNAPSHOT_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-issue64-candidate.XXXXXX")
+FROZEN_APP="$SNAPSHOT_DIR/FluxMarkdown.app"
+cleanup() {
+    rm -rf "$SNAPSHOT_DIR"
+}
+trap cleanup EXIT
 trap 'printf "Product export validation failed; inspect %s\n" "$ISSUE64_EXPORT" >&2' ERR
 cd "$PROJECT_ROOT"
-codesign --verify --deep --strict "$ISSUE64_APP" > "$ISSUE64_EXPORT/signature.log" 2>&1
-cmp web-renderer/dist/index.html "$ISSUE64_APP/Contents/Resources/dist/index.html"
-python3 scripts/issue64/asset-closure.py "$ISSUE64_APP/Contents/Resources/dist" > "$ISSUE64_EXPORT/asset-closure.json"
-python3 - "$ISSUE64_APP" <<'PY'
+
+# Freeze a private per-run copy of the candidate bundle BEFORE signature checks, resource checks,
+# and all three PDF export runs so a concurrent rebuild of $ISSUE64_APP can never bind an earlier
+# PDF to a later executable or provenance file (B9-31).
+/usr/bin/ditto "$ISSUE64_APP" "$FROZEN_APP"
+if [ -f "${ISSUE64_APP}.provenance.json" ]; then
+    cp "${ISSUE64_APP}.provenance.json" "${FROZEN_APP}.provenance.json"
+fi
+INITIAL_EXE_SHA=$(/usr/bin/shasum -a 256 "$FROZEN_APP/Contents/MacOS/FluxMarkdown" | /usr/bin/awk '{print $1}')
+INITIAL_INDEX_SHA=$(/usr/bin/shasum -a 256 "$FROZEN_APP/Contents/Resources/dist/index.html" | /usr/bin/awk '{print $1}')
+
+codesign --verify --deep --strict "$FROZEN_APP" > "$ISSUE64_EXPORT/signature.log" 2>&1
+cmp web-renderer/dist/index.html "$FROZEN_APP/Contents/Resources/dist/index.html"
+python3 scripts/issue64/asset-closure.py "$FROZEN_APP/Contents/Resources/dist" > "$ISSUE64_EXPORT/asset-closure.json"
+python3 - "$FROZEN_APP" <<'PY'
 from pathlib import Path
 import json,sys
 current=Path('web-renderer/dist');packaged=Path(sys.argv[1])/'Contents/Resources/dist'
@@ -28,13 +45,13 @@ for name in files:
 PY
 
 # 1. Valid PDF export
-"$ISSUE64_APP/Contents/MacOS/FluxMarkdown" --export-pdf "$PROJECT_ROOT/docs/research/issue64/valid-original-syntax.md" "$ISSUE64_EXPORT/valid.pdf" > "$ISSUE64_EXPORT/valid.log" 2>&1
+"$FROZEN_APP/Contents/MacOS/FluxMarkdown" --export-pdf "$PROJECT_ROOT/docs/research/issue64/valid-original-syntax.md" "$ISSUE64_EXPORT/valid.pdf" > "$ISSUE64_EXPORT/valid.log" 2>&1
 swift scripts/issue64/inspect-product-pdf.swift "$ISSUE64_EXPORT/valid.pdf" > "$ISSUE64_EXPORT/structure.json"
 
 # 2. Invalid mathematics export must fail cleanly (exit 1, NOT crash/signal >=128) at export preparation stage
 printf '%s\n' '$\unknownMarkdownPreviewCommand{x}$' > "$ISSUE64_EXPORT/invalid.md"
 ISSUE64_INVALID_EXIT=0
-if "$ISSUE64_APP/Contents/MacOS/FluxMarkdown" --export-pdf "$ISSUE64_EXPORT/invalid.md" "$ISSUE64_EXPORT/invalid.pdf" > "$ISSUE64_EXPORT/invalid.log" 2>&1; then
+if "$FROZEN_APP/Contents/MacOS/FluxMarkdown" --export-pdf "$ISSUE64_EXPORT/invalid.md" "$ISSUE64_EXPORT/invalid.pdf" > "$ISSUE64_EXPORT/invalid.log" 2>&1; then
     printf 'Invalid formula incorrectly allowed product PDF export\n' >&2
     exit 1
 else
@@ -60,17 +77,28 @@ PY
 )
 
 # 3. Verify clean recovery with a subsequent valid PDF export after the blocked attempt
-"$ISSUE64_APP/Contents/MacOS/FluxMarkdown" --export-pdf "$PROJECT_ROOT/docs/research/issue64/valid-original-syntax.md" "$ISSUE64_EXPORT/recovery.pdf" > "$ISSUE64_EXPORT/recovery.log" 2>&1
+"$FROZEN_APP/Contents/MacOS/FluxMarkdown" --export-pdf "$PROJECT_ROOT/docs/research/issue64/valid-original-syntax.md" "$ISSUE64_EXPORT/recovery.pdf" > "$ISSUE64_EXPORT/recovery.log" 2>&1
 swift scripts/issue64/inspect-product-pdf.swift "$ISSUE64_EXPORT/recovery.pdf" > "$ISSUE64_EXPORT/recovery-structure.json"
 
-python3 - "$ISSUE64_EXPORT" "$ISSUE64_APP" "$ISSUE64_INVALID_EXIT" "$ISSUE64_INVALID_REASON" <<'PY'
+python3 - "$ISSUE64_EXPORT" "$FROZEN_APP" "$ISSUE64_INVALID_EXIT" "$ISSUE64_INVALID_REASON" "$INITIAL_EXE_SHA" "$INITIAL_INDEX_SHA" <<'PY'
 from pathlib import Path
 import hashlib, json, os, re, subprocess, sys
 
 out = Path(sys.argv[1])
 app = Path(sys.argv[2])
+initial_exe_sha = sys.argv[5].strip().lower()
+initial_index_sha = sys.argv[6].strip().lower()
 digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
 executable_sha = digest(app / 'Contents/MacOS/FluxMarkdown')
+index_sha = digest(app / 'Contents/Resources/dist/index.html')
+if executable_sha != initial_exe_sha:
+    raise SystemExit(
+        f'Frozen candidate executable changed during export validation ({initial_exe_sha} -> {executable_sha})'
+    )
+if index_sha != initial_index_sha:
+    raise SystemExit(
+        f'Frozen candidate renderer index changed during export validation ({initial_index_sha} -> {index_sha})'
+    )
 runner_commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 runner_dirty = bool(subprocess.check_output(['git', 'status', '--porcelain'], text=True).strip())
 
@@ -109,7 +137,7 @@ r = {
     'platform': subprocess.check_output(['sw_vers', '-productVersion'], text=True).strip(),
     'architecture': subprocess.check_output(['uname', '-m'], text=True).strip(),
     'fixtureSha256': digest(Path('docs/research/issue64/valid-original-syntax.md')),
-    'bundleIndexSha256': digest(app / 'Contents/Resources/dist/index.html'),
+    'bundleIndexSha256': index_sha,
     'executableSha256': executable_sha,
     'pdfSha256': digest(out / 'valid.pdf'),
     'structure': json.loads((out / 'structure.json').read_text()),

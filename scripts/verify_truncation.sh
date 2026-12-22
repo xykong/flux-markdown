@@ -10,7 +10,6 @@ if [ ! -f "$TARGET_FILE" ]; then
     exit 2
 fi
 
-TARGET_FILE_SIZE=$(/usr/bin/stat -f '%z' "$TARGET_FILE")
 INPUT_EXT="$(printf '%s' "${TARGET_FILE##*.}" | /usr/bin/tr '[:upper:]' '[:lower:]')"
 if [ "$INPUT_EXT" = "tsv" ]; then
     PROBE_EXT="tsv"
@@ -116,6 +115,13 @@ cleanup() {
 trap cleanup EXIT
 
 cp "$TARGET_FILE" "$PROBE_FILE"
+# Measure the copied PROBE_FILE AFTER copying so truncation verification always matches the exact
+# bytes fed to Quick Look even if TARGET_FILE grew concurrently before the copy (B9-51).
+PROBE_FILE_SIZE=$(/usr/bin/stat -f '%z' "$PROBE_FILE")
+if [ "$PROBE_FILE_SIZE" -le "$EXPECTED_READ_LIMIT" ]; then
+    echo "❌ Copied probe file ($PROBE_FILE_SIZE bytes) does not exceed expected readLimit ($EXPECTED_READ_LIMIT bytes); cannot test truncation." >&2
+    exit 1
+fi
 
 echo "Starting log stream for token $PROBE_TOKEN..."
 "$LOG_BIN" stream --predicate "subsystem == \"com.markdownquicklook.app\" AND category == \"MarkdownPreview\" AND eventMessage CONTAINS \"$PROBE_TOKEN\"" --style compact --timeout 10 > "$LOG_FILE" 2> "$LOG_ERR" &
@@ -188,7 +194,7 @@ cat "$LOG_FILE"
 # - required timestamp within [RUN_START_EPOCH - 2, now + 60]
 # - subsystem/category [com.markdownquicklook.app:MarkdownPreview]
 # - exact per-run probe token, valid UUID attempt, exact real readLimit for the file type, and fileSize > readLimit (B7-25).
-if ! python3 - "$LOG_FILE" "$TARGET_FILE_SIZE" "$EXPECTED_READ_LIMIT" "$PROBE_TOKEN" "$RUN_START_EPOCH" <<'PY'
+if ! python3 - "$LOG_FILE" "$PROBE_FILE_SIZE" "$EXPECTED_READ_LIMIT" "$PROBE_TOKEN" "$RUN_START_EPOCH" <<'PY'
 from __future__ import annotations
 
 from datetime import datetime

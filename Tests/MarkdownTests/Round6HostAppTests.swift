@@ -392,6 +392,23 @@ final class Round6HostAppTests: XCTestCase {
         window.close()
     }
 
+private final class R6BlockedGitHubProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let resp = HTTPURLResponse(
+            url: request.url!,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("[]".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
     // MARK: - H6-08 / H6-09 / H6-19 / H6-20 / H6-24: Follow-up controller durability, concurrency & notifications
 
     @MainActor
@@ -400,17 +417,22 @@ final class Round6HostAppTests: XCTestCase {
         let file = dir.appendingPathComponent("feedback-follow-up.json")
         let defaultsA = makeIsolatedDefaults()
         let defaultsB = makeIsolatedDefaults()
+        // Inject an offline mock session so persistence tests never hit api.github.com (B9-41).
+        let mockConfig = URLSessionConfiguration.ephemeral
+        mockConfig.protocolClasses = [R6BlockedGitHubProtocol.self]
+        let mockSession = URLSession(configuration: mockConfig)
+        defer { mockSession.invalidateAndCancel() }
 
         // Seed history with incident X.
         let incidentX = ErrorIncident(kind: .renderer, source: .app)
-        let cInit = FeedbackFollowUpController(file: file, defaults: defaultsA, attachmentJobsProvider: { [] })
+        let cInit = FeedbackFollowUpController(file: file, session: mockSession, defaults: defaultsA, attachmentJobsProvider: { [] })
         cInit.register(incidentX)
         await cInit.waitForPersistenceForTesting()
         XCTAssertEqual(cInit.state.reports.count, 1)
 
         // H6-08: Deny directory permission -> new controller MUST mark historyUnavailable=true and NOT overwrite X!
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: dir.path)
-        let cOutage = FeedbackFollowUpController(file: file, defaults: defaultsB, attachmentJobsProvider: { [] })
+        let cOutage = FeedbackFollowUpController(file: file, session: mockSession, defaults: defaultsB, attachmentJobsProvider: { [] })
         XCTAssertTrue(cOutage.historyUnavailable, "EACCES on directory must mark historyUnavailable=true, not empty state")
         XCTAssertTrue(cOutage.state.reports.isEmpty)
 
@@ -426,8 +448,8 @@ final class Round6HostAppTests: XCTestCase {
         XCTAssertEqual(Set(cOutage.state.reports.map(\.incident)), Set([incidentX.id, incidentA.id]))
 
         // H6-09: Two concurrent instances both loaded {X, A}; Left adds B, Right adds C -> BOTH B and C survive!
-        let left = FeedbackFollowUpController(file: file, defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
-        let right = FeedbackFollowUpController(file: file, defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
+        let left = FeedbackFollowUpController(file: file, session: mockSession, defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
+        let right = FeedbackFollowUpController(file: file, session: mockSession, defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
         let incidentB = ErrorIncident(kind: .mermaid, source: .app)
         let incidentC = ErrorIncident(kind: .typst, source: .app)
         left.register(incidentB)
@@ -449,7 +471,7 @@ final class Round6HostAppTests: XCTestCase {
 
         // H6-19: Untracking final report while unwritable -> retrySave() succeeds even when list is empty & followRepliesEnabled=false!
         let singleFile = dir.appendingPathComponent("single.json")
-        let cSingle = FeedbackFollowUpController(file: singleFile, defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
+        let cSingle = FeedbackFollowUpController(file: singleFile, session: mockSession, defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
         let only = ErrorIncident(kind: .renderer, source: .app)
         cSingle.register(only)
         await cSingle.waitForPersistenceForTesting()
@@ -481,7 +503,7 @@ final class Round6HostAppTests: XCTestCase {
         ])
         try nState.save(to: notifFile)
 
-        let cNotif = FeedbackFollowUpController(file: notifFile, defaults: notifDefaults, attachmentJobsProvider: { [] })
+        let cNotif = FeedbackFollowUpController(file: notifFile, session: mockSession, defaults: notifDefaults, attachmentJobsProvider: { [] })
         var postedRequests: [UNNotificationRequest] = []
         cNotif.notificationAdder = { req, done in
             postedRequests.append(req)
@@ -512,11 +534,15 @@ final class Round6HostAppTests: XCTestCase {
         let jobB = try FeedbackAttachmentJob.prepare(draftB, zip: zipB, expectedZipSHA256: draftB.attachmentZipSHA256)
         XCTAssertNotEqual(jobA.key, jobB.key)
 
-        let cAtt = FeedbackFollowUpController(file: dir.appendingPathComponent("att.json"), defaults: makeIsolatedDefaults())
+        let cAtt = FeedbackFollowUpController(file: dir.appendingPathComponent("att.json"), session: mockSession, defaults: makeIsolatedDefaults())
         cAtt.deleteAttachmentJob(jobA)
         try await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertEqual(cAtt.status, ErrorFeedback.text("Attachment changed since review. Review the updated attachment before deleting."))
         XCTAssertEqual(try FeedbackAttachmentJob.loadMetadataIfPresent(incAtt.id)?.key, jobB.key)
+        for ctrl in [cInit, cOutage, left, right, cSingle, cNotif, cAtt] {
+            ctrl.enable(false)
+            await ctrl.waitForPersistenceForTesting()
+        }
     }
 
     // MARK: - H6-12: Missing-value launch flags return invalid instead of swallowing CLI mode

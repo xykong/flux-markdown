@@ -7,6 +7,7 @@ private final class R2AttachmentMockProtocol: URLProtocol {
     static var lookupMode: String = "404" // "404", "receipt", "oversize"
     static var storedReceipt: FeedbackAttachmentReceipt?
     static var postCount = 0
+    static var oversizeChunksServed = 0
 
     static func reset() {
         lock.lock()
@@ -14,6 +15,7 @@ private final class R2AttachmentMockProtocol: URLProtocol {
         lookupMode = "404"
         storedReceipt = nil
         postCount = 0
+        oversizeChunksServed = 0
         lock.unlock()
     }
 
@@ -21,6 +23,12 @@ private final class R2AttachmentMockProtocol: URLProtocol {
         lock.lock()
         defer { lock.unlock() }
         return postCount
+    }
+
+    static func currentOversizeChunksServed() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return oversizeChunksServed
     }
 
     override class func canInit(with request: URLRequest) -> Bool {
@@ -43,9 +51,12 @@ private final class R2AttachmentMockProtocol: URLProtocol {
             let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: [:])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             let chunk = Data(repeating: 0x41, count: 32 * 1024)
-            client?.urlProtocol(self, didLoad: chunk)
-            client?.urlProtocol(self, didLoad: chunk)
-            client?.urlProtocol(self, didLoad: chunk)
+            for _ in 0..<3 {
+                Self.lock.lock()
+                Self.oversizeChunksServed += 1
+                Self.lock.unlock()
+                client?.urlProtocol(self, didLoad: chunk)
+            }
             client?.urlProtocolDidFinishLoading(self)
             return
         }
@@ -476,9 +487,13 @@ final class Round2FeedbackConsentTests: XCTestCase {
             XCTFail("Oversized chunked JSON response must be rejected")
         } catch let err as FeedbackAttachmentError {
             XCTAssertEqual(err, .tooLarge)
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            // Cancelled task error is expected when the streaming delegate cancels mid-stream upon exceeding 64 KiB (B9-64).
         } catch {
-            // Cancelled task error is also acceptable when delegate cancels mid-stream.
+            XCTFail("Expected FeedbackAttachmentError.tooLarge or URLError.cancelled, got unrelated error: \(error)")
         }
+        let servedChunks = R2AttachmentMockProtocol.currentOversizeChunksServed()
+        XCTAssertGreaterThanOrEqual(servedChunks, 3, "Stub must have streamed over-limit chunks (> 64 KiB) to prove cap triggered")
 
         // S2-31: Int.max revision in JSON must throw on decode instead of trapping on increment.
         let incident = ErrorIncident(kind: .math, source: .app)

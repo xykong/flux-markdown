@@ -142,6 +142,9 @@ stop_tree() {
     cur_ppid=$(pid_ppid "$pid")
     [ "$cur_ppid" = "$expected_ppid" ] || return 0
   fi
+  # Freeze parent with SIGSTOP before walking children so a looping subshell (e.g. baseline)
+  # cannot spawn a replacement child between child-kill and parent-kill.
+  kill -STOP "$pid" 2>/dev/null || :
   for child in $(/usr/bin/pgrep -P "$pid" 2>/dev/null); do
     child_lstart=$(pid_lstart "$child")
     [ -n "$child_lstart" ] && stop_tree "$child" "$child_lstart" "$pid"
@@ -264,42 +267,53 @@ baseline() {
   done
   capture entitlements /usr/bin/codesign -d --entitlements :- "$app"
   # Metadata only; no crash contents or arbitrary home-directory search.
-  capture crash-index /usr/bin/find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 1 -type f -mmin -10 \( -name 'Updater*' -o -name 'Autoupdate*' -o -name 'FluxMarkdown*' \) -exec /usr/bin/stat -f '%m %z %N' '{}' \;
-  /usr/bin/awk 'END { print "recentCrashMetadataRecords=" NR }' "$raw/crash-index.txt" >> "$safe/environment.txt"
+  # Capture stdout separately from stderr so a missing DiagnosticReports directory or find error
+  # never gets counted as a crash metadata record (B9-53).
+  if capture_stdout_only crash-index /usr/bin/find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 1 -type f -mmin -10 \( -name 'Updater*' -o -name 'Autoupdate*' -o -name 'FluxMarkdown*' \) -exec /usr/bin/stat -f '%m %z %N' '{}' \;; then
+    if [ "$(/usr/bin/stat -f %z "$raw/crash-index.txt")" -lt 32768 ]; then
+      /usr/bin/awk 'END { print "recentCrashMetadataRecords=" NR }' "$raw/crash-index.txt" >> "$safe/environment.txt"
+    else
+      echo 'recentCrashMetadataRecords=truncated' >> "$safe/environment.txt"
+    fi
+  else
+    echo 'recentCrashMetadataRecords=unavailable' >> "$safe/environment.txt"
+  fi
   : > "$raw/baseline.complete"
 }
 artifacts_and_crashes() {
   local candidate i=0 before after hash
   local cache_root="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle"
   local crash_root="$HOME/Library/Logs/DiagnosticReports"
-  capture archive-index /usr/bin/find "$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle" -maxdepth 6 -type f -mmin -10 \( -name '*.dmg' -o -name '*.zip' \) -print
-  while IFS= read -r candidate && [ "$i" -lt 2 ]; do
-    case "$candidate" in "$cache_root"/*) ;; *) continue;; esac
-    [ -f "$candidate" ] && [ ! -L "$candidate" ] || continue
-    before=$(/usr/bin/stat -f '%z:%m' "$candidate" 2>/dev/null) || continue
-    # Never hash an unbounded file; a stable hash is still only a candidate archive.
-    [ "${before%%:*}" -le 268435456 ] || continue
-    if capture "archive-$i-hash" /usr/bin/shasum -a 256 "$candidate"; then
-      after=$(/usr/bin/stat -f '%z:%m' "$candidate" 2>/dev/null)
-      hash=$(/usr/bin/awk 'length($1)==64 && $1 ~ /^[0-9a-f]+$/ {print $1}' "$raw/archive-$i-hash.txt")
-      if [ "$before" = "$after" ] && [ -n "$hash" ]; then
-        printf 'candidate=%s bytes=%s sha256=%s completeness=unconfirmed ownership=app-cache\n' "$i" "${before%%:*}" "$hash" >> "$safe/artifacts.txt"
+  if capture_stdout_only archive-index /usr/bin/find "$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle" -maxdepth 6 -type f -mmin -10 \( -name '*.dmg' -o -name '*.zip' \) -print; then
+    while IFS= read -r candidate && [ "$i" -lt 2 ]; do
+      case "$candidate" in "$cache_root"/*) ;; *) continue;; esac
+      [ -f "$candidate" ] && [ ! -L "$candidate" ] || continue
+      before=$(/usr/bin/stat -f '%z:%m' "$candidate" 2>/dev/null) || continue
+      # Never hash an unbounded file; a stable hash is still only a candidate archive.
+      [ "${before%%:*}" -le 268435456 ] || continue
+      if capture "archive-$i-hash" /usr/bin/shasum -a 256 "$candidate"; then
+        after=$(/usr/bin/stat -f '%z:%m' "$candidate" 2>/dev/null)
+        hash=$(/usr/bin/awk 'length($1)==64 && $1 ~ /^[0-9a-f]+$/ {print $1}' "$raw/archive-$i-hash.txt")
+        if [ "$before" = "$after" ] && [ -n "$hash" ]; then
+          printf 'candidate=%s bytes=%s sha256=%s completeness=unconfirmed ownership=app-cache\n' "$i" "${before%%:*}" "$hash" >> "$safe/artifacts.txt"
+        fi
       fi
-    fi
-    i=$((i+1))
-  done < "$raw/archive-index.txt"
-  capture final-crash-index /usr/bin/find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 1 -type f -mmin -10 \( -name 'Updater*.ips' -o -name 'Autoupdate*.ips' -o -name 'FluxMarkdown*.ips' -o -name 'Updater*.crash' -o -name 'Autoupdate*.crash' -o -name 'FluxMarkdown*.crash' \) -print
-  i=0
-  while IFS= read -r candidate && [ "$i" -lt 3 ]; do
-    case "$candidate" in "$crash_root"/*) ;; *) continue;; esac
-    [ -f "$candidate" ] && [ ! -L "$candidate" ] || continue
-    capture "crash-$i-prefix" /usr/bin/head -c 30000 "$candidate"
-    /usr/bin/awk -v candidate="$i" '
-      match($0,/EXC_[A-Z_]+/) { x=substr($0,RSTART,RLENGTH); if (x ~ /^(EXC_BAD_ACCESS|EXC_BAD_INSTRUCTION|EXC_ARITHMETIC|EXC_EMULATION|EXC_SOFTWARE|EXC_BREAKPOINT|EXC_SYSCALL|EXC_MACH_SYSCALL|EXC_RPC_ALERT|EXC_CRASH|EXC_RESOURCE|EXC_GUARD|EXC_CORPSE_NOTIFY)$/) print "candidate=" candidate " exception=" x }
-      /"namespace"[ ]*:/ { x=$0; sub(/^.*"namespace"[ ]*:[ ]*"/,"",x); sub(/".*$/,"",x); if (x ~ /^(SIGNAL|CODESIGNING|DYLD|WATCHDOG|RUNNINGBOARD|TCC)$/) print "candidate=" candidate " namespace=" x }
-    ' "$raw/crash-$i-prefix.txt" >> "$safe/crashes.txt"
-    i=$((i+1))
-  done < "$raw/final-crash-index.txt"
+      i=$((i+1))
+    done < "$raw/archive-index.txt"
+  fi
+  if capture_stdout_only final-crash-index /usr/bin/find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 1 -type f -mmin -10 \( -name 'Updater*.ips' -o -name 'Autoupdate*.ips' -o -name 'FluxMarkdown*.ips' -o -name 'Updater*.crash' -o -name 'Autoupdate*.crash' -o -name 'FluxMarkdown*.crash' \) -print; then
+    i=0
+    while IFS= read -r candidate && [ "$i" -lt 3 ]; do
+      case "$candidate" in "$crash_root"/*) ;; *) continue;; esac
+      [ -f "$candidate" ] && [ ! -L "$candidate" ] || continue
+      capture "crash-$i-prefix" /usr/bin/head -c 30000 "$candidate"
+      /usr/bin/awk -v candidate="$i" '
+        match($0,/EXC_[A-Z_]+/) { x=substr($0,RSTART,RLENGTH); if (x ~ /^(EXC_BAD_ACCESS|EXC_BAD_INSTRUCTION|EXC_ARITHMETIC|EXC_EMULATION|EXC_SOFTWARE|EXC_BREAKPOINT|EXC_SYSCALL|EXC_MACH_SYSCALL|EXC_RPC_ALERT|EXC_CRASH|EXC_RESOURCE|EXC_GUARD|EXC_CORPSE_NOTIFY)$/) print "candidate=" candidate " exception=" x }
+        /"namespace"[ ]*:/ { x=$0; sub(/^.*"namespace"[ ]*:[ ]*"/,"",x); sub(/".*$/,"",x); if (x ~ /^(SIGNAL|CODESIGNING|DYLD|WATCHDOG|RUNNINGBOARD|TCC)$/) print "candidate=" candidate " namespace=" x }
+      ' "$raw/crash-$i-prefix.txt" >> "$safe/crashes.txt"
+      i=$((i+1))
+    done < "$raw/final-crash-index.txt"
+  fi
 }
 finalize() {
   [ "$finished" = 0 ] || return
@@ -322,7 +336,11 @@ finalize() {
     fi
   fi
   baseline_pid=; baseline_lstart=
-  printf 'stop=%s\nelapsed=%s\nendUTC=%s\nbaselineComplete=%s\n' "$stop_reason" "$((SECONDS-start))" "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$([ -f "$raw/baseline.complete" ] && echo yes || echo no)" >> "$safe/session.txt"
+  local obs_elapsed=0
+  if [ -n "${observe_start:-}" ]; then
+    obs_elapsed=$((SECONDS - observe_start))
+  fi
+  printf 'stop=%s\nelapsed=%s\nobservationElapsed=%s\nobservationSamples=%s\nendUTC=%s\nbaselineComplete=%s\n' "$stop_reason" "$((SECONDS-start))" "$obs_elapsed" "${sample:-0}" "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$([ -f "$raw/baseline.complete" ] && echo yes || echo no)" >> "$safe/session.txt"
   if [ -f "$raw/events.log" ] && [ "$(/usr/bin/stat -f %z "$raw/events.log")" -ge 8388608 ]; then
     echo 'streamOutputLimit=true' >> "$safe/session.txt"
   fi
@@ -487,7 +505,10 @@ else
 fi
 uid=$(/usr/bin/id -u)
 sample=0
-while [ "$((SECONDS-start))" -lt "$duration" ]; do
+# Start the --duration observation timer AFTER setup/initial sleep when the user is prompted so
+# short captures (e.g. --duration 1) or slow initialization never skip the entire sampling loop (B9-54).
+observe_start=$SECONDS
+while [ "$((SECONDS-observe_start))" -lt "$duration" ]; do
   # Reap completed baseline handle promptly so its PID can never be reused and later signaled.
   if [ -n "$baseline_pid" ] && ! kill -0 "$baseline_pid" 2>/dev/null; then
     wait "$baseline_pid" 2>/dev/null || :

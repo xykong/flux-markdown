@@ -10,7 +10,8 @@ resolve_canonical_release_repo() {
     fi
     # Never let ambient GH_REPO redirect gh operations to a different repository.
     unset GH_REPO
-    export TARGET_REPO
+    CANONICAL_TARGET_REPO=$(printf '%s' "$TARGET_REPO" | tr '[:upper:]' '[:lower:]')
+    export TARGET_REPO CANONICAL_TARGET_REPO
 }
 
 _extract_github_owner_repo() {
@@ -148,18 +149,18 @@ _acquire_flock_fd() {
     return 0
 }
 
-# Checkout-wide OS flock(2) on FD 7 acquired BEFORE reading .version/git state so two
-# concurrent release bumps (e.g., major + minor) or publish runs can never interleave
-# working tree files, staging area, tags, or branch pushes (B8-03).
+# Repo-independent checkout-wide OS flock(2) on FD 7 acquired BEFORE reading .version/git state
+# or mutating shared build/artifacts/publication-status.txt so two concurrent release bumps,
+# case-variant repo names (B9-10), or preflight failures (B9-11) can never race or overwrite
+# another publisher's status.
 # Lock order invariant (deadlock-free): ALWAYS acquire checkout lock (FD 7) before version lock (FD 8).
 acquire_checkout_release_lock() {
-    local repo="$1"
+    local _repo="${1:-}"
     local timeout="${FLUX_RELEASE_LOCK_TIMEOUT:-60}"
-    local git_common_dir safe_repo
+    local git_common_dir
     git_common_dir=$(git rev-parse --git-common-dir 2>/dev/null || printf '.git')
-    safe_repo=$(printf '%s' "$repo" | tr -c 'A-Za-z0-9._-' '_')
     mkdir -p "$git_common_dir"
-    RELEASE_CHECKOUT_LOCK_FILE="${git_common_dir}/flux-release-checkout-${safe_repo}.flock"
+    RELEASE_CHECKOUT_LOCK_FILE="${git_common_dir}/flux-release-checkout.flock"
     _acquire_flock_fd 7 "$RELEASE_CHECKOUT_LOCK_FILE" "$timeout" || return 1
     RELEASE_CHECKOUT_LOCK_ACQUIRED=true
     return 0
@@ -174,14 +175,16 @@ release_checkout_release_lock() {
 }
 
 # OS-managed exclusive flock(2) on FD 8 coordinating release preparation, publication and deletion
-# for the same repository + version so concurrent publish/delete cannot race (P1-01).
+# for the same repository + version so concurrent publish/delete cannot race (P1-01, B9-10).
 acquire_release_operation_lock() {
     local repo="$1"
     local version="$2"
     local timeout="${FLUX_RELEASE_LOCK_TIMEOUT:-60}"
     local git_common_dir safe_repo
     git_common_dir=$(git rev-parse --git-common-dir 2>/dev/null || printf '.git')
-    safe_repo=$(printf '%s' "$repo" | tr -c 'A-Za-z0-9._-' '_')
+    # Canonicalize repository identity to lowercase so case variants acquire the exact same lock on
+    # case-sensitive filesystems (B9-10).
+    safe_repo=$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9._-' '_')
     mkdir -p "$git_common_dir"
     RELEASE_OP_LOCK_FILE="${git_common_dir}/flux-release-${safe_repo}-${version}.flock"
     _acquire_flock_fd 8 "$RELEASE_OP_LOCK_FILE" "$timeout" || return 1

@@ -239,8 +239,10 @@ fi
 
 # Persist a structured step-by-step recovery record BEFORE the first remote mutation so any
 # interruption after deleting the GitHub release leaves full identity/body/asset/tag evidence (B7-09).
-# Across retries for the same repo + version, preserve immutable pre-deletion metadata
-# (release_id, release_draft, release_body, release_assets, tag OIDs) and append step transitions (B8-02).
+# Across retries for the same repo + version + release identity (or post-delete tag cleanup), preserve
+# immutable pre-deletion metadata and append transitions (B8-02). When a DIFFERENT recreated release ID
+# appears for the same version, archive the previous recovery log and start a fresh chain so the new
+# release's body/assets/tags are never dropped or mixed with the old record (B9-18, B9-19).
 mkdir -p build/artifacts
 DELETE_RECOVERY_FILE="build/artifacts/delete-recovery-v${VERSION}.json"
 DELETE_ATTEMPT_ID=$(python3 -c 'import datetime, uuid; print(datetime.datetime.utcnow().strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8])')
@@ -249,14 +251,14 @@ update_delete_recovery() {
     local remote_tag_status="$2"
     local local_tag_status="$3"
     local note="${4:-}"
-    python3 - "$DELETE_RECOVERY_FILE" "$VERSION" "$TAG" "$TARGET_REPO" "${RELEASE_ID:-}" "${RELEASE_DRAFT:-}" "${RECHECK_JSON:-}" "${REMOTE_TAG_OID:-}" "${LOCAL_TAG_OID:-}" "${LOCAL_TAG_COMMIT:-}" "$gh_status" "$remote_tag_status" "$local_tag_status" "$DELETE_ATTEMPT_ID" "$note" <<'PY_DEL_REC'
-import datetime, json, os, sys, tempfile
+    python3 - "$DELETE_RECOVERY_FILE" "$VERSION" "$TAG" "$TARGET_REPO" "${RELEASE_ID:-}" "${RELEASE_DRAFT:-}" "${RECHECK_JSON:-}" "${REMOTE_TAG_OID:-}" "${REMOTE_TAG_COMMIT:-}" "${LOCAL_TAG_OID:-}" "${LOCAL_TAG_COMMIT:-}" "$gh_status" "$remote_tag_status" "$local_tag_status" "$DELETE_ATTEMPT_ID" "$note" <<'PY_DEL_REC'
+import datetime, json, os, shutil, sys, tempfile
 from pathlib import Path
 
 (
     out_path, version, tag, repo, rid, draft, rel_json,
-    remote_oid, local_oid, local_commit, gh_st, rt_st, lt_st, attempt_id, note
-) = sys.argv[1:16]
+    remote_oid, remote_commit, local_oid, local_commit, gh_st, rt_st, lt_st, attempt_id, note
+) = sys.argv[1:17]
 
 target = Path(out_path)
 existing = None
@@ -265,7 +267,7 @@ if target.is_file():
         parsed_existing = json.loads(target.read_text(encoding="utf-8"))
         if (
             isinstance(parsed_existing, dict)
-            and parsed_existing.get("repo") == repo
+            and str(parsed_existing.get("repo") or "").lower() == repo.lower()
             and parsed_existing.get("version") == version
         ):
             existing = parsed_existing
@@ -289,10 +291,32 @@ if rel_json:
 cur_release_id = int(rid) if rid.isdigit() else None
 cur_release_draft = (draft == "true") if draft in ("true", "false") else None
 cur_remote_oid = remote_oid or None
+cur_remote_commit = remote_commit or None
 cur_local_oid = local_oid or None
 cur_local_commit = local_commit or None
 
-# Preserve immutable pre-deletion snapshot captured on an earlier attempt for this repo + version (B8-02).
+cur_snapshot = {
+    "release_id": cur_release_id,
+    "release_draft": cur_release_draft,
+    "release_body": body,
+    "release_assets": assets,
+    "remote_tag_oid": cur_remote_oid,
+    "remote_tag_commit": cur_remote_commit,
+    "local_tag_oid": cur_local_oid,
+    "local_tag_commit": cur_local_commit,
+}
+
+# Detect recreated release with a DIFFERENT release_id for the same version (B9-18):
+# archive the earlier chain intact and open a brand-new chain for the new release ID.
+if existing is not None:
+    prev_id = existing.get("release_id")
+    if prev_id is not None and cur_release_id is not None and prev_id != cur_release_id:
+        archive_path = target.parent / f"delete-recovery-v{version}-id{prev_id}-{attempt_id}.json"
+        if not archive_path.exists():
+            shutil.copyfile(target, archive_path)
+        existing = None
+
+# Preserve immutable pre-deletion snapshot captured on an earlier attempt for this same deletion chain (B8-02).
 if existing is not None:
     initial_snapshot = existing.get("initial_snapshot")
     if not isinstance(initial_snapshot, dict):
@@ -302,39 +326,32 @@ if existing is not None:
             "release_body": existing.get("release_body") or "",
             "release_assets": existing.get("release_assets") or [],
             "remote_tag_oid": existing.get("remote_tag_oid"),
+            "remote_tag_commit": existing.get("remote_tag_commit"),
             "local_tag_oid": existing.get("local_tag_oid"),
             "local_tag_commit": existing.get("local_tag_commit"),
         }
     final_release_id = initial_snapshot.get("release_id") if initial_snapshot.get("release_id") is not None else cur_release_id
     final_release_draft = initial_snapshot.get("release_draft") if initial_snapshot.get("release_draft") is not None else cur_release_draft
-    final_release_body = initial_snapshot.get("release_body") or body
-    final_release_assets = initial_snapshot.get("release_assets") or assets
+    final_release_body = initial_snapshot.get("release_body") if initial_snapshot.get("release_id") is not None else (initial_snapshot.get("release_body") or body)
+    final_release_assets = initial_snapshot.get("release_assets") if initial_snapshot.get("release_id") is not None else (initial_snapshot.get("release_assets") or assets)
     final_remote_oid = initial_snapshot.get("remote_tag_oid") or cur_remote_oid
+    final_remote_commit = initial_snapshot.get("remote_tag_commit") or cur_remote_commit
     final_local_oid = initial_snapshot.get("local_tag_oid") or cur_local_oid
     final_local_commit = initial_snapshot.get("local_tag_commit") or cur_local_commit
 
     prior_steps = existing.get("steps") if isinstance(existing.get("steps"), dict) else {}
-    # If an earlier attempt already confirmed a step deleted and this retry found it absent ("skipped"),
-    # keep "deleted" in the cumulative top-level status while recording the exact per-attempt transition.
     effective_gh_st = "deleted" if (gh_st == "skipped" and prior_steps.get("github_release") == "deleted") else gh_st
     effective_rt_st = "deleted" if (rt_st == "skipped" and prior_steps.get("remote_tag") == "deleted") else rt_st
     effective_lt_st = "deleted" if (lt_st == "skipped" and prior_steps.get("local_tag") == "deleted") else lt_st
     transitions = list(existing.get("transitions") or []) if isinstance(existing.get("transitions"), list) else []
 else:
-    initial_snapshot = {
-        "release_id": cur_release_id,
-        "release_draft": cur_release_draft,
-        "release_body": body,
-        "release_assets": assets,
-        "remote_tag_oid": cur_remote_oid,
-        "local_tag_oid": cur_local_oid,
-        "local_tag_commit": cur_local_commit,
-    }
+    initial_snapshot = dict(cur_snapshot)
     final_release_id = cur_release_id
     final_release_draft = cur_release_draft
     final_release_body = body
     final_release_assets = assets
     final_remote_oid = cur_remote_oid
+    final_remote_commit = cur_remote_commit
     final_local_oid = cur_local_oid
     final_local_commit = cur_local_commit
     effective_gh_st, effective_rt_st, effective_lt_st = gh_st, rt_st, lt_st
@@ -344,6 +361,7 @@ entry = {
     "attempt_id": attempt_id,
     "timestamp": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
     "observed_release_id": cur_release_id,
+    "observed_snapshot": cur_snapshot,
     "steps": {
         "github_release": gh_st,
         "remote_tag": rt_st,
@@ -363,6 +381,7 @@ payload = json.dumps({
     "release_body": final_release_body,
     "release_assets": final_release_assets,
     "remote_tag_oid": final_remote_oid,
+    "remote_tag_commit": final_remote_commit,
     "local_tag_oid": final_local_oid,
     "local_tag_commit": final_local_commit,
     "initial_snapshot": initial_snapshot,
@@ -397,12 +416,12 @@ update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_S
 if [ "$HAS_GH_RELEASE" = true ]; then
     echo "🗑️  Deleting verified GitHub Release id=$RELEASE_ID (draft=$RELEASE_DRAFT) on $TARGET_REPO..."
     gh api -X DELETE "repos/$TARGET_REPO/releases/$RELEASE_ID"
-    # Confirm deletion by definite HTTP 404 readback after verifying repository access so transport/5xx
-    # errors are NEVER misclassified as confirmed deletion (B7-09, B8-05).
+    # Confirm deletion by definite HTTP 404 status code extracted from the readback response so
+    # 5xx/proxy bodies mentioning "Not Found" (e.g. `HTTP 502`) are NEVER mistaken for 404 (B7-09, B8-05, B9-03).
     READBACK_ERR_FILE=$(mktemp)
     READBACK_OUT=""
     READBACK_RC=0
-    READBACK_OUT=$(gh api "repos/$TARGET_REPO/releases/$RELEASE_ID" 2>"$READBACK_ERR_FILE") || READBACK_RC=$?
+    READBACK_OUT=$(gh api "repos/$TARGET_REPO/releases/$RELEASE_ID" --include 2>"$READBACK_ERR_FILE") || READBACK_RC=$?
     READBACK_ERR=$(cat "$READBACK_ERR_FILE")
     rm -f "$READBACK_ERR_FILE"
     if [ "$READBACK_RC" -eq 0 ]; then
@@ -411,10 +430,47 @@ if [ "$HAS_GH_RELEASE" = true ]; then
         echo "❌ GitHub Release id=$RELEASE_ID still present after DELETE; inspect $DELETE_RECOVERY_FILE" >&2
         exit 1
     fi
-    if ! printf '%s\n%s\n' "$READBACK_OUT" "$READBACK_ERR" | grep -qiE '(HTTP 404|"status"[[:space:]]*:[[:space:]]*"?404"?|Not Found)'; then
+    READBACK_STATUS=$(python3 - "$READBACK_OUT" "$READBACK_ERR" <<'PY_RB_STATUS'
+import json, re, sys
+
+stdout_text, stderr_text = sys.argv[1], sys.argv[2]
+statuses = []
+
+# 1. Explicit HTTP response status lines from `--include` headers (take final response if redirected).
+header_codes = re.findall(r'(?m)^HTTP/[0-9.]+\s+([1-5][0-9]{2})\b', stdout_text)
+if header_codes:
+    statuses.append(int(header_codes[-1]))
+
+# 2. Explicit `HTTP <code>` tokens emitted by gh CLI on stderr/stdout (e.g. `(HTTP 502)` or `HTTP 404`).
+for m in re.finditer(r'\bHTTP\s+([1-5][0-9]{2})\b', stdout_text + "\n" + stderr_text):
+    statuses.append(int(m.group(1)))
+
+# 3. Structured JSON `"status": "404"` or `"status": 404` in response body.
+body_candidate = stdout_text
+if "\r\n\r\n" in body_candidate:
+    body_candidate = body_candidate.split("\r\n\r\n", 1)[1]
+elif "\n\n" in body_candidate:
+    body_candidate = body_candidate.split("\n\n", 1)[1]
+try:
+    parsed = json.loads(body_candidate)
+    if isinstance(parsed, dict) and parsed.get("status") is not None:
+        st = str(parsed["status"]).strip()
+        if re.fullmatch(r'[1-5][0-9]{2}', st):
+            statuses.append(int(st))
+except Exception:
+    pass
+
+unique = sorted(set(statuses))
+if unique == [404]:
+    print("404")
+else:
+    print("unknown")
+PY_RB_STATUS
+    )
+    if [ "$READBACK_STATUS" != "404" ]; then
         GH_STEP_STATUS="unknown"
         update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "readback-inconclusive-error"
-        echo "❌ Post-DELETE readback for release id=$RELEASE_ID returned an inconclusive error (not HTTP 404); stopping before deleting tags. Inspect $DELETE_RECOVERY_FILE" >&2
+        echo "❌ Post-DELETE readback for release id=$RELEASE_ID returned an inconclusive error (not definite HTTP 404); stopping before deleting tags. Inspect $DELETE_RECOVERY_FILE" >&2
         [ -n "$READBACK_ERR" ] && printf '%s\n' "$READBACK_ERR" >&2
         exit 1
     fi

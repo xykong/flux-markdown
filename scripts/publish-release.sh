@@ -14,6 +14,7 @@ VERIFY_DIR=""
 TMP_BASELINE=""
 COMPLETED=0
 LOCK_HELD=0
+CHECKOUT_LOCK_HELD=0
 LOCK_ACQUIRE_ATTEMPTED=0
 GITHUB_CHANNEL_STATUS="pending"
 SPARKLE_CHANNEL_STATUS="pending"
@@ -30,13 +31,13 @@ atomic_write_status() {
 }
 
 record() {
-    # Persist channel progress atomically ONLY once this process owns the operation lock so a
+    # Persist channel progress atomically ONLY once this process owns the checkout/operation lock so a
     # second process that fails preflight or times out waiting on the lock never clobbers an
-    # active or completed publication record (B7-08).
-    if [ "$LOCK_HELD" -ne 1 ]; then
+    # active or completed publication record (B7-08, B9-11).
+    if [ "$LOCK_HELD" -ne 1 ] && [ "$CHECKOUT_LOCK_HELD" -ne 1 ]; then
         return 0
     fi
-    if [ -n "$VERSIONED_STATE_FILE" ]; then
+    if [ -n "$VERSIONED_STATE_FILE" ] && [ "$LOCK_HELD" -eq 1 ]; then
         atomic_write_status "$VERSIONED_STATE_FILE" "$1"
     fi
     atomic_write_status "$STATE_FILE" "$1"
@@ -51,29 +52,52 @@ cleanup() {
     fi
     release_release_operation_lock
     LOCK_HELD=0
+    CHECKOUT_LOCK_HELD=0
 }
 
 on_exit() {
     local code=$?
     trap - EXIT
     if [ "$COMPLETED" -ne 1 ] && [ "$LOCK_HELD" -eq 1 ]; then
-        if [ "$STAGE" = "homebrew" ] && [ "$code" -eq 2 ] && [ "$GITHUB_CHANNEL_STATUS" = "complete" ] && [ "$SPARKLE_CHANNEL_STATUS" = "complete" ]; then
-            HOMEBREW_CHANNEL_STATUS="pending-manual-commit"
-            record "github=complete sparkle=complete homebrew=pending-manual-commit (v$NEW_FULL_VERSION, exit=2)"
-            echo "GitHub and Sparkle are complete; Homebrew tap changes are staged locally and require manual commit/push (exit 2)." >&2
+        if [ "$STAGE" = "homebrew" ] && [ "$GITHUB_CHANNEL_STATUS" = "complete" ] && [ "$SPARKLE_CHANNEL_STATUS" = "complete" ]; then
+            if [ "$code" -eq 2 ]; then
+                HOMEBREW_CHANNEL_STATUS="pending-manual-commit"
+                record "github=complete sparkle=complete homebrew=pending-manual-commit (v$NEW_FULL_VERSION, exit=2)"
+                echo "GitHub and Sparkle are complete; Homebrew tap changes are modified locally and require manual commit/push (exit 2)." >&2
+            elif [ "$code" -eq 3 ]; then
+                HOMEBREW_CHANNEL_STATUS="pending-manual-push"
+                record "github=complete sparkle=complete homebrew=pending-manual-push (v$NEW_FULL_VERSION, exit=3)"
+                echo "GitHub and Sparkle are complete; Homebrew tap commit is ready locally and awaits git push (exit 3)." >&2
+            elif [ "$code" -eq 4 ]; then
+                HOMEBREW_CHANNEL_STATUS="remote-conflict"
+                record "github=complete sparkle=complete homebrew=remote-conflict (v$NEW_FULL_VERSION, exit=4)"
+                echo "GitHub and Sparkle are complete; Homebrew tap remote origin/master diverges from rendered v$NEW_FULL_VERSION casks. Inspect the remote diff manually (exit 4)." >&2
+            else
+                record "incomplete: $STAGE github=$GITHUB_CHANNEL_STATUS sparkle=$SPARKLE_CHANNEL_STATUS homebrew=$HOMEBREW_CHANNEL_STATUS (v$NEW_FULL_VERSION, exit=$code)"
+                echo "Publication incomplete at $STAGE (exit $code). Fix the error and rerun scripts/publish-release.sh; existing assets will be verified." >&2
+            fi
         else
             record "incomplete: $STAGE github=$GITHUB_CHANNEL_STATUS sparkle=$SPARKLE_CHANNEL_STATUS homebrew=$HOMEBREW_CHANNEL_STATUS (v$NEW_FULL_VERSION, exit=$code)"
             echo "Publication incomplete at $STAGE (exit $code). Fix the error and rerun scripts/publish-release.sh; existing assets will be verified." >&2
         fi
-    elif [ "$COMPLETED" -ne 1 ] && [ "$LOCK_ACQUIRE_ATTEMPTED" -eq 0 ]; then
-        # Invalid/missing .version or repo preflight failure before lock acquisition invalidates stale shared status
-        # without ever touching status when lock acquisition itself timed out against an active publisher (P3-13, B7-08).
+    elif [ "$COMPLETED" -ne 1 ] && [ "$CHECKOUT_LOCK_HELD" -eq 1 ] && [ "$STAGE" != "repo-validation" ]; then
+        # Checkout lock is held and target repo validated (no active sibling publisher): safe to invalidate stale shared status (P3-13, B9-11).
         atomic_write_status "$STATE_FILE" "incomplete: $STAGE (v$NEW_FULL_VERSION, exit=$code)"
+    elif [ "$COMPLETED" -ne 1 ]; then
+        # Never overwrite shared publication-status.txt without holding the checkout lock or on invalid repo args;
+        # write an isolated per-attempt preflight notice instead (B9-11).
+        atomic_write_status "build/artifacts/publication-preflight-failed-$$.txt" "incomplete: $STAGE (v$NEW_FULL_VERSION, exit=$code)"
     fi
     cleanup
     exit "$code"
 }
 trap on_exit EXIT
+
+# Acquire repo-independent checkout lock (FD 7) FIRST before validating .version or RELEASE_TARGET_REPO
+# so a failing concurrent invocation can never overwrite an active publisher's status file (B9-11).
+LOCK_ACQUIRE_ATTEMPTED=1
+acquire_checkout_release_lock ""
+CHECKOUT_LOCK_HELD=1
 
 if [ ! -f .version ]; then
     echo "❌ Missing .version file" >&2
@@ -91,17 +115,10 @@ MACPORTS_TARBALL="build/artifacts/FluxMarkdown-${NEW_FULL_VERSION}-macports-sour
 RELEASE_NOTES_FILE="release_notes_tmp.md"
 VERSIONED_STATE_FILE="build/artifacts/publication-status-v${NEW_FULL_VERSION}.txt"
 
+STAGE="repo-validation"
 resolve_canonical_release_repo
+STAGE="preflight"
 verify_origin_matches_target_repo
-# Serialize checkout operations (FD 7) before per-version lock (FD 8) so concurrent prepare/publish
-# can never interleave .version/CHANGELOG/tags/appcast (P1-01, B7-08, B8-03).
-LOCK_ACQUIRE_ATTEMPTED=1
-acquire_checkout_release_lock "$TARGET_REPO"
-LOCKED_VERSION=$(tr -d '[:space:]' < .version)
-if [ "$LOCKED_VERSION" != "$NEW_FULL_VERSION" ]; then
-    echo "❌ .version changed from '$NEW_FULL_VERSION' to '$LOCKED_VERSION' while waiting for checkout lock; aborting." >&2
-    exit 1
-fi
 acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
 LOCK_HELD=1
 record "in-progress: $STAGE (v$NEW_FULL_VERSION)"
@@ -196,18 +213,18 @@ FROZEN_ASSET_SNAPSHOT=""
 
 verify_release_metadata_by_id() {
     local release_id="$1"
-    local expected_mode="$2" # draft | published
+    local expected_mode="$2" # draft | published | just-published
     local expected_snapshot="${3:-}"
     local rel_json
     rel_json=$(gh api "repos/$TARGET_REPO/releases/$release_id")
-    python3 - "$rel_json" "$release_id" "$TAG" "$expected_mode" "$RELEASE_NOTES_FILE" "$FROZEN_NOTES_SHA256" "$expected_snapshot" "${ASSETS[@]}" <<'PY'
-import hashlib, json, os, sys
+    python3 - "$rel_json" "$release_id" "$TAG" "$expected_mode" "$RELEASE_NOTES_FILE" "$FROZEN_NOTES_SHA256" "$expected_snapshot" "$SCRIPT_DIR/render-release-notes.cjs" "$NEW_FULL_VERSION" "${ASSETS[@]}" <<'PY'
+import hashlib, json, os, subprocess, sys, tempfile
 from pathlib import Path
 
 data = json.loads(sys.argv[1])
 expected_id = int(sys.argv[2])
-tag, expected_mode, notes_path, frozen_notes_sha, expected_snapshot_raw = sys.argv[3:8]
-expected_assets = [os.path.basename(p) for p in sys.argv[8:]]
+tag, expected_mode, notes_path, frozen_notes_sha, expected_snapshot_raw, notes_verifier, version = sys.argv[3:10]
+expected_assets = [os.path.basename(p) for p in sys.argv[10:]]
 expected_set = set(expected_assets)
 
 if data.get("id") != expected_id:
@@ -222,7 +239,7 @@ if type(raw_draft) is not bool:
     sys.exit(f"❌ Release draft flag is not a strict boolean: {raw_draft!r}")
 if expected_mode == "draft" and not raw_draft:
     sys.exit("❌ Expected draft release before promotion, but release is no longer a draft")
-if expected_mode == "published" and raw_draft:
+if expected_mode in ("published", "just-published") and raw_draft:
     sys.exit("❌ Expected published release, but release is still a draft")
 
 notes_bytes = Path(notes_path).read_bytes()
@@ -230,8 +247,32 @@ if hashlib.sha256(notes_bytes).hexdigest() != frozen_notes_sha:
     sys.exit("❌ release_notes_tmp.md mutated after preflight")
 expected_body = notes_bytes.decode("utf-8").strip()
 remote_body = (data.get("body") or "").strip()
-if expected_mode == "draft" and remote_body != expected_body:
-    sys.exit("❌ Draft release body differs from frozen release notes before promotion")
+if expected_mode in ("draft", "just-published"):
+    if remote_body != expected_body:
+        sys.exit(f"❌ {expected_mode} release body differs from frozen release notes")
+else:
+    # B9-16: On resumed already-published releases, allow approved celebration artwork or metadata
+    # tweaks while rejecting empty bodies or missing frozen items/links/attributions.
+    if not remote_body:
+        sys.exit("❌ Published release body is empty; manual review required before marking GitHub complete")
+    if remote_body != expected_body:
+        if Path(notes_verifier).is_file() and (Path(notes_verifier).parent.parent / "web-renderer/node_modules/markdown-it").is_dir():
+            with tempfile.NamedTemporaryFile(prefix=".pub-body-", suffix=".md", mode="w", encoding="utf-8", delete=False) as tf:
+                tf.write(remote_body)
+                tmp_body = tf.name
+            try:
+                chk = subprocess.run(["node", notes_verifier, "--verify-published-body", tmp_body, notes_path, version], capture_output=True, text=True)
+                if chk.returncode != 0:
+                    sys.exit(chk.stderr.strip() or chk.stdout.strip() or "❌ Published release body failed content verification")
+            finally:
+                Path(tmp_body).unlink(missing_ok=True)
+        else:
+            # Lightweight fallback when markdown-it is absent in minimal test fixtures: verify non-empty
+            # body still retains all markdown lines/handles/links from expected_body.
+            for line in expected_body.splitlines():
+                stripped = line.strip()
+                if stripped and stripped not in remote_body:
+                    sys.exit("❌ Published release body is missing frozen release-note content; manual review required")
 
 raw_assets = [a for a in (data.get("assets") or []) if isinstance(a, dict) and a.get("name")]
 remote_names = [a["name"] for a in raw_assets]
@@ -439,8 +480,9 @@ if (
 ):
     sys.exit(f"❌ GitHub PATCH response did not confirm published release {expected_tag} (id={expected_id}): {data!r}")
 PY
-    # Read back published release state AND verify final published asset bytes before advancing Sparkle feed (B7-02).
-    verify_release_by_id_and_downloads "$RELEASE_ID" "published"
+    # Read back published release state (verifying frozen body verbatim right after promotion) AND
+    # verify final published asset bytes before advancing Sparkle feed (B7-02, B9-16).
+    verify_release_by_id_and_downloads "$RELEASE_ID" "just-published"
 fi
 GITHUB_CHANNEL_STATUS="complete"
 record "github=complete sparkle=pending homebrew=pending (v$NEW_FULL_VERSION)"

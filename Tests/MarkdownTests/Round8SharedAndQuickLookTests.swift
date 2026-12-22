@@ -444,9 +444,33 @@ final class Round8SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q8-14: First-use telemetry disclosure defers while recovery notice occupies bottom edge
 
+    private final class Q8BlockedTelemetryProtocol: URLProtocol {
+        static let lock = NSLock()
+        static var interceptedCount = 0
+        static func reset() { lock.lock(); interceptedCount = 0; lock.unlock() }
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func startLoading() {
+            Self.lock.lock(); Self.interceptedCount += 1; Self.lock.unlock()
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data())
+            client?.urlProtocolDidFinishLoading(self)
+        }
+        override func stopLoading() {}
+    }
+
     func testQ8_14_TelemetryDisclosureDefersWhileIncidentNoticeVisible() {
+        Q8BlockedTelemetryProtocol.reset()
         let dir = iso.rootDirectory.appendingPathComponent("telemetry-q814", isDirectory: true)
-        let telemetry = UsageTelemetry(directory: dir)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [Q8BlockedTelemetryProtocol.self]
+        let telemetry = UsageTelemetry(directory: dir, configuration: config)
+        defer {
+            telemetry.setEnabled(false)
+            telemetry.drainQueueForTesting()
+            Q8BlockedTelemetryProtocol.reset()
+        }
         XCTAssertTrue(telemetry.setEnabled(true))
 
         let host = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 480))
@@ -454,6 +478,7 @@ final class Round8SharedAndQuickLookTests: XCTestCase {
         XCTAssertTrue(IncidentNotice.hasVisibleNotice(in: host))
 
         let session = UsageTelemetrySession(source: "quicklook", telemetry: telemetry)
+        defer { session.stop() }
         session.attach(host, document: iso.rootDirectory.appendingPathComponent("a.md"))
         session.setHostVisible(true)
         session.rendered()

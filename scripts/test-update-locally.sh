@@ -164,22 +164,8 @@ print(base64.b64encode(der[len(prefix):]).decode("ascii"))
 PY
 )
 
-# Configure new app copy with ephemeral public key and re-sign ad-hoc so archive is self-consistent.
-/usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $EPHEMERAL_PUBKEY" "$NEW_APP/Contents/Info.plist" 2>/dev/null || \
-    /usr/libexec/PlistBuddy -c "Add :SUPublicEDKey string $EPHEMERAL_PUBKEY" "$NEW_APP/Contents/Info.plist"
-/usr/bin/codesign --force --deep --sign - "$NEW_APP" >/dev/null 2>&1
-/usr/bin/codesign --verify --deep --strict "$NEW_APP"
-
-# Package disposable update zip and sign it with the ephemeral Ed25519 key.
-/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$NEW_APP" "$UPDATE_ZIP"
-UPDATE_SIZE=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)' "$UPDATE_ZIP")
-SIG_BIN="$WORK_DIR/update.sig"
-"$OPENSSL_BIN" pkeyutl -sign -inkey "$KEY_PRIV" -rawin -in "$UPDATE_ZIP" -out "$SIG_BIN"
-UPDATE_SIG=$(python3 -c 'import base64, pathlib, sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii"))' "$SIG_BIN")
-python3 "$SCRIPT_DIR/verify-ed25519.py" "$UPDATE_ZIP" "$UPDATE_SIG" "$EPHEMERAL_PUBKEY"
-
-# Start a loopback-only (127.0.0.1) ephemeral HTTP server because Sparkle 2.9.3's SUAppcastItem
-# rejects file:/// enclosure URLs and requires HTTP or HTTPS (P2-07).
+# Start a loopback-only (127.0.0.1) ephemeral HTTP server FIRST so BOTH the new and old app copies
+# receive the exact loopback SUFeedURL and ephemeral SUPublicEDKey before signing/archiving (P2-07, B9-28).
 SERVE_DIR="$WORK_DIR/www"
 FEED_SUBDIR="${FLUX_LOCAL_UPDATE_SUBDIR:-}"
 ZIP_BASENAME="FluxMarkdown-update.zip"
@@ -190,7 +176,6 @@ else
     mkdir -p "$SERVE_DIR"
     ZIP_REL_PATH="$ZIP_BASENAME"
 fi
-ln -sf "$UPDATE_ZIP" "$SERVE_DIR/$ZIP_REL_PATH"
 APPCAST_PATH="$SERVE_DIR/appcast.xml"
 SERVER_INFO="$WORK_DIR/server.json"
 SERVER_PID_FILE="$WORK_DIR/server.pid"
@@ -209,7 +194,10 @@ with QuietServer(("127.0.0.1", 0), handler) as httpd:
     lstart = " ".join(subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "lstart="], text=True, env=dict(os.environ, LC_ALL="C")).split())
     pathlib.Path(pid_path).write_text(str(pid), encoding="utf-8")
     tmp_info = info_path + ".tmp"
-    pathlib.Path(tmp_info).write_text(json.dumps({"host": "127.0.0.1", "port": port, "pid": pid, "lstart": lstart}), encoding="utf-8")
+    pathlib.Path(tmp_info).write_text(
+        json.dumps({"host": "127.0.0.1", "port": port, "pid": pid, "lstart": lstart, "serve_dir": serve_dir}),
+        encoding="utf-8",
+    )
     os.replace(tmp_info, info_path)
     # Monitor parent liveness until explicit handoff so early interruption never orphans the server (B8-25).
     def watch_parent():
@@ -245,6 +233,37 @@ if [ -z "$PORT" ]; then
     echo "❌ Failed to start loopback HTTP server for local Sparkle feed." >&2
     exit 1
 fi
+LOCAL_FEED_URL="http://127.0.0.1:${PORT}/appcast.xml"
+
+# Configure new app copy with BOTH ephemeral public key AND loopback SUFeedURL before signing & zipping
+# so subsequent update checks after upgrading stay inside the isolated local fixture (B9-28).
+/usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $EPHEMERAL_PUBKEY" "$NEW_APP/Contents/Info.plist" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Add :SUPublicEDKey string $EPHEMERAL_PUBKEY" "$NEW_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :SUFeedURL $LOCAL_FEED_URL" "$NEW_APP/Contents/Info.plist" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Add :SUFeedURL string $LOCAL_FEED_URL" "$NEW_APP/Contents/Info.plist"
+/usr/bin/codesign --force --deep --sign - "$NEW_APP" >/dev/null 2>&1
+/usr/bin/codesign --verify --deep --strict "$NEW_APP"
+
+# Package disposable update zip and sign it with the ephemeral Ed25519 key.
+/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$NEW_APP" "$UPDATE_ZIP"
+# Read back archived Info.plist inside UPDATE_ZIP to verify local feed & ephemeral key survived packaging (B9-28).
+python3 - "$UPDATE_ZIP" "$LOCAL_FEED_URL" "$EPHEMERAL_PUBKEY" <<'PY_VERIFY_NEW'
+import plistlib, sys, zipfile
+zip_path, expected_feed, expected_key = sys.argv[1:4]
+with zipfile.ZipFile(zip_path) as zf:
+    plist_bytes = zf.read("FluxMarkdown-new.app/Contents/Info.plist")
+info = plistlib.loads(plist_bytes)
+if info.get("SUFeedURL") != expected_feed:
+    sys.exit(f"❌ Archived new app SUFeedURL mismatch: {info.get('SUFeedURL')!r} != {expected_feed!r}")
+if info.get("SUPublicEDKey") != expected_key:
+    sys.exit("❌ Archived new app SUPublicEDKey mismatch")
+PY_VERIFY_NEW
+ln -sf "$UPDATE_ZIP" "$SERVE_DIR/$ZIP_REL_PATH"
+UPDATE_SIZE=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)' "$UPDATE_ZIP")
+SIG_BIN="$WORK_DIR/update.sig"
+"$OPENSSL_BIN" pkeyutl -sign -inkey "$KEY_PRIV" -rawin -in "$UPDATE_ZIP" -out "$SIG_BIN"
+UPDATE_SIG=$(python3 -c 'import base64, pathlib, sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii"))' "$SIG_BIN")
+python3 "$SCRIPT_DIR/verify-ed25519.py" "$UPDATE_ZIP" "$UPDATE_SIG" "$EPHEMERAL_PUBKEY"
 
 PUB_DATE=$(LC_ALL=C date -u +"%a, %d %b %Y %H:%M:%S +0000")
 APPCAST_FEED_URI=$(python3 - "$APPCAST_PATH" "$PORT" "$ZIP_REL_PATH" "$ORIG_VERSION" "$ORIG_BUILD" "$OLD_BUILD" "$PUB_DATE" "$UPDATE_SIG" "$UPDATE_SIZE" "$EPHEMERAL_PUBKEY" "$SCRIPT_DIR/verify-ed25519.py" "$WORK_DIR/fetched-update.zip" <<'PY'
@@ -461,29 +480,90 @@ fi
     /usr/libexec/PlistBuddy -c "Add :SUFeedURL string $APPCAST_FEED_URI" "$OLD_APP/Contents/Info.plist"
 /usr/bin/codesign --force --deep --sign - "$OLD_APP" >/dev/null 2>&1
 /usr/bin/codesign --verify --deep --strict "$OLD_APP"
+python3 - "$OLD_APP/Contents/Info.plist" "$APPCAST_FEED_URI" "$EPHEMERAL_PUBKEY" <<'PY_VERIFY_OLD'
+import pathlib, plistlib, sys
+plist_path, expected_feed, expected_key = sys.argv[1:4]
+info = plistlib.loads(pathlib.Path(plist_path).read_bytes())
+if info.get("SUFeedURL") != expected_feed:
+    sys.exit(f"❌ Old app SUFeedURL mismatch: {info.get('SUFeedURL')!r} != {expected_feed!r}")
+if info.get("SUPublicEDKey") != expected_key:
+    sys.exit("❌ Old app SUPublicEDKey mismatch")
+PY_VERIFY_OLD
 
 if [ "${FLUX_LOCAL_UPDATE_STOP_SERVER:-0}" = "1" ]; then
     stop_owned_http_server
 else
-    # Generate identity-checked cleanup helper BEFORE releasing server parent-liveness guard (B7-26, B8-25).
+    # Generate identity-checked cleanup helper BEFORE releasing server parent-liveness guard (B7-26, B8-25, B9-27).
+    # Distinguishes confirmed-absent, identity-unverified (non-zero, keeps diagnostics), and verified-stopped.
     cat > "$WORK_DIR/stop-server.sh" <<STOP_EOF
 #!/bin/bash
 set -euo pipefail
 export LC_ALL=C
 python3 - "$SERVER_INFO" <<'PY'
-import json, os, pathlib, signal, subprocess, sys
+import errno, json, os, pathlib, signal, subprocess, sys, time
+
 info = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
 pid = int(info['pid'])
 expected_lstart = ' '.join(str(info.get('lstart', '')).split())
-if not expected_lstart:
+expected_serve_dir = str(info.get('serve_dir', '')).strip()
+ps_bin = os.environ.get('FLUX_STOP_SERVER_PS_BIN', '/bin/ps')
+
+def is_pid_absent(target_pid):
+    try:
+        os.kill(target_pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+
+def query_identity(target_pid):
+    lstart_out = subprocess.check_output([ps_bin, '-p', str(target_pid), '-o', 'lstart='], text=True, stderr=subprocess.DEVNULL, timeout=5)
+    args_out = subprocess.check_output([ps_bin, '-p', str(target_pid), '-o', 'args='], text=True, stderr=subprocess.DEVNULL, timeout=5)
+    return ' '.join(lstart_out.split()), args_out
+
+if is_pid_absent(pid):
     sys.exit(0)
+
+if not expected_lstart or not expected_serve_dir:
+    sys.stderr.write(f'Refusing to stop server pid={pid}: incomplete identity record; retaining workspace.\n')
+    sys.exit(1)
+
 try:
-    cur_lstart = ' '.join(subprocess.check_output(['/bin/ps', '-p', str(pid), '-o', 'lstart='], text=True, stderr=subprocess.DEVNULL).split())
-    cur_cmd = subprocess.check_output(['/bin/ps', '-p', str(pid), '-o', 'args='], text=True, stderr=subprocess.DEVNULL)
-except subprocess.CalledProcessError:
-    sys.exit(0)
-if cur_lstart == expected_lstart and 'SimpleHTTPRequestHandler' in cur_cmd:
+    cur_lstart, cur_cmd = query_identity(pid)
+except (OSError, subprocess.SubprocessError):
+    if is_pid_absent(pid):
+        sys.exit(0)
+    sys.stderr.write(f'Refusing to stop server pid={pid}: failed to query process identity; retaining workspace.\n')
+    sys.exit(1)
+
+if cur_lstart != expected_lstart or 'SimpleHTTPRequestHandler' not in cur_cmd or expected_serve_dir not in cur_cmd:
+    if is_pid_absent(pid):
+        sys.exit(0)
+    sys.stderr.write(f'Refusing to stop pid={pid}: process identity does not match recorded local update server; retaining workspace.\n')
+    sys.exit(1)
+
+try:
     os.kill(pid, signal.SIGTERM)
+except ProcessLookupError:
+    sys.exit(0)
+
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    if is_pid_absent(pid):
+        sys.exit(0)
+    try:
+        poll_lstart, _ = query_identity(pid)
+        if poll_lstart and poll_lstart != expected_lstart:
+            # Original process exited and PID was reused.
+            sys.exit(0)
+    except (OSError, subprocess.SubprocessError):
+        if is_pid_absent(pid):
+            sys.exit(0)
+    time.sleep(0.1)
+
+sys.stderr.write(f'Local update server pid={pid} did not exit within 5s after SIGTERM; retaining workspace.\n')
+sys.exit(1)
 PY
 STOP_EOF
     chmod 700 "$WORK_DIR/stop-server.sh"

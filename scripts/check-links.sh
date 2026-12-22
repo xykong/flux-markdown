@@ -145,12 +145,18 @@ for (const filePath of files) {
     }
     // Resolve single-leading-slash repository-root Markdown links (e.g. `/Makefile`) under the
     // checkout root instead of the OS filesystem root; protocol-relative `//...` is excluded above (B8-23).
+    // Preserve trailing-slash directory intent so `/Makefile/` fails when targeting a regular file (B9-59).
+    const requiresDir = decoded.endsWith('/');
     const candidate = decoded.startsWith('/')
       ? path.resolve(root, decoded.slice(1))
       : path.resolve(baseDir, decoded);
     if (!fs.existsSync(candidate)) {
       const loc = line ? `${relDisplay}:${line}` : relDisplay;
       process.stderr.write(`[link-check] MISSING: ${loc} -> ${href}\n`);
+      failures++;
+    } else if (requiresDir && !fs.statSync(candidate).isDirectory()) {
+      const loc = line ? `${relDisplay}:${line}` : relDisplay;
+      process.stderr.write(`[link-check] NOT A DIRECTORY: ${loc} -> ${href}\n`);
       failures++;
     }
   }

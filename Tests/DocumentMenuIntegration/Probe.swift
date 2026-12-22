@@ -35,16 +35,74 @@ private final class RecordingOpenTarget: NSObject {
     }
 }
 
+private enum OpenDocumentInterceptor {
+    static var hitCount = 0
+    static var active = false
+    private static var swizzled = false
+
+    static func withInterception(_ body: () -> Void) {
+        if !swizzled {
+            let cls: AnyClass = type(of: NSDocumentController.shared)
+            if let orig = class_getInstanceMethod(cls, #selector(NSDocumentController.openDocument(_:))),
+               let repl = class_getInstanceMethod(NSDocumentController.self, #selector(NSDocumentController.fluxProbe_openDocument(_:))) {
+                method_exchangeImplementations(orig, repl)
+                swizzled = true
+            }
+        }
+        hitCount = 0
+        active = true
+        defer { active = false }
+        body()
+    }
+}
+
+private extension NSDocumentController {
+    @objc func fluxProbe_openDocument(_ sender: Any?) {
+        if OpenDocumentInterceptor.active {
+            OpenDocumentInterceptor.hitCount += 1
+            return
+        }
+        fluxProbe_openDocument(sender)
+    }
+}
+
 private struct ProbeValidationError: Error {
     let message: String
 }
 
+private func collectAllMenuItems(in menu: NSMenu?) -> [NSMenuItem] {
+    guard let menu else { return [] }
+    menu.update()
+    var result: [NSMenuItem] = []
+    for item in menu.items {
+        result.append(item)
+        if let sub = item.submenu {
+            result.append(contentsOf: collectAllMenuItems(in: sub))
+        }
+    }
+    return result
+}
+
+private func makeCmdOKeyEvent() -> NSEvent? {
+    NSEvent.keyEvent(
+        with: .keyDown,
+        location: .zero,
+        modifierFlags: [.command],
+        timestamp: 0,
+        windowNumber: 0,
+        context: nil,
+        characters: "o",
+        charactersIgnoringModifiers: "o",
+        isARepeat: false,
+        keyCode: 31
+    )
+}
+
 private func validateOpenShortcut(in mainMenu: NSMenu?, requireResponderRouting: Bool) -> Result<NSMenuItem, ProbeValidationError> {
     guard let mainMenu else { return .failure(.init(message: "missing mainMenu")) }
-    for topItem in mainMenu.items {
-        topItem.submenu?.update()
-    }
-    let items = mainMenu.items.compactMap(\.submenu).flatMap(\.items)
+    // Recursively inspect ALL submenus (including nested submenus) so a deeper conflicting Cmd+O
+    // item cannot slip past top-level inspection (B9-61).
+    let items = collectAllMenuItems(in: mainMenu)
     let exactCmdO = items.filter { item in
         let mask = item.keyEquivalentModifierMask.intersection(.deviceIndependentFlagsMask)
         return item.keyEquivalent == "o" && mask == [.command]
@@ -54,7 +112,7 @@ private func validateOpenShortcut(in mainMenu: NSMenu?, requireResponderRouting:
         return item.keyEquivalent == "o" && mask.contains(.command)
     }
     guard exactCmdO.count == 1, anyCmdO.count == 1 else {
-        return .failure(.init(message: "expected exactly 1 exact Cmd+O item (exact=\(exactCmdO.count), anyCmdO=\(anyCmdO.count))"))
+        return .failure(.init(message: "expected exactly 1 exact Cmd+O item across entire menu tree (exact=\(exactCmdO.count), anyCmdO=\(anyCmdO.count))"))
     }
     let openItem = exactCmdO[0]
     guard openItem.action == #selector(NSDocumentController.openDocument(_:)) else {
@@ -101,46 +159,62 @@ private func runNegativeAndDispatchControls() {
         fputs("FAIL negative control: disabled Cmd+O must be rejected\n", stderr); exit(1)
     }
 
-    // 3. Key-equivalent dispatch control with a disposable recording target.
-    let dispatchMenu = NSMenu(title: "Main")
+    // 3. Negative control: conflicting Cmd+O hidden inside a deeper submenu must FAIL validation (B9-61).
+    let nestedConflictMenu = NSMenu(title: "Main")
     let fileTop3 = NSMenuItem(title: "File", action: nil, keyEquivalent: "")
     let fileSub3 = NSMenu(title: "File")
-    let recorder = RecordingOpenTarget()
-    let recItem = NSMenuItem(title: "Open…", action: #selector(RecordingOpenTarget.recordOpen(_:)), keyEquivalent: "o")
-    recItem.keyEquivalentModifierMask = [.command]
-    recItem.target = recorder
-    fileSub3.addItem(recItem)
+    let goodOpen = NSMenuItem(title: "Open…", action: #selector(NSDocumentController.openDocument(_:)), keyEquivalent: "o")
+    goodOpen.keyEquivalentModifierMask = [.command]
+    fileSub3.addItem(goodOpen)
+    let nestedParent = NSMenuItem(title: "Nested", action: nil, keyEquivalent: "")
+    let nestedSub = NSMenu(title: "Nested")
+    let rogueOpen = NSMenuItem(title: "Rogue", action: #selector(RecordingOpenTarget.recordOpen(_:)), keyEquivalent: "o")
+    rogueOpen.keyEquivalentModifierMask = [.command]
+    nestedSub.addItem(rogueOpen)
+    nestedParent.submenu = nestedSub
+    fileSub3.addItem(nestedParent)
     fileTop3.submenu = fileSub3
-    dispatchMenu.addItem(fileTop3)
-    guard let cmdOEvent = NSEvent.keyEvent(
-        with: .keyDown,
-        location: .zero,
-        modifierFlags: [.command],
-        timestamp: 0,
-        windowNumber: 0,
-        context: nil,
-        characters: "o",
-        charactersIgnoringModifiers: "o",
-        isARepeat: false,
-        keyCode: 31
-    ), dispatchMenu.performKeyEquivalent(with: cmdOEvent), recorder.openCount == 1 else {
-        fputs("FAIL key-equivalent dispatch control for Cmd+O\n", stderr); exit(1)
+    nestedConflictMenu.addItem(fileTop3)
+    if case .success = validateOpenShortcut(in: nestedConflictMenu, requireResponderRouting: false) {
+        fputs("FAIL negative control: duplicate Cmd+O in nested submenu must be rejected\n", stderr); exit(1)
     }
-    print("PASS DocumentMenuIntegration controls (extra-modifier rejected, disabled rejected, Cmd+O dispatched)")
+
+    print("PASS DocumentMenuIntegration controls (extra-modifier, disabled, and nested Cmd+O conflict rejected)")
 }
 
 private func checkMenu(_ stage: String) {
-    let main = NSApplication.shared.mainMenu
+    guard let main = NSApplication.shared.mainMenu else {
+        fputs("FAIL document menu: \(stage) missing mainMenu\n", stderr)
+        exit(1)
+    }
     DocumentMenuPolicy.reconcile(main)
-    let items = main?.items.compactMap(\.submenu).flatMap(\.items) ?? []
+    let items = collectAllMenuItems(in: main)
     let recentItems = items.filter { $0.title == "Probe Recent" }
-    guard recentItems.count == 1 else {
-        fputs("FAIL document menu: \(stage) expected 1 Probe Recent submenu (found \(recentItems.count))\n", stderr)
+    guard recentItems.count == 1,
+          let recentSubmenu = recentItems[0].submenu,
+          !recentSubmenu.items.isEmpty,
+          let clearItem = recentSubmenu.items.first(where: { $0.title == NSLocalizedString("Clear Menu", comment: "") }),
+          clearItem.action != nil else {
+        fputs("FAIL document menu: \(stage) expected 1 Probe Recent submenu containing an actionable Clear Menu item (found \(recentItems.count))\n", stderr)
         exit(1)
     }
     switch validateOpenShortcut(in: main, requireResponderRouting: true) {
     case .success:
-        print("PASS SwiftUI document menu: \(stage), one enabled exact Cmd+O (-> openDocument: with responder) and one Recent")
+        // Dispatch a real Cmd+O key event through NSApp.mainMenu and assert it actually reaches
+        // NSDocumentController.openDocument(_:) exactly once without popping an open panel (B9-61).
+        guard let cmdOEvent = makeCmdOKeyEvent() else {
+            fputs("FAIL document menu: \(stage) could not synthesize Cmd+O event\n", stderr)
+            exit(1)
+        }
+        var handled = false
+        OpenDocumentInterceptor.withInterception {
+            handled = main.performKeyEquivalent(with: cmdOEvent)
+        }
+        guard handled, OpenDocumentInterceptor.hitCount == 1 else {
+            fputs("FAIL document menu: \(stage) real mainMenu Cmd+O dispatch failed (handled=\(handled), openDocumentHits=\(OpenDocumentInterceptor.hitCount))\n", stderr)
+            exit(1)
+        }
+        print("PASS SwiftUI document menu: \(stage), real mainMenu Cmd+O dispatched openDocument: exactly once and Probe Recent submenu verified")
     case .failure(let err):
         fputs("FAIL document menu: \(stage) — \(err.message)\n", stderr)
         exit(1)
