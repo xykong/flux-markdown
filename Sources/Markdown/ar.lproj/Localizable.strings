@@ -484,3 +484,14 @@
 "%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files." = "تعذر فتح %d ملفات. تحقق من أنها ملفات Markdown قابلة للقراءة ضمن حد 32 ميغابايت، أو اختر ملفات أخرى.";
 "Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings." = "إحصاءات الاستخدام مفعّلة: معرّف تثبيت عشوائي وإصدارات التطبيق والنظام وبنية المعالج والمنطقة الزمنية ووقت القراءة اليومي وعدد مرات العرض وقياس الاستخدام الأول. دون أسماء أو محتوى المستندات. يمكنك إيقافها في الإعدادات.";
 "Another window updated this Issue conflict. Review the latest link and choose again." = "قامت نافذة أخرى بتحديث تعارض هذا البلاغ. راجع أحدث رابط واختر مرة أخرى.";
+
+/* Round 8 Host App Quick Look, Follow-up & Feedback Controls */
+"Try selecting the file in Finder and pressing Space." = "جرّب تحديد الملف في Finder والضغط على مفتاح المسافة.";
+"Quick Look registration repaired with warnings" = "تم إصلاح تسجيل نظرة سريعة مع تحذيرات";
+"Registration completed, but resetting the Quick Look cache did not finish cleanly. Try selecting the file in Finder and pressing Space, or test Quick Look now." = "اكتمل التسجيل، لكن إعادة تعيين ذاكرة التخزين المؤقت لنظرة سريعة لم تكتمل بنجاح. جرّب تحديد الملف في Finder والضغط على مفتاح المسافة، أو اختبر نظرة سريعة الآن.";
+"Default Markdown editor handlers could not be fully verified after registration. Check Open With in Finder if needed." = "تعذر التحقق الكامل من معالجات محرر Markdown الافتراضية بعد التسجيل. تحقّق من خيار «فتح باستخدام» في Finder عند الحاجة.";
+"Registration completed with a non-fatal system warning. Try selecting the file in Finder and pressing Space, or test Quick Look now." = "اكتمل التسجيل مع تحذير نظام غير حرج. جرّب تحديد الملف في Finder والضغط على مفتاح المسافة، أو اختبر نظرة سريعة الآن.";
+"The installed extension rendered the test document." = "عرضت الإضافة المثبتة مستند الاختبار.";
+"More replies remain; checking will continue shortly." = "لا تزال هناك ردود إضافية؛ سيتواصل الفحص قريبًا.";
+"Reset Diagnostics" = "إعادة تعيين التشخيص";
+"New Report" = "تقرير جديد";

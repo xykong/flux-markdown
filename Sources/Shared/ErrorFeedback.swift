@@ -837,6 +837,10 @@ final class RendererErrorRegistry {
         stagedCaptureSettingsOverrides = nil
         return true
     }
+    func hasRendererIncident(kind: FailureKind) -> Bool {
+        rendererOrder.contains { incidents[$0]?.kind == kind }
+    }
+
     func nativeFailure(
         _ kind: FailureKind,
         error: Error? = nil,

@@ -4,6 +4,7 @@ import os.log
 
 struct WindowAccessor: NSViewRepresentable {
     var fileURL: URL? = nil
+    var onWindowAttached: ((NSWindow) -> Void)? = nil
     private final class DeferredPlacementBinding: NSObject {
         let url: URL
         let id: UUID
@@ -145,6 +146,7 @@ struct WindowAccessor: NSViewRepresentable {
     func makeNSView(context: Context) -> WindowObservingView {
         let view = WindowObservingView()
         view.onWindowAttach = { window in
+            onWindowAttached?(window)
             window.minSize = Self.minimumRestorableWindowSize
             let preAttachFrame = Self.takePreAttachSearchFrame(for: window)
 

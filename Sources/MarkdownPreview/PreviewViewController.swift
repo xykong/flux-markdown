@@ -94,11 +94,6 @@ class InteractiveWebView: NativeMagnifyingWebView {
 
 }
 
-enum ViewMode {
-    case preview
-    case source
-}
-
 enum QuickLookReloadOutcome: Equatable {
     case succeeded
     case failed

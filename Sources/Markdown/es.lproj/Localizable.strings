@@ -489,3 +489,14 @@
 "%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files." = "No se pudieron abrir %d archivos. Compruebe que sean archivos Markdown legibles dentro del límite de 32 MB o elija otros archivos.";
 "Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings." = "Las estadísticas de uso están activadas: identificador aleatorio de instalación, versiones de la app y del sistema, arquitectura de CPU, zona horaria, tiempo de lectura diario, recuentos de vistas y medición de primer uso. Sin nombres ni contenidos de documentos. Puede desactivarlas en Ajustes.";
 "Another window updated this Issue conflict. Review the latest link and choose again." = "Otra ventana actualizó este conflicto de Issue. Revisa el enlace más reciente y vuelve a elegir.";
+
+/* Round 8 Host App Quick Look, Follow-up & Feedback Controls */
+"Try selecting the file in Finder and pressing Space." = "Seleccione el archivo en el Finder y pulse Espacio.";
+"Quick Look registration repaired with warnings" = "Registro de Quick Look reparado con advertencias";
+"Registration completed, but resetting the Quick Look cache did not finish cleanly. Try selecting the file in Finder and pressing Space, or test Quick Look now." = "El registro se completó, pero el restablecimiento de la caché de Quick Look no terminó correctamente. Seleccione el archivo en el Finder y pulse Espacio, o pruebe Quick Look ahora.";
+"Default Markdown editor handlers could not be fully verified after registration. Check Open With in Finder if needed." = "No se pudieron verificar completamente los editores de Markdown predeterminados tras el registro. Compruebe «Abrir con» en el Finder si es necesario.";
+"Registration completed with a non-fatal system warning. Try selecting the file in Finder and pressing Space, or test Quick Look now." = "El registro se completó con una advertencia del sistema no crítica. Seleccione el archivo en el Finder y pulse Espacio, o pruebe Quick Look ahora.";
+"The installed extension rendered the test document." = "La extensión instalada ha renderizado el documento de prueba.";
+"More replies remain; checking will continue shortly." = "Quedan más respuestas por comprobar; la comprobación continuará en breve.";
+"Reset Diagnostics" = "Restablecer diagnósticos";
+"New Report" = "Nuevo informe";

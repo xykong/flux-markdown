@@ -244,7 +244,12 @@ enum WebRendererHost {
     /// Attaches an in-memory CorePrinting generic printer (`PMCreateGenericPrinter`) so PDF export
     /// succeeds even on Macs with zero configured printers (avoiding `-30872 kPMNoDefaultPrinter`).
     /// Returns a cancellation closure that cleans up any staging PDF file if the caller times out.
-    /// Test hook invoked immediately before attempting destination commit inside PDF export.
+    /// Dedicated serial I/O queue for PDF preflight collision/writability checks and staging verification/commit
+    /// so slow volumes or destinations never block the AppKit main thread (H8-06).
+    private static let pdfExportIOQueue = DispatchQueue(label: "com.xykong.Markdown.PDFExportIO", qos: .userInitiated)
+    /// Test hook invoked on `pdfExportIOQueue` before preflight checks (H8-06).
+    static var beforePDFExportPreflightHook: (() -> Void)?
+    /// Test hook invoked on `pdfExportIOQueue` immediately before attempting destination commit inside PDF export.
     static var beforePDFDestinationCommitHook: (() -> Void)?
 
     @discardableResult
@@ -259,81 +264,99 @@ enum WebRendererHost {
                           onRunnerCreated: ((@escaping () -> Void) -> Void)? = nil,
                           completion: @escaping (Bool) -> Void) -> () -> Void {
         dispatchPrecondition(condition: .onQueue(.main))
-        if isProtectedOutputCollision(
-            destinationURL: destinationURL,
-            protectedInputURLs: protectedInputURLs,
-            protectedInputIdentity: protectedInputIdentity
-        ) {
-            DispatchQueue.main.async { completion(false) }
-            return {}
-        }
         let parentDir = destinationURL.deletingLastPathComponent()
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: parentDir.path, isDirectory: &isDir),
-              isDir.boolValue,
-              FileManager.default.isWritableFile(atPath: parentDir.path) else {
-            DispatchQueue.main.async { completion(false) }
-            return {}
-        }
-
         let stagingURL = parentDir
             .appendingPathComponent(".flux-pdf-\(UUID().uuidString).pdf")
-
-        // Build a fresh NSPrintInfo — do NOT use NSPrintInfo.shared to avoid the
-        // no-printer imageable-area scaling bug.
-        let printInfo = NSPrintInfo(dictionary: [
-            .jobDisposition: NSPrintInfo.JobDisposition.save,
-            .jobSavingURL: stagingURL,
-        ])
-        printInfo.paperSize = paperSize
-        printInfo.horizontalPagination = .fit
-        printInfo.verticalPagination = .automatic
-        printInfo.topMargin    = 0
-        printInfo.bottomMargin = 0
-        printInfo.leftMargin   = 0
-        printInfo.rightMargin  = 0
-        printInfo.isHorizontallyCentered = false
-        printInfo.isVerticallyCentered   = false
-
-        let session = PMPrintSession(printInfo.pmPrintSession())
-        let settings = PMPrintSettings(printInfo.pmPrintSettings())
-        var genericPrinter: PMPrinter?
-        if PMCreateGenericPrinter(&genericPrinter) == noErr, let printer = genericPrinter {
-            _ = PMSessionSetCurrentPMPrinter(session, printer)
-            _ = PMRelease(PMObject(printer))
-        }
-        _ = PMSessionSetDestination(
-            session,
-            settings,
-            PMDestinationType(kPMDestinationFile),
-            kPMDocumentFormatPDF as CFString,
-            stagingURL as CFURL
-        )
-        printInfo.updateFromPMPrintSettings()
-
-        let printOperation = webView.printOperation(with: printInfo)
-        printOperation.showsPrintPanel    = false
-        printOperation.showsProgressPanel = false
-        printOperation.view?.frame = NSRect(origin: .zero, size: paperSize)
 
         let runner = PDFPrintOperationRunner(
             stagingURL: stagingURL,
             destinationURL: destinationURL,
             protectedInputURLs: protectedInputURLs,
             protectedInputIdentity: protectedInputIdentity,
+            ioQueue: pdfExportIOQueue,
             arbiter: arbiter,
             beginCommit: beginCommit,
             completion: completion
         )
         let cancel: () -> Void = { runner.cancelAndCleanup() }
-        // Register cancellation BEFORE starting the print operation so an immediate timeout
+        // Register cancellation BEFORE starting async preflight/print so an immediate timeout
         // cannot miss cleanup ownership (H14).
         onRunnerCreated?(cancel)
         guard !arbiter.isCancelled else {
             cancel()
             return cancel
         }
-        runner.start(printOperation, for: window)
+
+        let preflightHook = beforePDFExportPreflightHook
+        pdfExportIOQueue.async { [weak webView, weak window] in
+            preflightHook?()
+            guard !arbiter.isCancelled else { return }
+            let resolvedIdentity = protectedInputIdentity
+                ?? protectedInputURLs.compactMap { BoundedFileReader.revision(at: $0)?.identity }.first
+            runner.updateProtectedInputIdentity(resolvedIdentity)
+            let isCollision = isProtectedOutputCollision(
+                destinationURL: destinationURL,
+                protectedInputURLs: protectedInputURLs,
+                protectedInputIdentity: resolvedIdentity
+            )
+            var isDir: ObjCBool = false
+            let parentWritable = !isCollision
+                && FileManager.default.fileExists(atPath: parentDir.path, isDirectory: &isDir)
+                && isDir.boolValue
+                && FileManager.default.isWritableFile(atPath: parentDir.path)
+
+            DispatchQueue.main.async {
+                guard !arbiter.isCancelled else {
+                    runner.cancelAndCleanup()
+                    return
+                }
+                guard parentWritable, let webView, let window, webView.window === window else {
+                    if arbiter.tryCancelBeforeCommit() {
+                        completion(false)
+                    }
+                    return
+                }
+
+                // Build a fresh NSPrintInfo — do NOT use NSPrintInfo.shared to avoid the
+                // no-printer imageable-area scaling bug.
+                let printInfo = NSPrintInfo(dictionary: [
+                    .jobDisposition: NSPrintInfo.JobDisposition.save,
+                    .jobSavingURL: stagingURL,
+                ])
+                printInfo.paperSize = paperSize
+                printInfo.horizontalPagination = .fit
+                printInfo.verticalPagination = .automatic
+                printInfo.topMargin    = 0
+                printInfo.bottomMargin = 0
+                printInfo.leftMargin   = 0
+                printInfo.rightMargin  = 0
+                printInfo.isHorizontallyCentered = false
+                printInfo.isVerticallyCentered   = false
+
+                let session = PMPrintSession(printInfo.pmPrintSession())
+                let settings = PMPrintSettings(printInfo.pmPrintSettings())
+                var genericPrinter: PMPrinter?
+                if PMCreateGenericPrinter(&genericPrinter) == noErr, let printer = genericPrinter {
+                    _ = PMSessionSetCurrentPMPrinter(session, printer)
+                    _ = PMRelease(PMObject(printer))
+                }
+                _ = PMSessionSetDestination(
+                    session,
+                    settings,
+                    PMDestinationType(kPMDestinationFile),
+                    kPMDocumentFormatPDF as CFString,
+                    stagingURL as CFURL
+                )
+                printInfo.updateFromPMPrintSettings()
+
+                let printOperation = webView.printOperation(with: printInfo)
+                printOperation.showsPrintPanel    = false
+                printOperation.showsProgressPanel = false
+                printOperation.view?.frame = NSRect(origin: .zero, size: paperSize)
+
+                runner.start(printOperation, for: window)
+            }
+        }
         return cancel
     }
 }
@@ -399,7 +422,9 @@ private final class PDFPrintOperationRunner: NSObject {
     private let stagingURL: URL
     private let destinationURL: URL
     private let protectedInputURLs: [URL]
-    private let protectedInputIdentity: FileIdentity?
+    private let identityLock = NSLock()
+    private var protectedInputIdentity: FileIdentity?
+    private let ioQueue: DispatchQueue
     private let beginCommit: (() -> Bool)?
     private let completion: (Bool) -> Void
 
@@ -408,6 +433,7 @@ private final class PDFPrintOperationRunner: NSObject {
         destinationURL: URL,
         protectedInputURLs: [URL],
         protectedInputIdentity: FileIdentity?,
+        ioQueue: DispatchQueue,
         arbiter: PDFPublicationArbiter,
         beginCommit: (() -> Bool)?,
         completion: @escaping (Bool) -> Void
@@ -416,9 +442,22 @@ private final class PDFPrintOperationRunner: NSObject {
         self.destinationURL = destinationURL
         self.protectedInputURLs = protectedInputURLs
         self.protectedInputIdentity = protectedInputIdentity
+        self.ioQueue = ioQueue
         self.arbiter = arbiter
         self.beginCommit = beginCommit
         self.completion = completion
+    }
+
+    func updateProtectedInputIdentity(_ identity: FileIdentity?) {
+        identityLock.lock()
+        protectedInputIdentity = identity
+        identityLock.unlock()
+    }
+
+    private func currentProtectedInputIdentity() -> FileIdentity? {
+        identityLock.lock()
+        defer { identityLock.unlock() }
+        return protectedInputIdentity
     }
 
     func start(_ printOperation: NSPrintOperation, for window: NSWindow) {
@@ -446,67 +485,70 @@ private final class PDFPrintOperationRunner: NSObject {
         let staging = stagingURL
         let destination = destinationURL
         let protectedURLs = protectedInputURLs
-        let protectedIdentity = protectedInputIdentity
+        let protectedIdentity = currentProtectedInputIdentity()
         let beginCommit = self.beginCommit
         let callback = completion
+        let commitHook = WebRendererHost.beforePDFDestinationCommitHook
         DispatchQueue.main.async {
             Self.activeRunners.remove(self)
-            let fm = FileManager.default
-            defer { try? fm.removeItem(at: staging) }
-            guard !self.arbiter.isCancelled else { return }
+            self.ioQueue.async {
+                let fm = FileManager.default
+                defer { try? fm.removeItem(at: staging) }
+                guard !self.arbiter.isCancelled else { return }
 
-            let attrs = try? fm.attributesOfItem(atPath: staging.path)
-            let fileSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
-            guard success && fileSize > 0 else {
-                if self.arbiter.tryCancelBeforeCommit() {
+                let attrs = try? fm.attributesOfItem(atPath: staging.path)
+                let fileSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+                guard success && fileSize > 0 else {
+                    if self.arbiter.tryCancelBeforeCommit() {
+                        try? fm.removeItem(at: staging)
+                        DispatchQueue.main.async { callback(false) }
+                    }
+                    return
+                }
+                // Re-verify destination is not a directory or a protected input file right before replacing.
+                guard !WebRendererHost.isProtectedOutputCollision(
+                    destinationURL: destination,
+                    protectedInputURLs: protectedURLs,
+                    protectedInputIdentity: protectedIdentity
+                ) else {
+                    if self.arbiter.tryCancelBeforeCommit() {
+                        try? fm.removeItem(at: staging)
+                        DispatchQueue.main.async { callback(false) }
+                    }
+                    return
+                }
+
+                commitHook?()
+                // Arbitrate destination commit atomically against external timeout/cancellation.
+                guard self.arbiter.tryBeginCommit() else {
                     try? fm.removeItem(at: staging)
-                    callback(false)
+                    return
                 }
-                return
-            }
-            // Re-verify destination is not a directory or a protected input file right before replacing.
-            guard !WebRendererHost.isProtectedOutputCollision(
-                destinationURL: destination,
-                protectedInputURLs: protectedURLs,
-                protectedInputIdentity: protectedIdentity
-            ) else {
-                if self.arbiter.tryCancelBeforeCommit() {
+                if let beginCommit, !beginCommit() {
+                    _ = self.arbiter.finishCommit(succeeded: false)
                     try? fm.removeItem(at: staging)
-                    callback(false)
+                    return
                 }
-                return
-            }
 
-            WebRendererHost.beforePDFDestinationCommitHook?()
-            // Arbitrate destination commit atomically against external timeout/cancellation.
-            guard self.arbiter.tryBeginCommit() else {
-                try? fm.removeItem(at: staging)
-                return
-            }
-            if let beginCommit, !beginCommit() {
-                _ = self.arbiter.finishCommit(succeeded: false)
-                try? fm.removeItem(at: staging)
-                return
-            }
-
-            let committed: Bool
-            do {
-                if fm.fileExists(atPath: destination.path) {
-                    _ = try fm.replaceItemAt(destination, withItemAt: staging)
-                } else {
-                    try fm.moveItem(at: staging, to: destination)
+                let committed: Bool
+                do {
+                    if fm.fileExists(atPath: destination.path) {
+                        _ = try fm.replaceItemAt(destination, withItemAt: staging)
+                    } else {
+                        try fm.moveItem(at: staging, to: destination)
+                    }
+                    committed = true
+                } catch {
+                    committed = false
                 }
-                committed = true
-            } catch {
-                committed = false
+                // Remove staging BEFORE invoking callback because CLI exitHandler may terminate the process
+                // immediately before an enclosing `defer` can run.
+                if !committed {
+                    try? fm.removeItem(at: staging)
+                }
+                _ = self.arbiter.finishCommit(succeeded: committed)
+                DispatchQueue.main.async { callback(committed) }
             }
-            // Remove staging BEFORE invoking callback because CLI exitHandler may terminate the process
-            // immediately before an enclosing `defer` can run.
-            if !committed {
-                try? fm.removeItem(at: staging)
-            }
-            _ = self.arbiter.finishCommit(succeeded: committed)
-            callback(committed)
         }
     }
 }

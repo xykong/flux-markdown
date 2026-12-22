@@ -230,12 +230,40 @@ private struct ViewModeCommandButton: View {
     }
 }
 
+@MainActor
+private final class ErrorHistoryMenuState: ObservableObject {
+    static let shared = ErrorHistoryMenuState()
+    @Published private(set) var hasReviewableIncident: Bool = ErrorFeedback.hasReviewableIncident
+    private var observer: NSObjectProtocol?
+
+    private init() {
+        observer = NotificationCenter.default.addObserver(
+            forName: ErrorFeedback.historyDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.hasReviewableIncident = ErrorFeedback.hasReviewableIncident
+            }
+        }
+    }
+
+    deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+    }
+}
+
+private final class WeakHostWindowBox {
+    weak var window: NSWindow?
+}
+
 struct MarkdownApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @ObservedObject var preference = AppearancePreference.shared
     @ObservedObject private var readingJourney=ReadingJourneyStore.shared
     @ObservedObject private var feedbackFollowUp = FeedbackFollowUpController.shared
     @ObservedObject private var quickLookSelfTest = QuickLookSelfTest.shared
+    @ObservedObject private var errorHistory = ErrorHistoryMenuState.shared
 
     var body: some Scene {
         WindowGroup {
@@ -313,6 +341,7 @@ struct MarkdownApp: App {
                     FeedbackWindowController.shared.show()
                 }
                 Button(ErrorFeedback.text("Review Last Error…")) { ErrorFeedback.showLatest() }
+                    .disabled(!errorHistory.hasReviewableIncident)
                 Button(ErrorFeedback.text("Clear Error History")) { ErrorFeedback.clearHistory() }
                 Button(NSLocalizedString("Suggest a Feature…", comment: "Feature feedback menu")) {
                     if !NSWorkspace.shared.open(FeedbackIssueLink.feature) {
@@ -399,6 +428,8 @@ private struct DocumentPreviewScene: View {
     @StateObject private var starReminder = StarReminderSession()
     @State private var toolbarToast: ToolbarToastState?
     @State private var nativeToolbarTrailingInset: CGFloat = 10
+    @State private var trackedFileURL: URL?
+    @State private var hostWindowBox = WeakHostWindowBox()
 
     private let initialContentSize: CGSize
     private let reloadSuccessToastMessage = NSLocalizedString("Document reloaded", comment: "Reload success toast")
@@ -423,8 +454,8 @@ private struct DocumentPreviewScene: View {
         VStack(spacing: 0) {
         ZStack(alignment: .topTrailing) {
             MarkdownWebView(
-                content: file.document.text,
-                isTruncated: file.document.isTruncated,
+                content: file.document.effectiveText,
+                isTruncated: file.document.effectiveIsTruncated,
                 fileURL: file.fileURL,
                 appearanceMode: preference.currentMode,
                 viewMode: viewMode,
@@ -440,7 +471,10 @@ private struct DocumentPreviewScene: View {
                 defaultCopyFormat: preference.defaultCopyFormat,
                 contentsSide: preference.contentsSide,
                 nativeToolbarWidth: nativeToolbarWidth,
-                starReminder: starReminder
+                starReminder: starReminder,
+                onDiskReload: { text, isTruncated, originalData in
+                    file.document.recordDiskReload(text: text, isTruncated: isTruncated, originalData: originalData)
+                }
             )
 
             if let version = DisplayVersion.text(in: .main) {
@@ -546,7 +580,16 @@ private struct DocumentPreviewScene: View {
         }
         .onDisappear { starReminder.invalidate() }
         .onChange(of: file.fileURL) { url in
+            let previousURL = trackedFileURL
+            trackedFileURL = url
             if let url { RecentDocumentHistory.shared.record(url) }
+            let isActive = hostWindowBox.window.map { $0.isKeyWindow || $0.isMainWindow }
+                ?? (url != nil && NSDocumentController.shared.currentDocument?.fileURL == url)
+            UpdateRestorationManager.shared.handleMountedDocumentURLChange(
+                from: previousURL,
+                to: url,
+                isActiveWindow: isActive
+            )
         }
         .onReceive(NotificationCenter.default.publisher(for: ReadingToolbarLayout.notification)) { note in
             guard (note.object as? URL)?.standardizedFileURL == file.fileURL?.standardizedFileURL,
@@ -554,6 +597,7 @@ private struct DocumentPreviewScene: View {
             if nativeToolbarTrailingInset != inset { nativeToolbarTrailingInset = inset }
         }
         .onAppear {
+            trackedFileURL = file.fileURL
             if let fileURL = file.fileURL {
                 RecentDocumentHistory.shared.record(fileURL)
                 UpdateRestorationManager.shared.saveLastOpenedFile(url: fileURL)
@@ -569,7 +613,9 @@ private struct DocumentPreviewScene: View {
         )
         .environmentObject(preference)
         .background(DocumentPathContext(url: file.fileURL))
-        .background(WindowAccessor(fileURL: file.fileURL))
+        .background(WindowAccessor(fileURL: file.fileURL, onWindowAttached: { window in
+            hostWindowBox.window = window
+        }))
         .background(ToolbarFeedbackObserver { result in
             switch result {
             case .reloadSuccess:

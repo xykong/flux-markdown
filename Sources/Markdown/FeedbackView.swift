@@ -24,23 +24,40 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         didSet {
             if oldValue != diagnostics {
                 diagnosticsEditRevision &+= 1
+                if !isApplyingGeneratedDiagnostics && hasInitializedDiagnostics {
+                    userEditedDiagnostics = true
+                }
             }
         }
     }
     @Published var status = ""
+    @Published private(set) var hasInitializedDiagnostics = false
+    private var userEditedDiagnostics = false
+    private var isApplyingGeneratedDiagnostics = false
     var diagnosticsEditRevision: UInt64 = 0
     var explicitDiagnosticsChoice = false
-    /// Tracks the last auto-generated diagnostic snapshot so Clear Settings History never clobbers
-    /// manual edits made by the user in the writable diagnostics editor (H7-15).
+    /// Tracks the last auto-generated diagnostic snapshot so Clear Settings History and late async
+    /// Quick Look checks never overwrite manual edits—including deleting all text to `""` (H7-15, H8-26).
     var lastGeneratedDiagnostics = ""
 
     var hasUserEditedDiagnostics: Bool {
-        !diagnostics.isEmpty && diagnostics != lastGeneratedDiagnostics
+        userEditedDiagnostics
     }
 
     func applyGeneratedDiagnostics(_ generated: String) {
+        isApplyingGeneratedDiagnostics = true
         lastGeneratedDiagnostics = generated
         diagnostics = generated
+        hasInitializedDiagnostics = true
+        userEditedDiagnostics = false
+        isApplyingGeneratedDiagnostics = false
+    }
+
+    /// Appends late async Quick Look diagnostic summary only if diagnostics have not been edited
+    /// since `expectedBase` was applied (preserving explicit empty edits, H8-26).
+    func appendAsyncDiagnosticsIfUnedited(_ summary: String, expectingBase expectedBase: String) {
+        guard !userEditedDiagnostics, hasInitializedDiagnostics, diagnostics == expectedBase else { return }
+        applyGeneratedDiagnostics(expectedBase + summary)
     }
 
     /// Applies the outcome of Clear Settings History without overwriting user-edited diagnostic notes (H7-15).
@@ -86,14 +103,24 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     func reset() {
+        isApplyingGeneratedDiagnostics = true
         includeDiagnostics = true
         trackingIncident = ErrorIncident(kind: .general, source: .app, phase: .started, environment: DiagnosticEnvironment.current())
         notes = ""
         diagnostics = ""
         lastGeneratedDiagnostics = ""
         status = ""
+        hasInitializedDiagnostics = false
+        userEditedDiagnostics = false
         diagnosticsEditRevision = 0
         explicitDiagnosticsChoice = false
+        isApplyingGeneratedDiagnostics = false
+    }
+
+    /// Starts a fresh independent general report with a new incident UUID without untracking
+    /// a previously opened pending report in `My Feedback` (H8-19).
+    func startNewReport() {
+        reset()
     }
 }
 
@@ -217,6 +244,13 @@ struct FeedbackView: View {
             }
             HStack {
                 Button(feedbackText("Clear Settings History…")) { clearConfirmation = true }
+                Button(feedbackText("Reset Diagnostics")) {
+                    refresh()
+                }
+                Button(feedbackText("New Report")) {
+                    draft.startNewReport()
+                    refresh()
+                }
                 Button(feedbackText("Discard Draft")) {
                     followUp.untrack(draft.trackingIncident.id)
                     draft.reset()
@@ -253,13 +287,16 @@ struct FeedbackView: View {
     }
 
     private func refreshIfNeeded() {
-        if draft.diagnostics.isEmpty { refresh() }
+        // Only auto-populate on initial open, preserving an explicit empty edit across reopen (H8-26).
+        if !draft.hasInitializedDiagnostics { refresh() }
     }
 
     private func refresh() {
         let preference = AppearancePreference.shared
         preference.observePreferenceChanges()
-        preference.flushSharedPreferences()
+        // Render base report immediately from in-memory snapshot while optional preference persistence
+        // runs asynchronously off the main thread so lock contention never stalls opening Feedback (H8-21).
+        preference.flushSharedPreferencesAsync { _ in }
         var history = preference.history?.snapshot() ?? SettingsHistorySnapshot()
         if preference.history == nil { history.warning = "history-unavailable-or-incomplete" }
         let base = FeedbackReport.markdown(settings: preference.diagnosticSettings,
@@ -270,10 +307,8 @@ struct FeedbackView: View {
         DispatchQueue.global(qos: .utility).async {
             let summary = QuickLookRegistration.diagnosticSummary(fileURL: fileURL)
             DispatchQueue.main.async {
-                // Do not overwrite user edits while the read-only checks are running.
-                if draft.diagnostics == base {
-                    draft.applyGeneratedDiagnostics(base + summary)
-                }
+                // Do not overwrite user edits (including explicit empty edits) while read-only checks ran (H8-26).
+                draft.appendAsyncDiagnosticsIfUnedited(summary, expectingBase: base)
             }
         }
     }

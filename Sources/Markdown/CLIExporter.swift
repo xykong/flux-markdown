@@ -197,6 +197,11 @@ final class CLIExporter: NSObject {
     private var deadlineTimer: DispatchSourceTimer?
     private var activePrintArbiter: PDFPublicationArbiter?
     private var cancelActivePrint: (() -> Void)?
+    private var loadedRenderingPreferences: WebRendererHost.RenderingPreferences?
+    /// Injectable read-only rendering preferences snapshot provider (defaults to non-migrating `readOnly()`, H8-08/H8-09).
+    var renderingPreferencesProvider: () -> WebRendererHost.RenderingPreferences = {
+        WebRendererHost.RenderingPreferences.readOnly()
+    }
     /// Test hook invoked inside async `run()` before input/output path resolution so timeout can be tested deterministically.
     var beforePathResolutionHook: (() -> Void)?
 
@@ -277,6 +282,7 @@ final class CLIExporter: NSObject {
         let cancelPrint = cancelActivePrint
         cancelActivePrint = nil
         activePrintArbiter = nil
+        let cachedLanguage = loadedRenderingPreferences?.uiLanguage ?? "unknown"
         stateLock.unlock()
 
         timer?.cancel()
@@ -293,7 +299,9 @@ final class CLIExporter: NSObject {
                 stage: stage,
                 error: error,
                 reason: reason,
-                renderingBlocker: renderingBlocker
+                renderingBlocker: renderingBlocker,
+                languagePreference: cachedLanguage,
+                fastInMemory: fromTimeout
             )
         }
         exitHandler(exitCode)
@@ -331,9 +339,16 @@ final class CLIExporter: NSObject {
         let cwd = currentDirectory
         let rawInput = rawInputURL
         let pathHook = beforePathResolutionHook
+        let prefsProvider = renderingPreferencesProvider
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            pathHook?()
+            // Read non-migrating preferences on the worker queue AFTER the wall-clock timer is armed (H8-08, H8-09).
+            let prefs = prefsProvider()
             guard let self, !self.isFinished() else { return }
+            self.stateLock.lock()
+            self.loadedRenderingPreferences = prefs
+            self.stateLock.unlock()
+            pathHook?()
+            guard !self.isFinished() else { return }
 
             if let outputPath, outputPath.isEmpty {
                 self.handleValidationFailure(.emptyPath)
@@ -439,6 +454,7 @@ final class CLIExporter: NSObject {
 
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.isFinished() else { return }
+                LocalizationManager.bootstrapInProcess(initialPreference: prefs.uiLanguage)
                 self.resolvedInputURL = resolved
                 self.outputURL = resolvedOutput
                 self.inputIdentity = identity
@@ -561,8 +577,12 @@ final class CLIExporter: NSObject {
         }
         let safeArg = String(jsonArray.dropFirst().dropLast())
 
-        let pref = AppearancePreference.shared
-        let fontSize = pref.baseFontSize
+        // Use the immutable non-migrating snapshot captured in `run()` so CLI export never creates
+        // or migrates the writable preference store (H8-08).
+        stateLock.lock()
+        let pref = loadedRenderingPreferences ?? renderingPreferencesProvider()
+        stateLock.unlock()
+        let fontSize = pref.fontSize
         var options: [String: Any] = [
             "context": "app",
             "baseUrl": inputURL.deletingLastPathComponent().path,
@@ -848,13 +868,18 @@ enum CLIErrorGuidance {
         stage: CLIExportStage,
         error: Error? = nil,
         reason: IncidentReason? = nil,
-        renderingBlocker: FailureKind? = nil
+        renderingBlocker: FailureKind? = nil,
+        languagePreference: String? = nil,
+        fastInMemory: Bool = false
     ) -> String {
+        let env = fastInMemory
+            ? DiagnosticEnvironment.fastInMemorySnapshot(languagePreference: languagePreference ?? "unknown")
+            : DiagnosticEnvironment.current(languagePreference: languagePreference)
         var incident = ErrorIncident(
             kind: kind,
             source: .cli,
             error: error,
-            environment: DiagnosticEnvironment.current(),
+            environment: env,
             stage: stage.incidentStage
         )
         if let reason {
@@ -878,9 +903,19 @@ enum CLIErrorGuidance {
         stage: CLIExportStage = .printPDF,
         error: Error? = nil,
         reason: IncidentReason? = nil,
-        renderingBlocker: FailureKind? = nil
+        renderingBlocker: FailureKind? = nil,
+        languagePreference: String? = nil,
+        fastInMemory: Bool = false
     ) {
-        fputs(summary(kind: kind, stage: stage, error: error, reason: reason, renderingBlocker: renderingBlocker) + "\n", stderr)
+        fputs(summary(
+            kind: kind,
+            stage: stage,
+            error: error,
+            reason: reason,
+            renderingBlocker: renderingBlocker,
+            languagePreference: languagePreference,
+            fastInMemory: fastInMemory
+        ) + "\n", stderr)
     }
 
     /// Formats stderr output for an invalid CLI invocation, attaching the safe validation summary
@@ -953,5 +988,42 @@ enum CLIErrorGuidance {
         \(incident.report)
 
         """
+    }
+
+    /// Formats actionable next steps when CLI Quick Look self-test fails before previewing (H8-13).
+    static func formatQuickLookSelfTestSetupFailed() -> String {
+        var incident = ErrorIncident(
+            kind: .quickLook,
+            source: .cli,
+            environment: DiagnosticEnvironment.current(),
+            stage: "self-test-setup"
+        )
+        incident.reason = .resourceUnavailable
+        let nextStep = "The Quick Look self-test could not create its fixture or preview window. Verify the installed FluxMarkdown.app bundle is intact and retry `FluxMarkdown --quicklook-self-test`."
+        return """
+        Stage: self-test-setup
+        Next step: \(nextStep)
+        Report this problem (review before publishing): \(incident.feedbackURL().absoluteString)
+        Safe diagnostic summary (no document content or paths):
+        \(incident.report)
+
+        """
+    }
+
+    /// Maps every `QuickLookSelfTest.Outcome` to distinct CLI machine-readable stdout, stderr guidance,
+    /// and exit code so setup failures and cancellations never masquerade as `unconfirmed` (H8-13).
+    static func formatQuickLookSelfTestResult(outcome: QuickLookSelfTest.Outcome) -> (stdout: String, stderr: String, exitCode: Int32) {
+        switch outcome {
+        case .passed:
+            return ("quicklook_preview=rendered\n", "", 0)
+        case .unconfirmed:
+            return ("quicklook_preview=unconfirmed\n", formatQuickLookSelfTestUnconfirmed(), 1)
+        case .setupFailed:
+            return ("quicklook_preview=setup_failed\n", formatQuickLookSelfTestSetupFailed(), 1)
+        case .cancelled:
+            return ("quicklook_preview=cancelled\n", "Quick Look self-test was cancelled before confirmation.\n", 1)
+        case .alreadyRunning:
+            return ("quicklook_preview=already_running\n", "Quick Look self-test is already running.\n", 1)
+        }
     }
 }

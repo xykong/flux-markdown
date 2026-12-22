@@ -1,6 +1,11 @@
 import Darwin
 import Foundation
 
+enum ViewMode {
+    case preview
+    case source
+}
+
 /// The theme-only fast path is valid only when all parser/style inputs agree.
 struct RenderFeatureConfiguration: Equatable {
     var fontSize: Double

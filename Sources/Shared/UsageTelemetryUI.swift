@@ -15,10 +15,12 @@ extension UsageTelemetry {
         let titleKey = requestedEnabled ? "Turn On Usage Statistics" : "Turn Off Usage Statistics"
         let guidanceKey = incident.guidance
         let retryAction: () -> Void = {
-            if telemetry.setEnabled(requestedEnabled) {
-                onSuccess?(requestedEnabled)
-            } else {
-                showPreferenceFailure(requestedEnabled: requestedEnabled, telemetry: telemetry, onSuccess: onSuccess)
+            telemetry.setEnabledAsync(requestedEnabled) { saved in
+                if saved {
+                    onSuccess?(requestedEnabled)
+                } else {
+                    showPreferenceFailure(requestedEnabled: requestedEnabled, telemetry: telemetry, onSuccess: onSuccess)
+                }
             }
         }
         if let testPresenter = preferenceFailurePresenterForTesting {

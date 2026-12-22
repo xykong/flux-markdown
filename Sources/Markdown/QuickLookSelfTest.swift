@@ -221,7 +221,7 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             case .passed:
                 let alert = NSAlert()
                 alert.messageText = NSLocalizedString("Quick Look preview verified", comment: "QuickLook probe result")
-                alert.informativeText = NSLocalizedString("The installed extension rendered the test document. Your default editor was preserved.", comment: "QuickLook probe guidance")
+                alert.informativeText = NSLocalizedString("The installed extension rendered the test document.", comment: "QuickLook probe guidance")
                 alert.runModal()
             }
         }

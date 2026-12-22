@@ -489,3 +489,14 @@
 "%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files." = "有 %d 个文件无法打开。请检查它们是否为 32 MB 以内的可读 Markdown 文件，或选择其他文件。";
 "Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings." = "使用统计已开启：包含随机安装标识符、应用/系统版本、CPU 架构、系统时区、每日阅读时长、查看次数及首次使用统计，不包含文档名称或内容。您可在“设置”中关闭。";
 "Another window updated this Issue conflict. Review the latest link and choose again." = "另一个窗口已更新此 Issue 冲突。请查看最新关联后重新选择。";
+
+/* Round 8 Host App Quick Look, Follow-up & Feedback Controls */
+"Try selecting the file in Finder and pressing Space." = "请在访达中选中文件并按空格键重试。";
+"Quick Look registration repaired with warnings" = "快速查看注册已修复（含警告）";
+"Registration completed, but resetting the Quick Look cache did not finish cleanly. Try selecting the file in Finder and pressing Space, or test Quick Look now." = "注册已完成，但重置快速查看缓存未能正常完成。请在访达中选中文件并按空格键尝试，或立即测试快速查看。";
+"Default Markdown editor handlers could not be fully verified after registration. Check Open With in Finder if needed." = "注册后未能完全验证默认的 Markdown 编辑器关联。如有需要，请在访达的“打开方式”中确认。";
+"Registration completed with a non-fatal system warning. Try selecting the file in Finder and pressing Space, or test Quick Look now." = "注册已完成，但出现非致命系统警告。请在访达中选中文件并按空格键尝试，或立即测试快速查看。";
+"The installed extension rendered the test document." = "已安装的扩展成功渲染了测试文档。";
+"More replies remain; checking will continue shortly." = "仍有更多回复待同步，稍后将继续检查。";
+"Reset Diagnostics" = "重置诊断信息";
+"New Report" = "新建报告";

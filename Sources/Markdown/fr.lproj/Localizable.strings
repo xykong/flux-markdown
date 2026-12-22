@@ -489,3 +489,14 @@
 "%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files." = "%d fichiers n’ont pas pu être ouverts. Vérifiez qu’il s’agit de fichiers Markdown lisibles dans la limite de 32 Mo, ou choisissez d’autres fichiers.";
 "Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings." = "Les statistiques d’utilisation sont activées : identifiant d’installation aléatoire, versions de l’app et du système, architecture CPU, fuseau horaire, temps de lecture quotidien, nombre de vues et mesure de première utilisation. Aucun nom ni contenu de document. Vous pouvez désactiver cette option dans Réglages.";
 "Another window updated this Issue conflict. Review the latest link and choose again." = "Une autre fenêtre a mis à jour ce conflit d’Issue. Vérifiez le lien le plus récent et choisissez à nouveau.";
+
+/* Round 8 Host App Quick Look, Follow-up & Feedback Controls */
+"Try selecting the file in Finder and pressing Space." = "Sélectionnez le fichier dans le Finder et appuyez sur Espace.";
+"Quick Look registration repaired with warnings" = "Enregistrement Quick Look réparé avec avertissements";
+"Registration completed, but resetting the Quick Look cache did not finish cleanly. Try selecting the file in Finder and pressing Space, or test Quick Look now." = "L’enregistrement est terminé, mais la réinitialisation du cache Quick Look ne s’est pas terminée correctement. Sélectionnez le fichier dans le Finder et appuyez sur Espace, ou testez Quick Look maintenant.";
+"Default Markdown editor handlers could not be fully verified after registration. Check Open With in Finder if needed." = "Les associations d’éditeur Markdown par défaut n’ont pas pu être entièrement vérifiées après l’enregistrement. Vérifiez « Ouvrir avec » dans le Finder si nécessaire.";
+"Registration completed with a non-fatal system warning. Try selecting the file in Finder and pressing Space, or test Quick Look now." = "L’enregistrement s’est terminé avec un avertissement système non bloquant. Sélectionnez le fichier dans le Finder et appuyez sur Espace, ou testez Quick Look maintenant.";
+"The installed extension rendered the test document." = "L’extension installée a affiché le document de test.";
+"More replies remain; checking will continue shortly." = "D’autres réponses restent à vérifier ; la vérification reprendra bientôt.";
+"Reset Diagnostics" = "Réinitialiser les diagnostics";
+"New Report" = "Nouveau rapport";

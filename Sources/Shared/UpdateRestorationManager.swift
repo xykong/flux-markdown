@@ -36,6 +36,23 @@ public class UpdateRestorationManager {
         store.synchronize()
     }
 
+    /// Updates the persisted restoration target when a mounted document scene's URL changes
+    /// (rename A -> B or untitled first save nil -> B) without letting an unrelated background
+    /// window steal restoration ownership from the currently tracked document (H8-33).
+    func handleMountedDocumentURLChange(
+        from oldURL: URL?,
+        to newURL: URL?,
+        isActiveWindow: Bool
+    ) {
+        guard let newURL, newURL.isFileURL else { return }
+        let currentSaved = store.string(forKey: lastOpenedFileKey)
+        if isActiveWindow {
+            saveLastOpenedFile(url: newURL)
+        } else if let oldURL, currentSaved == oldURL.path {
+            saveLastOpenedFile(url: newURL)
+        }
+    }
+
     public func getLastOpenedFile() -> URL? {
         guard let path = store.string(forKey: lastOpenedFileKey) else { return nil }
         guard FileManager.default.fileExists(atPath: path) else {

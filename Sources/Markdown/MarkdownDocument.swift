@@ -2,12 +2,69 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct MarkdownDocument: FileDocument {
-    var text: String
+    /// Thread-safe per-document revision overlay updated when background/manual disk reloads
+    /// read newer bytes so `fileWrapper(configuration:)` serializes the reloaded revision (including
+    /// BOM/non-UTF-8 bytes and TSV truncation refusal) without marking a read-only document dirty (H8-04).
+    private final class DiskReloadOverlay: @unchecked Sendable {
+        struct Revision {
+            let text: String
+            let isTruncated: Bool
+            let originalData: Data?
+        }
+
+        private let lock = NSLock()
+        private var revision: Revision?
+
+        func update(text: String, isTruncated: Bool, originalData: Data?) {
+            lock.lock()
+            revision = Revision(text: text, isTruncated: isTruncated, originalData: originalData)
+            lock.unlock()
+        }
+
+        var current: Revision? {
+            lock.lock()
+            defer { lock.unlock() }
+            return revision
+        }
+    }
+
+    var text: String {
+        didSet { reloadOverlay = DiskReloadOverlay() }
+    }
     var isTruncated = false
     private var originalData: Data?
+    private var reloadOverlay = DiskReloadOverlay()
+
+    var effectiveText: String {
+        reloadOverlay.current?.text ?? text
+    }
+
+    var effectiveIsTruncated: Bool {
+        reloadOverlay.current?.isTruncated ?? isTruncated
+    }
 
     init(text: String = "") {
         self.text = text
+    }
+
+    init(text: String, isTruncated: Bool, originalData: Data?) {
+        self.text = text
+        self.isTruncated = isTruncated
+        self.originalData = originalData
+    }
+
+    /// Synchronizes the backing revision after a validated disk reload without mutating SwiftUI's
+    /// undo/dirty change count for read-only viewing (H8-04).
+    func recordDiskReload(text: String, isTruncated: Bool, originalData: Data?) {
+        reloadOverlay.update(text: text, isTruncated: isTruncated, originalData: originalData)
+    }
+
+    /// Value-type mutation helper applying a validated disk reload directly to a document struct.
+    mutating func applyDiskReload(text: String, isTruncated: Bool, originalData: Data?) {
+        self.text = text
+        self.isTruncated = isTruncated
+        self.originalData = originalData
+        self.reloadOverlay = DiskReloadOverlay()
     }
 
     static var readableContentTypes: [UTType] {
@@ -66,11 +123,17 @@ struct MarkdownDocument: FileDocument {
         originalData = loaded.originalData
     }
 
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        if isTruncated && originalData == nil {
+    func serializedData() throws -> Data {
+        let effectiveTruncated = reloadOverlay.current?.isTruncated ?? isTruncated
+        let effectiveOriginalData = reloadOverlay.current != nil ? reloadOverlay.current?.originalData : originalData
+        let effectiveSourceText = reloadOverlay.current?.text ?? text
+        if effectiveTruncated && effectiveOriginalData == nil {
             throw CocoaError(.fileWriteNoPermission)
         }
-        let data = originalData ?? Data(text.utf8)
-        return FileWrapper(regularFileWithContents: data)
+        return effectiveOriginalData ?? Data(effectiveSourceText.utf8)
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        return FileWrapper(regularFileWithContents: try serializedData())
     }
 }

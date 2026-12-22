@@ -199,18 +199,37 @@ final class UsageTelemetry {
 
     /// Atomically verifies `enabled` and `installationID` under the shared cross-process `flock`
     /// and invokes `resume` while holding the lock so a concurrent opt-out from another process
-    /// cannot race an outbound claim or telemetry request.
-    func authorizeAndResume(installationID: String, resume: () -> Void) -> Bool {
-        return transaction { state -> Bool in
+    /// cannot race an outbound claim or telemetry request. Supports an optional bounded lock
+    /// timeout so stalled cross-process lock holders cannot hang callers indefinitely (H8-21).
+    func authorizeAndResume(installationID: String, timeout: TimeInterval? = nil, resume: () -> Void) -> Bool {
+        return transaction(wait: true, lockTimeout: timeout, recoverMalformedAsDisabled: false) { state -> Bool in
             guard state.enabled, state.installationID == installationID else { return false }
             resume()
             return true
         } == true
     }
 
+    private func acquireFileLock(descriptor: Int32, wait: Bool, timeout: TimeInterval?) -> Bool {
+        if !wait {
+            return flock(descriptor, LOCK_EX | LOCK_NB) == 0
+        }
+        guard let timeout else {
+            return flock(descriptor, LOCK_EX) == 0
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + max(0, timeout)
+        while true {
+            if flock(descriptor, LOCK_EX | LOCK_NB) == 0 { return true }
+            let err = errno
+            if err != EWOULDBLOCK && err != EINTR { return false }
+            if ProcessInfo.processInfo.systemUptime >= deadline { return false }
+            usleep(15_000)
+        }
+    }
+
     @discardableResult
     func transaction<T>(
         wait: Bool = true,
+        lockTimeout: TimeInterval? = nil,
         recoverMalformedAsDisabled: Bool = false,
         _ action: (inout UsageTelemetryState) -> T
     ) -> T? {
@@ -220,7 +239,7 @@ final class UsageTelemetry {
             let descriptor = Darwin.open(directory.appendingPathComponent("state.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
             guard descriptor >= 0 else { return nil }
             defer { Darwin.close(descriptor) }
-            guard flock(descriptor, wait ? LOCK_EX : (LOCK_EX | LOCK_NB)) == 0 else { return nil }
+            guard acquireFileLock(descriptor: descriptor, wait: wait, timeout: lockTimeout) else { return nil }
             defer { flock(descriptor, LOCK_UN) }
             let file = directory.appendingPathComponent("counters.json")
             var state: UsageTelemetryState
@@ -273,11 +292,30 @@ final class UsageTelemetry {
     }
 
     var enabled: Bool { readSnapshot()?.enabled ?? false }
+
+    /// Dedicated background queue for UI-initiated telemetry preference reads/writes so cross-process
+    /// lock contention never blocks the main thread (H8-21).
+    private static let interactivePreferenceQueue = DispatchQueue(label: "com.xykong.Markdown.UsageTelemetry.PreferenceIO", qos: .userInitiated)
+
+    func readAvailabilityStateAsync(completion: @escaping (AvailabilityState) -> Void) {
+        Self.interactivePreferenceQueue.async {
+            let state = self.availabilityState
+            DispatchQueue.main.async { completion(state) }
+        }
+    }
+
+    func setEnabledAsync(_ enabled: Bool, timeout: TimeInterval = 2.0, completion: @escaping (Bool) -> Void) {
+        Self.interactivePreferenceQueue.async {
+            let saved = self.setEnabled(enabled, wait: true, lockTimeout: timeout)
+            DispatchQueue.main.async { completion(saved) }
+        }
+    }
+
     @discardableResult
-    func setEnabled(_ enabled: Bool, wait: Bool = true) -> Bool {
+    func setEnabled(_ enabled: Bool, wait: Bool = true, lockTimeout: TimeInterval? = nil) -> Bool {
         // Synchronous persisted opt-out prevents the other process from creating further snapshots.
         // Turning off also recovers from malformed/corrupt counters.json so the user can persist opt-out (H8-22).
-        let saved = transaction(wait: wait, recoverMalformedAsDisabled: !enabled) {
+        let saved = transaction(wait: wait, lockTimeout: lockTimeout, recoverMalformedAsDisabled: !enabled) {
             $0.setEnabled(enabled)
             return true
         } == true
@@ -289,13 +327,20 @@ final class UsageTelemetry {
             active?.cancel()
         }
         if saved {
-            NotificationCenter.default.post(name: Self.settingsChanged, object: nil)
-            DistributedNotificationCenter.default().postNotificationName(
-                Self.distributedSettingsChanged,
-                object: nil,
-                userInfo: nil,
-                deliverImmediately: true
-            )
+            let postNotifications = {
+                NotificationCenter.default.post(name: Self.settingsChanged, object: nil)
+                DistributedNotificationCenter.default().postNotificationName(
+                    Self.distributedSettingsChanged,
+                    object: nil,
+                    userInfo: nil,
+                    deliverImmediately: true
+                )
+            }
+            if Thread.isMainThread {
+                postNotifications()
+            } else {
+                DispatchQueue.main.async(execute: postNotifications)
+            }
         }
         return saved
     }

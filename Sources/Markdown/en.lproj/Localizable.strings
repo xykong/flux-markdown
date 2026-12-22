@@ -489,3 +489,14 @@
 "%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files." = "%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files.";
 "Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings." = "Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings.";
 "Another window updated this Issue conflict. Review the latest link and choose again." = "Another window updated this Issue conflict. Review the latest link and choose again.";
+
+/* Round 8 Host App Quick Look, Follow-up & Feedback Controls */
+"Try selecting the file in Finder and pressing Space." = "Try selecting the file in Finder and pressing Space.";
+"Quick Look registration repaired with warnings" = "Quick Look registration repaired with warnings";
+"Registration completed, but resetting the Quick Look cache did not finish cleanly. Try selecting the file in Finder and pressing Space, or test Quick Look now." = "Registration completed, but resetting the Quick Look cache did not finish cleanly. Try selecting the file in Finder and pressing Space, or test Quick Look now.";
+"Default Markdown editor handlers could not be fully verified after registration. Check Open With in Finder if needed." = "Default Markdown editor handlers could not be fully verified after registration. Check Open With in Finder if needed.";
+"Registration completed with a non-fatal system warning. Try selecting the file in Finder and pressing Space, or test Quick Look now." = "Registration completed with a non-fatal system warning. Try selecting the file in Finder and pressing Space, or test Quick Look now.";
+"The installed extension rendered the test document." = "The installed extension rendered the test document.";
+"More replies remain; checking will continue shortly." = "More replies remain; checking will continue shortly.";
+"Reset Diagnostics" = "Reset Diagnostics";
+"New Report" = "New Report";

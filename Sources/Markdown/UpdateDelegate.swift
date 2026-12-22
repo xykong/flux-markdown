@@ -30,6 +30,9 @@ class UpdateDelegate: NSObject, SPUUpdaterDelegate {
 
     func updater(_: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
         diagnostics.event(.installHandoff)
+        if let activeURL = NSDocumentController.shared.currentDocument?.fileURL, activeURL.isFileURL {
+            UpdateRestorationManager.shared.saveLastOpenedFile(url: activeURL)
+        }
         UpdateRestorationManager.shared.markUpdatePending()
     }
 

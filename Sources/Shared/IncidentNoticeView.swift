@@ -74,11 +74,12 @@ final class IncidentNotice: NSView {
     var failureKind: FailureKind { draft.incident.kind }
     var incidentScope: UUID { draft.incident.scope }
     var hasRenderingBlocker: Bool { draft.incident.renderingBlocker != nil }
+    let attemptSequence: UInt64
     private let draft: IncidentDraft
     private let recovery: (() -> Void)?
     private let onDismiss: (() -> Void)?
     private let dismissesOnRecovery: Bool
-    private let isFallbackOverlay: Bool
+    let isFallbackOverlay: Bool
     private var bottomConstraint: NSLayoutConstraint?
     private var buttonStack: NSStackView?
     /// Test hook for verifying fallback copy failures without mutating system pasteboard behavior.
@@ -113,13 +114,15 @@ final class IncidentNotice: NSView {
         recovery: (() -> Void)? = nil,
         dismissesOnRecovery: Bool = true,
         onDismiss: (() -> Void)? = nil,
-        isFallbackOverlay: Bool = false
+        isFallbackOverlay: Bool = false,
+        attemptSequence: UInt64 = 0
     ) {
         self.draft = draft
         self.recovery = recovery
         self.dismissesOnRecovery = dismissesOnRecovery
         self.onDismiss = onDismiss
         self.isFallbackOverlay = isFallbackOverlay
+        self.attemptSequence = attemptSequence
         super.init(frame: .zero)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
@@ -156,8 +159,8 @@ final class IncidentNotice: NSView {
         message.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
         NSLayoutConstraint.activate([content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12), content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12), content.topAnchor.constraint(equalTo: topAnchor, constant: 10), content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10)])
     }
-    convenience init(incident: ErrorIncident, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil, onDismiss: (() -> Void)? = nil) {
-        self.init(draft: IncidentDraft(incident), guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery, dismissesOnRecovery: true, onDismiss: onDismiss)
+    convenience init(incident: ErrorIncident, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil, onDismiss: (() -> Void)? = nil, attemptSequence: UInt64 = 0) {
+        self.init(draft: IncidentDraft(incident), guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery, dismissesOnRecovery: true, onDismiss: onDismiss, attemptSequence: attemptSequence)
     }
     required init?(coder: NSCoder) { nil }
     override func layout() {
@@ -326,7 +329,8 @@ final class IncidentNotice: NSView {
         recovery: (() -> Void)? = nil,
         dismissesOnRecovery: Bool = true,
         preserveOtherKinds: Bool = true,
-        onDismiss: (() -> Void)? = nil
+        onDismiss: (() -> Void)? = nil,
+        attemptSequence: UInt64 = 0
     ) -> IncidentNotice {
         let notice = IncidentNotice(
             draft: IncidentDraft(incident),
@@ -334,7 +338,8 @@ final class IncidentNotice: NSView {
             recoveryTitle: recoveryTitle,
             recovery: recovery,
             dismissesOnRecovery: dismissesOnRecovery,
-            onDismiss: onDismiss
+            onDismiss: onDismiss,
+            attemptSequence: attemptSequence
         )
         mount(notice, in: view, preserveOtherKinds: preserveOtherKinds)
         return notice

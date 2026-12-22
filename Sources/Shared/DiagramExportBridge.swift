@@ -8,6 +8,11 @@ final class DiagramExportBridge {
     var openForReading: (URL, @escaping (Bool) -> Void) -> Void = SearchLaunchClient.openForReading
     /// Optional test observer capturing `(id, generation, status)` replies delivered to the renderer.
     var replyObserver: ((String, String, String) -> Void)?
+    /// Injectable file writer (defaults to validated atomic `DiagramExportService.write`) executed on `fileWriteQueue` (H8-06).
+    var fileWriter: (Data, URL) throws -> Void = { try DiagramExportService.write($0, to: $1) }
+    private let fileWriteQueue = DispatchQueue(label: "com.xykong.Markdown.DiagramExportWriteIO", qos: .userInitiated)
+    /// Optional test override bypassing NSSavePanel so off-main file writing can be tested deterministically (H8-06).
+    var saveDestinationProviderForTesting: ((String) -> URL?)?
     /// Monotonic counter tracking ONLY incoming JS-allocated request IDs so native retries never consume future JS IDs.
     private var lastExternalRequestID: UInt64 = 0
     /// Separate monotonic counter for local copy attempts (initial requests + native Try Again retries).
@@ -130,6 +135,14 @@ final class DiagramExportBridge {
         }
         func chooseDestination(attemptToken: UInt64) {
             guard isCurrent(), self.scope == generation else { reply("cancelled"); return }
+            if let provider = self.saveDestinationProviderForTesting {
+                if let url = provider("Diagram." + request.action) {
+                    run(url, attemptToken: attemptToken)
+                } else {
+                    reply("cancelled")
+                }
+                return
+            }
             let panel = NSSavePanel()
             panel.nameFieldStringValue = "Diagram." + request.action
             panel.allowedFileTypes = [request.action]
@@ -173,12 +186,26 @@ final class DiagramExportBridge {
                             presentFailure(error, in: webView, attemptToken: attemptToken)
                         }
                     } else if let destination {
-                        do {
-                            try DiagramExportService.write(data, to: destination)
-                            notice?.removeFromSuperview()
-                            reply("saved")
-                        } catch {
-                            presentFailure(error, in: webView, attemptToken: attemptToken)
+                        // Perform blocking file write + readback verification off the main thread (H8-06).
+                        let writer = self.fileWriter
+                        self.fileWriteQueue.async { [weak self, weak webView] in
+                            let writeResult = Result { try writer(data, destination) }
+                            DispatchQueue.main.async {
+                                guard let self else { return }
+                                let currentAfterWrite = isCurrent() && self.scope == generation
+                                switch writeResult {
+                                case .success:
+                                    if currentAfterWrite {
+                                        notice?.removeFromSuperview()
+                                        reply("saved")
+                                    } else {
+                                        reply("cancelled")
+                                    }
+                                case .failure(let error):
+                                    guard currentAfterWrite else { reply("cancelled"); return }
+                                    presentFailure(error, in: webView, attemptToken: attemptToken)
+                                }
+                            }
                         }
                     } else {
                         reply("cancelled")

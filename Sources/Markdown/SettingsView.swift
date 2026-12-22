@@ -163,7 +163,7 @@ struct SettingsView: View {
     }
 }
 
-private struct GeneralSettingsView: View {
+struct GeneralSettingsView: View {
     @AppStorage(LaunchDocumentRestoration.preferenceKey)
     private var reopensDocuments = LaunchDocumentRestoration.defaultEnabled
     @AppStorage(TabMRUSwitching.preferenceKey)
@@ -301,7 +301,7 @@ struct AppearanceSettingsView: View {
                     .stroke(Color(NSColor.separatorColor), lineWidth: 1)
             )
 
-            if preference.uiLanguage != LocalizationManager.launchPreference {
+            if Self.needsRestartForLanguage(currentPreference: preference.uiLanguage, launchPreference: LocalizationManager.launchPreference) {
                 HStack(spacing: 10) {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .foregroundColor(.accentColor)
@@ -390,8 +390,16 @@ struct AppearanceSettingsView: View {
         })
     }
 
+    static func isLanguageSelected(rowValue: String, currentPreference: String) -> Bool {
+        AppearancePreference.canonicalPickerLanguage(currentPreference) == AppearancePreference.canonicalPickerLanguage(rowValue)
+    }
+
+    static func needsRestartForLanguage(currentPreference: String, launchPreference: String) -> Bool {
+        AppearancePreference.canonicalPickerLanguage(currentPreference) != AppearancePreference.canonicalPickerLanguage(launchPreference)
+    }
+
     private func LanguageOptionRow(label: String, value: String, current: String, action: @escaping () -> Void) -> some View {
-        let isSelected = current == value
+        let isSelected = Self.isLanguageSelected(rowValue: value, currentPreference: current)
         return Button(action: action) {
             HStack(spacing: 10) {
                 Text(label)
@@ -796,17 +804,38 @@ private struct PreferenceSaveFailureBanner: View {
 
 struct UsageTelemetrySetting: View {
     let telemetry: UsageTelemetry
-    @State private var availability: UsageTelemetry.AvailabilityState
+    @State private var availability: UsageTelemetry.AvailabilityState = .unavailable
+    @State private var isUpdating = false
     @State private var showDetails = false
 
     init(telemetry: UsageTelemetry = .shared) {
         self.telemetry = telemetry
-        self._availability = State(initialValue: telemetry.availabilityState)
     }
 
     private var isEnabled: Bool {
         if case .enabled = availability { return true }
         return false
+    }
+
+    private func refreshAvailability() {
+        telemetry.readAvailabilityStateAsync { state in
+            availability = state
+        }
+    }
+
+    private func applyEnabled(_ newValue: Bool) {
+        guard !isUpdating else { return }
+        isUpdating = true
+        telemetry.setEnabledAsync(newValue) { saved in
+            isUpdating = false
+            if saved {
+                refreshAvailability()
+            } else {
+                UsageTelemetry.showPreferenceFailure(requestedEnabled: newValue, telemetry: telemetry, onSuccess: { _ in
+                    refreshAvailability()
+                })
+            }
+        }
     }
 
     var body: some View {
@@ -821,29 +850,20 @@ struct UsageTelemetrySetting: View {
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 8) {
                     Button(NSLocalizedString("Try Again", comment: "Retry reading telemetry preference")) {
-                        availability = telemetry.availabilityState
+                        refreshAvailability()
                     }
+                    .disabled(isUpdating)
                     Button(NSLocalizedString("Turn Off Usage Statistics", comment: "Telemetry action")) {
-                        if telemetry.setEnabled(false) {
-                            availability = .disabled
-                        } else {
-                            UsageTelemetry.showPreferenceFailure(requestedEnabled: false, telemetry: telemetry, onSuccess: { _ in
-                                availability = telemetry.availabilityState
-                            })
-                        }
+                        applyEnabled(false)
                     }
+                    .disabled(isUpdating)
                 }
             } else {
                 Toggle(NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting"),
                     isOn: Binding(get: { isEnabled }, set: { newValue in
-                        if telemetry.setEnabled(newValue) {
-                            availability = telemetry.availabilityState
-                        } else {
-                            UsageTelemetry.showPreferenceFailure(requestedEnabled: newValue, telemetry: telemetry, onSuccess: { _ in
-                                availability = telemetry.availabilityState
-                            })
-                        }
+                        applyEnabled(newValue)
                     }))
+                .disabled(isUpdating)
             }
             Text(NSLocalizedString("Share a random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. Uploads occur at most hourly while in use.", comment: "Telemetry disclosure"))
                 .font(.caption).foregroundColor(.secondary)
@@ -857,15 +877,15 @@ struct UsageTelemetrySetting: View {
             }
             .font(.caption)
         }
-        .onAppear { availability = telemetry.availabilityState }
+        .onAppear { refreshAvailability() }
         .onReceive(NotificationCenter.default.publisher(for: UsageTelemetry.settingsChanged)) { _ in
-            availability = telemetry.availabilityState
+            refreshAvailability()
         }
         .onReceive(DistributedNotificationCenter.default().publisher(for: UsageTelemetry.distributedSettingsChanged)) { _ in
-            availability = telemetry.availabilityState
+            refreshAvailability()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            availability = telemetry.availabilityState
+            refreshAvailability()
         }
     }
 }

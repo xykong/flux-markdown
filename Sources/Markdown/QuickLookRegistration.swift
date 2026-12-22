@@ -160,9 +160,33 @@ enum QuickLookSignatureStatus: String, Equatable {
 }
 
 struct QuickLookRepairResult {
+    enum EditorVerificationStatus: Equatable {
+        case notChecked
+        case preserved
+        case noPriorEditor
+        case unconfirmed
+    }
+
     var errors: [String] = []
     var warnings: [String] = []
+    var editorVerificationStatus: EditorVerificationStatus = .notChecked
     var succeeded: Bool { errors.isEmpty }
+
+    var warningStage: String? {
+        if warnings.contains(where: { $0.hasPrefix("cache-reset:") }) { return "qlmanage-reset" }
+        if warnings.contains("editor-preservation-unconfirmed") { return "editor-preservation-unconfirmed" }
+        if warnings.contains("launchservices-spotlight-scan") { return "launchservices-spotlight-scan" }
+        return warnings.isEmpty ? nil : "repair-warning"
+    }
+
+    var primaryWarningErrorCode: Error? {
+        guard let cacheWarning = warnings.first(where: { $0.hasPrefix("cache-reset:") }) else { return nil }
+        let parsed = Self.parsedError(cacheWarning)
+        guard let code = parsed.code else { return nil }
+        if code == -15 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)) }
+        if code == -1 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT)) }
+        return NSError(domain: "other", code: code)
+    }
 
     private static func parsedError(_ entry: String) -> (step: String, code: Int?) {
         let parts = entry.split(separator: ":", maxSplits: 1)
@@ -339,8 +363,26 @@ enum QuickLookRegistration {
             $0.value.range(of: "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)+$", options: .regularExpression) != nil }
     }
 
+    struct EditorRoleHandlers: Equatable {
+        var all: String?
+        var viewer: String?
+        var editor: String?
+    }
+
     static func currentEditor(_ type: String) -> String? {
         LSCopyDefaultRoleHandlerForContentType(type as CFString, .all)?.takeRetainedValue() as String?
+    }
+
+    static func currentRoleHandler(_ type: String, role: LSRolesMask) -> String? {
+        LSCopyDefaultRoleHandlerForContentType(type as CFString, role)?.takeRetainedValue() as String?
+    }
+
+    static func currentRoleHandlers(_ type: String) -> EditorRoleHandlers {
+        EditorRoleHandlers(
+            all: currentEditor(type),
+            viewer: currentRoleHandler(type, role: .viewer),
+            editor: currentRoleHandler(type, role: .editor)
+        )
     }
 
     static func setEditor(_ type: String, _ editor: String) -> OSStatus {
@@ -591,7 +633,8 @@ enum QuickLookRegistration {
         orderSnapshotProvider: () -> OrderPreferencesSnapshot = { currentOrderPreferencesSnapshot() },
         runner: Runner = run,
         restore: (([String: String]) -> [String])? = nil,
-        preserveConcurrentExplicitEditors: Bool = true
+        preserveConcurrentExplicitEditors: Bool = true,
+        roleHandlersProvider: ((String) -> EditorRoleHandlers)? = nil
     ) -> QuickLookRepairResult {
         var result = QuickLookRepairResult()
         let extensionURL = appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
@@ -645,9 +688,15 @@ enum QuickLookRegistration {
             return result
         }
 
-        // Capture live editors right BEFORE `lsregister` (for both auto-preserve AND refreshing
-        // installer baselines so E1 -> E2 changes made during app copy are preserved — H6-02, B7-17).
+        // Capture live editors (and optional role-specific viewer/editor handlers) right BEFORE
+        // `lsregister` so unlisted Markdown UTIs and split roles are tracked accurately (H8-10, H8-12).
         let preRegisterBaseline = captureEditors()
+        var preRegisterRoles: [String: EditorRoleHandlers] = [:]
+        if let roleHandlersProvider {
+            for type in types {
+                preRegisterRoles[type] = roleHandlersProvider(type)
+            }
+        }
 
         let lsCmd = runner(
             "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
@@ -817,6 +866,16 @@ enum QuickLookRegistration {
                         let verifiedAfter = orderSnapshotProvider()
                         if verifiedAfter.displayOrder == .unreadable || verifiedAfter.userHasOrdered == .unreadable {
                             result.errors.append("preview-order-readback-failed")
+                            // Even when one preference key is unreadable, independently re-read and
+                            // conditionally roll back the other key if it still matches our write (H8-11).
+                            if let flagRbError = rollbackUserHasOrderedIfStillWritten(),
+                               flagRbError != "preview-order-readback-failed" {
+                                result.errors.append(flagRbError)
+                            }
+                            if let orderRbError = rollbackDisplayOrderIfStillWritten(),
+                               orderRbError != "preview-order-readback-failed" {
+                                result.errors.append(orderRbError)
+                            }
                         } else if verifiedAfter.displayOrder != .valid(targetOrder) || verifiedAfter.userHasOrdered != .valid(true) {
                             // Readable preferences did not confirm our exact target values (H7-03, B7-19):
                             // roll back only keys still matching our write (preserving any concurrent edit).
@@ -841,12 +900,16 @@ enum QuickLookRegistration {
         }
 
         // Explicit caller snapshot (e.g. installer `--editor-state`): when `preserveConcurrentExplicitEditors`
-        // is enabled, prefer the refreshed pre-registration baseline for UTIs the user already changed to
-        // another non-FluxMarkdown editor during copy/verify, and only overwrite UTIs currently held by
-        // FluxMarkdown so concurrent user choices E1 -> E2 are never reverted (B7-17, H7-02).
+        // is enabled, start from the FULL live pre-registration baseline so an empty (`{}`) or partial
+        // explicit snapshot still protects unlisted Markdown UTIs from hijack, then overlay supplied entries
+        // while preferring any newer non-FluxMarkdown editor captured pre-registration (B7-17, H7-02, H8-10).
         if let explicitEditors {
             if preserveConcurrentExplicitEditors {
                 var effectiveTargets: [String: String] = [:]
+                for (type, preReg) in preRegisterBaseline
+                    where preReg.caseInsensitiveCompare(appIdentifier) != .orderedSame {
+                    effectiveTargets[type] = preReg
+                }
                 for (type, savedEditor) in explicitEditors {
                     if let preReg = preRegisterBaseline[type],
                        preReg.caseInsensitiveCompare(appIdentifier) != .orderedSame,
@@ -861,6 +924,44 @@ enum QuickLookRegistration {
                 result.errors += restore(explicitEditors)
             } else {
                 result.errors += restoreEditors(explicitEditors, current: currentEditorProvider, set: setEditorProvider)
+            }
+        }
+
+        // Verify post-registration editor preservation honestly, including missing/nil lookups and
+        // viewer/editor role divergence, without overwriting a concurrently selected third-party app (H8-12).
+        if result.succeeded {
+            var checkedPriorNonSelf = 0
+            var unconfirmed = false
+            for type in types {
+                let priorAll = preRegisterBaseline[type] ?? explicitEditors?[type]
+                let postAll = currentEditorProvider(type)
+                if let priorAll, priorAll.caseInsensitiveCompare(appIdentifier) != .orderedSame {
+                    checkedPriorNonSelf += 1
+                    if postAll == nil || postAll?.caseInsensitiveCompare(appIdentifier) == .orderedSame {
+                        unconfirmed = true
+                    }
+                }
+                if let roleHandlersProvider, let preRole = preRegisterRoles[type] {
+                    let postRole = roleHandlersProvider(type)
+                    for (beforeHandler, afterHandler) in [(preRole.viewer, postRole.viewer), (preRole.editor, postRole.editor)] {
+                        if let beforeHandler, beforeHandler.caseInsensitiveCompare(appIdentifier) != .orderedSame {
+                            checkedPriorNonSelf += 1
+                            if afterHandler == nil || afterHandler?.caseInsensitiveCompare(appIdentifier) == .orderedSame {
+                                unconfirmed = true
+                            }
+                        }
+                    }
+                }
+            }
+            if unconfirmed {
+                result.editorVerificationStatus = .unconfirmed
+                if !result.warnings.contains("editor-preservation-unconfirmed") {
+                    result.warnings.append("editor-preservation-unconfirmed")
+                }
+            } else if checkedPriorNonSelf > 0 {
+                result.editorVerificationStatus = .preserved
+            } else {
+                result.editorVerificationStatus = .noPriorEditor
             }
         }
         return result
@@ -968,7 +1069,11 @@ enum QuickLookRegistration {
     }
 
     static func repairCurrentApp(editors: [String: String]? = nil) -> QuickLookRepairResult {
-        repair(appURL: Bundle.main.bundleURL, explicitEditors: editors)
+        repair(
+            appURL: Bundle.main.bundleURL,
+            explicitEditors: editors,
+            roleHandlersProvider: { currentRoleHandlers($0) }
+        )
     }
 }
 
@@ -1017,6 +1122,55 @@ final class QuickLookRepairController {
         )
     }
 
+    struct SuccessPresentation {
+        let title: String
+        let message: String
+        let warningIncident: ErrorIncident?
+    }
+
+    static func successPresentation(for result: QuickLookRepairResult) -> SuccessPresentation {
+        if result.warnings.isEmpty {
+            let messageKey = result.editorVerificationStatus == .preserved
+                ? "Try selecting the file in Finder and pressing Space. Your default editor was preserved."
+                : "Try selecting the file in Finder and pressing Space."
+            return SuccessPresentation(
+                title: NSLocalizedString("Quick Look registration repaired", comment: "QuickLook repair result"),
+                message: NSLocalizedString(messageKey, comment: "QuickLook repair advice"),
+                warningIncident: nil
+            )
+        }
+        var parts: [String] = []
+        if result.warnings.contains(where: { $0.hasPrefix("cache-reset:") }) {
+            parts.append(NSLocalizedString(
+                "Registration completed, but resetting the Quick Look cache did not finish cleanly. Try selecting the file in Finder and pressing Space, or test Quick Look now.",
+                comment: "QuickLook repair cache reset warning"
+            ))
+        }
+        if result.warnings.contains("editor-preservation-unconfirmed") {
+            parts.append(NSLocalizedString(
+                "Default Markdown editor handlers could not be fully verified after registration. Check Open With in Finder if needed.",
+                comment: "QuickLook repair unconfirmed editor warning"
+            ))
+        }
+        if parts.isEmpty {
+            parts.append(NSLocalizedString(
+                "Registration completed with a non-fatal system warning. Try selecting the file in Finder and pressing Space, or test Quick Look now.",
+                comment: "QuickLook repair generic warning"
+            ))
+        }
+        let incident = ErrorFeedback.capture(
+            .quickLook,
+            error: result.primaryWarningErrorCode,
+            reason: .operationFailed,
+            stage: result.warningStage
+        )
+        return SuccessPresentation(
+            title: NSLocalizedString("Quick Look registration repaired with warnings", comment: "QuickLook repair warning result"),
+            message: parts.joined(separator: "\n\n"),
+            warningIncident: incident
+        )
+    }
+
     func show() {
         guard !running else { return }
         running = true
@@ -1034,13 +1188,27 @@ final class QuickLookRepairController {
                     )
                     return
                 }
+                let presentation = Self.successPresentation(for: result)
                 let alert = NSAlert()
-                alert.messageText = NSLocalizedString("Quick Look registration repaired", comment: "QuickLook repair result")
-                alert.informativeText = NSLocalizedString("Try selecting the file in Finder and pressing Space. Your default editor was preserved.", comment: "QuickLook repair advice")
+                alert.messageText = presentation.title
+                alert.informativeText = presentation.message
                 alert.addButton(withTitle: NSLocalizedString("Test Quick Look", comment: "QuickLook self-test"))
-                alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel"))
-                if alert.runModal() == .alertFirstButtonReturn {
-                    NotificationCenter.default.post(name: Notification.Name("FluxMarkdown.TestQuickLook"), object: nil)
+                if let warningIncident = presentation.warningIncident {
+                    let draft = IncidentDraft(warningIncident)
+                    alert.accessoryView = IncidentFeedbackControls(draft: draft)
+                    alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
+                    alert.addButton(withTitle: NSLocalizedString("Close", comment: "Close"))
+                    let response = alert.runModal()
+                    if response == .alertFirstButtonReturn {
+                        NotificationCenter.default.post(name: Notification.Name("FluxMarkdown.TestQuickLook"), object: nil)
+                    } else if response == .alertSecondButtonReturn {
+                        ErrorFeedback.report(draft, failure: { ErrorFeedback.showDraft($0, failed: true) })
+                    }
+                } else {
+                    alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel"))
+                    if alert.runModal() == .alertFirstButtonReturn {
+                        NotificationCenter.default.post(name: Notification.Name("FluxMarkdown.TestQuickLook"), object: nil)
+                    }
                 }
             }
         }

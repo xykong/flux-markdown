@@ -10,15 +10,19 @@ final class PromotionAttributionController {
     private lazy var client = PromotionClaimClient(
         installation: Self.currentInstallation,
         authorizeResume: { installationID, resume in
-            UsageTelemetry.shared.authorizeAndResume(installationID: installationID, resume: resume)
+            UsageTelemetry.shared.authorizeAndResume(installationID: installationID, timeout: 2.0, resume: resume)
         },
         clientVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
     )
     private init() {
         let handleSettingsChange: (Notification) -> Void = { [weak self] _ in
-            guard let self, !UsageTelemetry.shared.enabled else { return }
-            self.generation = UUID(); self.client.cancel()
-            if let alert = self.confirmation, NSApp.modalWindow === alert.window { NSApp.abortModal() }
+            guard let self else { return }
+            UsageTelemetry.shared.readAvailabilityStateAsync { [weak self] availability in
+                guard let self else { return }
+                if case .enabled = availability { return }
+                self.generation = UUID(); self.client.cancel()
+                if let alert = self.confirmation, NSApp.modalWindow === alert.window { NSApp.abortModal() }
+            }
         }
         observer = NotificationCenter.default.addObserver(forName: UsageTelemetry.settingsChanged, object: nil, queue: .main, using: handleSettingsChange)
         distributedObserver = DistributedNotificationCenter.default().addObserver(
@@ -33,12 +37,21 @@ final class PromotionAttributionController {
         if let distributedObserver { DistributedNotificationCenter.default().removeObserver(distributedObserver) }
     }
     private static func currentInstallation() -> String? {
-        UsageTelemetry.shared.transaction { state -> String? in state.enabled ? state.installationID : nil } ?? nil
+        UsageTelemetry.shared.transaction(wait: true, lockTimeout: 2.0) { state -> String? in
+            state.enabled ? state.installationID : nil
+        } ?? nil
     }
     /// Evaluates telemetry availability before presenting a promotion prompt so unreadable state
     /// is never misreported as an explicit opt-out (H7-19).
     static func availabilityForPromotion(telemetry: UsageTelemetry = .shared) -> UsageTelemetry.AvailabilityState {
         telemetry.availabilityState
+    }
+
+    static func availabilityForPromotionAsync(
+        telemetry: UsageTelemetry = .shared,
+        completion: @escaping (UsageTelemetry.AvailabilityState) -> Void
+    ) {
+        telemetry.readAvailabilityStateAsync(completion: completion)
     }
 
     @discardableResult func receive(_ url: URL) -> Bool {
@@ -49,32 +62,37 @@ final class PromotionAttributionController {
             guard let request else { self.showFailure(.invalidLink, retry: nil); return }
             self.generation = UUID(); let generation = self.generation
             self.client.cancel()
-            switch Self.availabilityForPromotion() {
-            case .disabled:
-                let alert=NSAlert();alert.messageText=ErrorFeedback.text("Usage Statistics Are Off")
-                alert.informativeText=ErrorFeedback.text("No promotion source will be shared. You can keep using FluxMarkdown with statistics turned off.")
-                alert.addButton(withTitle:ErrorFeedback.text("Close"));alert.runModal();return
-            case .unavailable:
-                let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
-                ErrorFeedback.present(
-                    incident,
-                    guidance: ErrorFeedback.text("Usage statistics status could not be read. Try again or turn statistics off explicitly."),
-                    recoveryTitle: "Try Again",
-                    recovery: { [weak self] in
-                        _ = self?.receive(url)
-                    }
-                )
-                return
-            case .enabled(let installation, _):
-                let alert=NSAlert();self.confirmation=alert
-                alert.messageText=ErrorFeedback.text("Share This Promotion Source?")
-                alert.informativeText=ErrorFeedback.text("Link this promotion to your random installation identifier to help measure its effectiveness. No document information is sent. This is optional and does not count as reading activity.")
-                alert.addButton(withTitle:ErrorFeedback.text("Share Source"))
-                alert.addButton(withTitle:ErrorFeedback.text("Not Now"))
-                NSApp.activate(ignoringOtherApps:true)
-                let response=alert.runModal();self.confirmation=nil
-                guard response == .alertFirstButtonReturn, self.generation == generation else {return}
-                self.send(request,installation:installation,generation:generation)
+            // Perform telemetry state lookup off the main thread so cross-process lock contention
+            // never blocks UI interaction or dismissal (H8-21).
+            Self.availabilityForPromotionAsync { [weak self] availability in
+                guard let self, self.generation == generation else { return }
+                switch availability {
+                case .disabled:
+                    let alert=NSAlert();alert.messageText=ErrorFeedback.text("Usage Statistics Are Off")
+                    alert.informativeText=ErrorFeedback.text("No promotion source will be shared. You can keep using FluxMarkdown with statistics turned off.")
+                    alert.addButton(withTitle:ErrorFeedback.text("Close"));alert.runModal();return
+                case .unavailable:
+                    let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
+                    ErrorFeedback.present(
+                        incident,
+                        guidance: ErrorFeedback.text("Usage statistics status could not be read. Try again or turn statistics off explicitly."),
+                        recoveryTitle: "Try Again",
+                        recovery: { [weak self] in
+                            _ = self?.receive(url)
+                        }
+                    )
+                    return
+                case .enabled(let installation, _):
+                    let alert=NSAlert();self.confirmation=alert
+                    alert.messageText=ErrorFeedback.text("Share This Promotion Source?")
+                    alert.informativeText=ErrorFeedback.text("Link this promotion to your random installation identifier to help measure its effectiveness. No document information is sent. This is optional and does not count as reading activity.")
+                    alert.addButton(withTitle:ErrorFeedback.text("Share Source"))
+                    alert.addButton(withTitle:ErrorFeedback.text("Not Now"))
+                    NSApp.activate(ignoringOtherApps:true)
+                    let response=alert.runModal();self.confirmation=nil
+                    guard response == .alertFirstButtonReturn, self.generation == generation else {return}
+                    self.send(request,installation:installation,generation:generation)
+                }
             }
         }
         return true

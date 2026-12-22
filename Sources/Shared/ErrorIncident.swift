@@ -144,12 +144,14 @@ struct ErrorIncident: Codable {
         "launchservices", "launchservices-launch", "launchservices-timeout",
         "preview-order", "preview-order-rollback", "preview-order-readback",
         "preview-order-unconfirmed", "preview-order-ledger",
-        "editor-restore", "editor-restore-unconfirmed",
+        "editor-restore", "editor-restore-unconfirmed", "editor-preservation-unconfirmed",
         "pluginkit-add", "pluginkit-use", "qlmanage-reset",
+        "launchservices-spotlight-scan", "repair-warning",
         "repair-failed", "self-test-setup", "self-test-unconfirmed",
         "handoff-expired",
+        "follow-up-load", "follow-up-save", "follow-up-sync", "attachment-delete",
         "validate-input", "read-input", "load-renderer", "render-markdown",
-        "prepare-export", "print-pdf", "commit-pdf", "timeout",
+        "prepare-export", "write-html", "print-pdf", "commit-pdf", "timeout",
         "export-diagram", "export-image", "export-timeout",
         "open-document", "open-download-page", "copy-download-link"
     ]

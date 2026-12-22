@@ -1387,6 +1387,9 @@ enum PreviewFileReader {
         var prefixScanBounded: Bool = false
         /// Detected text encoding of the document.
         var encoding: String.Encoding = .utf8
+        /// Exact raw file bytes when the entire file fit within the preview limit (non-truncated),
+        /// enabling byte-faithful reload synchronization for TSV documents without a second read (H8-04).
+        var rawData: Data? = nil
     }
     static let previewLimit = 500 * 1024
     /// Default bounded prefix-scan budget for ordinary non-append-only growing files in Follow mode (Q7-09).
@@ -1472,7 +1475,8 @@ enum PreviewFileReader {
             content: decoded.text,
             isTruncated: truncated,
             revision: revision,
-            encoding: decoded.encoding
+            encoding: decoded.encoding,
+            rawData: truncated ? nil : prefix
         )
     }
 

@@ -65,8 +65,9 @@ final class PromotionClaimClient {
             DispatchQueue.main.async { self.redeem(request, installationID: installationID, completion: completion) }; return
         }
         cancel()
-        guard let current = installation() else { completion(.failure(.disabled)); return }
-        guard current == installationID, UUID(uuidString: current)?.uuidString.lowercased() == current else { completion(.failure(.identityChanged)); return }
+        guard UUID(uuidString: installationID)?.uuidString.lowercased() == installationID else {
+            completion(.failure(.identityChanged)); return
+        }
         guard Date().timeIntervalSince(request.receivedAt) >= 0, Date().timeIntervalSince(request.receivedAt) < 600 else { completion(.failure(.expired)); return }
         let body = ["claim_id": request.claimID, "code": request.code, "installation_id": installationID, "client_version": clientVersion]
         guard let encoded = try? JSONEncoder().encode(body), encoded.count <= 4096 else { completion(.failure(.invalidLink)); return }
@@ -114,27 +115,60 @@ private final class ClaimExchange: NSObject, URLSessionDataDelegate, @unchecked 
         self.currentInstallation=currentInstallation;self.authorizeResume=authorizeResume;self.beforeResumeHook=beforeResumeHook
         self.completion=completion
     }
+    private static let startQueue = DispatchQueue(label: "FluxMarkdown.promotion.start", qos: .userInitiated)
+
     func start() {
-        let queue=OperationQueue();queue.maxConcurrentOperationCount=1;queue.name="FluxMarkdown.promotion.response"
-        let session=URLSession(configuration:configuration,delegate:self,delegateQueue:queue)
-        let task=session.dataTask(with:wire)
-        lock.lock();self.session=session;self.task=task;lock.unlock()
-        beforeResumeHook?()
-        if let authorizeResume {
-            let authorized = authorizeResume(installationID) {
-                task.resume()
-            }
-            if !authorized {
-                task.cancel()
-                finish(.failure(.identityChanged))
-            }
-        } else {
-            guard currentInstallation() == installationID else {
-                task.cancel()
-                finish(.failure(.identityChanged))
+        // Perform cross-process lock verification and task authorization off the main thread
+        // while preserving atomic installation revalidation inside `authorizeResume` (H8-21).
+        Self.startQueue.async { [weak self] in
+            guard let self, !self.isFinished else { return }
+            guard let current = self.currentInstallation() else {
+                self.finish(.failure(.disabled))
                 return
             }
-            task.resume()
+            guard current == self.installationID,
+                  UUID(uuidString: current)?.uuidString.lowercased() == current else {
+                self.finish(.failure(.identityChanged))
+                return
+            }
+            guard !self.isFinished else { return }
+
+            let queue = OperationQueue()
+            queue.maxConcurrentOperationCount = 1
+            queue.name = "FluxMarkdown.promotion.response"
+            let session = URLSession(configuration: self.configuration, delegate: self, delegateQueue: queue)
+            let task = session.dataTask(with: self.wire)
+            self.lock.lock()
+            if self.finished {
+                self.lock.unlock()
+                session.invalidateAndCancel()
+                return
+            }
+            self.session = session
+            self.task = task
+            self.lock.unlock()
+
+            self.beforeResumeHook?()
+            guard !self.isFinished else {
+                task.cancel()
+                return
+            }
+            if let authorizeResume = self.authorizeResume {
+                let authorized = authorizeResume(self.installationID) {
+                    task.resume()
+                }
+                if !authorized {
+                    task.cancel()
+                    self.finish(.failure(.identityChanged))
+                }
+            } else {
+                guard self.currentInstallation() == self.installationID else {
+                    task.cancel()
+                    self.finish(.failure(.identityChanged))
+                    return
+                }
+                task.resume()
+            }
         }
     }
     func cancel() { finish(.failure(.cancelled)) }

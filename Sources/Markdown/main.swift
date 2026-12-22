@@ -1,5 +1,11 @@
 import AppKit
 
+private final class RegisterOnlyAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApplication.shared.terminate(nil)
+    }
+}
+
 // Strictly route mutually exclusive CLI modes before any side effects occur.
 switch CLIArgumentRouter.parse(CommandLine.arguments) {
 case .invalid(let message, let mode):
@@ -44,20 +50,20 @@ case .quickLookSelfTest(let probeToken):
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
     DispatchQueue.main.async {
-        QuickLookSelfTest.shared.start(probeToken: probeToken) { passed in
-            print("quicklook_preview=\(passed ? "rendered" : "unconfirmed")")
-            if !passed {
-                FileHandle.standardError.write(Data(CLIErrorGuidance.formatQuickLookSelfTestUnconfirmed().utf8))
+        QuickLookSelfTest.shared.startWithOutcome(probeToken: probeToken) { outcome in
+            let formatted = CLIErrorGuidance.formatQuickLookSelfTestResult(outcome: outcome)
+            FileHandle.standardOutput.write(Data(formatted.stdout.utf8))
+            if !formatted.stderr.isEmpty {
+                FileHandle.standardError.write(Data(formatted.stderr.utf8))
             }
-            exit(passed ? 0 : 1)
+            exit(formatted.exitCode)
         }
     }
     app.run()
 
 case .exportPDF(let inputPath, let outputPath):
-    LocalizationManager.bootstrapInProcess(initialPreference: AppearancePreference.readOnlyUILanguage())
-    // Preserve raw CLI path strings without Foundation's lexical `symlink/..` collapse (H6-01),
-    // and arm the wall-clock deadline before AppKit startup and async POSIX path resolution.
+    // Arm the wall-clock deadline BEFORE any shared-preference I/O or AppKit startup so a
+    // blocked preferences reader is still bounded by the export timeout (H8-09).
     let exporter = CLIExporter(
         rawInputPath: inputPath,
         rawOutputPath: outputPath,
@@ -74,10 +80,15 @@ case .exportPDF(let inputPath, let outputPath):
     }
 
 case .registerOnly:
+    // Use a minimal NSApplicationDelegate without instantiating MarkdownApp/SwiftUI scenes so
+    // noninteractive registration never creates or migrates writable preference/follow-up stores (H8-08).
     AppDelegate.isRegisterOnlyLaunch = true
-    LocalizationManager.bootstrapInProcess(initialPreference: AppearancePreference.readOnlyUILanguage())
-    _ = LaunchRestorationApplication.shared
-    MarkdownApp.main()
+    let app = NSApplication.shared
+    let delegate = RegisterOnlyAppDelegate()
+    app.delegate = delegate
+    withExtendedLifetime(delegate) {
+        app.run()
+    }
 
 case .gui:
     let applicationLanguagesBeforeBootstrap = DiagnosticEnvironment.applicationLanguages()

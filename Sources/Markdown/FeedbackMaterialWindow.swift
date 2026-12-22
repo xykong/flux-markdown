@@ -45,8 +45,28 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private var zipOperationRevision: UInt64 = 0
     private var resourceSelectionRevision: UInt64 = 0
     private var handoffRevision: UInt64 = 0
+    private final class FlippedDocumentView: NSView {
+        override var isFlipped: Bool { true }
+    }
+
+    /// Computes initial and minimum window sizes that always fit inside short displays (e.g. 720pt height)
+    /// while leaving the full form reachable inside an outer scroll container (H8-29).
+    static func fittedWindowGeometry(forVisibleFrame visibleFrame: NSRect) -> (initialSize: NSSize, minSize: NSSize) {
+        let maxW = max(520, floor(visibleFrame.width - 40))
+        let maxH = max(440, floor(visibleFrame.height - 40))
+        let minW = min(640, maxW)
+        let minH = min(480, maxH)
+        let initW = min(780, maxW)
+        let initH = min(780, maxH)
+        return (
+            initialSize: NSSize(width: max(initW, minW), height: max(initH, minH)),
+            minSize: NSSize(width: minW, height: minH)
+        )
+    }
+
     private var isChoosingDocument = false
     private var activeDocumentChooseToken: UInt64 = 0
+    private var busyDocumentStatusToken: UInt64?
     private var isClosed = false
     /// Test hook to simulate slow async document reads in `chooseDocument` (H6-05).
     var documentReaderForTesting: ((URL) throws -> FeedbackReproduction.Snapshot)?
@@ -108,8 +128,31 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             self.activeModeIndex = 0
         }
 
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 780), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        super.init(window: window); window.delegate = self; window.minSize = NSSize(width: 780, height: 780); window.title = ErrorFeedback.text("Attach Reproduction Materials…"); window.isReleasedWhenClosed = false
+        let visibleFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let geometry = Self.fittedWindowGeometry(forVisibleFrame: visibleFrame)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: geometry.initialSize),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        super.init(window: window)
+        window.delegate = self
+        window.minSize = geometry.minSize
+        window.title = ErrorFeedback.text("Attach Reproduction Materials…")
+        window.isReleasedWhenClosed = false
+
+        let outerScroll = NSScrollView()
+        outerScroll.hasVerticalScroller = true
+        outerScroll.hasHorizontalScroller = false
+        outerScroll.drawsBackground = false
+        outerScroll.borderType = .noBorder
+        outerScroll.translatesAutoresizingMaskIntoConstraints = false
+
+        let documentContainer = FlippedDocumentView()
+        documentContainer.translatesAutoresizingMaskIntoConstraints = false
+        outerScroll.documentView = documentContainer
+
         let stack = NSStackView(); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 10; stack.translatesAutoresizingMaskIntoConstraints = false
         let disclosure = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Choose a sample or the complete document. Contents and selected resources may be public on GitHub. Review them before attaching. Creating a ZIP does not upload it."))
         stack.addArrangedSubview(disclosure)
@@ -131,19 +174,36 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         source.delegate = self
         source.setAccessibilityLabel(ErrorFeedback.text("Reproduction content"))
         source.string = activeSlot?.text ?? ""
-        stack.addArrangedSubview(scroll); scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 230).isActive = true; scroll.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        stack.addArrangedSubview(scroll)
+        let editorMinHeight = scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 140)
+        let editorPreferredHeight = scroll.heightAnchor.constraint(equalToConstant: 220)
+        editorPreferredHeight.priority = .defaultLow
+        NSLayoutConstraint.activate([editorMinHeight, editorPreferredHeight, scroll.widthAnchor.constraint(equalTo: stack.widthAnchor)])
         include.target = self; include.action = #selector(toggleIncludeDiagnostics)
         include.state = draft.includeDiagnostics ? .on : .off; stack.addArrangedSubview(include)
         let resourceActions = NSStackView(views: [NSButton(title: ErrorFeedback.text("Choose Referenced Resources…"), target: self, action: #selector(chooseResources)), NSButton(title: ErrorFeedback.text("Remove Resources"), target: self, action: #selector(removeResources))]); stack.addArrangedSubview(resourceActions)
-        files.isSelectable = true; stack.addArrangedSubview(files); status.isSelectable = true; stack.addArrangedSubview(status)
+        files.isSelectable = true; stack.addArrangedSubview(files); files.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        status.isSelectable = true; stack.addArrangedSubview(status); status.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         saveButton.target = self; saveButton.action = #selector(saveZIP)
         showZIPButton.target = self; showZIPButton.action = #selector(showZIP)
         openPageButton.target = self; openPageButton.action = #selector(openPage)
         let actions = NSStackView(views: [saveButton, showZIPButton, openPageButton]); actions.orientation = .vertical; actions.alignment = .leading; stack.addArrangedSubview(actions)
         let instructions = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Click Open Feedback Page to review your document in the feedback dialog, then upload it to FluxMarkdown’s attachment service before continuing to GitHub."))
         stack.addArrangedSubview(instructions); instructions.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        window.contentView!.addSubview(stack)
-        NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: window.contentView!.leadingAnchor, constant: 20), stack.trailingAnchor.constraint(equalTo: window.contentView!.trailingAnchor, constant: -20), stack.topAnchor.constraint(equalTo: window.contentView!.topAnchor, constant: 20), stack.bottomAnchor.constraint(equalTo: window.contentView!.bottomAnchor, constant: -20)])
+
+        documentContainer.addSubview(stack)
+        window.contentView!.addSubview(outerScroll)
+        NSLayoutConstraint.activate([
+            outerScroll.leadingAnchor.constraint(equalTo: window.contentView!.leadingAnchor),
+            outerScroll.trailingAnchor.constraint(equalTo: window.contentView!.trailingAnchor),
+            outerScroll.topAnchor.constraint(equalTo: window.contentView!.topAnchor),
+            outerScroll.bottomAnchor.constraint(equalTo: window.contentView!.bottomAnchor),
+            documentContainer.widthAnchor.constraint(equalTo: outerScroll.contentView.widthAnchor),
+            stack.leadingAnchor.constraint(equalTo: documentContainer.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: documentContainer.trailingAnchor, constant: -20),
+            stack.topAnchor.constraint(equalTo: documentContainer.topAnchor, constant: 20),
+            stack.bottomAnchor.constraint(equalTo: documentContainer.bottomAnchor, constant: -20)
+        ])
         updateActionAvailability(); updateFiles(); window.center()
     }
     required init?(coder: NSCoder) { nil }
@@ -172,8 +232,22 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         restoreDocumentButton.isHidden = (previousDocumentSlot == nil) || isChoosingDocument
     }
 
+    private func clearBusyDocumentStatus(forToken token: UInt64? = nil) {
+        guard let activeToken = busyDocumentStatusToken else { return }
+        if let token, activeToken != token { return }
+        busyDocumentStatusToken = nil
+        if status.stringValue == ErrorFeedback.text("Preparing current document…") {
+            status.stringValue = ""
+        }
+    }
+
     func textDidChange(_ notification: Notification) {
         resourceSelectionRevision &+= 1
+        // Abandoning an in-flight document load via text edit clears its busy status and re-enables actions (H8-27).
+        if isChoosingDocument {
+            isChoosingDocument = false
+            clearBusyDocumentStatus()
+        }
         // After a failed document replacement (documentSlot == nil), pasting or typing into the
         // editor routes into an editable sample slot so Save/Open immediately work while preserving
         // Restore Previous Document (H09).
@@ -184,6 +258,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             status.stringValue = ""
             updateActionAvailability()
             updateFiles()
+        } else {
+            commitCurrentEditorText()
         }
         invalidatePendingZIP()
     }
@@ -232,6 +308,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     @objc private func changeMaterialMode() {
         commitCurrentEditorText()
         resourceSelectionRevision &+= 1
+        if isChoosingDocument {
+            isChoosingDocument = false
+            clearBusyDocumentStatus()
+        }
         invalidatePendingZIP()
         if mode.indexOfSelectedItem == 1 {
             if let doc = documentSlot {
@@ -264,6 +344,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         // Commit any unsaved edits in the currently active sample/editor before restoring the prior document (H5-07).
         commitCurrentEditorText()
         resourceSelectionRevision &+= 1
+        isChoosingDocument = false
+        clearBusyDocumentStatus()
         documentSlot = previous
         previousDocumentSlot = nil
         activeModeIndex = 1
@@ -330,6 +412,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         isChoosingDocument = true
         activeDocumentChooseToken &+= 1
         let chooseToken = activeDocumentChooseToken
+        busyDocumentStatusToken = chooseToken
         resourceSelectionRevision &+= 1
         let capturedRev = resourceSelectionRevision
         invalidatePendingZIP(clearStatusMessage: false)
@@ -342,6 +425,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 guard let self else { return }
                 guard self.activeDocumentChooseToken == chooseToken else { return }
                 self.isChoosingDocument = false
+                self.clearBusyDocumentStatus(forToken: chooseToken)
                 guard !self.isClosed, self.resourceSelectionRevision == capturedRev else {
                     self.updateActionAvailability()
                     return
@@ -437,6 +521,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     @objc func removeResources() {
         resourceSelectionRevision &+= 1
         validatingResourceSelectionRevision = nil
+        if isChoosingDocument {
+            isChoosingDocument = false
+            clearBusyDocumentStatus()
+        }
         if activeModeIndex == 1, var doc = documentSlot {
             doc.resources = []
             documentSlot = doc
@@ -635,6 +723,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     func windowWillClose(_ notification: Notification) {
         isClosed = true
         isChoosingDocument = false
+        clearBusyDocumentStatus()
         validatingResourceSelectionRevision = nil
         activeDocumentChooseToken &+= 1
         resourceSelectionRevision &+= 1
