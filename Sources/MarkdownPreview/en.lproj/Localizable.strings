@@ -283,3 +283,7 @@
 "Could not start the system code-signature check. Try repairing Quick Look again." = "Could not start the system code-signature check. Try repairing Quick Look again.";
 "collapsed" = "collapsed";
 "expanded" = "expanded";
+
+/* Round 6 Document Handoff & Truncated Report Feedback */
+"Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually." = "Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually.";
+"GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text." = "GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text.";

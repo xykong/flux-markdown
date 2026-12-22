@@ -849,6 +849,18 @@ function clearMathStyles(): void {
     document.getElementById('flux-math-styles')?.remove();
 }
 
+function publishCommittedFeedbackGeneration(targetGen?: string): void {
+    const effective = targetGen || pendingFeedbackGeneration() || feedbackGeneration();
+    if (effective) {
+        try {
+            window.webkit?.messageHandlers.domCommitted?.postMessage({ generation: effective });
+        } catch {
+            // Ignore bridge errors in headless/test environments.
+        }
+    }
+    commitFeedbackGeneration(targetGen);
+}
+
 function setViewModeAttribute(mode: 'preview' | 'source'): void {
     renderMode = mode;
     document.documentElement.setAttribute('data-view-mode', mode);
@@ -1335,7 +1347,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             outputDiv.setAttribute('dir', 'ltr');
             pruneDisconnectedDiffMarks(outputDiv);
             hideLinkStatusBar();
-            commitFeedbackGeneration(targetFeedbackGen || undefined);
+            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
             blockquoteCollapse?.setInitialState(false);
             searchUI?.refresh({ scroll: false, preserveIndex: savedSearchIndex >= 0 ? savedSearchIndex : undefined });
             readingStatus?.render(text, options.filename);
@@ -1661,7 +1673,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         }
         prepareRenderedImages(roots, options);
         // Commit feedback generation ONLY now that the new DOM is published.
-        commitFeedbackGeneration(targetFeedbackGen || undefined);
+        publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
         disposeSVGZoom = installSVGZoom(outputDiv);
         disposeSelectionCopy = installSelectionCopy(outputDiv, feedbackGeneration(), options);
         logToSwift(`[renderMarkdown:${callId}] DOM UPDATED successfully`);
@@ -1799,7 +1811,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         outputDiv.innerHTML = `<div class="render-error"><h3>${rendererLabels().renderingError}</h3><pre>${escapeHtml(String(e))}</pre></div>`;
         const errNode = outputDiv.querySelector('.render-error');
         if (errNode) markRendererOwned(errNode, 'error-node');
-        commitFeedbackGeneration(targetFeedbackGen || undefined);
+        publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
     } finally {
         if (commitInFlight) {
             followFile?.endCommit();
@@ -1892,7 +1904,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         pre.textContent = text;
         outputDiv.appendChild(pre);
         pruneDisconnectedDiffMarks(outputDiv);
-        commitFeedbackGeneration(targetFeedbackGen || undefined);
+        publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
         blockquoteCollapse?.reset();
         toc?.render([]);
         searchUI?.refresh({ scroll: false, preserveIndex: savedSearchIndex >= 0 ? savedSearchIndex : undefined });
@@ -1916,7 +1928,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         });
         outputDiv.innerHTML = diffAnimator.buildSourceHTML(diffs, theme);
         diffAnimator.attachSourceMarkListeners(outputDiv);
-        commitFeedbackGeneration(targetFeedbackGen || undefined);
+        publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
         blockquoteCollapse?.reset();
         updateReadingControlsLayout();
         const prefix = windowLine > 0 ? { yaml: null, body: text } : extractFrontMatter(text);
@@ -1947,7 +1959,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         outputDiv.innerHTML = `<div class="source-render-error"><h3>${rendererLabels().sourceRenderingError}</h3><pre>${escapeHtml(String(e))}</pre></div>`;
         const errNode = outputDiv.querySelector('.source-render-error');
         if (errNode) markRendererOwned(errNode, 'error-node');
-        commitFeedbackGeneration(targetFeedbackGen || undefined);
+        publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
     }
 };
 

@@ -16,6 +16,7 @@ enum WebRendererHost {
         "blockCopy",
         "readingJourney",
         "diagramAction",
+        "domCommitted",
     ]
 
     static let quickLookMessageHandlers: [String] = appMessageHandlers + [

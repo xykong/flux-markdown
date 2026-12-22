@@ -170,6 +170,27 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal var beforeImageAnalysisCompleteForTesting: (() -> Void)?
     /// Test-injectable handshake timeout override for deterministic stall tests (S5-04).
     internal var handshakeTimeoutIntervalForTesting: TimeInterval?
+    /// Test-injectable post-handshake render timeout override for deterministic stall tests (S2-04).
+    internal var renderTimeoutIntervalForTesting: TimeInterval?
+    private let renderTimeoutInterval: TimeInterval = 20.0
+    private var renderTimeoutWorkItem: DispatchWorkItem?
+    /// Exposes active copy bridge generation for S2-05 synchronization tests.
+    internal var currentCopyGenerationForTesting: String { activeCopyGeneration.isEmpty ? errorRegistry.scope.uuidString : activeCopyGeneration }
+    /// Directly processes a synthetic `domCommitted` bridge payload in unit tests (S2-05).
+    internal func handleDOMCommittedForTesting(generation: String) {
+        if errorRegistry.commitStagedDocument(generation: generation) || errorRegistry.scope.uuidString == generation {
+            activeCopyGeneration = generation
+        }
+    }
+    /// Directly processes a synthetic `errorFeedback` bridge payload in unit tests (S2-05).
+    internal func receiveErrorFeedbackForTesting(_ body: [String: Any]) -> Bool {
+        errorRegistry.receive(body) != nil
+    }
+
+    private func cancelRenderTimeout() {
+        renderTimeoutWorkItem?.cancel()
+        renderTimeoutWorkItem = nil
+    }
 
     private static func contentBytesEqual(_ lhs: String?, _ rhs: String?) -> Bool {
         switch (lhs, rhs) {
@@ -310,8 +331,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     if success {
                         mountedNotice?.removeFromSuperview()
                     } else {
-                        // Dedicated document-handoff failure recovery rather than feedback-page fallback (S5-31).
-                        IncidentNotice.attachDocumentHandoffFailure(to: self.view, incident: incident, fileURL: url)
+                        // Dedicated document-handoff failure recovery rather than feedback-page fallback (S5-31, S2-12).
+                        let oversized = (kind == .previewLimitBeyondApp) || (self.previewFileSize > UInt64(BoundedFileReader.documentLimit))
+                        IncidentNotice.attachDocumentHandoffFailure(to: self.view, incident: incident, fileURL: url, isOversized: oversized)
                     }
                 }
             }, dismissesOnRecovery: false, onDismiss: onDismiss)
@@ -743,7 +765,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                       self.documentGeneration == capturedDocGen,
                       self.currentURL == url else { return }
                 if !success {
-                    IncidentNotice.attachDocumentHandoffFailure(to: self.view, incident: incident, fileURL: url)
+                    let oversized = (incident.kind == .previewLimitBeyondApp) || (self.previewFileSize > UInt64(BoundedFileReader.documentLimit))
+                    IncidentNotice.attachDocumentHandoffFailure(to: self.view, incident: incident, fileURL: url, isOversized: oversized)
                 }
             }
         }
@@ -1475,6 +1498,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             renderSourceView(completion: completion)
         }
     }
+
+    func renderCurrentModeForTesting(completion: ((QuickLookReloadOutcome) -> Void)? = nil) {
+        renderCurrentMode(completion: completion)
+    }
     
     private func renderSourceView(completion: ((QuickLookReloadOutcome) -> Void)? = nil) {
         logDiagnosticStage(.sourceMode)
@@ -2066,13 +2093,17 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let capturedWindowLine = windowStartLine
         let suppressTailReadingSave = showsTailWindow || followState.enabled
         // Compute revision change using byte-exact UTF-8 equality so NFC/NFD ref edits rotate scope (S5-08).
+        // For same-document reloads while the previous DOM is still interactive, stage the next scope and
+        // promote feedback/copy/reading-journey atomically on `domCommitted` (S2-05).
         let isSameDocumentReload = effectiveAppended == nil && lastCommittedPreviewContent != nil
+        let capturedDocumentGeneration: String
         if effectiveAppended == nil,
            let previousCommitted = lastCommittedPreviewContent,
            (!Self.contentBytesEqual(previousCommitted, rawContent) || lastCommittedWindowStartByte != capturedWindowStart) {
-            _ = errorRegistry.beginDocument()
+            capturedDocumentGeneration = errorRegistry.stageDocument()
+        } else {
+            capturedDocumentGeneration = errorRegistry.scope.uuidString
         }
-        let capturedDocumentGeneration = errorRegistry.scope.uuidString
         // Snapshot ReadingJourney options and RenderVersionCounter on MainActor before detaching
         // so background preparation never reads mutable ReadingJourneyStore state concurrently.
         let capturedReadingOptions: [String: Any]? = (!suppressTailReadingSave) ? capturedURL.map { ReadingJourneyBridge.options(for: $0) } : nil
@@ -2196,12 +2227,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     "baseFontSize": frozenBaseFont,
                     "finderPaneFontSize": frozenFinderFont
                 ]
-                self.errorRegistry.sourceContext = { (rawContent, capturedURL) }
-                self.errorRegistry.sourceLineOffset = { capturedWindowLine }
-                self.errorRegistry.sourceVirtualWrapperLines = isStandaloneMermaid ? { (leading: 1, trailing: 1) } : nil
-                self.errorRegistry.captureSettingsOverrides = { frozenOverrides }
-                ErrorFeedback.capture(.renderer, phase: .started, scope: self.errorRegistry.scope, settingsOverrides: frozenOverrides)
-                // Preserve active selection-copy controls & generation on same-document reloads until DOM commit (S5-02).
+                self.errorRegistry.setStagedContext(
+                    forGeneration: feedbackGeneration,
+                    sourceContext: { (rawContent, capturedURL) },
+                    sourceLineOffset: { capturedWindowLine },
+                    sourceVirtualWrapperLines: isStandaloneMermaid ? { (leading: 1, trailing: 1) } : nil,
+                    captureSettingsOverrides: { frozenOverrides }
+                )
+                ErrorFeedback.capture(.renderer, phase: .started, scope: self.errorRegistry.scopeUUID(forGeneration: feedbackGeneration), settingsOverrides: frozenOverrides)
+                // Preserve active selection-copy controls & generation on same-document reloads until DOM commit (S5-02, S2-05).
                 if !isSameDocumentReload {
                     self.activeCopyGeneration = feedbackGeneration
                 }
@@ -2210,8 +2244,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     completionHandler: nil
                 )
                 self.logDiagnosticStage(.renderStarted)
+                var settled = false
                 let handleAsyncResult: (Result<Any, Error>) -> Void = { [weak self, weak currentWebView] result in
-                    guard let self else { completion?(.cancelled); return }
+                    guard let self else {
+                        if !settled { settled = true; completion?(.cancelled) }
+                        return
+                    }
+                    guard !settled else { return }
+                    settled = true
+                    self.cancelRenderTimeout()
                     self.clearRenderBusy(token: capturedRenderVersion)
                     guard let currentWebView, self.webView === currentWebView,
                           self.documentGeneration == capturedDocGen,
@@ -2260,6 +2301,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             break
                         }
                         currentWebView.isHidden = false
+                        _ = self.errorRegistry.commitStagedDocument(generation: feedbackGeneration)
                         self.activeCopyGeneration = feedbackGeneration
                         self.lastCommittedPreviewContent = rawContent
                         self.lastCommittedWindowStartByte = capturedWindowStart
@@ -2316,6 +2358,55 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         }
                     }
                 }
+                // Arm bounded post-handshake render deadline so a stalled Vega/diagram promise cannot
+                // keep the initial preview permanently hidden or stall file polling, while still
+                // preserving active user text selection waits on visible previews (S2-04).
+                let renderDeadlineSeconds = self.renderTimeoutIntervalForTesting ?? self.renderTimeoutInterval
+                var armRenderDeadline: (() -> Void)!
+                armRenderDeadline = { [weak self, weak currentWebView] in
+                    guard let self else { return }
+                    self.cancelRenderTimeout()
+                    let work = DispatchWorkItem { [weak self, weak currentWebView] in
+                        guard let self, !settled,
+                              let currentWebView, self.webView === currentWebView,
+                              self.documentGeneration == capturedDocGen,
+                              self.renderVersion.isCurrent(capturedRenderVersion),
+                              self.currentURL == capturedURL else { return }
+                        let failForTimeout = { [weak self] in
+                            guard let self, !settled,
+                                  self.documentGeneration == capturedDocGen,
+                                  self.renderVersion.isCurrent(capturedRenderVersion),
+                                  self.currentURL == capturedURL else { return }
+                            settled = true
+                            self.cancelRenderTimeout()
+                            _ = self.renderVersion.next()
+                            self.clearRenderBusy(token: capturedRenderVersion)
+                            self.stopFollowing()
+                            self.usageReady = false
+                            self.isSearchReady = false
+                            os_log("🔴 Post-handshake render timed out (%{public}.1fs)! Showing recovery and resuming polling.", log: self.logger, type: .error, renderDeadlineSeconds)
+                            self.showFailure(.renderer)
+                            completion?(.failed)
+                        }
+                        if !currentWebView.isHidden && self.asyncScriptRunnerForTesting == nil {
+                            currentWebView.evaluateJavaScript("window.quickLookFollowStatus ? window.quickLookFollowStatus() : null;") { [weak self] value, _ in
+                                guard let self, !settled else { return }
+                                if let dict = value as? [String: Any],
+                                   (dict["selected"] as? Bool == true || dict["copying"] as? Bool == true) {
+                                    // User is actively selecting/copying text: keep waiting politely.
+                                    armRenderDeadline()
+                                    return
+                                }
+                                failForTimeout()
+                            }
+                        } else {
+                            failForTimeout()
+                        }
+                    }
+                    self.renderTimeoutWorkItem = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + renderDeadlineSeconds, execute: work)
+                }
+                armRenderDeadline()
                 if let runner = self.asyncScriptRunnerForTesting {
                     runner(callJs, handleAsyncResult)
                 } else {
@@ -2453,6 +2544,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         os_log("🔴 WebContent process terminated! Clearing ready state and showing recovery.", log: logger, type: .error)
         cancelHandshakeTimeout()
+        cancelRenderTimeout()
         rendererNeedsReload = true
         didReceiveHandshakeForCurrentLoad = false
         isWebViewLoaded = false
@@ -2470,6 +2562,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     
     public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard RendererBridgePolicy.accepts(message) else { return }
+        if message.name == "domCommitted" {
+            if let body = message.body as? [String: Any],
+               let generation = body["generation"] as? String, !generation.isEmpty {
+                if errorRegistry.commitStagedDocument(generation: generation) || errorRegistry.scope.uuidString == generation {
+                    activeCopyGeneration = generation
+                }
+            }
+            return
+        }
         if message.name == "selectionCopy" {
             let gen = activeCopyGeneration.isEmpty ? errorRegistry.scope.uuidString : activeCopyGeneration
             blockCopyBridge.handle(message, generation: gen,

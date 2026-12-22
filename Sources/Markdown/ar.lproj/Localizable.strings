@@ -453,3 +453,7 @@
 "Feedback history restored and merged with this session." = "تمت استعادة سجل الملاحظات ودمجه مع هذه الجلسة.";
 "Unsaved changes in this session could not be written until feedback history is reloaded." = "لا يمكن حفظ التغييرات غير المحفوظة في هذه الجلسة حتى تتم إعادة تحميل سجل الملاحظات.";
 "PDF Font Size" = "حجم خط PDF";
+
+/* Round 6 Document Handoff & Truncated Report Feedback */
+"Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually." = "تعذر فتح هذا المستند في FluxMarkdown. اعرضه في Finder لفتحه يدويًا.";
+"GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text." = "تم اختصار التعبئة المسبقة في GitHub بسبب حدود طول الرابط. استخدم نسخ التقرير أو حفظ التقرير لتضمين النص الكامل.";

@@ -900,6 +900,19 @@ enum MarkdownImageDataCollector {
                 }
             }
 
+            // Check ATX heading (`#{1,6}` followed by space/tab/EOL), thematic break, or Setext underline
+            // (all require <= 3 leading spaces relative to the active container) — each ends a paragraph
+            // so a subsequent 4-space indented line opens an indented code block (S2-07).
+            if indentCols <= 3 && contentStart < lineEnd {
+                if isATXHeadingLine(units: units, from: contentStart, lineEnd: lineEnd)
+                    || isThematicBreakLine(units: units, from: contentStart, lineEnd: lineEnd)
+                    || (!canStartIndentedCode && isSetextUnderlineLine(units: units, from: contentStart, lineEnd: lineEnd)) {
+                    canStartIndentedCode = true
+                    lineStart = nextLineStart
+                    continue
+                }
+            }
+
             canStartIndentedCode = false
             lineStart = nextLineStart
         }
@@ -908,17 +921,132 @@ enum MarkdownImageDataCollector {
         // definitions and reference labels (`[`foo`]: cat.png`) keep literal backticks (S2-14/label-punct).
         let blockMaskedUnits = units
 
-        // Pass 2 (strictly O(N)): Mask inline code spans (`...`) within paragraph blocks
-        // (never across blank lines!) and inline HTML comments (`<!-- ... -->`), respecting backslash escapes (`\` `).
+        // Pass 2 (strictly O(N)): Mask inline code spans (`...`) scoped strictly within individual
+        // inline-capable blocks (never spanning across blank lines, ATX headings, thematic breaks,
+        // or Setext underlines) and respecting raw HTML tags + HTML comments left-to-right (S2-08).
         let backslashUnit: UInt16 = 0x5C
+        let gtUnit: UInt16 = 0x3E
+        let dQuoteUnit: UInt16 = 0x22
+        let sQuoteUnit: UInt16 = 0x27
+        let eqUnit: UInt16 = 0x3D
+        let slashUnit: UInt16 = 0x2F
         var paraStart = 0
         var noMoreInlineCommentClose = false
         var lastKnownCommentClose = -1
+
+        func isHTMLTagNameStart(_ u: UInt16) -> Bool {
+            (u >= 0x41 && u <= 0x5A) || (u >= 0x61 && u <= 0x7A)
+        }
+        func isHTMLTagNameChar(_ u: UInt16) -> Bool {
+            isHTMLTagNameStart(u) || (u >= 0x30 && u <= 0x39) || u == 0x2D
+        }
+        func isHTMLAttrNameStart(_ u: UInt16) -> Bool {
+            isHTMLTagNameStart(u) || u == 0x5F || u == 0x3A
+        }
+        func isHTMLAttrNameChar(_ u: UInt16) -> Bool {
+            isHTMLAttrNameStart(u) || (u >= 0x30 && u <= 0x39) || u == 0x2E || u == 0x2D
+        }
+        func isHTMLSpace(_ u: UInt16) -> Bool {
+            u == space || u == tab || u == lf || u == cr
+        }
+
+        /// Matches a CommonMark raw HTML open/closing tag starting at `start` (`<`) within `[start..<limit]`,
+        /// returning the index immediately after `>` so backticks inside quoted HTML attributes never open
+        /// a Markdown code span (S2-08).
+        func matchRawHTMLTagEnd(from start: Int, limit: Int) -> Int? {
+            guard start + 2 < limit, units[start] == lt else { return nil }
+            var p = start + 1
+            if units[p] == slashUnit {
+                p += 1
+                guard p < limit, isHTMLTagNameStart(units[p]) else { return nil }
+                p += 1
+                while p < limit && isHTMLTagNameChar(units[p]) { p += 1 }
+                while p < limit && isHTMLSpace(units[p]) { p += 1 }
+                guard p < limit && units[p] == gtUnit else { return nil }
+                return p + 1
+            }
+            guard isHTMLTagNameStart(units[p]) else { return nil }
+            p += 1
+            while p < limit && isHTMLTagNameChar(units[p]) { p += 1 }
+            while p < limit {
+                let wsStart = p
+                while p < limit && isHTMLSpace(units[p]) { p += 1 }
+                guard p < limit else { return nil }
+                if units[p] == gtUnit { return p + 1 }
+                if units[p] == slashUnit {
+                    return (p + 1 < limit && units[p + 1] == gtUnit) ? (p + 2) : nil
+                }
+                guard p > wsStart, isHTMLAttrNameStart(units[p]) else { return nil }
+                p += 1
+                while p < limit && isHTMLAttrNameChar(units[p]) { p += 1 }
+                let afterName = p
+                while p < limit && isHTMLSpace(units[p]) { p += 1 }
+                if p < limit && units[p] == eqUnit {
+                    p += 1
+                    while p < limit && isHTMLSpace(units[p]) { p += 1 }
+                    guard p < limit else { return nil }
+                    let v = units[p]
+                    if v == dQuoteUnit || v == sQuoteUnit {
+                        p += 1
+                        while p < limit && units[p] != v { p += 1 }
+                        guard p < limit else { return nil }
+                        p += 1
+                    } else {
+                        let valStart = p
+                        while p < limit && !isHTMLSpace(units[p]) && units[p] != dQuoteUnit && units[p] != sQuoteUnit
+                            && units[p] != eqUnit && units[p] != lt && units[p] != gtUnit && units[p] != backtick {
+                            p += 1
+                        }
+                        guard p > valStart else { return nil }
+                    }
+                } else {
+                    p = afterName
+                }
+            }
+            return nil
+        }
+
+        func classifyInlineRegionBoundary(lineStart ls: Int, lineEnd le: Int, hasAccumulatedLines: Bool) -> (isBlank: Bool, isStandaloneBlock: Bool) {
+            var p = ls
+            while p < le {
+                var q = p
+                var ind = 0
+                while q < le && (units[q] == space || units[q] == tab) {
+                    ind += units[q] == tab ? 4 : 1
+                    if ind > 3 { break }
+                    q += 1
+                }
+                if ind <= 3 && q < le && units[q] == gtUnit {
+                    p = q + 1
+                    if p < le && (units[p] == space || units[p] == tab) { p += 1 }
+                    continue
+                }
+                break
+            }
+            var content = p
+            var ind = 0
+            while content < le && (units[content] == space || units[content] == tab) {
+                ind += units[content] == tab ? 4 : 1
+                content += 1
+            }
+            if content == le || (content + 1 == le && units[content] == cr) {
+                return (true, false)
+            }
+            if ind <= 3 {
+                if isATXHeadingLine(units: units, from: content, lineEnd: le)
+                    || isThematicBreakLine(units: units, from: content, lineEnd: le)
+                    || (hasAccumulatedLines && isSetextUnderlineLine(units: units, from: content, lineEnd: le)) {
+                    return (false, true)
+                }
+            }
+            return (false, false)
+        }
 
         while paraStart < count {
             if (ops & 0x3FFF) == 0, shouldCancel?() == true { break }
             var paraEnd = paraStart
             var scanPos = paraStart
+            var hasLines = false
             while scanPos < count {
                 var lineEnd = scanPos
                 while lineEnd < count && units[lineEnd] != lf && units[lineEnd] != cr { lineEnd += 1 }
@@ -928,19 +1056,22 @@ enum MarkdownImageDataCollector {
                 } else {
                     nextScanPos = count
                 }
-                var wsOnly = true
-                var q = scanPos
-                while q < lineEnd {
-                    if units[q] != space && units[q] != tab && units[q] != cr {
-                        wsOnly = false; break
-                    }
-                    q += 1
-                }
-                if wsOnly {
+                let boundary = classifyInlineRegionBoundary(lineStart: scanPos, lineEnd: lineEnd, hasAccumulatedLines: hasLines)
+                if boundary.isBlank {
                     paraEnd = scanPos
                     scanPos = nextScanPos
                     break
                 }
+                if boundary.isStandaloneBlock {
+                    if !hasLines {
+                        paraEnd = nextScanPos
+                        scanPos = nextScanPos
+                    } else {
+                        paraEnd = scanPos
+                    }
+                    break
+                }
+                hasLines = true
                 paraEnd = nextScanPos
                 scanPos = paraEnd
             }
@@ -1017,6 +1148,13 @@ enum MarkdownImageDataCollector {
                             }
                             continue
                         }
+                    }
+
+                    // Consume valid raw HTML tags left-to-right BEFORE inspecting backticks inside
+                    // quoted attribute values (`<img alt="`" src="x.png" title="`">`) (S2-08).
+                    if units[i] == lt, let tagEnd = matchRawHTMLTagEnd(from: i, limit: paraEnd) {
+                        i = tagEnd
+                        continue
                     }
 
                     i += 1
@@ -1149,14 +1287,51 @@ enum MarkdownImageDataCollector {
         return p
     }
 
+    /// Strips AT MOST `maxDepth` leading blockquote prefixes (`> ` with <= 3 leading spaces) and
+    /// returns `nil` if the line starts a DEEPER nested blockquote (an extra `>` beyond `maxDepth`),
+    /// preventing `[y]:\n> fake.png` from treating a new blockquote as a continuation line (S2-07).
+    private static func stripBlockquoteContinuationForDef(
+        units: [UInt16],
+        from lineStart: Int,
+        lineEnd: Int,
+        maxDepth: Int
+    ) -> Int? {
+        var p = lineStart
+        var stripped = 0
+        while stripped < maxDepth && p < lineEnd {
+            var q = p
+            var spaces = 0
+            while q < lineEnd && units[q] == 0x20 && spaces < 3 { spaces += 1; q += 1 }
+            if q < lineEnd && units[q] == 0x3E {
+                q += 1
+                if q < lineEnd && (units[q] == 0x20 || units[q] == 0x09) { q += 1 }
+                p = q
+                stripped += 1
+                continue
+            }
+            break
+        }
+        var probe = p
+        var ind = 0
+        while probe < lineEnd && (units[probe] == 0x20 || units[probe] == 0x09) {
+            ind += units[probe] == 0x09 ? 4 : 1
+            if ind > 3 { break }
+            probe += 1
+        }
+        if ind <= 3 && probe < lineEnd && units[probe] == 0x3E {
+            return nil
+        }
+        return p
+    }
+
     /// Strips leading container prefixes (nested blockquotes and nested list markers across arbitrary list depth)
-    /// while respecting indented code threshold (4+ spaces relative to active container).
+    /// while reporting remaining column indentation (`indentCols`) and blockquote depth (`blockquoteDepth`) (S2-07).
     private static func stripContainerPrefixesForDef(
         units: [UInt16],
         from lineStart: Int,
         lineEnd: Int,
         activeListCols: inout [Int]
-    ) -> (contentStart: Int, openedContainer: Bool, isBlank: Bool) {
+    ) -> (contentStart: Int, indentCols: Int, blockquoteDepth: Int, openedContainer: Bool, isBlank: Bool) {
         let space: UInt16 = 0x20
         let tab: UInt16 = 0x09
         let cr: UInt16 = 0x0D
@@ -1164,6 +1339,7 @@ enum MarkdownImageDataCollector {
         var p = lineStart
         var col = 0
         var opened = false
+        var bqDepth = 0
 
         // 1. Strip outer blockquote prefixes.
         while p < lineEnd {
@@ -1182,6 +1358,7 @@ enum MarkdownImageDataCollector {
                     col += units[p] == tab ? (4 - (col % 4)) : 1
                     p += 1
                 }
+                bqDepth += 1
                 opened = true
                 activeListCols.removeAll(keepingCapacity: true)
                 continue
@@ -1195,7 +1372,7 @@ enum MarkdownImageDataCollector {
             blankProbe += 1
         }
         if blankProbe >= lineEnd {
-            return (lineEnd, opened, true)
+            return (lineEnd, 0, bqDepth, opened, true)
         }
 
         // 2. Match active nested list indentation columns.
@@ -1230,7 +1407,7 @@ enum MarkdownImageDataCollector {
                 ind += adv; qCol += adv; q += 1
             }
             guard ind <= 3, q < lineEnd else {
-                return (q, opened, false)
+                return (q, ind, bqDepth, opened, false)
             }
             let ch = units[q]
             if ch == gt {
@@ -1240,6 +1417,7 @@ enum MarkdownImageDataCollector {
                     col += units[p] == tab ? (4 - (col % 4)) : 1
                     p += 1
                 }
+                bqDepth += 1
                 opened = true
                 continue
             }
@@ -1285,9 +1463,21 @@ enum MarkdownImageDataCollector {
                     continue
                 }
             }
-            return (q, opened, false)
+            return (q, ind, bqDepth, opened, false)
         }
-        return (p, opened, true)
+        return (p, 0, bqDepth, opened, true)
+    }
+
+    /// Returns true if `units[start..<lineEnd]` is a valid CommonMark ATX heading:
+    /// 1 to 6 `#` characters followed by end-of-line, space (`0x20`), or tab (`0x09`) (S2-07).
+    private static func isATXHeadingLine(units: [UInt16], from start: Int, lineEnd: Int) -> Bool {
+        guard start < lineEnd, units[start] == 0x23 else { return false }
+        var p = start
+        while p < lineEnd && units[p] == 0x23 && (p - start) < 7 { p += 1 }
+        let hashes = p - start
+        guard hashes >= 1 && hashes <= 6 else { return false }
+        if p == lineEnd { return true }
+        return units[p] == 0x20 || units[p] == 0x09 || units[p] == 0x0D
     }
 
     /// Returns true if `units[start..<lineEnd]` is a CommonMark thematic break (`***`, `---`, `___`,
@@ -1330,8 +1520,17 @@ enum MarkdownImageDataCollector {
         ops: inout Int,
         shouldCancel: (() -> Bool)?
     ) -> [[UInt16]: String] {
+        collectReferenceDefinitionsWithRanges(units: units, ops: &ops, shouldCancel: shouldCancel).definitions
+    }
+
+    static func collectReferenceDefinitionsWithRanges(
+        units: [UInt16],
+        ops: inout Int,
+        shouldCancel: (() -> Bool)?
+    ) -> (definitions: [[UInt16]: String], consumedRanges: [Range<Int>]) {
         let len = units.count
         var definitions: [[UInt16]: String] = [:]
+        var consumedRanges: [Range<Int>] = []
         let lf: UInt16 = 0x0A
         let cr: UInt16 = 0x0D
         let space: UInt16 = 0x20
@@ -1354,16 +1553,13 @@ enum MarkdownImageDataCollector {
         }
         @inline(__always) func isHorizontalWS(_ u: UInt16) -> Bool { u == space || u == tab }
 
-        /// Validates a CommonMark optional link title starting at `titleStart` (on `titleLineEnd`)
-        /// and verifies that only optional horizontal whitespace follows the closing delimiter on its line.
-        /// Returns the end-of-line index of the line on which the title closed, or nil if invalid.
-        func parseOptionalDefinitionTitle(from titleStart: Int, initialLineEnd: Int) -> Int? {
+        func parseOptionalDefinitionTitle(from titleStart: Int, initialLineEnd: Int, maxBQDepth: Int) -> Int? {
             guard titleStart < initialLineEnd else { return nil }
             let open = units[titleStart]
             let close: UInt16
-            if open == 0x22 { close = 0x22 }        // "
-            else if open == 0x27 { close = 0x27 }   // '
-            else if open == 0x28 { close = 0x29 }   // ( -> )
+            if open == 0x22 { close = 0x22 }
+            else if open == 0x27 { close = 0x27 }
+            else if open == 0x28 { close = 0x29 }
             else { return nil }
 
             var p = titleStart + 1
@@ -1375,10 +1571,12 @@ enum MarkdownImageDataCollector {
                     let afterNL = advancePastNewline(from: curEnd)
                     if afterNL >= len { return nil }
                     let nextEnd = findLineEnd(from: afterNL)
-                    let stripped = stripBlockquoteContinuationPrefix(units: units, from: afterNL, lineEnd: nextEnd)
+                    guard let stripped = stripBlockquoteContinuationForDef(units: units, from: afterNL, lineEnd: nextEnd, maxDepth: maxBQDepth) else {
+                        return nil
+                    }
                     var nonWS = stripped
                     while nonWS < nextEnd && isHorizontalWS(units[nonWS]) { nonWS += 1 }
-                    if nonWS >= nextEnd { return nil } // blank line terminates title
+                    if nonWS >= nextEnd { return nil }
                     p = stripped
                     curEnd = nextEnd
                     continue
@@ -1388,9 +1586,8 @@ enum MarkdownImageDataCollector {
                     p += 2
                     continue
                 }
-                if open == 0x28 && ch == 0x28 { return nil } // unescaped '(' forbidden inside '(...)' title
+                if open == 0x28 && ch == 0x28 { return nil }
                 if ch == close {
-                    // Remaining characters on the title's closing line MUST be horizontal whitespace only.
                     var tail = p + 1
                     while tail < curEnd && isHorizontalWS(units[tail]) { tail += 1 }
                     return tail == curEnd ? curEnd : nil
@@ -1423,11 +1620,15 @@ enum MarkdownImageDataCollector {
                 canStartDef = true
             }
             let contentStart = stripped.contentStart
+            let defBQDepth = stripped.blockquoteDepth
 
-            // ATX headings (`# ...`), thematic breaks (`***`/`---`/`___`), and Setext heading underlines
-            // (`===`/`---` after a paragraph line) end any preceding paragraph so the next line may open a definition (S5-17).
+            if stripped.indentCols >= 4 {
+                lineStart = nextLineStart
+                continue
+            }
+
             if contentStart < lineEnd {
-                if units[contentStart] == 0x23
+                if isATXHeadingLine(units: units, from: contentStart, lineEnd: lineEnd)
                     || isThematicBreakLine(units: units, from: contentStart, lineEnd: lineEnd)
                     || (!canStartDef && isSetextUnderlineLine(units: units, from: contentStart, lineEnd: lineEnd)) {
                     canStartDef = true
@@ -1436,14 +1637,12 @@ enum MarkdownImageDataCollector {
                 }
             }
 
-            // A CommonMark reference definition cannot interrupt a paragraph (S2-13).
             guard canStartDef, contentStart < lineEnd, units[contentStart] == lBracket else {
                 canStartDef = false
                 lineStart = nextLineStart
                 continue
             }
 
-            // Scan label `[...]:` across at most maxReferenceLabelUnits, handling escapes and single-line breaks.
             var labelUnits: [UInt16] = []
             labelUnits.reserveCapacity(64)
             var p = contentStart + 1
@@ -1456,7 +1655,9 @@ enum MarkdownImageDataCollector {
                     let afterNL = advancePastNewline(from: curLineEnd)
                     if afterNL >= len { break }
                     let nextEnd = findLineEnd(from: afterNL)
-                    let nextContent = stripBlockquoteContinuationPrefix(units: units, from: afterNL, lineEnd: nextEnd)
+                    guard let nextContent = stripBlockquoteContinuationForDef(units: units, from: afterNL, lineEnd: nextEnd, maxDepth: defBQDepth) else {
+                        break
+                    }
                     var nonWS = nextContent
                     while nonWS < nextEnd && isHorizontalWS(units[nonWS]) { nonWS += 1 }
                     if nonWS >= nextEnd { break }
@@ -1499,7 +1700,6 @@ enum MarkdownImageDataCollector {
                 continue
             }
 
-            // Skip optional horizontal whitespace and at most one newline after ':'.
             var destPos = foundCloseColon + 1
             var destLineEnd = curLineEnd
             while destPos < destLineEnd && isHorizontalWS(units[destPos]) { destPos += 1 }
@@ -1507,11 +1707,12 @@ enum MarkdownImageDataCollector {
                 let afterNL = advancePastNewline(from: destLineEnd)
                 if afterNL < len {
                     let nextEnd = findLineEnd(from: afterNL)
-                    var nextContent = stripBlockquoteContinuationPrefix(units: units, from: afterNL, lineEnd: nextEnd)
-                    while nextContent < nextEnd && isHorizontalWS(units[nextContent]) { nextContent += 1 }
-                    if nextContent < nextEnd {
-                        destPos = nextContent
-                        destLineEnd = nextEnd
+                    if var nextContent = stripBlockquoteContinuationForDef(units: units, from: afterNL, lineEnd: nextEnd, maxDepth: defBQDepth) {
+                        while nextContent < nextEnd && isHorizontalWS(units[nextContent]) { nextContent += 1 }
+                        if nextContent < nextEnd {
+                            destPos = nextContent
+                            destLineEnd = nextEnd
+                        }
                     }
                 }
             }
@@ -1529,63 +1730,62 @@ enum MarkdownImageDataCollector {
                 continue
             }
 
-            // Validate remainder of destination line (and optional next-line title) per CommonMark (S2-13).
             var afterDest = parsed.nextIndex
             let hadWS = afterDest < destLineEnd && isHorizontalWS(units[afterDest])
             while afterDest < destLineEnd && isHorizontalWS(units[afterDest]) { afterDest += 1 }
 
             var consumedLineEnd = destLineEnd
             if afterDest < destLineEnd {
-                // Non-whitespace on the same line MUST be a valid separated title followed only by whitespace.
                 guard hadWS,
-                      let titleClosedEnd = parseOptionalDefinitionTitle(from: afterDest, initialLineEnd: destLineEnd) else {
+                      let titleClosedEnd = parseOptionalDefinitionTitle(from: afterDest, initialLineEnd: destLineEnd, maxBQDepth: defBQDepth) else {
                     canStartDef = false
                     lineStart = nextLineStart
                     continue
                 }
                 consumedLineEnd = titleClosedEnd
             } else {
-                // Destination ended its line cleanly; check if the following line is a valid standalone title.
                 let afterNL = advancePastNewline(from: destLineEnd)
                 if afterNL < len {
                     let nextEnd = findLineEnd(from: afterNL)
-                    var nextTitleStart = stripBlockquoteContinuationPrefix(units: units, from: afterNL, lineEnd: nextEnd)
-                    while nextTitleStart < nextEnd && isHorizontalWS(units[nextTitleStart]) { nextTitleStart += 1 }
-                    if nextTitleStart < nextEnd,
-                       let titleClosedEnd = parseOptionalDefinitionTitle(from: nextTitleStart, initialLineEnd: nextEnd) {
-                        consumedLineEnd = titleClosedEnd
+                    if var nextTitleStart = stripBlockquoteContinuationForDef(units: units, from: afterNL, lineEnd: nextEnd, maxDepth: defBQDepth) {
+                        while nextTitleStart < nextEnd && isHorizontalWS(units[nextTitleStart]) { nextTitleStart += 1 }
+                        if nextTitleStart < nextEnd,
+                           let titleClosedEnd = parseOptionalDefinitionTitle(from: nextTitleStart, initialLineEnd: nextEnd, maxBQDepth: defBQDepth) {
+                            consumedLineEnd = titleClosedEnd
+                        }
                     }
                 }
             }
 
-            // Destination is already single-decoded by `parseCommonMarkDestination` (S2-18).
             let dest = parsed.destination
             if !dest.isEmpty && definitions[key] == nil {
                 definitions[key] = dest
             }
+            consumedRanges.append(lineStart..<consumedLineEnd)
             canStartDef = true
             lineStart = advancePastNewline(from: consumedLineEnd)
         }
 
-        return definitions
+        return (definitions, consumedRanges)
     }
 
-    /// Single-pass linear-time extraction of every image reference in the document:
-    /// - Markdown inline images with balanced brackets in alt text (`![See [Fig 1]](pic.png)`)
-    /// - Reference-style images (`![alt][ref]`, `![alt][]`, `![ref]`) including blockquotes, nested lists,
-    ///   multi-line labels, escaped brackets, Unicode code-unit identity, and literal backticks in labels
-    /// - HTML `<img src=...>` / `<source>/<img srcset=...>` and SVG `<image href / xlink:href>`
     private static func scanImagePathMatches(in content: String, shouldCancel: (() -> Bool)?) -> ScanStats {
         let maskResult = maskCodeAndCommentsWithStats(content, shouldCancel: shouldCancel)
         var ops = maskResult.operations
         var pathMatches: [(location: Int, path: String)] = []
 
-        // Collect block-level reference definitions from the block-masked stream (BEFORE inline code masking)
-        // so reference labels containing literal backticks (`[`foo`]: cat.png`) are preserved!
         let blockUnits = maskResult.blockMaskedUnits
-        let units = maskResult.maskedUnits
+        var units = maskResult.maskedUnits
         let len = units.count
-        let definitions = collectReferenceDefinitions(units: blockUnits, ops: &ops, shouldCancel: shouldCancel)
+        let defResult = collectReferenceDefinitionsWithRanges(units: blockUnits, ops: &ops, shouldCancel: shouldCancel)
+        let definitions = defResult.definitions
+        if !defResult.consumedRanges.isEmpty {
+            for range in defResult.consumedRanges {
+                for idx in range where units[idx] != 0x0A && units[idx] != 0x0D {
+                    units[idx] = 0x20
+                }
+            }
+        }
 
         let bang: UInt16 = 0x21
         let lBracket: UInt16 = 0x5B
@@ -1704,16 +1904,14 @@ enum MarkdownImageDataCollector {
                     let closeBracket = i
                     let altStart = opener.index + 2
                     if closeBracket + 1 < len && blockUnits[closeBracket + 1] == lParen {
-                        // Parse destination from `blockUnits` so literal backticks in filenames
-                        // (`![x](sun`set`.png)`) are never masked to spaces (S5-19).
-                        if let dest = parseInlineDestination(units: blockUnits, openParen: closeBracket + 1, ops: &ops) {
-                            pathMatches.append((opener.index, dest))
+                        if let parsed = parseInlineDestinationWithEnd(units: blockUnits, openParen: closeBracket + 1, ops: &ops) {
+                            pathMatches.append((opener.index, parsed.destination))
+                            i = parsed.nextIndex
+                            continue
                         }
                     } else {
-                        // Full (`![alt][label]`), collapsed (`![alt][]`), or shortcut (`![label]`) reference (S5-18):
-                        // Enforce `maxReferenceLabelUnits` only on the lookup label, never on alt text of a full
-                        // reference, and fall back to shortcut reference when a second `[` is unclosed.
                         var handledExplicitRef = false
+                        var advancedIndex: Int? = nil
                         if closeBracket + 1 < len && blockUnits[closeBracket + 1] == lBracket,
                            let scanned = scanReferenceLabel(from: closeBracket + 2) {
                             handledExplicitRef = true
@@ -1729,6 +1927,7 @@ enum MarkdownImageDataCollector {
                                 let key = referenceLabelKey(labelSource)
                                 if let path = definitions[key] {
                                     pathMatches.append((opener.index, path))
+                                    advancedIndex = scanned.closeIndex + 1
                                 }
                             }
                         }
@@ -1738,6 +1937,10 @@ enum MarkdownImageDataCollector {
                             if let path = definitions[key] {
                                 pathMatches.append((opener.index, path))
                             }
+                        }
+                        if let nextIdx = advancedIndex {
+                            i = nextIdx
+                            continue
                         }
                     }
                 }
@@ -1978,19 +2181,19 @@ enum MarkdownImageDataCollector {
 
             if closed {
                 if let rawSrc = foundSrc {
-                    let decoded = decodeHTMLEntities(rawSrc).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let decoded = decodeHTMLAttributeEntities(rawSrc).trimmingCharacters(in: .whitespacesAndNewlines)
                     if !decoded.isEmpty {
                         matches.append((tagLocation, decoded))
                     }
                 }
                 if let rawSrcset = foundSrcset {
-                    let decoded = decodeHTMLEntities(rawSrcset)
+                    let decoded = decodeHTMLAttributeEntities(rawSrcset)
                     for candidate in extractSrcsetURLs(from: decoded) {
                         matches.append((tagLocation, candidate))
                     }
                 }
                 if let rawHref = foundHref {
-                    let decoded = decodeHTMLEntities(rawHref).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let decoded = decodeHTMLAttributeEntities(rawHref).trimmingCharacters(in: .whitespacesAndNewlines)
                     if !decoded.isEmpty {
                         matches.append((tagLocation, decoded))
                     }
@@ -2009,6 +2212,10 @@ enum MarkdownImageDataCollector {
     /// including multi-line blockquote continuations (`> ![cat](\n> <cat photo.png>\n> )`),
     /// balanced parentheses in paths, and `"..."` / `'...'` / `(...)` titles (S2-14).
     static func parseInlineDestination(units: [UInt16], openParen: Int, ops: inout Int) -> String? {
+        parseInlineDestinationWithEnd(units: units, openParen: openParen, ops: &ops)?.destination
+    }
+
+    static func parseInlineDestinationWithEnd(units: [UInt16], openParen: Int, ops: inout Int) -> (destination: String, nextIndex: Int)? {
         let len = units.count
         let limit = min(len, openParen + maxCandidateUnits + 256)
         var p = openParen + 1
@@ -2054,38 +2261,52 @@ enum MarkdownImageDataCollector {
         let hadWSBeforeTitle = p < limit && (units[p] == 0x20 || units[p] == 0x09 || units[p] == 0x0A || units[p] == 0x0D)
         guard skipWSAndBlockquoteContinuations(&p), p < limit else { return nil }
         if units[p] == 0x29 {
-            return destination
+            return (destination, p + 1)
         }
         guard hadWSBeforeTitle else { return nil }
 
-        // Optional CommonMark title: `"..."`, `'...'`, or `(...)`
         let openQuote = units[p]
         let closeQuote: UInt16
-        if openQuote == 0x22 { closeQuote = 0x22 }       // "
-        else if openQuote == 0x27 { closeQuote = 0x27 }  // '
-        else if openQuote == 0x28 { closeQuote = 0x29 }  // ( -> )
+        if openQuote == 0x22 { closeQuote = 0x22 }
+        else if openQuote == 0x27 { closeQuote = 0x27 }
+        else if openQuote == 0x28 { closeQuote = 0x29 }
         else { return nil }
 
         p += 1
         var titleParenDepth = 0
+        var closedTitle = false
         while p < limit {
             ops += 1
             let u = units[p]
+            if u == 0x0A || u == 0x0D {
+                let afterNL = (u == 0x0D && p + 1 < limit && units[p + 1] == 0x0A) ? p + 2 : p + 1
+                var nextEnd = afterNL
+                while nextEnd < limit && units[nextEnd] != 0x0A && units[nextEnd] != 0x0D { nextEnd += 1 }
+                let stripped = stripBlockquoteContinuationPrefix(units: units, from: afterNL, lineEnd: nextEnd)
+                var nonWS = stripped
+                while nonWS < nextEnd && isHorizWS(units[nonWS]) { nonWS += 1 }
+                if nonWS >= nextEnd {
+                    return nil
+                }
+                p = stripped
+                continue
+            }
             if u == 0x5C && p + 1 < limit && isASCIIPunctuationUnit(units[p + 1]) { p += 2; continue }
             if openQuote == 0x28 {
                 if u == 0x28 { titleParenDepth += 1 }
                 else if u == 0x29 {
-                    if titleParenDepth == 0 { p += 1; break }
+                    if titleParenDepth == 0 { p += 1; closedTitle = true; break }
                     titleParenDepth -= 1
                 }
             } else if u == closeQuote {
                 p += 1
+                closedTitle = true
                 break
             }
             p += 1
         }
-        guard skipWSAndBlockquoteContinuations(&p), p < limit, units[p] == 0x29 else { return nil }
-        return destination
+        guard closedTitle, skipWSAndBlockquoteContinuations(&p), p < limit, units[p] == 0x29 else { return nil }
+        return (destination, p + 1)
     }
 
     /// Matches markdown-it's `isValidEntityCode` for numeric character references (S5-20).
@@ -2127,6 +2348,83 @@ enum MarkdownImageDataCollector {
             return (mapped, semi + 1)
         }
         return nil
+    }
+
+    private static let html5C1Replacements: [UInt32: UInt32] = [
+        0x80: 0x20AC, 0x82: 0x201A, 0x83: 0x0192, 0x84: 0x201E, 0x85: 0x2026,
+        0x86: 0x2020, 0x87: 0x2021, 0x88: 0x02C6, 0x89: 0x2030, 0x8A: 0x0160,
+        0x8B: 0x2039, 0x8C: 0x0152, 0x8E: 0x017D, 0x91: 0x2018, 0x92: 0x2019,
+        0x93: 0x201C, 0x94: 0x201D, 0x95: 0x2022, 0x96: 0x2013, 0x97: 0x2014,
+        0x98: 0x02DC, 0x99: 0x2122, 0x9A: 0x0161, 0x9B: 0x203A, 0x9C: 0x0153,
+        0x9E: 0x017E, 0x9F: 0x0178,
+    ]
+
+    /// HTML5 attribute-value character reference decoder supporting semicolon-less numeric references
+    /// (`<img src="a&#46png">` -> `a.png`, matching WebKit/JSDOM/`entities.decodeHTMLAttribute`)
+    /// while keeping Markdown destinations strict via `decodeHTMLEntities` (S2-11).
+    static func decodeHTMLAttributeEntities(_ value: String) -> String {
+        guard value.contains("&") else { return value }
+        let chars = Array(value)
+        var out = ""
+        out.reserveCapacity(value.count)
+        var i = 0
+        while i < chars.count {
+            if chars[i] == "&" {
+                if i + 2 < chars.count && chars[i + 1] == "#" {
+                    var p = i + 2
+                    let isHex = chars[p] == "x" || chars[p] == "X"
+                    if isHex { p += 1 }
+                    let digitsStart = p
+                    var code: UInt32 = 0
+                    var overflow = false
+                    while p < chars.count {
+                        let c = chars[p]
+                        let digit: UInt32?
+                        if let ascii = c.asciiValue {
+                            if ascii >= 48 && ascii <= 57 { digit = UInt32(ascii - 48) }
+                            else if isHex && ascii >= 65 && ascii <= 70 { digit = UInt32(ascii - 55) }
+                            else if isHex && ascii >= 97 && ascii <= 102 { digit = UInt32(ascii - 87) }
+                            else { digit = nil }
+                        } else {
+                            digit = nil
+                        }
+                        guard let d = digit else { break }
+                        if !overflow {
+                            let base: UInt32 = isHex ? 16 : 10
+                            if code > 0x10FFFF { overflow = true }
+                            else { code = code &* base &+ d }
+                        }
+                        p += 1
+                    }
+                    if p > digitsStart {
+                        if p < chars.count && chars[p] == ";" { p += 1 }
+                        let resolved: UInt32
+                        if overflow || code == 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) {
+                            resolved = 0xFFFD
+                        } else if let mapped = html5C1Replacements[code] {
+                            resolved = mapped
+                        } else {
+                            resolved = code
+                        }
+                        if let scalar = UnicodeScalar(resolved) {
+                            out.append(Character(scalar))
+                        } else {
+                            out.append("\u{FFFD}")
+                        }
+                        i = p
+                        continue
+                    }
+                }
+                if let (decoded, next) = decodeOneHTMLEntity(in: chars, at: i) {
+                    out.append(decoded)
+                    i = next
+                    continue
+                }
+            }
+            out.append(chars[i])
+            i += 1
+        }
+        return out
     }
 
     /// Single-pass HTML character-reference decoder (never double-decodes `&amp;#35;`).

@@ -199,10 +199,10 @@ final class IncidentNotice: NSView {
         }, dismissesOnRecovery: false)
         mountedNotice = notice
 
-        for old in view.subviews.compactMap({ $0 as? IncidentNotice }) { old.removeFromSuperview() }
         if let stack = notice.subviews.first as? NSStackView { stack.insertArrangedSubview(status, at: 0) }
-        notice.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(notice)
-        NSLayoutConstraint.activate([notice.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12), notice.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12), notice.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)])
+        // Route feedback fallback through the unified hiding-stack mount so unrelated unresolved
+        // notices (e.g. reload/file errors) stay preserved and reappear when fallback closes (H6-17).
+        mount(notice, in: view, preserveOtherKinds: true)
     }
 
     override func removeFromSuperview() {
@@ -273,21 +273,24 @@ final class IncidentNotice: NSView {
         return notice
     }
 
-    /// Dedicated failure notice when handing a document off to FluxMarkdown fails in Quick Look (S5-31),
-    /// preserving the original incident's Report action and offering Reveal in Finder instead of misreporting
-    /// a feedback-page failure.
+    /// Dedicated failure notice when handing a document off to FluxMarkdown fails in Quick Look (S5-31, S2-12),
+    /// preserving the original incident's Report action and offering Reveal in Finder without falsely
+    /// attributing non-oversized failures to file size.
     @discardableResult
     static func attachDocumentHandoffFailure(
         to view: NSView,
         incident: ErrorIncident,
         fileURL: URL?,
+        isOversized: Bool = false,
         retryOpen: (() -> Void)? = nil
     ) -> IncidentNotice {
         let guidance: String
         let recoveryTitle: String?
         let recovery: (() -> Void)?
         if let fileURL {
-            guidance = PreviewLimitNotice.revealGuidance
+            guidance = isOversized
+                ? PreviewLimitNotice.revealGuidance
+                : "Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually."
             recoveryTitle = PreviewLimitNotice.revealTitle
             recovery = { NSWorkspace.shared.activateFileViewerSelecting([fileURL]) }
         } else {
@@ -302,7 +305,7 @@ final class IncidentNotice: NSView {
             recoveryTitle: recoveryTitle,
             recovery: recovery,
             dismissesOnRecovery: false,
-            preserveOtherKinds: false
+            preserveOtherKinds: true
         )
     }
 

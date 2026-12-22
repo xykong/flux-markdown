@@ -43,6 +43,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private let shareFile = NSButton(checkboxWithTitle: ErrorFeedback.text("Share attachment download link publicly"), target: nil, action: nil)
     private var activePrepareToken: UUID?
     private var isPreparingAttachment: Bool { activePrepareToken != nil }
+    private var activeDocumentReplaceToken: UUID?
+    private var isReplacingDocument: Bool { activeDocumentReplaceToken != nil }
     private var activeVerifyToken: UUID?
     private var verifyingReviewedResources: Bool { activeVerifyToken != nil }
     private var uploadTask: Task<Void, Never>?
@@ -67,9 +69,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     var beforeVerifyCompleteForTesting: (() -> Void)?
     /// Test hook observing whether `FeedbackAttachmentJob.prepare` ran off the main thread (S5-28/H5-12).
     var onPrepareThreadForTesting: ((Bool) -> Void)?
+    /// Test hook to delay or mock reading a user-chosen replacement document (S2-01, H6-04).
+    var documentReaderForTesting: ((URL) throws -> FeedbackReproduction.Snapshot)?
 
     /// Exposed internally for unit testing async prepare-replacement and restored-state behavior.
     var isPreparingForTesting: Bool { isPreparingAttachment }
+    var isReplacingDocumentForTesting: Bool { isReplacingDocument }
+    var isFailureActionsHiddenForTesting: Bool { failureActions.isHidden }
+    var shareAttachmentStateForTesting: Bool { shareFile.state == .on }
     var attachmentInfoTextForTesting: String { attachmentInfo.stringValue }
     var statusTextForTesting: String { status.stringValue }
     var isSubmitEnabledForTesting: Bool { submit.isEnabled }
@@ -77,6 +84,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     var isTechnicalHiddenForTesting: Bool { technical.isHidden }
     var includeDiagnosticsStateForTesting: Bool { includeDiagnosticsCheckbox.state == .on }
     var includeDocumentStateForTesting: Bool { includeFile.state == .on }
+    func setShareAttachmentForTesting(_ enabled: Bool) {
+        shareFile.state = enabled ? .on : .off
+        toggleSharing(shareFile)
+    }
+    func beginChooseDocumentForTesting(_ url: URL) {
+        applyChosenDocumentAsync(url)
+    }
     var notesTextForTesting: String {
         get { notes.string }
         set {
@@ -238,6 +252,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         draft.attachmentFingerprint = nil
         draft.attachmentZipSHA256 = nil
         draft.preparedAttachmentJobKey = nil
+        draft.uploadedAttachment = nil
+        draft.uploadedAttachmentReference = nil
+        draft.restoredUpload = false
         revealFile.isEnabled = false
     }
 
@@ -343,7 +360,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             syncDisplayedDeleteJobBinding()
         }
         deleteAttachment.isHidden = !hasJob
-        if uploadTask != nil {
+        if uploadTask != nil || isReplacingDocument {
             submit.isEnabled = false
             return
         }
@@ -356,11 +373,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
 
     private func setEditingEnabled(_ enabled: Bool) {
-        submit.isEnabled = enabled && (!draft.includeDocument || persistedBlockingMessage() == nil)
-        includeFile.isEnabled = enabled
-        shareFile.isEnabled = enabled && draft.includeDocument
+        let effective = enabled && !isReplacingDocument
+        submit.isEnabled = effective && (!draft.includeDocument || persistedBlockingMessage() == nil)
+        includeFile.isEnabled = effective
+        shareFile.isEnabled = effective && draft.includeDocument
         chooseFileButton.isEnabled = enabled
-        includeDiagnosticsCheckbox.isEnabled = enabled
+        includeDiagnosticsCheckbox.isEnabled = effective
         deleteAttachment.isEnabled = enabled
         notes.isEditable = enabled
     }
@@ -378,14 +396,30 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             draft.attachmentZipSHA256 = nil
             revealFile.isEnabled = false
         }
+        updateStatus(failed: false)
+    }
+
+    private func isPrefilledFeedbackURLTruncated() -> Bool {
+        draft.incident.feedbackURLWithMetadata(
+            includeDiagnostics: draft.includeDiagnostics,
+            notes: notes.string,
+            attachment: draft.includeDocument && draft.shareAttachment ? draft.uploadedAttachment : nil,
+            attachmentReference: draft.includeDocument && !draft.shareAttachment ? draft.uploadedAttachmentReference : nil,
+            customDiagnostics: draft.customDiagnostics
+        ).truncated
     }
 
     func updateStatus(failed: Bool) {
-        failureActions.isHidden = !failed
+        let truncated = isPrefilledFeedbackURLTruncated()
+        // Keep Copy Report and Save Report reachable whenever the prefilled GitHub URL truncates
+        // notes or diagnostics, even when browser launch succeeds (H6-21).
+        failureActions.isHidden = !(failed || truncated)
         if failed {
             status.stringValue = ErrorFeedback.text("The feedback page could not be opened. Copy or save this report and try again later.")
         } else if draft.requiresDiagnosticsReview {
             status.stringValue = ErrorFeedback.text("Legacy restored report: review diagnostic text before continuing.")
+        } else if truncated {
+            status.stringValue = ErrorFeedback.text("GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text.")
         } else {
             status.stringValue = ErrorFeedback.text("Opens GitHub with this error and system information. You confirm publication there.")
         }
@@ -445,7 +479,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
 
     private func prepareAttachment(consent: ConsentSnapshot? = nil) {
-        guard uploadTask == nil else { return }
+        guard uploadTask == nil, !isReplacingDocument else { return }
         activeVerifyToken = nil
         submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
         submit.isEnabled = true
@@ -459,18 +493,28 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             if let consent, !consent.includeDocument { openFeedback(draft) }
             return
         }
-        if draft.restoredUpload, let job = try? FeedbackAttachmentJob.load(draft.incident.id),
+        // Reuse an existing persisted job whenever content, visibility, diagnostics, and ZIP match —
+        // including after closing and reopening an .uncertain/.staged/.uploaded draft from ErrorFeedback cache
+        // so ZIP timestamp drift never blocks retry verification (H6-16, S2-01).
+        if let job = try? FeedbackAttachmentJob.load(draft.incident.id),
            job.document == draft.materialContext?.document,
            job.includeDiagnostics == draft.includeDiagnostics,
            (job.sharePublic ?? false) == draft.shareAttachment,
            (!draft.includeDiagnostics || job.notes == notes.string),
            !draft.requiresDiagnosticsReview,
+           (draft.attachmentFingerprint == nil
+                ? (draft.restoredUpload || (draft.attachmentResources.isEmpty && job.effectiveMode == (draft.materialContext?.mode ?? "document")))
+                : job.fingerprint == draft.attachmentFingerprint),
            let jobSHA = job.zipSHA256,
-           FileManager.default.fileExists(atPath: job.zip.path) {
+           FileManager.default.fileExists(atPath: job.zip.path),
+           (try? job.readVerifiedZIP()) != nil {
             activePrepareToken = nil
             draft.attachmentURL = job.zip
             draft.attachmentFingerprint = job.fingerprint
             draft.attachmentZipSHA256 = jobSHA
+            draft.preparedAttachmentJobKey = job.key
+            displayedDeleteJobKey = job.key
+            displayedDeleteJobCorrupt = false
             let live = currentConsentSnapshot(fingerprint: job.fingerprint, zipSHA256: jobSHA)
             reviewedPackage = ReviewedPackage(url: job.zip, fingerprint: job.fingerprint, zipSHA256: jobSHA, selection: live)
             let restoredStatus = Self.restoredStatusMessage(for: job)
@@ -555,16 +599,36 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                         self.revealFile.isEnabled = false
                         return
                     }
+                    // If an existing persisted job already matches this exact content fingerprint and visibility,
+                    // adopt its persisted ZIP + SHA-256 directly so timestamp differences in newly zipped bytes
+                    // never fail local digest verification during retry (H6-16).
+                    var finalURL = url
+                    var finalSHA = sha
+                    if let persisted = try? FeedbackAttachmentJob.load(self.draft.incident.id),
+                       persisted.fingerprint == fp,
+                       (persisted.sharePublic ?? false) == self.draft.shareAttachment,
+                       persisted.includeDiagnostics == self.draft.includeDiagnostics,
+                       persisted.document == self.draft.materialContext?.document,
+                       let persistedSHA = persisted.zipSHA256,
+                       FileManager.default.fileExists(atPath: persisted.zip.path),
+                       (try? persisted.readVerifiedZIP()) != nil {
+                        finalURL = persisted.zip
+                        finalSHA = persistedSHA
+                        self.draft.preparedAttachmentJobKey = persisted.key
+                        self.displayedDeleteJobKey = persisted.key
+                        self.displayedDeleteJobCorrupt = false
+                    }
+                    let boundLiveConsent = self.currentConsentSnapshot(fingerprint: fp, zipSHA256: finalSHA)
                     let newDigests = snapshot.lastPreparedResourceDigests
                     let resourceBytesChanged = !snapshot.attachmentResources.isEmpty &&
                         self.reviewedResourceDigests != nil &&
                         self.reviewedResourceDigests != newDigests
                     self.reviewedResourceDigests = newDigests
-                    self.draft.attachmentURL = url
+                    self.draft.attachmentURL = finalURL
                     self.draft.attachmentFingerprint = fp
-                    self.draft.attachmentZipSHA256 = sha
+                    self.draft.attachmentZipSHA256 = finalSHA
                     self.draft.lastPreparedResourceDigests = newDigests
-                    self.reviewedPackage = ReviewedPackage(url: url, fingerprint: fp, zipSHA256: sha, selection: liveConsent)
+                    self.reviewedPackage = ReviewedPackage(url: finalURL, fingerprint: fp, zipSHA256: finalSHA, selection: boundLiveConsent)
                     self.revealFile.isEnabled = true
                     if resourceBytesChanged {
                         // A referenced resource changed on disk while notes/diagnostics were edited:
@@ -576,9 +640,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     }
                     self.attachmentInfo.stringValue = self.draft.documentName + " · " + ErrorFeedback.text("ZIP ready locally; not uploaded.")
                     if let requestedConsent,
-                       self.matchesSelection(requestedConsent, liveConsent),
-                       self.matchesPackageInputs(snapshotConsent, liveConsent) {
-                        self.uploadAttachment(url, expectedZipSHA256: sha, consent: liveConsent, expectedRevocationGeneration: capturedRevGen)
+                       self.matchesSelection(requestedConsent, boundLiveConsent),
+                       self.matchesPackageInputs(snapshotConsent, boundLiveConsent) {
+                        self.uploadAttachment(finalURL, expectedZipSHA256: finalSHA, consent: boundLiveConsent, expectedRevocationGeneration: capturedRevGen)
                     }
                 case .failure:
                     self.draft.attachmentURL = nil
@@ -756,20 +820,17 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.applyQueuedRefreshIfNeeded()
             }
 
-            // Execute FeedbackAttachmentJob.prepare (including flock + ZIP/doc disk I/O) off the main thread (S5-28, H5-12).
+            // Serialize FeedbackAttachmentJob.prepare with revoke/upload per incident inside
+            // FeedbackAttachmentCoordinator and check revocation generation before publishing (H6-07, S5-28).
             let preparedJob: FeedbackAttachmentJob
             do {
-                preparedJob = try await withCheckedThrowingContinuation { continuation in
-                    Self.attachmentIOQueue.async {
-                        threadProbe?(Thread.isMainThread)
-                        do {
-                            let job = try FeedbackAttachmentJob.prepare(prepareSnapshot, zip: url, expectedZipSHA256: expectedZipSHA256)
-                            continuation.resume(returning: job)
-                        } catch {
-                            continuation.resume(throwing: error)
-                        }
-                    }
-                }
+                preparedJob = try await FeedbackAttachmentCoordinator.shared.prepare(
+                    prepareSnapshot,
+                    zip: url,
+                    expectedZipSHA256: expectedZipSHA256,
+                    expectedRevocationGeneration: capturedRevGen,
+                    onWorkerThread: threadProbe
+                )
             } catch FeedbackAttachmentError.tampered {
                 guard !self.isClosed else { return }
                 self.deleteAttachment.isHidden = !self.hasPersistedJob()
@@ -821,6 +882,19 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     client: client
                 )
                 guard !self.isClosed, !Task.isCancelled else { return }
+                // Re-verify incident identity, key, revocation generation, and persisted metadata AFTER
+                // awaiting upload so a concurrent Delete from My Feedback can never open the browser or
+                // copy/save a revoked receipt reference (S2-03).
+                guard self.displayedMaterialRevision == capturedMaterialRevision,
+                      self.draft.materialRevision == capturedMaterialRevision,
+                      self.draft.preparedAttachmentJobKey == key,
+                      FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incidentID) == capturedRevGen,
+                      (try? FeedbackAttachmentJob.loadMetadataIfPresent(incidentID))?.key == key else {
+                    self.draft.uploadedAttachment = nil
+                    self.draft.uploadedAttachmentReference = nil
+                    self.refreshAttachmentInfoFromPersistedState()
+                    return
+                }
                 let live = self.currentConsentSnapshot(fingerprint: preparedJob.fingerprint, zipSHA256: expectedSHA)
                 guard self.matchesSelection(consent, live),
                       live.includeDocument else {
@@ -853,21 +927,45 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
     @objc private func revokeAttachment() {
         guard uploadTask == nil else { return }
+        let incidentID = draft.incident.id
         // Capture the exact job key displayed by this window BEFORE clearing prepared state
-        // so a stale window can never delete a replacement job created in another process (H5-09).
+        // so a stale window can never delete a replacement job created in another process (H5-09, H6-06).
         let targetKey = displayedDeleteJobKey ?? draft.preparedAttachmentJobKey
-        let allowUnkeyedCorruptDelete = (targetKey == nil && displayedDeleteJobCorrupt)
-        if targetKey == nil && !allowUnkeyedCorruptDelete {
-            updateSubmitAvailability()
-            refreshAttachmentInfoFromPersistedState()
-            return
+        var discardCorruptOnly = false
+        if targetKey == nil {
+            guard displayedDeleteJobCorrupt else {
+                updateSubmitAvailability()
+                refreshAttachmentInfoFromPersistedState()
+                return
+            }
+            // Re-read metadata before taking action on a previously unreadable job: if a valid job is now
+            // readable, bind its key and require renewed user confirmation instead of deleting blindly (H6-06).
+            do {
+                if let liveMeta = try FeedbackAttachmentJob.loadMetadataIfPresent(incidentID) {
+                    displayedDeleteJobKey = liveMeta.key
+                    displayedDeleteJobCorrupt = false
+                    deleteAttachment.isHidden = false
+                    refreshAttachmentInfoFromPersistedState()
+                    status.stringValue = ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing.")
+                    return
+                } else {
+                    displayedDeleteJobKey = nil
+                    displayedDeleteJobCorrupt = false
+                    deleteAttachment.isHidden = true
+                    refreshAttachmentInfoFromPersistedState()
+                    return
+                }
+            } catch {
+                // Still genuinely unreadable/corrupt: use the locked corrupt-only discard path which refuses
+                // to delete if a valid job appears before the lock is acquired (H6-06).
+                discardCorruptOnly = true
+            }
         }
         // Invalidate any in-flight preparation/verification immediately so a slow verify cannot
         // stage a surviving temp ZIP under a fresh key after Delete completes (H03).
         invalidateInFlightAttachmentWork()
         setEditingEnabled(false)
         let client = self.attachmentClient()
-        let incidentID = draft.incident.id
         uploadTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
@@ -877,11 +975,16 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.applyQueuedRefreshIfNeeded()
             }
             do {
-                let outcome = try await FeedbackAttachmentCoordinator.shared.revoke(
-                    incident: incidentID,
-                    expectedKey: targetKey,
-                    client: client
-                )
+                let outcome: FeedbackAttachmentRevokeOutcome
+                if discardCorruptOnly {
+                    outcome = try await FeedbackAttachmentCoordinator.shared.discardCorruptLocalJob(incident: incidentID)
+                } else {
+                    outcome = try await FeedbackAttachmentCoordinator.shared.revoke(
+                        incident: incidentID,
+                        expectedKey: targetKey,
+                        client: client
+                    )
+                }
                 self.lastObservedRevocationGeneration = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incidentID)
                 switch outcome {
                 case .localDiscarded:
@@ -969,22 +1072,42 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         applyChosenDocumentAsync(url)
     }
 
-    /// Reads user-chosen replacement document off the main thread so slow volumes cannot freeze UI (H5-12).
+    /// Reads user-chosen replacement document off the main thread so slow volumes cannot freeze UI (H5-12, S2-01, H6-04, H6-15).
     private func applyChosenDocumentAsync(_ url: URL) {
         guard uploadTask == nil else { return }
         let token = UUID()
-        activePrepareToken = token
+        activeDocumentReplaceToken = token
+        activePrepareToken = nil
         pendingConsent = nil
         reviewedPackage = nil
         reviewedResourceDigests = nil
         activeVerifyToken = nil
+        // Immediately invalidate old restored upload, public-sharing state, and uploaded references
+        // and advance materialRevision BEFORE the async read begins so clicking Continue while B loads
+        // can never submit stale document A (S2-01, H6-04, H6-15).
+        draft.restoredUpload = false
+        draft.shareAttachment = false
+        draft.uploadedAttachment = nil
+        draft.uploadedAttachmentReference = nil
+        draft.attachmentURL = nil
+        draft.attachmentFingerprint = nil
+        draft.attachmentZipSHA256 = nil
+        draft.preparedAttachmentJobKey = nil
+        draft.materialRevision &+= 1
+        displayedMaterialRevision = draft.materialRevision
+        shareFile.state = .off
+        shareFile.isEnabled = false
+        includeFile.isEnabled = false
         revealFile.isEnabled = false
+        submit.isEnabled = false
         attachmentInfo.stringValue = ErrorFeedback.text("Preparing current document…")
+        let reader = documentReaderForTesting ?? { try FeedbackReproduction.document($0) }
         Self.attachmentIOQueue.async { [weak self] in
-            let result = Result { try FeedbackReproduction.document(url) }
+            let result = Result { try reader(url) }
             DispatchQueue.main.async {
-                guard let self, !self.isClosed, self.uploadTask == nil, self.activePrepareToken == token else { return }
-                self.activePrepareToken = nil
+                guard let self, !self.isClosed, self.uploadTask == nil, self.activeDocumentReplaceToken == token else { return }
+                self.activeDocumentReplaceToken = nil
+                self.includeFile.isEnabled = true
                 self.commitChosenDocumentResult(result, url: url)
             }
         }
@@ -993,36 +1116,46 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private func commitChosenDocumentResult(_ result: Result<FeedbackReproduction.Snapshot, Error>, url: URL) {
         switch result {
         case .success(let snapshot):
-            // Mark user-chosen replacement files with selected-at-report-time provenance (H5-24).
+            // Mark user-chosen replacement files with selected-at-report-time provenance (H5-24) and
+            // reset public sharing & prior upload links so replacements always start private (H6-15).
             draft.materialContext = .selectedAtReportTime(document: snapshot.source, url: url)
             draft.includeDocument = true
+            draft.shareAttachment = false
             draft.restoredUpload = false
             draft.requiresDiagnosticsReview = false
             draft.attachmentResources = []
             draft.attachmentURL = nil
             draft.attachmentFingerprint = nil
             draft.attachmentZipSHA256 = nil
+            draft.preparedAttachmentJobKey = nil
+            draft.uploadedAttachment = nil
+            draft.uploadedAttachmentReference = nil
             draft.materialRevision &+= 1
             // Keep displayedMaterialRevision synchronized with local document replacement so the
             // user's first Continue click proceeds immediately without rebuilding the ZIP (S5-27, H5-08).
             displayedMaterialRevision = draft.materialRevision
             includeFile.state = .on
+            shareFile.state = .off
+            shareFile.isEnabled = true
             updateSubmitAvailability()
             prepareAttachment()
         case .failure:
             // Clear the previous selection so a failed replacement can never silently upload stale material.
             draft.materialContext = nil
             draft.includeDocument = false
+            draft.shareAttachment = false
             draft.restoredUpload = false
             draft.attachmentResources = []
             draft.attachmentURL = nil
             draft.attachmentFingerprint = nil
             draft.attachmentZipSHA256 = nil
+            draft.preparedAttachmentJobKey = nil
             draft.uploadedAttachment = nil
             draft.uploadedAttachmentReference = nil
             draft.materialRevision &+= 1
             displayedMaterialRevision = draft.materialRevision
             includeFile.state = .off
+            shareFile.state = .off
             shareFile.isEnabled = false
             revealFile.isEnabled = false
             submit.title = ErrorFeedback.text("Continue Without Attachment…")
@@ -1034,6 +1167,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     /// Exposed internally for unit testing document replacement without a modal open panel.
     func applyChosenDocument(_ url: URL) {
         guard uploadTask == nil else { return }
+        activeDocumentReplaceToken = nil
         pendingConsent = nil
         reviewedPackage = nil
         reviewedResourceDigests = nil
@@ -1043,7 +1177,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
 
     @objc private func openPage() {
-        guard uploadTask == nil, !verifyingReviewedResources else { return }
+        guard uploadTask == nil, !verifyingReviewedResources, !isReplacingDocument else { return }
         if displayedMaterialRevision != draft.materialRevision {
             refreshFromDraft(invalidateConsent: true, failed: false)
             return
@@ -1098,6 +1232,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         }
         pendingConsent = nil
         activePrepareToken = nil
+        activeDocumentReplaceToken = nil
         activeVerifyToken = nil
         uploadTask?.cancel()
         draft.notes = notes.string

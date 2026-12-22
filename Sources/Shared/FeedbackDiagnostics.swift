@@ -426,10 +426,11 @@ struct FeedbackIssueLink {
         let budget = 6000
         func url(description desc: String, diagnostics: String?) -> URL {
             var components = URLComponents(string: "https://github.com/xykong/flux-markdown/issues/new")!
-            components.queryItems = [URLQueryItem(name: "template", value: "bug_report.yml"),
-                                     URLQueryItem(name: "app-version", value: DiagnosticEnvironment.version(version))]
-            if !desc.isEmpty { components.queryItems!.append(URLQueryItem(name: "description", value: desc)) }
-            if let diagnostics { components.queryItems!.append(URLQueryItem(name: "diagnostics", value: diagnostics)) }
+            var queryItems = [URLQueryItem(name: "template", value: "bug_report.yml"),
+                              URLQueryItem(name: "app-version", value: DiagnosticEnvironment.version(version))]
+            if !desc.isEmpty { queryItems.append(URLQueryItem(name: "description", value: desc)) }
+            if let diagnostics { queryItems.append(URLQueryItem(name: "diagnostics", value: diagnostics)) }
+            ErrorIncident.applyFormQueryItems(queryItems, to: &components)
             return components.url!
         }
 

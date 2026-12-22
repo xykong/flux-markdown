@@ -216,14 +216,16 @@ final class Round5SharedAndQuickLookTests: XCTestCase {
 
         // S5-06: Submitted renderMarkdown options must carry `"theme":"dark"` (not stale `"light"`).
         XCTAssertTrue(renderedScripts[1].contains("\"theme\":\"dark\""), "Fresh dark theme must win after async analysis")
-        // S5-02: While same-document reload has NOT committed DOM yet, activeCopyGeneration stays on the previous displayed DOM!
+        // S5-02 & S2-05: While same-document reload has NOT committed DOM yet, BOTH activeCopyGeneration
+        // and currentFeedbackScope stay on the previous displayed DOM so existing feedback & copy buttons still work!
         XCTAssertEqual(vc.activeCopyGenerationForTesting, initialCopyGen)
-        XCTAssertNotEqual(vc.currentFeedbackScopeForTesting, initialCopyGen, "Same-doc NFC->NFD edit rotated feedback scope")
+        XCTAssertEqual(vc.currentFeedbackScopeForTesting, initialCopyGen)
 
-        // Commit the 2nd render -> activeCopyGeneration advances to new scope!
+        // Commit the 2nd render -> BOTH activeCopyGeneration and feedback scope advance atomically to the staged new scope!
         pendingRenderCallback?(.success(["result": [:], "status": ["status": "completed"]]))
         wait(for: [reloadDone], timeout: 5)
         XCTAssertEqual(reloadOutcome, .succeeded)
+        XCTAssertNotEqual(vc.currentFeedbackScopeForTesting, initialCopyGen, "Same-doc NFC->NFD commit rotated staged feedback scope")
         XCTAssertEqual(vc.activeCopyGenerationForTesting, vc.currentFeedbackScopeForTesting)
     }
 

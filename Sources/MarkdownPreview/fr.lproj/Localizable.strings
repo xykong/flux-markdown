@@ -283,3 +283,7 @@
 "Could not start the system code-signature check. Try repairing Quick Look again." = "Impossible de lancer la vérification système de la signature de code. Réessayez de réparer Coup d’œil.";
 "collapsed" = "réduit";
 "expanded" = "développé";
+
+/* Round 6 Document Handoff & Truncated Report Feedback */
+"Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually." = "Impossible d’ouvrir ce document dans FluxMarkdown. Affichez-le dans le Finder pour l’ouvrir manuellement.";
+"GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text." = "Le préremplissage GitHub est raccourci en raison de la limite d’URL. Utilisez Copier le rapport ou Enregistrer le rapport pour inclure le texte complet.";

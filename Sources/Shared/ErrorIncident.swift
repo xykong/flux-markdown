@@ -310,14 +310,28 @@ struct ErrorIncident: Codable {
         }
         return lines.joined(separator: "\n")
     }
-    func feedbackURL(
+
+    /// Encodes query items for application/x-www-form-urlencoded consumers (such as GitHub issue forms
+    /// and URLSearchParams) so literal `+` is encoded as `%2B` instead of decoding to a space (S2-13).
+    static func applyFormQueryItems(_ items: [URLQueryItem], to components: inout URLComponents) {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "+&=#")
+        components.percentEncodedQuery = items.map { item in
+            let encodedName = item.name.addingPercentEncoding(withAllowedCharacters: allowed) ?? item.name
+            guard let value = item.value else { return encodedName }
+            let encodedValue = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+            return "\(encodedName)=\(encodedValue)"
+        }.joined(separator: "&")
+    }
+
+    func feedbackURLWithMetadata(
         includeDiagnostics: Bool = true,
         notes: String = "",
         useTemplate: Bool = false,
         attachment: URL? = nil,
         attachmentReference: String? = nil,
         customDiagnostics: String? = nil
-    ) -> URL {
+    ) -> (url: URL, truncated: Bool) {
         var c = URLComponents(string: "https://github.com/xykong/flux-markdown/issues/new")!
         let privateText = attachmentReference.flatMap { value -> String? in
             guard value.hasPrefix("FM-"), value.utf8.count == 67, value.dropFirst(3).utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
@@ -347,27 +361,49 @@ struct ErrorIncident: Codable {
             }
             return items
         }
-        c.queryItems = items()
+        Self.applyFormQueryItems(items(), to: &c)
+        var truncated = false
         if notes.count > 600 || c.url!.absoluteString.utf8.count > 6000 {
+            truncated = true
             omissionNotice = "[Some details omitted; the full report is retained locally.]\n"
-            c.queryItems = items()
+            Self.applyFormQueryItems(items(), to: &c)
         }
         while c.url!.absoluteString.utf8.count > 6000 && !diagnostic.isEmpty {
+            truncated = true
             let lines = diagnostic.components(separatedBy: "\n")
             if lines.count > 1 {
                 diagnostic = lines.dropLast().joined(separator: "\n")
             } else {
                 diagnostic = ""
             }
-            c.queryItems = items()
+            Self.applyFormQueryItems(items(), to: &c)
         }
         // Trim user-entered notes by whole graphemes (down to empty) while preserving the fixed
         // Incident header and attachment reference so even a single long combining grapheme fits <= 6000 bytes (H25).
         while c.url!.absoluteString.utf8.count > 6000 && !userNotes.isEmpty {
+            truncated = true
             userNotes.removeLast()
-            c.queryItems = items()
+            Self.applyFormQueryItems(items(), to: &c)
         }
-        return c.url!
+        return (c.url!, truncated)
+    }
+
+    func feedbackURL(
+        includeDiagnostics: Bool = true,
+        notes: String = "",
+        useTemplate: Bool = false,
+        attachment: URL? = nil,
+        attachmentReference: String? = nil,
+        customDiagnostics: String? = nil
+    ) -> URL {
+        feedbackURLWithMetadata(
+            includeDiagnostics: includeDiagnostics,
+            notes: notes,
+            useTemplate: useTemplate,
+            attachment: attachment,
+            attachmentReference: attachmentReference,
+            customDiagnostics: customDiagnostics
+        ).url
     }
     private var titleForReport: String { displayTitle }
 }

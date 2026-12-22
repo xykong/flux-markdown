@@ -52,7 +52,9 @@ final class IncidentDraft {
             + "\n" + ErrorFeedback.text("App version:") + " " + (incident.environment["appVersion"] ?? "unknown")
     }
     func restoreNotes(_ value: String) { notes = value; didPrepareDefaultContent = true }
-    static var attachmentDirectory: URL { FileManager.default.temporaryDirectory.appendingPathComponent("FluxMarkdown-FeedbackAttachments", isDirectory: true) }
+    /// Test-only isolation hook so feedback tests never touch or prune the live temp attachment directory (P2-16).
+    static var attachmentDirectoryOverride: URL?
+    static var attachmentDirectory: URL { attachmentDirectoryOverride ?? FileManager.default.temporaryDirectory.appendingPathComponent("FluxMarkdown-FeedbackAttachments", isDirectory: true) }
     func prepareDocumentAttachment(in root: URL = IncidentDraft.attachmentDirectory) throws -> URL {
         guard includeDocument, let document = materialContext?.document else { throw CocoaError(.fileReadNoSuchFile) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -513,8 +515,21 @@ final class RendererErrorRegistry {
     var sourceVirtualWrapperLines: (() -> (leading: Int, trailing: Int))?
     var captureSettingsOverrides: (() -> [String: Any])?
     private var contexts: [String: FeedbackMaterialContext] = [:]
+
+    // Staged next-document scope for same-file reloads waiting on selection or async DOM commit (S2-05).
+    private var stagedScope: UUID?
+    private var stagedSourceContext: (() -> (String, URL?)?)?
+    private var stagedSourceLineOffset: (() -> Int)?
+    private var stagedSourceVirtualWrapperLines: (() -> (leading: Int, trailing: Int))?
+    private var stagedCaptureSettingsOverrides: (() -> [String: Any])?
+
     func beginDocument() -> String {
         scope = UUID()
+        stagedScope = nil
+        stagedSourceContext = nil
+        stagedSourceLineOffset = nil
+        stagedSourceVirtualWrapperLines = nil
+        stagedCaptureSettingsOverrides = nil
         incidents.removeAll()
         rendererOrder.removeAll()
         evictedKinds.removeAll()
@@ -525,6 +540,65 @@ final class RendererErrorRegistry {
         sourceVirtualWrapperLines = nil
         captureSettingsOverrides = nil
         return scope.uuidString
+    }
+
+    /// Allocates an upcoming scope without tearing down the currently displayed DOM's incidents/controls
+    /// until the renderer notifies `domCommitted` (S2-05).
+    func stageDocument() -> String {
+        let next = UUID()
+        stagedScope = next
+        stagedSourceContext = nil
+        stagedSourceLineOffset = nil
+        stagedSourceVirtualWrapperLines = nil
+        stagedCaptureSettingsOverrides = nil
+        return next.uuidString
+    }
+
+    func setStagedContext(
+        forGeneration generation: String,
+        sourceContext: (() -> (String, URL?)?)?,
+        sourceLineOffset: (() -> Int)?,
+        sourceVirtualWrapperLines: (() -> (leading: Int, trailing: Int))?,
+        captureSettingsOverrides: (() -> [String: Any])?
+    ) {
+        if stagedScope?.uuidString == generation {
+            stagedSourceContext = sourceContext
+            stagedSourceLineOffset = sourceLineOffset
+            stagedSourceVirtualWrapperLines = sourceVirtualWrapperLines
+            stagedCaptureSettingsOverrides = captureSettingsOverrides
+        } else if scope.uuidString == generation {
+            self.sourceContext = sourceContext
+            self.sourceLineOffset = sourceLineOffset
+            self.sourceVirtualWrapperLines = sourceVirtualWrapperLines
+            self.captureSettingsOverrides = captureSettingsOverrides
+        }
+    }
+
+    func scopeUUID(forGeneration generation: String) -> UUID {
+        if stagedScope?.uuidString == generation, let staged = stagedScope { return staged }
+        return scope
+    }
+
+    /// Atomically promotes a staged scope to active when the new DOM commits (S2-05).
+    @discardableResult
+    func commitStagedDocument(generation: String) -> Bool {
+        guard let staged = stagedScope, staged.uuidString == generation else { return false }
+        scope = staged
+        incidents.removeAll()
+        rendererOrder.removeAll()
+        evictedKinds.removeAll()
+        evictedOrder.removeAll()
+        contexts.removeAll()
+        sourceContext = stagedSourceContext
+        sourceLineOffset = stagedSourceLineOffset
+        sourceVirtualWrapperLines = stagedSourceVirtualWrapperLines
+        captureSettingsOverrides = stagedCaptureSettingsOverrides
+        stagedScope = nil
+        stagedSourceContext = nil
+        stagedSourceLineOffset = nil
+        stagedSourceVirtualWrapperLines = nil
+        stagedCaptureSettingsOverrides = nil
+        return true
     }
     func nativeFailure(_ kind: FailureKind, error: Error? = nil, reason: IncidentReason? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil) -> ErrorIncident {
         let key = "native:" + kind.rawValue + ":" + (reason?.rawValue ?? "none") + ":" + (renderingBlocker?.rawValue ?? "none") + ":" + (stage ?? "none")

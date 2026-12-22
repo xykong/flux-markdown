@@ -458,3 +458,7 @@
 "Feedback history restored and merged with this session." = "Feedback history restored and merged with this session.";
 "Unsaved changes in this session could not be written until feedback history is reloaded." = "Unsaved changes in this session could not be written until feedback history is reloaded.";
 "PDF Font Size" = "PDF Font Size";
+
+/* Round 6 Document Handoff & Truncated Report Feedback */
+"Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually." = "Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually.";
+"GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text." = "GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text.";

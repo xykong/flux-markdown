@@ -283,3 +283,7 @@
 "Could not start the system code-signature check. Try repairing Quick Look again." = "No se pudo iniciar la comprobación de firma de código del sistema. Intenta reparar Vista rápida de nuevo.";
 "collapsed" = "contraído";
 "expanded" = "expandido";
+
+/* Round 6 Document Handoff & Truncated Report Feedback */
+"Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually." = "No se pudo abrir este documento en FluxMarkdown. Muéstralo en el Finder para abrirlo manualmente.";
+"GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text." = "El texto prellenado de GitHub se acortó por límites de URL. Usa Copiar informe o Guardar informe para incluir el texto completo.";

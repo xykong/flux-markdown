@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct FeedbackIssue: Codable, Equatable {
@@ -30,6 +31,9 @@ struct FeedbackTrackedReport: Codable, Identifiable {
     var acknowledged: Set<Int64> = []
     var acknowledgedThroughID: Int64? = nil
     var lastReplyDate: Date? = nil
+    /// Preserves a conflicting manual association discovered during history recovery instead of
+    /// mixing replies or cursors across different GitHub Issues (S2-09, H6-10).
+    var conflictingIssue: FeedbackIssue? = nil
 
     var effectiveLastReplyDate: Date? {
         let maxStored = replies.map(\.createdAt).max()
@@ -67,41 +71,93 @@ struct FeedbackFollowUpState: Codable {
     mutating func untrack(incident: UUID) {
         reports.removeAll { $0.incident == incident && $0.issue == nil }
     }
-    /// Merges recovered on-disk history with in-memory reports/associations collected during a temporary outage (H5-18).
-    mutating func mergeRecoveredDiskHistory(_ disk: FeedbackFollowUpState) {
+    /// Merges recovered on-disk history with in-memory reports/associations collected during a temporary outage (H5-18, S2-09, H6-10).
+    /// Only merges replies, read marks, watermarks, and reply cursors when BOTH incident ID AND Issue number match!
+    mutating func mergeRecoveredDiskHistory(_ disk: FeedbackFollowUpState, untrackedIncidents: Set<UUID> = []) {
         var merged = disk
+        for removedID in untrackedIncidents {
+            merged.untrack(incident: removedID)
+        }
         for sessionReport in reports {
             if let existingIdx = merged.reports.firstIndex(where: { $0.incident == sessionReport.incident }) {
-                if merged.reports[existingIdx].issue == nil, let sessionIssue = sessionReport.issue,
-                   !merged.reports.contains(where: { $0.incident != sessionReport.incident && $0.issue?.number == sessionIssue.number }) {
-                    merged.reports[existingIdx].issue = sessionIssue
-                }
-                merged.reports[existingIdx].acknowledged.formUnion(sessionReport.acknowledged)
-                if let sw = sessionReport.acknowledgedThroughID {
-                    merged.reports[existingIdx].acknowledgedThroughID = max(merged.reports[existingIdx].acknowledgedThroughID ?? sw, sw)
-                }
-                if let sd = sessionReport.lastReplyDate {
-                    if let dd = merged.reports[existingIdx].lastReplyDate {
-                        merged.reports[existingIdx].lastReplyDate = max(dd, sd)
+                let diskIssue = merged.reports[existingIdx].issue
+                let sessionIssue = sessionReport.issue
+                if diskIssue == nil, let sessionIssue {
+                    if !merged.reports.contains(where: { $0.incident != sessionReport.incident && $0.issue?.number == sessionIssue.number }) {
+                        merged.reports[existingIdx].issue = sessionIssue
+                        merged.reports[existingIdx].acknowledged.formUnion(sessionReport.acknowledged)
+                        if let sw = sessionReport.acknowledgedThroughID {
+                            merged.reports[existingIdx].acknowledgedThroughID = max(merged.reports[existingIdx].acknowledgedThroughID ?? sw, sw)
+                        }
+                        if let sd = sessionReport.lastReplyDate {
+                            if let dd = merged.reports[existingIdx].lastReplyDate {
+                                merged.reports[existingIdx].lastReplyDate = max(dd, sd)
+                            } else {
+                                merged.reports[existingIdx].lastReplyDate = sd
+                            }
+                        }
+                        merged.merge(number: sessionIssue.number, replies: sessionReport.replies)
                     } else {
-                        merged.reports[existingIdx].lastReplyDate = sd
+                        merged.reports[existingIdx].conflictingIssue = sessionIssue
                     }
-                }
-                if let issue = merged.reports[existingIdx].issue {
-                    merged.merge(number: issue.number, replies: sessionReport.replies)
+                } else if let diskIssue, let sessionIssue {
+                    if diskIssue.number == sessionIssue.number {
+                        merged.reports[existingIdx].acknowledged.formUnion(sessionReport.acknowledged)
+                        if let sw = sessionReport.acknowledgedThroughID {
+                            merged.reports[existingIdx].acknowledgedThroughID = max(merged.reports[existingIdx].acknowledgedThroughID ?? sw, sw)
+                        }
+                        if let sd = sessionReport.lastReplyDate {
+                            if let dd = merged.reports[existingIdx].lastReplyDate {
+                                merged.reports[existingIdx].lastReplyDate = max(dd, sd)
+                            } else {
+                                merged.reports[existingIdx].lastReplyDate = sd
+                            }
+                        }
+                        merged.merge(number: diskIssue.number, replies: sessionReport.replies)
+                    } else {
+                        // Conflicting Issue numbers for the same incident: keep diskIssue intact and record
+                        // the conflict without mixing replies, read marks, or lastReplyDate cursors (S2-09, H6-10).
+                        merged.reports[existingIdx].conflictingIssue = sessionIssue
+                    }
                 }
             } else {
                 var candidate = sessionReport
                 if let issue = candidate.issue,
                    merged.reports.contains(where: { $0.issue?.number == issue.number }) {
+                    // Duplicate Issue binding across distinct incidents: unlink AND reset all per-issue
+                    // replies, read marks, watermarks, and reply cursors while preserving the conflict.
+                    candidate.conflictingIssue = issue
                     candidate.issue = nil
                     candidate.replies = []
+                    candidate.acknowledged = []
+                    candidate.acknowledgedThroughID = nil
+                    candidate.lastReplyDate = nil
                 }
                 merged.reports.append(candidate)
             }
         }
         merged.compactForStorage()
         self = merged
+    }
+
+    /// Resolves a recorded issue-association conflict on an incident by keeping the current link or adopting the conflicting one.
+    mutating func resolveIssueConflict(incident: UUID, adoptConflicting: Bool) throws {
+        guard let index = reports.firstIndex(where: { $0.incident == incident }) else { return }
+        guard let conflicting = reports[index].conflictingIssue else { return }
+        if adoptConflicting {
+            guard !reports.contains(where: { $0.incident != incident && $0.issue?.number == conflicting.number }) else {
+                throw FeedbackStateError.association
+            }
+            var stored = conflicting
+            stored.body = ""
+            reports[index].issue = stored
+            reports[index].replies = []
+            reports[index].acknowledged = []
+            reports[index].acknowledgedThroughID = nil
+            reports[index].lastReplyDate = nil
+        }
+        reports[index].conflictingIssue = nil
+        compactForStorage()
     }
     mutating func associate(incident: UUID, candidates: [FeedbackIssue], manual: Bool = false) throws {
         let matches = candidates.filter { issue in
@@ -234,6 +290,60 @@ struct FeedbackFollowUpState: Codable {
         guard data.count <= Self.maxEncodedBytes else { throw CocoaError(.fileWriteOutOfSpace) }
         try PrivateFileWriter.writeAtomic(data, to: url)
     }
+        static func isFileNotFoundError(_ error: Error) -> Bool {
+            let ns = error as NSError
+            if ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOENT) { return true }
+            if ns.domain == NSCocoaErrorDomain && (ns.code == NSFileReadNoSuchFileError || ns.code == NSFileNoSuchFileError) { return true }
+            return false
+        }
+
+    /// Loads persisted history if the file exists, returning `nil` ONLY for genuine ENOENT while
+    /// re-throwing EACCES/EPERM/corrupt-JSON so temporary permission outages never overwrite history (H6-08).
+    static func loadIfPresent(from url: URL) throws -> Self? {
+        do {
+            return try load(from: url)
+        } catch {
+            if isFileNotFoundError(error) { return nil }
+            throw error
+        }
+    }
+
+    /// Acquires an exclusive advisory cross-process file lock beside `url` so multiple app instances
+    /// never silently clobber each other's feedback history updates (H6-09).
+    static func withFileLock<T>(for url: URL, _ body: () throws -> T) throws -> T {
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let lockURL = dir.appendingPathComponent(".\(url.lastPathComponent).lock")
+        let fd: Int32 = lockURL.withUnsafeFileSystemRepresentation { path in
+            guard let path else { errno = EINVAL; return -1 }
+            return Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        }
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { Darwin.close(fd) }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { _ = flock(fd, LOCK_UN) }
+        return try body()
+    }
+
+    /// Cross-process locked read-modify-write transaction so concurrent app instances merge instead of overwriting (H6-09).
+    @discardableResult
+    static func updateAtomically(
+        at url: URL,
+        mutate: (inout FeedbackFollowUpState) throws -> Void
+    ) throws -> FeedbackFollowUpState {
+        try withFileLock(for: url) {
+            var current = try loadIfPresent(from: url) ?? FeedbackFollowUpState()
+            try mutate(&current)
+            try current.save(to: url)
+            return current
+        }
+    }
+
     static func load(from url: URL) throws -> Self {
         let data = try BoundedFileReader.read(url, maxBytes: Self.maxEncodedBytes)
         let state = try JSONDecoder().decode(Self.self, from: data)

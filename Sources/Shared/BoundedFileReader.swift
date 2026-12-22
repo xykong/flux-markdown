@@ -1062,6 +1062,8 @@ struct MarkdownLineScanner {
     private var blank = true
     private var pendingCR = false
     private var pendingCROffset: UInt64 = 0
+    /// Tracks UTF-8 BOM (EF BB BF) at physical file offset 0 (0=expecting EF, 1=saw EF, 2=saw EF BB, 3=done). (S2-06)
+    private var bomPhase: UInt8 = 0
 
     private mutating func closeCurrentLine(nextOffset: UInt64) -> Bool {
         if run >= 3 {
@@ -1116,24 +1118,72 @@ struct MarkdownLineScanner {
         }
     }
 
-    mutating func feedWithSnapshot(_ bytes: UnsafeRawBufferPointer, lineEnded: (_ state: MarkdownLineScanner, _ wasBlank: Bool) -> Bool) -> Bool {
+    mutating func feedWithSnapshot(
+        _ bytes: UnsafeRawBufferPointer,
+        shouldCancel: (() -> Bool)? = nil,
+        lineEnded: (_ state: MarkdownLineScanner, _ wasBlank: Bool) -> Bool
+    ) -> Bool {
         guard let base = bytes.baseAddress else { return false }
         let start = offset
         var index = 0
+        // Cache the next LF index within this chunk so pure-CR short-line files stay strictly O(N)
+        // instead of rescanning the remainder of a 4 MiB chunk on every line (S2-02).
+        var nextLFIndex = -1
+        var lineChecks = 0
         while index < bytes.count {
-            if !pendingCR && !blank && (phase == 3 || (phase == 2 && trailing && (inFence || markerByte != 0x60 || infoHasBacktick))) {
-                let remaining = bytes.count - index
-                let lfPtr = memchr(base + index, 0x0A, remaining)
-                let lfDist = lfPtr.map { base.distance(to: UnsafeRawPointer($0)) } ?? bytes.count
-                let crSearchLen = lfDist - index
+            if let shouldCancel, (lineChecks & 0xFFF) == 0, shouldCancel() {
+                return true
+            }
+            if bomPhase == 3 && !pendingCR && !blank && (phase == 3 || (phase == 2 && trailing && (inFence || markerByte != 0x60 || infoHasBacktick))) {
+                if nextLFIndex < index {
+                    let remaining = bytes.count - index
+                    if let lfPtr = memchr(base + index, 0x0A, remaining) {
+                        nextLFIndex = base.distance(to: UnsafeRawPointer(lfPtr))
+                    } else {
+                        nextLFIndex = bytes.count
+                    }
+                }
+                let crSearchLen = nextLFIndex - index
                 let crPtr = crSearchLen > 0 ? memchr(base + index, 0x0D, crSearchLen) : nil
-                let nextBreak = crPtr.map { base.distance(to: UnsafeRawPointer($0)) } ?? lfDist
+                let nextBreak = crPtr.map { base.distance(to: UnsafeRawPointer($0)) } ?? nextLFIndex
                 if nextBreak >= bytes.count { break }
                 index = nextBreak
             }
             let byte = bytes[index]
             index += 1
+            lineChecks &+= 1
             let byteEndOffset = start + UInt64(index)
+
+            // Skip UTF-8 BOM (EF BB BF) strictly once at physical file offset 0 while preserving exact physical byte offsets (S2-06).
+            if bomPhase < 3 {
+                if bomPhase == 0 {
+                    if start == 0 && index == 1 && byte == 0xEF {
+                        bomPhase = 1
+                        offset = byteEndOffset
+                        continue
+                    } else {
+                        bomPhase = 3
+                    }
+                } else if bomPhase == 1 {
+                    if byte == 0xBB {
+                        bomPhase = 2
+                        offset = byteEndOffset
+                        continue
+                    } else {
+                        bomPhase = 3
+                        consumeNonNewlineByte(0xEF)
+                    }
+                } else if bomPhase == 2 {
+                    bomPhase = 3
+                    if byte == 0xBF {
+                        offset = byteEndOffset
+                        continue
+                    } else {
+                        consumeNonNewlineByte(0xEF)
+                        consumeNonNewlineByte(0xBB)
+                    }
+                }
+            }
 
             if pendingCR {
                 pendingCR = false
@@ -1166,9 +1216,17 @@ struct MarkdownLineScanner {
         return false
     }
 
-    /// Flushes a trailing bare CR at EOF so final line counts and fence state stay exact.
+    /// Flushes a trailing bare CR (or partial non-BOM prefix) at EOF so final line counts and fence state stay exact.
     @discardableResult
     mutating func finishWithSnapshot(lineEnded: (_ state: MarkdownLineScanner, _ wasBlank: Bool) -> Bool) -> Bool {
+        if bomPhase == 1 {
+            bomPhase = 3
+            consumeNonNewlineByte(0xEF)
+        } else if bomPhase == 2 {
+            bomPhase = 3
+            consumeNonNewlineByte(0xEF)
+            consumeNonNewlineByte(0xBB)
+        }
         guard pendingCR else { return false }
         pendingCR = false
         let wasBlank = closeCurrentLine(nextOffset: pendingCROffset)
@@ -1453,8 +1511,15 @@ enum PreviewFileReader {
                 }
                 scanned += UInt64(chunk.count)
                 bytesReadForScan += UInt64(chunk.count)
+                var chunkCancelled = false
                 _ = chunk.withUnsafeBytes { bytes in
-                    scanner.feedWithSnapshot(bytes) { state, wasBlank in
+                    scanner.feedWithSnapshot(bytes, shouldCancel: {
+                        if shouldCancel?() == true {
+                            chunkCancelled = true
+                            return true
+                        }
+                        return false
+                    }) { state, wasBlank in
                         if state.offset <= cut {
                             // Capture exact scanner state at the latest line end <= cut.
                             lastBeforeCutScanner = state
@@ -1463,6 +1528,7 @@ enum PreviewFileReader {
                         return finder.lineEnded(next: state.offset, wasBlank: wasBlank, lines: state.line, inFence: state.inFence)
                     }
                 }
+                if chunkCancelled { throw CocoaError(.userCancelled) }
                 return true
             }
             if !more { break }

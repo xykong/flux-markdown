@@ -458,3 +458,7 @@
 "Feedback history restored and merged with this session." = "已恢复反馈历史并与本次会话合并。";
 "Unsaved changes in this session could not be written until feedback history is reloaded." = "重新加载反馈历史前，本次会话的新增记录暂未写入磁盘。";
 "PDF Font Size" = "PDF 字体大小";
+
+/* Round 6 Document Handoff & Truncated Report Feedback */
+"Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually." = "无法在 FluxMarkdown 中打开此文档。请在访达中显示后手动打开。";
+"GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text." = "受 URL 长度限制，GitHub 预填内容已截短。请使用“复制报告”或“保存报告”包含完整文本。";

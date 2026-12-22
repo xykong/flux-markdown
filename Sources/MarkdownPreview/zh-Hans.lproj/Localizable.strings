@@ -283,3 +283,7 @@
 "Could not start the system code-signature check. Try repairing Quick Look again." = "无法启动系统代码签名检查。请重试修复快速查看。";
 "collapsed" = "已折叠";
 "expanded" = "已展开";
+
+/* Round 6 Document Handoff & Truncated Report Feedback */
+"Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually." = "无法在 FluxMarkdown 中打开此文档。请在访达中显示后手动打开。";
+"GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text." = "受 URL 长度限制，GitHub 预填内容已截短。请使用“复制报告”或“保存报告”包含完整文本。";

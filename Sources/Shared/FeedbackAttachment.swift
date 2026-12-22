@@ -870,8 +870,14 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         return bytes
     }
 
-    static func prepare(_ draft: IncidentDraft, zip: URL, expectedZipSHA256: String? = nil) throws -> Self {
+    static func prepare(
+        _ draft: IncidentDraft,
+        zip: URL,
+        expectedZipSHA256: String? = nil,
+        shouldAbortBeforeCommit: (() -> Bool)? = nil
+    ) throws -> Self {
         pruneExpired()
+        if shouldAbortBeforeCommit?() == true { throw FeedbackAttachmentError.busy }
         let candidateBytes: Data
         do {
             candidateBytes = try BoundedFileReader.read(zip, maxBytes: maxArchiveBytes, rejectSymlink: true)
@@ -995,6 +1001,9 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             let verifiedZip = try BoundedFileReader.read(stagedZip, maxBytes: maxArchiveBytes, rejectSymlink: true)
             guard verifiedZip.count == candidateSize, FeedbackAttachmentClient.digest(verifiedZip) == candidateSHA,
                   verifiedMeta.key == key else { throw FeedbackAttachmentError.invalid }
+
+            // Re-check revocation generation inside the journal lock right before publishing the folder (H6-07).
+            if shouldAbortBeforeCommit?() == true { throw FeedbackAttachmentError.busy }
 
             try FileManager.default.moveItem(at: staging, to: job.folder)
             committed = true
@@ -1243,6 +1252,75 @@ actor FeedbackAttachmentCoordinator {
         } else {
             busyIncidents.remove(incident)
         }
+    }
+
+    private static let prepareIOQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackAttachmentCoordinatorIO", qos: .userInitiated)
+
+    /// Serializes local `.staged` publication on the exact same per-incident actor queue as `revoke`
+    /// and verifies `expectedRevocationGeneration` before staging AND inside the journal lock before
+    /// publishing so an already-revoked draft can never be resurrected (H6-07).
+    func prepare(
+        _ draft: IncidentDraft,
+        zip: URL,
+        expectedZipSHA256: String,
+        expectedRevocationGeneration: UInt64,
+        onWorkerThread: ((Bool) -> Void)? = nil
+    ) async throws -> FeedbackAttachmentJob {
+        await acquire(draft.incident.id)
+        defer { release(draft.incident.id) }
+
+        try Task.checkCancellation()
+        guard Self.currentRevocationGeneration(for: draft.incident.id) == expectedRevocationGeneration else {
+            throw FeedbackAttachmentError.busy
+        }
+        let incidentID = draft.incident.id
+        return try await withCheckedThrowingContinuation { continuation in
+            Self.prepareIOQueue.async {
+                onWorkerThread?(Thread.isMainThread)
+                do {
+                    let job = try FeedbackAttachmentJob.prepare(
+                        draft,
+                        zip: zip,
+                        expectedZipSHA256: expectedZipSHA256,
+                        shouldAbortBeforeCommit: {
+                            Self.currentRevocationGeneration(for: incidentID) != expectedRevocationGeneration
+                        }
+                    )
+                    continuation.resume(returning: job)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Discards ONLY a genuinely unreadable/corrupt local folder while refusing to delete any valid
+    /// readable replacement job discovered under the journal lock (H6-06).
+    func discardCorruptLocalJob(incident: UUID) async throws -> FeedbackAttachmentRevokeOutcome {
+        advanceRevocationGeneration(for: incident)
+        await acquire(incident)
+        defer { release(incident) }
+
+        let removed: Bool = try FeedbackAttachmentJournalLock.withLock(root: FeedbackAttachmentJob.root) {
+            let folder = FeedbackAttachmentJob.root.appendingPathComponent(incident.uuidString, isDirectory: true)
+            guard FileManager.default.fileExists(atPath: folder.path) else { return false }
+            do {
+                if try FeedbackAttachmentJob.loadMetadataIfPresent(incident) != nil {
+                    // A valid readable replacement job exists; refuse unkeyed deletion!
+                    return false
+                }
+                return false
+            } catch {
+                try FileManager.default.removeItem(at: folder)
+                return true
+            }
+        }
+        if removed {
+            FeedbackAttachmentJob.postJobsDidChange()
+            advanceRevocationGeneration(for: incident)
+            return .localDiscarded
+        }
+        return .notFound
     }
 
     func upload(
