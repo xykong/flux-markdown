@@ -608,3 +608,21 @@
 "This Issue has comments too large to sync automatically. Open it on GitHub to check for newer replies." = "Este Issue tiene comentarios demasiado grandes para sincronizarse automáticamente. Ábrelo en GitHub para comprobar si hay nuevas respuestas.";
 "Skipped Issues that exceed the automatic comment limit. Open them on GitHub to check for newer replies." = "Se omitieron los Issues que superan el límite automático de comentarios. Ábrelos en GitHub para ver si hay nuevas respuestas.";
 "Checked remaining Issues; some Issues exceed the automatic comment limit and were skipped." = "Se comprobaron los demás Issues; algunos superan el límite automático de comentarios y se omitieron.";
+
+/* Round 13 host app and CLI guidance */
+"Could not restore previously saved oversized edits. Retry restoring them or discard them to start fresh." = "No se pudieron restaurar los cambios de gran tamaño guardados anteriormente. Intente restaurarlos de nuevo o descártelos para empezar de cero.";
+"saved files" = "archivos guardados";
+"Save Plain Text…" = "Guardar texto sin formato…";
+"Saved draft text locally." = "Texto del borrador guardado localmente.";
+"Could not save the draft text. Choose another save location or keep this window open." = "No se pudo guardar el texto del borrador. Elija otra ubicación o mantenga esta ventana abierta.";
+"This selection exceeds the 20 MB ZIP limit. Save the active draft as plain text, keep this window open, or discard edits." = "Esta selección supera el límite ZIP de 20 MB. Guarde el borrador activo como texto sin formato, mantenga esta ventana abierta o descarte los cambios.";
+"Could not read the saved ZIP file. Check permissions or save a new ZIP before revealing it." = "No se pudo leer el archivo ZIP guardado. Compruebe los permisos o guarde un nuevo ZIP antes de mostrarlo.";
+"This Issue is already linked to another report. Keep the current Issue or unlink the other report first." = "Esta Issue ya está vinculada a otro informe. Conserve la Issue actual o desvincule primero el otro informe.";
+"Keep Current Issue" = "Conservar la Issue actual";
+"Loading feedback history…" = "Cargando historial de comentarios…";
+"No feedback reports or attachments yet." = "Todavía no hay informes de comentarios ni archivos adjuntos.";
+"Check the command syntax and retry `FluxMarkdown --register-only` with no extra arguments." = "Compruebe la sintaxis del comando y vuelva a intentar `FluxMarkdown --register-only` sin argumentos adicionales.";
+"Check the command syntax and run `FluxMarkdown --export-pdf <input> <output>`, `--repair-quicklook`, `--quicklook-self-test`, `--quicklook-diagnostics`, `--default-md-state`, or `--register-only`." = "Compruebe la sintaxis del comando y ejecute `FluxMarkdown --export-pdf <input> <output>`, `--repair-quicklook`, `--quicklook-self-test`, `--quicklook-diagnostics`, `--default-md-state` o `--register-only`.";
+"Quick Look repair failed and could not restore your previous default Quick Look extension setting. Open Extension Settings to check its status." = "La reparación de Vista rápida falló y no pudo restaurar la configuración predeterminada anterior de la extensión Vista rápida. Abra los ajustes de extensiones para comprobar su estado.";
+"Quick Look repair failed and could not confirm restoring the previous extension election. Inspect System Settings > Login Items & Extensions > Quick Look instead of re-enabling automatically." = "La reparación de Vista rápida falló y no pudo confirmar la restauración de la selección anterior de la extensión. Revise Ajustes del Sistema > Ítems de inicio y extensiones > Vista rápida en lugar de volver a habilitarla automáticamente.";
+"Quick Look repair restored the extension setting, but could not record that cleanup on disk. Inspect System Settings > Login Items & Extensions > Quick Look before retrying." = "La reparación de Vista rápida restauró el ajuste de la extensión, pero no pudo registrar esa limpieza en el disco. Revise Ajustes del Sistema > Ítems de inicio y extensiones > Vista rápida antes de reintentar.";

@@ -211,7 +211,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     static var terminationPrefDetailedFlusherForTesting: ((TimeInterval, @escaping (AppearancePreference.SharedPreferenceFlushResult) -> Void) -> Void)?
     static var terminationFollowUpFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationTelemetryFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
+    static var terminationPublicationFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationNeedsFlushOverrideForTesting: (prefs: Bool, followUp: Bool, telemetry: Bool)?
+    static var terminationNeedsPublicationFlushOverrideForTesting: Bool?
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if Self.isRegisterOnlyLaunch { return .terminateNow }
@@ -229,7 +231,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let followUpIsRefreshing = MainActor.assumeIsolated {
             FeedbackFollowUpController.shared.isRefreshingForTesting
         }
-        let willDeferTermination = needsPrefFlush || initialFollowUpNeedsFlush || needsTelemetryFlush || hasPendingRelaunch
+        // Track confirmed Save Report / HTML / ZIP / draft writes queued on DestinationPublicationQueue
+        // so quitting never silently abandons a confirmed file save (H13-02).
+        let needsPublicationFlush: Bool = {
+            if let explicit = Self.terminationNeedsPublicationFlushOverrideForTesting { return explicit }
+            if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
+            return DestinationPublicationQueue.shared.hasPendingConfirmedWrites
+        }()
+        let willDeferTermination = needsPrefFlush || initialFollowUpNeedsFlush || needsTelemetryFlush || needsPublicationFlush || hasPendingRelaunch
         guard willDeferTermination else {
             return .terminateNow
         }
@@ -259,7 +268,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         )
         var followUpSaved = !needsFollowUpFlush
         var telemetrySaved = !needsTelemetryFlush
-        var remainingTasks = (needsPrefFlush ? 1 : 0) + (needsFollowUpFlush ? 1 : 0) + (needsTelemetryFlush ? 1 : 0)
+        var publicationSaved = !needsPublicationFlush
+        var remainingTasks = (needsPrefFlush ? 1 : 0) + (needsFollowUpFlush ? 1 : 0) + (needsTelemetryFlush ? 1 : 0) + (needsPublicationFlush ? 1 : 0)
         var outerTimer: DispatchSourceTimer?
 
         func finalizeDecision() {
@@ -269,6 +279,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let pResult = prefResult
             var fSaved = followUpSaved
             let tSaved = telemetrySaved
+            let pubSaved = publicationSaved
             let timer = outerTimer
             outerTimer = nil
             settleLock.unlock()
@@ -305,20 +316,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 func evaluateAndReply(finalFollowUpSaved: Bool) {
                     let pSaved = pResult.preferencesSaved
                     let hSaved = pResult.historySaved
-                    if pSaved && hSaved && finalFollowUpSaved && tSaved {
+                    if pSaved && hSaved && finalFollowUpSaved && tSaved && pubSaved {
                         finishReply(true)
                         return
                     }
                     if let fullDecider = Self.terminationFailureDeciderFullForTesting {
-                        finishReply(fullDecider(pResult, finalFollowUpSaved, tSaved))
+                        finishReply(fullDecider(pResult, finalFollowUpSaved, tSaved && pubSaved))
                         return
                     }
                     if let detailedDecider = Self.terminationFailureDeciderDetailedForTesting {
-                        finishReply(detailedDecider(pSaved && hSaved, finalFollowUpSaved, tSaved))
+                        finishReply(detailedDecider(pSaved && hSaved, finalFollowUpSaved, tSaved && pubSaved))
                         return
                     }
                     if let decider = Self.terminationFailureDeciderForTesting {
-                        finishReply(decider(pSaved && hSaved, finalFollowUpSaved && tSaved))
+                        finishReply(decider(pSaved && hSaved, finalFollowUpSaved && tSaved && pubSaved))
                         return
                     }
 
@@ -342,6 +353,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     if !tSaved {
                         failedNames.append(NSLocalizedString("usage statistics preference", comment: "Failed quit subsystem: usage statistics"))
                         failedTags.append("telemetry")
+                    }
+                    if !pubSaved {
+                        failedNames.append(NSLocalizedString("saved files", comment: "Failed quit subsystem: saved files"))
+                        failedTags.append("files")
                     }
                     let failingSummary = failedNames.joined(separator: ", ")
                     let quitStage: String
@@ -467,6 +482,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             flush(timeout) { ok in
                 completeSubtask { telemetrySaved = ok }
+            }
+        }
+        if needsPublicationFlush {
+            let flush = Self.terminationPublicationFlusherForTesting ?? { t, cb in
+                DestinationPublicationQueue.shared.flushPendingWritesAsync(timeout: t, completion: cb)
+            }
+            flush(timeout) { ok in
+                completeSubtask { publicationSaved = ok }
             }
         }
         return .terminateLater

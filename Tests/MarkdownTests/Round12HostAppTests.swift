@@ -466,8 +466,9 @@ final class Round12HostAppTests: XCTestCase {
         XCTAssertTrue(coord.hasPendingThemeUpdateForTesting)
         coord.render(webView: webView, content: "# Theme", fileURL: doc, viewMode: .preview, appearanceMode: .light, baseFontSize: 16, enableMermaid: true, enableKatex: true, enableEmoji: true, enableTypst: true, codeHighlightTheme: "default", collapseBlockquotesByDefault: false)
 
-        // Deadline fires -> clears pending theme flag, invalidates fast path, offers Reload, ignores late callback!
-        XCTAssertTrue(waitUntil(timeout: 2.0) { !coord.hasPendingThemeUpdateForTesting })
+        // Deadline fires -> clears in-flight theme waiter, keeps stale-theme export gate locked (H13-07), invalidates fast path, offers Reload, ignores late callback!
+        XCTAssertTrue(waitUntil(timeout: 2.0) { !coord.hasInFlightThemeUpdateForTesting })
+        XCTAssertTrue(coord.hasPendingThemeUpdateForTesting)
         XCTAssertNil(coord.appliedThemeForTesting)
         XCTAssertTrue(webView.subviews.compactMap { $0 as? IncidentNotice }.contains { $0.failureKind == .renderer })
         lateThemeCallback?(nil, nil)

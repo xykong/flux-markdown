@@ -254,8 +254,12 @@ enum WebRendererHost {
     private static let pdfExportIOQueue = DispatchQueue(label: "com.xykong.Markdown.PDFExportIO", qos: .userInitiated)
     /// Test hook invoked on `pdfExportIOQueue` before preflight checks (H8-06).
     static var beforePDFExportPreflightHook: (() -> Void)?
+    /// Test hook invoked on `pdfExportIOQueue` immediately before probing whether destination exists (cancellable pre-commit phase, H13-08).
+    static var beforePDFDestinationProbeHook: (() -> Void)?
     /// Test hook invoked on `pdfExportIOQueue` immediately before attempting destination commit inside PDF export.
     static var beforePDFDestinationCommitHook: (() -> Void)?
+    /// Test hook invoked on `pdfExportIOQueue` AFTER claiming `.committing` and immediately before atomic replace/move (H13-08).
+    static var beforePDFReplaceItemHook: (() -> Void)?
 
     @discardableResult
     static func exportPDF(from webView: WKWebView,
@@ -611,23 +615,37 @@ final class PDFPrintOperationRunner: NSObject {
         let protectedIdentity = currentProtectedInputIdentity()
         let beginCommit = self.beginCommit
         let callback = completion
+        let probeHook = WebRendererHost.beforePDFDestinationProbeHook
         let commitHook = WebRendererHost.beforePDFDestinationCommitHook
+        let replaceHook = WebRendererHost.beforePDFReplaceItemHook
         DispatchQueue.main.async {
             Self.activeRunners.remove(self)
 
             let runCommitBody: (_ isSuperseded: @escaping () -> Bool, _ done: @escaping () -> Void) -> Void = { isSuperseded, done in
                 let fm = FileManager.default
+                func dispatchAsyncStagingCleanup() {
+                    let remover = Self.removeStagingItemForTesting
+                    Self.pdfStagingCleanupQueue.async {
+                        if let remover {
+                            remover(staging)
+                        } else {
+                            try? FileManager.default.removeItem(at: staging)
+                        }
+                    }
+                }
                 defer {
-                    try? fm.removeItem(at: staging)
                     done()
                 }
-                guard !self.arbiter.isCancelled else { return }
+                guard !self.arbiter.isCancelled else {
+                    dispatchAsyncStagingCleanup()
+                    return
+                }
 
                 let attrs = try? fm.attributesOfItem(atPath: staging.path)
                 let fileSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
                 guard success && fileSize > 0 else {
                     if self.arbiter.tryMarkRunnerPreCommitFailure() {
-                        try? fm.removeItem(at: staging)
+                        dispatchAsyncStagingCleanup()
                         guard !self.arbiter.isExternallyCancelled else { return }
                         DispatchQueue.main.async { callback(false) }
                     }
@@ -640,10 +658,23 @@ final class PDFPrintOperationRunner: NSObject {
                     protectedInputIdentity: protectedIdentity
                 ) else {
                     if self.arbiter.tryMarkRunnerPreCommitFailure() {
-                        try? fm.removeItem(at: staging)
+                        dispatchAsyncStagingCleanup()
                         guard !self.arbiter.isExternallyCancelled else { return }
                         DispatchQueue.main.async { callback(false) }
                     }
+                    return
+                }
+
+                // Run cancellable destination existence probe BEFORE claiming `.committing` so a
+                // stalled probe on a slow volume remains bounded by CLI deadlines and signals (H13-08).
+                probeHook?()
+                guard !self.arbiter.isCancelled else {
+                    dispatchAsyncStagingCleanup()
+                    return
+                }
+                let destinationExists = fm.fileExists(atPath: destination.path)
+                guard !self.arbiter.isCancelled else {
+                    dispatchAsyncStagingCleanup()
                     return
                 }
 
@@ -651,44 +682,53 @@ final class PDFPrintOperationRunner: NSObject {
                 // Reject tickets superseded by a newer confirmed export to the same destination (H11-03).
                 if isSuperseded() {
                     if self.arbiter.tryMarkRunnerPreCommitFailure() {
-                        try? fm.removeItem(at: staging)
+                        dispatchAsyncStagingCleanup()
                         guard !self.arbiter.isExternallyCancelled else { return }
                         DispatchQueue.main.async { callback(false) }
                     }
                     return
                 }
-                // Arbitrate destination commit atomically against external timeout/cancellation.
+                // Narrow `.committing` strictly to the final atomic publication step (H13-08).
                 guard self.arbiter.tryBeginCommit() else {
-                    try? fm.removeItem(at: staging)
+                    dispatchAsyncStagingCleanup()
                     return
                 }
                 if isSuperseded() || (beginCommit != nil && beginCommit?() == false) {
                     _ = self.arbiter.finishCommit(succeeded: false)
-                    try? fm.removeItem(at: staging)
                     self.onCommitSettledOffMain?(false)
+                    dispatchAsyncStagingCleanup()
                     // Always deliver a single terminal callback when commit is rejected (H11-03).
                     DispatchQueue.main.async { callback(false) }
                     return
                 }
 
+                replaceHook?()
                 let committed: Bool
                 do {
-                    if fm.fileExists(atPath: destination.path) {
-                        _ = try fm.replaceItemAt(destination, withItemAt: staging)
+                    if destinationExists {
+                        do {
+                            _ = try fm.replaceItemAt(destination, withItemAt: staging)
+                        } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileNoSuchFileError {
+                            try fm.moveItem(at: staging, to: destination)
+                        }
                     } else {
-                        try fm.moveItem(at: staging, to: destination)
+                        do {
+                            try fm.moveItem(at: staging, to: destination)
+                        } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileWriteFileExistsError {
+                            _ = try fm.replaceItemAt(destination, withItemAt: staging)
+                        }
                     }
                     committed = true
                 } catch {
                     committed = false
                 }
-                // Remove staging BEFORE invoking callback because CLI exitHandler may terminate the process
-                // immediately before an enclosing `defer` can run.
-                if !committed {
-                    try? fm.removeItem(at: staging)
-                }
+                // Settle arbiter and off-main completion BEFORE dispatching failed-staging cleanup
+                // so a stalled delete on a failing destination cannot block CLI settlement (H13-08).
                 _ = self.arbiter.finishCommit(succeeded: committed)
                 self.onCommitSettledOffMain?(committed)
+                if !committed {
+                    dispatchAsyncStagingCleanup()
+                }
                 DispatchQueue.main.async { callback(committed) }
             }
 

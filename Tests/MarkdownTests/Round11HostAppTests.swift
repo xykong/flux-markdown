@@ -1267,13 +1267,20 @@ final class Round11HostAppTests: XCTestCase {
             seeded.updateCommentCursor(
                 incident: idA,
                 issueNumber: 300,
-                cursor: FeedbackCommentCursor(sinceISO: sinceISO, nextPage: 10_000, maxScannedDate: baseDate, maxScannedID: 1)
+                cursor: FeedbackCommentCursor(sinceISO: sinceISO, nextPage: 10_000, maxScannedDate: baseDate, maxScannedID: 1, lastPageLastCommentID: 1)
             )
             try seeded.save(to: file)
 
             R11GitHubURLProtocol.handler = { req in
                 let path = req.url?.path ?? ""
+                let query = req.url?.query ?? ""
                 if path.contains("/issues/300/comments") {
+                    if query.contains("page=9999") {
+                        let ts = iso.string(from: baseDate)
+                        let boundary = #"[{"id":1,"user":{"login":"dev"},"body":"boundary","created_at":"\#(ts)"}]"#
+                        let headers = ["Link": "<https://api.github.com/repos/xykong/flux-markdown/issues/300/comments?page=10000>; rel=\"next\""]
+                        return (200, headers, Data(boundary.utf8))
+                    }
                     let rows = (1...100).map { i -> String in
                         let cid = 900_000 + i
                         let ts = iso.string(from: baseDate.addingTimeInterval(Double(i)))

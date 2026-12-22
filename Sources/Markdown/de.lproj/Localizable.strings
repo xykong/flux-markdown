@@ -608,3 +608,21 @@
 "This Issue has comments too large to sync automatically. Open it on GitHub to check for newer replies." = "Dieses Issue enthält zu große Kommentare für die automatische Synchronisierung. Öffnen Sie es auf GitHub, um neuere Antworten zu prüfen.";
 "Skipped Issues that exceed the automatic comment limit. Open them on GitHub to check for newer replies." = "Issues, die das automatische Kommentarlimit überschreiten, wurden übersprungen. Öffnen Sie sie auf GitHub, um neuere Antworten zu prüfen.";
 "Checked remaining Issues; some Issues exceed the automatic comment limit and were skipped." = "Verbleibende Issues wurden geprüft; einige Issues überschreiten das automatische Kommentarlimit und wurden übersprungen.";
+
+/* Round 13 host app and CLI guidance */
+"Could not restore previously saved oversized edits. Retry restoring them or discard them to start fresh." = "Zuvor gespeicherte übergroße Änderungen konnten nicht wiederhergestellt werden. Versuchen Sie die Wiederherstellung erneut oder verwerfen Sie sie, um neu zu beginnen.";
+"saved files" = "gespeicherte Dateien";
+"Save Plain Text…" = "Als reinen Text sichern…";
+"Saved draft text locally." = "Entwurfstext lokal gesichert.";
+"Could not save the draft text. Choose another save location or keep this window open." = "Der Entwurfstext konnte nicht gesichert werden. Wählen Sie einen anderen Speicherort oder lassen Sie dieses Fenster geöffnet.";
+"This selection exceeds the 20 MB ZIP limit. Save the active draft as plain text, keep this window open, or discard edits." = "Diese Auswahl überschreitet das 20-MB-ZIP-Limit. Sichern Sie den aktiven Entwurf als reinen Text, lassen Sie dieses Fenster geöffnet oder verwerfen Sie die Änderungen.";
+"Could not read the saved ZIP file. Check permissions or save a new ZIP before revealing it." = "Die gespeicherte ZIP-Datei konnte nicht gelesen werden. Prüfen Sie die Zugriffsrechte oder sichern Sie eine neue ZIP-Datei, bevor Sie sie anzeigen.";
+"This Issue is already linked to another report. Keep the current Issue or unlink the other report first." = "Dieses Issue ist bereits mit einem anderen Bericht verknüpft. Behalten Sie das aktuelle Issue bei oder heben Sie zuerst die andere Verknüpfung auf.";
+"Keep Current Issue" = "Aktuelles Issue behalten";
+"Loading feedback history…" = "Feedback-Verlauf wird geladen…";
+"No feedback reports or attachments yet." = "Noch keine Feedback-Berichte oder Anhänge vorhanden.";
+"Check the command syntax and retry `FluxMarkdown --register-only` with no extra arguments." = "Prüfen Sie die Befehlssyntax und versuchen Sie `FluxMarkdown --register-only` ohne zusätzliche Argumente erneut.";
+"Check the command syntax and run `FluxMarkdown --export-pdf <input> <output>`, `--repair-quicklook`, `--quicklook-self-test`, `--quicklook-diagnostics`, `--default-md-state`, or `--register-only`." = "Prüfen Sie die Befehlssyntax und führen Sie `FluxMarkdown --export-pdf <input> <output>`, `--repair-quicklook`, `--quicklook-self-test`, `--quicklook-diagnostics`, `--default-md-state` oder `--register-only` aus.";
+"Quick Look repair failed and could not restore your previous default Quick Look extension setting. Open Extension Settings to check its status." = "Die Quick-Look-Reparatur ist fehlgeschlagen und konnte Ihre vorherige Standard-Einstellung für die Quick-Look-Erweiterung nicht wiederherstellen. Öffnen Sie die Erweiterungseinstellungen, um den Status zu prüfen.";
+"Quick Look repair failed and could not confirm restoring the previous extension election. Inspect System Settings > Login Items & Extensions > Quick Look instead of re-enabling automatically." = "Die Quick-Look-Reparatur ist fehlgeschlagen und konnte die Wiederherstellung der vorherigen Erweiterungsauswahl nicht bestätigen. Prüfen Sie Systemeinstellungen > Anmeldeobjekte & Erweiterungen > Übersicht statt automatisch neu zu aktivieren.";
+"Quick Look repair restored the extension setting, but could not record that cleanup on disk. Inspect System Settings > Login Items & Extensions > Quick Look before retrying." = "Die Quick-Look-Reparatur hat die Erweiterungseinstellung wiederhergestellt, konnte diese Bereinigung aber nicht auf dem Datenträger speichern. Prüfen Sie vor einem erneuten Versuch Systemeinstellungen > Anmeldeobjekte & Erweiterungen > Übersicht.";

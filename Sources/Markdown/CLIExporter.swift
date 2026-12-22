@@ -254,6 +254,12 @@ final class CLIExporter: NSObject {
 
     /// Test hook overriding the bounded pre-commit cleanup wait on timeout (H9-18).
     var timeoutCleanupGraceSecondsForTesting: TimeInterval?
+    /// Test hook overriding the bounded grace watchdog when a timeout/signal hits `.commitInProgress` (H13-08).
+    var commitWatchdogGraceSecondsForTesting: TimeInterval?
+    /// Test hook capturing the formatted stderr report for deterministic localization assertions (H13-25).
+    var reportOutputHandlerForTesting: ((String) -> Void)?
+    private var commitWatchdogTimer: DispatchSourceTimer?
+    private var precomputedTimeoutStrings: CLIErrorGuidance.PrecomputedStrings?
 
     internal func installActivePrintForTesting(arbiter: PDFPublicationArbiter, cancelPrint: @escaping () -> Void) {
         stateLock.lock()
@@ -295,7 +301,24 @@ final class CLIExporter: NSObject {
             switch arbiter.resolveExternalInterrupt() {
             case .cancelledBeforeCommit:
                 break
-            case .commitInProgress, .alreadyCancelled:
+            case .commitInProgress:
+                // Never drop the deadline or signal forever if the final publication operation itself
+                // stalls: arm ONE bounded commit watchdog reporting an indeterminate outcome on expiry (H13-08).
+                if commitWatchdogTimer == nil {
+                    let commitGrace = commitWatchdogGraceSecondsForTesting ?? min(5.0, max(0.5, timeoutSeconds / 2.0))
+                    let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+                    watchdog.schedule(deadline: .now() + max(0.05, commitGrace))
+                    watchdog.setEventHandler { [weak self] in
+                        self?.forceFinishStalledCommit(exitCode: exitCode == 0 ? 1 : exitCode)
+                    }
+                    commitWatchdogTimer = watchdog
+                    stateLock.unlock()
+                    watchdog.resume()
+                    return
+                }
+                stateLock.unlock()
+                return
+            case .alreadyCancelled:
                 stateLock.unlock()
                 return
             case .alreadyCompleted(let succeeded):
@@ -325,16 +348,20 @@ final class CLIExporter: NSObject {
         finished = true
         let timer = deadlineTimer
         deadlineTimer = nil
+        let commitTimer = commitWatchdogTimer
+        commitWatchdogTimer = nil
         let signals = signalSources
         signalSources = []
         let cancelPrint = cancelActivePrint
         cancelActivePrint = nil
         activePrintArbiter = nil
         let cachedLanguage = loadedRenderingPreferences?.uiLanguage ?? "unknown"
+        let cachedTimeoutStrings = precomputedTimeoutStrings
         let graceSeconds = timeoutCleanupGraceSecondsForTesting ?? min(0.5, max(0.05, timeoutSeconds / 4.0))
         stateLock.unlock()
 
         timer?.cancel()
+        commitTimer?.cancel()
         for src in signals { src.cancel() }
         if shouldRunCancelCleanup, let cancelPrint {
             // Bound pre-commit cleanup on EVERY failure path (timeout, signal, WebContent crash,
@@ -350,17 +377,76 @@ final class CLIExporter: NSObject {
             fputs(effectiveMessage, effectiveToStdout ? stdout : stderr)
         }
         if effectiveExitCode != 0, let effectiveReportKind, let effectiveStage {
-            CLIErrorGuidance.printReport(
+            let formatted = CLIErrorGuidance.summary(
                 kind: effectiveReportKind,
                 stage: effectiveStage,
                 error: effectiveError,
                 reason: effectiveReason,
                 renderingBlocker: effectiveRenderingBlocker,
                 languagePreference: cachedLanguage,
-                fastInMemory: fromTimeout
-            )
+                fastInMemory: fromTimeout,
+                precomputedTimeoutStrings: (fromTimeout && effectiveStage == .timeout) ? cachedTimeoutStrings : nil
+            ) + "\n"
+            if let hook = reportOutputHandlerForTesting {
+                hook(formatted)
+            } else {
+                fputs(formatted, stderr)
+            }
         }
         exitHandler(effectiveExitCode)
+    }
+
+    private func forceFinishStalledCommit(exitCode: Int32) {
+        stateLock.lock()
+        guard !finished else {
+            stateLock.unlock()
+            return
+        }
+        // Check if the commit actually finished right before our watchdog fired!
+        if let settledOutcome = activePrintArbiter?.completedOutcome {
+            stateLock.unlock()
+            finishOnce(
+                exitCode: settledOutcome ? 0 : 1,
+                message: settledOutcome
+                    ? "✅ PDF exported to: \(outputURL.path)\n"
+                    : "Error: PDF file not created at \(outputURL.path)\n",
+                toStdout: settledOutcome,
+                reportKind: settledOutcome ? nil : .exportPDF,
+                stage: settledOutcome ? nil : .printPDF,
+                fromPrintCompletion: true
+            )
+            return
+        }
+        finished = true
+        let timer = deadlineTimer
+        deadlineTimer = nil
+        let commitTimer = commitWatchdogTimer
+        commitWatchdogTimer = nil
+        let signals = signalSources
+        signalSources = []
+        cancelActivePrint = nil
+        activePrintArbiter = nil
+        let cachedLanguage = loadedRenderingPreferences?.uiLanguage ?? "unknown"
+        let cachedTimeoutStrings = precomputedTimeoutStrings
+        stateLock.unlock()
+
+        timer?.cancel()
+        commitTimer?.cancel()
+        for src in signals { src.cancel() }
+        fputs("Error: PDF destination publication timed out; the output file state could not be confirmed.\n", stderr)
+        let formatted = CLIErrorGuidance.summary(
+            kind: .exportPDF,
+            stage: .timeout,
+            languagePreference: cachedLanguage,
+            fastInMemory: true,
+            precomputedTimeoutStrings: cachedTimeoutStrings
+        ) + "\n"
+        if let hook = reportOutputHandlerForTesting {
+            hook(formatted)
+        } else {
+            fputs(formatted, stderr)
+        }
+        exitHandler(exitCode)
     }
 
     private var signalSources: [DispatchSourceSignal] = []
@@ -431,8 +517,12 @@ final class CLIExporter: NSObject {
             // Read non-migrating preferences on the worker queue AFTER the wall-clock timer is armed (H8-08, H8-09).
             let prefs = prefsProvider()
             guard let self, !self.isFinished() else { return }
+            // Precompute localized timeout guidance & labels BEFORE potentially stalling path I/O
+            // so a filesystem timeout preserves the user's selected UI language without touching disk (H13-25).
+            let precomputed = CLIErrorGuidance.precomputeTimeoutStrings(languagePreference: prefs.uiLanguage)
             self.stateLock.lock()
             self.loadedRenderingPreferences = prefs
+            self.precomputedTimeoutStrings = precomputed
             self.stateLock.unlock()
             pathHook?()
             guard !self.isFinished() else { return }
@@ -993,11 +1083,26 @@ extension CLIExporter: WKScriptMessageHandler {
 }
 
 enum CLIErrorGuidance {
+    struct PrecomputedStrings {
+        let nextStep: String
+        let nextLabel: String
+        let reportLabel: String
+        let summaryLabel: String
+    }
+
+    static func precomputeTimeoutStrings(languagePreference: String?) -> PrecomputedStrings {
+        PrecomputedStrings(
+            nextStep: guidanceLine(kind: .exportPDF, stage: .timeout, languagePreference: languagePreference, fastInMemory: false),
+            nextLabel: localized("Next step:", languagePreference: languagePreference, fastInMemory: false),
+            reportLabel: localized("Report this problem (review before publishing):", languagePreference: languagePreference, fastInMemory: false),
+            summaryLabel: localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference, fastInMemory: false)
+        )
+    }
+
     private static func localized(_ key: String, languagePreference: String?, fastInMemory: Bool = false) -> String {
         LocalizationManager.localizedString(
             key,
             languagePreference: languagePreference,
-            bundle: Bundle.main,
             fastInMemory: fastInMemory
         )
     }
@@ -1040,7 +1145,8 @@ enum CLIErrorGuidance {
         reason: IncidentReason? = nil,
         renderingBlocker: FailureKind? = nil,
         languagePreference: String? = nil,
-        fastInMemory: Bool = false
+        fastInMemory: Bool = false,
+        precomputedTimeoutStrings: PrecomputedStrings? = nil
     ) -> String {
         let env = fastInMemory
             ? DiagnosticEnvironment.fastInMemorySnapshot(languagePreference: languagePreference ?? "unknown")
@@ -1058,16 +1164,16 @@ enum CLIErrorGuidance {
         if let renderingBlocker, (kind == .exportPDF || kind == .exportHTML) {
             incident.renderingBlocker = renderingBlocker
         }
-        let nextStep = guidanceLine(
+        let nextStep = precomputedTimeoutStrings?.nextStep ?? guidanceLine(
             kind: kind,
             stage: stage,
             renderingBlocker: renderingBlocker,
             languagePreference: languagePreference,
             fastInMemory: fastInMemory
         )
-        let nextLabel = localized("Next step:", languagePreference: languagePreference, fastInMemory: fastInMemory)
-        let reportLabel = localized("Report this problem (review before publishing):", languagePreference: languagePreference, fastInMemory: fastInMemory)
-        let summaryLabel = localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference, fastInMemory: fastInMemory)
+        let nextLabel = precomputedTimeoutStrings?.nextLabel ?? localized("Next step:", languagePreference: languagePreference, fastInMemory: fastInMemory)
+        let reportLabel = precomputedTimeoutStrings?.reportLabel ?? localized("Report this problem (review before publishing):", languagePreference: languagePreference, fastInMemory: fastInMemory)
+        let summaryLabel = precomputedTimeoutStrings?.summaryLabel ?? localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference, fastInMemory: fastInMemory)
         return """
         Stage: \(stage.rawValue)
         \(nextLabel) \(nextStep)
@@ -1098,7 +1204,8 @@ enum CLIErrorGuidance {
     }
 
     /// Formats stderr output for an invalid CLI invocation, attaching localized safe validation
-    /// summary and prefilled feedback URL for recognized export and Quick Look modes (H22, H9-44, H10-29).
+    /// summary and prefilled feedback URL for EVERY rejected CLI invocation without leaking raw
+    /// operands into diagnostics (H22, H9-44, H10-29, H13-24).
     static func formatInvalidInvocation(message: String, mode: String?, languagePreference: String? = nil) -> String {
         var lines = ["Error: \(message)"]
         if mode == "--export-pdf" {
@@ -1106,7 +1213,8 @@ enum CLIErrorGuidance {
         } else if mode == "--repair-quicklook"
                     || mode == "--quicklook-self-test"
                     || mode == "--quicklook-diagnostics"
-                    || mode == "--default-md-state" {
+                    || mode == "--default-md-state"
+                    || mode == "--register-only" {
             var incident = ErrorIncident(
                 kind: .quickLook,
                 source: .cli,
@@ -1120,6 +1228,8 @@ enum CLIErrorGuidance {
                 nextStepKey = "Check the command syntax and retry `FluxMarkdown --quicklook-diagnostics` with no extra arguments."
             case "--default-md-state":
                 nextStepKey = "Check the command syntax and retry `FluxMarkdown --default-md-state` with no extra arguments."
+            case "--register-only":
+                nextStepKey = "Check the command syntax and retry `FluxMarkdown --register-only` with no extra arguments."
             default:
                 nextStepKey = "Check the command syntax and retry `FluxMarkdown --repair-quicklook` or `FluxMarkdown --quicklook-self-test`."
             }
@@ -1132,6 +1242,28 @@ enum CLIErrorGuidance {
             let summaryLabel = localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference)
             lines.append("""
             Stage: repair-validate-arguments
+            \(nextLabel) \(nextStep)
+            \(reportLabel) \(incident.feedbackURL().absoluteString)
+            \(summaryLabel)
+            \(incident.report)
+            """)
+        } else {
+            var incident = ErrorIncident(
+                kind: .general,
+                source: .cli,
+                environment: DiagnosticEnvironment.current(languagePreference: languagePreference),
+                stage: "cli-validate-arguments"
+            )
+            incident.reason = .invalidInput
+            let nextStep = localized(
+                "Check the command syntax and run `FluxMarkdown --export-pdf <input> <output>`, `--repair-quicklook`, `--quicklook-self-test`, `--quicklook-diagnostics`, `--default-md-state`, or `--register-only`.",
+                languagePreference: languagePreference
+            )
+            let nextLabel = localized("Next step:", languagePreference: languagePreference)
+            let reportLabel = localized("Report this problem (review before publishing):", languagePreference: languagePreference)
+            let summaryLabel = localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference)
+            lines.append("""
+            Stage: cli-validate-arguments
             \(nextLabel) \(nextStep)
             \(reportLabel) \(incident.feedbackURL().absoluteString)
             \(summaryLabel)
@@ -1199,6 +1331,10 @@ enum CLIErrorGuidance {
             nextStepKey = "Reinstall FluxMarkdown from https://github.com/xykong/flux-markdown/releases/latest so the app bundle and Quick Look extension signature are intact."
         } else if result.isSignatureInconclusive {
             nextStepKey = "Signature verification did not finish cleanly (codesign timed out or could not launch). Retry `FluxMarkdown --repair-quicklook` once system load settles."
+        } else if stage == "extension-election-rollback" {
+            nextStepKey = "Quick Look repair failed and could not confirm restoring the previous extension election. Inspect System Settings > Login Items & Extensions > Quick Look instead of re-enabling automatically."
+        } else if stage == "extension-election-ledger-retire" {
+            nextStepKey = "Quick Look repair restored the extension setting, but could not record that cleanup on disk. Inspect System Settings > Login Items & Extensions > Quick Look before retrying."
         } else if ["preview-order-rollback", "preview-order-readback", "preview-order-unconfirmed", "preview-order-ledger"].contains(stage) {
             nextStepKey = "Quick Look preview-order preferences could not be verified or fully rolled back. Check System Settings > Login Items & Extensions > Quick Look and retry `FluxMarkdown --repair-quicklook`."
         } else {

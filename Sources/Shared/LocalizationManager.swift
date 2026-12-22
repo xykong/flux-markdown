@@ -108,7 +108,7 @@ public enum LocalizationManager {
     public static func localizedString(
         _ key: String,
         languagePreference: String? = nil,
-        bundle: Bundle = .main,
+        bundle: Bundle? = nil,
         fastInMemory: Bool = false
     ) -> String {
         if fastInMemory {
@@ -117,20 +117,21 @@ public enum LocalizationManager {
             }
             return key
         }
+        let targetBundle = bundle ?? resourceBundleProvider()
         if let pref = languagePreference, !pref.isEmpty, pref != "unknown" {
             if let dir = lprojName(for: pref) {
-                if let path = bundle.path(forResource: dir, ofType: "lproj"),
+                if let path = targetBundle.path(forResource: dir, ofType: "lproj"),
                    let subBundle = Bundle(path: path) {
                     return subBundle.localizedString(forKey: key, value: key, table: nil)
                 }
             } else {
-                return bundle.localizedString(forKey: key, value: key, table: nil)
+                return targetBundle.localizedString(forKey: key, value: key, table: nil)
             }
         }
         if let active = SwizzleBundleStorage.activeBundle {
             return active.localizedString(forKey: key, value: key, table: nil)
         }
-        return bundle.localizedString(forKey: key, value: key, table: nil)
+        return targetBundle.localizedString(forKey: key, value: key, table: nil)
     }
 }
 

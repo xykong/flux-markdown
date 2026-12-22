@@ -22,6 +22,57 @@ final class DestinationPublicationQueue {
     private var queuesByKey: [String: DispatchQueue] = [:]
     private var pendingCountByKey: [String: Int] = [:]
     private var highWaterByKey: [String: UInt64] = [:]
+    private var drainWaiters: [(id: UUID, timer: DispatchSourceTimer, completion: (Bool) -> Void)] = []
+
+    /// True when one or more confirmed destination saves (reports, HTML/PDF exports, ZIPs, drafts)
+    /// are still resolving or writing and must survive view closure/quit (H13-02).
+    var hasPendingConfirmedWrites: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !inFlightTickets.isEmpty
+    }
+
+    /// Waits up to `timeout` seconds for all currently in-flight confirmed destination writes to
+    /// finish before quitting, without blocking the caller thread (H13-02).
+    func flushPendingWritesAsync(timeout: TimeInterval, completion: @escaping (Bool) -> Void) {
+        lock.lock()
+        if inFlightTickets.isEmpty {
+            lock.unlock()
+            DispatchQueue.main.async { completion(true) }
+            return
+        }
+        let waiterID = UUID()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        timer.schedule(deadline: .now() + max(0.05, timeout))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let idx = self.drainWaiters.firstIndex { $0.id == waiterID }
+            let removed = idx.map { self.drainWaiters.remove(at: $0) }
+            self.lock.unlock()
+            removed?.timer.cancel()
+            if let cb = removed?.completion {
+                DispatchQueue.main.async { cb(false) }
+            }
+        }
+        drainWaiters.append((id: waiterID, timer: timer, completion: completion))
+        lock.unlock()
+        timer.resume()
+    }
+
+    private func takeDrainWaitersIfIdleLocked() -> [(id: UUID, timer: DispatchSourceTimer, completion: (Bool) -> Void)] {
+        guard inFlightTickets.isEmpty, !drainWaiters.isEmpty else { return [] }
+        let waiters = drainWaiters
+        drainWaiters.removeAll()
+        return waiters
+    }
+
+    private func notifyDrainedWaiters(_ waiters: [(id: UUID, timer: DispatchSourceTimer, completion: (Bool) -> Void)]) {
+        for waiter in waiters {
+            waiter.timer.cancel()
+            DispatchQueue.main.async { waiter.completion(true) }
+        }
+    }
 
     /// Optional test hook replacing off-main canonical path resolution to simulate slow mounts (H11-14).
     var canonicalPathResolverForTesting: ((URL) -> String)?
@@ -43,7 +94,9 @@ final class DestinationPublicationQueue {
         lock.lock()
         inFlightTickets.remove(ticket.sequence)
         pruneHighWaterLocked()
+        let waiters = takeDrainWaitersIfIdleLocked()
         lock.unlock()
+        notifyDrainedWaiters(waiters)
     }
 
     /// Enqueues a confirmed destination write ordered by `ticket` (allocating a fresh ticket when omitted).
@@ -71,7 +124,9 @@ final class DestinationPublicationQueue {
             if mySeq < existingHigh {
                 self.inFlightTickets.remove(mySeq)
                 self.pruneHighWaterLocked()
+                let waiters = self.takeDrainWaitersIfIdleLocked()
                 self.lock.unlock()
+                self.notifyDrainedWaiters(waiters)
                 execute({ true }, {})
                 return
             }
@@ -120,7 +175,9 @@ final class DestinationPublicationQueue {
                 }
                 self.inFlightTickets.remove(mySeq)
                 self.pruneHighWaterLocked()
+                let waiters = self.takeDrainWaitersIfIdleLocked()
                 self.lock.unlock()
+                self.notifyDrainedWaiters(waiters)
             }
         }
         return ticket

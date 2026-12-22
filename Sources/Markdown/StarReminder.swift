@@ -108,6 +108,21 @@ final class StarReminderSession: ObservableObject {
         return NSApp.isActive && window.isKeyWindow && window.isVisible && !window.isMiniaturized
             && window.occlusionState.contains(.visible) && window.attachedSheet == nil && NSApp.modalWindow == nil
     }
+    /// Shared renderer-side eligibility probe excluding selections, Find, Help, Diagram Focus modal,
+    /// and editable controls so Star invitations never interrupt active diagram or overlay tasks (H13-32).
+    static let interactionProbeJavaScript = """
+    (() => {
+      const search = document.getElementById('search-container');
+      const blockedByOverlay = (typeof window.isSearchBlockedByOverlay === 'function' && window.isSearchBlockedByOverlay())
+        || !!document.querySelector('.help-overlay-visible')
+        || !!document.querySelector('body > section#diagram-focus[role="dialog"]');
+      return !window.getSelection()?.toString().length &&
+        !(search && getComputedStyle(search).display !== 'none') &&
+        !blockedByOverlay &&
+        !document.activeElement?.matches('input, textarea, [contenteditable="true"]');
+    })()
+    """
+
     private func tick() {
         let uptime = ProcessInfo.processInfo.systemUptime
         let delta = uptime - lastTick; lastTick = uptime
@@ -121,15 +136,7 @@ final class StarReminderSession: ObservableObject {
         attempted = true; probing = true
         let version = generation
         // Read only renderer-owned UI state; never store selected text or document content.
-        webView.evaluateJavaScript("""
-        (() => {
-          const search = document.getElementById('search-container');
-          return !window.getSelection()?.toString().length &&
-            !(search && getComputedStyle(search).display !== 'none') &&
-            !document.querySelector('.help-overlay-visible') &&
-            !document.activeElement?.matches('input, textarea, [contenteditable="true"]');
-        })()
-        """) { [weak self] result, error in
+        webView.evaluateJavaScript(Self.interactionProbeJavaScript) { [weak self] result, error in
             guard let self else { return }
             self.probing = false
             guard version == self.generation, error == nil, result as? Bool == true,

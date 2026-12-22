@@ -135,6 +135,11 @@ targets:
     platform: macOS
     sources:
       - Tests/MarkdownTests
+      - Sources/Markdown/MarkdownApp.swift
+      - Sources/Markdown/WelcomeView.swift
+      - Sources/Markdown/DocumentPathCommands.swift
+      - Sources/Markdown/RecentDocumentCommands.swift
+      - Sources/Markdown/LaunchRestorationApplication.swift
       - Sources/Markdown/MarkdownDocument.swift
       - Sources/Markdown/MarkdownWebView.swift
       - Sources/Markdown/SettingsView.swift

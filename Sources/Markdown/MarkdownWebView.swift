@@ -483,9 +483,21 @@ struct MarkdownWebView: NSViewRepresentable {
         private var lastAppliedThemeTarget: ResolvedThemeTarget?
         private var requestedThemeTarget: ResolvedThemeTarget?
         private var inFlightThemeTarget: ResolvedThemeTarget?
+        /// True whenever a fast-path theme update failed or timed out without committing, keeping
+        /// HTML/PDF export blocked until a subsequent full render or theme update succeeds (H13-07).
+        private var themeSyncFailed = false
         private var hasPendingThemeUpdate: Bool {
-            inFlightThemeTarget != nil || (requestedThemeTarget != nil && requestedThemeTarget != lastAppliedThemeTarget)
+            themeSyncFailed
+                || inFlightThemeTarget != nil
+                || (requestedThemeTarget != nil && requestedThemeTarget != lastAppliedThemeTarget)
         }
+        /// Tracks the document URL that actually owns the currently mounted DOM so clicks arriving
+        /// during an A -> B rebind gap (before B's DOM commits) never resolve against B's folder (H13-05).
+        private var committedDOMFileURL: URL?
+        private var isDOMMountedForCurrentURL = false
+        private var stagedDOMFileURLByGeneration: [String: URL?] = [:]
+        /// Test hook intercepting PDF recovery reopen attempts via DocumentOpenSupport (H13-23).
+        static var pdfDocumentOpenerForTesting: ((URL, @escaping (Error?) -> Void) -> Void)?
         private var themeUpdateSequence: UInt64 = 0
         private var pendingThemeReloadCompletions: [(Bool?) -> Void] = []
         private var activeThemeTimeoutWorkItem: DispatchWorkItem?
@@ -570,6 +582,8 @@ struct MarkdownWebView: NSViewRepresentable {
         internal func bindForTesting(webView: NativeMagnifyingWebView, fileURL: URL, rendererReady: Bool = true) {
             currentWebView = webView
             currentFileURL = fileURL
+            committedDOMFileURL = rendererReady ? fileURL : nil
+            isDOMMountedForCurrentURL = rendererReady
             isWebViewLoaded = rendererReady
             if rendererReady {
                 requestedNativeGeneration = max(1, requestedNativeGeneration)
@@ -1075,11 +1089,36 @@ struct MarkdownWebView: NSViewRepresentable {
                     self.clearActiveOverlayWait(discardPendingRequest: false)
                     guard let webView,
                           self.latestSearchAttemptID == requestID,
-                          self.errorRegistry.scope == capturedScope,
                           (self.currentWebView === webView || waitEvaluator != nil),
                           (self.currentFileURL == fileURL || waitEvaluator != nil) else {
                         DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical, allowBlockingResolve: false)
                         return
+                    }
+                    // If ONLY the feedback scope advanced due to a same-file reload promoting a new
+                    // DOM generation before its final render callback re-entered `applyPendingPosition`,
+                    // keep the pending Find request alive so the new render (or immediate retry if
+                    // already settled) opens Find instead of discarding it (H13-06).
+                    if self.errorRegistry.scope != capturedScope {
+                        switch outcome {
+                        case .success(let closed) where (closed as? Bool) == true:
+                            if self.requestedNativeGeneration == self.lastCommittedNativeGeneration,
+                               !self.renderingPositionContent {
+                                guard let live = DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath: resolvedCanonical, allowBlockingResolve: false),
+                                      live.id == requestID else { return }
+                                self.attemptPendingSearch(
+                                    in: webView,
+                                    for: fileURL,
+                                    requestID: requestID,
+                                    canonicalPath: resolvedCanonical,
+                                    allowRetry: false,
+                                    evaluator: evaluator,
+                                    waitEvaluator: waitEvaluator
+                                )
+                            }
+                            return
+                        default:
+                            return
+                        }
                     }
                     switch outcome {
                     case .failure(let error):
@@ -1776,6 +1815,10 @@ struct MarkdownWebView: NSViewRepresentable {
             // document cancels scanning at the very next checkpoint and releases retained data (H7-09, H11-08).
             invalidateInFlightRendererWork(retireStagedScope: true)
             lastAppliedThemeTarget = nil
+            themeSyncFailed = false
+            committedDOMFileURL = nil
+            isDOMMountedForCurrentURL = false
+            stagedDOMFileURLByGeneration.removeAll()
             clearActiveOverlayWait(discardPendingRequest: true)
             clearTrackedPendingSearch(discardPendingRequest: true)
             clearTrackedPendingPosition(discardPendingRequest: true)
@@ -1861,6 +1904,8 @@ struct MarkdownWebView: NSViewRepresentable {
                 canonicalLookupGeneration &+= 1
                 lastRenderedContent = ""
                 lastCommittedContentByURL = nil
+                isDOMMountedForCurrentURL = false
+                stagedDOMFileURLByGeneration.removeAll()
                 currentCanonicalFilePath = nil
                 diskIsTruncated = nil
                 lastKnownFileRevision = nil
@@ -2029,6 +2074,7 @@ struct MarkdownWebView: NSViewRepresentable {
             inFlightThemeTarget = nil
             requestedThemeTarget = nil
             lastAppliedThemeTarget = nil
+            themeSyncFailed = false
             if !pendingThemeReloadCompletions.isEmpty {
                 let staleThemeCallbacks = pendingThemeReloadCompletions
                 pendingThemeReloadCompletions.removeAll()
@@ -2241,6 +2287,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         feedbackGeneration = self.errorRegistry.beginDocument()
                         self.diagramExportBridge.retireNotices(forScopeChangedTo: feedbackGeneration)
                     }
+                    self.stagedDOMFileURLByGeneration[feedbackGeneration] = fileURL
                     options["documentGeneration"] = feedbackGeneration
 
                     guard let optionsData = try? JSONSerialization.data(withJSONObject: options, options: []),
@@ -2407,6 +2454,8 @@ struct MarkdownWebView: NSViewRepresentable {
                                 return
                             }
                             self.commitDOMGeneration(feedbackGeneration)
+                            self.committedDOMFileURL = fileURL
+                            self.isDOMMountedForCurrentURL = (self.currentFileURL == fileURL)
                             self.lastCommittedContentByURL = (url: fileURL, content: content)
                             self.lastCommittedNativeGeneration = capturedRequestedGen
                             self.activeThemeTimeoutWorkItem?.cancel()
@@ -2414,6 +2463,7 @@ struct MarkdownWebView: NSViewRepresentable {
                             self.themeUpdateSequence &+= 1
                             self.inFlightThemeTarget = nil
                             self.requestedThemeTarget = nil
+                            self.themeSyncFailed = false
                             self.lastAppliedThemeTarget = ResolvedThemeTarget(mode: appearanceMode, resolvedTheme: capturedTheme)
                             // Adopt the exact reading-snapshot zoom passed to this render so native PDF default
                             // agrees with the restored visual zoom even before a JS save arrives (H9-08).
@@ -2474,9 +2524,11 @@ struct MarkdownWebView: NSViewRepresentable {
                 self.themeUpdateSequence &+= 1
                 self.inFlightThemeTarget = nil
                 self.requestedThemeTarget = nil
-                // Invalidate fast-path cache so the next appearance change or reload runs a full render.
+                // Invalidate fast-path cache and mark theme uncommitted for export until a full render or
+                // subsequent theme update succeeds so stale-theme HTML cannot be exported (H12-07, H13-07).
                 self.lastAppliedThemeTarget = nil
                 self.lastRenderedFeatures = nil
+                self.themeSyncFailed = true
                 let completions = self.pendingThemeReloadCompletions
                 self.pendingThemeReloadCompletions.removeAll()
                 if webView != nil {
@@ -2510,12 +2562,16 @@ struct MarkdownWebView: NSViewRepresentable {
                         return
                     }
                     self.requestedThemeTarget = nil
+                    self.lastAppliedThemeTarget = nil
+                    self.lastRenderedFeatures = nil
+                    self.themeSyncFailed = true
                     let completions = self.pendingThemeReloadCompletions
                     self.pendingThemeReloadCompletions.removeAll()
                     self.showFailure(.renderer, error: error, recoveryTitle: "Reload", recovery: { [weak self] in self?.retryPreview() })
                     for cb in completions { cb(false) }
                     return
                 }
+                self.themeSyncFailed = false
                 self.lastAppliedThemeTarget = target
                 if let latest = self.requestedThemeTarget, latest != target {
                     self.dispatchNextThemeUpdate(in: webView)
@@ -2528,9 +2584,13 @@ struct MarkdownWebView: NSViewRepresentable {
             }
         }
 
-        /// Promotes a staged feedback scope once the replacement DOM commits (H9-10).
+        /// Promotes a staged feedback scope once the replacement DOM commits (H9-10, H13-05).
         private func commitDOMGeneration(_ generation: String) {
             let promoted = errorRegistry.commitStagedDocument(generation: generation)
+            if let stagedURL = stagedDOMFileURLByGeneration.removeValue(forKey: generation) {
+                committedDOMFileURL = stagedURL
+                isDOMMountedForCurrentURL = (currentFileURL == stagedURL)
+            }
             if promoted {
                 diagramExportBridge.retireNotices(forScopeChangedTo: generation)
             }
@@ -2540,6 +2600,9 @@ struct MarkdownWebView: NSViewRepresentable {
         internal func seedCommittedRenderForThemeTesting(webView: WKWebView, content: String, fileURL: URL?, appearanceMode: AppearanceMode, resolvedTheme: String) {
             isWebViewLoaded = true
             currentFileURL = fileURL
+            committedDOMFileURL = fileURL
+            isDOMMountedForCurrentURL = true
+            themeSyncFailed = false
             lastRenderedContent = content
             lastCommittedContentByURL = (url: fileURL, content: content)
             lastRenderedFileURL = fileURL
@@ -2569,8 +2632,10 @@ struct MarkdownWebView: NSViewRepresentable {
             inFlightThemeTarget = nil
         }
 
+        internal var hasInFlightThemeUpdateForTesting: Bool { inFlightThemeTarget != nil || requestedThemeTarget != nil }
         internal var hasPendingThemeUpdateForTesting: Bool { hasPendingThemeUpdate }
         internal var lastCommittedContentForTesting: (url: URL?, content: String)? { lastCommittedContentByURL }
+        internal func stageDocumentScopeForTesting() -> String { errorRegistry.stageDocument() }
         internal func handleDOMCommittedForTesting(generation: String) { commitDOMGeneration(generation) }
 
         internal var appliedThemeForTesting: (mode: AppearanceMode, resolvedTheme: String)? {
@@ -3094,6 +3159,43 @@ struct MarkdownWebView: NSViewRepresentable {
             }
         }
 
+        /// Reopens a file-backed document with guided `DocumentOpenSupport` failure recovery
+        /// (Choose Another File + contextual report) whenever the original file was moved, removed,
+        /// or became unreadable after a detached PDF failure (H13-23).
+        internal static func reopenDocumentWithGuidance(_ url: URL) {
+            DocumentOpenSupport.resolveForOpeningAsync(url) { result in
+                switch result {
+                case .failure(let error):
+                    DocumentOpenSupport.captureOpenFailureAsync(error, for: url) { incident in
+                        let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: url) {
+                            NSDocumentController.shared.openDocument(nil)
+                        }
+                        ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                    }
+                case .success(let resolvedURL):
+                    let openBlock: (URL, @escaping (Error?) -> Void) -> Void = pdfDocumentOpenerForTesting ?? { target, cb in
+                        NSDocumentController.shared.openDocument(withContentsOf: target, display: true) { _, _, err in
+                            cb(err)
+                        }
+                    }
+                    openBlock(resolvedURL) { error in
+                        DispatchQueue.main.async {
+                            if let error {
+                                DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { incident in
+                                    let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: resolvedURL) {
+                                        NSDocumentController.shared.openDocument(nil)
+                                    }
+                                    ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                                }
+                            } else {
+                                RecentDocumentHistory.shared.record(resolvedURL, replacing: resolvedURL != url ? url : nil)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         /// Owns terminal PDF failure delivery independently of coordinator lifetime or document switches
         /// so delayed PDF failures never disappear on close or retry the wrong document B (H9-11).
         internal static func deliverTerminalPDFOutcome(
@@ -3141,7 +3243,7 @@ struct MarkdownWebView: NSViewRepresentable {
                                 if let reopenOriginalDocument {
                                     reopenOriginalDocument(expectedFileURL)
                                 } else {
-                                    NSDocumentController.shared.openDocument(withContentsOf: expectedFileURL, display: true) { _, _, _ in }
+                                    Self.reopenDocumentWithGuidance(expectedFileURL)
                                 }
                             }
                             return
@@ -3159,12 +3261,18 @@ struct MarkdownWebView: NSViewRepresentable {
                         if let reopenOriginalDocument {
                             reopenOriginalDocument(url)
                         } else {
-                            NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, _ in }
+                            Self.reopenDocumentWithGuidance(url)
                         }
                     }
                 }
                 ErrorFeedback.present(incident, recoveryTitle: recoveryTitle, recovery: recoveryAction)
             }
+        }
+
+        private enum PDFCancelDeliveryMode {
+            case inline
+            case detachedLiveSwitch
+            case detachedTeardown
         }
 
         private func runPrintOperation(
@@ -3195,13 +3303,35 @@ struct MarkdownWebView: NSViewRepresentable {
                 return true
             }
 
-            let settleOutcome: (Bool, String, Bool) -> Void = { [weak self] succeeded, stage, forceDetached in
+            let settleOutcome: (Bool, String, PDFCancelDeliveryMode) -> Void = { [weak self] succeeded, stage, mode in
                 guard claimSettlement() else { return }
                 if let self {
                     self.activePDFPrintCancel = nil
                 }
                 let deliver: () -> Void = {
-                    if forceDetached {
+                    switch mode {
+                    case .detachedTeardown:
+                        // On teardown, clear export state and retire deferred renders WITHOUT
+                        // rendering into the dismantled view, then present the failure detached (H13-10).
+                        if let self {
+                            self.isExportingPDF = false
+                            if let deferred = self.deferredRenderAfterPDFExport {
+                                self.deferredRenderAfterPDFExport = nil
+                                for cb in deferred.reloadCompletions { cb(nil) }
+                            }
+                        }
+                        Self.deliverTerminalPDFOutcome(
+                            succeeded: succeeded,
+                            destinationName: destinationURL.lastPathComponent,
+                            expectedFileURL: expectedFileURL,
+                            exportScope: exportScope,
+                            frozenSettings: frozenSettings,
+                            attemptSequence: attemptSequence,
+                            coordinator: nil,
+                            stage: stage,
+                            reopenOriginalDocument: reopenOverride
+                        )
+                    case .detachedLiveSwitch:
                         // Drain deferred renders for the new document on a still-live coordinator,
                         // while presenting the aborted original document A failure detached (H12-05).
                         self?.finishPDFExportLifecycle()
@@ -3216,7 +3346,7 @@ struct MarkdownWebView: NSViewRepresentable {
                             stage: stage,
                             reopenOriginalDocument: reopenOverride
                         )
-                    } else {
+                    case .inline:
                         Self.deliverTerminalPDFOutcome(
                             succeeded: succeeded,
                             destinationName: destinationURL.lastPathComponent,
@@ -3239,8 +3369,9 @@ struct MarkdownWebView: NSViewRepresentable {
 
             // Retain an attempt-scoped pre-commit cancellation handle through the print callback so
             // teardown, document switches, or stalled runners cancel pre-commit work, release the
-            // destination ticket, clear `isExportingPDF`, and drain live deferred renders (H12-05).
+            // destination ticket, clear `isExportingPDF`, and handle teardown vs switch cleanly (H12-05, H13-10).
             let cancelPrintAttempt: (Bool) -> Void = { isTeardown in
+                let mode: PDFCancelDeliveryMode = isTeardown ? .detachedTeardown : .detachedLiveSwitch
                 switch arbiter.resolveExternalInterrupt() {
                 case .cancelledBeforeCommit:
                     settleLock.lock()
@@ -3249,9 +3380,9 @@ struct MarkdownWebView: NSViewRepresentable {
                     settleLock.unlock()
                     cancelFn?()
                     DestinationPublicationQueue.shared.cancelTicket(destinationTicket)
-                    settleOutcome(false, "print-pdf", !isTeardown)
+                    settleOutcome(false, "print-pdf", mode)
                 case .alreadyCompleted(let ok):
-                    settleOutcome(ok, "print-pdf", !isTeardown)
+                    settleOutcome(ok, "print-pdf", mode)
                 case .commitInProgress, .alreadyCancelled:
                     // Commit already claimed: let the commit report its actual result cleanly!
                     break
@@ -3271,9 +3402,9 @@ struct MarkdownWebView: NSViewRepresentable {
                     settleLock.unlock()
                     cancelFn?()
                     DestinationPublicationQueue.shared.cancelTicket(destinationTicket)
-                    settleOutcome(false, "export-timeout", false)
+                    settleOutcome(false, "export-timeout", .inline)
                 case .alreadyCompleted(let ok):
-                    settleOutcome(ok, "print-pdf", false)
+                    settleOutcome(ok, "print-pdf", .inline)
                 case .commitInProgress, .alreadyCancelled:
                     break
                 }
@@ -3285,7 +3416,7 @@ struct MarkdownWebView: NSViewRepresentable {
 
             if let testRunner = pdfPrintOperationRunnerForTesting {
                 testRunner(destinationURL, destinationTicket) { success in
-                    settleOutcome(success, "print-pdf", false)
+                    settleOutcome(success, "print-pdf", .inline)
                 }
                 return
             }
@@ -3324,7 +3455,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     }
                 }
             ) { success in
-                settleOutcome(success, "print-pdf", false)
+                settleOutcome(success, "print-pdf", .inline)
             }
         }
 
@@ -3603,14 +3734,25 @@ struct MarkdownWebView: NSViewRepresentable {
             showDestinationFailure(LinkNavigation.clipboardText(for: url))
         }
 
+        internal func handleLinkClickForTesting(href: String) {
+            handleLinkClick(href: href)
+        }
+
         private func handleLinkClick(href: String) {
             if href == GitHubStar.repository.absoluteString {
                 GitHubStar.showRepository()
                 return
             }
 
+            // Reject clicks arriving during an A -> B rebind gap before B's DOM actually commits
+            // so a relative link still visible in A can never resolve against B's directory (H13-05).
+            guard isDOMMountedForCurrentURL, committedDOMFileURL == currentFileURL else {
+                os_log("Ignoring link click during document transition before new DOM commits", log: logger, type: .debug)
+                return
+            }
+
             let expectedScope = errorRegistry.scope
-            let expectedOrigin = currentFileURL
+            let expectedOrigin = committedDOMFileURL
             LinkNavigation.routeHrefAsync(href, relativeTo: expectedOrigin) { [weak self] route in
                 guard let self,
                       self.errorRegistry.scope == expectedScope,

@@ -237,22 +237,68 @@ struct WelcomeView: View {
         }
     }
 
-    private func handleDrop(providers: [NSItemProvider]) -> Bool {
-        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
-        guard !fileProviders.isEmpty else { return false }
-        isOpening = true
-
+    /// Resolves dropped file URL providers with per-provider exactly-once completion, progress
+    /// cancellation, and a finite deadline so one stalled provider never blocks valid files in the batch (H13-04).
+    static func resolveDroppedProviders(
+        _ fileProviders: [NSItemProvider],
+        timeout: TimeInterval = 10.0,
+        loader: ((NSItemProvider, @escaping (NSSecureCoding?, Error?) -> Void) -> Progress?)? = nil,
+        completion: @escaping (_ urls: [URL], _ failures: [(error: Error, url: URL?)]) -> Void
+    ) {
+        guard !fileProviders.isEmpty else {
+            DispatchQueue.main.async { completion([], []) }
+            return
+        }
         let group = DispatchGroup()
         let lock = NSLock()
         var urls: [URL] = []
         var providerFailures: [(error: Error, url: URL?)] = []
+        let timeoutSeconds = max(0.05, timeout)
 
         for provider in fileProviders {
             group.enter()
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, error in
-                defer { group.leave() }
+            let itemLock = NSLock()
+            var settled = false
+            var timer: DispatchWorkItem?
+            var progress: Progress?
+
+            func finishOnce(url: URL?, error: Error?) {
+                itemLock.lock()
+                guard !settled else {
+                    itemLock.unlock()
+                    return
+                }
+                settled = true
+                let activeTimer = timer
+                timer = nil
+                itemLock.unlock()
+                activeTimer?.cancel()
+
+                lock.lock()
+                if let url {
+                    urls.append(url)
+                } else if let error {
+                    providerFailures.append((error, nil))
+                }
+                lock.unlock()
+                group.leave()
+            }
+
+            let timeoutWork = DispatchWorkItem {
+                itemLock.lock()
+                let activeProgress = progress
+                itemLock.unlock()
+                activeProgress?.cancel()
+                finishOnce(url: nil, error: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+            }
+            itemLock.lock()
+            timer = timeoutWork
+            itemLock.unlock()
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutWork)
+
+            let handleItem: (NSSecureCoding?, Error?) -> Void = { item, error in
                 if let error {
-                    lock.lock(); providerFailures.append((error, nil)); lock.unlock()
+                    finishOnce(url: nil, error: error)
                     return
                 }
                 let url: URL?
@@ -266,15 +312,40 @@ struct WelcomeView: View {
                     url = nil
                 }
                 if let url, url.isFileURL {
-                    lock.lock(); urls.append(url); lock.unlock()
+                    finishOnce(url: url, error: nil)
                 } else {
-                    let invalidError = CocoaError(.fileReadUnsupportedScheme)
-                    lock.lock(); providerFailures.append((invalidError, nil)); lock.unlock()
+                    finishOnce(url: nil, error: CocoaError(.fileReadUnsupportedScheme))
                 }
+            }
+
+            let loadProgress: Progress?
+            if let loader {
+                loadProgress = loader(provider, handleItem)
+            } else {
+                loadProgress = provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, error in
+                    handleItem(data as NSSecureCoding?, error)
+                }
+            }
+            itemLock.lock()
+            let alreadySettled = settled
+            progress = loadProgress
+            itemLock.unlock()
+            if alreadySettled {
+                loadProgress?.cancel()
             }
         }
 
         group.notify(queue: .main) {
+            completion(urls, providerFailures)
+        }
+    }
+
+    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !fileProviders.isEmpty else { return false }
+        isOpening = true
+
+        Self.resolveDroppedProviders(fileProviders) { urls, providerFailures in
             if !urls.isEmpty {
                 open(urls: urls, initialFailures: providerFailures)
             } else {

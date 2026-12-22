@@ -453,6 +453,7 @@ final class FeedbackStatusBanner: NSView {
     private let card = FeedbackSurfaceCard(variant: .statusInfo, cornerRadius: FeedbackPanelStyle.bannerCornerRadius)
     private let iconView = NSImageView()
     private let bodyStack = NSStackView()
+    private(set) var currentTone: Tone = .info
 
     init(statusLabel: NSTextField, actionsView: NSView? = nil) {
         super.init(frame: .zero)
@@ -518,6 +519,7 @@ final class FeedbackStatusBanner: NSView {
     required init?(coder: NSCoder) { nil }
 
     func applyTone(_ tone: Tone) {
+        currentTone = tone
         switch tone {
         case .info:
             card.variant = .statusInfo
