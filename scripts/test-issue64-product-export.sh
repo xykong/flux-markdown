@@ -122,7 +122,7 @@ INITIAL_FIXTURE_SHA=$(/usr/bin/shasum -a 256 "$FROZEN_FIXTURE" | /usr/bin/awk '{
 
 codesign --verify --deep --strict "$FROZEN_APP" > "$ISSUE64_EXPORT/signature.log" 2>&1
 cmp web-renderer/dist/index.html "$FROZEN_APP/Contents/Resources/dist/index.html"
-python3 "$FROZEN_ASSET_CLOSURE" "$FROZEN_APP/Contents/Resources/dist" > "$ISSUE64_EXPORT/asset-closure.json"
+python3 "$FROZEN_ASSET_CLOSURE" --renderer-dir "$PROJECT_ROOT/web-renderer" "$FROZEN_APP/Contents/Resources/dist" > "$ISSUE64_EXPORT/asset-closure.json"
 python3 - "$FROZEN_APP" <<'PY'
 from pathlib import Path
 import json,sys

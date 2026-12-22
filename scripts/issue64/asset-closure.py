@@ -204,9 +204,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='Verify production renderer asset closure.')
     parser.add_argument('bundle', nargs='?', help='Path to dist or host WebRenderer directory')
     parser.add_argument('--extension-bundle', help='Optional path to QuickLook extension WebRenderer directory')
+    parser.add_argument('--renderer-dir', help='Explicit path to web-renderer source directory (for snapshotted invocations)')
     args = parser.parse_args(argv)
 
-    renderer = Path(__file__).resolve().parents[2] / 'web-renderer'
+    renderer = Path(args.renderer_dir) if args.renderer_dir else Path(__file__).resolve().parents[2] / 'web-renderer'
     host_bundle = Path(args.bundle) if args.bundle else renderer / 'dist'
     result = verify_bundle(host_bundle, renderer, extension_mode=False)
     if args.extension_bundle:
