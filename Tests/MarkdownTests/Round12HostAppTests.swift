@@ -793,6 +793,7 @@ final class Round12HostAppTests: XCTestCase {
             mode: "sample"
         )
         let winB = FeedbackMaterialWindow(draftB)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { !winB.isSpillRestoreInFlightForTesting })
         winB.windowWillClose(Notification(name: NSWindow.willCloseNotification))
 
         XCTAssertLessThanOrEqual(
@@ -804,11 +805,14 @@ final class Round12HostAppTests: XCTestCase {
             FeedbackMaterialWindow.preservedInMemoryIncidentIDsForTesting.contains(draftA.incident.id),
             "Oversized closed window B must NOT evict earlier recoverable draft A"
         )
-        let spillFiles = (try? FileManager.default.contentsOfDirectory(atPath: spillDir.path)) ?? []
-        XCTAssertEqual(spillFiles.count, 1, "Oversized closed window B must spill to private 0600 storage")
-        // Reopening B restores its 27 MiB edits from private spill storage!
+        XCTAssertTrue(
+            waitUntil(timeout: 5.0) { ((try? FileManager.default.contentsOfDirectory(atPath: spillDir.path)) ?? []).count == 1 },
+            "Oversized closed window B must spill to private 0600 storage"
+        )
+        // Reopening B restores its 27 MiB edits asynchronously from private spill storage!
         let freshDraftB = IncidentDraft(draftB.incident)
         let reopenedB = FeedbackMaterialWindow(freshDraftB)
+        XCTAssertTrue(waitUntil(timeout: 5.0) { !reopenedB.isSpillRestoreInFlightForTesting })
         XCTAssertEqual(reopenedB.draft.incident.id, draftB.incident.id)
         XCTAssertEqual(reopenedB.sampleTextForTesting, "Short sample for oversized spill test")
 
@@ -927,8 +931,15 @@ final class Round12HostAppTests: XCTestCase {
 
         // H12-17: Readable displayOrder mismatch (A -> T -> C) immediately retires wroteDisplayOrder in ledger!
         let ledgerURL = isolation.rootDirectory.appendingPathComponent("ql-ledger-h12-17.json")
+        let priorLedgerEnv = ProcessInfo.processInfo.environment["FLUX_QL_CHANGE_LEDGER"]
         setenv("FLUX_QL_CHANGE_LEDGER", ledgerURL.path, 1)
-        defer { unsetenv("FLUX_QL_CHANGE_LEDGER") }
+        defer {
+            if let priorLedgerEnv {
+                setenv("FLUX_QL_CHANGE_LEDGER", priorLedgerEnv, 1)
+            } else {
+                unsetenv("FLUX_QL_CHANGE_LEDGER")
+            }
+        }
         var snapshotCalls = 0
         let res17 = QuickLookRegistration.repair(
             appURL: appURL,

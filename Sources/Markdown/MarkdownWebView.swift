@@ -148,8 +148,8 @@ struct MarkdownWebView: NSViewRepresentable {
     }
 
     class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
-        /// Injectable preference store so unit tests never initialize or mutate `AppearancePreference.shared` (B9-06).
-        var appearancePreferences: AppearancePreference = .shared
+        /// Injectable preference store so unit tests never initialize or mutate `AppearancePreference.shared` (B9-06, B15-45).
+        var appearancePreferences: AppearancePreference
         var modelIsTruncated = false
         var onDiskReload: ((String, Bool, Data?) -> Void)?
         private var lastRenderedTruncated = false
@@ -191,7 +191,14 @@ struct MarkdownWebView: NSViewRepresentable {
                 present(incident)
             }
         }
-        private func showExportBlockerFailure(_ kind: FailureKind, blocker: FailureKind, stage: String? = nil, scope: UUID, attemptSequence: UInt64 = 0) {
+        private func showExportBlockerFailure(
+            _ kind: FailureKind,
+            blocker: FailureKind,
+            imageDetails: ImageBlockerDetails? = nil,
+            stage: String? = nil,
+            scope: UUID,
+            attemptSequence: UInt64 = 0
+        ) {
             guard errorRegistry.scope == scope else { return }
             switch blocker {
             case .math, .diagram, .mermaid, .vega, .graphviz, .typst:
@@ -200,10 +207,51 @@ struct MarkdownWebView: NSViewRepresentable {
                     self?.handleOpenInExternalEditor()
                 }, attemptSequence: attemptSequence)
             case .images:
-                showFailure(kind, renderingBlocker: .images, stage: stage, recoveryTitle: "Choose Image Folder…", recovery: { [weak self] in
-                    guard self?.errorRegistry.scope == scope else { return }
-                    self?.chooseImageFolder()
-                }, attemptSequence: attemptSequence)
+                if imageDetails == nil || imageDetails?.canChooseImageFolder == true {
+                    showFailure(kind, renderingBlocker: .images, stage: stage ?? "export-image", recoveryTitle: "Choose Image Folder…", recovery: { [weak self] in
+                        guard self?.errorRegistry.scope == scope else { return }
+                        self?.chooseImageFolder()
+                    }, attemptSequence: attemptSequence)
+                } else if imageDetails?.category == .remote {
+                    showFailure(
+                        kind,
+                        guidance: "Some remote images could not be loaded for export. Check the image URLs or network connection, then edit the document or try exporting again.",
+                        renderingBlocker: .images,
+                        stage: "export-image-remote",
+                        recoveryTitle: "Open in External Editor",
+                        recovery: { [weak self] in
+                            guard self?.errorRegistry.scope == scope else { return }
+                            self?.handleOpenInExternalEditor()
+                        },
+                        attemptSequence: attemptSequence
+                    )
+                } else if imageDetails?.category == .embedded {
+                    showFailure(
+                        kind,
+                        guidance: "Some embedded images in the document could not be decoded for export. Edit the document to fix or replace them, then try exporting again.",
+                        renderingBlocker: .images,
+                        stage: "export-image-embedded",
+                        recoveryTitle: "Open in External Editor",
+                        recovery: { [weak self] in
+                            guard self?.errorRegistry.scope == scope else { return }
+                            self?.handleOpenInExternalEditor()
+                        },
+                        attemptSequence: attemptSequence
+                    )
+                } else {
+                    showFailure(
+                        kind,
+                        guidance: "Some local images could not be loaded for export. Check that the referenced files exist and edit the paths if needed, then try exporting again.",
+                        renderingBlocker: .images,
+                        stage: stage ?? "export-image",
+                        recoveryTitle: "Open in External Editor",
+                        recovery: { [weak self] in
+                            guard self?.errorRegistry.scope == scope else { return }
+                            self?.handleOpenInExternalEditor()
+                        },
+                        attemptSequence: attemptSequence
+                    )
+                }
             default:
                 let retryTitle = "Export Again"
                 showFailure(kind, renderingBlocker: blocker, stage: stage, recoveryTitle: retryTitle, recovery: { [weak self] in
@@ -538,10 +586,14 @@ struct MarkdownWebView: NSViewRepresentable {
         private var trackedPendingPositionID: UUID?
         private var trackedPendingPositionURL: URL?
         private var trackedPendingPositionCanonicalPath: String?
+        /// Unique owner ID for the currently active WebView PDF capture so a delayed completion of
+        /// an earlier destination commit can NEVER clear a newer export's cancellation handle or
+        /// flush its deferred renders (H15-03).
+        private var activePDFCaptureAttemptID: UUID?
         /// Cancels/settles an in-flight PDF `prepareExport` on teardown or document URL change (H10-14).
-        private var activePDFPrepareCancel: (() -> Void)?
-        /// Cancels/settles an in-flight pre-commit PDF preflight/print on teardown, switch, or timeout (H12-05).
-        private var activePDFPrintCancel: ((Bool) -> Void)?
+        private var activePDFPrepareCancel: (id: UUID, cancel: () -> Void)?
+        /// Cancels/settles an in-flight pre-commit PDF preflight/print on teardown, switch, or timeout (H12-05, H15-03).
+        private var activePDFPrintCancel: (id: UUID, cancel: (Bool) -> Void)?
         private var nextExportAttemptSequence: UInt64 = 0
         private struct PDFPanelOriginSnapshot {
             weak var webView: WKWebView?
@@ -577,6 +629,9 @@ struct MarkdownWebView: NSViewRepresentable {
         var pdfPrepareTimeoutForTesting: TimeInterval?
         var pdfPrintTimeoutForTesting: TimeInterval?
         var pdfPrintOperationRunnerForTesting: ((URL, DestinationPublicationQueue.Ticket, @escaping (Bool) -> Void) -> Void)?
+        /// Extended test runner exposing `onPrintCaptureCompleted` so tests can overlap export B
+        /// with export A's post-capture destination commit (H15-03).
+        var pdfPrintOperationRunnerWithCaptureHookForTesting: ((URL, DestinationPublicationQueue.Ticket, @escaping () -> Void, @escaping (Bool) -> Void) -> Void)?
         var renderTimeoutForTesting: TimeInterval?
         var positionNavigatorForTesting: ((DocumentPosition, @escaping (Result<Any, Error>) -> Void) -> Void)?
         var tsvReaderForTesting: ((URL, ((PreviewFileRevision) -> Void)?) throws -> (snapshot: PreviewFileReader.Snapshot, fileRevision: BoundedFileReader.FileRevisionSnapshot, changedDuringRead: Bool))?
@@ -586,6 +641,8 @@ struct MarkdownWebView: NSViewRepresentable {
         internal var htmlVisibilityObserverCountForTesting: Int { htmlVisibilityObservers.count }
         internal var isRenderingPositionContentForTesting: Bool { renderingPositionContent }
         internal var isExportingPDFForTesting: Bool { isExportingPDF }
+        internal var hasActivePDFPrintCancelForTesting: Bool { activePDFPrintCancel != nil }
+        internal var hasDeferredRenderAfterPDFExportForTesting: Bool { deferredRenderAfterPDFExport != nil }
         internal var isRendererReadyForTesting: Bool { isWebViewLoaded }
         internal func bindForTesting(webView: NativeMagnifyingWebView, fileURL: URL, rendererReady: Bool = true) {
             currentWebView = webView
@@ -632,7 +689,8 @@ struct MarkdownWebView: NSViewRepresentable {
         private var lastCommittedNativeGeneration = 0
         private var renderingPositionContent = false
 
-        override init() {
+        init(appearancePreferences: AppearancePreference? = nil) {
+            self.appearancePreferences = appearancePreferences ?? ErrorFeedback.preferenceProvider()
             super.init()
             NotificationCenter.default.addObserver(self,selector:#selector(readingBack),name:Notification.Name("FluxMarkdown.readingBack"),object:nil)
             NotificationCenter.default.addObserver(self,selector:#selector(readingForward),name:Notification.Name("FluxMarkdown.readingForward"),object:nil)
@@ -1406,8 +1464,8 @@ struct MarkdownWebView: NSViewRepresentable {
                     case .failure(.diagram(let engine)):
                         self.showExportBlockerFailure(.exportHTML, blocker: DiagramBlockerEngine.failureKind(for: engine), stage: "export-diagram", scope: exportScope, attemptSequence: exportAttemptSeq)
                         return
-                    case .failure(.image):
-                        self.showExportBlockerFailure(.exportHTML, blocker: .images, stage: "export-image", scope: exportScope, attemptSequence: exportAttemptSeq)
+                    case .failure(.image(let details)):
+                        self.showExportBlockerFailure(.exportHTML, blocker: .images, imageDetails: details, stage: "export-image", scope: exportScope, attemptSequence: exportAttemptSeq)
                         return
                     case .failure(.timeout):
                         self.showExportBlockerFailure(.exportHTML, blocker: .renderer, stage: "export-timeout", scope: exportScope, attemptSequence: exportAttemptSeq)
@@ -1851,10 +1909,10 @@ struct MarkdownWebView: NSViewRepresentable {
             clearTrackedPendingPosition(discardPendingRequest: true)
             if let cancelPrepare = activePDFPrepareCancel {
                 activePDFPrepareCancel = nil
-                cancelPrepare()
+                cancelPrepare.cancel()
             }
             if let cancelPrint = activePDFPrintCancel {
-                cancelPrint(true)
+                cancelPrint.cancel(true)
             }
             currentHTMLPrepareID &+= 1
             clearPendingHTMLSavePresentation()
@@ -1915,10 +1973,10 @@ struct MarkdownWebView: NSViewRepresentable {
                 currentHTMLPrepareID &+= 1
                 if let cancelPrepare = activePDFPrepareCancel {
                     activePDFPrepareCancel = nil
-                    cancelPrepare()
+                    cancelPrepare.cancel()
                 }
                 if let cancelPrint = activePDFPrintCancel {
-                    cancelPrint(false)
+                    cancelPrint.cancel(false)
                 }
                 if let deferred = deferredRenderAfterPDFExport {
                     deferredRenderAfterPDFExport = nil
@@ -2931,8 +2989,8 @@ struct MarkdownWebView: NSViewRepresentable {
                     completion(.failure(.mathematics))
                 case .diagram(let engine):
                     completion(.failure(.diagram(engine)))
-                case .image:
-                    completion(.failure(.image))
+                case .image(let details):
+                    completion(.failure(.image(details)))
                 case .timeout:
                     completion(.failure(.timeout))
                 case .renderFailed:
@@ -3032,6 +3090,8 @@ struct MarkdownWebView: NSViewRepresentable {
             }
 
             isExportingPDF = true
+            let captureAttemptID = UUID()
+            activePDFCaptureAttemptID = captureAttemptID
             nextExportAttemptSequence &+= 1
             let pdfAttemptSeq = nextExportAttemptSequence
             // Reserve a destination ticket at save confirmation (BEFORE prepare) so two windows exporting
@@ -3066,8 +3126,8 @@ struct MarkdownWebView: NSViewRepresentable {
             // a dying/switched view (H10-14).
             let cancelDuringPrepare: () -> Void = { [weak self] in
                 guard claimPrepareSettlement() else { return }
-                DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket)
-                self?.isExportingPDF = false
+                DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .cancelled)
+                self?.clearPDFCaptureOwnership(forAttemptID: captureAttemptID, flushDeferred: false)
                 Self.deliverTerminalPDFOutcome(
                     succeeded: false,
                     destinationName: destinationURL.lastPathComponent,
@@ -3080,17 +3140,17 @@ struct MarkdownWebView: NSViewRepresentable {
                     reopenOriginalDocument: reopenOverride
                 )
             }
-            activePDFPrepareCancel = cancelDuringPrepare
+            activePDFPrepareCancel = (id: captureAttemptID, cancel: cancelDuringPrepare)
 
             // Native prepare deadline sharing `claimPrepareSettlement` so an unresponsive renderer
             // event loop cannot lock `isExportingPDF` and defer reloads forever (H11-12).
             let prepareTimeoutSeconds = pdfPrepareTimeoutForTesting ?? 20.0
             let timeoutItem = DispatchWorkItem { [weak self] in
                 guard claimPrepareSettlement() else { return }
-                DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket)
+                // Confirmed export failed due to prepare timeout -> propagate `.failed` to quit drain (H15-12).
+                DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
                 guard let self else { return }
-                self.activePDFPrepareCancel = nil
-                self.finishPDFExportLifecycle()
+                self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                 self.showExportBlockerFailure(.exportPDF, blocker: .renderer, stage: "export-timeout", scope: exportScope, attemptSequence: pdfAttemptSeq)
             }
             prepareLock.lock()
@@ -3104,7 +3164,7 @@ struct MarkdownWebView: NSViewRepresentable {
             runPrepare { [weak self, weak webView] result in
                 guard claimPrepareSettlement() else { return }
                 guard let self else {
-                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket)
+                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
                     Self.deliverTerminalPDFOutcome(
                         succeeded: false,
                         destinationName: destinationURL.lastPathComponent,
@@ -3118,13 +3178,16 @@ struct MarkdownWebView: NSViewRepresentable {
                     )
                     return
                 }
-                self.activePDFPrepareCancel = nil
+                if self.activePDFPrepareCancel?.id == captureAttemptID {
+                    self.activePDFPrepareCancel = nil
+                }
                 // Require an attached, live document coordinator rather than `window.isVisible` so
                 // temporarily hiding or minimizing the window does not silently drop an already-confirmed PDF export (H8-05).
                 guard let webView,
                       self.currentWebView === webView,
                       self.currentFileURL == exportFileURL else {
-                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket)
+                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
+                    self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                     Self.deliverTerminalPDFOutcome(
                         succeeded: false,
                         destinationName: destinationURL.lastPathComponent,
@@ -3133,14 +3196,15 @@ struct MarkdownWebView: NSViewRepresentable {
                         frozenSettings: frozenSettings,
                         attemptSequence: pdfAttemptSeq,
                         coordinator: self,
+                        captureAttemptID: captureAttemptID,
                         stage: "prepare-export",
                         reopenOriginalDocument: reopenOverride
                     )
                     return
                 }
                 guard webView.window != nil else {
-                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket)
-                    self.finishPDFExportLifecycle()
+                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
+                    self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                     self.showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: pdfAttemptSeq)
                     return
                 }
@@ -3152,46 +3216,46 @@ struct MarkdownWebView: NSViewRepresentable {
                       !self.isFileReadInFlight,
                       !self.pendingReloadWhileReading,
                       self.requestedReadGeneration == exportReadGen else {
-                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket)
-                    self.finishPDFExportLifecycle()
+                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
+                    self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                     self.showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: pdfAttemptSeq)
                     return
                 }
                 if case .failure(let error) = result {
-                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket)
+                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
                     let nsError = error as NSError
-                    self.finishPDFExportLifecycle()
+                    self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                     os_log("exportPDF: failed to prepare print (domain=%{public}@ code=%ld)",
                            log: self.logger, type: .error, nsError.domain, nsError.code)
                     self.showFailure(.exportPDF, error: error, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: pdfAttemptSeq)
                     return
                 }
                 guard case .success(let value) = result, let preparation = RendererExportPreparation.decode(value) else {
-                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket)
-                    self.finishPDFExportLifecycle()
+                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
+                    self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                     self.showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: pdfAttemptSeq)
                     return
                 }
                 switch preparation {
                 case .mathematics:
-                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket)
-                    self.finishPDFExportLifecycle()
+                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
+                    self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                     self.showExportBlockerFailure(.exportPDF, blocker: .math, scope: exportScope, attemptSequence: pdfAttemptSeq)
                 case .diagram(let engine):
-                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket)
-                    self.finishPDFExportLifecycle()
+                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
+                    self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                     self.showExportBlockerFailure(.exportPDF, blocker: DiagramBlockerEngine.failureKind(for: engine), stage: "export-diagram", scope: exportScope, attemptSequence: pdfAttemptSeq)
-                case .image:
-                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket)
-                    self.finishPDFExportLifecycle()
-                    self.showExportBlockerFailure(.exportPDF, blocker: .images, stage: "export-image", scope: exportScope, attemptSequence: pdfAttemptSeq)
+                case .image(let details):
+                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
+                    self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
+                    self.showExportBlockerFailure(.exportPDF, blocker: .images, imageDetails: details, stage: "export-image", scope: exportScope, attemptSequence: pdfAttemptSeq)
                 case .timeout:
-                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket)
-                    self.finishPDFExportLifecycle()
+                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
+                    self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                     self.showExportBlockerFailure(.exportPDF, blocker: .renderer, stage: "export-timeout", scope: exportScope, attemptSequence: pdfAttemptSeq)
                 case .renderFailed:
-                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket)
-                    self.finishPDFExportLifecycle()
+                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
+                    self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                     self.showFailure(.renderer, recoveryTitle: "Reload", recovery: { [weak self] in self?.handleReloadFile() }, attemptSequence: pdfAttemptSeq)
                 case .ready, .readyPackage:
                     self.runPrintOperation(
@@ -3201,21 +3265,34 @@ struct MarkdownWebView: NSViewRepresentable {
                         exportScope: exportScope,
                         frozenSettings: frozenSettings,
                         attemptSequence: pdfAttemptSeq,
+                        captureAttemptID: captureAttemptID,
                         destinationTicket: pdfDestinationTicket
                     )
                 }
             }
         }
 
-        private func finishPDFExportLifecycle() {
+        private func clearPDFCaptureOwnership(forAttemptID attemptID: UUID, flushDeferred: Bool) {
+            guard activePDFCaptureAttemptID == attemptID else { return }
+            activePDFCaptureAttemptID = nil
+            if activePDFPrepareCancel?.id == attemptID {
+                activePDFPrepareCancel = nil
+            }
+            if activePDFPrintCancel?.id == attemptID {
+                activePDFPrintCancel = nil
+            }
             isExportingPDF = false
-            if let deferred = deferredRenderAfterPDFExport {
+            if flushDeferred, let deferred = deferredRenderAfterPDFExport {
                 deferredRenderAfterPDFExport = nil
                 enqueuePendingRender(deferred)
                 if isWebViewLoaded {
                     flushPendingRender()
                 }
             }
+        }
+
+        private func finishPDFExportLifecycle(forAttemptID attemptID: UUID) {
+            clearPDFCaptureOwnership(forAttemptID: attemptID, flushDeferred: true)
         }
 
         /// Reopens a file-backed document with guided `DocumentOpenSupport` failure recovery
@@ -3265,11 +3342,12 @@ struct MarkdownWebView: NSViewRepresentable {
             frozenSettings: [String: Any],
             attemptSequence: UInt64,
             coordinator: Coordinator?,
+            captureAttemptID: UUID? = nil,
             stage: String = "print-pdf",
             reopenOriginalDocument: ((URL) -> Void)? = nil
         ) {
-            if let coordinator {
-                coordinator.finishPDFExportLifecycle()
+            if let coordinator, let captureAttemptID {
+                coordinator.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
             }
             if succeeded {
                 os_log("Exported PDF to: %{private}@", log: OSLog(subsystem: "com.markdownquicklook.app", category: "MarkdownWebView"), type: .default, destinationName)
@@ -3341,6 +3419,7 @@ struct MarkdownWebView: NSViewRepresentable {
             exportScope: UUID,
             frozenSettings: [String: Any],
             attemptSequence: UInt64,
+            captureAttemptID: UUID,
             destinationTicket: DestinationPublicationQueue.Ticket
         ) {
             let reopenOverride = pdfReopenDocumentForTesting
@@ -3349,7 +3428,6 @@ struct MarkdownWebView: NSViewRepresentable {
             var settled = false
             var runnerCancel: (() -> Void)?
             var printTimeoutWorkItem: DispatchWorkItem?
-            let printToken = UUID()
 
             func claimSettlement() -> Bool {
                 settleLock.lock()
@@ -3364,16 +3442,18 @@ struct MarkdownWebView: NSViewRepresentable {
 
             let settleOutcome: (Bool, String, PDFCancelDeliveryMode) -> Void = { [weak self] succeeded, stage, mode in
                 guard claimSettlement() else { return }
-                if let self {
-                    self.activePDFPrintCancel = nil
-                }
                 let deliver: () -> Void = {
+                    // Only release capture handle / WebView lifecycle if THIS attempt STILL owns
+                    // capture; an already-captured attempt A settling later MUST NOT interfere with B (H15-03).
+                    if let self, self.activePDFPrintCancel?.id == captureAttemptID {
+                        self.activePDFPrintCancel = nil
+                    }
                     switch mode {
                     case .detachedTeardown:
                         // On teardown, clear export state and retire deferred renders WITHOUT
                         // rendering into the dismantled view, then present the failure detached (H13-10).
-                        if let self {
-                            self.isExportingPDF = false
+                        if let self, self.activePDFCaptureAttemptID == captureAttemptID {
+                            self.clearPDFCaptureOwnership(forAttemptID: captureAttemptID, flushDeferred: false)
                             if let deferred = self.deferredRenderAfterPDFExport {
                                 self.deferredRenderAfterPDFExport = nil
                                 for cb in deferred.reloadCompletions { cb(nil) }
@@ -3393,7 +3473,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     case .detachedLiveSwitch:
                         // Drain deferred renders for the new document on a still-live coordinator,
                         // while presenting the aborted original document A failure detached (H12-05).
-                        self?.finishPDFExportLifecycle()
+                        self?.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                         Self.deliverTerminalPDFOutcome(
                             succeeded: succeeded,
                             destinationName: destinationURL.lastPathComponent,
@@ -3414,6 +3494,7 @@ struct MarkdownWebView: NSViewRepresentable {
                             frozenSettings: frozenSettings,
                             attemptSequence: attemptSequence,
                             coordinator: self,
+                            captureAttemptID: captureAttemptID,
                             stage: stage,
                             reopenOriginalDocument: reopenOverride
                         )
@@ -3428,7 +3509,7 @@ struct MarkdownWebView: NSViewRepresentable {
 
             // Retain an attempt-scoped pre-commit cancellation handle through the print callback so
             // teardown, document switches, or stalled runners cancel pre-commit work, release the
-            // destination ticket, clear `isExportingPDF`, and handle teardown vs switch cleanly (H12-05, H13-10, H14-09).
+            // destination ticket, clear `isExportingPDF`, and handle teardown vs switch cleanly (H12-05, H13-10, H14-09, H15-03).
             let cancelPrintAttempt: (Bool) -> Void = { [weak self] isTeardown in
                 let mode: PDFCancelDeliveryMode = isTeardown ? .detachedTeardown : .detachedLiveSwitch
                 switch arbiter.resolveExternalInterrupt() {
@@ -3438,29 +3519,24 @@ struct MarkdownWebView: NSViewRepresentable {
                     runnerCancel = nil
                     settleLock.unlock()
                     cancelFn?()
-                    DestinationPublicationQueue.shared.cancelTicket(destinationTicket)
+                    DestinationPublicationQueue.shared.cancelTicket(destinationTicket, outcome: .cancelled)
                     settleOutcome(false, "print-pdf", mode)
                 case .alreadyCompleted(let ok):
                     settleOutcome(ok, "print-pdf", mode)
                 case .commitInProgress:
-                    // Print capture is already immutable; release the WebView rendering lifecycle so
-                    // switching documents never freezes behind a stalled destination commit while the
-                    // rename finishes cleanly on its own (H14-09).
+                    // Print capture is already immutable; release THIS attempt's WebView capture
+                    // ownership so switching documents never freezes behind slow destination I/O (H14-09, H15-03).
                     DispatchQueue.main.async {
-                        if isTeardown {
-                            self?.isExportingPDF = false
-                        } else {
-                            self?.finishPDFExportLifecycle()
-                        }
+                        self?.clearPDFCaptureOwnership(forAttemptID: captureAttemptID, flushDeferred: !isTeardown)
                     }
                 case .alreadyCancelled:
                     break
                 }
             }
-            activePDFPrintCancel = cancelPrintAttempt
+            activePDFPrintCancel = (id: captureAttemptID, cancel: cancelPrintAttempt)
 
             // Host deadline covering preflight + NSPrintOperation so a stalled runner never wedges
-            // `isExportingPDF` or leaks an outstanding destination ticket (H12-05, H14-09).
+            // `isExportingPDF` or leaks an outstanding destination ticket (H12-05, H14-09, H15-03, H15-12).
             let timeoutSeconds = pdfPrintTimeoutForTesting ?? 60.0
             let timeoutItem = DispatchWorkItem { [weak self] in
                 switch arbiter.resolveExternalInterrupt() {
@@ -3470,17 +3546,17 @@ struct MarkdownWebView: NSViewRepresentable {
                     runnerCancel = nil
                     settleLock.unlock()
                     cancelFn?()
-                    DestinationPublicationQueue.shared.cancelTicket(destinationTicket)
+                    DestinationPublicationQueue.shared.cancelTicket(destinationTicket, outcome: .failed)
                     settleOutcome(false, "export-timeout", .inline)
                 case .alreadyCompleted(let ok):
                     settleOutcome(ok, "print-pdf", .inline)
                 case .commitInProgress:
-                    // Destination commit itself stalled past the deadline: release the WebView so
-                    // rendering and unrelated exports proceed, and surface a bounded unconfirmed notice
-                    // without cancelling or duplicating the in-progress atomic rename (H14-09).
+                    // Destination commit itself stalled past the deadline: release THIS attempt's WebView
+                    // ownership so rendering and unrelated exports proceed, and surface a bounded unconfirmed notice
+                    // without cancelling or duplicating the in-progress atomic rename (H14-09, H15-03).
                     DispatchQueue.main.async {
                         guard let self else { return }
-                        self.finishPDFExportLifecycle()
+                        self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                         self.showFailure(
                             .exportPDF,
                             guidance: "The PDF export is still waiting on the destination folder. Check whether the file was saved before trying again or choosing another folder.",
@@ -3499,6 +3575,15 @@ struct MarkdownWebView: NSViewRepresentable {
             settleLock.unlock()
             DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeoutSeconds), execute: timeoutItem)
 
+            let releaseCaptureOwnership: () -> Void = { [weak self] in
+                self?.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
+            }
+            if let testRunnerWithHook = pdfPrintOperationRunnerWithCaptureHookForTesting {
+                testRunnerWithHook(destinationURL, destinationTicket, releaseCaptureOwnership) { success in
+                    settleOutcome(success, "print-pdf", .inline)
+                }
+                return
+            }
             if let testRunner = pdfPrintOperationRunnerForTesting {
                 testRunner(destinationURL, destinationTicket) { success in
                     settleOutcome(success, "print-pdf", .inline)
@@ -3506,12 +3591,10 @@ struct MarkdownWebView: NSViewRepresentable {
                 return
             }
             guard let window = webView.window else {
-                _ = printToken
                 if arbiter.tryCancelBeforeCommit() {
-                    DestinationPublicationQueue.shared.cancelTicket(destinationTicket)
+                    DestinationPublicationQueue.shared.cancelTicket(destinationTicket, outcome: .failed)
                     guard claimSettlement() else { return }
-                    activePDFPrintCancel = nil
-                    finishPDFExportLifecycle()
+                    finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                     os_log("exportPDF: webView has no window when starting print operation", log: logger, type: .error)
                     showFailure(.exportPDF, recoveryTitle: "Choose Another Folder", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: attemptSequence)
                 }
@@ -3539,10 +3622,10 @@ struct MarkdownWebView: NSViewRepresentable {
                         cancelFn()
                     }
                 },
-                onPrintCaptureCompleted: { [weak self] in
-                    // Release WebView rendering lifecycle immediately once NSPrintOperation capture
-                    // is immutable so reloads/switches never block behind slow destination I/O (H14-09).
-                    self?.finishPDFExportLifecycle()
+                onPrintCaptureCompleted: {
+                    // Release WebView rendering & capture ownership for THIS attempt ONLY once
+                    // NSPrintOperation capture is immutable (H14-09, H15-03).
+                    releaseCaptureOwnership()
                 }
             ) { success in
                 settleOutcome(success, "print-pdf", .inline)

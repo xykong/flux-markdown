@@ -796,14 +796,21 @@ enum ErrorFeedback {
         }
     }
 
-    static func report(_ requestDraft: IncidentDraft, review: Bool = false, failure: ((IncidentDraft) -> Void)? = nil, onDeliveryFailure: ((IncidentDraft, Bool) -> Void)? = nil, onDeliveryFailureHandled: ((IncidentDraft, Bool) -> Bool)? = nil, openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }, collectSupplement: Bool = true, bringForward: Bool = true, forceInvalidateConsent: Bool = false) {
+    /// Test override for default browser handoffs in `report(...)` so XCTest runs never launch real browser tabs (B15-09).
+    static var defaultOpenURLForTesting: ((URL) -> Bool)?
+
+    static func report(_ requestDraft: IncidentDraft, review: Bool = false, failure: ((IncidentDraft) -> Void)? = nil, onDeliveryFailure: ((IncidentDraft, Bool) -> Void)? = nil, onDeliveryFailureHandled: ((IncidentDraft, Bool) -> Bool)? = nil, openURL: ((URL) -> Bool)? = nil, collectSupplement: Bool = true, bringForward: Bool = true, forceInvalidateConsent: Bool = false) {
+        let resolvedOpenURL: (URL) -> Bool = openURL ?? defaultOpenURLForTesting ?? { url in
+            if FeedbackPanelStyle.isRunningUnderXCTest { return false }
+            return NSWorkspace.shared.open(url)
+        }
         reportInternal(
             requestDraft,
             review: review,
             failure: failure,
             onDeliveryFailure: onDeliveryFailure,
             onDeliveryFailureHandled: onDeliveryFailureHandled,
-            openURL: openURL,
+            openURL: resolvedOpenURL,
             collectSupplement: collectSupplement,
             bringForward: bringForward,
             forceInvalidateConsent: forceInvalidateConsent,

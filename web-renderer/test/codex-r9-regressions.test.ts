@@ -119,7 +119,7 @@ describe('Round 9 Web Renderer Regressions (W9-01..W9-32, Q9-09, Q9-10)', () => 
 
         const prepResult = await prepPromise;
         expect(decodeCalls).toBe(2);
-        expect(prepResult).toEqual({ status: 'image' });
+        expect(prepResult).toEqual({ status: 'image', imageCategory: 'local', canChooseImageFolder: false });
 
         // Branch 2: pending load event switches candidate mid-decode.
         await window.renderMarkdown('![y](c.png)', { baseUrl: '/docs' });
@@ -151,7 +151,7 @@ describe('Round 9 Web Renderer Regressions (W9-01..W9-32, Q9-09, Q9-10)', () => 
 
         const prepResult2 = await prepPromise2;
         expect(decodeCalls2).toBe(2);
-        expect(prepResult2).toEqual({ status: 'image' });
+        expect(prepResult2).toEqual({ status: 'image', imageCategory: 'local', canChooseImageFolder: false });
     });
 
     test('W9-02: Follow invalidates reuse when mixed imageAliases/imageAssets and fallback imageData bytes change', async () => {

@@ -718,7 +718,7 @@ final class Round3SharedAndQuickLookTests: XCTestCase {
     func testRendererExportPreparationDecodesTypedBlockersAndAssemblesLinearly() throws {
         XCTAssertEqual(RendererExportPreparation.decode(["status": "diagram"]), .diagram(engine: nil))
         XCTAssertEqual(RendererExportPreparation.decode(["status": "diagram", "engine": "vega"]), .diagram(engine: .vega))
-        XCTAssertEqual(RendererExportPreparation.decode(["status": "image"]), .image)
+        XCTAssertEqual(RendererExportPreparation.decode(["status": "image"]), .image(nil))
         XCTAssertEqual(RendererExportPreparation.decode(["status": "timeout"]), .timeout)
         XCTAssertNil(RendererExportPreparation.decode(["status": "diagram", "extra": 1]))
         XCTAssertNil(RendererExportPreparation.decode(["status": "diagram", "engine": "unknown"]))

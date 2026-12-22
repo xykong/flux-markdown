@@ -112,6 +112,7 @@ final class IncidentNotice: NSView {
 
     internal var contentStackForTesting: NSStackView { contentStack }
     internal var outerScrollViewForTesting: NSScrollView { outerScrollView }
+    internal var incidentForTesting: ErrorIncident { draft.incident }
 
     static func setDocumentToken(_ token: UUID?, for view: NSView) {
         if let token {

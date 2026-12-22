@@ -257,6 +257,8 @@ enum WebRendererHost {
         qos: .userInitiated,
         attributes: .concurrent
     )
+    /// Exposed internally for verifying concurrency directly on the production PDF I/O queue (B15-48).
+    internal static var pdfExportIOQueueForTesting: DispatchQueue { pdfExportIOQueue }
     /// Test hook invoked on `pdfExportIOQueue` before preflight checks (H8-06).
     static var beforePDFExportPreflightHook: (() -> Void)?
     /// Test hook invoked on `pdfExportIOQueue` immediately before probing whether destination exists (cancellable pre-commit phase, H13-08).

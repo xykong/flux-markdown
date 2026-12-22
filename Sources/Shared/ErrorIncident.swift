@@ -149,6 +149,7 @@ struct ErrorIncident: Codable {
         "editor-restore", "editor-restore-unconfirmed", "editor-preservation-unconfirmed",
         "pluginkit-add", "pluginkit-use", "extension-enable-unconfirmed", "qlmanage-reset",
         "extension-election-read", "extension-election-ledger", "extension-election-rollback", "extension-election-ledger-retire",
+        "repair-baseline-ledger", "repair-commit-ledger", "repair-startup-recovery",
         "launchservices-spotlight-scan", "repair-warning",
         "repair-warn-cache-editor", "repair-warn-cache-spotlight",
         "repair-warn-editor-spotlight", "repair-warn-cache-editor-spotlight",
@@ -157,13 +158,13 @@ struct ErrorIncident: Codable {
         "handoff-expired",
         "follow-up-load", "follow-up-save", "follow-up-sync",
         "follow-up-conflict-resolve", "follow-up-notifications-auth", "follow-up-notifications-settings", "follow-up-notifications-delivery",
-        "follow-up-open-reply", "follow-up-open-issue", "follow-up-manual-link-url", "follow-up-manual-link",
+        "follow-up-open-reply", "follow-up-open-issue", "follow-up-copy-link", "follow-up-manual-link-url", "follow-up-manual-link",
         "attachment-delete", "attachment-review", "attachment-scan",
         "material-read", "material-validate", "material-package",
         "material-zip-verify", "material-plain-save", "material-spill-restore",
         "validate-input", "read-input", "load-renderer", "render-markdown",
         "prepare-export", "write-html", "print-pdf", "commit-pdf", "timeout",
-        "export-diagram", "export-image", "export-timeout",
+        "export-diagram", "export-image", "export-image-remote", "export-image-embedded", "export-timeout",
         "open-document", "open-download-page", "copy-download-link", "finder-copy-path"
     ]
 

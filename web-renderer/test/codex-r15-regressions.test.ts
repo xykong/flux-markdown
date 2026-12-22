@@ -865,4 +865,51 @@ describe('Codex Round 15 Web Renderer Regressions (W15-01..W15-24)', () => {
             expect(document.getElementById('main')).not.toBeNull();
         }
     });
+
+    test('H15-13: prepareExport classifies failed remote, embedded, and eligible local images distinctly', async () => {
+        // 1) Broken remote HTTPS image -> imageCategory: 'remote', canChooseImageFolder: false
+        await window.renderMarkdown('![Remote](https://example.com/missing.png)', {
+            context: 'app',
+            baseUrl: '/docs',
+            canChooseImageFolder: true,
+            documentGeneration: 'gen-h15-13-remote',
+        });
+        const remoteImg = document.querySelector<HTMLImageElement>('#markdown-preview img')!;
+        remoteImg.dispatchEvent(new Event('error'));
+        expect(await window.prepareExport()).toEqual({
+            status: 'image',
+            imageCategory: 'remote',
+            canChooseImageFolder: false,
+        });
+
+        // 2) Broken embedded data: image -> imageCategory: 'embedded', canChooseImageFolder: false
+        await window.renderMarkdown('![Embedded](data:image/png;base64,YnJva2Vu)', {
+            context: 'app',
+            baseUrl: '/docs',
+            canChooseImageFolder: true,
+            documentGeneration: 'gen-h15-13-embedded',
+        });
+        const embImg = document.querySelector<HTMLImageElement>('#markdown-preview img')!;
+        embImg.dispatchEvent(new Event('error'));
+        expect(await window.prepareExport()).toEqual({
+            status: 'image',
+            imageCategory: 'embedded',
+            canChooseImageFolder: false,
+        });
+
+        // 3) Local absolute image with folder recovery enabled -> imageCategory: 'local', canChooseImageFolder: true
+        await window.renderMarkdown('![Local](/abs/outside/photo.png)', {
+            context: 'app',
+            baseUrl: '/docs',
+            canChooseImageFolder: true,
+            documentGeneration: 'gen-h15-13-local',
+        });
+        const localImg = document.querySelector<HTMLImageElement>('#markdown-preview img')!;
+        localImg.dispatchEvent(new Event('error'));
+        expect(await window.prepareExport()).toEqual({
+            status: 'image',
+            imageCategory: 'local',
+            canChooseImageFolder: true,
+        });
+    });
 });

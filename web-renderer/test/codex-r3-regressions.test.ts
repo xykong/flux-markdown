@@ -225,7 +225,7 @@ describe('Codex Round 3 Web Renderer Regressions (R01-R25)', () => {
         }));
 
         const prep = await prepareExport(() => waitForExportReady(2000));
-        expect(prep).toEqual({ status: 'image' });
+        expect(prep).toMatchObject({ status: 'image' });
         expect(htmlImg.getAttribute('loading')).toBe('lazy');
 
         // 3. Clearing the error on load removes outer SVG error class and feedback controls.
@@ -347,7 +347,7 @@ describe('Codex Round 3 Web Renderer Regressions (R01-R25)', () => {
         // Broken image whose decode rejects fails export readiness with typed status 'image'.
         img.decode = jest.fn().mockRejectedValue(new Error('Invalid image'));
         const failPrep = await prepareExport(() => waitForExportReady(1000));
-        expect(failPrep).toEqual({ status: 'image' });
+        expect(failPrep).toMatchObject({ status: 'image' });
     });
 
     test('R07: preannouncing feedback generation B invalidates in-flight render A so A cannot record errors under B', async () => {

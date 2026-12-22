@@ -73,6 +73,7 @@ final class Round14HostAppTests: XCTestCase {
 
     private func resetAllTestingHooks() {
         ErrorFeedback.alertPresenterForTesting = nil
+        ErrorFeedback.defaultOpenURLForTesting = nil
         ErrorFeedback.supplementProvider = nil
         ErrorFeedback.isRestoredAttachmentStillValid = nil
         ErrorFeedback.beforeRestoreJobReadForTesting = nil
@@ -82,8 +83,11 @@ final class Round14HostAppTests: XCTestCase {
         FeedbackMaterialWindow.spillFileWriterForTesting = nil
         FeedbackMaterialWindow.spillFileRemoverForTesting = nil
         FeedbackMaterialWindow.spillDirectoryEnumeratorForTesting = nil
+        FeedbackMaterialWindow.resourceBudgetProbeForTesting = nil
+        FeedbackMaterialWindow.resourceBudgetProbeTimeoutForTesting = nil
         FeedbackMaterialWindow.confirmOversizedCloseAlertForTesting = nil
         FeedbackMaterialWindow.confirmSpillRestoreConflictForTesting = nil
+        FeedbackMaterialWindow.choosePlainTextSlotForTesting = nil
         FeedbackMaterialWindow.maxPreservedByteBudgetForTesting = nil
         FeedbackMaterialWindow.maxSpillEntryBytesForTesting = nil
         FeedbackMaterialWindow.maxSpillTotalBytesForTesting = nil
@@ -91,10 +95,13 @@ final class Round14HostAppTests: XCTestCase {
         FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
         QuickLookRegistration.defaultLedgerURLForTesting = nil
         QuickLookRepairController.shared.repairRunnerForTesting = nil
+        QuickLookRepairController.shared.startupReconcilerForTesting = nil
         AppDelegate.terminationNeedsFlushOverrideForTesting = nil
         AppDelegate.terminationNeedsPublicationFlushOverrideForTesting = nil
         AppDelegate.terminationNeedsQuickLookRepairFlushOverrideForTesting = nil
         AppDelegate.terminationNeedsErrorHistoryClearFlushOverrideForTesting = nil
+        AppDelegate.terminationPrefFlusherForTesting = nil
+        AppDelegate.terminationPrefDetailedFlusherForTesting = nil
         AppDelegate.terminationPublicationFlusherForTesting = nil
         AppDelegate.terminationQuickLookRepairFlusherForTesting = nil
         AppDelegate.terminationErrorHistoryClearFlusherForTesting = nil
@@ -172,11 +179,12 @@ final class Round14HostAppTests: XCTestCase {
         let draft = IncidentDraft(incident)
         draft.materialContext = FeedbackMaterialContext(document: nil, sample: "small", originalURL: nil, provenance: "user-edited-sample", mode: "sample")
 
-        // Step 1: Close first window with oversized `oldText` -> writes `<id>.json`.
+        // Step 1: Close first window with oversized `oldText` -> writes `<id>.json` asynchronously.
         let win1 = FeedbackMaterialWindow(draft)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { !win1.isSpillRestoreInFlightForTesting })
         win1.setSourceTextForTesting(oldText)
-        XCTAssertTrue(win1.windowShouldClose(win1.window!))
-        win1.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: win1.window!))
+        XCTAssertFalse(win1.windowShouldClose(win1.window!))
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !win1.isSpillSaveInFlightForTesting && win1.isClosedForTesting })
 
         let primarySpill = spillDir.appendingPathComponent("\(incident.id.uuidString).json")
         let secondarySpill = spillDir.appendingPathComponent("\(incident.id.uuidString).new-draft.json")
@@ -186,10 +194,11 @@ final class Round14HostAppTests: XCTestCase {
         // Step 2: Reopen while primary spill fails to read -> type `newText` (also oversized) and close.
         FeedbackMaterialWindow.spillFileReaderForTesting = { _ in throw CocoaError(.fileReadUnknown) }
         let win2 = FeedbackMaterialWindow(draft)
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !win2.isSpillRestoreInFlightForTesting })
         XCTAssertTrue(win2.hasProtectedUnreadableSpillForTesting)
         win2.setSourceTextForTesting(newText)
-        XCTAssertTrue(win2.windowShouldClose(win2.window!))
-        win2.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: win2.window!))
+        XCTAssertFalse(win2.windowShouldClose(win2.window!))
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !win2.isSpillSaveInFlightForTesting && win2.isClosedForTesting })
 
         // Primary spill MUST still have exact `originalBytes`, while new edits wrote to secondary spill!
         XCTAssertEqual(try Data(contentsOf: primarySpill), originalBytes, "Oversized close must never overwrite protected unreadable primary spill")
@@ -197,6 +206,7 @@ final class Round14HostAppTests: XCTestCase {
 
         // Step 3: Reopen while primary still fails -> edit -> restore readability -> Retry -> Keep Both!
         let win3 = FeedbackMaterialWindow(draft)
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !win3.isSpillRestoreInFlightForTesting })
         XCTAssertTrue(win3.hasProtectedUnreadableSpillForTesting)
         win3.setEditorTextForTesting("fresh fragment typed during outage")
         FeedbackMaterialWindow.spillFileReaderForTesting = nil
@@ -206,10 +216,10 @@ final class Round14HostAppTests: XCTestCase {
             return .keepBoth
         }
         win3.clickRetrySpillRestoreForTesting()
-        XCTAssertTrue(askedConflict, "Retry after editing during outage must prompt conflict policy")
+        XCTAssertTrue(waitUntil(timeout: 3.0) { askedConflict && !win3.isSpillRestoreInFlightForTesting && win3.hasAlternateSnapshotForTesting })
         XCTAssertEqual(win3.editorTextForTesting, "fresh fragment typed during outage", "Keep Both must preserve newly typed edits")
         XCTAssertEqual(win3.sampleTextForTesting, "fresh fragment typed during outage")
-        XCTAssertEqual(win3.documentTextForTesting, oldText, "Keep Both must preserve the restored original copy in the alternate slot alongside current edits")
+        XCTAssertEqual(win3.alternateSnapshotForTesting?.sampleSlot.text, oldText, "Keep Both must preserve the complete restored copy in alternateSnapshot alongside current edits")
         win3.window?.close()
     }
 
@@ -227,9 +237,10 @@ final class Round14HostAppTests: XCTestCase {
         let draftA = IncidentDraft(incA)
         draftA.materialContext = FeedbackMaterialContext(document: nil, sample: "a", originalURL: nil, provenance: "user-edited-sample", mode: "sample")
         let winA = FeedbackMaterialWindow(draftA)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { !winA.isSpillRestoreInFlightForTesting })
         winA.setSourceTextForTesting(String(repeating: "A", count: 9500))
-        XCTAssertTrue(winA.windowShouldClose(winA.window!))
-        winA.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: winA.window!))
+        XCTAssertFalse(winA.windowShouldClose(winA.window!))
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !winA.isSpillSaveInFlightForTesting && winA.isClosedForTesting })
 
         let spillA = spillDir.appendingPathComponent("\(incA.id.uuidString).json")
         XCTAssertTrue(FileManager.default.fileExists(atPath: spillA.path))
@@ -241,6 +252,7 @@ final class Round14HostAppTests: XCTestCase {
         let draftB = IncidentDraft(incB)
         draftB.materialContext = FeedbackMaterialContext(document: nil, sample: "b", originalURL: nil, provenance: "user-edited-sample", mode: "sample")
         let winB = FeedbackMaterialWindow(draftB)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { !winB.isSpillRestoreInFlightForTesting })
         winB.setSourceTextForTesting(String(repeating: "B", count: 9500))
 
         var promptedKeepOpen = false
@@ -254,7 +266,8 @@ final class Round14HostAppTests: XCTestCase {
         }
         let shouldClose = winB.windowShouldClose(winB.window!)
         XCTAssertFalse(shouldClose, "When disk budget cannot fit B without destroying A's sole copy, window B must stay open")
-        XCTAssertTrue(promptedKeepOpen)
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !winB.isSpillSaveInFlightForTesting && promptedKeepOpen })
+        XCTAssertFalse(winB.isClosedForTesting)
         XCTAssertTrue(FileManager.default.fileExists(atPath: spillA.path), "Incident A's sole saved draft must NEVER be deleted")
         XCTAssertEqual(try Data(contentsOf: spillA), spillABytes)
         winB.window?.close()
@@ -286,14 +299,20 @@ final class Round14HostAppTests: XCTestCase {
         AppDelegate.terminationNeedsErrorHistoryClearFlushOverrideForTesting = false
         AppDelegate.terminationFlushTimeoutForTesting = 0.08
         var presentedAlertMessage = ""
+        var unexpectedOpenURLs: [URL] = []
+        ErrorFeedback.defaultOpenURLForTesting = { url in
+            unexpectedOpenURLs.append(url)
+            return false
+        }
         AppDelegate.terminationWarningAlertPresenterForTesting = { alert, incident in
             presentedAlertMessage = alert.informativeText
             XCTAssertEqual(incident.stage, "quit-save-quicklook-repair")
-            return .alertSecondButtonReturn // Cancel Quit
+            return .alertFirstButtonReturn // Cancel Quit (button 1)
         }
         XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
         XCTAssertTrue(waitUntil(timeout: 2.0) { !presentedAlertMessage.isEmpty })
         XCTAssertTrue(presentedAlertMessage.localizedCaseInsensitiveContains("Quick Look"))
+        XCTAssertTrue(unexpectedOpenURLs.isEmpty, "Cancel must never invoke browser report flow")
 
         releaseRepair.signal()
         XCTAssertTrue(waitUntil(timeout: 2.0) { !controller.hasPendingRepair })
@@ -322,11 +341,15 @@ final class Round14HostAppTests: XCTestCase {
             "public.markdown": "com.example.NewUserChoice",           // user picked new app -> MUST NOT overwrite!
         ]
         var restoredOrderArgs: [String]? = nil
+        var liveOrder: [String] = [QuickLookRegistration.identifier, "com.other.QL"]
         let reconciled = QuickLookRegistration.reconcileInterruptedGUILedger(
             at: ledgerURL,
             runner: { exec, args in
                 if exec == "/usr/bin/defaults" && args.contains("displayOrder") {
                     restoredOrderArgs = args
+                    if args.first == "write", let arrayIdx = args.firstIndex(of: "-array") {
+                        liveOrder = Array(args[(arrayIdx + 1)...])
+                    }
                 }
                 return RegistrationCommandResult(status: 0, output: "")
             },
@@ -336,7 +359,7 @@ final class Round14HostAppTests: XCTestCase {
                 return noErr
             },
             orderSnapshotProvider: {
-                .init(displayOrder: .valid([QuickLookRegistration.identifier, "com.other.QL"]), userHasOrdered: .absent)
+                .init(displayOrder: .valid(liveOrder), userHasOrdered: .absent)
             }
         )
         XCTAssertTrue(reconciled)
@@ -352,11 +375,27 @@ final class Round14HostAppTests: XCTestCase {
         let (app, ext) = try makeFakeApp(in: isolation.rootDirectory)
         let ledger = isolation.rootDirectory.appendingPathComponent("ql-h14-04.json")
         QuickLookRegistration.defaultLedgerURLForTesting = ledger
+        let priorLedgerEnv = ProcessInfo.processInfo.environment["FLUX_QL_CHANGE_LEDGER"]
+        unsetenv("FLUX_QL_CHANGE_LEDGER")
+        defer {
+            if let priorLedgerEnv {
+                setenv("FLUX_QL_CHANGE_LEDGER", priorLedgerEnv, 1)
+            } else {
+                unsetenv("FLUX_QL_CHANGE_LEDGER")
+            }
+        }
+        let failSetEditor: (String, String) -> OSStatus = { uti, handler in
+            XCTFail("Isolated Quick Look repair test must never write LaunchServices handler \(uti)=\(handler)")
+            return noErr
+        }
 
         // Case 1: 3 empty election queries before `-e use`, `-e use` exits 0, post-enable queries stay empty -> MUST FAIL!
         let emptyResult = QuickLookRegistration.repair(
             appURL: app,
             explicitEditors: [:],
+            captureEditors: { [:] },
+            currentEditorProvider: { _ in nil },
+            setEditorProvider: failSetEditor,
             orderSnapshotProvider: { .init(displayOrder: .valid([QuickLookRegistration.identifier]), userHasOrdered: .valid(true)) },
             runner: { _, _ in RegistrationCommandResult(status: 0, output: "") }
         )
@@ -368,6 +407,9 @@ final class Round14HostAppTests: XCTestCase {
         let disabledResult = QuickLookRegistration.repair(
             appURL: app,
             explicitEditors: [:],
+            captureEditors: { [:] },
+            currentEditorProvider: { _ in nil },
+            setEditorProvider: failSetEditor,
             orderSnapshotProvider: { .init(displayOrder: .valid([QuickLookRegistration.identifier]), userHasOrdered: .valid(true)) },
             runner: { exec, args in
                 if exec == "/usr/bin/pluginkit" && args.first == "-m" {
@@ -416,41 +458,73 @@ final class Round14HostAppTests: XCTestCase {
         AppDelegate.terminationNeedsPublicationFlushOverrideForTesting = true
         AppDelegate.terminationPublicationFlusherForTesting = { _, cb in cb(false) }
         var capturedIncident: ErrorIncident?
+        var unexpectedOpenURLs: [URL] = []
+        ErrorFeedback.defaultOpenURLForTesting = { url in
+            unexpectedOpenURLs.append(url)
+            return false
+        }
         AppDelegate.terminationWarningAlertPresenterForTesting = { _, incident in
             capturedIncident = incident
-            return .alertSecondButtonReturn // Cancel Quit
+            return .alertFirstButtonReturn // Cancel Quit
         }
         XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
         XCTAssertTrue(waitUntil(timeout: 2.0) { capturedIncident != nil })
         XCTAssertEqual(capturedIncident?.stage, "quit-save-publication")
+        XCTAssertTrue(unexpectedOpenURLs.isEmpty, "Cancel must never open a browser report tab")
     }
 
     // MARK: - H14-06: History-only quit warning NEVER hides a simultaneous file publication failure
 
     @MainActor
     func testH14_06_HistoryOnlyWarningRequiresPublicationSaved() {
+        var openedReportURLs: [URL] = []
+        ErrorFeedback.defaultOpenURLForTesting = { url in
+            openedReportURLs.append(url)
+            return true
+        }
         let delegate = AppDelegate()
         AppDelegate.terminationNeedsFlushOverrideForTesting = (prefs: true, followUp: false, telemetry: false)
         AppDelegate.terminationNeedsPublicationFlushOverrideForTesting = true
-        AppDelegate.terminationPublicationFlusherForTesting = { _, cb in cb(false) }
-        // Force prefs to succeed with unreadable diagnostic history while publication fails!
-        var presentedMessage = ""
-        AppDelegate.terminationWarningAlertPresenterForTesting = { alert, _ in
-            presentedMessage = alert.informativeText
-            return .alertSecondButtonReturn
+        AppDelegate.terminationPrefDetailedFlusherForTesting = { _, cb in
+            cb(AppearancePreference.SharedPreferenceFlushResult(
+                preferencesSaved: true,
+                historySaved: false,
+                historyUnreadableOnDisk: true
+            ))
         }
-        // Directly simulate prefs flush returning savedWithUnreadableHistory via `terminationNeedsFlushOverrideForTesting`
-        // + real unreadable preference history file.
-        let historyURL = SharedPreferenceStore.applicationSupportDirectory().appendingPathComponent("appearance-history.json")
-        try? FileManager.default.createDirectory(at: historyURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? Data("corrupt-not-json".utf8).write(to: historyURL)
+        AppDelegate.terminationPublicationFlusherForTesting = { _, cb in cb(false) }
 
+        // Case 1: Combined failure (unreadable history + failed publication) -> MUST show combined warning with saved files & quit-save-multiple!
+        var presentedMessage = ""
+        var capturedStage: String?
+        AppDelegate.terminationWarningAlertPresenterForTesting = { alert, incident in
+            presentedMessage = alert.informativeText
+            capturedStage = incident.stage
+            return .alertFirstButtonReturn // Cancel Quit
+        }
         XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
         XCTAssertTrue(waitUntil(timeout: 2.0) { !presentedMessage.isEmpty })
+        XCTAssertEqual(capturedStage, "quit-save-multiple")
         XCTAssertTrue(
             presentedMessage.localizedCaseInsensitiveContains("saved files") || presentedMessage.localizedCaseInsensitiveContains("files"),
             "Combined quit warning must mention failed file publication rather than history-only restart text: \(presentedMessage)"
         )
+        XCTAssertTrue(openedReportURLs.isEmpty, "Cancel must not invoke browser handoff")
+
+        // Case 2: History-only unreadable failure (publication succeeded) -> MUST show history-only warning & quit-save-history!
+        AppDelegate.terminationPublicationFlusherForTesting = { _, cb in cb(true) }
+        var historyOnlyTitle = ""
+        var historyOnlyStage: String?
+        AppDelegate.terminationWarningAlertPresenterForTesting = { alert, incident in
+            historyOnlyTitle = alert.messageText
+            historyOnlyStage = incident.stage
+            return .alertSecondButtonReturn // Report This Problem -> routed to recording opener
+        }
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { !historyOnlyTitle.isEmpty && !openedReportURLs.isEmpty })
+        XCTAssertEqual(historyOnlyStage, "quit-save-history")
+        XCTAssertTrue(historyOnlyTitle.localizedCaseInsensitiveContains("diagnostic history"))
+        XCTAssertEqual(openedReportURLs.count, 1, "Report This Problem button must route through the injected report opener")
     }
 
     // MARK: - H14-07: Clear Error History defers termination until persisted clear completes
@@ -474,13 +548,19 @@ final class Round14HostAppTests: XCTestCase {
         AppDelegate.terminationNeedsErrorHistoryClearFlushOverrideForTesting = true
         AppDelegate.terminationErrorHistoryClearFlusherForTesting = { _, cb in cb(false) }
         var capturedStage: String?
+        var unexpectedOpenURLs: [URL] = []
+        ErrorFeedback.defaultOpenURLForTesting = { url in
+            unexpectedOpenURLs.append(url)
+            return false
+        }
         AppDelegate.terminationWarningAlertPresenterForTesting = { _, incident in
             capturedStage = incident.stage
-            return .alertSecondButtonReturn
+            return .alertFirstButtonReturn // Cancel Quit
         }
         XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
         XCTAssertTrue(waitUntil(timeout: 2.0) { capturedStage != nil })
         XCTAssertEqual(capturedStage, "quit-save-history-clear")
+        XCTAssertTrue(unexpectedOpenURLs.isEmpty, "Cancel must never launch browser report flow")
     }
 
     // MARK: - H14-08: Failed PDF commit removes staging file BEFORE invoking terminal callback
@@ -555,19 +635,20 @@ final class Round14HostAppTests: XCTestCase {
             }
         }
 
-        // Start stalled PDF commit on disk 1 -> onPrintCaptureCompleted fires immediately!
+        // Start stalled PDF commit on disk 1 using the REAL production `WebRendererHost.pdfExportIOQueueForTesting` (B15-48)!
         var captureReleased = false
-        let sharedIOQueue = DispatchQueue(label: "test.h14.09.concurrent", attributes: .concurrent)
+        let stalledDone = expectation(description: "stalled export settled after release")
+        let productionIOQueue = WebRendererHost.pdfExportIOQueueForTesting
         let stalledRunner = PDFPrintOperationRunner(
             stagingURL: stalledStaging,
             destinationURL: stalledDest,
             protectedInputURLs: [],
             protectedInputIdentity: nil,
-            ioQueue: sharedIOQueue,
+            ioQueue: productionIOQueue,
             arbiter: PDFPublicationArbiter(),
             beginCommit: { true },
             onPrintCaptureCompleted: { captureReleased = true },
-            completion: { _ in }
+            completion: { _ in stalledDone.fulfill() }
         )
         stalledRunner.printOperationDidRun(NSPrintOperation(), success: true, contextInfo: nil)
         XCTAssertTrue(waitUntil(timeout: 2.0) { captureReleased }, "WebView print capture must release immediately after print capture completes")
@@ -581,7 +662,7 @@ final class Round14HostAppTests: XCTestCase {
             destinationURL: healthyDest,
             protectedInputURLs: [],
             protectedInputIdentity: nil,
-            ioQueue: sharedIOQueue,
+            ioQueue: productionIOQueue,
             arbiter: PDFPublicationArbiter(),
             beginCommit: { true },
             completion: { ok in
@@ -593,6 +674,44 @@ final class Round14HostAppTests: XCTestCase {
         wait(for: [healthyDone], timeout: 3.0)
         XCTAssertTrue(healthyOK, "Unrelated healthy PDF export must NOT be head-of-line blocked by a stalled volume commit")
         XCTAssertTrue(FileManager.default.fileExists(atPath: healthyDest.path))
+
+        // Release and await stalledRunner cleanly BEFORE fixture teardown (B15-48).
+        releaseStall.signal()
+        wait(for: [stalledDone], timeout: 3.0)
+
+        // Negative control: a serial queue blocks the second export behind the first!
+        let serialQueue = DispatchQueue(label: "test.h14.09.serial.negative-control")
+        let serialStallEntered = DispatchSemaphore(value: 0)
+        let releaseSerialStall = DispatchSemaphore(value: 0)
+        defer { releaseSerialStall.signal() }
+        let serialStaging1 = dir.appendingPathComponent(".flux-pdf-serial1.pdf")
+        let serialStaging2 = dir.appendingPathComponent(".flux-pdf-serial2.pdf")
+        let serialDest1 = dir.appendingPathComponent("serial1.pdf")
+        let serialDest2 = dir.appendingPathComponent("serial2.pdf")
+        try Data("%PDF-1.4\ns1".utf8).write(to: serialStaging1)
+        try Data("%PDF-1.4\ns2".utf8).write(to: serialStaging2)
+        var serialCalls = 0
+        WebRendererHost.beforePDFReplaceItemHook = {
+            hookLock.lock(); serialCalls += 1; let first = (serialCalls == 1); hookLock.unlock()
+            if first {
+                serialStallEntered.signal()
+                _ = releaseSerialStall.wait(timeout: .now() + 5)
+            }
+        }
+        let s1Done = expectation(description: "serial 1 finished")
+        var s1CaptureReleased = false
+        var s2Finished = false
+        let s2Done = expectation(description: "serial 2 finished")
+        let s1 = PDFPrintOperationRunner(stagingURL: serialStaging1, destinationURL: serialDest1, protectedInputURLs: [], protectedInputIdentity: nil, ioQueue: serialQueue, arbiter: PDFPublicationArbiter(), beginCommit: { true }, onPrintCaptureCompleted: { s1CaptureReleased = true }, completion: { _ in s1Done.fulfill() })
+        let s2 = PDFPrintOperationRunner(stagingURL: serialStaging2, destinationURL: serialDest2, protectedInputURLs: [], protectedInputIdentity: nil, ioQueue: serialQueue, arbiter: PDFPublicationArbiter(), beginCommit: { true }, completion: { _ in s2Finished = true; s2Done.fulfill() })
+        s1.printOperationDidRun(NSPrintOperation(), success: true, contextInfo: nil)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { s1CaptureReleased })
+        XCTAssertEqual(serialStallEntered.wait(timeout: .now() + 2), .success)
+        s2.printOperationDidRun(NSPrintOperation(), success: true, contextInfo: nil)
+        _ = waitUntil(timeout: 0.12) { s2Finished }
+        XCTAssertFalse(s2Finished, "Serial-queue negative control must head-of-line block second export")
+        releaseSerialStall.signal()
+        wait(for: [s1Done, s2Done], timeout: 3.0)
     }
 
     // MARK: - H14-10: Blocked file resolution times out without blocking unrelated local file open
@@ -657,9 +776,9 @@ final class Round14HostAppTests: XCTestCase {
         let docURL = isolation.rootDirectory.appendingPathComponent("zoom-test.md")
         try Data("# Zoom Test".utf8).write(to: docURL)
 
-        let pref = AppearancePreference.shared
-        pref.zoomLevel = 1.5
-        let coordinator = MarkdownWebView.Coordinator()
+        let priorStandardZoom = UserDefaults.standard.object(forKey: "zoomLevel")
+        isolation.preference.zoomLevel = 1.5
+        let coordinator = MarkdownWebView.Coordinator(appearancePreferences: isolation.preference)
         let webView = NativeMagnifyingWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), configuration: WKWebViewConfiguration())
         coordinator.bindForTesting(webView: webView, fileURL: docURL, rendererReady: true)
 
@@ -674,6 +793,8 @@ final class Round14HostAppTests: XCTestCase {
         let js = try XCTUnwrap(capturedJS)
         XCTAssertTrue(js.contains("\"initialZoom\":1.5") || js.contains("\"initialZoom\": 1.5"),
                       "First render without snapshot must carry initialZoom: 1.5 in render options: \(js)")
+        XCTAssertEqual(UserDefaults.standard.object(forKey: "zoomLevel") as? Double, priorStandardZoom as? Double,
+                       "Isolated zoom test must never mutate UserDefaults.standard")
     }
 
     // MARK: - H14-12: Find recovery stays actionable after a same-file rerender
@@ -682,9 +803,19 @@ final class Round14HostAppTests: XCTestCase {
     func testH14_12_FindRecoveryStaysActionableAfterSameFileRerender() throws {
         let docURL = isolation.rootDirectory.appendingPathComponent("find-reload.md")
         try Data("# Hello".utf8).write(to: docURL)
-        let coordinator = MarkdownWebView.Coordinator()
+        let coordinator = MarkdownWebView.Coordinator(appearancePreferences: isolation.preference)
         let webView = NativeMagnifyingWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), configuration: WKWebViewConfiguration())
         coordinator.bindForTesting(webView: webView, fileURL: docURL, rendererReady: true)
+
+        // Complete an initial committed render first so `lastCommittedContentByURL` & committed scope exist (B15-47).
+        var evalCount = 0
+        coordinator.renderJavaScriptEvaluatorForTesting = { _, completion in
+            evalCount += 1
+            completion(.success(true))
+        }
+        coordinator.triggerRenderForTesting(content: "# Hello", in: webView, fileURL: docURL)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { evalCount == 1 && coordinator.stagedDOMFileURLCountForTesting == 0 })
+        let initialScope = coordinator.errorRegistry.scope
 
         // Trigger missing-heading search notice, then perform a same-file rerender promoting a new scope.
         coordinator.positionNavigatorForTesting = { _, completion in
@@ -693,14 +824,13 @@ final class Round14HostAppTests: XCTestCase {
         coordinator.navigateToExplicitPosition(.anchor("missing-section"), in: webView, for: docURL, canonicalPath: docURL.standardizedFileURL.path, pendingID: nil)
         XCTAssertTrue(waitUntil(timeout: 2.0) { webView.subviews.contains { $0 is IncidentNotice } })
 
-        // Same-file reload commits a new scope!
-        coordinator.renderJavaScriptEvaluatorForTesting = { _, completion in
-            completion(.success(true))
-        }
+        // Same-file reload commits a distinct new scope!
         coordinator.triggerRenderForTesting(content: "# Hello Updated", in: webView, fileURL: docURL)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { coordinator.stagedDOMFileURLCountForTesting == 0 })
+        XCTAssertTrue(waitUntil(timeout: 2.0) {
+            evalCount == 2 && coordinator.errorRegistry.scope != initialScope && coordinator.stagedDOMFileURLCountForTesting == 0
+        })
 
-        // Clicking Find on the surviving notice MUST still invoke search (not silently dismiss without acting)!
+        // Clicking Find on the surviving notice AFTER scope transition MUST still invoke search!
         var searchOpened = false
         coordinator.searchExplicitlyOpenedHookForTesting = { searchOpened = true }
         let survivingNotice = try XCTUnwrap(webView.subviews.compactMap { $0 as? IncidentNotice }.first(where: { $0.failureKind == .search }))
@@ -815,10 +945,16 @@ final class Round14HostAppTests: XCTestCase {
         let draft = IncidentDraft(incident)
         draft.materialContext = FeedbackMaterialContext(document: nil, sample: "s", originalURL: nil, provenance: "user-edited-sample", mode: "sample")
         let win = FeedbackMaterialWindow(draft)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { !win.isSpillRestoreInFlightForTesting })
         win.setIncludeDiagnosticsForTesting(false)
         win.setSourceTextForTesting(exactText) // exceeds spill cap (2048) AND equals zip limit (4096) -> ZIP cannot fit!
-        FeedbackMaterialWindow.confirmOversizedCloseAlertForTesting = { _ in .keepOpen }
+        var promptedBoundary = false
+        FeedbackMaterialWindow.confirmOversizedCloseAlertForTesting = { _ in
+            promptedBoundary = true
+            return .keepOpen
+        }
         XCTAssertFalse(win.windowShouldClose(win.window!))
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !win.isSpillSaveInFlightForTesting && promptedBoundary })
         XCTAssertFalse(FeedbackMaterialWindow.lastOversizedCloseOfferedZIPForTesting, "Must not offer ZIP when manifest pushes package past zipInputLimit")
         XCTAssertTrue(FeedbackMaterialWindow.lastOversizedCloseOfferedPlainTextForTesting, "Must ALWAYS offer Save Plain Text escape for populated draft")
         win.window?.close()
@@ -1249,25 +1385,47 @@ final class Round14HostAppTests: XCTestCase {
     func testH14_23_DiscardedFailedRendersDoNotLeakGenerationMap() throws {
         let docURL = isolation.rootDirectory.appendingPathComponent("leak-test.md")
         try Data("# Test".utf8).write(to: docURL)
-        let coordinator = MarkdownWebView.Coordinator()
+        let coordinator = MarkdownWebView.Coordinator(appearancePreferences: isolation.preference)
         let webView = NativeMagnifyingWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), configuration: WKWebViewConfiguration())
         coordinator.bindForTesting(webView: webView, fileURL: docURL, rendererReady: true)
 
-        // Trigger 5 consecutive failing renders on the same URL.
-        coordinator.renderJavaScriptEvaluatorForTesting = { _, completion in
-            completion(.failure(NSError(domain: "WKErrorDomain", code: 4)))
-        }
-        for i in 0..<5 {
-            coordinator.triggerRenderForTesting(content: "# Fail \(i)", in: webView, fileURL: docURL)
-        }
-        XCTAssertEqual(coordinator.stagedDOMFileURLCountForTesting, 0, "Failed renders must remove their generation from stagedDOMFileURLByGeneration")
-
-        // Succeeding render also cleans up cleanly!
+        // Commit an initial document first so subsequent same-URL renders stage into `stagedDOMFileURLByGeneration` (B15-46).
+        var initialDone = false
         coordinator.renderJavaScriptEvaluatorForTesting = { _, completion in
             completion(.success(true))
+            initialDone = true
+        }
+        coordinator.triggerRenderForTesting(content: "# Initial", in: webView, fileURL: docURL)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { initialDone && coordinator.stagedDOMFileURLCountForTesting == 0 })
+
+        // Trigger 5 consecutive failing renders sequentially, verifying each stages an entry and cleans it up on failure!
+        var failureCallbacks = 0
+        var stagedDuringEvalCounts: [Int] = []
+        for i in 0..<5 {
+            var pendingCompletion: ((Result<Any, Error>) -> Void)?
+            coordinator.renderJavaScriptEvaluatorForTesting = { _, completion in
+                stagedDuringEvalCounts.append(coordinator.stagedDOMFileURLCountForTesting)
+                pendingCompletion = completion
+            }
+            coordinator.triggerRenderForTesting(content: "# Fail \(i)", in: webView, fileURL: docURL)
+            XCTAssertTrue(waitUntil(timeout: 2.0) { pendingCompletion != nil }, "Render \(i) must reach JS evaluator")
+            pendingCompletion?(.failure(NSError(domain: "WKErrorDomain", code: 4)))
+            failureCallbacks += 1
+            XCTAssertTrue(waitUntil(timeout: 2.0) { coordinator.stagedDOMFileURLCountForTesting == 0 },
+                          "Failed render \(i) must remove its staged generation from stagedDOMFileURLByGeneration")
+        }
+        XCTAssertEqual(failureCallbacks, 5)
+        XCTAssertEqual(stagedDuringEvalCounts, [1, 1, 1, 1, 1], "Each same-document render must have staged an entry before failing")
+
+        // Succeeding render also cleans up cleanly!
+        var successDone = false
+        coordinator.renderJavaScriptEvaluatorForTesting = { _, completion in
+            XCTAssertEqual(coordinator.stagedDOMFileURLCountForTesting, 1)
+            completion(.success(true))
+            successDone = true
         }
         coordinator.triggerRenderForTesting(content: "# Success", in: webView, fileURL: docURL)
-        XCTAssertEqual(coordinator.stagedDOMFileURLCountForTesting, 0)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { successDone && coordinator.stagedDOMFileURLCountForTesting == 0 })
     }
 
     // MARK: - H14-24: Final Finder copy fallback identifies copy failure, exposes safe incident controls, never leaks path

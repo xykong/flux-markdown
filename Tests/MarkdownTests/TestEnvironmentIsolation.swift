@@ -21,6 +21,7 @@ final class TestEnvironmentIsolationGuard {
     private let savedQLPrefProvider: () -> AppearancePreference
     private let savedQLLocBootstrapper: (String) -> Void
     private let savedMagnifyingPrefProvider: () -> AppearancePreference
+    private let savedQLLedgerURL: URL?
 
     init(label: String = "isolated") {
         let uuid = UUID().uuidString
@@ -60,6 +61,7 @@ final class TestEnvironmentIsolationGuard {
         self.savedQLPrefProvider = PreviewViewController.defaultAppearancePreferencesProvider
         self.savedQLLocBootstrapper = PreviewViewController.localizationBootstrapper
         self.savedMagnifyingPrefProvider = NativeMagnifyingWebView.defaultAppearancePreferencesProvider
+        self.savedQLLedgerURL = QuickLookRegistration.defaultLedgerURLForTesting
 
         ErrorFeedback.preferenceProvider = { pref }
         DiagnosticEnvironment.defaultLanguageProvider = { pref.uiLanguage }
@@ -71,6 +73,7 @@ final class TestEnvironmentIsolationGuard {
         PreviewViewController.defaultAppearancePreferencesProvider = { pref }
         PreviewViewController.localizationBootstrapper = { _ in }
         NativeMagnifyingWebView.defaultAppearancePreferencesProvider = { pref }
+        QuickLookRegistration.defaultLedgerURLForTesting = root.appendingPathComponent("QuickLookRepairLedger.json")
     }
 
     func tearDown() {
@@ -82,6 +85,7 @@ final class TestEnvironmentIsolationGuard {
         PreviewViewController.defaultAppearancePreferencesProvider = savedQLPrefProvider
         PreviewViewController.localizationBootstrapper = savedQLLocBootstrapper
         NativeMagnifyingWebView.defaultAppearancePreferencesProvider = savedMagnifyingPrefProvider
+        QuickLookRegistration.defaultLedgerURLForTesting = savedQLLedgerURL
         UserDefaults().removePersistentDomain(forName: suiteName)
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: rootDirectory.path)
         try? FileManager.default.removeItem(at: rootDirectory)

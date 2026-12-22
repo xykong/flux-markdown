@@ -342,7 +342,7 @@ describe('Codex Round 6 Web Renderer Regressions (W6-01..W6-28)', () => {
         secondComplete = true;
         second.dispatchEvent(new Event('load'));
 
-        expect(await exportPromise).toEqual({ status: 'image' });
+        expect(await exportPromise).toEqual({ status: 'image', imageCategory: 'remote', canChooseImageFolder: false });
 
         // Recovery clears the blocker.
         firstNatWidth = 200;

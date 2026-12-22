@@ -7,10 +7,22 @@ enum DiagramBlockerEngine: String, Codable, Equatable {
     case typst
 }
 
+enum ImageBlockerCategory: String, Codable, Equatable {
+    case local
+    case remote
+    case embedded
+    case mixed
+}
+
+struct ImageBlockerDetails: Equatable {
+    let category: ImageBlockerCategory
+    let canChooseImageFolder: Bool
+}
+
 enum RendererExportFailure: Error {
     case mathematics
     case diagram(DiagramBlockerEngine?)
-    case image
+    case image(ImageBlockerDetails? = nil)
     case timeout
     case renderFailed
     case documentChanged
@@ -62,7 +74,7 @@ enum RendererExportPreparation: Equatable {
     case readyPackage(HTMLExportPackage)
     case mathematics
     case diagram(engine: DiagramBlockerEngine?)
-    case image
+    case image(ImageBlockerDetails? = nil)
     case timeout
     case renderFailed
 
@@ -86,7 +98,27 @@ enum RendererExportPreparation: Equatable {
             return nil
         }
         if status == "image" {
-            return Set(body.keys) == ["status"] ? .image : nil
+            let keys = Set(body.keys)
+            if keys == ["status"] {
+                return .image(nil)
+            }
+            guard keys.isSubset(of: ["status", "imageCategory", "canChooseImageFolder"]) else {
+                return nil
+            }
+            guard let rawCategory = body["imageCategory"] as? String,
+                  let category = ImageBlockerCategory(rawValue: rawCategory) else {
+                return nil
+            }
+            let canChoose: Bool
+            if let rawChoose = body["canChooseImageFolder"] {
+                guard let num = rawChoose as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() else {
+                    return nil
+                }
+                canChoose = num.boolValue
+            } else {
+                canChoose = false
+            }
+            return .image(ImageBlockerDetails(category: category, canChooseImageFolder: canChoose))
         }
         if status == "timeout" {
             return Set(body.keys) == ["status"] ? .timeout : nil

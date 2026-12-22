@@ -544,7 +544,7 @@ describe('Codex Round 4 Web Renderer Regressions (W01-W30)', () => {
                 '<svg width="40" height="40"><image href="data:image/png;base64,YnJva2Vu" width="30" height="30"/></svg>',
                 { context: 'app', documentGeneration: 'gen-w14-bad' }
             );
-            expect(await window.prepareExport()).toEqual({ status: 'image' });
+            expect(await window.prepareExport()).toEqual({ status: 'image', imageCategory: 'embedded', canChooseImageFolder: false });
             expect(document.querySelector('#markdown-preview svg')?.classList.contains('svg-image-load-failed')).toBe(true);
 
             // Valid data: image reports ready.
@@ -559,7 +559,7 @@ describe('Codex Round 4 Web Renderer Regressions (W01-W30)', () => {
                 context: 'app',
                 documentGeneration: 'gen-w15',
             });
-            expect(await window.prepareExport()).toEqual({ status: 'image' });
+            expect(await window.prepareExport()).toEqual({ status: 'image', imageCategory: 'embedded', canChooseImageFolder: false });
             expect(document.querySelector('#markdown-preview .vega-diagram svg')?.classList.contains('svg-image-load-failed')).toBe(true);
         } finally {
             if (origViewImpl) viewMock.mockImplementation(origViewImpl);

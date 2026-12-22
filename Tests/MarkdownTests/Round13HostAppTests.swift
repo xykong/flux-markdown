@@ -170,10 +170,12 @@ final class Round13HostAppTests: XCTestCase {
         draft.materialContext = FeedbackMaterialContext(document: nil, sample: "small initial", originalURL: nil, provenance: "user-edited-sample", mode: "sample")
 
         let win1 = FeedbackMaterialWindow(draft)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { !win1.isSpillRestoreInFlightForTesting })
         win1.setSourceTextForTesting(oversizedText)
         let dummyWindow = win1.window!
-        XCTAssertTrue(win1.windowShouldClose(dummyWindow))
-        win1.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: dummyWindow))
+        // Oversized close runs spill asynchronously off-main, then closes window cleanly (H15-16).
+        XCTAssertFalse(win1.windowShouldClose(dummyWindow))
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !win1.isSpillSaveInFlightForTesting && win1.isClosedForTesting })
 
         let spillFile = spillDir.appendingPathComponent("\(incident.id.uuidString).json")
         XCTAssertTrue(FileManager.default.fileExists(atPath: spillFile.path))
@@ -183,6 +185,7 @@ final class Round13HostAppTests: XCTestCase {
             throw CocoaError(.fileReadUnknown)
         }
         let win2 = FeedbackMaterialWindow(draft)
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !win2.isSpillRestoreInFlightForTesting })
         XCTAssertTrue(win2.hasProtectedUnreadableSpillForTesting)
         XCTAssertTrue(win2.isReportFailureVisibleForTesting)
         XCTAssertTrue(FileManager.default.fileExists(atPath: spillFile.path), "Failed spill read must NEVER delete the spill file")
@@ -192,13 +195,14 @@ final class Round13HostAppTests: XCTestCase {
         win2.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: win2.window!))
         XCTAssertTrue(FileManager.default.fileExists(atPath: spillFile.path), "Closing fallback editor must preserve protected unreadable spill")
 
-        // Reopen once reads recover -> exact 25 MiB bytes restore cleanly and ONLY THEN consume spill file!
+        // Reopen once reads recover -> exact bytes restore cleanly and ONLY THEN consume spill file!
         FeedbackMaterialWindow.spillFileReaderForTesting = nil
         FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
         let win3 = FeedbackMaterialWindow(draft)
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !win3.isSpillRestoreInFlightForTesting })
         XCTAssertFalse(win3.hasProtectedUnreadableSpillForTesting)
         XCTAssertEqual(win3.editorTextForTesting.utf8.count, oversizedText.utf8.count)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: spillFile.path), "Spill file should be consumed only after verified restore")
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !FileManager.default.fileExists(atPath: spillFile.path) }, "Spill file should be consumed only after verified restore")
         win3.window?.close()
     }
 
@@ -654,9 +658,10 @@ final class Round13HostAppTests: XCTestCase {
         let incident11 = ErrorIncident(kind: .renderer, source: .app)
         let draft11 = IncidentDraft(incident11)
         let win11 = FeedbackMaterialWindow(draft11)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { !win11.isSpillRestoreInFlightForTesting })
         win11.setSourceTextForTesting(String(repeating: "D", count: 6144))
-        XCTAssertTrue(win11.windowShouldClose(win11.window!))
-        win11.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: win11.window!))
+        XCTAssertFalse(win11.windowShouldClose(win11.window!))
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !win11.isSpillSaveInFlightForTesting && win11.isClosedForTesting })
         XCTAssertEqual(spillWrites, 1, "Discard Edits must NOT retry spill write in windowWillClose")
         XCTAssertFalse(FileManager.default.fileExists(atPath: spillDir.appendingPathComponent("\(incident11.id.uuidString).json").path))
 
@@ -668,20 +673,27 @@ final class Round13HostAppTests: XCTestCase {
         spillWrites = 0
         let incidentOnce = ErrorIncident(kind: .renderer, source: .app)
         let winOnce = FeedbackMaterialWindow(IncidentDraft(incidentOnce))
+        XCTAssertTrue(waitUntil(timeout: 2.0) { !winOnce.isSpillRestoreInFlightForTesting })
         winOnce.setSourceTextForTesting(String(repeating: "O", count: 6144))
-        XCTAssertTrue(winOnce.windowShouldClose(winOnce.window!))
-        winOnce.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: winOnce.window!))
+        XCTAssertFalse(winOnce.windowShouldClose(winOnce.window!))
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !winOnce.isSpillSaveInFlightForTesting && winOnce.isClosedForTesting })
         XCTAssertEqual(spillWrites, 1, "Successful oversized close must write spill exactly once")
 
         // H13-12: Single >ZIP-cap sample offers Save Plain Text (NOT ZIP) and saves full bytes locally!
         FeedbackMaterialWindow.spillFileWriterForTesting = nil
-        FeedbackMaterialWindow.confirmOversizedCloseAlertForTesting = { _ in .keepOpen }
+        var win12Prompted = false
+        FeedbackMaterialWindow.confirmOversizedCloseAlertForTesting = { _ in
+            win12Prompted = true
+            return .keepOpen
+        }
         let win12 = FeedbackMaterialWindow(IncidentDraft(ErrorIncident(kind: .renderer, source: .app)))
+        XCTAssertTrue(waitUntil(timeout: 2.0) { !win12.isSpillRestoreInFlightForTesting })
         let sample25 = String(repeating: "P", count: 6144)
         // Force spill failure to trigger close recovery choice:
         FeedbackMaterialWindow.spillFileWriterForTesting = { _, _ in throw CocoaError(.fileWriteOutOfSpace) }
         win12.setSourceTextForTesting(sample25)
         XCTAssertFalse(win12.windowShouldClose(win12.window!))
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !win12.isSpillSaveInFlightForTesting && win12Prompted })
         XCTAssertFalse(FeedbackMaterialWindow.lastOversizedCloseOfferedZIPForTesting, ">20 MiB single sample must not offer doomed ZIP action")
         XCTAssertTrue(FeedbackMaterialWindow.lastOversizedCloseOfferedPlainTextForTesting, ">20 MiB single sample must offer Save Plain Text")
 
@@ -702,16 +714,27 @@ final class Round13HostAppTests: XCTestCase {
         try Data(repeating: 0x41, count: 12288).write(to: existingSpill)
 
         FeedbackMaterialWindow.spillFileRemoverForTesting = { _ in throw CocoaError(.fileWriteNoPermission) }
+        var win13Prompted = false
+        FeedbackMaterialWindow.confirmOversizedCloseAlertForTesting = { _ in
+            win13Prompted = true
+            return .keepOpen
+        }
         let inc13 = ErrorIncident(kind: .renderer, source: .app)
         let win13 = FeedbackMaterialWindow(IncidentDraft(inc13))
+        XCTAssertTrue(waitUntil(timeout: 2.0) { !win13.isSpillRestoreInFlightForTesting })
         win13.setSourceTextForTesting(String(repeating: "B", count: 12288))
         XCTAssertFalse(win13.windowShouldClose(win13.window!), "Undeletable old entry exceeding 64 MiB budget must fail closed and keep window open")
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !win13.isSpillSaveInFlightForTesting && win13Prompted })
+        XCTAssertFalse(win13.isClosedForTesting)
         XCTAssertFalse(FileManager.default.fileExists(atPath: spillDir13.appendingPathComponent("\(inc13.id.uuidString).json").path))
 
         // Failed directory listing must also fail closed!
+        win13Prompted = false
         FeedbackMaterialWindow.spillFileRemoverForTesting = nil
         FeedbackMaterialWindow.spillDirectoryEnumeratorForTesting = { _ in throw CocoaError(.fileReadNoPermission) }
         XCTAssertFalse(win13.windowShouldClose(win13.window!))
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !win13.isSpillSaveInFlightForTesting && win13Prompted })
+        XCTAssertFalse(win13.isClosedForTesting)
     }
 
     // MARK: - H13-14 & H13-15: Restarted discovery revalidates page 1 AND applies page-size ladder to probes
@@ -1053,8 +1076,15 @@ final class Round13HostAppTests: XCTestCase {
         let ledgerDir = isolation.rootDirectory.appendingPathComponent("ledger-h13-20", isDirectory: true)
         try FileManager.default.createDirectory(at: ledgerDir, withIntermediateDirectories: true)
         let ledgerFile = ledgerDir.appendingPathComponent("ledger.json")
+        let priorLedgerEnv = ProcessInfo.processInfo.environment["FLUX_QL_CHANGE_LEDGER"]
         setenv("FLUX_QL_CHANGE_LEDGER", ledgerFile.path, 1)
-        defer { unsetenv("FLUX_QL_CHANGE_LEDGER") }
+        defer {
+            if let priorLedgerEnv {
+                setenv("FLUX_QL_CHANGE_LEDGER", priorLedgerEnv, 1)
+            } else {
+                unsetenv("FLUX_QL_CHANGE_LEDGER")
+            }
+        }
 
         var liveOrder: [String]? = nil
         var liveElec20 = "default"

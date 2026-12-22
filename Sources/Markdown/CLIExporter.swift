@@ -258,6 +258,8 @@ final class CLIExporter: NSObject {
     var commitWatchdogGraceSecondsForTesting: TimeInterval?
     /// Test hook capturing the formatted stderr report for deterministic localization assertions (H13-25).
     var reportOutputHandlerForTesting: ((String) -> Void)?
+    /// Test hook capturing the human-facing localized error headline emitted to stderr/stdout (H15-21).
+    var messageOutputHandlerForTesting: ((String) -> Void)?
     private var commitWatchdogTimer: DispatchSourceTimer?
     private var precomputedTimeoutStrings: CLIErrorGuidance.PrecomputedStrings?
 
@@ -271,6 +273,8 @@ final class CLIExporter: NSObject {
     private func finishOnce(
         exitCode: Int32,
         message: String? = nil,
+        localizedCauseKey: String? = nil,
+        localizedCauseArgs: [String] = [],
         toStdout: Bool = false,
         reportKind: FailureKind? = nil,
         stage: CLIExportStage? = nil,
@@ -287,6 +291,8 @@ final class CLIExporter: NSObject {
         }
         var effectiveExitCode = exitCode
         var effectiveMessage = message
+        var effectiveCauseKey = localizedCauseKey
+        var effectiveCauseArgs = localizedCauseArgs
         var effectiveToStdout = toStdout
         var effectiveReportKind = reportKind
         var effectiveStage = stage
@@ -327,6 +333,8 @@ final class CLIExporter: NSObject {
                 if succeeded {
                     effectiveExitCode = 0
                     effectiveMessage = "✅ PDF exported to: \(outPath)\n"
+                    effectiveCauseKey = nil
+                    effectiveCauseArgs = []
                     effectiveToStdout = true
                     effectiveReportKind = nil
                     effectiveStage = nil
@@ -335,7 +343,9 @@ final class CLIExporter: NSObject {
                     effectiveRenderingBlocker = nil
                 } else {
                     effectiveExitCode = 1
-                    effectiveMessage = "Error: PDF file not created at \(outPath)\n"
+                    effectiveMessage = nil
+                    effectiveCauseKey = "PDF file could not be created at %@."
+                    effectiveCauseArgs = [outPath]
                     effectiveToStdout = false
                     effectiveReportKind = .exportPDF
                     effectiveStage = .printPDF
@@ -373,8 +383,25 @@ final class CLIExporter: NSObject {
             }
             _ = done.wait(timeout: .now() + graceSeconds)
         }
+        if effectiveMessage == nil, let causeKey = effectiveCauseKey {
+            if fromTimeout && causeKey == CLIErrorGuidance.pdfExportTimedOutCauseKey,
+               let precomputedHeadline = cachedTimeoutStrings?.pdfTimeoutHeadline {
+                effectiveMessage = precomputedHeadline + "\n"
+            } else {
+                effectiveMessage = CLIErrorGuidance.formatLocalizedErrorLine(
+                    causeKey: causeKey,
+                    args: effectiveCauseArgs,
+                    languagePreference: cachedLanguage,
+                    fastInMemory: fromTimeout
+                ) + "\n"
+            }
+        }
         if let effectiveMessage {
-            fputs(effectiveMessage, effectiveToStdout ? stdout : stderr)
+            if let hook = messageOutputHandlerForTesting {
+                hook(effectiveMessage)
+            } else {
+                fputs(effectiveMessage, effectiveToStdout ? stdout : stderr)
+            }
         }
         if effectiveExitCode != 0, let effectiveReportKind, let effectiveStage {
             let formatted = CLIErrorGuidance.summary(
@@ -405,16 +432,23 @@ final class CLIExporter: NSObject {
         // Check if the commit actually finished right before our watchdog fired!
         if let settledOutcome = activePrintArbiter?.completedOutcome {
             stateLock.unlock()
-            finishOnce(
-                exitCode: settledOutcome ? 0 : 1,
-                message: settledOutcome
-                    ? "✅ PDF exported to: \(outputURL.path)\n"
-                    : "Error: PDF file not created at \(outputURL.path)\n",
-                toStdout: settledOutcome,
-                reportKind: settledOutcome ? nil : .exportPDF,
-                stage: settledOutcome ? nil : .printPDF,
-                fromPrintCompletion: true
-            )
+            if settledOutcome {
+                finishOnce(
+                    exitCode: 0,
+                    message: "✅ PDF exported to: \(outputURL.path)\n",
+                    toStdout: true,
+                    fromPrintCompletion: true
+                )
+            } else {
+                finishOnce(
+                    exitCode: 1,
+                    localizedCauseKey: "PDF file could not be created at %@.",
+                    localizedCauseArgs: [outputURL.path],
+                    reportKind: .exportPDF,
+                    stage: .printPDF,
+                    fromPrintCompletion: true
+                )
+            }
             return
         }
         finished = true
@@ -433,7 +467,17 @@ final class CLIExporter: NSObject {
         timer?.cancel()
         commitTimer?.cancel()
         for src in signals { src.cancel() }
-        fputs("Error: PDF destination publication timed out; the output file state could not be confirmed.\n", stderr)
+        let stalledLine = (cachedTimeoutStrings?.commitTimeoutHeadline
+            ?? CLIErrorGuidance.formatLocalizedErrorLine(
+                causeKey: CLIErrorGuidance.commitTimeoutCauseKey,
+                languagePreference: cachedLanguage,
+                fastInMemory: true
+            )) + "\n"
+        if let hook = messageOutputHandlerForTesting {
+            hook(stalledLine)
+        } else {
+            fputs(stalledLine, stderr)
+        }
         let formatted = CLIErrorGuidance.summary(
             kind: .exportPDF,
             stage: .timeout,
@@ -493,7 +537,7 @@ final class CLIExporter: NSObject {
         timer.setEventHandler { [weak self] in
             self?.finishOnce(
                 exitCode: 1,
-                message: "Error: PDF export timed out\n",
+                localizedCauseKey: CLIErrorGuidance.pdfExportTimedOutCauseKey,
                 reportKind: .exportPDF,
                 stage: .timeout,
                 fromTimeout: true
@@ -550,7 +594,8 @@ final class CLIExporter: NSObject {
                 let reason = DocumentOpenSupport.failureReason(for: error, url: rawInput)
                 self.finishOnce(
                     exitCode: 1,
-                    message: "Error: cannot open input (\(kind.rawValue))\n",
+                    localizedCauseKey: "Cannot open input (%@).",
+                    localizedCauseArgs: [kind.rawValue],
                     reportKind: kind,
                     stage: .resolveInput,
                     error: error,
@@ -625,7 +670,7 @@ final class CLIExporter: NSObject {
                 guard let finalContent = readContent else {
                     self.finishOnce(
                         exitCode: 1,
-                        message: "Error: input file changed while reading\n",
+                        localizedCauseKey: "Input file changed while reading.",
                         reportKind: .fileRead,
                         stage: .readInput,
                         error: CocoaError(.fileReadCorruptFile),
@@ -642,7 +687,8 @@ final class CLIExporter: NSObject {
                 let reason = DocumentOpenSupport.failureReason(for: error, url: resolved)
                 self.finishOnce(
                     exitCode: 1,
-                    message: "Error: cannot read input (\(kind.rawValue))\n",
+                    localizedCauseKey: "Cannot read input (%@).",
+                    localizedCauseArgs: [kind.rawValue],
                     reportKind: kind,
                     stage: .readInput,
                     error: error,
@@ -654,7 +700,8 @@ final class CLIExporter: NSObject {
                 let reason = DocumentOpenSupport.failureReason(for: error, url: resolved)
                 self.finishOnce(
                     exitCode: 1,
-                    message: "Error: cannot read input (\(kind.rawValue))\n",
+                    localizedCauseKey: "Cannot read input (%@).",
+                    localizedCauseArgs: [kind.rawValue],
                     reportKind: kind,
                     stage: .readInput,
                     error: error,
@@ -702,28 +749,28 @@ final class CLIExporter: NSObject {
         case .outputEqualsInput:
             finishOnce(
                 exitCode: 1,
-                message: "Error: output path must not overwrite the input file\n",
+                localizedCauseKey: "Output path must not overwrite the input file.",
                 reportKind: .exportPDF,
                 stage: .validateArguments
             )
         case .outputIsDirectory:
             finishOnce(
                 exitCode: 1,
-                message: "Error: output path is a directory\n",
+                localizedCauseKey: "Output path is a directory.",
                 reportKind: .exportPDF,
                 stage: .validateArguments
             )
         case .emptyPath:
             finishOnce(
                 exitCode: 1,
-                message: "Error: output path is empty\n",
+                localizedCauseKey: "Output path is empty.",
                 reportKind: .exportPDF,
                 stage: .validateArguments
             )
         case .invalidOutputParent(let posixErr):
             finishOnce(
                 exitCode: 1,
-                message: "Error: output parent directory is missing or inaccessible\n",
+                localizedCauseKey: "Output parent directory is missing or inaccessible.",
                 reportKind: .exportPDF,
                 stage: .printPDF,
                 error: NSError(domain: NSPOSIXErrorDomain, code: Int(posixErr))
@@ -781,7 +828,7 @@ final class CLIExporter: NSObject {
         guard rendererBundleSchemeHandler != nil, let webView else {
             finishOnce(
                 exitCode: 1,
-                message: "Error: index.html not found in bundle\n",
+                localizedCauseKey: "Renderer index.html was not found in the application bundle.",
                 reportKind: .rendererResources,
                 stage: .loadRenderer
             )
@@ -799,7 +846,7 @@ final class CLIExporter: NSObject {
               let jsonArray = String(data: contentData, encoding: .utf8) else {
             finishOnce(
                 exitCode: 1,
-                message: "Error: cannot encode content\n",
+                localizedCauseKey: "Could not encode document content for rendering.",
                 reportKind: .renderer,
                 stage: .renderDocument
             )
@@ -815,7 +862,7 @@ final class CLIExporter: NSObject {
         let fontSize = pref.fontSize
         var options: [String: Any] = [
             "context": "app",
-            "baseUrl": inputURL.deletingLastPathComponent().path,
+            "baseUrl": imageAnalysis?.canonicalBaseDirectory.path ?? inputURL.deletingLastPathComponent().path,
             "theme": "light",
             "fontSize": fontSize,
             "codeHighlightTheme": pref.codeHighlightTheme,
@@ -839,7 +886,7 @@ final class CLIExporter: NSObject {
               let optJson = String(data: optData, encoding: .utf8) else {
             finishOnce(
                 exitCode: 1,
-                message: "Error: cannot encode options\n",
+                localizedCauseKey: "Could not encode rendering options.",
                 reportKind: .renderer,
                 stage: .renderDocument
             )
@@ -855,7 +902,7 @@ final class CLIExporter: NSObject {
                 os_log("CLIExporter render failed (domain=%{public}@ code=%ld)", log: self.logger, type: .error, nsError.domain, nsError.code)
                 self.finishOnce(
                     exitCode: 1,
-                    message: "Error: export rendering failed\n",
+                    localizedCauseKey: "Export rendering failed.",
                     reportKind: .renderer,
                     stage: .renderDocument,
                     error: error
@@ -870,7 +917,8 @@ final class CLIExporter: NSObject {
                             let rendererLimited = (statusDict?["tsvLimited"] as? Bool == true) || (statusDict?["tsvTruncated"] as? Bool == true)
                             if let warning = CLIErrorGuidance.formatTSVPreviewWarning(
                                 byteTruncated: self.loadedTruncated,
-                                rendererLimited: rendererLimited
+                                rendererLimited: rendererLimited,
+                                languagePreference: pref.uiLanguage
                             ) {
                                 fputs(warning, stderr)
                             }
@@ -888,7 +936,7 @@ final class CLIExporter: NSObject {
                 case .mathematics:
                     self.finishOnce(
                         exitCode: 1,
-                        message: "Error: export blocked by mathematics rendering error in document\n",
+                        localizedCauseKey: "Export blocked by mathematics rendering error in document.",
                         reportKind: .exportPDF,
                         stage: .prepareExport,
                         renderingBlocker: .math
@@ -896,15 +944,15 @@ final class CLIExporter: NSObject {
                 case .diagram(let engine):
                     self.finishOnce(
                         exitCode: 1,
-                        message: "Error: export blocked by diagram rendering error in document\n",
+                        localizedCauseKey: "Export blocked by diagram rendering error in document.",
                         reportKind: .exportPDF,
                         stage: .prepareExport,
                         renderingBlocker: DiagramBlockerEngine.failureKind(for: engine)
                     )
-                case .image:
+                case .image(_):
                     self.finishOnce(
                         exitCode: 1,
-                        message: "Error: export blocked by an image that could not be loaded\n",
+                        localizedCauseKey: "Export blocked by an image that could not be loaded.",
                         reportKind: .exportPDF,
                         stage: .prepareExport,
                         renderingBlocker: .images
@@ -912,7 +960,7 @@ final class CLIExporter: NSObject {
                 case .timeout:
                     self.finishOnce(
                         exitCode: 1,
-                        message: "Error: export preparation timed out\n",
+                        localizedCauseKey: "Export preparation timed out.",
                         reportKind: .exportPDF,
                         stage: .timeout,
                         renderingBlocker: .renderer
@@ -920,14 +968,14 @@ final class CLIExporter: NSObject {
                 case .renderFailed:
                     self.finishOnce(
                         exitCode: 1,
-                        message: "Error: document failed to render cleanly and cannot be exported\n",
+                        localizedCauseKey: "Document failed to render cleanly and cannot be exported.",
                         reportKind: .renderer,
                         stage: .renderDocument
                     )
                 case .readyPackage, .none:
                     self.finishOnce(
                         exitCode: 1,
-                        message: "Error: unexpected export readiness response\n",
+                        localizedCauseKey: "Unexpected export readiness response.",
                         reportKind: .exportPDF,
                         stage: .prepareExport
                     )
@@ -957,7 +1005,8 @@ final class CLIExporter: NSObject {
             } else {
                 self.finishOnce(
                     exitCode: 1,
-                    message: "Error: PDF file not created at \(capturedOutputURL.path)\n",
+                    localizedCauseKey: "PDF file could not be created at %@.",
+                    localizedCauseArgs: [capturedOutputURL.path],
                     reportKind: .exportPDF,
                     stage: .printPDF,
                     fromPrintCompletion: true
@@ -1005,14 +1054,14 @@ final class CLIExporter: NSObject {
         if succeeded {
             finishOnce(exitCode: 0, message: "✅ PDF exported\n", toStdout: true, fromPrintCompletion: true)
         } else {
-            finishOnce(exitCode: 1, message: "Error: PDF file not created\n", reportKind: .exportPDF, stage: .printPDF, fromPrintCompletion: true)
+            finishOnce(exitCode: 1, localizedCauseKey: "PDF file could not be created at %@.", localizedCauseArgs: [outputURL.path], reportKind: .exportPDF, stage: .printPDF, fromPrintCompletion: true)
         }
     }
 
     func triggerTimeoutForTesting() {
         finishOnce(
             exitCode: 1,
-            message: "Error: PDF export timed out\n",
+            localizedCauseKey: CLIErrorGuidance.pdfExportTimedOutCauseKey,
             reportKind: .exportPDF,
             stage: .timeout,
             fromTimeout: true
@@ -1041,7 +1090,7 @@ extension CLIExporter: WKNavigationDelegate {
         os_log("CLIExporter navigation failed (domain=%{public}@ code=%ld)", log: logger, type: .error, nsError.domain, nsError.code)
         finishOnce(
             exitCode: 1,
-            message: "CLIExporter: renderer navigation failed\n",
+            localizedCauseKey: "Renderer navigation failed.",
             reportKind: .renderer,
             stage: .loadRenderer,
             error: error
@@ -1053,7 +1102,7 @@ extension CLIExporter: WKNavigationDelegate {
         os_log("CLIExporter provisional navigation failed (domain=%{public}@ code=%ld)", log: logger, type: .error, nsError.domain, nsError.code)
         finishOnce(
             exitCode: 1,
-            message: "CLIExporter: renderer provisional navigation failed\n",
+            localizedCauseKey: "Renderer provisional navigation failed.",
             reportKind: .renderer,
             stage: .loadRenderer,
             error: error
@@ -1063,7 +1112,7 @@ extension CLIExporter: WKNavigationDelegate {
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         finishOnce(
             exitCode: 1,
-            message: "CLIExporter: WebContent process terminated unexpectedly\n",
+            localizedCauseKey: "WebContent process terminated unexpectedly.",
             reportKind: .renderer,
             stage: .renderDocument
         )
@@ -1087,21 +1136,70 @@ enum CLIErrorGuidance {
     struct PrecomputedStrings {
         let nextStep: String
         let commitTimeoutNextStep: String
+        let pdfTimeoutHeadline: String
+        let commitTimeoutHeadline: String
         let nextLabel: String
         let reportLabel: String
         let summaryLabel: String
     }
 
+    static let pdfExportTimedOutCauseKey = "PDF export timed out."
+    static let commitTimeoutCauseKey = "PDF destination publication timed out; the output file state could not be confirmed."
     static let commitPublicationTimeoutGuidanceKey = "The export timed out while writing the final PDF. Check whether the destination file was created or updated before retrying, or choose a different output path."
 
     static func precomputeTimeoutStrings(languagePreference: String?) -> PrecomputedStrings {
         PrecomputedStrings(
             nextStep: guidanceLine(kind: .exportPDF, stage: .timeout, languagePreference: languagePreference, fastInMemory: false),
             commitTimeoutNextStep: localized(commitPublicationTimeoutGuidanceKey, languagePreference: languagePreference, fastInMemory: false),
+            pdfTimeoutHeadline: formatLocalizedErrorLine(causeKey: pdfExportTimedOutCauseKey, languagePreference: languagePreference, fastInMemory: false),
+            commitTimeoutHeadline: formatLocalizedErrorLine(causeKey: commitTimeoutCauseKey, languagePreference: languagePreference, fastInMemory: false),
             nextLabel: localized("Next step:", languagePreference: languagePreference, fastInMemory: false),
             reportLabel: localized("Report this problem (review before publishing):", languagePreference: languagePreference, fastInMemory: false),
             summaryLabel: localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference, fastInMemory: false)
         )
+    }
+
+    /// Formats a localized human-facing CLI error cause headline with typed arguments while
+    /// preserving machine-readable flags, stage names, and exit codes separately (H15-21).
+    static func formatLocalizedErrorLine(
+        causeKey: String,
+        args: [String] = [],
+        languagePreference: String?,
+        fastInMemory: Bool = false
+    ) -> String {
+        let causeTemplate = localized(causeKey, languagePreference: languagePreference, fastInMemory: fastInMemory)
+        let causeText = args.isEmpty
+            ? causeTemplate
+            : String(format: causeTemplate, arguments: args.map { $0 as CVarArg })
+        let prefixTemplate = localized("Error: %@", languagePreference: languagePreference, fastInMemory: fastInMemory)
+        return String(format: prefixTemplate, causeText)
+    }
+
+    /// Translates structured invocation validation messages emitted by `CLIArgumentRouter.parse`
+    /// into the user's selected language across all six supported locales (H15-21).
+    static func localizeInvalidInvocationMessage(_ message: String, languagePreference: String?) -> String {
+        let missingPrefix = "Missing value for launch option "
+        if message.hasPrefix(missingPrefix) {
+            let arg = String(message.dropFirst(missingPrefix.count))
+            return formatLocalizedErrorLine(causeKey: "Missing value for launch option %@", args: [arg], languagePreference: languagePreference)
+        }
+        let optionPrefix = "Option "
+        let optionSuffix = " requires a mode flag"
+        if message.hasPrefix(optionPrefix) && message.hasSuffix(optionSuffix) {
+            let flag = String(message.dropFirst(optionPrefix.count).dropLast(optionSuffix.count))
+            return formatLocalizedErrorLine(causeKey: "Option %@ requires a mode flag", args: [flag], languagePreference: languagePreference)
+        }
+        let unknownPrefix = "Unknown option: "
+        if message.hasPrefix(unknownPrefix) {
+            let flag = String(message.dropFirst(unknownPrefix.count))
+            return formatLocalizedErrorLine(causeKey: "Unknown option: %@", args: [flag], languagePreference: languagePreference)
+        }
+        let unexpectedForPrefix = "Unexpected arguments for "
+        if message.hasPrefix(unexpectedForPrefix) {
+            let flag = String(message.dropFirst(unexpectedForPrefix.count))
+            return formatLocalizedErrorLine(causeKey: "Unexpected arguments for %@", args: [flag], languagePreference: languagePreference)
+        }
+        return formatLocalizedErrorLine(causeKey: message, languagePreference: languagePreference)
     }
 
     private static func localized(_ key: String, languagePreference: String?, fastInMemory: Bool = false) -> String {
@@ -1219,7 +1317,7 @@ enum CLIErrorGuidance {
     /// summary and prefilled feedback URL for EVERY rejected CLI invocation without leaking raw
     /// operands into diagnostics (H22, H9-44, H10-29, H13-24).
     static func formatInvalidInvocation(message: String, mode: String?, languagePreference: String? = nil) -> String {
-        var lines = ["Error: \(message)"]
+        var lines = [localizeInvalidInvocationMessage(message, languagePreference: languagePreference)]
         if mode == "--export-pdf" {
             lines.append(summary(kind: .exportPDF, stage: .validateArguments, reason: .invalidInput, languagePreference: languagePreference))
         } else if mode == "--repair-quicklook"

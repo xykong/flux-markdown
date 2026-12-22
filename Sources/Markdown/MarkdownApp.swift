@@ -105,9 +105,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor in FeedbackFollowUpController.shared.start() }
         ErrorFeedback.restorePendingUploads()
         if !FeedbackPanelStyle.isRunningUnderXCTest {
-            DispatchQueue.global(qos: .utility).async {
-                QuickLookRegistration.reconcileInterruptedGUILedger()
-            }
+            QuickLookRepairController.shared.runStartupReconciliation()
         }
         _ = StarReminderStore.shared
         NotificationCenter.default.addObserver(forName: Notification.Name("FluxMarkdown.TestQuickLook"), object: nil, queue: .main) { _ in
@@ -1037,7 +1035,7 @@ private struct DocumentPreviewScene: View {
         .onChange(of: file.fileURL) { url in
             let previousURL = trackedFileURL
             trackedFileURL = url
-            if let url { RecentDocumentHistory.shared.record(url) }
+            RecentDocumentHistory.shared.recordMountedDocumentURLChange(from: previousURL, to: url)
             let isActive = hostWindowBox.window.map { $0.isKeyWindow || $0.isMainWindow }
                 ?? (url != nil && NSDocumentController.shared.currentDocument?.fileURL == url)
             UpdateRestorationManager.shared.handleMountedDocumentURLChange(

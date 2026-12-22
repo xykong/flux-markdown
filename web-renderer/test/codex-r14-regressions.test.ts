@@ -225,7 +225,7 @@ describe('Round 14 web-renderer regressions', () => {
         const broken = root.querySelector('img');
         expect(broken).toBeInstanceOf(HTMLImageElement);
         expect(broken!.classList.contains('image-load-failed')).toBe(true);
-        expect(await window.prepareExport()).toEqual({ status: 'image' });
+        expect(await window.prepareExport()).toEqual({ status: 'image', imageCategory: 'local', canChooseImageFolder: false });
     });
 
     // W14-07: Line numbering preserves image error listeners and recovery on `<pre class="hljs"><code><img>`!
@@ -527,7 +527,7 @@ describe('Round 14 web-renderer regressions', () => {
         process.on('unhandledRejection', onUnhandled);
         try {
             const prep = await prepareExport(() => waitForExportReady(2000));
-            expect(prep).toEqual({ status: 'image' });
+            expect(prep).toEqual({ status: 'image', imageCategory: 'local', canChooseImageFolder: false });
             t1.markFailed();
             await new Promise(r => setTimeout(r, 20));
             expect(unhandled).toHaveLength(0);

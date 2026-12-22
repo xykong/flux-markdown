@@ -386,6 +386,7 @@ enum FollowUpOperationKey: Hashable {
     case conflictResolve(UUID)
     case attachmentDelete(UUID, String)
     case attachmentReview(UUID, String)
+    case copyLink(String)
     case copyReplyLink
 }
 
@@ -699,10 +700,27 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
 
     var unreadCount: Int { state.unread.count }
 
+    private nonisolated static func defaultFollowUpFileURL() -> URL {
+        if FeedbackPanelStyle.isRunningUnderXCTest {
+            return FileManager.default.temporaryDirectory
+                .appendingPathComponent("flux-followup-xctest-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+                .appendingPathComponent("feedback-follow-up.json")
+        }
+        return SharedPreferenceStore.applicationSupportDirectory().appendingPathComponent("feedback-follow-up.json")
+    }
+
     init(
-        file: URL = SharedPreferenceStore.applicationSupportDirectory().appendingPathComponent("feedback-follow-up.json"),
+        file: URL = FeedbackFollowUpController.defaultFollowUpFileURL(),
         session: URLSession = URLSession(configuration: .ephemeral),
-        openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
+        openURL: @escaping (URL) -> Bool = { url in
+            if let hook = ErrorFeedback.defaultOpenURLForTesting {
+                return hook(url)
+            }
+            if FeedbackPanelStyle.isRunningUnderXCTest {
+                return false
+            }
+            return NSWorkspace.shared.open(url)
+        },
         now: @escaping () -> Date = Date.init,
         defaults: UserDefaults = .standard,
         attachmentJobsProvider: (() -> [FeedbackAttachmentJob])? = nil,
@@ -1677,6 +1695,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             if let priorUnlinkedConflict {
                 pendingClearedUnlinkedConflicts[incident] = priorUnlinkedConflict
             }
+            // Retire stale manual-link failures & status whenever this report gains a primary Issue (H15-18).
+            clearFailure(for: .manualLink(incident))
+            clearStatus(for: .manualLink(incident))
             persistRevision &+= 1
             return afterIssueNumber
         }
@@ -1735,6 +1756,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 }
                 self.refresh(force: true)
             } catch let error as FeedbackGitHubError {
+                // Recheck current association before presenting a late manual-link failure (H15-18).
+                if self.state.reports.first(where: { $0.incident == incident })?.issue != nil {
+                    self.clearFailure(for: .manualLink(incident))
+                    self.clearStatus(for: .manualLink(incident))
+                    return
+                }
                 let key: String
                 switch error {
                 case .rateLimited:
@@ -1751,6 +1778,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     recoveryTitle: "Link Issue"
                 )
             } catch {
+                if self.state.reports.first(where: { $0.incident == incident })?.issue != nil {
+                    self.clearFailure(for: .manualLink(incident))
+                    self.clearStatus(for: .manualLink(incident))
+                    return
+                }
                 let key = "Could not verify this Issue. Check the link and try again."
                 self.setStatusKey(key, for: .manualLink(incident))
                 self.recordFailure(
@@ -1911,20 +1943,36 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         return NSPasteboard.general.setString(text, forType: .string)
     }) -> Bool {
         let key = itemID ?? url.absoluteString
+        let opKey = FollowUpOperationKey.copyLink(key)
         if writer(url.absoluteString) {
             failedCopyLinks.removeValue(forKey: key)
+            clearFailure(for: opKey)
+            clearStatus(for: opKey)
             if failedCopyLinks.isEmpty {
                 clearStatus(for: .copyReplyLink)
             }
             return true
         }
         failedCopyLinks[key] = url
-        setStatusKey(Self.copyLinkFailedMessageKey, for: .copyReplyLink)
+        setStatusKey(Self.copyLinkFailedMessageKey, for: opKey)
+        // Capture a row-keyed `.copy` incident (with zero URL/path in diagnostics) so the user
+        // has Retry, Report, Review, and Dismiss right beside the selectable fallback text (H15-17).
+        recordFailure(
+            key: opKey,
+            kind: .copy,
+            stage: "follow-up-copy-link",
+            error: nil,
+            messageKey: Self.copyLinkFailedMessageKey,
+            recoveryTitle: "Copy Link"
+        )
         return false
     }
 
     func dismissFailedCopyLink(forItemID key: String) {
+        let opKey = FollowUpOperationKey.copyLink(key)
         failedCopyLinks.removeValue(forKey: key)
+        clearFailure(for: opKey)
+        clearStatus(for: opKey)
         if failedCopyLinks.isEmpty {
             clearStatus(for: .copyReplyLink)
         }
@@ -1990,6 +2038,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             var anySuccess = false
             var anyHasMorePages = false
             var skippedOverLimitCount = 0
+            var skippedOverLimitDiscoveryCount = 0
             var acceptedLocalMutations = false
             var newlyDiscoveredLinks: [(incident: UUID, issueNumber: Int)] = []
             let attachmentClient = self.attachmentClientProvider()
@@ -2015,6 +2064,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             func runDiscoveryPhase() async -> [UUID] {
                 var discoveredIncidents: [UUID] = []
                 let pendingUnlinked = self.state.reports.filter { $0.issue == nil }
+                skippedOverLimitDiscoveryCount += pendingUnlinked.filter { $0.discoveryProgress?.overLimit == true }.count
                 var resumingReports = pendingUnlinked.filter {
                     if let p = $0.discoveryProgress { return !p.overLimit }
                     return false
@@ -2177,6 +2227,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         let trailingNumber = pageResult.lastPageLastRow?["number"] as? Int
                         let trailingUpdated = pageResult.lastPageLastRow?["updated_at"] as? String
                         let maxAllowedPage = FeedbackFollowUpState.maxPersistedPaginationPage
+                        let hitBucketLimit = pageResult.nextPage > maxTotalDiscoveryPages || pageResult.nextPage > maxAllowedPage
                         for r in oldestInBucket {
                             let matches = oldestApplied.matchesByIncident[r.incident] ?? []
                             let isAmb = oldestApplied.ambiguous.contains(r.incident) || matches.count > 1
@@ -2185,7 +2236,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 nextPage: min(pageResult.nextPage, maxAllowedPage),
                                 matchedIssues: Array(matches.prefix(2)),
                                 ambiguous: isAmb,
-                                overLimit: pageResult.nextPage > maxTotalDiscoveryPages || pageResult.nextPage > maxAllowedPage,
+                                overLimit: hitBucketLimit,
                                 firstIssueNumber: leadingNumber,
                                 firstIssueUpdatedAt: leadingUpdated,
                                 lastPageLastIssueNumber: trailingNumber,
@@ -2198,7 +2249,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             acceptedLocalMutations = true
                             self.hasUnsavedSessionChanges = true
                         }
-                        anyHasMorePages = true
+                        if hitBucketLimit {
+                            skippedOverLimitDiscoveryCount += oldestInBucket.count
+                        } else {
+                            anyHasMorePages = true
+                        }
                         // Now individually scan strictly newer reports from that split bucket with their narrower `since`.
                         for newer in newerInBucket {
                             guard !rateLimited else { break }
@@ -2233,6 +2288,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 } else {
                                     let matches = narrowApplied.matchesByIncident[newer.incident] ?? []
                                     let isAmb = narrowApplied.ambiguous.contains(newer.incident) || matches.count > 1
+                                    let hitNarrowLimit = narrowPage.nextPage > maxTotalDiscoveryPages || narrowPage.nextPage > maxAllowedPage
                                     self.state.updateDiscoveryProgress(
                                         incident: newer.incident,
                                         progress: FeedbackDiscoveryProgress(
@@ -2240,7 +2296,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                             nextPage: min(narrowPage.nextPage, maxAllowedPage),
                                             matchedIssues: Array(matches.prefix(2)),
                                             ambiguous: isAmb,
-                                            overLimit: narrowPage.nextPage > maxTotalDiscoveryPages || narrowPage.nextPage > maxAllowedPage,
+                                            overLimit: hitNarrowLimit,
                                             firstIssueNumber: narrowPage.items.first?["number"] as? Int,
                                             firstIssueUpdatedAt: narrowPage.items.first?["updated_at"] as? String,
                                             lastPageLastIssueNumber: narrowPage.lastPageLastRow?["number"] as? Int,
@@ -2252,7 +2308,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                     self.persistRevision &+= 1
                                     acceptedLocalMutations = true
                                     self.hasUnsavedSessionChanges = true
-                                    anyHasMorePages = true
+                                    if hitNarrowLimit {
+                                        skippedOverLimitDiscoveryCount += 1
+                                    } else {
+                                        anyHasMorePages = true
+                                    }
                                 }
                             } catch FeedbackGitHubError.cancelled, is CancellationError {
                                 break
@@ -2374,6 +2434,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             let isAmb = applied.ambiguous.contains(report.incident) || matches.count > 1
                             let maxAllowedPage = FeedbackFollowUpState.maxPersistedPaginationPage
                             if pageResult.hasMore {
+                                let hitLimit = pageResult.nextPage > maxTotalDiscoveryPages || pageResult.nextPage > maxAllowedPage
                                 self.state.updateDiscoveryProgress(
                                     incident: report.incident,
                                     progress: FeedbackDiscoveryProgress(
@@ -2381,7 +2442,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                         nextPage: min(pageResult.nextPage, maxAllowedPage),
                                         matchedIssues: Array(matches.prefix(2)),
                                         ambiguous: isAmb,
-                                        overLimit: pageResult.nextPage > maxTotalDiscoveryPages || pageResult.nextPage > maxAllowedPage,
+                                        overLimit: hitLimit,
                                         firstIssueNumber: effectiveProgress.firstIssueNumber,
                                         firstIssueUpdatedAt: effectiveProgress.firstIssueUpdatedAt,
                                         lastPageLastIssueNumber: pageResult.lastPageLastRow?["number"] as? Int ?? effectiveProgress.lastPageLastIssueNumber,
@@ -2390,7 +2451,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                         perPage: effectivePerPage
                                     )
                                 )
-                                self.persistRevision &+= 1; acceptedLocalMutations = true; self.hasUnsavedSessionChanges = true; anyHasMorePages = true
+                                self.persistRevision &+= 1; acceptedLocalMutations = true; self.hasUnsavedSessionChanges = true
+                                if hitLimit {
+                                    skippedOverLimitDiscoveryCount += 1
+                                } else {
+                                    anyHasMorePages = true
+                                }
                             } else {
                                 self.pendingClearedDiscoveryProgress[report.incident] = FeedbackClearedCursorMarker(
                                     sinceISO: effectiveProgress.sinceISO,
@@ -2629,6 +2695,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     let resolvedLastUpd = pageResult.lastPageLastRow?["updated_at"] as? String ?? effectiveProgress.lastPageLastIssueUpdatedAt
                     let maxAllowedPage = FeedbackFollowUpState.maxPersistedPaginationPage
                     if pageResult.hasMore {
+                        let hitLimit = pageResult.nextPage > maxTotalDiscoveryPages || pageResult.nextPage > maxAllowedPage
                         self.state.updateDiscoveryProgress(
                             incident: report.incident,
                             progress: FeedbackDiscoveryProgress(
@@ -2636,7 +2703,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 nextPage: min(pageResult.nextPage, maxAllowedPage),
                                 matchedIssues: Array(combinedMatches.prefix(2)),
                                 ambiguous: combinedAmbiguous,
-                                overLimit: pageResult.nextPage > maxTotalDiscoveryPages || pageResult.nextPage > maxAllowedPage,
+                                overLimit: hitLimit,
                                 firstIssueNumber: resolvedFirstNum,
                                 firstIssueUpdatedAt: resolvedFirstUpd,
                                 lastPageLastIssueNumber: resolvedLastNum,
@@ -2648,7 +2715,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         self.persistRevision &+= 1
                         acceptedLocalMutations = true
                         self.hasUnsavedSessionChanges = true
-                        anyHasMorePages = true
+                        if hitLimit {
+                            skippedOverLimitDiscoveryCount += 1
+                        } else {
+                            anyHasMorePages = true
+                        }
                     } else {
                         self.pendingClearedDiscoveryProgress[report.incident] = FeedbackClearedCursorMarker(
                             sinceISO: effectiveProgress.sinceISO,
@@ -3168,15 +3239,18 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     self.setStatusKey(key, for: .replySync)
                 }
                 self.recordFailure(key: .replySync, stage: "follow-up-sync", error: capturedSyncError, messageKey: key, recoveryTitle: "Check Now")
-            } else if skippedOverLimitCount > 0 && !hadSuccess {
-                // All tracked Issues were skipped due to automatic sync limits: do NOT report
-                // "Replies checked." or consume the 5-minute success cooldown (H12-28).
+            } else if (skippedOverLimitCount > 0 || skippedOverLimitDiscoveryCount > 0) && !hadSuccess && !hasMore {
+                // All tracked Issues/reports were skipped due to automatic sync/discovery limits:
+                // NEVER promise continued checking or say "Replies checked." (H12-28, H15-19).
                 self.clearFailure(for: .replySync)
                 if saved && !self.pendingForcedRefresh {
-                    self.setStatusKey(
-                        "Skipped Issues that exceed the automatic comment limit. Open them on GitHub to check for newer replies.",
-                        for: .replySync
-                    )
+                    let overLimitKey: String
+                    if skippedOverLimitCount > 0 {
+                        overLimitKey = "Skipped Issues that exceed the automatic comment limit. Open them on GitHub to check for newer replies."
+                    } else {
+                        overLimitKey = "Too many recent Issues to auto-match; paste the Issue link below."
+                    }
+                    self.setStatusKey(overLimitKey, for: .replySync)
                 }
             } else {
                 self.clearFailure(for: .replySync)
@@ -3188,6 +3262,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         statusKey = "Checked remaining Issues; some Issues exceed the automatic comment limit and were skipped."
                     } else if hasMore {
                         statusKey = "More replies remain; checking will continue shortly."
+                    } else if skippedOverLimitDiscoveryCount > 0 {
+                        statusKey = "Checked linked Issues; paste the Issue link below for reports that exceeded automatic matching."
                     } else {
                         statusKey = "Replies checked. Unread reminders stay until you click them."
                     }
@@ -3526,7 +3602,7 @@ private struct FeedbackFollowUpView: View {
                                 controller.notifyNewReplies()
                             case .attachmentScan, .attachmentDelete, .attachmentReview:
                                 controller.reloadAttachmentJobs()
-                            case .attachmentUnreadable, .attachmentDiscard, .commentSyncLimit, .issueOpen, .replyOpen, .manualLink, .conflictResolve, .copyReplyLink:
+                            case .attachmentUnreadable, .attachmentDiscard, .commentSyncLimit, .issueOpen, .replyOpen, .manualLink, .conflictResolve, .copyLink, .copyReplyLink:
                                 break
                             }
                         },
@@ -3570,14 +3646,24 @@ private struct FeedbackFollowUpView: View {
                             }
                             if let failedURL = controller.failedCopyLinks[item.id] {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(ErrorFeedback.text("Could not copy the link. Select it below to copy manually."))
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                    HStack {
-                                        SelectableFollowUpLinkField(text: failedURL.absoluteString)
-                                            .frame(height: 20)
-                                        Button(ErrorFeedback.text("Dismiss")) {
-                                            controller.dismissFailedCopyLink(forItemID: item.id)
+                                    SelectableFollowUpLinkField(text: failedURL.absoluteString)
+                                        .frame(height: 20)
+                                    if let copyFailure = controller.scopedFailures[.copyLink(item.id)] {
+                                        FollowUpFailureBannerView(
+                                            failure: copyFailure,
+                                            primaryAction: { _ = controller.copyReplyLink(item.url, forItemID: item.id) },
+                                            reportAction: { controller.reportFailure(copyFailure) },
+                                            reviewAction: { controller.reviewFailure(copyFailure) },
+                                            dismissAction: { controller.dismissFailedCopyLink(forItemID: item.id) }
+                                        )
+                                    } else {
+                                        HStack {
+                                            Text(ErrorFeedback.text("Could not copy the link. Select it below to copy manually."))
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                            Button(ErrorFeedback.text("Dismiss")) {
+                                                controller.dismissFailedCopyLink(forItemID: item.id)
+                                            }
                                         }
                                     }
                                 }
@@ -3649,14 +3735,24 @@ private struct FeedbackFollowUpView: View {
                                     )
                                     if let failedIssueURL = controller.failedCopyLinks[issueCopyKey] {
                                         VStack(alignment: .leading, spacing: 4) {
-                                            Text(ErrorFeedback.text("Could not copy the link. Select it below to copy manually."))
-                                                .font(.caption)
-                                                .foregroundColor(.secondary)
-                                            HStack {
-                                                SelectableFollowUpLinkField(text: failedIssueURL.absoluteString)
-                                                    .frame(height: 20)
-                                                Button(ErrorFeedback.text("Dismiss")) {
-                                                    controller.dismissFailedCopyLink(forItemID: issueCopyKey)
+                                            SelectableFollowUpLinkField(text: failedIssueURL.absoluteString)
+                                                .frame(height: 20)
+                                            if let copyFailure = controller.scopedFailures[.copyLink(issueCopyKey)] {
+                                                FollowUpFailureBannerView(
+                                                    failure: copyFailure,
+                                                    primaryAction: { _ = controller.copyReplyLink(issue.url, forItemID: issueCopyKey) },
+                                                    reportAction: { controller.reportFailure(copyFailure) },
+                                                    reviewAction: { controller.reviewFailure(copyFailure) },
+                                                    dismissAction: { controller.dismissFailedCopyLink(forItemID: issueCopyKey) }
+                                                )
+                                            } else {
+                                                HStack {
+                                                    Text(ErrorFeedback.text("Could not copy the link. Select it below to copy manually."))
+                                                        .font(.caption)
+                                                        .foregroundColor(.secondary)
+                                                    Button(ErrorFeedback.text("Dismiss")) {
+                                                        controller.dismissFailedCopyLink(forItemID: issueCopyKey)
+                                                    }
                                                 }
                                             }
                                         }
@@ -3676,15 +3772,16 @@ private struct FeedbackFollowUpView: View {
                                     Button(ErrorFeedback.text("Link Issue")) { controller.link(links[report.incident] ?? "", incident: report.incident) }
                                     Button(ErrorFeedback.text("Stop Tracking")) { controller.untrack(report.incident) }
                                 }
-                            }
-                            if let linkFailure = controller.scopedFailures[.manualLink(report.incident)] {
-                                FollowUpFailureBannerView(
-                                    failure: linkFailure,
-                                    primaryAction: { controller.link(links[report.incident] ?? "", incident: report.incident) },
-                                    reportAction: { controller.reportFailure(linkFailure) },
-                                    reviewAction: { controller.reviewFailure(linkFailure) },
-                                    dismissAction: { controller.dismissFailure(for: linkFailure.key) }
-                                )
+                                // Only display manual-link failure controls while this report is still unlinked (H15-18).
+                                if let linkFailure = controller.scopedFailures[.manualLink(report.incident)] {
+                                    FollowUpFailureBannerView(
+                                        failure: linkFailure,
+                                        primaryAction: { controller.link(links[report.incident] ?? "", incident: report.incident) },
+                                        reportAction: { controller.reportFailure(linkFailure) },
+                                        reviewAction: { controller.reviewFailure(linkFailure) },
+                                        dismissAction: { controller.dismissFailure(for: linkFailure.key) }
+                                    )
+                                }
                             }
                             if let conflictFailure = controller.scopedFailures[.conflictResolve(report.incident)] {
                                 FollowUpFailureBannerView(
