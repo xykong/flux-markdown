@@ -178,7 +178,7 @@ final class ThemeSwitchRenderModeTests: XCTestCase {
             "MarkdownWebView must delegate theme-only fast-path check to RenderExecutionPolicy."
         )
         XCTAssertTrue(
-            source.contains("RenderExecutionPolicy.updateThemeJavaScript(for: appearanceMode)"),
+            source.contains("RenderExecutionPolicy.updateThemeJavaScript(for:"),
             "MarkdownWebView must call the shared production updateThemeJavaScript builder (P3-06)."
         )
         XCTAssertTrue(

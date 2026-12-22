@@ -1317,6 +1317,10 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
         defer { UsageTelemetry.preferenceFailurePresenterForTesting = nil }
 
         turnOffButton.performClick(nil)
+        let failDeadline = Date().addingTimeInterval(5)
+        while Date() < failDeadline && capturedRetry == nil {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
         XCTAssertNotNil(capturedRetry, "Failed Turn Off must invoke preference failure recovery")
         XCTAssertEqual(capturedIncident?.stage, "usage-disable")
         XCTAssertNotNil(bannerView.superview, "Banner remains mounted when Turn Off fails")
@@ -1325,6 +1329,10 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: lockFile.path)
         capturedRetry?()
 
+        let retryDeadline = Date().addingTimeInterval(5)
+        while Date() < retryDeadline && (telemetry.enabled || bannerView.superview != nil) {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
         XCTAssertFalse(telemetry.enabled, "Successful retry must persist opt-out")
         XCTAssertNil(bannerView.superview, "Successful retry of Turn Off must remove the enabled disclosure banner")
     }

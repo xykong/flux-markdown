@@ -614,6 +614,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 pendingConsent = consent
                 reviewedPackage = nil
                 revealFile.isEnabled = false
+                let provisionalStatus = Self.restoredStatusMessage(for: jobMeta)
+                if provisionalStatus.blocksUpload {
+                    submit.isEnabled = false
+                }
                 attachmentInfo.stringValue = ErrorFeedback.text("Preparing current document…")
                 let expectedDocument = draft.materialContext?.document
                 let incidentID = draft.incident.id

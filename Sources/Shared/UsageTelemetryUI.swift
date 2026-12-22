@@ -206,8 +206,18 @@ final class UsageTelemetrySession {
             let button = UsageActionButton(title: NSLocalizedString(key, comment: "Telemetry action"), target: nil, action: #selector(UsageActionButton.invoke))
             button.target = button
             button.actionBlock = { [weak self, weak banner, telemetry] in
-                if disable, !telemetry.setEnabled(false) {
-                    UsageTelemetry.showPreferenceFailure(requestedEnabled: false, telemetry: telemetry) { [weak self, weak banner] _ in
+                if disable {
+                    telemetry.setEnabledAsync(false) { saved in
+                        if !saved {
+                            UsageTelemetry.showPreferenceFailure(requestedEnabled: false, telemetry: telemetry) { [weak self, weak banner] _ in
+                                banner?.removeFromSuperview()
+                                if self?.disclosureBanner === banner {
+                                    self?.disclosureBanner = nil
+                                    self?.disclosureBottomConstraint = nil
+                                }
+                            }
+                            return
+                        }
                         banner?.removeFromSuperview()
                         if self?.disclosureBanner === banner {
                             self?.disclosureBanner = nil

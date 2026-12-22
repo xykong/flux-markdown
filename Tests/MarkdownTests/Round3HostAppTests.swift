@@ -211,10 +211,16 @@ final class Round3HostAppTests: XCTestCase {
 
         let restoredDraft = try FeedbackAttachmentJob.load(staged.incident.id).draft()
         let windowController = IncidentReportWindow(draft: restoredDraft)
+        defer { windowController.window?.close() }
+        // Upload submit must be disabled IMMEDIATELY even while the restored ZIP verifies off the main thread.
+        XCTAssertFalse(windowController.isSubmitEnabledForTesting, "Upload submit must be disabled immediately while deletion confirmation is pending")
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline && !windowController.attachmentInfoTextForTesting.contains("Deletion pending confirmation") {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
         XCTAssertFalse(windowController.attachmentInfoTextForTesting.contains("not uploaded"), "Pending deletion must NOT be described as unsent")
         XCTAssertTrue(windowController.attachmentInfoTextForTesting.contains("Deletion pending confirmation"))
-        XCTAssertFalse(windowController.isSubmitEnabledForTesting, "Upload submit must be disabled while deletion confirmation is pending")
-        windowController.window?.close()
+        XCTAssertFalse(windowController.isSubmitEnabledForTesting, "Upload submit must remain disabled while deletion confirmation is pending")
     }
 
     // MARK: - H11: BoundedFileReader.readWithRevision preserves descriptor revision on oversized error
