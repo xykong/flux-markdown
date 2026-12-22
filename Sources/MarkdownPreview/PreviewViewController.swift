@@ -296,6 +296,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var prepareReadTimeoutWorkItem: DispatchWorkItem?
     private var activeReadTimeoutWorkItem: DispatchWorkItem?
     private var imageAnalysisTimeoutWorkItem: DispatchWorkItem?
+    private var imageAnalysisCancelSettlement: (() -> Void)?
     private var currentDocumentCanonicalPath: String?
     private var hasCommittedUsableRenderForCurrentDocument = false
     private var lastReloadFailureOriginatedFromTail = false
@@ -329,9 +330,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     private var committedShowsTailWindow: Bool { lastCommittedWindowStartByte > 0 }
 
-    private func cancelImageAnalysisTimeout() {
+    private func cancelImageAnalysisTimeout(settleAsCancelled: Bool = true) {
         imageAnalysisTimeoutWorkItem?.cancel()
         imageAnalysisTimeoutWorkItem = nil
+        let settle = imageAnalysisCancelSettlement
+        imageAnalysisCancelSettlement = nil
+        if settleAsCancelled {
+            settle?()
+        }
     }
 
     private func cancelPrepareReadTimeout() {
@@ -2641,17 +2647,20 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let beforeAnalysisComplete = self.beforeImageAnalysisCompleteForTesting
         let metadataLookup = self.metadataLookupForTesting
 
-        var completionSettled = false
+        // Release the caller completion closure as soon as it settles so a cancelled GCD
+        // DispatchWorkItem waiting in the timer queue never retains caller captures (Q7-02, Q12-04).
+        var pendingCompletion: ((QuickLookReloadOutcome) -> Void)? = completion
         let settleCompletionOnce: (QuickLookReloadOutcome) -> Void = { outcome in
-            guard !completionSettled else { return }
-            completionSettled = true
-            completion?(outcome)
+            guard let cb = pendingCompletion else { return }
+            pendingCompletion = nil
+            cb(outcome)
         }
 
         // Arm a cancellable deadline covering background image analysis before JS render starts
         // so stalled image metadata on a disconnected volume never leaves Quick Look stuck busy (Q12-04).
         self.cancelImageAnalysisTimeout()
         let analysisTimeout = self.imageAnalysisTimeoutIntervalForTesting ?? self.imageAnalysisTimeoutInterval
+        self.imageAnalysisCancelSettlement = { settleCompletionOnce(.cancelled) }
         let analysisDeadlineWork = DispatchWorkItem { [weak self] in
             guard let self,
                   self.documentGeneration == capturedDocGen,
@@ -2659,6 +2668,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                   self.renderVersion.isCurrent(capturedRenderVersion),
                   self.currentURL == capturedURL else { return }
             self.imageAnalysisTimeoutWorkItem = nil
+            self.imageAnalysisCancelSettlement = nil
             _ = self.renderVersion.next()
             self.clearRenderBusy(token: capturedRenderVersion)
             self.stopFollowing()
@@ -2778,7 +2788,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     settleCompletionOnce(.cancelled)
                     return
                 }
-                self.cancelImageAnalysisTimeout()
+                self.cancelImageAnalysisTimeout(settleAsCancelled: false)
                 if self.currentDocumentCanonicalPath == nil, let resolvedCanonicalPath {
                     self.currentDocumentCanonicalPath = resolvedCanonicalPath
                 }
