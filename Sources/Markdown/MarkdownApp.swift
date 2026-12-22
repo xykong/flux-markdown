@@ -111,7 +111,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showWelcomeIfRestorationWasSkipped() {
-        guard !LaunchDocumentRestoration.isEnabled(in: .standard) else { return }
+        guard !FeedbackPanelStyle.isRunningUnderXCTest,
+              !LaunchDocumentRestoration.isEnabled(in: .standard) else { return }
 
         // In a Resume launch, SwiftUI on some macOS versions doesn't create its
         // WindowGroup when AppKit declines the saved window. Let SwiftUI and any

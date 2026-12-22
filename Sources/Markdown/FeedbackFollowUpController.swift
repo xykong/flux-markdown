@@ -3087,7 +3087,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             window.contentView = NSHostingView(rootView: FeedbackFollowUpView(controller: self)); window.center(); self.window = window
         }
         applyLocalizationToWindow()
-        NSApp.activate(ignoringOtherApps: true); window?.makeKeyAndOrderFront(nil); refresh(force: true)
+        if !FeedbackPanelStyle.isRunningUnderXCTest {
+            NSApp.activate(ignoringOtherApps: true)
+            window?.makeKeyAndOrderFront(nil)
+        }
+        refresh(force: true)
     }
 }
 

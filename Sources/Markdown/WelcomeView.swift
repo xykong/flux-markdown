@@ -497,9 +497,12 @@ private final class SettingsWindowManager: NSObject {
     }
 
     private func showFallbackSettingsWindow() {
+        let shouldPresent = !FeedbackPanelStyle.isRunningUnderXCTest
         if let window = settingsWindow {
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            if shouldPresent {
+                window.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
             return
         }
 
@@ -516,8 +519,10 @@ private final class SettingsWindowManager: NSObject {
         window.center()
         window.contentView = hostingView
         window.isReleasedWhenClosed = false
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if shouldPresent {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
 
         settingsWindow = window
     }

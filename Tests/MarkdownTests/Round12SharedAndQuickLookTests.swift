@@ -951,4 +951,37 @@ final class Round12SharedAndQuickLookTests: XCTestCase {
         XCTAssertEqual(snap.source, "中\n")
         _ = smallBytes
     }
+
+    // MARK: - Feedback Panel Visual Design System & Responsive Height Invariants
+
+    func testFeedbackPanelStyleCoverageAndReportWindowResponsiveHeight() throws {
+        // Every FailureKind resolves a valid contextual SF Symbol badge.
+        for kind in FailureKind.allCases {
+            let style = FeedbackPanelStyle.badgeStyle(for: kind)
+            XCTAssertNotNil(
+                FeedbackPanelStyle.symbol(style.symbol, fallbacks: style.fallbacks),
+                "FailureKind.\(kind.rawValue) must resolve a valid SF Symbol"
+            )
+        }
+        XCTAssertEqual(FeedbackPanelStyle.layoutDirection(for: "ar"), .rightToLeft)
+        XCTAssertEqual(FeedbackPanelStyle.layoutDirection(for: "en"), .leftToRight)
+
+        // IncidentReportWindow mounts adaptive canvas + expands/collapses height cleanly without leaving dead void.
+        let draft = IncidentDraft(ErrorIncident(kind: .renderer, source: .app))
+        draft.includeDocument = false
+        let controller = IncidentReportWindow(draft: draft)
+        let window = try XCTUnwrap(controller.window)
+        XCTAssertTrue(window.contentView is FeedbackCanvasView)
+        let collapsedHeight = window.frame.height
+        XCTAssertGreaterThanOrEqual(collapsedHeight, window.minSize.height)
+
+        controller.clickToggleTechnicalForTesting()
+        XCTAssertFalse(controller.isTechnicalHiddenForTesting)
+        let expandedHeight = window.frame.height
+        XCTAssertGreaterThan(expandedHeight, collapsedHeight, "Expanding Diagnostics must grow window height to fit details")
+
+        controller.clickToggleTechnicalForTesting()
+        XCTAssertTrue(controller.isTechnicalHiddenForTesting)
+        XCTAssertLessThan(window.frame.height, expandedHeight, "Collapsing Diagnostics must restore snug height")
+    }
 }

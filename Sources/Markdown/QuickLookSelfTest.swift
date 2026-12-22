@@ -42,8 +42,10 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
     @discardableResult
     func bringToFrontIfRunning() -> Bool {
         guard isRunning else { return false }
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if !FeedbackPanelStyle.isRunningUnderXCTest {
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
         return true
     }
 
@@ -92,8 +94,10 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             preview.autoresizingMask = [.width, .height]
             window.contentView = preview
             preview.previewItem = file as NSURL
-            window.center(); window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            if !FeedbackPanelStyle.isRunningUnderXCTest {
+                window.center(); window.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
             poll()
         } catch { finish(.setupFailed) }
     }

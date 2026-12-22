@@ -589,7 +589,9 @@ final class Round11HostAppTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(coord.htmlVisibilityObserverCountForTesting, observersAfterB, "Stale export A must not leak or duplicate observers")
 
-        // B12-49: Make the window eligible for presentation without stealing focus and assert EXACTLY ONE write of B's HTML (never stale A)!
+        // B12-49: Make the window eligible for presentation off-screen without stealing focus and assert EXACTLY ONE write of B's HTML (never stale A)!
+        window.setFrameOrigin(NSPoint(x: -10000, y: -10000))
+        window.alphaValue = 0
         window.orderBack(nil)
         NotificationCenter.default.post(name: NSWindow.didExposeNotification, object: window)
         let bWritten = await waitUntil(timeout: 2.0) { presentedHTML.count == 1 }

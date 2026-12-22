@@ -444,10 +444,13 @@ final class FeedbackWindowController {
     }
 
     func show() {
+        let shouldPresent = !FeedbackPanelStyle.isRunningUnderXCTest
         if let window {
             applyLocalizationToWindow()
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
+            if shouldPresent {
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+            }
             return
         }
         let visibleFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
@@ -470,8 +473,10 @@ final class FeedbackWindowController {
             .sink { [weak self] _ in
                 self?.applyLocalizationToWindow()
             }
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        if shouldPresent {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        }
     }
 
     /// Exposed internally for testing retained window localization updates without showing modal windows (H10-54).

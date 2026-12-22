@@ -421,7 +421,9 @@ final class Round10HostAppTests: XCTestCase {
             cb(.success(()))
         }
 
-        window.makeKeyAndOrderFront(nil)
+        window.setFrameOrigin(NSPoint(x: -10000, y: -10000))
+        window.alphaValue = 0
+        window.orderBack(nil)
         coordinator.triggerExportHTMLForTesting()
         XCTAssertTrue(pumpMain(timeout: 2.0) { savePanelCallback != nil })
 

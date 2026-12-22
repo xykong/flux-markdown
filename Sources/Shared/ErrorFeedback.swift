@@ -844,9 +844,10 @@ enum ErrorFeedback {
         let (draft, rememberedChange) = remember(incoming)
         let materialChanged = forceInvalidateConsent || rememberedChange
         draft.prepareDefaultContent()
+        let shouldPresent = bringForward && !FeedbackPanelStyle.isRunningUnderXCTest
         if let existing = windows[draft.incident.id] {
             existing.refreshFromDraft(invalidateConsent: materialChanged, failed: failed)
-            if bringForward { existing.showWindow(nil); NSApp.activate(ignoringOtherApps: true); existing.window?.makeKeyAndOrderFront(nil) }
+            if shouldPresent { existing.showWindow(nil); NSApp.activate(ignoringOtherApps: true); existing.window?.makeKeyAndOrderFront(nil) }
             return
         }
         let controller = IncidentReportWindow(draft: draft)
@@ -859,7 +860,7 @@ enum ErrorFeedback {
             }
         }
         controller.updateStatus(failed: failed)
-        if bringForward { controller.showWindow(nil); NSApp.activate(ignoringOtherApps: true); controller.window?.makeKeyAndOrderFront(nil) }
+        if shouldPresent { controller.showWindow(nil); NSApp.activate(ignoringOtherApps: true); controller.window?.makeKeyAndOrderFront(nil) }
     }
     static func showLatest() {
         guard let incident = store.incidents.last(where: { $0.phase == .failed || $0.phase == .timeout }) else { return }

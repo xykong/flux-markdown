@@ -117,7 +117,19 @@ final class IncidentNotice: NSView {
     override var wantsUpdateLayer: Bool { true }
     /// A CGColor is fixed when it is made; resolve it in this view's appearance, again whenever that changes.
     override func updateLayer() {
-        effectiveAppearance.performAsCurrentDrawingAppearance { layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            let border = isDark
+                ? NSColor.white.withAlphaComponent(0.11)
+                : NSColor.black.withAlphaComponent(0.09)
+            layer?.borderColor = border.cgColor
+            layer?.borderWidth = 1
+            layer?.shadowColor = NSColor.black.cgColor
+            layer?.shadowOpacity = isDark ? 0.42 : 0.12
+            layer?.shadowRadius = 10
+            layer?.shadowOffset = CGSize(width: 0, height: -2)
+        }
     }
     init(
         draft: IncidentDraft,
@@ -139,12 +151,38 @@ final class IncidentNotice: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel(ErrorFeedback.text(draft.incident.displayTitle))
-        wantsLayer = true; layer?.cornerRadius = 8
-        let message = NSTextField(wrappingLabelWithString: ErrorFeedback.text(draft.incident.displayTitle) + ". " + ErrorFeedback.text(guidance ?? draft.incident.guidance))
+        wantsLayer = true
+        layer?.cornerRadius = FeedbackPanelStyle.cardCornerRadius
+        layer?.masksToBounds = false
+
+        let titleText = ErrorFeedback.text(draft.incident.displayTitle)
+        let guidanceText = ErrorFeedback.text(guidance ?? draft.incident.guidance)
+        let message = NSTextField(wrappingLabelWithString: titleText + ". " + guidanceText)
+        let attributed = NSMutableAttributedString(
+            string: titleText + ". ",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+                .foregroundColor: NSColor.labelColor,
+            ]
+        )
+        attributed.append(NSAttributedString(
+            string: guidanceText,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .regular),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]
+        ))
+        message.attributedStringValue = attributed
+
         let buttons = NSStackView(); buttons.orientation = .horizontal; buttons.spacing = 8
         buttonStack = buttons
-        if let recoveryTitle, recovery != nil { buttons.addArrangedSubview(NSButton(title: ErrorFeedback.text(recoveryTitle), target: self, action: #selector(recover))) }
+        if let recoveryTitle, recovery != nil {
+            let primaryBtn = NSButton(title: ErrorFeedback.text(recoveryTitle), target: self, action: #selector(recover))
+            FeedbackPanelStyle.stylePrimaryButton(primaryBtn)
+            buttons.addArrangedSubview(primaryBtn)
+        }
         let reportButton = NSButton(title: ErrorFeedback.text("Report This Problem"), target: self, action: #selector(report))
+        FeedbackPanelStyle.styleSecondaryButton(reportButton)
         let reportHelp = ErrorFeedback.reportActionHelp
         reportButton.toolTip = reportHelp
         reportButton.setAccessibilityHelp(reportHelp)
@@ -164,12 +202,19 @@ final class IncidentNotice: NSView {
             options.menu?.addItem(item)
         }
         buttons.addArrangedSubview(options)
-        buttons.addArrangedSubview(NSButton(title: ErrorFeedback.text("Close"), target: self, action: #selector(close)))
+        let closeBtn = NSButton(title: ErrorFeedback.text("Close"), target: self, action: #selector(close))
+        FeedbackPanelStyle.styleSecondaryButton(closeBtn)
+        buttons.addArrangedSubview(closeBtn)
         let content = NSStackView(views: [message, buttons])
-        content.orientation = .vertical; content.alignment = .leading; content.spacing = 6; content.translatesAutoresizingMaskIntoConstraints = false
+        content.orientation = .vertical; content.alignment = .leading; content.spacing = 10; content.translatesAutoresizingMaskIntoConstraints = false
         addSubview(content)
         message.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
-        NSLayoutConstraint.activate([content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12), content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12), content.topAnchor.constraint(equalTo: topAnchor, constant: 10), content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10)])
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            content.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+            content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
+        ])
     }
     convenience init(incident: ErrorIncident, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil, onDismiss: (() -> Void)? = nil, attemptSequence: UInt64 = 0) {
         self.init(draft: IncidentDraft(incident), guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery, dismissesOnRecovery: true, onDismiss: onDismiss, attemptSequence: attemptSequence)
@@ -233,11 +278,19 @@ final class IncidentNotice: NSView {
                 } else if let stack = mountedNotice?.subviews.first as? NSStackView, selectableBox == nil {
                     let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 110))
                     scroll.hasVerticalScroller = true
+                    scroll.autohidesScrollers = true
+                    scroll.scrollerStyle = .overlay
+                    scroll.borderType = .noBorder
+                    scroll.wantsLayer = true
+                    scroll.layer?.cornerRadius = 6
+                    scroll.layer?.borderWidth = 1
+                    scroll.layer?.borderColor = NSColor.separatorColor.cgColor
                     scroll.translatesAutoresizingMaskIntoConstraints = false
                     let textView = NSTextView(frame: scroll.bounds)
                     textView.isEditable = false
                     textView.isSelectable = true
                     textView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+                    textView.textContainerInset = NSSize(width: 8, height: 8)
                     textView.string = reportText
                     scroll.documentView = textView
                     scroll.heightAnchor.constraint(equalToConstant: 110).isActive = true

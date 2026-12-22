@@ -195,7 +195,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private let includeFailureDiagnosticsCheckbox = NSButton(checkboxWithTitle: ErrorFeedback.text("Include diagnostics"), target: nil, action: nil)
     private let reportFailureButton = NSButton(title: ErrorFeedback.text("Report This Problem"), target: nil, action: nil)
     private let reviewFailureButton = NSButton(title: ErrorFeedback.text("Review Feedback…"), target: nil, action: nil)
-    private let status = NSTextField(wrappingLabelWithString: "")
+    private let status = ObservedStatusLabel(wrappingLabelWithString: "")
+    private var statusBanner: FeedbackStatusBanner?
     private let files = NSTextField(wrappingLabelWithString: "")
     private var currentStatusKind: StatusMessageKind = .none
     private var lastFailureIncident: ErrorIncident?
@@ -382,13 +383,16 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     static func show(_ draft: IncidentDraft) {
+        let shouldPresent = !FeedbackPanelStyle.isRunningUnderXCTest
         if let existing = retained[draft.incident.id] {
             existing.isClosed = false
             existing.applyLocalization()
             existing.sync(from: draft)
-            existing.showWindow(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            existing.window?.makeKeyAndOrderFront(nil)
+            if shouldPresent {
+                existing.showWindow(nil)
+                NSApp.activate(ignoringOtherApps: true)
+                existing.window?.makeKeyAndOrderFront(nil)
+            }
             return
         }
         // Prune all already-closed controllers before inserting a new one (H11-20).
@@ -401,9 +405,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
         let controller = FeedbackMaterialWindow(draft)
         retained[draft.incident.id] = controller
-        controller.showWindow(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        controller.window?.makeKeyAndOrderFront(nil)
+        if shouldPresent {
+            controller.showWindow(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            controller.window?.makeKeyAndOrderFront(nil)
+        }
     }
 
     init(_ draft: IncidentDraft) {
@@ -463,10 +469,28 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         window.minSize = geometry.minSize
         window.title = ErrorFeedback.text("Attach Reproduction Materials…")
         window.isReleasedWhenClosed = false
+        window.contentView = FeedbackCanvasView(frame: NSRect(origin: .zero, size: geometry.initialSize))
+
+        // MARK: Pinned Header
+        let headerSurface = FeedbackSurfaceCard(variant: .headerWash, cornerRadius: 0)
+        headerSurface.translatesAutoresizingMaskIntoConstraints = false
+        let iconBadge = FeedbackIconBadge(symbolName: "doc.zipper", fallbacks: ["doc.text.fill", "paperclip"], tint: .controlAccentColor, size: 36)
+        disclosureLabel.font = .systemFont(ofSize: 12.5, weight: .regular)
+        disclosureLabel.textColor = .secondaryLabelColor
+        disclosureLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let headerRow = NSStackView(views: [iconBadge, disclosureLabel])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 12
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+        headerSurface.addSubview(headerRow)
+        let headerSeparator = FeedbackPanelStyle.makeHairlineSeparator()
 
         let outerScroll = NSScrollView()
         outerScroll.hasVerticalScroller = true
         outerScroll.hasHorizontalScroller = false
+        outerScroll.autohidesScrollers = true
+        outerScroll.scrollerStyle = .overlay
         outerScroll.drawsBackground = false
         outerScroll.borderType = .noBorder
         outerScroll.translatesAutoresizingMaskIntoConstraints = false
@@ -475,46 +499,102 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         documentContainer.translatesAutoresizingMaskIntoConstraints = false
         outerScroll.documentView = documentContainer
 
-        let stack = NSStackView(); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 10; stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(disclosureLabel)
-        disclosureLabel.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        mode.addItems(withTitles: [ErrorFeedback.text("Failed fragment"), ErrorFeedback.text("Complete document")]); mode.target = self; mode.action = #selector(changeMaterialMode)
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = FeedbackPanelStyle.sectionSpacing
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        // Card 1: Material Mode & Editor
+        let editorCard = FeedbackSurfaceCard(variant: .card)
+        editorCard.translatesAutoresizingMaskIntoConstraints = false
+        let editorStack = NSStackView()
+        editorStack.orientation = .vertical
+        editorStack.alignment = .leading
+        editorStack.spacing = 10
+        editorStack.translatesAutoresizingMaskIntoConstraints = false
+
+        mode.addItems(withTitles: [ErrorFeedback.text("Failed fragment"), ErrorFeedback.text("Complete document")])
+        mode.target = self; mode.action = #selector(changeMaterialMode)
         mode.selectItem(at: activeModeIndex)
-        stack.addArrangedSubview(mode)
+        FeedbackPanelStyle.styleSecondaryButton(chooseDocumentButton, symbolName: "doc.badge.plus", fallbacks: ["folder"])
         chooseDocumentButton.target = self; chooseDocumentButton.action = #selector(chooseDocument)
-        let chooseRow = NSStackView(views: [chooseDocumentButton, restoreDocumentButton])
-        restoreDocumentButton.target = self
-        restoreDocumentButton.action = #selector(restorePreviousDocument)
+        FeedbackPanelStyle.styleSecondaryButton(restoreDocumentButton, symbolName: "arrow.uturn.backward")
+        restoreDocumentButton.target = self; restoreDocumentButton.action = #selector(restorePreviousDocument)
         restoreDocumentButton.isHidden = true
-        stack.addArrangedSubview(chooseRow)
-        let scroll = NSScrollView(); scroll.documentView = source; scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
-        source.isRichText = false; source.isVerticallyResizable = true; source.autoresizingMask = [.width]; source.textContainer?.widthTracksTextView = true
-        source.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        let modeSpacer = NSView()
+        modeSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let toolbarRow = NSStackView(views: [mode, modeSpacer, restoreDocumentButton, chooseDocumentButton])
+        toolbarRow.orientation = .horizontal
+        toolbarRow.alignment = .centerY
+        toolbarRow.spacing = 8
+        toolbarRow.translatesAutoresizingMaskIntoConstraints = false
+        editorStack.addArrangedSubview(toolbarRow)
+
+        let editorBox = FeedbackTextEditorBox(
+            textView: source,
+            minHeight: 160,
+            preferredHeight: 230,
+            font: .monospacedSystemFont(ofSize: 12, weight: .regular),
+            lineSpacing: 2.5,
+            editable: true
+        )
         source.delegate = self
         source.string = activeSlot?.text ?? ""
-        stack.addArrangedSubview(scroll)
-        let editorMinHeight = scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 140)
-        let editorPreferredHeight = scroll.heightAnchor.constraint(equalToConstant: 220)
-        editorPreferredHeight.priority = .defaultLow
-        NSLayoutConstraint.activate([editorMinHeight, editorPreferredHeight, scroll.widthAnchor.constraint(equalTo: stack.widthAnchor)])
-        include.target = self; include.action = #selector(toggleIncludeDiagnostics)
-        include.state = draft.includeDiagnostics ? .on : .off; stack.addArrangedSubview(include)
-        chooseResourcesButton.target = self; chooseResourcesButton.action = #selector(chooseResources)
-        removeResourcesButton.target = self; removeResourcesButton.action = #selector(removeResources)
-        let resourceActions = NSStackView(views: [chooseResourcesButton, removeResourcesButton]); stack.addArrangedSubview(resourceActions)
-        files.isSelectable = true; stack.addArrangedSubview(files); files.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        status.isSelectable = true; stack.addArrangedSubview(status); status.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        editorStack.addArrangedSubview(editorBox)
+        editorCard.addSubview(editorStack)
+        stack.addArrangedSubview(editorCard)
 
+        // Card 2: Resources & Diagnostics Options
+        let optionsCard = FeedbackSurfaceCard(variant: .card)
+        optionsCard.translatesAutoresizingMaskIntoConstraints = false
+        let optionsStack = NSStackView()
+        optionsStack.orientation = .vertical
+        optionsStack.alignment = .leading
+        optionsStack.spacing = 10
+        optionsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        include.font = .systemFont(ofSize: 12.5, weight: .medium)
+        include.target = self; include.action = #selector(toggleIncludeDiagnostics)
+        include.state = draft.includeDiagnostics ? .on : .off
+        optionsStack.addArrangedSubview(include)
+        let optionsDivider = FeedbackPanelStyle.makeHairlineSeparator()
+        optionsStack.addArrangedSubview(optionsDivider)
+
+        FeedbackPanelStyle.styleSecondaryButton(chooseResourcesButton, symbolName: "photo.on.rectangle.angled", fallbacks: ["paperclip"])
+        chooseResourcesButton.target = self; chooseResourcesButton.action = #selector(chooseResources)
+        FeedbackPanelStyle.styleSecondaryButton(removeResourcesButton, symbolName: "trash", destructive: true)
+        removeResourcesButton.target = self; removeResourcesButton.action = #selector(removeResources)
+        let resourceActions = NSStackView(views: [chooseResourcesButton, removeResourcesButton])
+        resourceActions.orientation = .horizontal
+        resourceActions.alignment = .centerY
+        resourceActions.spacing = 8
+        optionsStack.addArrangedSubview(resourceActions)
+
+        files.font = .systemFont(ofSize: 11.5, weight: .regular)
+        files.textColor = .secondaryLabelColor
+        files.isSelectable = true
+        optionsStack.addArrangedSubview(files)
+
+        instructionsLabel.font = .systemFont(ofSize: 11, weight: .regular)
+        instructionsLabel.textColor = .secondaryLabelColor
+        optionsStack.addArrangedSubview(instructionsLabel)
+        optionsCard.addSubview(optionsStack)
+        stack.addArrangedSubview(optionsCard)
+
+        // Semantic Status Banner + Embedded Material Failure Controls
         failureControlsStack.orientation = .vertical
         failureControlsStack.alignment = .leading
-        failureControlsStack.spacing = 6
-        failureDisclosureLabel.font = .systemFont(ofSize: 11)
+        failureControlsStack.spacing = 8
+        failureDisclosureLabel.font = .systemFont(ofSize: 11, weight: .regular)
         failureDisclosureLabel.textColor = .secondaryLabelColor
         includeFailureDiagnosticsCheckbox.target = self
         includeFailureDiagnosticsCheckbox.action = #selector(toggleFailureDiagnostics)
         includeFailureDiagnosticsCheckbox.state = .on
+        FeedbackPanelStyle.styleSecondaryButton(reportFailureButton, symbolName: "exclamationmark.bubble", fallbacks: ["exclamationmark.triangle"])
         reportFailureButton.target = self
         reportFailureButton.action = #selector(reportLastFailure)
+        FeedbackPanelStyle.styleSecondaryButton(reviewFailureButton, symbolName: "doc.text.magnifyingglass", fallbacks: ["eye"])
         reviewFailureButton.target = self
         reviewFailureButton.action = #selector(reviewLastFailure)
         let failureButtonsRow = NSStackView(views: [reportFailureButton, reviewFailureButton])
@@ -523,27 +603,110 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         failureControlsStack.addArrangedSubview(includeFailureDiagnosticsCheckbox)
         failureControlsStack.addArrangedSubview(failureButtonsRow)
         failureControlsStack.isHidden = true
-        stack.addArrangedSubview(failureControlsStack)
-        failureDisclosureLabel.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
+        let banner = FeedbackStatusBanner(statusLabel: status, actionsView: failureControlsStack)
+        banner.isHidden = true
+        statusBanner = banner
+        stack.addArrangedSubview(banner)
+
+        status.onStringValueChanged = { [weak self] text in
+            guard let self, let banner = self.statusBanner else { return }
+            banner.isHidden = text.isEmpty && self.failureControlsStack.isHidden
+            guard !banner.isHidden else { return }
+            if !self.failureControlsStack.isHidden {
+                banner.applyTone(.error)
+            } else if self.currentStatusKind == .preparingDocument {
+                banner.applyTone(.info)
+            } else if text == ErrorFeedback.text("Saved reproduction ZIP.") {
+                banner.applyTone(.success)
+            } else {
+                banner.applyTone(.warning)
+            }
+        }
+
+        // MARK: Pinned Footer Action Bar
+        let footerSeparator = FeedbackPanelStyle.makeHairlineSeparator()
+        let footerSurface = FeedbackSurfaceCard(variant: .footerBar, cornerRadius: 0)
+        footerSurface.translatesAutoresizingMaskIntoConstraints = false
+        FeedbackPanelStyle.styleSecondaryButton(saveButton, symbolName: "square.and.arrow.down", fallbacks: ["arrow.down.doc"])
         saveButton.target = self; saveButton.action = #selector(saveZIP)
+        FeedbackPanelStyle.styleSecondaryButton(showZIPButton, symbolName: "folder")
         showZIPButton.target = self; showZIPButton.action = #selector(showZIP)
+        FeedbackPanelStyle.stylePrimaryButton(openPageButton)
         openPageButton.target = self; openPageButton.action = #selector(openPage)
-        let actions = NSStackView(views: [saveButton, showZIPButton, openPageButton]); actions.orientation = .vertical; actions.alignment = .leading; stack.addArrangedSubview(actions)
-        stack.addArrangedSubview(instructionsLabel); instructionsLabel.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        openPageButton.keyEquivalent = "\r"
+        let footerSpacer = NSView()
+        footerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let footerActions = NSStackView(views: [saveButton, showZIPButton, footerSpacer, openPageButton])
+        footerActions.orientation = .horizontal
+        footerActions.alignment = .centerY
+        footerActions.spacing = 10
+        footerActions.translatesAutoresizingMaskIntoConstraints = false
+        footerSurface.addSubview(footerActions)
 
         documentContainer.addSubview(stack)
-        window.contentView!.addSubview(outerScroll)
+        let rootView = window.contentView!
+        rootView.addSubview(outerScroll)
+        rootView.addSubview(headerSurface)
+        rootView.addSubview(headerSeparator)
+        rootView.addSubview(footerSeparator)
+        rootView.addSubview(footerSurface)
+
+        let pad = FeedbackPanelStyle.windowHorizontalPadding
         NSLayoutConstraint.activate([
-            outerScroll.leadingAnchor.constraint(equalTo: window.contentView!.leadingAnchor),
-            outerScroll.trailingAnchor.constraint(equalTo: window.contentView!.trailingAnchor),
-            outerScroll.topAnchor.constraint(equalTo: window.contentView!.topAnchor),
-            outerScroll.bottomAnchor.constraint(equalTo: window.contentView!.bottomAnchor),
+            headerSurface.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            headerSurface.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            headerSurface.topAnchor.constraint(equalTo: rootView.topAnchor),
+            headerRow.leadingAnchor.constraint(equalTo: headerSurface.leadingAnchor, constant: pad),
+            headerRow.trailingAnchor.constraint(equalTo: headerSurface.trailingAnchor, constant: -pad),
+            headerRow.topAnchor.constraint(equalTo: headerSurface.topAnchor, constant: 14),
+            headerRow.bottomAnchor.constraint(equalTo: headerSurface.bottomAnchor, constant: -14),
+
+            headerSeparator.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            headerSeparator.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            headerSeparator.topAnchor.constraint(equalTo: headerSurface.bottomAnchor),
+
+            outerScroll.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            outerScroll.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            outerScroll.topAnchor.constraint(equalTo: headerSeparator.bottomAnchor),
+            outerScroll.bottomAnchor.constraint(equalTo: footerSeparator.topAnchor),
             documentContainer.widthAnchor.constraint(equalTo: outerScroll.contentView.widthAnchor),
-            stack.leadingAnchor.constraint(equalTo: documentContainer.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: documentContainer.trailingAnchor, constant: -20),
-            stack.topAnchor.constraint(equalTo: documentContainer.topAnchor, constant: 20),
-            stack.bottomAnchor.constraint(equalTo: documentContainer.bottomAnchor, constant: -20)
+            stack.leadingAnchor.constraint(equalTo: documentContainer.leadingAnchor, constant: pad),
+            stack.trailingAnchor.constraint(equalTo: documentContainer.trailingAnchor, constant: -pad),
+            stack.topAnchor.constraint(equalTo: documentContainer.topAnchor, constant: 16),
+            stack.bottomAnchor.constraint(equalTo: documentContainer.bottomAnchor, constant: -16),
+
+            editorCard.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            editorStack.leadingAnchor.constraint(equalTo: editorCard.leadingAnchor, constant: 14),
+            editorStack.trailingAnchor.constraint(equalTo: editorCard.trailingAnchor, constant: -14),
+            editorStack.topAnchor.constraint(equalTo: editorCard.topAnchor, constant: 12),
+            editorStack.bottomAnchor.constraint(equalTo: editorCard.bottomAnchor, constant: -12),
+            toolbarRow.widthAnchor.constraint(equalTo: editorStack.widthAnchor),
+            editorBox.widthAnchor.constraint(equalTo: editorStack.widthAnchor),
+
+            optionsCard.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            optionsStack.leadingAnchor.constraint(equalTo: optionsCard.leadingAnchor, constant: 14),
+            optionsStack.trailingAnchor.constraint(equalTo: optionsCard.trailingAnchor, constant: -14),
+            optionsStack.topAnchor.constraint(equalTo: optionsCard.topAnchor, constant: 12),
+            optionsStack.bottomAnchor.constraint(equalTo: optionsCard.bottomAnchor, constant: -12),
+            optionsDivider.widthAnchor.constraint(equalTo: optionsStack.widthAnchor),
+            files.widthAnchor.constraint(equalTo: optionsStack.widthAnchor),
+            instructionsLabel.widthAnchor.constraint(equalTo: optionsStack.widthAnchor),
+
+            banner.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            failureDisclosureLabel.widthAnchor.constraint(equalTo: failureControlsStack.widthAnchor),
+
+            footerSeparator.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            footerSeparator.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            footerSeparator.bottomAnchor.constraint(equalTo: footerSurface.topAnchor),
+
+            footerSurface.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            footerSurface.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            footerSurface.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
+            footerActions.leadingAnchor.constraint(equalTo: footerSurface.leadingAnchor, constant: pad),
+            footerActions.trailingAnchor.constraint(equalTo: footerSurface.trailingAnchor, constant: -pad),
+            footerActions.topAnchor.constraint(equalTo: footerSurface.topAnchor, constant: 12),
+            footerActions.bottomAnchor.constraint(equalTo: footerSurface.bottomAnchor, constant: -14),
         ])
         applyLocalization()
         languageCancellable = AppearancePreference.shared.objectWillChange
@@ -564,12 +727,15 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         failureDraft.includeDiagnostics = (includeFailureDiagnosticsCheckbox.state == .on)
         lastFailureDraft = failureDraft
         failureControlsStack.isHidden = false
+        statusBanner?.isHidden = false
+        statusBanner?.applyTone(.error)
     }
 
     private func clearOperationFailure() {
         lastFailureIncident = nil
         lastFailureDraft = nil
         failureControlsStack.isHidden = true
+        statusBanner?.isHidden = status.stringValue.isEmpty
     }
 
     @objc private func toggleFailureDiagnostics() {

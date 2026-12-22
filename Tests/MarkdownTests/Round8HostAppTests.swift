@@ -335,8 +335,10 @@ final class Round8HostAppTests: XCTestCase {
         XCTAssertEqual(panelPresentations, 0, "Save panel must not open while window is hidden")
         XCTAssertNil(writtenHTML)
 
-        // Show window & notify visibility -> deferred save panel presents ONCE and writes HTML!
-        window.orderFrontRegardless()
+        // Show window off-screen without stealing focus & notify visibility -> deferred save panel presents ONCE and writes HTML!
+        window.setFrameOrigin(NSPoint(x: -10000, y: -10000))
+        window.alphaValue = 0
+        window.orderBack(nil)
         NotificationCenter.default.post(name: NSWindow.didExposeNotification, object: window)
         XCTAssertTrue(waitUntil(timeout: 2.0) { writtenHTML != nil },
                       "Deferred HTML save must present and write once the window becomes visible")

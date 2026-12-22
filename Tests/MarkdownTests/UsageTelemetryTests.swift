@@ -180,7 +180,9 @@ extension UsageTelemetryTests {
         window.isReleasedWhenClosed = false
         defer { window.close() }
         let view = NSView(frame: window.contentView!.bounds); window.contentView = view
-        window.orderFrontRegardless()
+        window.setFrameOrigin(NSPoint(x: -10000, y: -10000))
+        window.alphaValue = 0
+        window.orderBack(nil)
         let session = UsageTelemetrySession(source: "quicklook", telemetry: store)
         defer { session.stop() }
         session.attach(view, document: URL(fileURLWithPath: "/synthetic-telemetry-fixture.md")); session.setHostVisible(true); session.rendered()

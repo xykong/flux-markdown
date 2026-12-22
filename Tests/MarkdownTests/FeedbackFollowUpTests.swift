@@ -117,10 +117,9 @@ extension FeedbackFollowUpTests {
         XCTAssertFalse(draft.report.contains("Private heading"))
         let controller = FeedbackMaterialWindow(draft)
         let window = try XCTUnwrap(controller.window)
-        if let screen = NSScreen.screens.dropFirst().first {
-            window.setFrameOrigin(NSPoint(x: screen.visibleFrame.midX - window.frame.width/2, y: screen.visibleFrame.midY - window.frame.height/2))
-        } else { window.setFrameOrigin(NSPoint(x: -10000, y: -10000)) }
-        window.orderFront(nil)
+        window.setFrameOrigin(NSPoint(x: -10000, y: -10000))
+        window.alphaValue = 0
+        window.orderBack(nil)
         window.contentView?.layoutSubtreeIfNeeded()
         window.display()
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))

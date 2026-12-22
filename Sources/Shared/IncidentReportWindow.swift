@@ -51,13 +51,17 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private let details = NSTextView()
     private let technical = NSStackView()
     private let disclosure = NSButton()
+    private let diagnosticsIndicator = NSImageView()
     private let failureActions = NSStackView()
-    private let attachmentInfo = NSTextField(wrappingLabelWithString: "")
+    private let attachmentInfo = ObservedStatusLabel(wrappingLabelWithString: "")
+    private let attachmentIconView = NSImageView()
     private let includeFile = NSButton(checkboxWithTitle: ErrorFeedback.text("Include current document"), target: nil, action: nil)
     private let revealFile = NSButton(title: ErrorFeedback.text("Review Attachment…"), target: nil, action: nil)
     private let chooseFileButton = NSButton(title: ErrorFeedback.text("Choose Another Document…"), target: nil, action: nil)
     private let includeDiagnosticsCheckbox = NSButton(checkboxWithTitle: ErrorFeedback.text("Include diagnostics"), target: nil, action: nil)
     private let shareFile = NSButton(checkboxWithTitle: ErrorFeedback.text("Share attachment download link publicly"), target: nil, action: nil)
+    private var statusBanner: FeedbackStatusBanner?
+    private var collapsedPreferredHeight: CGFloat = 580
     private var activePrepareToken: UUID?
     private var activePrepareCancel: AttachmentPrepareCancellationToken?
     private var isPreparingAttachment: Bool { activePrepareToken != nil }
@@ -83,10 +87,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     static func fittedWindowGeometry(forVisibleFrame visibleFrame: NSRect) -> (initialSize: NSSize, minSize: NSSize) {
         let maxW = max(460, floor(visibleFrame.width - 40))
         let maxH = max(360, floor(visibleFrame.height - 60))
-        let minW = min(540, maxW)
-        let minH = min(460, maxH)
-        let initW = min(580, maxW)
-        let initH = min(680, maxH)
+        let minW = min(520, maxW)
+        let minH = min(440, maxH)
+        let initW = min(560, maxW)
+        let initH = min(600, maxH)
         return (
             initialSize: NSSize(width: max(initW, minW), height: max(initH, minH)),
             minSize: NSSize(width: minW, height: minH)
@@ -147,7 +151,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     var confirmCorruptLocalDiscardForTesting: (() -> Bool)?
     private var lastObservedRevocationGeneration: UInt64
     private var isClosed = false
-    private let status = NSTextField(wrappingLabelWithString: "")
+    private let status = ObservedStatusLabel(wrappingLabelWithString: "")
     private var jobsObserver: NSObjectProtocol?
     var onClose: (() -> Void)?
     /// Test hook invoked on the background verification queue before returning to MainActor (H03).
@@ -229,40 +233,141 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         super.init(window: window); window.delegate = self; window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false; window.isFloatingPanel = false
         window.title = ErrorFeedback.text("Report This Problem"); window.minSize = geometry.minSize
-        let content = NSStackView(); content.orientation = .vertical; content.alignment = .leading; content.spacing = 12; content.translatesAutoresizingMaskIntoConstraints = false
-        let heading = NSTextField(wrappingLabelWithString: ErrorFeedback.text(draft.incident.displayTitle)); heading.font = .boldSystemFont(ofSize: 16)
-        content.addArrangedSubview(heading)
-        let guidance = NSTextField(wrappingLabelWithString: ErrorFeedback.text(draft.incident.guidance)); guidance.textColor = .secondaryLabelColor
-        content.addArrangedSubview(guidance)
-        content.addArrangedSubview(NSTextField(labelWithString: ErrorFeedback.text("Feedback description")))
-        var scrollViews: [NSScrollView] = []
-        func scroll(_ view: NSTextView, height: CGFloat) -> NSScrollView {
-            let scroll = NSScrollView(); scroll.documentView = view; scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
-            view.isRichText = false; view.isVerticallyResizable = true; view.autoresizingMask = [.width]; view.textContainer?.widthTracksTextView = true
-            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: height).isActive = true
-            scrollViews.append(scroll)
-            return scroll
-        }
-        notes.string = draft.notes; notes.delegate = self; notes.setAccessibilityLabel(ErrorFeedback.text("Feedback description"))
-        content.addArrangedSubview(scroll(notes, height: 100))
+        window.contentView = FeedbackCanvasView(frame: NSRect(origin: .zero, size: geometry.initialSize))
+        collapsedPreferredHeight = geometry.initialSize.height
+
+        // MARK: Top Header Banner
+        let headerSurface = FeedbackSurfaceCard(variant: .headerWash, cornerRadius: 0)
+        headerSurface.translatesAutoresizingMaskIntoConstraints = false
+        let badgeMeta = FeedbackPanelStyle.badgeStyle(for: draft.incident.kind)
+        let iconBadge = FeedbackIconBadge(symbolName: badgeMeta.symbol, fallbacks: badgeMeta.fallbacks, tint: badgeMeta.color, size: 38)
+        let heading = NSTextField(wrappingLabelWithString: ErrorFeedback.text(draft.incident.displayTitle))
+        heading.font = .systemFont(ofSize: 15.5, weight: .semibold)
+        heading.textColor = .labelColor
+        heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let guidance = NSTextField(wrappingLabelWithString: ErrorFeedback.text(draft.incident.guidance))
+        guidance.font = .systemFont(ofSize: 12.5, weight: .regular)
+        guidance.textColor = .secondaryLabelColor
+        guidance.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let headerTextStack = NSStackView(views: [heading, guidance])
+        headerTextStack.orientation = .vertical
+        headerTextStack.alignment = .leading
+        headerTextStack.spacing = 3
+        headerTextStack.translatesAutoresizingMaskIntoConstraints = false
+        let headerRow = NSStackView(views: [iconBadge, headerTextStack])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 14
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+        headerSurface.addSubview(headerRow)
+        let headerSeparator = FeedbackPanelStyle.makeHairlineSeparator()
+
+        // MARK: Scrollable Form Body
+        let content = NSStackView()
+        content.orientation = .vertical
+        content.alignment = .leading
+        content.spacing = FeedbackPanelStyle.sectionSpacing
+        content.translatesAutoresizingMaskIntoConstraints = false
+
+        // Section 1: Feedback Description
+        let notesSection = NSStackView()
+        notesSection.orientation = .vertical
+        notesSection.alignment = .leading
+        notesSection.spacing = 7
+        notesSection.translatesAutoresizingMaskIntoConstraints = false
+        let notesLabel = FeedbackPanelStyle.makeSectionTitle(ErrorFeedback.text("Feedback description"))
         restoreArchivedNotesButton.title = ErrorFeedback.text("Restore Previous Draft Notes")
-        restoreArchivedNotesButton.bezelStyle = .rounded
+        FeedbackPanelStyle.styleSecondaryButton(restoreArchivedNotesButton, symbolName: "arrow.uturn.backward")
+        restoreArchivedNotesButton.controlSize = .small
         restoreArchivedNotesButton.target = self
         restoreArchivedNotesButton.action = #selector(restoreArchivedNotes)
         restoreArchivedNotesButton.isHidden = draft.archivedUnrelatedJobNotes.isEmpty
-        content.addArrangedSubview(restoreArchivedNotesButton)
+        let notesHeaderSpacer = NSView()
+        notesHeaderSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let notesHeaderRow = NSStackView(views: [notesLabel, notesHeaderSpacer, restoreArchivedNotesButton])
+        notesHeaderRow.orientation = .horizontal
+        notesHeaderRow.alignment = .centerY
+        notesHeaderRow.spacing = 8
+        notesHeaderRow.translatesAutoresizingMaskIntoConstraints = false
+        notesSection.addArrangedSubview(notesHeaderRow)
+
+        let notesBox = FeedbackTextEditorBox(
+            textView: notes,
+            minHeight: 112,
+            preferredHeight: 124,
+            font: .systemFont(ofSize: 12.5, weight: .regular),
+            lineSpacing: 3,
+            editable: true
+        )
+        notes.string = draft.notes
+        notes.delegate = self
+        notes.setAccessibilityLabel(ErrorFeedback.text("Feedback description"))
+        notesSection.addArrangedSubview(notesBox)
+        content.addArrangedSubview(notesSection)
+
+        // Section 2: Document Attachment & Privacy Card
+        let attachmentCard = FeedbackSurfaceCard(variant: .card)
+        attachmentCard.translatesAutoresizingMaskIntoConstraints = false
+        let attachmentStack = NSStackView()
+        attachmentStack.orientation = .vertical
+        attachmentStack.alignment = .leading
+        attachmentStack.spacing = 10
+        attachmentStack.translatesAutoresizingMaskIntoConstraints = false
+
+        includeFile.font = .systemFont(ofSize: 13, weight: .medium)
         includeFile.target = self; includeFile.action = #selector(toggleDocument(_:)); includeFile.state = draft.includeDocument ? .on : .off
-        content.addArrangedSubview(includeFile)
+        shareFile.font = .systemFont(ofSize: 12.5, weight: .regular)
         shareFile.target = self; shareFile.action = #selector(toggleSharing(_:)); shareFile.state = draft.shareAttachment ? .on : .off; shareFile.isEnabled = draft.includeDocument
-        content.addArrangedSubview(shareFile)
-        attachmentInfo.font = .systemFont(ofSize: 11); attachmentInfo.textColor = .secondaryLabelColor; attachmentInfo.isSelectable = true
-        content.addArrangedSubview(attachmentInfo)
+        let shareIndentContainer = NSView()
+        shareIndentContainer.translatesAutoresizingMaskIntoConstraints = false
+        shareFile.translatesAutoresizingMaskIntoConstraints = false
+        shareIndentContainer.addSubview(shareFile)
+        NSLayoutConstraint.activate([
+            shareFile.leadingAnchor.constraint(equalTo: shareIndentContainer.leadingAnchor, constant: 20),
+            shareFile.trailingAnchor.constraint(lessThanOrEqualTo: shareIndentContainer.trailingAnchor),
+            shareFile.topAnchor.constraint(equalTo: shareIndentContainer.topAnchor),
+            shareFile.bottomAnchor.constraint(equalTo: shareIndentContainer.bottomAnchor),
+        ])
+        let toggleGroup = NSStackView(views: [includeFile, shareIndentContainer])
+        toggleGroup.orientation = .vertical
+        toggleGroup.alignment = .leading
+        toggleGroup.spacing = 6
+        toggleGroup.translatesAutoresizingMaskIntoConstraints = false
+        attachmentStack.addArrangedSubview(toggleGroup)
+
+        let attachmentDivider = FeedbackPanelStyle.makeHairlineSeparator()
+        attachmentStack.addArrangedSubview(attachmentDivider)
+
+        attachmentIconView.translatesAutoresizingMaskIntoConstraints = false
+        attachmentIconView.imageScaling = .scaleProportionallyDown
+        attachmentIconView.setContentHuggingPriority(.required, for: .horizontal)
+        attachmentIconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        attachmentInfo.font = .systemFont(ofSize: 12, weight: .regular)
+        attachmentInfo.textColor = .secondaryLabelColor
+        attachmentInfo.isSelectable = true
+        attachmentInfo.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let attachmentStatusRow = NSStackView(views: [attachmentIconView, attachmentInfo])
+        attachmentStatusRow.orientation = .horizontal
+        attachmentStatusRow.alignment = .top
+        attachmentStatusRow.spacing = 7
+        attachmentStatusRow.translatesAutoresizingMaskIntoConstraints = false
+        attachmentStack.addArrangedSubview(attachmentStatusRow)
+
         let attachmentActions = NSStackView()
+        attachmentActions.orientation = .horizontal
+        attachmentActions.alignment = .centerY
+        attachmentActions.spacing = 8
+        FeedbackPanelStyle.styleSecondaryButton(revealFile, symbolName: "eye")
         revealFile.target = self; revealFile.action = #selector(reviewAttachment); revealFile.isEnabled = false
         attachmentActions.addArrangedSubview(revealFile)
+        FeedbackPanelStyle.styleSecondaryButton(chooseFileButton, symbolName: "doc.badge.plus", fallbacks: ["folder"])
         chooseFileButton.target = self; chooseFileButton.action = #selector(chooseDocument)
         attachmentActions.addArrangedSubview(chooseFileButton)
-        deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment"); deleteAttachment.target = self; deleteAttachment.action = #selector(revokeAttachment)
+        attachmentStack.addArrangedSubview(attachmentActions)
+
+        deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
+        FeedbackPanelStyle.styleSecondaryButton(deleteAttachment, symbolName: "trash", destructive: true)
+        deleteAttachment.target = self; deleteAttachment.action = #selector(revokeAttachment)
         if let existingKey = draft.preparedAttachmentJobKey {
             displayedDeleteJobState = .keyed(existingKey)
             deleteAttachment.isHidden = false
@@ -270,37 +375,145 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             displayedDeleteJobState = .none
             deleteAttachment.isHidden = true
         }
-        content.addArrangedSubview(attachmentActions)
-        content.addArrangedSubview(deleteAttachment)
-        let sharing = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Attachments go to FluxMarkdown (t.xykong.cc), privately by default. Only maintainers can retrieve private files; GitHub shows a reference only. Enable public sharing to publish a download link. Unlinked files expire in 7 days; private files within 30 days. You can delete uploaded files here.")); sharing.font = .systemFont(ofSize: 11); sharing.textColor = .secondaryLabelColor
-        content.addArrangedSubview(sharing); sharing.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+        attachmentStack.addArrangedSubview(deleteAttachment)
+
+        let privacyIcon = NSImageView()
+        privacyIcon.translatesAutoresizingMaskIntoConstraints = false
+        privacyIcon.image = FeedbackPanelStyle.symbol("lock.shield", fallbacks: ["lock"], pointSize: 11.5, weight: .medium)
+        privacyIcon.contentTintColor = .tertiaryLabelColor
+        privacyIcon.setContentHuggingPriority(.required, for: .horizontal)
+        let sharing = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Attachments go to FluxMarkdown (t.xykong.cc), privately by default. Only maintainers can retrieve private files; GitHub shows a reference only. Enable public sharing to publish a download link. Unlinked files expire in 7 days; private files within 30 days. You can delete uploaded files here."))
+        sharing.font = .systemFont(ofSize: 11, weight: .regular)
+        sharing.textColor = .secondaryLabelColor
+        sharing.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let privacyRow = NSStackView(views: [privacyIcon, sharing])
+        privacyRow.orientation = .horizontal
+        privacyRow.alignment = .top
+        privacyRow.spacing = 6
+        privacyRow.translatesAutoresizingMaskIntoConstraints = false
+        attachmentStack.addArrangedSubview(privacyRow)
+
+        attachmentCard.addSubview(attachmentStack)
+        content.addArrangedSubview(attachmentCard)
+
+        // Section 3: Collapsible Diagnostic Report Card
+        let diagnosticsCard = FeedbackSurfaceCard(variant: .card)
+        diagnosticsCard.translatesAutoresizingMaskIntoConstraints = false
+        let diagnosticsStack = NSStackView()
+        diagnosticsStack.orientation = .vertical
+        diagnosticsStack.alignment = .leading
+        diagnosticsStack.spacing = 0
+        diagnosticsStack.translatesAutoresizingMaskIntoConstraints = false
+
         disclosure.title = "▸ " + ErrorFeedback.text("Diagnostic report")
+        disclosure.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        disclosure.contentTintColor = .labelColor
         disclosure.target = self; disclosure.action = #selector(toggleTechnical(_:))
-        disclosure.setButtonType(.pushOnPushOff); disclosure.bezelStyle = .inline; disclosure.setAccessibilityValue(ErrorFeedback.text("collapsed"))
-        content.addArrangedSubview(disclosure)
-        technical.orientation = .vertical; technical.alignment = .leading; technical.spacing = 8
+        disclosure.setButtonType(.pushOnPushOff)
+        disclosure.isBordered = false
+        disclosure.alignment = .left
+        disclosure.setAccessibilityValue(ErrorFeedback.text("collapsed"))
+
+        diagnosticsIndicator.translatesAutoresizingMaskIntoConstraints = false
+        diagnosticsIndicator.imageScaling = .scaleProportionallyDown
+        diagnosticsIndicator.setContentHuggingPriority(.required, for: .horizontal)
+        let disclosureSpacer = NSView()
+        disclosureSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let disclosureRow = NSStackView(views: [disclosure, disclosureSpacer, diagnosticsIndicator])
+        disclosureRow.orientation = .horizontal
+        disclosureRow.alignment = .centerY
+        disclosureRow.spacing = 8
+        disclosureRow.translatesAutoresizingMaskIntoConstraints = false
+        disclosureRow.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
+        let disclosureHeaderTap = FeedbackDisclosureHeaderContainer()
+        disclosureHeaderTap.targetButton = disclosure
+        disclosureHeaderTap.translatesAutoresizingMaskIntoConstraints = false
+        disclosureHeaderTap.addSubview(disclosureRow)
+        NSLayoutConstraint.activate([
+            disclosureRow.leadingAnchor.constraint(equalTo: disclosureHeaderTap.leadingAnchor),
+            disclosureRow.trailingAnchor.constraint(equalTo: disclosureHeaderTap.trailingAnchor),
+            disclosureRow.topAnchor.constraint(equalTo: disclosureHeaderTap.topAnchor),
+            disclosureRow.bottomAnchor.constraint(equalTo: disclosureHeaderTap.bottomAnchor),
+        ])
+        diagnosticsStack.addArrangedSubview(disclosureHeaderTap)
+
+        technical.orientation = .vertical
+        technical.alignment = .leading
+        technical.spacing = 10
+        technical.edgeInsets = NSEdgeInsets(top: 0, left: 14, bottom: 12, right: 14)
+        technical.translatesAutoresizingMaskIntoConstraints = false
+        let diagDivider = FeedbackPanelStyle.makeHairlineSeparator()
+        technical.addArrangedSubview(diagDivider)
+        includeDiagnosticsCheckbox.font = .systemFont(ofSize: 12.5, weight: .regular)
         includeDiagnosticsCheckbox.target = self; includeDiagnosticsCheckbox.action = #selector(toggle(_:)); includeDiagnosticsCheckbox.state = draft.includeDiagnostics ? .on : .off
         technical.addArrangedSubview(includeDiagnosticsCheckbox)
-        details.string = draft.diagnosticsText; details.isEditable = false; details.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        technical.addArrangedSubview(scroll(details, height: 160)); technical.isHidden = true
-        content.addArrangedSubview(technical)
-        status.font = .systemFont(ofSize: 11); status.textColor = .secondaryLabelColor; status.isSelectable = true
-        content.addArrangedSubview(status)
-        for (title, action) in [("Copy Report", #selector(copyReport)), ("Save Report…", #selector(saveReport))] {
-            failureActions.addArrangedSubview(NSButton(title: ErrorFeedback.text(title), target: self, action: action))
+        let detailsBox = FeedbackTextEditorBox(
+            textView: details,
+            minHeight: 168,
+            preferredHeight: 184,
+            font: .monospacedSystemFont(ofSize: 11, weight: .regular),
+            lineSpacing: 2.5,
+            editable: false
+        )
+        details.string = draft.diagnosticsText
+        technical.addArrangedSubview(detailsBox)
+        technical.isHidden = true
+        diagnosticsStack.addArrangedSubview(technical)
+        diagnosticsCard.addSubview(diagnosticsStack)
+        content.addArrangedSubview(diagnosticsCard)
+
+        // Section 4: Semantic Status Banner + Embedded Fallback Actions
+        failureActions.orientation = .horizontal
+        failureActions.alignment = .centerY
+        failureActions.spacing = 8
+        for (title, icon, fallbacks, action) in [
+            ("Copy Report", "doc.on.doc", [String](), #selector(copyReport)),
+            ("Save Report…", "square.and.arrow.down", ["arrow.down.doc"], #selector(saveReport)),
+        ] {
+            let btn = NSButton(title: ErrorFeedback.text(title), target: self, action: action)
+            FeedbackPanelStyle.styleSecondaryButton(btn, symbolName: icon, fallbacks: fallbacks)
+            failureActions.addArrangedSubview(btn)
         }
-        failureActions.isHidden = true; content.addArrangedSubview(failureActions)
-        let actions = NSStackView(); actions.spacing = 10; actions.translatesAutoresizingMaskIntoConstraints = false
-        let cancel = NSButton(title: ErrorFeedback.text("Cancel"), target: self, action: #selector(dismiss)); cancel.keyEquivalent = "\u{1b}"
-        submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…"); submit.target = self; submit.action = #selector(openPage); submit.keyEquivalent = "\r"
-        actions.addArrangedSubview(cancel); actions.addArrangedSubview(submit)
-        for text in [heading, guidance, status, attachmentInfo] { text.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true }
-        // Place scrollable form body inside an outer NSScrollView with pinned footer buttons so
+        failureActions.isHidden = true
+        let banner = FeedbackStatusBanner(statusLabel: status, actionsView: failureActions)
+        statusBanner = banner
+        content.addArrangedSubview(banner)
+
+        status.onStringValueChanged = { [weak self] text in
+            self?.syncStatusBannerAppearance(for: text)
+        }
+        attachmentInfo.onStringValueChanged = { [weak self] text in
+            self?.syncAttachmentStatusIcon(for: text)
+        }
+
+        // MARK: Pinned Bottom Footer Bar
+        let footerSeparator = FeedbackPanelStyle.makeHairlineSeparator()
+        let footerSurface = FeedbackSurfaceCard(variant: .footerBar, cornerRadius: 0)
+        footerSurface.translatesAutoresizingMaskIntoConstraints = false
+        let actions = NSStackView()
+        actions.orientation = .horizontal
+        actions.alignment = .centerY
+        actions.spacing = 10
+        actions.translatesAutoresizingMaskIntoConstraints = false
+        let cancel = NSButton(title: ErrorFeedback.text("Cancel"), target: self, action: #selector(dismiss))
+        FeedbackPanelStyle.styleSecondaryButton(cancel)
+        cancel.keyEquivalent = "\u{1b}"
+        submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
+        FeedbackPanelStyle.stylePrimaryButton(submit)
+        submit.target = self; submit.action = #selector(openPage); submit.keyEquivalent = "\r"
+        actions.addArrangedSubview(cancel)
+        actions.addArrangedSubview(submit)
+        footerSurface.addSubview(actions)
+
+        // Place scrollable form body inside an outer NSScrollView between pinned header and pinned footer so
         // compact 640pt screens keep Cancel and Continue reachable even when Diagnostics expands (H10-53).
         if let rootView = window.contentView {
+            rootView.userInterfaceLayoutDirection = FeedbackPanelStyle.layoutDirection(for: ErrorFeedback.preferenceProvider().uiLanguage)
             let outerScroll = NSScrollView()
             outerScroll.hasVerticalScroller = true
             outerScroll.hasHorizontalScroller = false
+            outerScroll.autohidesScrollers = true
+            outerScroll.scrollerStyle = .overlay
             outerScroll.drawsBackground = false
             outerScroll.borderType = .noBorder
             outerScroll.translatesAutoresizingMaskIntoConstraints = false
@@ -308,24 +521,88 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             documentContainer.translatesAutoresizingMaskIntoConstraints = false
             outerScroll.documentView = documentContainer
             documentContainer.addSubview(content)
-            for scroll in scrollViews { scroll.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true }
+
+            rootView.addSubview(headerSurface)
+            rootView.addSubview(headerSeparator)
             rootView.addSubview(outerScroll)
-            rootView.addSubview(actions)
+            rootView.addSubview(footerSeparator)
+            rootView.addSubview(footerSurface)
+
+            let pad = FeedbackPanelStyle.windowHorizontalPadding
             NSLayoutConstraint.activate([
+                headerSurface.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+                headerSurface.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+                headerSurface.topAnchor.constraint(equalTo: rootView.topAnchor),
+                headerRow.leadingAnchor.constraint(equalTo: headerSurface.leadingAnchor, constant: pad),
+                headerRow.trailingAnchor.constraint(equalTo: headerSurface.trailingAnchor, constant: -pad),
+                headerRow.topAnchor.constraint(equalTo: headerSurface.topAnchor, constant: 16),
+                headerRow.bottomAnchor.constraint(equalTo: headerSurface.bottomAnchor, constant: -14),
+                heading.widthAnchor.constraint(equalTo: headerTextStack.widthAnchor),
+                guidance.widthAnchor.constraint(equalTo: headerTextStack.widthAnchor),
+
+                headerSeparator.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+                headerSeparator.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+                headerSeparator.topAnchor.constraint(equalTo: headerSurface.bottomAnchor),
+
                 outerScroll.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
                 outerScroll.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
-                outerScroll.topAnchor.constraint(equalTo: rootView.topAnchor),
-                outerScroll.bottomAnchor.constraint(equalTo: actions.topAnchor, constant: -12),
+                outerScroll.topAnchor.constraint(equalTo: headerSeparator.bottomAnchor),
+                outerScroll.bottomAnchor.constraint(equalTo: footerSeparator.topAnchor),
                 documentContainer.widthAnchor.constraint(equalTo: outerScroll.contentView.widthAnchor),
-                content.leadingAnchor.constraint(equalTo: documentContainer.leadingAnchor, constant: 24),
-                content.trailingAnchor.constraint(equalTo: documentContainer.trailingAnchor, constant: -24),
-                content.topAnchor.constraint(equalTo: documentContainer.topAnchor, constant: 20),
-                content.bottomAnchor.constraint(equalTo: documentContainer.bottomAnchor, constant: -12),
-                actions.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -24),
-                actions.bottomAnchor.constraint(equalTo: rootView.bottomAnchor, constant: -16),
+
+                content.leadingAnchor.constraint(equalTo: documentContainer.leadingAnchor, constant: pad),
+                content.trailingAnchor.constraint(equalTo: documentContainer.trailingAnchor, constant: -pad),
+                content.topAnchor.constraint(equalTo: documentContainer.topAnchor, constant: 16),
+                content.bottomAnchor.constraint(equalTo: documentContainer.bottomAnchor, constant: -16),
+
+                notesSection.widthAnchor.constraint(equalTo: content.widthAnchor),
+                notesHeaderRow.widthAnchor.constraint(equalTo: notesSection.widthAnchor),
+                notesBox.widthAnchor.constraint(equalTo: notesSection.widthAnchor),
+
+                attachmentCard.widthAnchor.constraint(equalTo: content.widthAnchor),
+                attachmentStack.leadingAnchor.constraint(equalTo: attachmentCard.leadingAnchor, constant: 14),
+                attachmentStack.trailingAnchor.constraint(equalTo: attachmentCard.trailingAnchor, constant: -14),
+                attachmentStack.topAnchor.constraint(equalTo: attachmentCard.topAnchor, constant: 12),
+                attachmentStack.bottomAnchor.constraint(equalTo: attachmentCard.bottomAnchor, constant: -12),
+                toggleGroup.widthAnchor.constraint(equalTo: attachmentStack.widthAnchor),
+                shareIndentContainer.widthAnchor.constraint(equalTo: toggleGroup.widthAnchor),
+                attachmentDivider.widthAnchor.constraint(equalTo: attachmentStack.widthAnchor),
+                attachmentStatusRow.widthAnchor.constraint(equalTo: attachmentStack.widthAnchor),
+                attachmentIconView.widthAnchor.constraint(equalToConstant: 14),
+                attachmentIconView.heightAnchor.constraint(equalToConstant: 14),
+                privacyRow.widthAnchor.constraint(equalTo: attachmentStack.widthAnchor),
+                privacyIcon.widthAnchor.constraint(equalToConstant: 13),
+                privacyIcon.heightAnchor.constraint(equalToConstant: 13),
+
+                diagnosticsCard.widthAnchor.constraint(equalTo: content.widthAnchor),
+                diagnosticsStack.leadingAnchor.constraint(equalTo: diagnosticsCard.leadingAnchor),
+                diagnosticsStack.trailingAnchor.constraint(equalTo: diagnosticsCard.trailingAnchor),
+                diagnosticsStack.topAnchor.constraint(equalTo: diagnosticsCard.topAnchor),
+                diagnosticsStack.bottomAnchor.constraint(equalTo: diagnosticsCard.bottomAnchor),
+                disclosureHeaderTap.widthAnchor.constraint(equalTo: diagnosticsStack.widthAnchor),
+                diagnosticsIndicator.widthAnchor.constraint(equalToConstant: 14),
+                diagnosticsIndicator.heightAnchor.constraint(equalToConstant: 14),
+                technical.widthAnchor.constraint(equalTo: diagnosticsStack.widthAnchor),
+                diagDivider.widthAnchor.constraint(equalTo: technical.widthAnchor, constant: -28),
+                detailsBox.widthAnchor.constraint(equalTo: technical.widthAnchor, constant: -28),
+
+                banner.widthAnchor.constraint(equalTo: content.widthAnchor),
+
+                footerSeparator.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+                footerSeparator.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+                footerSeparator.bottomAnchor.constraint(equalTo: footerSurface.topAnchor),
+
+                footerSurface.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+                footerSurface.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+                footerSurface.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
+                actions.trailingAnchor.constraint(equalTo: footerSurface.trailingAnchor, constant: -pad),
+                actions.leadingAnchor.constraint(greaterThanOrEqualTo: footerSurface.leadingAnchor, constant: pad),
+                actions.topAnchor.constraint(equalTo: footerSurface.topAnchor, constant: 12),
+                actions.bottomAnchor.constraint(equalTo: footerSurface.bottomAnchor, constant: -14),
             ])
         }
-        window.initialFirstResponder = notes; window.center()
+        syncDiagnosticsIndicator()
+        window.initialFirstResponder = notes
         jobsObserver = NotificationCenter.default.addObserver(
             forName: FeedbackAttachmentJob.jobsDidChange,
             object: nil,
@@ -347,6 +624,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         updateSubmitAvailability()
         prepareAttachment()
         updateStatus(failed: false)
+        fitWindowHeightToContent(animated: false, visibleFrame: visibleFrame)
+        window.center()
     }
     deinit {
         if let jobsObserver {
@@ -373,6 +652,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         restoreArchivedNotesButton.isHidden = draft.archivedUnrelatedJobNotes.isEmpty
         includeFile.state = draft.includeDocument ? .on : .off
         includeDiagnosticsCheckbox.state = draft.includeDiagnostics ? .on : .off
+        syncDiagnosticsIndicator()
         shareFile.state = draft.shareAttachment ? .on : .off
         shareFile.isEnabled = draft.includeDocument
         scheduleMetadataRefresh(forceRebindDeleteTarget: true)
@@ -706,6 +986,102 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         ).truncated
     }
 
+    private func syncDiagnosticsIndicator() {
+        if draft.includeDiagnostics {
+            diagnosticsIndicator.image = FeedbackPanelStyle.symbol("checkmark.circle.fill", pointSize: 13, weight: .medium)
+            diagnosticsIndicator.contentTintColor = .systemGreen
+        } else {
+            diagnosticsIndicator.image = FeedbackPanelStyle.symbol("circle.dashed", fallbacks: ["minus.circle"], pointSize: 13, weight: .medium)
+            diagnosticsIndicator.contentTintColor = .tertiaryLabelColor
+        }
+    }
+
+    private func syncAttachmentStatusIcon(for text: String) {
+        let excluded = ErrorFeedback.text("Document excluded.")
+        let preparing = ErrorFeedback.text("Preparing current document…")
+        let uploading = ErrorFeedback.text("Uploading and verifying attachment…")
+        let uploadingShort = ErrorFeedback.text("Uploading attachment…")
+        let ready = ErrorFeedback.text("ZIP ready locally; not uploaded.")
+        let verified = ErrorFeedback.text("Attachment uploaded and download verified.")
+        let submitted = ErrorFeedback.text("Attachment submitted privately; only maintainers can retrieve it.")
+        let deleted = ErrorFeedback.text("Uploaded attachment deleted.")
+        let discarded = ErrorFeedback.text("Local attachment draft discarded.")
+        let noServer = ErrorFeedback.text("No server upload was found; local draft removed.")
+
+        if text.isEmpty || text == excluded || text == discarded || text == noServer {
+            attachmentIconView.image = FeedbackPanelStyle.symbol("minus.circle", pointSize: 13, weight: .medium)
+            attachmentIconView.contentTintColor = .tertiaryLabelColor
+            attachmentInfo.textColor = .secondaryLabelColor
+        } else if text.contains(preparing) || text.contains(uploading) || text.contains(uploadingShort) {
+            attachmentIconView.image = FeedbackPanelStyle.symbol("arrow.triangle.2.circlepath", fallbacks: ["clock"], pointSize: 13, weight: .medium)
+            attachmentIconView.contentTintColor = .controlAccentColor
+            attachmentInfo.textColor = .labelColor
+        } else if text.contains(ready) || text.contains(verified) || text.contains(submitted) || text.contains(deleted) {
+            attachmentIconView.image = FeedbackPanelStyle.symbol("checkmark.circle.fill", pointSize: 13, weight: .medium)
+            attachmentIconView.contentTintColor = .systemGreen
+            attachmentInfo.textColor = .labelColor
+        } else {
+            attachmentIconView.image = FeedbackPanelStyle.symbol("exclamationmark.triangle.fill", pointSize: 13, weight: .medium)
+            attachmentIconView.contentTintColor = .systemOrange
+            attachmentInfo.textColor = .labelColor
+        }
+    }
+
+    private func syncStatusBannerAppearance(for text: String) {
+        guard let banner = statusBanner else { return }
+        banner.isHidden = text.isEmpty && failureActions.isHidden
+        guard !banner.isHidden else { return }
+        let copied = ErrorFeedback.text("Report copied.")
+        let saved = ErrorFeedback.text("Report saved.")
+        let restored = ErrorFeedback.text("Restored previous draft notes.")
+        let infoDefault = ErrorFeedback.text("Opens GitHub with this error and system information. You confirm publication there.")
+        let truncatedMsg = ErrorFeedback.text("GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text.")
+        let legacyMsg = ErrorFeedback.text("Legacy restored report: review diagnostic text before continuing.")
+        let changedMsg = ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing.")
+        let pendingDelMsg = ErrorFeedback.text("Deletion pending confirmation. Keep this entry and retry Delete shortly.")
+
+        if text == copied || text == saved || text == restored {
+            banner.applyTone(.success)
+        } else if text == infoDefault && !browserLaunchFailed {
+            banner.applyTone(.info)
+        } else if text == truncatedMsg || text == legacyMsg || text == changedMsg || text == pendingDelMsg || text == draft.handoffMaterialUnavailableNotice {
+            banner.applyTone(.warning)
+        } else if browserLaunchFailed || !failureActions.isHidden {
+            banner.applyTone(.error)
+        } else {
+            banner.applyTone(.warning)
+        }
+    }
+
+    private func fitWindowHeightToContent(animated: Bool, visibleFrame: NSRect? = nil) {
+        guard let window, let rootView = window.contentView else { return }
+        rootView.layoutSubtreeIfNeeded()
+        guard let scrollView = rootView.subviews.first(where: { $0 is NSScrollView }) as? NSScrollView,
+              let docView = scrollView.documentView else { return }
+        docView.layoutSubtreeIfNeeded()
+        let contentHeight = docView.fittingSize.height
+        let nonScrollHeight = rootView.subviews
+            .filter { !($0 is NSScrollView) }
+            .reduce(CGFloat(0)) { $0 + $1.fittingSize.height }
+        let screenFrame = visibleFrame ?? window.screen?.visibleFrame ?? (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let titlebarHeight = window.frame.height - window.contentLayoutRect.height
+        let maxH = max(window.minSize.height, floor(screenFrame.height - 56))
+        let desiredTotal = ceil(contentHeight + nonScrollHeight + titlebarHeight + 8)
+        let clampedHeight = min(maxH, max(window.minSize.height, desiredTotal))
+        if technical.isHidden {
+            collapsedPreferredHeight = clampedHeight
+        }
+        var frame = window.frame
+        let delta = clampedHeight - frame.height
+        guard abs(delta) > 2 else { return }
+        frame.origin.y -= delta
+        frame.size.height = clampedHeight
+        if frame.minY < screenFrame.minY + 12 {
+            frame.origin.y = screenFrame.minY + 12
+        }
+        window.setFrame(frame, display: true, animate: animated)
+    }
+
     func updateStatus(failed: Bool?) {
         if let failed {
             browserLaunchFailed = failed
@@ -713,6 +1089,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let isFailed = browserLaunchFailed
         let truncated = isPrefilledFeedbackURLTruncated()
         // Keep Copy Report and Save Report reachable whenever browser launch failed OR prefill truncates (H6-21, H7-16).
+        let wasHidden = failureActions.isHidden
         failureActions.isHidden = !(isFailed || truncated)
         if isFailed {
             status.stringValue = ErrorFeedback.text("The feedback page could not be opened. Copy or save this report and try again later.")
@@ -725,33 +1102,29 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         } else {
             status.stringValue = ErrorFeedback.text("Opens GitHub with this error and system information. You confirm publication there.")
         }
+        syncStatusBannerAppearance(for: status.stringValue)
+        if wasHidden != failureActions.isHidden {
+            fitWindowHeightToContent(animated: false)
+        }
     }
     private func expandTechnicalPanel() {
         technical.isHidden = false
         disclosure.state = .on
         disclosure.title = "▾ " + ErrorFeedback.text("Diagnostic report")
         disclosure.setAccessibilityValue(ErrorFeedback.text("expanded"))
-        if let window {
-            let maxH = max(window.minSize.height, floor((window.screen?.visibleFrame.height ?? 800) - 40))
-            var frame = window.frame
-            frame.size.height = min(maxH, max(frame.height, 860))
-            window.setFrame(frame, display: true)
-        }
+        fitWindowHeightToContent(animated: false)
     }
     @objc private func toggleTechnical(_ sender: NSButton) {
-        technical.isHidden = sender.state != .on; sender.title = (technical.isHidden ? "▸ " : "▾ ") + ErrorFeedback.text("Diagnostic report"); sender.setAccessibilityValue(ErrorFeedback.text(technical.isHidden ? "collapsed" : "expanded"))
+        technical.isHidden = sender.state != .on
+        sender.title = (technical.isHidden ? "▸ " : "▾ ") + ErrorFeedback.text("Diagnostic report")
+        sender.setAccessibilityValue(ErrorFeedback.text(technical.isHidden ? "collapsed" : "expanded"))
         if !technical.isHidden {
             if draft.requiresDiagnosticsReview {
                 draft.requiresDiagnosticsReview = false
                 updateStatus(failed: nil)
             }
-            if let window {
-                let maxH = max(window.minSize.height, floor((window.screen?.visibleFrame.height ?? 800) - 40))
-                var frame = window.frame
-                frame.size.height = min(maxH, max(frame.height, 860))
-                window.setFrame(frame, display: true)
-            }
         }
+        fitWindowHeightToContent(animated: false)
     }
     @objc private func toggle(_ sender: NSButton) {
         guard uploadTask == nil else { sender.state = draft.includeDiagnostics ? .on : .off; return }
@@ -765,6 +1138,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         draft.diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
         draft.explicitDiagnosticsChoice = true
         draft.requiresDiagnosticsReview = false
+        syncDiagnosticsIndicator()
         updateStatus(failed: nil)
         prepareAttachment()
     }
@@ -1453,13 +1827,20 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.openFeedback(self.draft)
             } catch FeedbackAttachmentError.tampered {
                 guard !self.isClosed else { return }
-                self.scheduleMetadataRefresh(forceRebindDeleteTarget: false)
+                let postFailureInspection = await self.inspectMetadataOffMain(incidentID)
+                guard !self.isClosed else { return }
+                self.cachedMetadataInspection = postFailureInspection
+                self.applyDeleteJobBinding(from: postFailureInspection, forceRebind: false)
                 self.refreshAttachmentInfoFromPersistedState(fallback: ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing."))
                 self.status.stringValue = ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing.")
             } catch {
                 guard !self.isClosed else { return }
-                // Synchronize attachmentInfo with persisted state (e.g. .uncertain) so it never stays stuck on "Uploading…" (H5-10).
-                self.scheduleMetadataRefresh(forceRebindDeleteTarget: false)
+                // Synchronize cached metadata off-main BEFORE refreshing attachmentInfo so it reflects
+                // the fresh persisted state (e.g. .uncertain) instead of stale pre-upload .staged metadata (H5-10, Q11-15).
+                let postFailureInspection = await self.inspectMetadataOffMain(incidentID)
+                guard !self.isClosed else { return }
+                self.cachedMetadataInspection = postFailureInspection
+                self.applyDeleteJobBinding(from: postFailureInspection, forceRebind: false)
                 self.refreshAttachmentInfoFromPersistedState(fallback: ErrorFeedback.text("Attachment upload or verification failed. Your draft is saved. Retry, or uncheck the attachment to continue."))
                 self.status.stringValue = ErrorFeedback.text("Attachment upload or verification failed. Your draft is saved. Retry, or uncheck the attachment to continue.")
             }
