@@ -30,6 +30,32 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     @Published var status = ""
     var diagnosticsEditRevision: UInt64 = 0
     var explicitDiagnosticsChoice = false
+    /// Tracks the last auto-generated diagnostic snapshot so Clear Settings History never clobbers
+    /// manual edits made by the user in the writable diagnostics editor (H7-15).
+    var lastGeneratedDiagnostics = ""
+
+    var hasUserEditedDiagnostics: Bool {
+        !diagnostics.isEmpty && diagnostics != lastGeneratedDiagnostics
+    }
+
+    func applyGeneratedDiagnostics(_ generated: String) {
+        lastGeneratedDiagnostics = generated
+        diagnostics = generated
+    }
+
+    /// Applies the outcome of Clear Settings History without overwriting user-edited diagnostic notes (H7-15).
+    func applyClearSettingsHistoryResult(cleared: Bool, regenerate: () -> Void) {
+        if !cleared {
+            status = feedbackText("Could not clear settings history on disk. Try again or check disk permissions.")
+            return
+        }
+        if hasUserEditedDiagnostics {
+            status = feedbackText("Settings history cleared. Your edited diagnostic text was preserved.")
+        } else {
+            regenerate()
+            status = feedbackText("Settings history cleared.")
+        }
+    }
 
     var fullReport: String {
         let header = "Incident: \(trackingIncident.id.uuidString)\n"
@@ -64,6 +90,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         trackingIncident = ErrorIncident(kind: .general, source: .app, phase: .started, environment: DiagnosticEnvironment.current())
         notes = ""
         diagnostics = ""
+        lastGeneratedDiagnostics = ""
         status = ""
         diagnosticsEditRevision = 0
         explicitDiagnosticsChoice = false
@@ -105,38 +132,38 @@ final class FeedbackWindowController {
         reportIncident: (IncidentDraft) -> Void = { ErrorFeedback.report($0) }
     ) {
         let incident = ErrorFeedback.capture(.browser)
+        let draft = IncidentDraft(incident)
         let alert = NSAlert()
         alert.messageText = ErrorFeedback.text(incident.displayTitle)
         alert.informativeText = ErrorFeedback.text(incident.guidance)
-        let field = NSTextField(wrappingLabelWithString: FeedbackIssueLink.feature.absoluteString)
-        field.isSelectable = true
-        field.frame = NSRect(x: 0, y: 0, width: 420, height: 34)
-        alert.accessoryView = field
+        alert.accessoryView = IncidentFeedbackControls.makeFallbackAccessory(
+            address: FeedbackIssueLink.feature.absoluteString,
+            draft: draft
+        )
         alert.addButton(withTitle: feedbackText("Copy Link"))
         alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
         alert.addButton(withTitle: feedbackText("Close"))
         let response = presentAlert(alert)
         if response == .alertFirstButtonReturn {
             if !copyWriter(FeedbackIssueLink.feature.absoluteString) {
+                if draft.incident.steps.count < 12 {
+                    draft.incident.steps.append(IncidentStep(kind: .copy, phase: .failed, date: Date()))
+                }
                 let retryAlert = NSAlert()
                 retryAlert.messageText = ErrorFeedback.text(incident.displayTitle)
                 retryAlert.informativeText = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.")
-                let selectable = NSTextField(wrappingLabelWithString: FeedbackIssueLink.feature.absoluteString)
-                selectable.isSelectable = true
-                selectable.frame = NSRect(x: 0, y: 0, width: 420, height: 34)
-                retryAlert.accessoryView = selectable
+                retryAlert.accessoryView = IncidentFeedbackControls.makeFallbackAccessory(
+                    address: FeedbackIssueLink.feature.absoluteString,
+                    draft: draft
+                )
                 retryAlert.addButton(withTitle: feedbackText("Close"))
                 retryAlert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
                 if presentAlert(retryAlert) == .alertSecondButtonReturn {
-                    var copyIncident = incident
-                    if copyIncident.steps.count < 12 {
-                        copyIncident.steps.append(IncidentStep(kind: .copy, phase: .failed, date: Date()))
-                    }
-                    reportIncident(IncidentDraft(copyIncident))
+                    reportIncident(draft)
                 }
             }
         } else if response == .alertSecondButtonReturn {
-            reportIncident(IncidentDraft(incident))
+            reportIncident(draft)
         }
     }
 }
@@ -219,10 +246,7 @@ struct FeedbackView: View {
                   primaryButton: .destructive(Text(feedbackText("Clear"))) {
                       let preference = AppearancePreference.shared
                       let cleared = preference.history?.clear(settings: preference.diagnosticSettings) ?? false
-                      refresh()
-                      draft.status = feedbackText(cleared
-                          ? "Settings history cleared."
-                          : "Could not clear settings history on disk. Try again or check disk permissions.")
+                      draft.applyClearSettingsHistoryResult(cleared: cleared, regenerate: refresh)
                   }, secondaryButton: .cancel(Text(feedbackText("Cancel"))))
         }
         .interfaceLayoutDirection(for: AppearancePreference.shared.uiLanguage)
@@ -238,16 +262,18 @@ struct FeedbackView: View {
         preference.flushSharedPreferences()
         var history = preference.history?.snapshot() ?? SettingsHistorySnapshot()
         if preference.history == nil { history.warning = "history-unavailable-or-incomplete" }
-        draft.diagnostics = FeedbackReport.markdown(settings: preference.diagnosticSettings,
-                                                    environment: DiagnosticEnvironment.current(), history: history)
+        let base = FeedbackReport.markdown(settings: preference.diagnosticSettings,
+                                           environment: DiagnosticEnvironment.current(), history: history)
             + UpdateDiagnostics.shared.summary()
-        let base = draft.diagnostics
+        draft.applyGeneratedDiagnostics(base)
         let fileURL = NSDocumentController.shared.currentDocument?.fileURL
         DispatchQueue.global(qos: .utility).async {
             let summary = QuickLookRegistration.diagnosticSummary(fileURL: fileURL)
             DispatchQueue.main.async {
                 // Do not overwrite user edits while the read-only checks are running.
-                if draft.diagnostics == base { draft.diagnostics = base + summary }
+                if draft.diagnostics == base {
+                    draft.applyGeneratedDiagnostics(base + summary)
+                }
             }
         }
     }

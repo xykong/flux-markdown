@@ -167,6 +167,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var loadedFromDiskIncidents = Set<UUID>()
     private var pendingUntrackedIncidents = Set<UUID>()
     private var pendingConflictResolutions: [UUID: Bool] = [:]
+    /// Dedicated serial persistence worker so cross-process `flock` waits never freeze the main actor (H7-12).
+    private let persistenceQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackFollowUp.Persistence", qos: .utility)
+    private var persistRevision: UInt64 = 0
+    private var inFlightPersistCount = 0
+    private var persistDrainContinuations: [CheckedContinuation<Void, Never>] = []
     private var window: NSWindow?
     private var jobsObserver: NSObjectProtocol?
     private var inFlightNotificationIDs = Set<String>()
@@ -264,22 +269,33 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         pendingUntrackedIncidents.remove(incident.id)
         loadedFromDiskIncidents.remove(incident.id)
         state.register(incident: incident.id, date: incident.date)
-        persist()
+        persistRevision &+= 1
+        persistAsync()
         refresh(force: true)
     }
 
     func untrack(_ incident: UUID) {
         pendingUntrackedIncidents.insert(incident)
         state.untrack(incident: incident)
-        persist()
+        persistRevision &+= 1
+        persistAsync()
     }
 
     func resolveIssueConflict(incident: UUID, adoptConflicting: Bool) {
         do {
             try state.resolveIssueConflict(incident: incident, adoptConflicting: adoptConflicting)
             pendingConflictResolutions[incident] = adoptConflicting
-            if persist() && adoptConflicting {
-                refresh(force: true)
+            persistRevision &+= 1
+            persistAsync { [weak self] saved in
+                guard let self, saved, adoptConflicting else { return }
+                // Re-associate any uploaded attachment with the post-merge linked Issue number (H7-14, Q7-25).
+                if let newIssue = self.state.reports.first(where: { $0.incident == incident })?.issue?.number {
+                    let client = self.attachmentClientProvider()
+                    Task {
+                        await FeedbackAttachmentCoordinator.shared.associate(incident: incident, issue: newIssue, client: client)
+                    }
+                }
+                self.refresh(force: true)
             }
         } catch {
             status = ErrorFeedback.text("Could not verify this Issue. Check the link and try again.")
@@ -329,8 +345,46 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
     }
 
-    /// Retries loading on-disk history after an initial read failure, merging any in-memory reports
-    /// and associations gathered during the outage before atomically saving (H5-18, H6-08).
+    /// Retries loading on-disk history after an initial read failure off the main actor, merging
+    /// in-memory reports and associations gathered during the outage before atomically saving (H5-18, H6-08, H7-12).
+    func retryLoadHistoryAndMergeAsync(completion: ((Bool) -> Void)? = nil) {
+        guard historyUnavailable else {
+            completion?(true)
+            return
+        }
+        let targetFile = file
+        inFlightPersistCount += 1
+        persistenceQueue.async { [weak self] in
+            let loadResult = Result { try FeedbackFollowUpState.loadIfPresent(from: targetFile) }
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    completion?(false)
+                    return
+                }
+                self.finishPersistWaiterTick()
+                switch loadResult {
+                case .failure:
+                    self.historyUnavailable = true
+                    self.status = ErrorFeedback.text("Feedback history could not be loaded. Your reports have not been overwritten.")
+                    completion?(false)
+                case .success(let recovered):
+                    if let recovered {
+                        self.state.mergeRecoveredDiskHistory(recovered)
+                        self.loadedFromDiskIncidents = Set(recovered.reports.map(\.incident))
+                    } else {
+                        self.loadedFromDiskIncidents = []
+                    }
+                    self.historyUnavailable = false
+                    self.persistRevision &+= 1
+                    self.persistAsync(onSuccessStatus: ErrorFeedback.text("Feedback history restored and merged with this session.")) { saved in
+                        completion?(saved)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Synchronous convenience wrapper retained for tests; production UI buttons call `retryLoadHistoryAndMergeAsync`.
     @discardableResult
     func retryLoadHistoryAndMerge() -> Bool {
         guard historyUnavailable else { return true }
@@ -342,7 +396,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 loadedFromDiskIncidents = []
             }
             historyUnavailable = false
-            if persist() {
+            if persistSynchronously() {
                 hasUnsavedSessionChanges = false
                 status = ErrorFeedback.text("Feedback history restored and merged with this session.")
                 return true
@@ -355,21 +409,107 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
     }
 
-    /// Retries persisting pending local changes (including untracking the final report or while
-    /// automatic reply checking is turned off) without requiring a network refresh (H6-19).
+    /// Async retry save used by UI buttons so saving never blocks the main actor on `flock` (H6-19, H7-12).
+    func retrySaveAsync(completion: ((Bool) -> Void)? = nil) {
+        if historyUnavailable {
+            retryLoadHistoryAndMergeAsync(completion: completion)
+            return
+        }
+        persistAsync(onSuccessStatus: ErrorFeedback.text("Feedback reminders saved."), completion: completion)
+    }
+
+    /// Retries persisting pending local changes synchronously (retained for unit tests).
     @discardableResult
     func retrySave() -> Bool {
         if historyUnavailable {
             return retryLoadHistoryAndMerge()
         }
-        if persist() {
+        if persistSynchronously() {
             status = ErrorFeedback.text("Feedback reminders saved.")
             return true
         }
         return false
     }
 
-    @discardableResult private func persist() -> Bool {
+    /// Awaits all in-flight asynchronous persistence operations on `persistenceQueue` (for deterministic tests).
+    func waitForPersistenceForTesting() async {
+        guard inFlightPersistCount > 0 else { return }
+        await withCheckedContinuation { continuation in
+            persistDrainContinuations.append(continuation)
+        }
+    }
+
+    private func finishPersistWaiterTick() {
+        inFlightPersistCount = max(0, inFlightPersistCount - 1)
+        if inFlightPersistCount == 0 && !persistDrainContinuations.isEmpty {
+            let waiters = persistDrainContinuations
+            persistDrainContinuations.removeAll()
+            for w in waiters { w.resume() }
+        }
+    }
+
+    /// Persists an immutable state snapshot on the serial background persistence worker so cross-process
+    /// `flock` waits never block the UI thread; preserves newer in-memory mutations by revision (H7-12).
+    private func persistAsync(onSuccessStatus: String? = nil, completion: ((Bool) -> Void)? = nil) {
+        if historyUnavailable {
+            hasUnsavedSessionChanges = true
+            status = ErrorFeedback.text("Unsaved changes in this session could not be written until feedback history is reloaded.")
+            completion?(false)
+            return
+        }
+        state.compactForStorage()
+        let localSnapshot = state
+        let loadedIDs = loadedFromDiskIncidents
+        let untrackedIDs = pendingUntrackedIncidents
+        let resolutions = pendingConflictResolutions
+        let capturedRevision = persistRevision
+        let targetFile = file
+        inFlightPersistCount += 1
+        persistenceQueue.async { [weak self] in
+            let writeResult = Result {
+                try FeedbackFollowUpState.updateAtomically(at: targetFile) { disk in
+                    disk.mergeAtomicDelta(
+                        from: localSnapshot,
+                        loadedFromDisk: loadedIDs,
+                        untracked: untrackedIDs,
+                        conflictResolutions: resolutions
+                    )
+                }
+            }
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    completion?(false)
+                    return
+                }
+                defer { self.finishPersistWaiterTick() }
+                switch writeResult {
+                case .failure:
+                    self.hasUnsavedSessionChanges = true
+                    self.status = ErrorFeedback.text("Could not save feedback reminders. Keep this window open and try again.")
+                    completion?(false)
+                case .success(let merged):
+                    if self.persistRevision == capturedRevision {
+                        self.state = merged
+                        self.loadedFromDiskIncidents = Set(merged.reports.map(\.incident))
+                        self.pendingUntrackedIncidents.removeAll()
+                        self.pendingConflictResolutions.removeAll()
+                        self.hasUnsavedSessionChanges = false
+                        if let onSuccessStatus { self.status = onSuccessStatus }
+                    } else {
+                        // Newer session edits arrived while disk I/O was in flight: preserve them and follow up.
+                        self.state.mergeRecoveredDiskHistory(merged, untrackedIncidents: self.pendingUntrackedIncidents)
+                        self.loadedFromDiskIncidents = Set(merged.reports.map(\.incident))
+                        self.hasUnsavedSessionChanges = true
+                        self.persistAsync(onSuccessStatus: onSuccessStatus)
+                    }
+                    NSApp?.dockTile.badgeLabel = self.unreadCount > 0 ? String(self.unreadCount) : nil
+                    completion?(true)
+                }
+            }
+        }
+    }
+
+    @discardableResult private func persistSynchronously() -> Bool {
         // Never replace an unreadable history with an empty state (H5-18).
         if historyUnavailable {
             hasUnsavedSessionChanges = true
@@ -382,13 +522,15 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         let untrackedIDs = pendingUntrackedIncidents
         let resolutions = pendingConflictResolutions
         do {
-            let merged = try FeedbackFollowUpState.updateAtomically(at: file) { disk in
-                disk.mergeAtomicDelta(
-                    from: localSnapshot,
-                    loadedFromDisk: loadedIDs,
-                    untracked: untrackedIDs,
-                    conflictResolutions: resolutions
-                )
+            let merged = try persistenceQueue.sync {
+                try FeedbackFollowUpState.updateAtomically(at: file) { disk in
+                    disk.mergeAtomicDelta(
+                        from: localSnapshot,
+                        loadedFromDisk: loadedIDs,
+                        untracked: untrackedIDs,
+                        conflictResolutions: resolutions
+                    )
+                }
             }
             state = merged
             loadedFromDiskIncidents = Set(merged.reports.map(\.incident))
@@ -408,7 +550,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         if state.activate(item, open: openURL) {
             // Clear any stale failed-copy fallback associated with the newly opened reply row (H5-25).
             dismissFailedCopyLink(forItemID: item.id)
-            persist()
+            persistRevision &+= 1
+            persistAsync()
             // Only this activated comment is acknowledged. Dismissing a banner never calls this path.
             // Keep the delivered notification when newer unread replies remain for this Issue (H6-20).
             if systemNotificationsAvailable,
@@ -438,7 +581,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                       raw["pull_request"] == nil,
                       let issue = Self.issue(raw) else { throw FeedbackStateError.association }
                 try self.state.associate(incident: incident, candidates: [issue], manual: true)
-                self.persist()
+                self.persistRevision &+= 1
+                self.persistAsync()
                 self.refresh(force: true)
             } catch FeedbackGitHubError.rateLimited {
                 self.status = ErrorFeedback.text("Could not check replies. Existing reminders are preserved; checking will resume later.")
@@ -572,14 +716,36 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     let cursor = report.effectiveLastReplyDate ?? issue.createdAt
                     return (report.incident, issue, cursor)
                 }
+                let attachmentClient = self.attachmentClientProvider()
                 for (incidentID, issue, cursorDate) in linkedSnapshot {
                     guard await canContinue() else { return }
-                    FeedbackAttachmentJob.associate(incident: incidentID, issue: issue.number)
+                    // Re-check current live issue number after any concurrent conflict resolution (H7-14).
+                    let liveIssueNumber = self.state.reports.first(where: { $0.incident == incidentID })?.issue?.number ?? issue.number
+                    Task {
+                        await FeedbackAttachmentCoordinator.shared.associate(incident: incidentID, issue: liveIssueNumber, client: attachmentClient)
+                    }
                     do {
                         let since = ISO8601DateFormatter().string(from: cursorDate.addingTimeInterval(-1))
                         let raw = try await self.github.pages("issues/\(issue.number)/comments?since=\(since)", shouldContinue: canContinue)
                         guard await canContinue() else { return }
-                        self.state.merge(number: issue.number, replies: raw.compactMap(Self.reply))
+                        // Decode every comment row strictly: use localized unknown-author fallback for deleted/missing
+                        // user objects, and fail the page atomically if any row lacks a valid ID or timestamp so
+                        // `lastReplyDate` never silently advances past an undecodable comment (H7-13).
+                        var parsedReplies: [FeedbackReply] = []
+                        var hasMalformedRow = false
+                        for row in raw {
+                            if let decoded = Self.reply(row) {
+                                parsedReplies.append(decoded)
+                            } else {
+                                hasMalformedRow = true
+                                break
+                            }
+                        }
+                        if hasMalformedRow {
+                            anyError = true
+                            continue
+                        }
+                        self.state.merge(number: issue.number, replies: parsedReplies)
                         anySuccess = true
                     } catch FeedbackGitHubError.cancelled, is CancellationError {
                         return
@@ -594,11 +760,19 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             }
 
             guard await canContinue() else { return }
-            let saved = self.persist()
+            self.persistRevision &+= 1
+            let hadError = anyError
+            let hadSuccess = anySuccess
+            let saved: Bool = await withCheckedContinuation { continuation in
+                self.persistAsync { ok in
+                    continuation.resume(returning: ok)
+                }
+            }
+            guard await canContinue() else { return }
             self.notifyNewReplies()
-            if anyError {
+            if hadError {
                 await self.github.markRefreshBackoff()
-                if saved || !anySuccess {
+                if saved || !hadSuccess {
                     self.status = ErrorFeedback.text("Could not check replies. Existing reminders are preserved; checking will resume later.")
                 }
             } else {
@@ -617,8 +791,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         return FeedbackIssue(number: number, title: String(title.prefix(500)), body: raw["body"] as? String ?? "", author: author, createdAt: created)
     }
     private static func reply(_ raw: [String: Any]) -> FeedbackReply? {
-        guard let id = raw["id"] as? Int64, id > 0, let author = (raw["user"] as? [String: Any])?["login"] as? String,
+        guard let id = raw["id"] as? Int64, id > 0,
               let created = date(raw["created_at"]) else { return nil }
+        let rawLogin = ((raw["user"] as? [String: Any])?["login"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let author = (rawLogin?.isEmpty == false) ? rawLogin! : ErrorFeedback.text("Unknown author")
         return FeedbackReply(id: id, author: author, body: String((raw["body"] as? String ?? "").prefix(4000)), createdAt: created)
     }
 
@@ -700,11 +876,11 @@ private struct FeedbackFollowUpView: View {
                 Button(ErrorFeedback.text("Check Now")) { controller.refresh(force: true) }
                 if controller.historyUnavailable {
                     Button(ErrorFeedback.text("Reload Feedback History")) {
-                        _ = controller.retryLoadHistoryAndMerge()
+                        controller.retryLoadHistoryAndMergeAsync()
                     }
                 } else if controller.hasUnsavedSessionChanges {
                     Button(ErrorFeedback.text("Retry Save")) {
-                        _ = controller.retrySave()
+                        controller.retrySaveAsync()
                     }
                 }
                 Button(ErrorFeedback.text("Enable System Notifications…")) { controller.askNotifications() }
@@ -742,8 +918,19 @@ private struct FeedbackFollowUpView: View {
                         if let issue = report.issue {
                             // General Issue links never acknowledge reply reminders.
                             Link("#\(issue.number) · \(issue.title)", destination: issue.url)
-                            if let conflicting = report.conflictingIssue {
-                                VStack(alignment: .leading, spacing: 4) {
+                        } else {
+                            Text(ErrorFeedback.text("Waiting to find the submitted Issue"))
+                            Text(report.incident.uuidString).font(.caption)
+                            HStack {
+                                TextField(ErrorFeedback.text("Paste Issue link"), text: Binding(get: { links[report.incident] ?? "" }, set: { links[report.incident] = $0 }))
+                                Button(ErrorFeedback.text("Link Issue")) { controller.link(links[report.incident] ?? "", incident: report.incident) }
+                                Button(ErrorFeedback.text("Stop Tracking")) { controller.untrack(report.incident) }
+                            }
+                        }
+                        // Render Issue conflicts independently of whether a primary link is present (H7-24).
+                        if let conflicting = report.conflictingIssue {
+                            VStack(alignment: .leading, spacing: 4) {
+                                if let issue = report.issue {
                                     Text(String(format: ErrorFeedback.text("Conflict: saved history points to #%d, while this session linked #%d."), issue.number, conflicting.number))
                                         .font(.caption)
                                         .foregroundColor(.secondary)
@@ -755,15 +942,14 @@ private struct FeedbackFollowUpView: View {
                                             controller.resolveIssueConflict(incident: report.incident, adoptConflicting: true)
                                         }
                                     }
+                                } else {
+                                    Text(String(format: ErrorFeedback.text("Issue #%d is already linked to another report. Dismiss this conflict or link a different Issue."), conflicting.number))
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                    Button(ErrorFeedback.text("Dismiss Conflict")) {
+                                        controller.resolveIssueConflict(incident: report.incident, adoptConflicting: false)
+                                    }
                                 }
-                            }
-                        } else {
-                            Text(ErrorFeedback.text("Waiting to find the submitted Issue"))
-                            Text(report.incident.uuidString).font(.caption)
-                            HStack {
-                                TextField(ErrorFeedback.text("Paste Issue link"), text: Binding(get: { links[report.incident] ?? "" }, set: { links[report.incident] = $0 }))
-                                Button(ErrorFeedback.text("Link Issue")) { controller.link(links[report.incident] ?? "", incident: report.incident) }
-                                Button(ErrorFeedback.text("Stop Tracking")) { controller.untrack(report.incident) }
                             }
                         }
                     }

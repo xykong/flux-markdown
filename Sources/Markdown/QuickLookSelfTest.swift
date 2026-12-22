@@ -3,10 +3,12 @@ import Combine
 import QuickLookUI
 
 /// User-initiated actual QuickLook preview. No default editor changes, cache deletion or content collection.
-final class QuickLookSelfTest: ObservableObject {
+final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
     enum Outcome: Equatable {
         case passed
         case unconfirmed
+        case setupFailed
+        case cancelled
         case alreadyRunning
     }
 
@@ -21,6 +23,14 @@ final class QuickLookSelfTest: ObservableObject {
     private var generation = UUID()
     private var completion: ((Outcome) -> Void)?
     private var attempts = 0
+    private var isProgrammaticClose = false
+
+    /// Test-injectable UserDefaults store so tests never write `quickLookLastProbe*` into `UserDefaults.standard`.
+    var defaultsStoreForTesting: UserDefaults?
+    /// Test-injectable poll runner `(token, nonce, startDate, completion)` for deterministic cancellation/outcome tests (H7-23).
+    var pollRunnerForTesting: ((String, String, Date, @escaping (Bool) -> Void) -> Void)?
+
+    private var defaultsStore: UserDefaults { defaultsStoreForTesting ?? .standard }
 
     @discardableResult
     func bringToFrontIfRunning() -> Bool {
@@ -65,8 +75,9 @@ final class QuickLookSelfTest: ObservableObject {
                                   styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
             window.title = NSLocalizedString("Test Quick Look", comment: "QuickLook self-test")
             window.isReleasedWhenClosed = false
+            window.delegate = self
             guard let preview = QLPreviewView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), style: .normal) else {
-                finish(false); return
+                finish(.setupFailed); return
             }
             self.window = window; self.preview = preview
             preview.autoresizingMask = [.width, .height]
@@ -75,16 +86,62 @@ final class QuickLookSelfTest: ObservableObject {
             window.center(); window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             poll()
-        } catch { finish(false) }
+        } catch { finish(.setupFailed) }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard !isProgrammaticClose,
+              let closedWindow = notification.object as? NSWindow,
+              closedWindow === self.window,
+              self.completion != nil else { return }
+        // User explicitly closed the self-test window: cancel cleanly, preserve previous result,
+        // clean up temporary fixture, and do not show a failure prompt (H7-23).
+        cancelFromUserClose()
+    }
+
+    /// Exposed internally for deterministic testing of user window closure before/during polling (H7-23).
+    func simulateUserWindowCloseForTesting() {
+        cancelFromUserClose()
+    }
+
+    private func cancelFromUserClose() {
+        let completion = self.completion
+        self.completion = nil
+        isRunning = false
+        generation = UUID()
+        preview?.close()
+        preview = nil
+        if let activeWindow = window {
+            activeWindow.delegate = nil
+            isProgrammaticClose = true
+            activeWindow.close()
+            isProgrammaticClose = false
+        }
+        window = nil
+        if let directory { try? FileManager.default.removeItem(at: directory) }
+        directory = nil
+        completion?(.cancelled)
     }
 
     private func poll() {
         let generation = self.generation, token = self.token, nonce = self.runID.uuidString, startDate = self.runStartDate
+        if let testRunner = pollRunnerForTesting {
+            attempts += 1
+            testRunner(token, nonce, startDate) { [weak self] success in
+                DispatchQueue.main.async {
+                    guard let self, generation == self.generation, self.completion != nil else { return }
+                    if success { self.finish(.passed) }
+                    else if self.attempts >= 8 { self.finish(.unconfirmed) }
+                    else { self.poll() }
+                }
+            }
+            return
+        }
         let extensionURL = Bundle.main.bundleURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
         guard let bundle = Bundle(url: extensionURL), let executableURL = bundle.executableURL,
               let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
               let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String else {
-            finish(false); return
+            finish(.setupFailed); return
         }
         attempts += 1
         let startFormatter = DateFormatter()
@@ -105,25 +162,34 @@ final class QuickLookSelfTest: ObservableObject {
             )
             DispatchQueue.main.async {
                 guard generation == self.generation, self.completion != nil else { return }
-                if success { self.finish(true) }
-                else if self.attempts >= 8 || self.window?.isVisible != true { self.finish(false) }
+                if success { self.finish(.passed) }
+                else if self.attempts >= 8 { self.finish(.unconfirmed) }
+                else if self.window?.isVisible != true { self.cancelFromUserClose() }
                 else { self.poll() }
             }
         }
     }
 
-    private func finish(_ passed: Bool) {
+    private func finish(_ outcome: Outcome) {
         let completion = self.completion; self.completion = nil
         isRunning = false
         generation = UUID()
         preview?.close(); preview = nil
-        window?.close(); window = nil
+        if let activeWindow = window {
+            activeWindow.delegate = nil
+            isProgrammaticClose = true
+            activeWindow.close()
+            isProgrammaticClose = false
+        }
+        window = nil
         if let directory { try? FileManager.default.removeItem(at: directory) }
         directory = nil
-        UserDefaults.standard.set(passed ? "rendered" : "unconfirmed", forKey: "quickLookLastProbeResult")
-        UserDefaults.standard.set(Date(), forKey: "quickLookLastProbeDate")
-        UserDefaults.standard.set(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString"), forKey: "quickLookLastProbeVersion")
-        completion?(passed ? .passed : .unconfirmed)
+        if outcome == .passed || outcome == .unconfirmed {
+            defaultsStore.set(outcome == .passed ? "rendered" : "unconfirmed", forKey: "quickLookLastProbeResult")
+            defaultsStore.set(Date(), forKey: "quickLookLastProbeDate")
+            defaultsStore.set(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString"), forKey: "quickLookLastProbeVersion")
+        }
+        completion?(outcome)
     }
 
     /// Test hook to simulate an active run without launching QLPreviewView or writing UserDefaults.
@@ -136,10 +202,17 @@ final class QuickLookSelfTest: ObservableObject {
         if bringToFrontIfRunning() { return }
         startWithOutcome { outcome in
             switch outcome {
-            case .alreadyRunning:
+            case .alreadyRunning, .cancelled:
                 return
+            case .setupFailed:
+                let incident = ErrorFeedback.capture(.quickLook, stage: "self-test-setup")
+                if let presentFailure {
+                    presentFailure(incident)
+                } else {
+                    ErrorFeedback.present(incident, recoveryTitle: "Try Again", recovery: { self.show() })
+                }
             case .unconfirmed:
-                let incident = ErrorFeedback.capture(.quickLook)
+                let incident = ErrorFeedback.capture(.quickLook, stage: "self-test-unconfirmed")
                 if let presentFailure {
                     presentFailure(incident)
                 } else {

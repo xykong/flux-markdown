@@ -62,10 +62,15 @@ public class SharedPreferenceStore {
     private var cache: [String: Any]
     private var dirtyValues: [String: Any] = [:]
     private var dirtyRemovals: Set<String> = []
+    private var dirtyKeyRevisions: [String: UInt64] = [:]
+    private var nextDirtyRevision: UInt64 = 0
     private let fileURL: URL
     private var canWrite: Bool
     private var snapshotState: SnapshotState = .uninitialized
     private let queue = DispatchQueue(label: "com.xykong.Markdown.SharedPreferenceStore")
+    /// Dedicated serial I/O queue so cross-process `flock` waits never block in-memory reads
+    /// or the main thread during debounced saves / relaunch persistence (H7-12).
+    private let ioQueue = DispatchQueue(label: "com.xykong.Markdown.SharedPreferenceStore.IO", qos: .utility)
 
     /// Retained for source compatibility; both host and extension now use fast
     /// stat-fingerprint (inode + nanosecond mtime/ctime + size) invalidation.
@@ -405,12 +410,16 @@ public class SharedPreferenceStore {
         cache[key] = value
         dirtyValues[key] = value
         dirtyRemovals.remove(key)
+        nextDirtyRevision &+= 1
+        dirtyKeyRevisions[key] = nextDirtyRevision
     }
 
     private func removeDirtyLocked(forKey key: String) {
         _ = cache.removeValue(forKey: key)
         dirtyValues.removeValue(forKey: key)
         dirtyRemovals.insert(key)
+        nextDirtyRevision &+= 1
+        dirtyKeyRevisions[key] = nextDirtyRevision
     }
 
     public func set(_ value: String, forKey key: String) {
@@ -441,10 +450,25 @@ public class SharedPreferenceStore {
         queue.sync { removeDirtyLocked(forKey: key) }
     }
 
-    /// Flush in-memory cache to disk. No-op for the sandboxed extension.
+    /// Flush in-memory cache to disk synchronously on the serial I/O worker. No-op for the sandboxed extension.
     @discardableResult
     public func synchronize() -> Bool {
-        queue.sync { _synchronizeUnsafe() }
+        ioQueue.sync { _synchronizeOnIOQueue() }
+    }
+
+    /// Flushes dirty preferences asynchronously on the dedicated serial I/O worker without
+    /// blocking the main thread on cross-process `flock` contention (H7-12).
+    public func synchronizeAsync(completion: ((Bool) -> Void)? = nil) {
+        ioQueue.async { [weak self] in
+            guard let self else {
+                if let completion { DispatchQueue.main.async { completion(false) } }
+                return
+            }
+            let saved = self._synchronizeOnIOQueue()
+            if let completion {
+                DispatchQueue.main.async { completion(saved) }
+            }
+        }
     }
 
     // MARK: - Private
@@ -471,12 +495,16 @@ public class SharedPreferenceStore {
         return realHomeDirectory().appendingPathComponent(relativePath)
     }
 
-    /// Must be called within `queue.sync`. Coordinates the entire read, merge, atomic replacement,
-    /// and fingerprint update across instances and processes using a stable advisory lock file.
+    /// Runs strictly on `ioQueue` (never holding `queue` across `flock` or disk I/O) so main-thread
+    /// reads and edits stay responsive even when another process holds the advisory lock (H7-12).
     @discardableResult
-    private func _synchronizeUnsafe() -> Bool {
-        guard ensureWritableLocked() else { return false }
-        if dirtyValues.isEmpty && dirtyRemovals.isEmpty {
+    private func _synchronizeOnIOQueue() -> Bool {
+        let snapshot: (values: [String: Any], removals: Set<String>, revisions: [String: UInt64], cacheFallback: [String: Any], writable: Bool) = queue.sync {
+            let writable = ensureWritableLocked()
+            return (dirtyValues, dirtyRemovals, dirtyKeyRevisions, cache, writable)
+        }
+        guard snapshot.writable else { return false }
+        if snapshot.values.isEmpty && snapshot.removals.isEmpty {
             return true
         }
 
@@ -500,13 +528,13 @@ public class SharedPreferenceStore {
             case .absent:
                 merged = [:]
             case .corruptPlist:
-                merged = cache
+                merged = snapshot.cacheFallback
             }
             afterDiskReadBeforeWriteInSynchronize?()
-            for key in dirtyRemovals {
+            for key in snapshot.removals {
                 merged.removeValue(forKey: key)
             }
-            for (key, value) in dirtyValues {
+            for (key, value) in snapshot.values {
                 merged[key] = value
             }
 
@@ -520,13 +548,63 @@ public class SharedPreferenceStore {
             }
 
             let success = (merged as NSDictionary).write(to: fileURL, atomically: true)
+            let newFingerprint = success ? Self.fileFingerprint(of: fileURL) : nil
+            if success {
+                queue.sync {
+                    // Clear ONLY keys whose dirty revision has not advanced since we snapshotted,
+                    // preserving newer edits made while disk I/O or lock acquisition was in flight (H7-12).
+                    for (key, snappedRev) in snapshot.revisions where dirtyKeyRevisions[key] == snappedRev {
+                        dirtyValues.removeValue(forKey: key)
+                        dirtyRemovals.remove(key)
+                        dirtyKeyRevisions.removeValue(forKey: key)
+                    }
+                    var updatedCache = merged
+                    for key in dirtyRemovals { updatedCache.removeValue(forKey: key) }
+                    for (key, value) in dirtyValues { updatedCache[key] = value }
+                    cache = updatedCache
+                    snapshotState = newFingerprint.map { .valid($0) } ?? .uninitialized
+                }
+            } else {
+                os_log("Failed to write preferences to %{private}@", log: logger, type: .error, fileURL.path)
+            }
+            return success
+        } ?? false
+    }
+
+    /// Preserved for internal `migrateFromAppGroupIfNeeded` calls running inside `queue.sync`.
+    @discardableResult
+    private func _synchronizeUnsafe() -> Bool {
+        guard ensureWritableLocked() else { return false }
+        if dirtyValues.isEmpty && dirtyRemovals.isEmpty {
+            return true
+        }
+        return withFileWriteLock {
+            beforeDiskReadInSynchronize?()
+            let outcome: DiskReadOutcome
+            do {
+                outcome = try readDiskDictionaryThrowing()
+            } catch {
+                os_log("Failed to read existing preferences before merge — keeping dirty edits intact",
+                       log: logger, type: .error)
+                return false
+            }
+            var merged: [String: Any]
+            switch outcome {
+            case .loaded(let diskDict): merged = diskDict
+            case .absent: merged = [:]
+            case .corruptPlist: merged = cache
+            }
+            afterDiskReadBeforeWriteInSynchronize?()
+            for key in dirtyRemovals { merged.removeValue(forKey: key) }
+            for (key, value) in dirtyValues { merged[key] = value }
+            guard PropertyListSerialization.propertyList(merged, isValidFor: .xml) else { return false }
+            let success = (merged as NSDictionary).write(to: fileURL, atomically: true)
             if success {
                 cache = merged
                 dirtyValues.removeAll()
                 dirtyRemovals.removeAll()
+                dirtyKeyRevisions.removeAll()
                 snapshotState = Self.fileFingerprint(of: fileURL).map { .valid($0) } ?? .uninitialized
-            } else {
-                os_log("Failed to write preferences to %{private}@", log: logger, type: .error, fileURL.path)
             }
             return success
         } ?? false

@@ -178,9 +178,11 @@ final class UpdateErrorPresentationTests: XCTestCase {
                                 presentAlert: { alert in
             alerts += 1
             XCTAssertEqual(alert.messageText, "Could Not Open Download Page")
-            let field = alert.accessoryView as? NSTextField
+            let field = (alert.accessoryView as? NSTextField)
+                ?? alert.accessoryView?.subviews.compactMap({ $0 as? NSTextField }).first
             XCTAssertEqual(field?.stringValue, UpdateErrorUserDriver.downloadURL.absoluteString)
             XCTAssertEqual(field?.isSelectable, true)
+            XCTAssertTrue(alert.accessoryView?.subviews.contains(where: { $0 is IncidentFeedbackControls }) == true)
             return .alertSecondButtonReturn
         }, openURL: { _ in false })
         var acknowledgements = 0

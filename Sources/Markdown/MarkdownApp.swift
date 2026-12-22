@@ -6,7 +6,18 @@ import os.log
 class AppDelegate: NSObject, NSApplicationDelegate {
     private static let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "App")
     static var isRegisterOnlyLaunch = false
-    let updaterController = AppUpdaterController()
+    /// Test-injectable factory so tests can verify `--register-only` creates zero Sparkle updaters (H7-21).
+    static var updaterFactoryForTesting: (() -> AppUpdaterController)?
+    private var _updaterController: AppUpdaterController?
+
+    /// Constructed lazily ONLY on the normal GUI path so `--register-only` never starts Sparkle (H7-21).
+    var updaterController: AppUpdaterController? {
+        guard !Self.isRegisterOnlyLaunch else { return nil }
+        if _updaterController == nil {
+            _updaterController = Self.updaterFactoryForTesting?() ?? AppUpdaterController()
+        }
+        return _updaterController
+    }
 
     private var launchWelcomeWindow: NSWindowController?
 
@@ -37,6 +48,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        _ = updaterController
         TabMRUController.shared.start()
         DocumentMenuPolicy.startObserving()
         ErrorFeedback.supplementProvider = { incident, completion in
@@ -267,7 +279,9 @@ struct MarkdownApp: App {
             }
             
             CommandGroup(after: .appInfo) {
-                CheckForUpdatesView(updaterController: appDelegate.updaterController)
+                if let updater = appDelegate.updaterController {
+                    CheckForUpdatesView(updaterController: updater)
+                }
             }
 
             CommandGroup(after: .textEditing) {

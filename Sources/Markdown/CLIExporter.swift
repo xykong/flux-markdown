@@ -613,9 +613,27 @@ final class CLIExporter: NSObject {
             case .success(let value):
                 switch RendererExportPreparation.decode(value) {
                 case .ready:
-                    fputs("Capturing PDF via NSPrintOperation…\n", stderr)
-                    DispatchQueue.main.async {
-                        self.runPrintOperation()
+                    if inputURL.pathExtension.lowercased() == "tsv" {
+                        webView.evaluateJavaScript("typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null;") { [weak self] statusVal, _ in
+                            guard let self, !self.isFinished() else { return }
+                            let statusDict = statusVal as? [String: Any]
+                            let rendererLimited = (statusDict?["tsvLimited"] as? Bool == true) || (statusDict?["tsvTruncated"] as? Bool == true)
+                            if let warning = CLIErrorGuidance.formatTSVPreviewWarning(
+                                byteTruncated: self.loadedTruncated,
+                                rendererLimited: rendererLimited
+                            ) {
+                                fputs(warning, stderr)
+                            }
+                            fputs("Capturing PDF via NSPrintOperation…\n", stderr)
+                            DispatchQueue.main.async {
+                                self.runPrintOperation()
+                            }
+                        }
+                    } else {
+                        fputs("Capturing PDF via NSPrintOperation…\n", stderr)
+                        DispatchQueue.main.async {
+                            self.runPrintOperation()
+                        }
                     }
                 case .mathematics:
                     self.finishOnce(
@@ -875,7 +893,14 @@ enum CLIErrorGuidance {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    /// Formats actionable next steps and a prefilled contextual feedback URL for CLI Quick Look repair failures (H6-14).
+    /// Formats an explicit CLI warning whenever a TSV export produced a limited preview
+    /// due to byte truncation (500 KiB), row limit (1,000 rows), or cell budget limits (H7-22).
+    static func formatTSVPreviewWarning(byteTruncated: Bool, rendererLimited: Bool) -> String? {
+        guard byteTruncated || rendererLimited else { return nil }
+        return "Warning: TSV PDF export is a limited preview (row, cell, or 500 KB limit reached); some rows or cells were omitted.\n"
+    }
+
+    /// Formats actionable next steps and a prefilled contextual feedback URL for CLI Quick Look repair failures (H6-14, H7-04).
     static func formatQuickLookRepairFailure(result: QuickLookRepairResult) -> String {
         let stage = result.failureStage ?? "repair-failed"
         var incident = ErrorIncident(
@@ -891,14 +916,17 @@ enum CLIErrorGuidance {
             nextStep = "Reinstall FluxMarkdown from https://github.com/xykong/flux-markdown/releases/latest so the app bundle and Quick Look extension signature are intact."
         } else if result.isSignatureInconclusive {
             nextStep = "Signature verification did not finish cleanly (codesign timed out or could not launch). Retry `FluxMarkdown --repair-quicklook` once system load settles."
-        } else if stage == "preview-order-rollback" || stage == "preview-order-readback" {
+        } else if ["preview-order-rollback", "preview-order-readback", "preview-order-unconfirmed", "preview-order-ledger"].contains(stage) {
             nextStep = "Quick Look preview-order preferences could not be verified or fully rolled back. Check System Settings > Login Items & Extensions > Quick Look and retry `FluxMarkdown --repair-quicklook`."
         } else {
             nextStep = "Retry `FluxMarkdown --repair-quicklook` or run `FluxMarkdown --quicklook-diagnostics` to see which registration step failed."
         }
+        let relatedLine = result.relatedErrorSteps.isEmpty
+            ? ""
+            : "Related earlier errors: \(result.relatedErrorSteps.joined(separator: ", "))\n"
         return """
         Stage: \(stage)
-        Next step: \(nextStep)
+        \(relatedLine)Next step: \(nextStep)
         Report this problem (review before publishing): \(incident.feedbackURL().absoluteString)
         Safe diagnostic summary (no document content or paths):
         \(incident.report)

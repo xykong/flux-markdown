@@ -202,10 +202,12 @@ struct FeedbackFollowUpState: Codable {
         guard matches.count == 1, let index = reports.firstIndex(where: { $0.incident == incident }),
               !reports.contains(where: { $0.incident != incident && $0.issue?.number == matches[0].number }) else { throw FeedbackStateError.association }
         if let existing = reports[index].issue, existing.number != matches[0].number { throw FeedbackStateError.association }
-        // Discard full GitHub Issue body after matching so linked reports never bloat local storage.
+        // Discard full GitHub Issue body after matching so linked reports never bloat local storage,
+        // and clear any obsolete association conflict once a valid new Issue is linked (H7-24).
         var stored = matches[0]
         stored.body = ""
         reports[index].issue = stored
+        reports[index].conflictingIssue = nil
         compactForStorage()
     }
     mutating func merge(number: Int, replies: [FeedbackReply]) {

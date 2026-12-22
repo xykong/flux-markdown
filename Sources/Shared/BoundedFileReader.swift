@@ -920,6 +920,13 @@ enum BoundedFileReader {
             self.modifiedNsec = st.st_mtimespec.tv_nsec
         }
 
+        init(identity: FileIdentity, size: UInt64, modifiedSec: Int, modifiedNsec: Int) {
+            self.identity = identity
+            self.size = size
+            self.modifiedSec = modifiedSec
+            self.modifiedNsec = modifiedNsec
+        }
+
         var modificationDate: Date {
             Date(timeIntervalSince1970: TimeInterval(modifiedSec) + TimeInterval(modifiedNsec) / 1_000_000_000.0)
         }
@@ -1317,6 +1324,15 @@ struct PreviewFileRevision: Equatable {
     fileprivate let flags: UInt32
 
     var identity: FileIdentity { FileIdentity(device: device, inode: inode) }
+
+    var fileRevisionSnapshot: BoundedFileReader.FileRevisionSnapshot {
+        BoundedFileReader.FileRevisionSnapshot(
+            identity: identity,
+            size: size,
+            modifiedSec: modified.tv_sec,
+            modifiedNsec: modified.tv_nsec
+        )
+    }
 
     func hasSameIdentity(as other: PreviewFileRevision) -> Bool {
         device == other.device && inode == other.inode

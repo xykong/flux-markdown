@@ -52,7 +52,7 @@ final class UpdateErrorUserDriver: SPUStandardUserDriver {
             let fallback = NSAlert()
             fallback.messageText = NSLocalizedString("Could Not Open Download Page", comment: "Browser launch failure")
             fallback.informativeText = NSLocalizedString("Copy the download link and paste it into your browser to download the latest version.", comment: "Manual browser fallback")
-            fallback.accessoryView = downloadAddress()
+            fallback.accessoryView = downloadAddress(for: draft)
             fallback.addButton(withTitle: NSLocalizedString("Copy Download Link", comment: "Copy official download address"))
             fallback.addButton(withTitle: NSLocalizedString("Close", comment: "Close recovery window"))
             fallback.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
@@ -68,7 +68,7 @@ final class UpdateErrorUserDriver: SPUStandardUserDriver {
                     let retryAlert = NSAlert()
                     retryAlert.messageText = NSLocalizedString("Could Not Open Download Page", comment: "Browser launch failure")
                     retryAlert.informativeText = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.")
-                    retryAlert.accessoryView = downloadAddress()
+                    retryAlert.accessoryView = downloadAddress(for: draft)
                     retryAlert.addButton(withTitle: NSLocalizedString("Copy Download Link", comment: "Copy official download address"))
                     retryAlert.addButton(withTitle: NSLocalizedString("Close", comment: "Close recovery window"))
                     retryAlert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
@@ -82,7 +82,7 @@ final class UpdateErrorUserDriver: SPUStandardUserDriver {
                             let finalAlert = NSAlert()
                             finalAlert.messageText = NSLocalizedString("Could Not Open Download Page", comment: "Browser launch failure")
                             finalAlert.informativeText = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.")
-                            finalAlert.accessoryView = downloadAddress()
+                            finalAlert.accessoryView = downloadAddress(for: draft)
                             finalAlert.addButton(withTitle: NSLocalizedString("Close", comment: "Close recovery window"))
                             finalAlert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
                             if presentAlert(finalAlert) == .alertSecondButtonReturn {
@@ -99,11 +99,11 @@ final class UpdateErrorUserDriver: SPUStandardUserDriver {
         }
     }
 
-    private func downloadAddress() -> NSTextField {
-        let field = NSTextField(wrappingLabelWithString: Self.downloadURL.absoluteString)
-        field.isSelectable = true
-        field.frame = NSRect(x: 0, y: 0, width: 420, height: 40)
-        return field
+    private func downloadAddress(for draft: IncidentDraft) -> NSView {
+        IncidentFeedbackControls.makeFallbackAccessory(
+            address: Self.downloadURL.absoluteString,
+            draft: draft
+        )
     }
 }
 

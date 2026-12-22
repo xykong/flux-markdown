@@ -205,12 +205,35 @@ struct WelcomeView: View {
         }
     }
 
-    private func reportOpenFailure(_ error: Error, for url: URL? = nil) {
+    /// Aggregates per-item failures from a multi-file open/drop batch so every failure is accounted for
+    /// without dropping subsequent errors or leaking private file names into default diagnostics (H7-25).
+    static func summarizeBatchFailures(_ failures: [(error: Error, url: URL?)]) -> (primary: (error: Error, url: URL?), summaryGuidance: String)? {
+        guard let first = failures.first else { return nil }
+        guard failures.count > 1 else { return nil }
+        let guidance = String(
+            format: NSLocalizedString("%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files.", comment: "Batch open failure summary"),
+            failures.count
+        )
+        return (primary: first, summaryGuidance: guidance)
+    }
+
+    private func reportOpenFailure(_ error: Error, for url: URL? = nil, guidanceOverride: String? = nil) {
         DocumentOpenSupport.captureOpenFailureAsync(error, for: url) { incident in
             let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: url) {
                 openFilePicker()
             }
-            ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+            ErrorFeedback.present(incident, guidance: guidanceOverride, recoveryTitle: recovery.title, recovery: recovery.action)
+        }
+    }
+
+    private func reportBatchFailures(_ failures: [(error: Error, url: URL?)]) {
+        guard !failures.isEmpty else { return }
+        if failures.count == 1, let single = failures.first {
+            reportOpenFailure(single.error, for: single.url)
+            return
+        }
+        if let summary = Self.summarizeBatchFailures(failures) {
+            reportOpenFailure(summary.primary.error, for: nil, guidanceOverride: summary.summaryGuidance)
         }
     }
 
@@ -222,14 +245,14 @@ struct WelcomeView: View {
         let group = DispatchGroup()
         let lock = NSLock()
         var urls: [URL] = []
-        var firstError: Error?
+        var providerFailures: [(error: Error, url: URL?)] = []
 
         for provider in fileProviders {
             group.enter()
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, error in
                 defer { group.leave() }
                 if let error {
-                    lock.lock(); if firstError == nil { firstError = error }; lock.unlock()
+                    lock.lock(); providerFailures.append((error, nil)); lock.unlock()
                     return
                 }
                 let url: URL?
@@ -246,46 +269,40 @@ struct WelcomeView: View {
                     lock.lock(); urls.append(url); lock.unlock()
                 } else {
                     let invalidError = CocoaError(.fileReadUnsupportedScheme)
-                    lock.lock(); if firstError == nil { firstError = invalidError }; lock.unlock()
+                    lock.lock(); providerFailures.append((invalidError, nil)); lock.unlock()
                 }
             }
         }
 
         group.notify(queue: .main) {
             if !urls.isEmpty {
-                open(urls: urls, initialFailure: firstError)
+                open(urls: urls, initialFailures: providerFailures)
             } else {
                 isOpening = false
-                if let firstError {
-                    reportOpenFailure(firstError)
-                }
+                reportBatchFailures(providerFailures)
             }
         }
         return true
     }
 
-    private func open(urls: [URL], initialFailure: Error? = nil) {
+    private func open(urls: [URL], initialFailures: [(error: Error, url: URL?)] = []) {
         guard !urls.isEmpty else {
             isOpening = false
-            if let initialFailure {
-                reportOpenFailure(initialFailure)
-            }
+            reportBatchFailures(initialFailures)
             return
         }
 
         var remaining = urls.count
-        var firstFailure: (error: Error, url: URL?)? = initialFailure.map { ($0, nil) }
+        var failures: [(error: Error, url: URL?)] = initialFailures
         func finishOne(error: Error?, url: URL?) {
-            if let error, firstFailure == nil {
-                firstFailure = (error, url)
+            if let error {
+                failures.append((error, url))
             }
             remaining -= 1
             guard remaining <= 0 else { return }
             isOpening = false
             closeIfAnyDocumentIsOpen()
-            if let failure = firstFailure {
-                reportOpenFailure(failure.error, for: failure.url)
-            }
+            reportBatchFailures(failures)
         }
 
         for url in urls {

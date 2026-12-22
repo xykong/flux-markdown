@@ -108,7 +108,7 @@ struct SettingsView: View {
                             if let incident = preference.lastSaveFailureIncident {
                                 PreferenceSaveFailureBanner(
                                     incident: incident,
-                                    onRetry: { _ = preference.retrySaveSharedPreferences() },
+                                    onRetry: { preference.retrySaveSharedPreferencesAsync() },
                                     onReport: { ErrorFeedback.report(IncidentDraft(incident)) },
                                     onReview: { ErrorFeedback.report(IncidentDraft(incident), review: true) }
                                 )
@@ -143,6 +143,7 @@ struct SettingsView: View {
                 Image(systemName: icon)
                     .font(.system(size: 13, weight: .medium))
                     .frame(width: 18)
+                    .accessibilityHidden(true)
                 Text(title)
                     .font(.system(size: 13))
                 Spacer()
@@ -150,6 +151,8 @@ struct SettingsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(PlainButtonStyle())
+        .accessibilityLabel(Text(title))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .padding(.vertical, 4)
         .padding(.horizontal, 6)
         .background(
@@ -322,60 +325,61 @@ struct AppearanceSettingsView: View {
     }
 
     private func relaunchApp() {
-        // Force-flush both the shared preference store (0.3s debounced) and the
-        // standard user defaults (where AppleLanguages lives) so the spawned
-        // instance reads the current picker selection, not a stale value.
-        guard AppearancePreference.shared.flushSharedPreferences() else {
-            let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "preference-save")
-            ErrorFeedback.present(
-                incident,
-                recoveryTitle: "Try Again",
-                recovery: {
-                    relaunchApp()
-                }
-            )
-            return
-        }
-        UserDefaults.standard.synchronize()
+        // Flush shared preferences asynchronously off the main thread before spawning the replacement
+        // process so cross-process `flock` contention never freezes the UI thread (H7-12).
+        AppearancePreference.shared.flushSharedPreferencesAsync { saved in
+            guard saved else {
+                let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "preference-save")
+                ErrorFeedback.present(
+                    incident,
+                    recoveryTitle: "Try Again",
+                    recovery: {
+                        relaunchApp()
+                    }
+                )
+                return
+            }
+            UserDefaults.standard.synchronize()
 
-        let bundleURL = Bundle.main.bundleURL
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        task.arguments = ["-n", "-a", bundleURL.path]
+            let bundleURL = Bundle.main.bundleURL
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            task.arguments = ["-n", "-a", bundleURL.path]
 
-        let lock = NSLock()
-        var completed = false
-        func finish(succeeded: Bool, error: Error?) {
-            lock.lock()
-            guard !completed else { lock.unlock(); return }
-            completed = true
-            lock.unlock()
-            DispatchQueue.main.async {
-                if succeeded {
-                    NSApp.terminate(nil)
-                } else {
-                    presentRelaunchFailure(error: error)
+            let lock = NSLock()
+            var completed = false
+            func finish(succeeded: Bool, error: Error?) {
+                lock.lock()
+                guard !completed else { lock.unlock(); return }
+                completed = true
+                lock.unlock()
+                DispatchQueue.main.async {
+                    if succeeded {
+                        NSApp.terminate(nil)
+                    } else {
+                        presentRelaunchFailure(error: error)
+                    }
                 }
             }
-        }
 
-        let timeout = DispatchWorkItem {
-            if task.isRunning {
-                task.terminate()
+            let timeout = DispatchWorkItem {
+                if task.isRunning {
+                    task.terminate()
+                }
+                finish(succeeded: false, error: nil)
             }
-            finish(succeeded: false, error: nil)
-        }
-        task.terminationHandler = { process in
-            timeout.cancel()
-            finish(succeeded: process.terminationStatus == 0, error: nil)
-        }
+            task.terminationHandler = { process in
+                timeout.cancel()
+                finish(succeeded: process.terminationStatus == 0, error: nil)
+            }
 
-        do {
-            try task.run()
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 5, execute: timeout)
-        } catch {
-            timeout.cancel()
-            finish(succeeded: false, error: error)
+            do {
+                try task.run()
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 5, execute: timeout)
+            } catch {
+                timeout.cancel()
+                finish(succeeded: false, error: error)
+            }
         }
     }
 
@@ -387,16 +391,18 @@ struct AppearanceSettingsView: View {
     }
 
     private func LanguageOptionRow(label: String, value: String, current: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        let isSelected = current == value
+        return Button(action: action) {
             HStack(spacing: 10) {
                 Text(label)
                     .font(.system(size: 13))
                     .foregroundColor(.primary)
                 Spacer()
-                if current == value {
+                if isSelected {
                     Image(systemName: "checkmark")
                         .foregroundColor(.accentColor)
                         .font(.system(size: 11, weight: .semibold))
+                        .accessibilityHidden(true)
                 }
             }
             .padding(.horizontal, 12)
@@ -404,6 +410,8 @@ struct AppearanceSettingsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(PlainButtonStyle())
+        .accessibilityLabel(Text(label))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func ThemeOptionButton(mode: AppearanceMode, icon: String, label: String, current: AppearanceMode, action: @escaping () -> Void) -> some View {
@@ -699,12 +707,14 @@ struct EditorSettingsView: View {
     }
 
     private func CodeThemeRow(name: String, id: String, color: Color) -> some View {
-        Button(action: { preference.codeHighlightTheme = id }) {
+        let isSelected = preference.codeHighlightTheme == id
+        return Button(action: { preference.codeHighlightTheme = id }) {
             HStack(spacing: 10) {
                 Circle()
                     .fill(color)
                     .frame(width: 12, height: 12)
                     .overlay(Circle().stroke(Color(NSColor.separatorColor), lineWidth: 0.5))
+                    .accessibilityHidden(true)
 
                 Text(name)
                     .font(.system(size: 13))
@@ -712,10 +722,11 @@ struct EditorSettingsView: View {
 
                 Spacer()
 
-                if preference.codeHighlightTheme == id {
+                if isSelected {
                     Image(systemName: "checkmark")
                         .foregroundColor(.accentColor)
                         .font(.system(size: 11, weight: .semibold))
+                        .accessibilityHidden(true)
                 }
             }
             .padding(.horizontal, 12)
@@ -723,6 +734,8 @@ struct EditorSettingsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(PlainButtonStyle())
+        .accessibilityLabel(Text(name))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -783,37 +796,76 @@ private struct PreferenceSaveFailureBanner: View {
 
 struct UsageTelemetrySetting: View {
     let telemetry: UsageTelemetry
-    @State private var enabled: Bool
+    @State private var availability: UsageTelemetry.AvailabilityState
+    @State private var showDetails = false
 
     init(telemetry: UsageTelemetry = .shared) {
         self.telemetry = telemetry
-        self._enabled = State(initialValue: telemetry.enabled)
+        self._availability = State(initialValue: telemetry.availabilityState)
+    }
+
+    private var isEnabled: Bool {
+        if case .enabled = availability { return true }
+        return false
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Toggle(NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting"),
-                isOn: Binding(get: { enabled }, set: { newValue in
-                    if telemetry.setEnabled(newValue) {
-                        enabled = newValue
-                    } else {
-                        UsageTelemetry.showPreferenceFailure(requestedEnabled: newValue, telemetry: telemetry, onSuccess: { persisted in
-                            enabled = persisted
-                        })
+            if availability == .unavailable {
+                // Distinguish unreadable/contended telemetry state from an explicit Off opt-out (H7-19).
+                Text(NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting"))
+                    .font(.system(size: 13, weight: .medium))
+                Text(NSLocalizedString("Usage statistics status could not be read. Try again or turn statistics off explicitly.", comment: "Telemetry unavailable state"))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button(NSLocalizedString("Try Again", comment: "Retry reading telemetry preference")) {
+                        availability = telemetry.availabilityState
                     }
-                }))
-            Text(NSLocalizedString("Share system/app versions, system timezone, daily reading time and view counts. No document names or contents. Uploads occur at most hourly while in use.", comment: "Telemetry disclosure"))
+                    Button(NSLocalizedString("Turn Off Usage Statistics", comment: "Telemetry action")) {
+                        if telemetry.setEnabled(false) {
+                            availability = .disabled
+                        } else {
+                            UsageTelemetry.showPreferenceFailure(requestedEnabled: false, telemetry: telemetry, onSuccess: { _ in
+                                availability = telemetry.availabilityState
+                            })
+                        }
+                    }
+                }
+            } else {
+                Toggle(NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting"),
+                    isOn: Binding(get: { isEnabled }, set: { newValue in
+                        if telemetry.setEnabled(newValue) {
+                            availability = telemetry.availabilityState
+                        } else {
+                            UsageTelemetry.showPreferenceFailure(requestedEnabled: newValue, telemetry: telemetry, onSuccess: { _ in
+                                availability = telemetry.availabilityState
+                            })
+                        }
+                    }))
+            }
+            Text(NSLocalizedString("Share a random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. Uploads occur at most hourly while in use.", comment: "Telemetry disclosure"))
                 .font(.caption).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            DisclosureGroup(NSLocalizedString("What is shared…", comment: "Telemetry details disclosure"), isExpanded: $showDetails) {
+                Text(NSLocalizedString("Included fields: random installation UUID (reset when turned off and back on), app version, macOS version, CPU architecture, timezone, upload timestamp, daily active seconds and view counts by source (app or Quick Look), and one-time first-use lifecycle event metadata (event ID, timestamp, source, identity origin). Document paths, titles, and contents are never collected.", comment: "Telemetry field details"))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 2)
+            }
+            .font(.caption)
         }
-        .onAppear { enabled = telemetry.enabled }
+        .onAppear { availability = telemetry.availabilityState }
         .onReceive(NotificationCenter.default.publisher(for: UsageTelemetry.settingsChanged)) { _ in
-            enabled = telemetry.enabled
+            availability = telemetry.availabilityState
         }
         .onReceive(DistributedNotificationCenter.default().publisher(for: UsageTelemetry.distributedSettingsChanged)) { _ in
-            enabled = telemetry.enabled
+            availability = telemetry.availabilityState
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            enabled = telemetry.enabled
+            availability = telemetry.availabilityState
         }
     }
 }

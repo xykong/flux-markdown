@@ -316,7 +316,11 @@ final class Round3HostAppTests: XCTestCase {
         driver.showUpdaterError(NSError(domain: "SUSparkleErrorDomain", code: 1001)) { ackCount += 1 }
         XCTAssertEqual(ackCount, 1, "Sparkle acknowledgement must be called strictly once")
         XCTAssertEqual(updaterAlerts.count, 3, "Initial fallback + retry alert + final selectable-URL feedback alert")
-        XCTAssertTrue((updaterAlerts.last?.accessoryView as? NSTextField)?.isSelectable == true)
+        let lastAccessory = updaterAlerts.last?.accessoryView
+        let selectableURLField = (lastAccessory as? NSTextField)
+            ?? lastAccessory?.subviews.compactMap({ $0 as? NSTextField }).first
+        XCTAssertTrue(selectableURLField?.isSelectable == true)
+        XCTAssertTrue(lastAccessory?.subviews.contains(where: { $0 is IncidentFeedbackControls }) == true)
     }
 
     // MARK: - H23: QuickLookRepairResult separates launch failure / timeout from invalid bundle signature

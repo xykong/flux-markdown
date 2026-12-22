@@ -74,6 +74,12 @@ final class DocumentPositionStore {
         while order.count > 100 { requests.removeValue(forKey: order.removeFirst()) }
         return id
     }
+    func peek(for url: URL) -> (id: UUID, position: DocumentPosition)? {
+        lock.lock(); defer { lock.unlock() }
+        let path = key(url)
+        guard let entry = requests[path] else { return nil }
+        return (id: entry.0, position: entry.1)
+    }
     func consume(for url: URL) -> DocumentPosition? {
         lock.lock(); defer { lock.unlock() }
         let path = key(url)

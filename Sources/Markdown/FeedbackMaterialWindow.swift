@@ -162,10 +162,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     private func updateActionAvailability() {
-        let hasSelection = activeSlot != nil && !isChoosingDocument
+        let busy = isChoosingDocument || isValidatingResources
+        let hasSelection = activeSlot != nil && !busy
         saveButton.isEnabled = hasSelection && zipCancelFlag == nil
         openPageButton.isEnabled = hasSelection
-        showZIPButton.isEnabled = !isChoosingDocument && packageURL != nil && packageSelectionRevision == resourceSelectionRevision
+        showZIPButton.isEnabled = !busy && packageURL != nil && packageSelectionRevision == resourceSelectionRevision
         // Keep Restore Previous Document available whenever a prior edited document is saved,
         // including across mode switches and cancelled pickers (H09).
         restoreDocumentButton.isHidden = (previousDocumentSlot == nil) || isChoosingDocument
@@ -358,6 +359,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         beginChooseDocument(url)
     }
 
+    /// Tracks the in-flight async resource validation revision so package/handoff actions wait
+    /// until validation settles instead of handing off stale resources (H7-11).
+    private var validatingResourceSelectionRevision: UInt64?
+    var isValidatingResources: Bool { validatingResourceSelectionRevision != nil }
+
     /// Exposed internally for deterministic testing of overlapping resource validations and removals.
     func applyResourceSelectionAsync(
         _ selectedURLs: [URL],
@@ -372,6 +378,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
         resourceSelectionRevision &+= 1
         let capturedSelectionRev = resourceSelectionRevision
+        validatingResourceSelectionRevision = capturedSelectionRev
+        invalidatePendingZIP(clearStatusMessage: false)
+        updateActionAvailability()
         let text = doc.text
         let incidentID = draft.incident.id
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -382,12 +391,19 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 valid = (try? FeedbackReproduction.prepare(source: text, mode: "document", diagnostics: "", incident: incidentID, originalURL: originalURL, resources: selectedURLs)) != nil
             }
             DispatchQueue.main.async {
-                guard let self,
-                      !self.isClosed,
+                guard let self else {
+                    completion?(false)
+                    return
+                }
+                if self.validatingResourceSelectionRevision == capturedSelectionRev {
+                    self.validatingResourceSelectionRevision = nil
+                }
+                guard !self.isClosed,
                       self.resourceSelectionRevision == capturedSelectionRev,
                       self.activeModeIndex == 1,
                       var currentDoc = self.documentSlot,
                       currentDoc.originalURL == originalURL else {
+                    self.updateActionAvailability()
                     completion?(false)
                     return
                 }
@@ -396,9 +412,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.documentSlot = currentDoc
                     self.invalidatePendingZIP()
                     self.updateFiles()
+                    self.updateActionAvailability()
                     completion?(true)
                 } else {
                     self.status.stringValue = ErrorFeedback.text("Select only files referenced by this document inside its folder, without symbolic links, within the 20 MB limit.")
+                    self.updateActionAvailability()
                     completion?(false)
                 }
             }
@@ -418,6 +436,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     @objc func removeResources() {
         resourceSelectionRevision &+= 1
+        validatingResourceSelectionRevision = nil
         if activeModeIndex == 1, var doc = documentSlot {
             doc.resources = []
             documentSlot = doc
@@ -426,6 +445,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
         invalidatePendingZIP()
         updateFiles()
+        updateActionAvailability()
     }
 
     private func updateFiles() {
@@ -442,7 +462,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         completion: ((Result<URL, Error>) -> Void)? = nil
     ) {
         let targetSelectionRev = expectedSelectionRevision ?? resourceSelectionRevision
-        guard !isChoosingDocument, resourceSelectionRevision == targetSelectionRev else {
+        guard !isChoosingDocument, !isValidatingResources, resourceSelectionRevision == targetSelectionRev else {
             completion?(.failure(CancellationError()))
             return
         }
@@ -487,7 +507,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     @objc private func saveZIP() {
-        guard !isChoosingDocument else { return }
+        guard !isChoosingDocument, !isValidatingResources else { return }
         commitCurrentEditorText()
         guard let slot = activeSlot else {
             status.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
@@ -566,6 +586,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     @objc private func showZIP() {
         guard !isChoosingDocument,
+              !isValidatingResources,
               let url = packageURL,
               packageSelectionRevision == resourceSelectionRevision,
               FileManager.default.fileExists(atPath: url.path) else {
@@ -576,7 +597,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     @objc func openPage() {
-        guard !isChoosingDocument else { return }
+        guard !isChoosingDocument, !isValidatingResources else { return }
         commitCurrentEditorText()
         guard let slot = activeSlot else {
             status.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
@@ -614,6 +635,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     func windowWillClose(_ notification: Notification) {
         isClosed = true
         isChoosingDocument = false
+        validatingResourceSelectionRevision = nil
         activeDocumentChooseToken &+= 1
         resourceSelectionRevision &+= 1
         invalidatePendingZIP()

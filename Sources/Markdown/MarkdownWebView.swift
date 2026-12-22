@@ -432,6 +432,11 @@ struct MarkdownWebView: NSViewRepresentable {
         private var lastNativeToolbarWidth: Int = 296
         private var lastRenderedContent: String = ""
         private var lastRenderedFileURL: URL?
+        /// Tracks the last resolved appearance actually applied to the WebView so no-op `updateNSView`
+        /// passes skip redundant `window.updateTheme(...)` calls that would abort in-flight HTML exports (H7-06).
+        private var lastAppliedResolvedAppearance: (mode: AppearanceMode, resolvedTheme: String)?
+        private var activeRenderAnalysisTask: Task<Void, Never>?
+        private var activeOverlayWaitSearchID: UUID?
         private let pollingInterval: TimeInterval = 2.0
         private var hasAppliedInitialZoomReset: Bool = false
         private let renderVersion = RenderVersionCounter()
@@ -542,14 +547,74 @@ struct MarkdownWebView: NSViewRepresentable {
                     }
                 }
             }
-            if DocumentPositionStore.searchRequests.consume(for: fileURL) != nil {
-                webView.window?.makeFirstResponder(webView)
-                webView.evaluateJavaScript("window.showSearch && window.showSearch();") { [weak self] _, error in
-                    if let error {
-                        let nsError = error as NSError
-                        os_log("Document search failed (domain=%{public}@ code=%ld)", log: self?.logger ?? .default,
-                               type: .error, nsError.domain, nsError.code)
+            if let pendingSearch = DocumentPositionStore.searchRequests.peek(for: fileURL) {
+                attemptPendingSearch(in: webView, for: fileURL, requestID: pendingSearch.id)
+            }
+        }
+
+        /// Attempts to show search for a pending handoff request without consuming it when a modal
+        /// overlay (Help or Diagram Focus) is open; retries once automatically when the overlay closes (H7-08).
+        internal func attemptPendingSearch(
+            in webView: WKWebView,
+            for fileURL: URL,
+            requestID: UUID,
+            evaluator: ((String, @escaping (Any?, Error?) -> Void) -> Void)? = nil
+        ) {
+            let runEval: (String, @escaping (Any?, Error?) -> Void) -> Void = evaluator ?? { js, cb in
+                webView.evaluateJavaScript(js, completionHandler: cb)
+            }
+            webView.window?.makeFirstResponder(webView)
+            runEval("typeof window.showSearch === 'function' ? window.showSearch() : false;") { [weak self, weak webView] value, error in
+                if let error {
+                    let nsError = error as NSError
+                    os_log("Document search failed (domain=%{public}@ code=%ld)", log: self?.logger ?? .default,
+                           type: .error, nsError.domain, nsError.code)
+                    return
+                }
+                if (value as? Bool) == true {
+                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID)
+                    if self?.activeOverlayWaitSearchID == requestID {
+                        self?.activeOverlayWaitSearchID = nil
                     }
+                    return
+                }
+                // Blocked by an active modal overlay (Help or Diagram Focus): preserve requestID in
+                // DocumentPositionStore.searchRequests so a newer request can supersede it, and wait once
+                // for the overlay to close before retrying (H7-08).
+                guard let self, let webView, evaluator == nil else { return }
+                guard self.activeOverlayWaitSearchID != requestID else { return }
+                self.activeOverlayWaitSearchID = requestID
+                let waitJS = """
+                return new Promise(function(resolve) {
+                    function overlayOpen() {
+                        var help = document.querySelector('#help-modal.open, .help-modal.open, [data-help-open="true"]');
+                        var focus = document.querySelector('body > section#diagram-focus[role="dialog"], .diagram-focus-overlay.open');
+                        return !!(help || focus);
+                    }
+                    if (!overlayOpen()) { resolve(true); return; }
+                    var settled = false;
+                    var finish = function(val) {
+                        if (settled) return;
+                        settled = true;
+                        observer.disconnect();
+                        clearTimeout(timer);
+                        resolve(val);
+                    };
+                    var observer = new MutationObserver(function() {
+                        if (!overlayOpen()) finish(true);
+                    });
+                    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'data-help-open'] });
+                    var timer = setTimeout(function() { finish(false); }, 60000);
+                });
+                """
+                webView.callAsyncJavaScript(waitJS, arguments: [:], in: nil, in: .page) { [weak self, weak webView] outcome in
+                    guard let self, let webView, self.currentWebView === webView else { return }
+                    if self.activeOverlayWaitSearchID == requestID {
+                        self.activeOverlayWaitSearchID = nil
+                    }
+                    guard case .success(let closed) = outcome, (closed as? Bool) == true else { return }
+                    guard let live = DocumentPositionStore.searchRequests.peek(for: fileURL), live.id == requestID else { return }
+                    self.attemptPendingSearch(in: webView, for: fileURL, requestID: requestID)
                 }
             }
         }
@@ -798,12 +863,23 @@ struct MarkdownWebView: NSViewRepresentable {
         }
 
         func teardown(webView: WKWebView) {
+            // Advance renderVersion and cancel in-flight detached image analysis so closing a
+            // document cancels scanning at the very next checkpoint and releases retained data (H7-09).
+            _ = renderVersion.next()
+            activeRenderAnalysisTask?.cancel()
+            activeRenderAnalysisTask = nil
+            activeOverlayWaitSearchID = nil
+            lastAppliedResolvedAppearance = nil
             exportInvalidationVersion.next()
             stopFileMonitoring()
             usage.stop()
             cancelRendererTimeout()
             diagramExportBridge.cancelAll()
             (webView.configuration.urlSchemeHandler(forURLScheme: "local-md") as? LocalSchemeHandler)?.invalidateResources()
+            if let inFlight = inFlightDiskReload {
+                inFlightDiskReload = nil
+                for cb in inFlight.completions { cb(nil) }
+            }
             if let pending = pendingRenderRequest {
                 pendingRenderRequest = nil
                 for cb in pending.reloadCompletions { cb(nil) }
@@ -951,6 +1027,15 @@ struct MarkdownWebView: NSViewRepresentable {
                     && showCopyButtons == lastShowCopyButtons
             )
             if onlyThemeChanged {
+                let resolvedTheme = WebRendererHost.resolvedTheme(for: webView)
+                if let applied = lastAppliedResolvedAppearance,
+                   applied.mode == appearanceMode,
+                   applied.resolvedTheme == resolvedTheme {
+                    // Skip no-op `window.updateTheme(...)` so unchanged `updateNSView` passes never
+                    // bump `themeRevision` and abort an in-flight HTML export (H7-06).
+                    for cb in reloadCompletions { cb(true) }
+                    return
+                }
                 os_log("🔵 FAST PATH: only theme changed, viewMode=%{public}@ lastViewMode=%{public}@", log: logger, type: .debug, String(describing: viewMode), String(describing: lastViewMode))
                 lastAppearanceMode = appearanceMode
                 let themeJS = RenderExecutionPolicy.updateThemeJavaScript(for: appearanceMode)
@@ -960,6 +1045,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         os_log("JS updateTheme error (domain=%{public}@ code=%ld)", log: self?.logger ?? .default, type: .error, nsError.domain, nsError.code)
                         for cb in reloadCompletions { cb(false) }
                     } else {
+                        self?.lastAppliedResolvedAppearance = (mode: appearanceMode, resolvedTheme: resolvedTheme)
                         for cb in reloadCompletions { cb(true) }
                     }
                 }
@@ -1007,6 +1093,9 @@ struct MarkdownWebView: NSViewRepresentable {
             let safeContentArg = String(contentJsonArray.dropFirst().dropLast())
 
             let capturedRenderVersion = renderVersion.next()
+            let renderVersionCounter = renderVersion
+            activeRenderAnalysisTask?.cancel()
+            activeRenderAnalysisTask = nil
             if effectiveIsDiskReload {
                 inFlightDiskReload = InFlightDiskReloadState(
                     content: content,
@@ -1043,11 +1132,11 @@ struct MarkdownWebView: NSViewRepresentable {
             starReminder?.rendering()
             usage.rendering()
 
-            Task.detached(priority: .userInitiated) { [weak self, weak webView] in
-                guard let self else { return }
-                let isObsolete: () -> Bool = { [weak self] in
-                    guard let self else { return true }
-                    return !self.renderVersion.isCurrent(capturedRenderVersion)
+            activeRenderAnalysisTask = Task.detached(priority: .userInitiated) { [weak self, weak webView] in
+                // Capture `renderVersionCounter` independently of `self` so teardown cancels
+                // the scan at its next checkpoint without retaining the coordinator (H7-09).
+                let isObsolete: () -> Bool = {
+                    Task.isCancelled || !renderVersionCounter.isCurrent(capturedRenderVersion)
                 }
 
                 let imageAnalysis: MarkdownImageDataCollector.AnalysisResult?
@@ -1071,6 +1160,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     }
                     return
                 }
+                guard let self else { return }
 
                 var options: [String: Any] = ["context": "app"]
                 if let url = fileURL {
@@ -1148,6 +1238,8 @@ struct MarkdownWebView: NSViewRepresentable {
                     }
 
                     let feedbackGeneration = self.errorRegistry.beginDocument()
+                    // Retire any stale diagram recovery notices from the previous render scope (H7-07).
+                    self.diagramExportBridge.retireNotices(forScopeChangedTo: feedbackGeneration)
                     options["documentGeneration"] = feedbackGeneration
 
                     guard let optionsData = try? JSONSerialization.data(withJSONObject: options, options: []),
@@ -1235,6 +1327,7 @@ struct MarkdownWebView: NSViewRepresentable {
                                 return
                             }
                             self.lastCommittedNativeGeneration = capturedRequestedGen
+                            self.lastAppliedResolvedAppearance = (mode: appearanceMode, resolvedTheme: capturedTheme)
                             // Only retire `.reload` notices when this disk reload's read generation supersedes the latest read
                             // so a slow older reload A cannot clear a newer failed reload B's notice or toast success (H12, H5-04).
                             let retiredKinds = RenderExecutionPolicy.retiredNoticeKindsOnRenderCommit(
@@ -1711,11 +1804,13 @@ struct MarkdownWebView: NSViewRepresentable {
                 let result = Result { () -> (String, BoundedFileReader.FileRevisionSnapshot?, Bool, Bool) in
                     if url.pathExtension.lowercased() == "tsv" {
                         let preRev = BoundedFileReader.revision(at: url)
-                        let preview = try PreviewFileReader.read(url)
+                        // Pin descriptor revision as soon as the TSV descriptor opens so post-open
+                        // decode errors stop restarting every 2s while pre-open EACCES stays retryable (H7-05, H6-11).
+                        let preview = try PreviewFileReader.read(url, onRevisionOpened: { openedRev in
+                            capturedReadRevision = openedRev.fileRevisionSnapshot
+                        })
                         let postRev = BoundedFileReader.revision(at: url)
-                        let resolvedRev = preRev ?? postRev
-                        // Bind revision ONLY after open+read succeeds so pre-open EACCES stays unpinned
-                        // and auto-recovers when permissions are restored (H6-11).
+                        let resolvedRev = capturedReadRevision ?? preRev ?? postRev
                         capturedReadRevision = resolvedRev
                         let changed = preRev != nil && postRev != nil && preRev != postRev
                         return (preview.content, resolvedRev, preview.isTruncated, changed)

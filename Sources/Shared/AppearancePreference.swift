@@ -433,18 +433,31 @@ public class AppearancePreference: ObservableObject {
         }
     }
 
-    /// Coalesces rapid preference changes into a single disk write.
-    /// Writes after a 0.3s debounce, preventing 5+ writes when changing multiple settings.
+    /// Coalesces rapid preference changes into a single non-blocking background disk write
+    /// so cross-process `flock` contention never freezes the UI thread (H7-12).
     private func scheduleSyncToSharedStore() {
         syncObservedBaselinesAfterLocalWrite()
         pendingSyncWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            let saved = self.sharedStore.synchronize()
-            self.recordSyncOutcome(saved)
+            self.sharedStore.synchronizeAsync { [weak self] saved in
+                self?.recordSyncOutcome(saved)
+            }
         }
         pendingSyncWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + syncDebounceInterval, execute: workItem)
+    }
+
+    /// Force-flush any pending shared preference writes to disk asynchronously without blocking
+    /// the main thread on cross-process lock contention (H7-12).
+    public func flushSharedPreferencesAsync(completion: @escaping (Bool) -> Void) {
+        pendingSyncWorkItem?.cancel()
+        pendingSyncWorkItem = nil
+        sharedStore.synchronizeAsync { [weak self] saved in
+            self?.recordSyncOutcome(saved)
+            self?.history?.flush()
+            completion(saved)
+        }
     }
 
     /// Force-flush any pending shared preference writes to disk immediately.
@@ -463,6 +476,13 @@ public class AppearancePreference: ObservableObject {
     @discardableResult
     public func retrySaveSharedPreferences() -> Bool {
         flushSharedPreferences()
+    }
+
+    /// Async retry variant used by UI buttons so retries never stall the main thread (H7-12).
+    public func retrySaveSharedPreferencesAsync(completion: ((Bool) -> Void)? = nil) {
+        flushSharedPreferencesAsync { saved in
+            completion?(saved)
+        }
     }
     
     /// A snapshot includes only settings, never document state or paths.

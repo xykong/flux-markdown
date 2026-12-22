@@ -28,10 +28,9 @@ struct MarkdownDocument: FileDocument {
         let isTSV = contentType.conforms(to: .tabSeparatedText)
             || (file.preferredFilename as NSString?)?.pathExtension.lowercased() == "tsv"
 
-        // Reject oversized non-TSV files via fileAttributes BEFORE accessing regularFileContents
-        // so opening a multi-gigabyte file never loads gigabytes into RAM before failing.
-        if !isTSV,
-           let sizeNumber = file.fileAttributes[FileAttributeKey.size.rawValue] as? NSNumber,
+        // Reject oversized files (including TSV) via fileAttributes BEFORE accessing regularFileContents
+        // so opening a multi-gigabyte file never loads gigabytes into RAM before failing (H7-10).
+        if let sizeNumber = file.fileAttributes[FileAttributeKey.size.rawValue] as? NSNumber,
            sizeNumber.int64Value > Int64(BoundedFileReader.documentLimit) {
             throw DocumentReadFailure(kind: .fileTooLarge, error: CocoaError(.fileReadTooLarge), reason: .invalidInput)
         }
@@ -39,14 +38,17 @@ struct MarkdownDocument: FileDocument {
         guard let data = file.regularFileContents else {
             throw DocumentReadFailure(kind: .fileRead, error: CocoaError(.fileReadCorruptFile), reason: .invalidInput)
         }
+        guard data.count <= BoundedFileReader.documentLimit else {
+            throw DocumentReadFailure(kind: .fileTooLarge, error: CocoaError(.fileReadTooLarge), reason: .invalidInput)
+        }
         if isTSV {
             do {
                 let preview = try PreviewFileReader.decode(data)
-                return (preview.content, preview.isTruncated, data) // Never save a bounded preview over the user's complete file.
+                // For truncated TSV previews (> 500 KiB), avoid retaining multi-megabyte full data in RAM;
+                // `fileWrapper` refuses to overwrite a truncated document without `originalData` (H7-10).
+                let preserved: Data? = preview.isTruncated ? nil : data
+                return (preview.content, preview.isTruncated, preserved)
             } catch { throw DocumentReadFailure(kind: .fileRead, error: error, reason: .invalidInput) }
-        }
-        guard data.count <= BoundedFileReader.documentLimit else {
-            throw DocumentReadFailure(kind: .fileTooLarge, error: CocoaError(.fileReadTooLarge), reason: .invalidInput)
         }
         do {
             let decoded = try DocumentTextDecoder.decode(data)
@@ -65,6 +67,9 @@ struct MarkdownDocument: FileDocument {
     }
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        if isTruncated && originalData == nil {
+            throw CocoaError(.fileWriteNoPermission)
+        }
         let data = originalData ?? Data(text.utf8)
         return FileWrapper(regularFileWithContents: data)
     }

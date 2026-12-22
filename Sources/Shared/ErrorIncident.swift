@@ -139,10 +139,11 @@ struct ErrorIncident: Codable {
 
     static let allowedStages: Set<String> = [
         "preference-save", "relaunch",
-        "usage-enable", "usage-disable",
+        "usage-enable", "usage-disable", "usage-read",
         "signature-launch", "signature-timeout", "signature-invalid",
         "launchservices", "launchservices-launch", "launchservices-timeout",
         "preview-order", "preview-order-rollback", "preview-order-readback",
+        "preview-order-unconfirmed", "preview-order-ledger",
         "editor-restore", "editor-restore-unconfirmed",
         "pluginkit-add", "pluginkit-use", "qlmanage-reset",
         "repair-failed", "self-test-setup", "self-test-unconfirmed",

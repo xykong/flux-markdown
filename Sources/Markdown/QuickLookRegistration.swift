@@ -192,15 +192,39 @@ struct QuickLookRepairResult {
         }
     }
 
+    /// Single prioritized error entry shared by `failureStage` and `primaryErrorCode` so heading,
+    /// incident stage, and error code always agree on the same structured failure (H7-04).
+    private var primaryErrorEntry: String? {
+        if let rollback = errors.first(where: { Self.parsedError($0).step == "preview-order-rollback" }) {
+            return rollback
+        }
+        if let readback = errors.first(where: { $0 == "preview-order-readback-failed" }) {
+            return readback
+        }
+        if let unconfirmed = errors.first(where: { $0 == "preview-order-unconfirmed" }) {
+            return unconfirmed
+        }
+        if let ledger = errors.first(where: { $0 == "preview-order-ledger-failed" }) {
+            return ledger
+        }
+        return errors.first
+    }
+
+    var relatedErrorSteps: [String] {
+        guard let primary = primaryErrorEntry else { return [] }
+        var removedPrimary = false
+        return errors.filter { entry in
+            if !removedPrimary && entry == primary {
+                removedPrimary = true
+                return false
+            }
+            return true
+        }
+    }
+
     var failureStage: String? {
-        if errors.contains(where: { Self.parsedError($0).step == "preview-order-rollback" }) {
-            return "preview-order-rollback"
-        }
-        if errors.contains("preview-order-readback-failed") {
-            return "preview-order-readback"
-        }
-        guard let first = errors.first else { return nil }
-        let parsed = Self.parsedError(first)
+        guard let entry = primaryErrorEntry else { return nil }
+        let parsed = Self.parsedError(entry)
         switch parsed.step {
         case "signature":
             guard let code = parsed.code else { return "signature-invalid" }
@@ -219,6 +243,10 @@ struct QuickLookRepairResult {
             return "preview-order-rollback"
         case "preview-order-readback-failed":
             return "preview-order-readback"
+        case "preview-order-unconfirmed":
+            return "preview-order-unconfirmed"
+        case "preview-order-ledger-failed":
+            return "preview-order-ledger"
         case "editor-restore":
             return "editor-restore"
         case "editor-restore-unconfirmed":
@@ -235,14 +263,17 @@ struct QuickLookRepairResult {
     }
 
     var primaryErrorCode: Error? {
-        guard let first = errors.first else { return nil }
-        if first == "invalid-app-or-editor-state" {
+        guard let entry = primaryErrorEntry else { return nil }
+        if entry == "invalid-app-or-editor-state" {
             return CocoaError(.fileReadNoSuchFile)
         }
-        if first == "preview-order-readback-failed" {
+        if entry == "preview-order-readback-failed" {
             return CocoaError(.fileReadCorruptFile)
         }
-        let parsed = Self.parsedError(first)
+        if entry == "preview-order-unconfirmed" || entry == "preview-order-ledger-failed" {
+            return CocoaError(.fileWriteUnknown)
+        }
+        let parsed = Self.parsedError(entry)
         if parsed.step == "signature" {
             if parsed.code == -15 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)) }
             if parsed.code == -1 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT)) }
@@ -317,11 +348,21 @@ enum QuickLookRegistration {
     }
 
     static func restoreEditors(_ state: [String: String],
+                               expectedCurrent: String? = nil,
                                current: (String) -> String? = currentEditor,
                                set: (String, String) -> OSStatus = setEditor) -> [String] {
         state.keys.sorted().compactMap { type in
             let expected = state[type]!
-            if current(type)?.caseInsensitiveCompare(expected) == .orderedSame { return nil }
+            let observed = current(type)
+            if observed?.caseInsensitiveCompare(expected) == .orderedSame { return nil }
+            // When preserving concurrent user editor changes (H7-02, B7-17), re-check that the
+            // current handler is still `expectedCurrent` (FluxMarkdown) before writing so a user
+            // switch A -> FluxMarkdown -> B (or unknown/nil handler) is never reverted to A.
+            if let expectedCurrent {
+                guard let observed, observed.caseInsensitiveCompare(expectedCurrent) == .orderedSame else {
+                    return nil
+                }
+            }
             let status = set(type, expected)
             guard status == noErr else { return "editor-restore:\(status)" }
             return current(type)?.caseInsensitiveCompare(expected) == .orderedSame ? nil : "editor-restore-unconfirmed"
@@ -505,48 +546,56 @@ enum QuickLookRegistration {
                        restore: ([String: String]) -> [String] = { restoreEditors($0) }) -> QuickLookRepairResult {
         // Track simulated preference writes in memory for callers that pass a static `orderState` + mock `runner`.
         var simulated = OrderPreferencesSnapshot(displayOrder: orderState, userHasOrdered: .absent)
-        let wrappedRunner: Runner = { executable, args in
-            let res = runner(executable, args)
-            if executable == "/usr/bin/defaults", res.status == 0, args.count >= 3,
-               args[1] == "com.apple.preferences.extensions.QuickLook" {
-                if args[0] == "write" && args[2] == "displayOrder" && args.count >= 4 && args[3] == "-array" {
-                    simulated.displayOrder = .valid(Array(args.dropFirst(4)))
-                } else if args[0] == "delete" && args[2] == "displayOrder" {
-                    simulated.displayOrder = .absent
-                } else if args[0] == "write" && args[2] == "userHasOrdered" && args.count >= 5 && args[3] == "-bool" {
-                    simulated.userHasOrdered = .valid(args[4] == "true")
-                } else if args[0] == "delete" && args[2] == "userHasOrdered" {
-                    simulated.userHasOrdered = .absent
+        return withoutActuallyEscaping(runner) { escapingRunner in
+            withoutActuallyEscaping(restore) { escapingRestore in
+                let wrappedRunner: Runner = { executable, args in
+                    let res = escapingRunner(executable, args)
+                    if executable == "/usr/bin/defaults", res.status == 0, args.count >= 3,
+                       args[1] == "com.apple.preferences.extensions.QuickLook" {
+                        if args[0] == "write" && args[2] == "displayOrder" && args.count >= 4 && args[3] == "-array" {
+                            simulated.displayOrder = .valid(Array(args.dropFirst(4)))
+                        } else if args[0] == "delete" && args[2] == "displayOrder" {
+                            simulated.displayOrder = .absent
+                        } else if args[0] == "write" && args[2] == "userHasOrdered" && args.count >= 5 && args[3] == "-bool" {
+                            simulated.userHasOrdered = .valid(args[4] == "true")
+                        } else if args[0] == "delete" && args[2] == "userHasOrdered" {
+                            simulated.userHasOrdered = .absent
+                        }
+                    }
+                    return res
                 }
+                return repair(
+                    appURL: appURL,
+                    explicitEditors: editors,
+                    captureEditors: { editors },
+                    currentEditorProvider: { editors[$0] },
+                    orderSnapshotProvider: { simulated },
+                    runner: wrappedRunner,
+                    restore: escapingRestore,
+                    preserveConcurrentExplicitEditors: false
+                )
             }
-            return res
         }
-        return repair(
-            appURL: appURL,
-            explicitEditors: editors,
-            captureEditors: { editors },
-            currentEditorProvider: { editors[$0] },
-            orderSnapshotProvider: { simulated },
-            runner: wrappedRunner,
-            restore: restore
-        )
     }
 
     /// Full Quick Look registration repair with live pre-write preference reads, conditional
     /// editor preservation (never overwriting concurrent user changes or running on pre-registration
     /// signature failures), and readback-verified conditional rollback of both `displayOrder` and
-    /// `userHasOrdered` (H6-02, H6-03).
+    /// `userHasOrdered` (H6-02, H6-03, H7-02, H7-03, B7-14, B7-17, B7-19).
     static func repair(
         appURL: URL,
         explicitEditors: [String: String]? = nil,
         captureEditors: () -> [String: String] = { editorState() },
         currentEditorProvider: (String) -> String? = currentEditor,
+        setEditorProvider: (String, String) -> OSStatus = setEditor,
         orderSnapshotProvider: () -> OrderPreferencesSnapshot = { currentOrderPreferencesSnapshot() },
         runner: Runner = run,
-        restore: ([String: String]) -> [String] = { restoreEditors($0) }
+        restore: (([String: String]) -> [String])? = nil,
+        preserveConcurrentExplicitEditors: Bool = true
     ) -> QuickLookRepairResult {
         var result = QuickLookRepairResult()
         let extensionURL = appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
+        let appIdentifier = "com.xykong.Markdown"
         if let explicitEditors, !validEditorState(explicitEditors) {
             result.errors.append("invalid-app-or-editor-state"); return result
         }
@@ -555,21 +604,50 @@ enum QuickLookRegistration {
             result.errors.append("invalid-app-or-editor-state"); return result
         }
 
+        // Helper performing conditional restoration guarded by `expectedCurrent == FluxMarkdown`
+        // so concurrent user editor switches A -> FluxMarkdown -> B are never reverted (H7-02, B7-17).
+        func performConditionalRestore(_ targets: [String: String]) -> [String] {
+            guard !targets.isEmpty else { return [] }
+            if let restore {
+                // Re-check current editor before calling injected restore callback too (H7-02).
+                var stillHijacked: [String: String] = [:]
+                for (type, prior) in targets {
+                    guard prior.caseInsensitiveCompare(appIdentifier) != .orderedSame else { continue }
+                    if currentEditorProvider(type)?.caseInsensitiveCompare(appIdentifier) == .orderedSame {
+                        stillHijacked[type] = prior
+                    }
+                }
+                return stillHijacked.isEmpty ? [] : restore(stillHijacked)
+            }
+            return restoreEditors(
+                targets,
+                expectedCurrent: appIdentifier,
+                current: currentEditorProvider,
+                set: setEditorProvider
+            )
+        }
+
         // Step 1: Verify bundle signature BEFORE any LaunchServices/pluginkit mutation.
-        // In GUI auto-preserve mode (`explicitEditors == nil`), do NOT touch default editors if
-        // signature verification fails before registration ever runs (H6-02).
+        // Neither auto-preserve nor concurrent-safe explicit installer snapshots should overwrite
+        // a user's current non-FluxMarkdown editor when signature verification fails before registration (H6-02, B7-17).
         let sigCmd = runner("/usr/bin/codesign", ["--verify", "--deep", "--strict", appURL.path])
         if sigCmd.status != 0 {
             result.errors.append("signature:\(sigCmd.status)")
             if let explicitEditors {
-                result.errors += restore(explicitEditors)
+                if preserveConcurrentExplicitEditors {
+                    result.errors += performConditionalRestore(explicitEditors)
+                } else if let restore {
+                    result.errors += restore(explicitEditors)
+                } else {
+                    result.errors += restoreEditors(explicitEditors, current: currentEditorProvider, set: setEditorProvider)
+                }
             }
             return result
         }
 
-        // Capture live editors right BEFORE `lsregister` when preserving automatically (H6-02).
-        let autoBaselineEditors: [String: String]? = explicitEditors == nil ? captureEditors() : nil
-        let appIdentifier = "com.xykong.Markdown"
+        // Capture live editors right BEFORE `lsregister` (for both auto-preserve AND refreshing
+        // installer baselines so E1 -> E2 changes made during app copy are preserved — H6-02, B7-17).
+        let preRegisterBaseline = captureEditors()
 
         let lsCmd = runner(
             "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
@@ -583,20 +661,17 @@ enum QuickLookRegistration {
             }
         }
 
-        // In GUI auto-preserve mode, restore ONLY UTIs that `lsregister` actually hijacked to
-        // FluxMarkdown, right after `lsregister` so concurrent user switches to another editor E2
-        // during `lsregister` or later `pluginkit` steps are NEVER overwritten (H6-02).
-        if let baseline = autoBaselineEditors {
+        // In GUI auto-preserve mode, restore ONLY UTIs that `lsregister` hijacked to FluxMarkdown,
+        // re-checking FluxMarkdown ownership inside the setter path so A -> FluxMarkdown -> B is preserved (H6-02, H7-02).
+        if explicitEditors == nil {
             var hijackedToRestore: [String: String] = [:]
-            for (type, priorEditor) in baseline {
+            for (type, priorEditor) in preRegisterBaseline {
                 guard priorEditor.caseInsensitiveCompare(appIdentifier) != .orderedSame else { continue }
                 if currentEditorProvider(type)?.caseInsensitiveCompare(appIdentifier) == .orderedSame {
                     hijackedToRestore[type] = priorEditor
                 }
             }
-            if !hijackedToRestore.isEmpty {
-                result.errors += restore(hijackedToRestore)
-            }
+            result.errors += performConditionalRestore(hijackedToRestore)
         }
 
         if result.errors.isEmpty {
@@ -635,8 +710,8 @@ enum QuickLookRegistration {
                 let ledgerPath = ProcessInfo.processInfo.environment["FLUX_QL_CHANGE_LEDGER"]
                 var ledgerOrderWritten = false
                 var ledgerFlagWritten = false
-                func writeChangeLedger() {
-                    guard let ledgerPath, !ledgerPath.isEmpty else { return }
+                func writeChangeLedger() -> Bool {
+                    guard let ledgerPath, !ledgerPath.isEmpty else { return true }
                     var payload: [String: Any] = [
                         "hasPreDisplayOrder": priorOrder != nil,
                         "hasPreUserHasOrdered": priorFlag != nil,
@@ -647,8 +722,14 @@ enum QuickLookRegistration {
                     if let priorFlag { payload["preUserHasOrdered"] = priorFlag }
                     if ledgerOrderWritten { payload["writtenDisplayOrder"] = targetOrder }
                     if ledgerFlagWritten { payload["writtenUserHasOrdered"] = true }
-                    if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
-                        try? data.write(to: URL(fileURLWithPath: ledgerPath), options: .atomic)
+                    guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+                        return false
+                    }
+                    do {
+                        try data.write(to: URL(fileURLWithPath: ledgerPath), options: .atomic)
+                        return true
+                    } catch {
+                        return false
                     }
                 }
 
@@ -702,7 +783,10 @@ enum QuickLookRegistration {
                 }
 
                 ledgerOrderWritten = true
-                writeChangeLedger()
+                guard writeChangeLedger() else {
+                    result.errors.append("preview-order-ledger-failed")
+                    break
+                }
                 let writeOrder = runner("/usr/bin/defaults", ["write", preferences, "displayOrder", "-array"] + targetOrder)
                 if writeOrder.status != 0 {
                     result.errors.append("preview-order:\(writeOrder.status)")
@@ -712,7 +796,13 @@ enum QuickLookRegistration {
                     }
                 } else {
                     ledgerFlagWritten = true
-                    writeChangeLedger()
+                    guard writeChangeLedger() else {
+                        result.errors.append("preview-order-ledger-failed")
+                        if let orderRbError = rollbackDisplayOrderIfStillWritten() {
+                            result.errors.append(orderRbError)
+                        }
+                        break
+                    }
                     let writeFlag = runner("/usr/bin/defaults", ["write", preferences, "userHasOrdered", "-bool", "true"])
                     if writeFlag.status != 0 {
                         result.errors.append("preview-order:\(writeFlag.status)")
@@ -727,6 +817,20 @@ enum QuickLookRegistration {
                         let verifiedAfter = orderSnapshotProvider()
                         if verifiedAfter.displayOrder == .unreadable || verifiedAfter.userHasOrdered == .unreadable {
                             result.errors.append("preview-order-readback-failed")
+                        } else if verifiedAfter.displayOrder != .valid(targetOrder) || verifiedAfter.userHasOrdered != .valid(true) {
+                            // Readable preferences did not confirm our exact target values (H7-03, B7-19):
+                            // roll back only keys still matching our write (preserving any concurrent edit).
+                            result.errors.append("preview-order-unconfirmed")
+                            if verifiedAfter.userHasOrdered == .valid(true) {
+                                if let flagRbError = rollbackUserHasOrderedIfStillWritten() {
+                                    result.errors.append(flagRbError)
+                                }
+                            }
+                            if verifiedAfter.displayOrder == .valid(targetOrder) {
+                                if let orderRbError = rollbackDisplayOrderIfStillWritten() {
+                                    result.errors.append(orderRbError)
+                                }
+                            }
                         } else {
                             let reset = runner("/usr/bin/qlmanage", ["-r"])
                             if reset.status != 0 { result.warnings.append("cache-reset:\(reset.status)") }
@@ -736,9 +840,28 @@ enum QuickLookRegistration {
             }
         }
 
-        // Explicit caller snapshot (e.g. installer `--editor-state`) is always restored & readback-verified.
+        // Explicit caller snapshot (e.g. installer `--editor-state`): when `preserveConcurrentExplicitEditors`
+        // is enabled, prefer the refreshed pre-registration baseline for UTIs the user already changed to
+        // another non-FluxMarkdown editor during copy/verify, and only overwrite UTIs currently held by
+        // FluxMarkdown so concurrent user choices E1 -> E2 are never reverted (B7-17, H7-02).
         if let explicitEditors {
-            result.errors += restore(explicitEditors)
+            if preserveConcurrentExplicitEditors {
+                var effectiveTargets: [String: String] = [:]
+                for (type, savedEditor) in explicitEditors {
+                    if let preReg = preRegisterBaseline[type],
+                       preReg.caseInsensitiveCompare(appIdentifier) != .orderedSame,
+                       preReg.caseInsensitiveCompare(savedEditor) != .orderedSame {
+                        effectiveTargets[type] = preReg
+                    } else {
+                        effectiveTargets[type] = savedEditor
+                    }
+                }
+                result.errors += performConditionalRestore(effectiveTargets)
+            } else if let restore {
+                result.errors += restore(explicitEditors)
+            } else {
+                result.errors += restoreEditors(explicitEditors, current: currentEditorProvider, set: setEditorProvider)
+            }
         }
         return result
     }

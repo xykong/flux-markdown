@@ -43,6 +43,28 @@ final class IncidentFeedbackControls: NSStackView {
         // a recovery action never discards notes entered in Review Feedback (H7-17).
         ErrorFeedback.rememberEditedDraft(draft)
     }
+
+    /// Compact shared accessory combining a selectable fallback URL with contextual feedback
+    /// disclosure, diagnostics opt-out, and optional review for secondary browser/clipboard alerts (H7-27).
+    static func makeFallbackAccessory(address: String, draft: IncidentDraft) -> NSView {
+        let field = NSTextField(wrappingLabelWithString: address)
+        field.isSelectable = true
+        field.font = .systemFont(ofSize: 12)
+        field.translatesAutoresizingMaskIntoConstraints = false
+        let controls = IncidentFeedbackControls(draft: draft)
+        controls.translatesAutoresizingMaskIntoConstraints = false
+        let container = NSStackView(views: [field, controls])
+        container.orientation = .vertical
+        container.alignment = .leading
+        container.spacing = 10
+        container.frame = NSRect(x: 0, y: 0, width: 420, height: 150)
+        field.widthAnchor.constraint(equalToConstant: 420).isActive = true
+        controls.widthAnchor.constraint(equalToConstant: 420).isActive = true
+        container.layoutSubtreeIfNeeded()
+        let fitted = container.fittingSize
+        container.frame = NSRect(x: 0, y: 0, width: 420, height: max(130, fitted.height))
+        return container
+    }
 }
 
 /// Native, persistent fallback for failed WebViews as well as lightweight notices.
