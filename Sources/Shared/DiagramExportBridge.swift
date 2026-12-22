@@ -140,14 +140,16 @@ final class DiagramExportBridge {
         return action == "copy" ? "Try Again" : "Choose Another Folder"
     }
 
-    func handle(_ message: WKScriptMessage, generation: String, fileURL: URL?, quickLook: Bool, canOpenInHostApp: Bool = true, isCurrent: @escaping () -> Bool, reload: @escaping () -> Void) {
+    func handle(_ message: WKScriptMessage, generation: String, fileURL: URL?, quickLook: Bool, canOpenInHostApp: Bool = true, noticeHostView: NSView? = nil, isCurrent: @escaping () -> Bool, reload: @escaping () -> Void) {
         guard RendererBridgePolicy.accepts(message),
               let request = DiagramExportRequest.decode(message.body, generation: generation),
               let webView = message.webView else { return }
-        handleRequest(request, webView: webView, generation: generation, fileURL: fileURL, quickLook: quickLook, canOpenInHostApp: canOpenInHostApp, isCurrent: isCurrent, reload: reload)
+        handleRequest(request, webView: webView, generation: generation, fileURL: fileURL, quickLook: quickLook, canOpenInHostApp: canOpenInHostApp, noticeHostView: noticeHostView, isCurrent: isCurrent, reload: reload)
     }
 
-    func handleRequest(_ request: DiagramExportRequest, webView: WKWebView, generation: String, fileURL: URL?, quickLook: Bool, canOpenInHostApp: Bool = true, isCurrent: @escaping () -> Bool, reload: @escaping () -> Void) {
+    func handleRequest(_ request: DiagramExportRequest, webView: WKWebView, generation: String, fileURL: URL?, quickLook: Bool, canOpenInHostApp: Bool = true, noticeHostView: NSView? = nil, isCurrent: @escaping () -> Bool, reload: @escaping () -> Void) {
+        let noticeContainer: NSView = noticeHostView ?? webView
+        weak var weakNoticeContainer: NSView? = noticeContainer
         if scope != generation {
             scope = generation
             lastExternalRequestID = 0
@@ -218,38 +220,39 @@ final class DiagramExportBridge {
                                     reply("cancelled")
                                 }
                             } catch {
-                                if let view = currentWebView {
+                                if let view = weakNoticeContainer ?? currentWebView {
                                     let errInc = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), stage: "export-diagram")
-                                    IncidentNotice.attach(to: view, incident: errInc, recoveryTitle: "Try Again", recovery: copyLocalPNG)
-                                    self.trackNotice(view.subviews.compactMap { $0 as? IncidentNotice }.last)
+                                    let attached = IncidentNotice.attach(to: view, incident: errInc, recoveryTitle: "Try Again", recovery: copyLocalPNG, noticeGroupKey: "diagram-export")
+                                    self.trackNotice(attached)
                                 }
                             }
                         case .failure(let error):
                             guard self.latestCopyAttemptToken == attempt else { return }
-                            if let view = currentWebView {
+                            if let view = weakNoticeContainer ?? currentWebView {
                                 let nsError = error as NSError
                                 let invalid = nsError.domain == "DiagramExport" && nsError.code == 1
                                 let errInc = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), stage: "export-diagram")
-                                IncidentNotice.attach(
+                                let attached = IncidentNotice.attach(
                                     to: view,
                                     incident: errInc,
                                     recoveryTitle: Self.failureRecoveryTitle(for: error, action: "copy"),
-                                    recovery: invalid ? reload : copyLocalPNG
+                                    recovery: invalid ? reload : copyLocalPNG,
+                                    noticeGroupKey: "diagram-export"
                                 )
-                                self.trackNotice(view.subviews.compactMap { $0 as? IncidentNotice }.last)
+                                self.trackNotice(attached)
                             }
                         }
                     }
                 }
-                IncidentNotice.attach(
-                    to: webView,
+                let attached = IncidentNotice.attach(
+                    to: noticeContainer,
                     incident: incident,
                     guidance: PreviewLimitNotice.copyPNGFallbackGuidance,
                     recoveryTitle: "Copy PNG",
                     recovery: copyLocalPNG,
-                    dismissesOnRecovery: false
+                    dismissesOnRecovery: false,
+                    noticeGroupKey: "diagram-export"
                 )
-                let attached = webView.subviews.compactMap { $0 as? IncidentNotice }.last
                 notice = attached
                 trackNotice(attached)
                 return
@@ -260,10 +263,9 @@ final class DiagramExportBridge {
                     guard let self, isCurrent(), self.scope == generation else { reply("cancelled"); return }
                     if success {
                         reply("openApp")
-                    } else if let view = webView {
+                    } else if let view = weakNoticeContainer ?? webView {
                         reply("failed")
-                        IncidentNotice.attach(to: view, incident: ErrorFeedback.capture(.link, scope: UUID(uuidString: generation)), recoveryTitle: "Open in FluxMarkdown", recovery: openApp)
-                        let attached = view.subviews.compactMap { $0 as? IncidentNotice }.last
+                        let attached = IncidentNotice.attach(to: view, incident: ErrorFeedback.capture(.link, scope: UUID(uuidString: generation)), recoveryTitle: "Open in FluxMarkdown", recovery: openApp, noticeGroupKey: "diagram-export")
                         notice = attached
                         self.trackNotice(attached)
                     } else {
@@ -389,14 +391,17 @@ final class DiagramExportBridge {
                                 }
                                 guard let retryDestination = chosenDestination else { return }
                                 let retryTicket = pubQueue.reserveTicket()
-                                pubQueue.enqueueConfirmedWrite(ticket: retryTicket, to: retryDestination) { isSuperseded, done in
+                                pubQueue.enqueueConfirmedWriteWithOutcome(ticket: retryTicket, to: retryDestination) { isSuperseded, done in
                                     guard !isSuperseded() else {
-                                        done()
+                                        done(.superseded)
                                         return
                                     }
                                     let retryResult = Result { try writer(preparedData, retryDestination) }
-                                    done()
-                                    if case .failure(let retryError) = retryResult {
+                                    switch retryResult {
+                                    case .success:
+                                        done(.succeeded)
+                                    case .failure(let retryError):
+                                        done(.failed)
                                         DispatchQueue.main.async {
                                             presentDetachedWriteFailure(retryError, preparedData: preparedData)
                                         }
@@ -410,9 +415,9 @@ final class DiagramExportBridge {
                             }
                         }
 
-                        pubQueue.enqueueConfirmedWrite(ticket: claimedTicket, to: destination) { [weak self, weak webView] isSuperseded, done in
+                        pubQueue.enqueueConfirmedWriteWithOutcome(ticket: claimedTicket, to: destination) { [weak self, weak webView] isSuperseded, done in
                             guard !isSuperseded(), activeToken.tryClaimForWrite() else {
-                                done()
+                                done(isSuperseded() ? .superseded : .cancelled)
                                 DispatchQueue.main.async {
                                     self?.pendingFileWrites.removeAll { $0 === activeToken }
                                     reply("cancelled")
@@ -420,7 +425,12 @@ final class DiagramExportBridge {
                                 return
                             }
                             let writeResult = Result { try writer(data, destination) }
-                            done()
+                            switch writeResult {
+                            case .success:
+                                done(.succeeded)
+                            case .failure:
+                                done(.failed)
+                            }
                             DispatchQueue.main.async {
                                 self?.pendingFileWrites.removeAll { $0 === activeToken }
                                 let currentAfterWrite = (self != nil) && isCurrent() && self?.scope == generation
@@ -468,12 +478,12 @@ final class DiagramExportBridge {
                 return
             }
             reply("failed")
-            guard let view, isCurrent(), self.scope == generation else { return }
+            guard let targetView = weakNoticeContainer ?? view, isCurrent(), self.scope == generation else { return }
             let incident = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation))
             let nsError = error as NSError
             let invalid = nsError.domain == "DiagramExport" && nsError.code == 1
             let title = Self.failureRecoveryTitle(for: error, action: request.action)
-            IncidentNotice.attach(to: view, incident: incident, recoveryTitle: title, recovery: { [weak self] in
+            let attached = IncidentNotice.attach(to: targetView, incident: incident, recoveryTitle: title, recovery: { [weak self] in
                 guard let self, isCurrent(), self.scope == generation else { return }
                 if invalid {
                     reload()
@@ -487,8 +497,7 @@ final class DiagramExportBridge {
                 } else {
                     chooseDestination(attemptToken: attemptToken)
                 }
-            })
-            let attached = view.subviews.compactMap { $0 as? IncidentNotice }.last
+            }, noticeGroupKey: "diagram-export")
             notice = attached
             self.trackNotice(attached)
         }

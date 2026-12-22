@@ -7,8 +7,33 @@ import Foundation
 final class DestinationPublicationQueue {
     static let shared = DestinationPublicationQueue()
 
+    enum PublicationOutcome: Equatable {
+        case succeeded
+        case failed
+        case cancelled
+        case superseded
+    }
+
+    struct FlushSummary: Equatable {
+        let drained: Bool
+        let failedCount: Int
+        var allSucceeded: Bool { drained && failedCount == 0 }
+    }
+
     struct Ticket: Hashable {
         fileprivate let sequence: UInt64
+    }
+
+    private final class DrainWaiter {
+        let id = UUID()
+        let timer: DispatchSourceTimer
+        let completion: (FlushSummary) -> Void
+        var failedCount = 0
+
+        init(timer: DispatchSourceTimer, completion: @escaping (FlushSummary) -> Void) {
+            self.timer = timer
+            self.completion = completion
+        }
     }
 
     private let lock = NSLock()
@@ -22,7 +47,7 @@ final class DestinationPublicationQueue {
     private var queuesByKey: [String: DispatchQueue] = [:]
     private var pendingCountByKey: [String: Int] = [:]
     private var highWaterByKey: [String: UInt64] = [:]
-    private var drainWaiters: [(id: UUID, timer: DispatchSourceTimer, completion: (Bool) -> Void)] = []
+    private var drainWaiters: [DrainWaiter] = []
 
     /// True when one or more confirmed destination saves (reports, HTML/PDF exports, ZIPs, drafts)
     /// are still resolving or writing and must survive view closure/quit (H13-02).
@@ -33,44 +58,62 @@ final class DestinationPublicationQueue {
     }
 
     /// Waits up to `timeout` seconds for all currently in-flight confirmed destination writes to
-    /// finish before quitting, without blocking the caller thread (H13-02).
-    func flushPendingWritesAsync(timeout: TimeInterval, completion: @escaping (Bool) -> Void) {
+    /// finish before quitting, reporting both drain completion and whether any write failed (H13-02, Q14-11, H14-05).
+    func flushPendingWritesWithSummaryAsync(timeout: TimeInterval, completion: @escaping (FlushSummary) -> Void) {
         lock.lock()
         if inFlightTickets.isEmpty {
             lock.unlock()
-            DispatchQueue.main.async { completion(true) }
+            DispatchQueue.main.async { completion(FlushSummary(drained: true, failedCount: 0)) }
             return
         }
-        let waiterID = UUID()
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        let waiter = DrainWaiter(timer: timer, completion: completion)
         timer.schedule(deadline: .now() + max(0.05, timeout))
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
+        timer.setEventHandler { [weak self, weak waiter] in
+            guard let self, let waiter else { return }
             self.lock.lock()
-            let idx = self.drainWaiters.firstIndex { $0.id == waiterID }
+            let idx = self.drainWaiters.firstIndex { $0.id == waiter.id }
             let removed = idx.map { self.drainWaiters.remove(at: $0) }
+            let failed = removed?.failedCount ?? 0
             self.lock.unlock()
             removed?.timer.cancel()
             if let cb = removed?.completion {
-                DispatchQueue.main.async { cb(false) }
+                DispatchQueue.main.async { cb(FlushSummary(drained: false, failedCount: failed)) }
             }
         }
-        drainWaiters.append((id: waiterID, timer: timer, completion: completion))
+        drainWaiters.append(waiter)
         lock.unlock()
         timer.resume()
     }
 
-    private func takeDrainWaitersIfIdleLocked() -> [(id: UUID, timer: DispatchSourceTimer, completion: (Bool) -> Void)] {
+    /// Waits up to `timeout` seconds for all currently in-flight confirmed destination writes to
+    /// finish before quitting; returns `true` ONLY when all writes drained with zero failures (H13-02, Q14-11, H14-05).
+    func flushPendingWritesAsync(timeout: TimeInterval, completion: @escaping (Bool) -> Void) {
+        flushPendingWritesWithSummaryAsync(timeout: timeout) { summary in
+            completion(summary.allSucceeded)
+        }
+    }
+
+    private func recordOutcomeLocked(_ outcome: PublicationOutcome) {
+        if outcome == .failed {
+            for waiter in drainWaiters {
+                waiter.failedCount += 1
+            }
+        }
+    }
+
+    private func takeDrainWaitersIfIdleLocked() -> [(waiter: DrainWaiter, failedCount: Int)] {
         guard inFlightTickets.isEmpty, !drainWaiters.isEmpty else { return [] }
-        let waiters = drainWaiters
+        let waiters = drainWaiters.map { (waiter: $0, failedCount: $0.failedCount) }
         drainWaiters.removeAll()
         return waiters
     }
 
-    private func notifyDrainedWaiters(_ waiters: [(id: UUID, timer: DispatchSourceTimer, completion: (Bool) -> Void)]) {
-        for waiter in waiters {
-            waiter.timer.cancel()
-            DispatchQueue.main.async { waiter.completion(true) }
+    private func notifyDrainedWaiters(_ waiters: [(waiter: DrainWaiter, failedCount: Int)]) {
+        for entry in waiters {
+            entry.waiter.timer.cancel()
+            let summary = FlushSummary(drained: true, failedCount: entry.failedCount)
+            DispatchQueue.main.async { entry.waiter.completion(summary) }
         }
     }
 
@@ -90,23 +133,25 @@ final class DestinationPublicationQueue {
     }
 
     /// Retires an unused ticket that aborted before reaching destination publication.
-    func cancelTicket(_ ticket: Ticket) {
+    func cancelTicket(_ ticket: Ticket, outcome: PublicationOutcome = .cancelled) {
         lock.lock()
-        inFlightTickets.remove(ticket.sequence)
+        if inFlightTickets.remove(ticket.sequence) != nil {
+            recordOutcomeLocked(outcome)
+        }
         pruneHighWaterLocked()
         let waiters = takeDrainWaitersIfIdleLocked()
         lock.unlock()
         notifyDrainedWaiters(waiters)
     }
 
-    /// Enqueues a confirmed destination write ordered by `ticket` (allocating a fresh ticket when omitted).
-    /// Resolves canonical destination path off the caller thread, rejects tickets superseded by a newer
-    /// confirmed ticket for the same physical file, and evicts per-destination state once drained.
+    /// Enqueues a confirmed destination write ordered by `ticket`, capturing the explicit
+    /// `PublicationOutcome` so drain waiters distinguish succeeded, failed, cancelled, and
+    /// superseded writes (Q14-11, H14-05).
     @discardableResult
-    func enqueueConfirmedWrite(
+    func enqueueConfirmedWriteWithOutcome(
         ticket existingTicket: Ticket? = nil,
         to url: URL,
-        execute: @escaping (_ isSuperseded: @escaping () -> Bool, _ done: @escaping () -> Void) -> Void
+        execute: @escaping (_ isSuperseded: @escaping () -> Bool, _ done: @escaping (PublicationOutcome) -> Void) -> Void
     ) -> Ticket {
         let ticket = existingTicket ?? reserveTicket()
         let mySeq = ticket.sequence
@@ -114,7 +159,7 @@ final class DestinationPublicationQueue {
 
         resolveQueue.async { [weak self] in
             guard let self else {
-                execute({ true }, {})
+                execute({ true }, { _ in })
                 return
             }
             let destKey = resolver?(url) ?? url.standardizedFileURL.resolvingSymlinksInPath().path
@@ -123,11 +168,12 @@ final class DestinationPublicationQueue {
             let existingHigh = self.highWaterByKey[destKey] ?? 0
             if mySeq < existingHigh {
                 self.inFlightTickets.remove(mySeq)
+                self.recordOutcomeLocked(.superseded)
                 self.pruneHighWaterLocked()
                 let waiters = self.takeDrainWaitersIfIdleLocked()
                 self.lock.unlock()
                 self.notifyDrainedWaiters(waiters)
-                execute({ true }, {})
+                execute({ true }, { _ in })
                 return
             }
             self.highWaterByKey[destKey] = mySeq
@@ -154,10 +200,12 @@ final class DestinationPublicationQueue {
                 let sem = DispatchSemaphore(value: 0)
                 let releaseLock = NSLock()
                 var released = false
-                let finish: () -> Void = {
+                var reportedOutcome: PublicationOutcome = .succeeded
+                let finish: (PublicationOutcome) -> Void = { outcome in
                     releaseLock.lock()
                     guard !released else { releaseLock.unlock(); return }
                     released = true
+                    reportedOutcome = outcome
                     releaseLock.unlock()
                     sem.signal()
                 }
@@ -174,6 +222,7 @@ final class DestinationPublicationQueue {
                     self.pendingCountByKey[destKey] = remaining
                 }
                 self.inFlightTickets.remove(mySeq)
+                self.recordOutcomeLocked(reportedOutcome)
                 self.pruneHighWaterLocked()
                 let waiters = self.takeDrainWaitersIfIdleLocked()
                 self.lock.unlock()
@@ -181,6 +230,18 @@ final class DestinationPublicationQueue {
             }
         }
         return ticket
+    }
+
+    /// Backwards-compatible wrapper for callers that settle without an explicit outcome.
+    @discardableResult
+    func enqueueConfirmedWrite(
+        ticket existingTicket: Ticket? = nil,
+        to url: URL,
+        execute: @escaping (_ isSuperseded: @escaping () -> Bool, _ done: @escaping () -> Void) -> Void
+    ) -> Ticket {
+        enqueueConfirmedWriteWithOutcome(ticket: existingTicket, to: url) { isSuperseded, done in
+            execute(isSuperseded) { done(.succeeded) }
+        }
     }
 
     private func pruneHighWaterLocked() {

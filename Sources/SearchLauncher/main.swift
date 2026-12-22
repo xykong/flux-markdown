@@ -79,13 +79,15 @@ private final class Launcher: NSObject, SearchLaunchServing {
     func reportDocumentError(_ data: Data, reply: @escaping (Bool) -> Void) {
         guard Bundle(url: appURL)?.bundleIdentifier == "com.xykong.Markdown",
               let transfer = IncidentDocumentTransfer.decode(data) else { reply(false); return }
-        do {
-            let token = try transfer.persist()
-            var request = transfer.request
-            request.transferToken = token
-            deliverFeedbackRequest(request, cleanupTransferToken: token, reply: reply)
-        } catch {
-            reply(false)
+        FeedbackHandoffBrokerCoordinator.shared.dispatch(operationID: transfer.request.operationID, reply: reply) { settle in
+            do {
+                let token = try transfer.persist()
+                var request = transfer.request
+                request.transferToken = token
+                self.deliverFeedbackRequest(request, cleanupTransferToken: token, reply: settle)
+            } catch {
+                settle(false)
+            }
         }
     }
     func reportError(_ data: Data, reply: @escaping (Bool) -> Void) {
@@ -93,7 +95,29 @@ private final class Launcher: NSObject, SearchLaunchServing {
               var request = IncidentFeedbackRequest.decode(data) else { reply(false); return }
         // Only reportDocumentError mints and attaches a document transfer token.
         request.transferToken = nil
-        deliverFeedbackRequest(request, cleanupTransferToken: nil, reply: reply)
+        FeedbackHandoffBrokerCoordinator.shared.dispatch(operationID: request.operationID, reply: reply) { settle in
+            self.deliverFeedbackRequest(request, cleanupTransferToken: nil, reply: settle)
+        }
+    }
+    func openPrefilledFeedbackIssue(_ data: Data, reply: @escaping (Bool) -> Void) {
+        guard let request = IncidentFeedbackRequest.decode(data),
+              !request.review,
+              request.materialReview != true,
+              request.followUp != true,
+              request.transferToken == nil,
+              request.includeDocument != true else {
+            reply(false)
+            return
+        }
+        let githubURL = request.incident.feedbackURL(
+            includeDiagnostics: request.includeDiagnostics,
+            notes: request.notes
+        )
+        FeedbackHandoffBrokerCoordinator.shared.dispatch(operationID: request.operationID, reply: reply) { settle in
+            DispatchQueue.main.async {
+                settle(NSWorkspace.shared.open(githubURL))
+            }
+        }
     }
     private func deliverFeedbackRequest(_ request: IncidentFeedbackRequest, cleanupTransferToken: UUID?, reply: @escaping (Bool) -> Void) {
         let handoffToken: UUID

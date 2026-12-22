@@ -188,12 +188,24 @@ final class UsageTelemetrySession {
         }
         if !state.disclosed {
             if IncidentNotice.hasVisibleNotice(in: view) {
-                // Defer first-use disclosure while a recovery notice owns the bottom edge (Q8-14).
+                // Defer first-use disclosure AND suspend usage recording while a recovery notice
+                // occupies the bottom edge so no reading time or view count is recorded before
+                // the user has visibly seen the first-use explanation and Turn Off control (Q8-14, Q14-12).
                 pendingDeferredDisclosure = true
+                pendingSeconds = 0
+                pendingSpans.removeAll(keepingCapacity: true)
+                return
             } else {
                 pendingDeferredDisclosure = false
-                telemetry.markDisclosed(for: state.installationID)
                 disclose(in: view)
+                if let banner = disclosureBanner, !banner.isHidden {
+                    telemetry.markDisclosed(for: state.installationID)
+                } else {
+                    pendingDeferredDisclosure = true
+                    pendingSeconds = 0
+                    pendingSpans.removeAll(keepingCapacity: true)
+                    return
+                }
             }
         } else {
             pendingDeferredDisclosure = false

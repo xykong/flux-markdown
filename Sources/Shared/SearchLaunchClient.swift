@@ -1,5 +1,11 @@
 import Foundation
 
+enum SearchLaunchOutcome: Equatable {
+    case confirmed
+    case failed
+    case unconfirmedTimeout
+}
+
 enum SearchLaunchClient {
     static func flushUsage(completion: @escaping (Bool) -> Void) {
         perform({ $0.flushUsage(reply: $1) }, timeout: 20, completion: completion)
@@ -12,12 +18,27 @@ enum SearchLaunchClient {
         perform { $0.openDocument(url.absoluteString, reply: $1) } completion: { completion($0) }
     }
     static func reportDocumentError(_ data: Data, completion: @escaping (Bool) -> Void) {
-        guard IncidentDocumentTransfer.decode(data) != nil else { completion(false); return }
-        perform({ $0.reportDocumentError(data, reply: $1) }, timeout: 20, completion: completion)
+        reportDocumentErrorWithOutcome(data) { completion($0 == .confirmed) }
+    }
+    static func reportDocumentErrorWithOutcome(_ data: Data, completion: @escaping (SearchLaunchOutcome) -> Void) {
+        guard IncidentDocumentTransfer.decode(data) != nil else { completion(.failed); return }
+        performWithOutcome({ $0.reportDocumentError(data, reply: $1) }, timeout: 20, completion: completion)
     }
     static func reportError(_ data: Data, completion: @escaping (Bool) -> Void) {
-        guard IncidentFeedbackRequest.decode(data) != nil else { completion(false); return }
-        perform { $0.reportError(data, reply: $1) } completion: { completion($0) }
+        reportErrorWithOutcome(data) { completion($0 == .confirmed) }
+    }
+    static func reportErrorWithOutcome(_ data: Data, completion: @escaping (SearchLaunchOutcome) -> Void) {
+        guard IncidentFeedbackRequest.decode(data) != nil else { completion(.failed); return }
+        performWithOutcome({ $0.reportError(data, reply: $1) }, timeout: 8, completion: completion)
+    }
+    static func openPrefilledFeedbackIssue(_ data: Data, completion: @escaping (SearchLaunchOutcome) -> Void) {
+        guard let req = IncidentFeedbackRequest.decode(data),
+              !req.review, req.materialReview != true, req.followUp != true,
+              req.transferToken == nil, req.includeDocument != true else {
+            completion(.failed)
+            return
+        }
+        performWithOutcome({ $0.openPrefilledFeedbackIssue(data, reply: $1) }, timeout: 8, completion: completion)
     }
     static func open(_ url: URL, completion: @escaping (Bool) -> Void) {
         guard SearchLaunchPolicy.request(url.absoluteString) != nil else { completion(false); return }
@@ -30,11 +51,18 @@ enum SearchLaunchClient {
 
     private static func perform(_ action: (SearchLaunchServing, @escaping (Bool) -> Void) -> Void,
                                 timeout: TimeInterval = 8, completion: @escaping (Bool) -> Void) {
+        performWithOutcome(action, timeout: timeout) { completion($0 == .confirmed) }
+    }
+
+    private static func performWithOutcome(_ action: (SearchLaunchServing, @escaping (Bool) -> Void) -> Void,
+                                           timeout: TimeInterval = 8,
+                                           completion: @escaping (SearchLaunchOutcome) -> Void) {
         let connection = NSXPCConnection(serviceName: SearchLaunchPolicy.serviceName)
         connection.remoteObjectInterface = NSXPCInterface(with: SearchLaunchServing.self)
         let lock = NSLock()
         var completed = false
-        func finish(_ success: Bool) {
+        var dispatched = false
+        func finish(_ outcome: SearchLaunchOutcome) {
             lock.lock()
             guard !completed else { lock.unlock(); return }
             completed = true
@@ -42,15 +70,29 @@ enum SearchLaunchClient {
             connection.interruptionHandler = nil
             connection.invalidationHandler = nil
             connection.invalidate()
-            DispatchQueue.main.async { completion(success) }
+            DispatchQueue.main.async { completion(outcome) }
         }
-        connection.interruptionHandler = { finish(false) }
-        connection.invalidationHandler = { finish(false) }
+        connection.interruptionHandler = {
+            lock.lock(); let wasDispatched = dispatched; lock.unlock()
+            finish(wasDispatched ? .unconfirmedTimeout : .failed)
+        }
+        connection.invalidationHandler = {
+            lock.lock(); let wasDispatched = dispatched; lock.unlock()
+            finish(wasDispatched ? .unconfirmedTimeout : .failed)
+        }
         connection.resume()
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in finish(false) }) as? SearchLaunchServing else {
-            finish(false); return
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
+            lock.lock(); let wasDispatched = dispatched; lock.unlock()
+            finish(wasDispatched ? .unconfirmedTimeout : .failed)
+        }) as? SearchLaunchServing else {
+            finish(.failed); return
         }
-        action(proxy, finish)
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { finish(false) }
+        lock.lock(); dispatched = true; lock.unlock()
+        action(proxy) { ok in
+            finish(ok ? .confirmed : .failed)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
+            finish(.unconfirmedTimeout)
+        }
     }
 }

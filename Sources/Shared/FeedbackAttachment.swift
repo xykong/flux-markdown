@@ -47,7 +47,7 @@ struct FeedbackAttachmentReceipt: Codable {
 }
 
 enum FeedbackAttachmentError: Error, Equatable {
-    case invalid, http(Int), tooLarge, busy, tampered, unreadableJournal, transientReadError, persistenceFailed
+    case invalid, http(Int), tooLarge, busy, capacityReached, tampered, unreadableJournal, transientReadError, persistenceFailed
 }
 
 enum FeedbackAttachmentMetadataInspection {
@@ -1054,7 +1054,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             let root = Self.root
             let activeCount = (try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil))
                 .filter { UUID(uuidString: $0.lastPathComponent) != nil }.count
-            guard activeCount < 100 else { throw FeedbackAttachmentError.busy }
+            guard activeCount < 100 else { throw FeedbackAttachmentError.capacityReached }
 
             let key = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
             let documentText = draft.materialContext?.document ?? ""

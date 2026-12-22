@@ -1354,6 +1354,17 @@ struct PreviewFileRevision: Equatable {
         flags = status.st_flags
     }
 
+    internal static func syntheticForTesting(size: UInt64, modifiedSec: Int = 1000, inode: ino_t = 42) -> PreviewFileRevision {
+        var st = stat()
+        st.st_mode = S_IFREG | 0o600
+        st.st_dev = 1
+        st.st_ino = inode
+        st.st_size = off_t(size)
+        st.st_mtimespec = timespec(tv_sec: modifiedSec, tv_nsec: 0)
+        st.st_ctimespec = timespec(tv_sec: modifiedSec, tv_nsec: 0)
+        return try! PreviewFileRevision(st)
+    }
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.device == rhs.device && lhs.inode == rhs.inode && lhs.size == rhs.size &&
             lhs.modified.tv_sec == rhs.modified.tv_sec && lhs.modified.tv_nsec == rhs.modified.tv_nsec &&

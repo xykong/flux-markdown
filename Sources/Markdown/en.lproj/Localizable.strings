@@ -626,3 +626,10 @@
 "Quick Look repair failed and could not restore your previous default Quick Look extension setting. Open Extension Settings to check its status." = "Quick Look repair failed and could not restore your previous default Quick Look extension setting. Open Extension Settings to check its status.";
 "Quick Look repair failed and could not confirm restoring the previous extension election. Inspect System Settings > Login Items & Extensions > Quick Look instead of re-enabling automatically." = "Quick Look repair failed and could not confirm restoring the previous extension election. Inspect System Settings > Login Items & Extensions > Quick Look instead of re-enabling automatically.";
 "Quick Look repair restored the extension setting, but could not record that cleanup on disk. Inspect System Settings > Login Items & Extensions > Quick Look before retrying." = "Quick Look repair restored the extension setting, but could not record that cleanup on disk. Inspect System Settings > Login Items & Extensions > Quick Look before retrying.";
+
+/* Round 14 Quick Look & Shared Core */
+"FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again." = "FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again.";
+"Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment." = "Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment.";
+"The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue.";
+"Open My Feedback" = "Open My Feedback";
+"Choose another folder to save this report, or copy it to the clipboard instead." = "Choose another folder to save this report, or copy it to the clipboard instead.";

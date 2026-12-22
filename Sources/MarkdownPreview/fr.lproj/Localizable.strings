@@ -327,3 +327,10 @@
 "Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "Impossible de lire les métadonnées de la pièce jointe. L’enregistrement local de suppression a été conservé ; vérifiez les autorisations et réessayez.";
 "Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "L’enregistrement local de la pièce jointe est endommagé et ne peut pas supprimer les envois distants. Cliquez à nouveau pour le supprimer localement.";
 "Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead." = "L’enregistrement direct n’est pas disponible pour cet aperçu trop volumineux. Vous pouvez copier ce diagramme en PNG à la place.";
+
+/* Round 14 Quick Look & Shared Core */
+"FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again." = "FluxMarkdown n’a pas confirmé l’ouverture de ce rapport à temps. Si la fenêtre de rapport ne s’est pas ouverte, copiez le rapport ou réessayez.";
+"Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment." = "La préparation de la pièce jointe a expiré. Vous pouvez réessayer, choisir un autre document ou continuer sans pièce jointe.";
+"The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "La limite de stockage des pièces jointes (100 pièces jointes enregistrées) est atteinte. Ouvrez « Mes commentaires » pour supprimer une ancienne pièce jointe puis réessayez, ou excluez le fichier pour continuer.";
+"Open My Feedback" = "Ouvrir Mes commentaires";
+"Choose another folder to save this report, or copy it to the clipboard instead." = "Choisissez un autre dossier pour enregistrer ce rapport ou copiez-le dans le presse-papiers.";

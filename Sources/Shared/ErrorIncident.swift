@@ -482,6 +482,7 @@ final class ErrorIncidentStore {
 
     private static func withCrossProcessFileLock<T>(
         for fileURL: URL,
+        deadline: Date? = nil,
         timeout: TimeInterval? = nil,
         _ body: () throws -> T
     ) throws -> T {
@@ -500,9 +501,9 @@ final class ErrorIncidentStore {
         }
         fileLockTableLock.unlock()
 
-        let deadlineDate = timeout.map { Date().addingTimeInterval(max(0.05, $0)) }
+        let deadlineDate = deadline ?? timeout.map { Date().addingTimeInterval(max(0.05, $0)) }
         if let deadlineDate {
-            guard localLock.lock(before: deadlineDate) else {
+            guard Date() < deadlineDate, localLock.lock(before: deadlineDate) else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
             }
         } else {
@@ -541,6 +542,68 @@ final class ErrorIncidentStore {
         return try body()
     }
 
+    private final class ClearAttemptState {
+        enum Phase { case pending, committing, succeeded, failedOrExpired }
+        private let lock = NSLock()
+        private var phase: Phase = .pending
+        private var completion: ((Bool) -> Void)?
+        private var timer: DispatchSourceTimer?
+
+        init(completion: @escaping (Bool) -> Void) {
+            self.completion = completion
+        }
+
+        func attachTimer(_ timer: DispatchSourceTimer) {
+            lock.lock()
+            if phase == .pending {
+                self.timer = timer
+            } else {
+                timer.cancel()
+            }
+            lock.unlock()
+        }
+
+        var isExpiredOrSettled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return phase != .pending
+        }
+
+        func tryClaimCommit(before deadline: Date) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard phase == .pending, Date() < deadline else { return false }
+            phase = .committing
+            timer?.cancel()
+            timer = nil
+            return true
+        }
+
+        func expireIfPending() -> ((Bool) -> Void)? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard phase == .pending else { return nil }
+            phase = .failedOrExpired
+            timer?.cancel()
+            timer = nil
+            let cb = completion
+            completion = nil
+            return cb
+        }
+
+        func settle(_ ok: Bool) -> ((Bool) -> Void)? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard phase == .pending || phase == .committing else { return nil }
+            phase = ok ? .succeeded : .failedOrExpired
+            timer?.cancel()
+            timer = nil
+            let cb = completion
+            completion = nil
+            return cb
+        }
+    }
+
     private struct QueuedIncident {
         let revision: UInt64
         let incident: ErrorIncident
@@ -553,9 +616,25 @@ final class ErrorIncidentStore {
     private var values: [ErrorIncident] = []
     private var nextRecordRevision: UInt64 = 0
     private var uncommittedAdditions: [QueuedIncident] = []
+    private var pendingClearCount = 0
     private var needsHistoryRecovery = false
     private var _unavailable = false
     var beforeWriteForTesting: (() -> Void)?
+    /// Test-injectable lock timeout for ordinary incident persistence writes (Q14-09).
+    var ordinaryWriteLockTimeoutForTesting: TimeInterval?
+    private static let defaultOrdinaryWriteLockTimeout: TimeInterval = 5.0
+
+    var hasPendingClear: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingClearCount > 0
+    }
+
+    var hasPendingPersistenceWork: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingClearCount > 0 || !uncommittedAdditions.isEmpty
+    }
 
     var unavailable: Bool {
         lock.lock()
@@ -661,10 +740,12 @@ final class ErrorIncidentStore {
         }
     }
 
-    /// Clears persisted error history asynchronously off the main thread with bounded lock acquisition,
-    /// keeping existing history visible until replacement succeeds and preserving records added after
-    /// the clear request (Q12-10).
+    /// Clears persisted error history asynchronously off the main thread using an absolute deadline
+    /// captured at request time so an earlier blocked save cannot stretch the timeout or let an
+    /// expired clear execute after failure was already reported (Q12-10, Q14-09).
     func clearAsync(timeout: TimeInterval = 2.0, completion: @escaping (Bool) -> Void) {
+        let effectiveTimeout = max(0.05, timeout)
+        let deadline = Date().addingTimeInterval(effectiveTimeout)
         lock.lock()
         let clearBoundaryRev = nextRecordRevision
         lock.unlock()
@@ -679,13 +760,54 @@ final class ErrorIncidentStore {
             DispatchQueue.main.async { completion(true) }
             return
         }
+        let attempt = ClearAttemptState(completion: completion)
+        lock.lock()
+        pendingClearCount += 1
+        lock.unlock()
+
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        timer.schedule(deadline: .now() + effectiveTimeout)
+        timer.setEventHandler { [weak self] in
+            if let cb = attempt.expireIfPending() {
+                self?.lock.lock()
+                self?._unavailable = true
+                self?.lock.unlock()
+                DispatchQueue.main.async { cb(false) }
+            }
+        }
+        attempt.attachTimer(timer)
+        timer.resume()
+
         persistQueue.async { [weak self] in
             guard let self else {
-                DispatchQueue.main.async { completion(false) }
+                if let cb = attempt.settle(false) {
+                    DispatchQueue.main.async { cb(false) }
+                }
                 return
             }
-            let ok = self.clearOnQueue(fileURL: fileURL, clearBoundaryRev: clearBoundaryRev, lockTimeout: timeout)
-            DispatchQueue.main.async { completion(ok) }
+            defer {
+                self.lock.lock()
+                self.pendingClearCount = max(0, self.pendingClearCount - 1)
+                self.lock.unlock()
+            }
+            if attempt.isExpiredOrSettled || Date() >= deadline {
+                if let cb = attempt.settle(false) {
+                    self.lock.lock()
+                    self._unavailable = true
+                    self.lock.unlock()
+                    DispatchQueue.main.async { cb(false) }
+                }
+                return
+            }
+            let ok = self.clearOnQueue(
+                fileURL: fileURL,
+                clearBoundaryRev: clearBoundaryRev,
+                deadline: deadline,
+                attempt: attempt
+            )
+            if let cb = attempt.settle(ok) {
+                DispatchQueue.main.async { cb(ok) }
+            }
         }
     }
 
@@ -707,17 +829,30 @@ final class ErrorIncidentStore {
             return true
         }
         return persistQueue.sync {
-            clearOnQueue(fileURL: fileURL, clearBoundaryRev: clearBoundaryRev, lockTimeout: nil)
+            clearOnQueue(fileURL: fileURL, clearBoundaryRev: clearBoundaryRev, deadline: nil, attempt: nil)
         }
     }
 
-    private func clearOnQueue(fileURL: URL, clearBoundaryRev: UInt64, lockTimeout: TimeInterval?) -> Bool {
+    private func clearOnQueue(
+        fileURL: URL,
+        clearBoundaryRev: UInt64,
+        deadline: Date?,
+        attempt: ClearAttemptState?
+    ) -> Bool {
         do {
             let emptyData = try JSONEncoder().encode([ErrorIncident]())
-            try Self.withCrossProcessFileLock(for: fileURL, timeout: lockTimeout) {
+            var didCommit = false
+            try Self.withCrossProcessFileLock(for: fileURL, deadline: deadline) {
+                if let attempt, let deadline {
+                    guard attempt.tryClaimCommit(before: deadline) else {
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                    }
+                }
                 beforeWriteForTesting?()
                 try PrivateFileWriter.writeAtomic(emptyData, to: fileURL)
+                didCommit = true
             }
+            guard didCommit else { return false }
             lock.lock()
             let surviving = uncommittedAdditions.filter { $0.revision > clearBoundaryRev }
             values = surviving.map(\.incident)
@@ -743,7 +878,7 @@ final class ErrorIncidentStore {
     /// Cross-process locked disk-reload merge applying ONLY this instance's uncommitted additions
     /// up to `maxRevision` and acknowledging strictly the captured `(UUID, revision)` pairs so an
     /// earlier worker never sweeps post-Clear records out of `uncommittedAdditions` and an older
-    /// write never drops newer supplemental diagnostics for the same incident UUID (Q11-08, Q11-16, Q12-09, Q13-01).
+    /// write never drops newer supplemental diagnostics for the same incident UUID (Q11-08, Q11-16, Q12-09, Q13-01, Q14-09).
     @discardableResult
     private func persistOnDiskWorker(maxRevision: UInt64) -> Bool {
         guard let fileURL else { return true }
@@ -752,8 +887,9 @@ final class ErrorIncidentStore {
         lock.unlock()
         if additionsToCommit.isEmpty { return true }
 
+        let lockTimeout = ordinaryWriteLockTimeoutForTesting ?? Self.defaultOrdinaryWriteLockTimeout
         do {
-            let committedResult: [ErrorIncident]? = try Self.withCrossProcessFileLock(for: fileURL) {
+            let committedResult: [ErrorIncident]? = try Self.withCrossProcessFileLock(for: fileURL, timeout: lockTimeout) {
                 var merged: [ErrorIncident]
                 switch Self.loadHistory(from: fileURL) {
                 case .loaded(let recovered):
@@ -823,6 +959,9 @@ struct IncidentFeedbackRequest: Codable {
     var followUp: Bool?
     var transferToken: UUID?
     var includeDocument: Bool?
+    /// Retry-stable logical operation identity so a delayed XPC handoff plus retry coalesces
+    /// cleanly in the broker and host without creating duplicate editors (Q14-06).
+    var operationID: UUID?
     static func decode(_ data: Data) -> IncidentFeedbackRequest? {
         guard data.count <= 16384, let request = try? JSONDecoder().decode(Self.self, from: data),
               request.incident.isValid, request.notes.utf8.count <= 8000,
@@ -834,6 +973,99 @@ struct IncidentFeedbackRequest: Codable {
         var components = URLComponents(); components.scheme = "markdownpreview"; components.host = "report-error"
         components.queryItems = [URLQueryItem(name: "payload", value: data.base64EncodedString())]
         return components.url
+    }
+}
+
+/// Coalesces in-flight and recently succeeded broker handoffs keyed by `operationID` so an XPC
+/// client timeout followed by a retry never launches duplicate host editors or GitHub tabs (Q14-06).
+final class FeedbackHandoffBrokerCoordinator {
+    static let shared = FeedbackHandoffBrokerCoordinator()
+
+    private enum State {
+        case inFlight(waiters: [(Bool) -> Void])
+        case succeeded(Date)
+    }
+
+    private let lock = NSLock()
+    private var states: [UUID: State] = [:]
+    private let ttl: TimeInterval
+
+    init(ttl: TimeInterval = 300) {
+        self.ttl = ttl
+    }
+
+    func dispatch(
+        operationID: UUID?,
+        reply: @escaping (Bool) -> Void,
+        perform: (@escaping (Bool) -> Void) -> Void
+    ) {
+        guard let operationID else {
+            perform(reply)
+            return
+        }
+        let now = Date()
+        lock.lock()
+        pruneExpiredLocked(now: now)
+        if let existing = states[operationID] {
+            switch existing {
+            case .inFlight(var waiters):
+                waiters.append(reply)
+                states[operationID] = .inFlight(waiters: waiters)
+                lock.unlock()
+                return
+            case .succeeded(let completedAt) where now.timeIntervalSince(completedAt) <= ttl:
+                lock.unlock()
+                reply(true)
+                return
+            case .succeeded:
+                states.removeValue(forKey: operationID)
+            }
+        }
+        states[operationID] = .inFlight(waiters: [reply])
+        lock.unlock()
+
+        perform { [weak self] ok in
+            guard let self else {
+                reply(ok)
+                return
+            }
+            self.lock.lock()
+            let waiters: [(Bool) -> Void]
+            if case .inFlight(let pending) = self.states[operationID] {
+                waiters = pending
+            } else {
+                waiters = []
+            }
+            if ok {
+                self.states[operationID] = .succeeded(Date())
+                self.pruneExpiredLocked(now: Date())
+            } else {
+                self.states.removeValue(forKey: operationID)
+            }
+            self.lock.unlock()
+            for waiter in waiters {
+                waiter(ok)
+            }
+        }
+    }
+
+    private func pruneExpiredLocked(now: Date) {
+        let cutoff = now.addingTimeInterval(-ttl)
+        states = states.filter { _, state in
+            switch state {
+            case .inFlight: return true
+            case .succeeded(let date): return date > cutoff
+            }
+        }
+        if states.count > 100 {
+            let completed = states.compactMap { id, state -> (UUID, Date)? in
+                if case .succeeded(let date) = state { return (id, date) }
+                return nil
+            }.sorted { $0.1 < $1.1 }
+            for (id, _) in completed.prefix(max(0, states.count - 100)) {
+                states.removeValue(forKey: id)
+            }
+        }
     }
 }
 
@@ -905,7 +1137,7 @@ struct IncidentDocumentTransfer: Codable {
         return value
     }
 
-    fileprivate static func withDirectoryLock<T>(in directory: URL, _ body: () throws -> T) throws -> T {
+    fileprivate static func withDirectoryLock<T>(in directory: URL, timeout: TimeInterval = 5.0, _ body: () throws -> T) throws -> T {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard try directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
             throw CocoaError(.fileWriteNoPermission)
@@ -915,7 +1147,17 @@ struct IncidentDocumentTransfer: Codable {
         let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
         defer { Darwin.close(fd) }
-        guard flock(fd, LOCK_EX) == 0 else { throw CocoaError(.fileWriteNoPermission) }
+        let deadline = Date().addingTimeInterval(max(0.05, timeout))
+        while true {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { break }
+            let err = errno
+            if err == EINTR { continue }
+            if err != EWOULDBLOCK { throw CocoaError(.fileWriteNoPermission) }
+            if Date() >= deadline {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+            }
+            usleep(15_000)
+        }
         defer { flock(fd, LOCK_UN) }
         return try body()
     }

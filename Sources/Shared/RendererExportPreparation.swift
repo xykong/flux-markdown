@@ -690,7 +690,7 @@ enum HTMLExportAssembler {
                 if let gid = slot.groupId, groupFirstFailure[gid] == nil, let ff = firstFailure {
                     groupFirstFailure[gid] = ff
                 }
-                if slot.required {
+                if slot.required && slot.groupId == nil {
                     return .failure(firstFailure ?? .missingResource)
                 }
                 if let gid = slot.groupId, slot.attribute == "src" {

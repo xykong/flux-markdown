@@ -54,6 +54,22 @@ final class IncidentDraft {
     var restoredUpload = false
     /// Non-empty when a Quick Look handoff requested document material that could not be consumed (Q7-19).
     var handoffMaterialUnavailableNotice: String?
+    /// Retry-stable operation IDs per logical Quick Look handoff signature so a timed-out XPC
+    /// delivery followed by Retry coalesces cleanly in broker and host (Q14-06).
+    private var quickLookOperationIDsBySignature: [String: UUID] = [:]
+
+    func quickLookOperationID(forSignature signature: String) -> UUID {
+        if let existing = quickLookOperationIDsBySignature[signature] {
+            return existing
+        }
+        let created = UUID()
+        quickLookOperationIDsBySignature[signature] = created
+        return created
+    }
+
+    func clearQuickLookOperationID(forSignature signature: String) {
+        quickLookOperationIDsBySignature.removeValue(forKey: signature)
+    }
     var documentName: String { materialContext?.displayName ?? materialContext?.originalURL?.lastPathComponent ?? "document.md" }
     var diagnosticsText: String { customDiagnostics ?? incident.report }
     var customDiagnosticsDigest: String? {
@@ -581,12 +597,24 @@ enum ErrorFeedback {
     /// used by an already-open materials window before packaging or handoff (H10-02).
     static var liveGeneralDraftSnapshotProvider: ((UUID) -> IncidentDraft?)?
     static func text(_ key: String) -> String { NSLocalizedString(key, comment: "Error guidance and contextual feedback") }
+    enum QuickLookFeedbackTransport: Equatable {
+        case directGitHub
+        case hostReview
+        case hostDocumentReview
+        case hostMaterials
+        case hostFollowUp
+    }
+
     static var isQuickLookProcessOverrideForTesting: Bool?
     static var quickLookReportSenderForTesting: ((Data, Bool, @escaping (Bool) -> Void) -> Void)?
+    static var quickLookReportOutcomeSenderForTesting: ((Data, QuickLookFeedbackTransport, @escaping (SearchLaunchOutcome) -> Void) -> Void)?
     static var isQuickLookProcess: Bool {
         isQuickLookProcessOverrideForTesting ?? (Bundle.main.bundleIdentifier == "com.xykong.Markdown.QuickLook")
     }
     static var reportActionHelp: String {
+        text("Opens GitHub with this error and system information. You confirm publication there.")
+    }
+    static var reviewActionHelp: String {
         if isQuickLookProcess {
             return text("Opens FluxMarkdown to review this error and system information before you confirm on GitHub.")
         }
@@ -603,6 +631,26 @@ enum ErrorFeedback {
     static var preferenceProvider: () -> AppearancePreference = { .shared }
     /// Test-injectable update diagnostics provider so update tests never touch UserDefaults.standard (P1-02).
     static var updateDiagnosticsProvider: () -> UpdateDiagnostics = { .shared }
+
+    /// Computes a canonical sanitized signature of the effective diagnostic settings & language
+    /// preference that `capture` will freeze for `(kind, settingsOverrides)` so repeated native
+    /// failures with changed settings never collapse onto an earlier attempt's incident (Q14-13).
+    static func effectiveDiagnosticDeduplicationSignature(
+        for kind: FailureKind,
+        settingsOverrides: [String: Any]
+    ) -> String {
+        let preferences = preferenceProvider()
+        var rawSettings = preferences.diagnosticSettings
+        for (key, value) in settingsOverrides {
+            rawSettings[key] = value
+        }
+        let allSettings = DiagnosticSettings.sanitize(rawSettings)
+        let settings = [.attribution, .update, .browser, .link, .fileRead, .fileTooLarge].contains(kind)
+            ? allSettings.filter { $0.key == "uiLanguage" } : allSettings
+        let lang = DiagnosticEnvironment.current(languagePreference: preferences.uiLanguage)["languagePreference"] ?? "unknown"
+        let pairs = settings.keys.sorted().map { "\($0)=\(settings[$0] ?? "")" }.joined(separator: ",")
+        return "lang=\(lang);\(pairs)"
+    }
 
     @discardableResult static func capture(_ kind: FailureKind, error: Error? = nil,
                                           phase: IncidentPhase = .failed, scope: UUID? = nil, reason: IncidentReason? = nil, targetVersion: String? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil, settingsOverrides: [String: Any] = [:]) -> ErrorIncident {
@@ -646,16 +694,23 @@ enum ErrorFeedback {
         return incident
     }
 
-    static func report(_ requestDraft: IncidentDraft, review: Bool = false, failure: ((IncidentDraft) -> Void)? = nil, openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }, collectSupplement: Bool = true, bringForward: Bool = true, forceInvalidateConsent: Bool = false) {
+    static func report(_ requestDraft: IncidentDraft, review: Bool = false, failure: ((IncidentDraft) -> Void)? = nil, onDeliveryFailure: ((IncidentDraft, Bool) -> Void)? = nil, openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }, collectSupplement: Bool = true, bringForward: Bool = true, forceInvalidateConsent: Bool = false) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async {
-                report(requestDraft, review: review, failure: failure, openURL: openURL, collectSupplement: collectSupplement, bringForward: bringForward, forceInvalidateConsent: forceInvalidateConsent)
+                report(requestDraft, review: review, failure: failure, onDeliveryFailure: onDeliveryFailure, openURL: openURL, collectSupplement: collectSupplement, bringForward: bringForward, forceInvalidateConsent: forceInvalidateConsent)
             }
             return
         }
+        let notifyFailure: (IncidentDraft, Bool) -> Void = { failedDraft, unconfirmed in
+            if let onDeliveryFailure {
+                onDeliveryFailure(failedDraft, unconfirmed)
+            } else {
+                failure?(failedDraft)
+            }
+        }
         let (draft, rememberedChanged) = remember(requestDraft)
         let materialChanged = forceInvalidateConsent || rememberedChanged
-        guard pending.count < 100 else { failure?(draft); return }
+        guard pending.count < 100 else { notifyFailure(draft, false); return }
         guard pending.insert(draft.incident.id).inserted else { return }
         if collectSupplement, draft.includeDiagnostics, draft.incident.quickLookCheck == nil,
            [.quickLook, .images, .previewLimit, .previewLimitBeyondApp, .fileRead].contains(draft.incident.kind),
@@ -665,7 +720,7 @@ enum ErrorFeedback {
                 guard !finished else { return }; finished = true
                 if incident.id == draft.incident.id && incident.isValid { draft.incident = incident }
                 pending.remove(draft.incident.id)
-                report(draft, review: review, failure: failure, openURL: openURL, collectSupplement: false, bringForward: bringForward, forceInvalidateConsent: materialChanged)
+                report(draft, review: review, failure: failure, onDeliveryFailure: onDeliveryFailure, openURL: openURL, collectSupplement: false, bringForward: bringForward, forceInvalidateConsent: materialChanged)
             }
             provider(draft.incident) { incident in DispatchQueue.main.async { finish(incident) } }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
@@ -679,36 +734,66 @@ enum ErrorFeedback {
         if isQuickLookProcess {
             // Preserve complete user notes through Quick Look handoff whenever within the
             // 8,000-byte notes and 16,384-byte envelope limits; apply URL prefill shortening
-            // only when building the browser URL in the host app (Q13-05).
+            // only when building the browser URL in the host app or broker (Q13-05, Q14-06, Q14-17).
+            let hasDocumentForReview = review && draft.includeDocument && draft.materialContext?.document != nil
+            let transport: QuickLookFeedbackTransport = !review
+                ? .directGitHub
+                : (hasDocumentForReview ? .hostDocumentReview : .hostReview)
+            let opSignature = "\(transport)|diag:\(draft.includeDiagnostics)|doc:\(hasDocumentForReview)|rev:\(draft.materialRevision)|notes:\(draft.notes)"
+            let operationID = draft.quickLookOperationID(forSignature: opSignature)
+
             var request = IncidentFeedbackRequest(incident: draft.incident, includeDiagnostics: draft.includeDiagnostics, notes: draft.notes)
-            request.review = review; request.includeDocument = draft.includeDocument
-            if review, draft.includeDocument, let document = draft.materialContext?.document {
+            request.review = review
+            request.includeDocument = review ? draft.includeDocument : nil
+            request.operationID = operationID
+
+            let finishOutcome: (SearchLaunchOutcome) -> Void = { outcome in
+                pending.remove(draft.incident.id)
+                switch outcome {
+                case .confirmed:
+                    draft.clearQuickLookOperationID(forSignature: opSignature)
+                case .failed:
+                    draft.clearQuickLookOperationID(forSignature: opSignature)
+                    notifyFailure(draft, false)
+                case .unconfirmedTimeout:
+                    // Keep the retry-stable operationID intact so retrying coalesces with the
+                    // delayed broker launch instead of opening duplicate editors (Q14-06).
+                    notifyFailure(draft, true)
+                }
+            }
+
+            if hasDocumentForReview, let document = draft.materialContext?.document {
                 let transfer = IncidentDocumentTransfer(request: request, document: document, sample: draft.materialContext?.sample, displayName: draft.documentName.replacingOccurrences(of: "\\", with: "_"))
                 guard let data = try? JSONEncoder().encode(transfer), IncidentDocumentTransfer.decode(data) != nil else {
-                    pending.remove(draft.incident.id); failure?(draft); return
-                }
-                let finish: (Bool) -> Void = { success in
                     pending.remove(draft.incident.id)
-                    if !success { failure?(draft) }
+                    draft.clearQuickLookOperationID(forSignature: opSignature)
+                    notifyFailure(draft, false)
+                    return
                 }
-                if let sender = quickLookReportSenderForTesting {
-                    sender(data, true, finish)
+                if let outcomeSender = quickLookReportOutcomeSenderForTesting {
+                    outcomeSender(data, .hostDocumentReview, finishOutcome)
+                } else if let sender = quickLookReportSenderForTesting {
+                    sender(data, true) { finishOutcome($0 ? .confirmed : .failed) }
                 } else {
-                    SearchLaunchClient.reportDocumentError(data, completion: finish)
+                    SearchLaunchClient.reportDocumentErrorWithOutcome(data, completion: finishOutcome)
                 }
                 return
             }
+
             guard let data = try? JSONEncoder().encode(request), IncidentFeedbackRequest.decode(data) != nil else {
-                pending.remove(draft.incident.id); failure?(draft); return
-            }
-            let finish: (Bool) -> Void = { success in
                 pending.remove(draft.incident.id)
-                if !success { failure?(draft) }
+                draft.clearQuickLookOperationID(forSignature: opSignature)
+                notifyFailure(draft, false)
+                return
             }
-            if let sender = quickLookReportSenderForTesting {
-                sender(data, false, finish)
+            if let outcomeSender = quickLookReportOutcomeSenderForTesting {
+                outcomeSender(data, transport, finishOutcome)
+            } else if let sender = quickLookReportSenderForTesting {
+                sender(data, false) { finishOutcome($0 ? .confirmed : .failed) }
+            } else if transport == .directGitHub {
+                SearchLaunchClient.openPrefilledFeedbackIssue(data, completion: finishOutcome)
             } else {
-                SearchLaunchClient.reportError(data, completion: finish)
+                SearchLaunchClient.reportErrorWithOutcome(data, completion: finishOutcome)
             }
         } else {
             if review {
@@ -720,7 +805,13 @@ enum ErrorFeedback {
             let attachedPrivate = draft.includeDocument && !draft.shareAttachment ? draft.uploadedAttachmentReference : nil
             let opened = openURL(draft.incident.feedbackURL(includeDiagnostics: draft.includeDiagnostics, notes: draft.notes, attachment: attachedPublic, attachmentReference: attachedPrivate, customDiagnostics: draft.customDiagnostics))
             // Keep the same draft reachable even if the browser later fails to load/sign in.
-            if !opened { if let failure { failure(draft) } else { showDraft(draft, failed: true) } }
+            if !opened {
+                if onDeliveryFailure != nil || failure != nil {
+                    notifyFailure(draft, false)
+                } else {
+                    showDraft(draft, failed: true)
+                }
+            }
             else {
                 // Register for follow-up Issue discovery only after the browser handoff actually succeeded.
                 reportPrepared?(draft.incident)
@@ -743,6 +834,25 @@ enum ErrorFeedback {
     private static let handoffReceiveQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackHandoffReceive", qos: .userInitiated)
     /// Test hook invoked on `handoffReceiveQueue` right before consuming a file-backed handoff (Q9-16).
     static var beforeHandoffConsumeForTesting: (() -> Void)?
+    /// Maps authenticated broker `operationID` -> presented host draft UUID so a retried handoff
+    /// after XPC timeout or broker restart brings the single existing editor forward instead of
+    /// opening a duplicate report window (Q14-06).
+    private static var receivedHandoffByOperationID: [UUID: (incidentID: UUID, receivedAt: Date)] = [:]
+
+    static func resetReceivedHandoffDeduplicationForTesting() {
+        receivedHandoffByOperationID.removeAll()
+    }
+
+    private static func pruneReceivedHandoffDeduplication(now: Date = Date()) {
+        let cutoff = now.addingTimeInterval(-300)
+        receivedHandoffByOperationID = receivedHandoffByOperationID.filter { $0.value.receivedAt > cutoff }
+        if receivedHandoffByOperationID.count > 100 {
+            let sorted = receivedHandoffByOperationID.sorted { $0.value.receivedAt < $1.value.receivedAt }
+            for (key, _) in sorted.prefix(receivedHandoffByOperationID.count - 100) {
+                receivedHandoffByOperationID.removeValue(forKey: key)
+            }
+        }
+    }
 
     /// Test helper: drains pending async handoff-receive disk operations deterministically.
     static func waitForHandoffReceiveQueueForTesting() {
@@ -802,6 +912,20 @@ enum ErrorFeedback {
                         presentHandoffFailure(fallbackDraft)
                         return
                     }
+                    if let opID = request.operationID {
+                        pruneReceivedHandoffDeduplication()
+                        if let existingEntry = receivedHandoffByOperationID[opID],
+                           let existingDraft = drafts[existingEntry.incidentID] ?? windows[existingEntry.incidentID]?.draft {
+                            if request.materialReview == true {
+                                materialPresenter?(existingDraft)
+                            } else if request.followUp == true {
+                                showFollowUp?()
+                            } else {
+                                dispatchReport(existingDraft, true)
+                            }
+                            return
+                        }
+                    }
                     let freshIncident = request.incident.withFreshIdentity()
                     let draft = IncidentDraft(freshIncident)
                     draft.includeDiagnostics = request.includeDiagnostics
@@ -819,6 +943,10 @@ enum ErrorFeedback {
                     }
                     // Only enable document attachment by default when actual document material was transferred (S5-26).
                     draft.includeDocument = (draft.materialContext?.document != nil) && (request.includeDocument ?? true)
+                    if let opID = request.operationID {
+                        pruneReceivedHandoffDeduplication()
+                        receivedHandoffByOperationID[opID] = (incidentID: draft.incident.id, receivedAt: Date())
+                    }
                     if request.materialReview == true {
                         if draft.materialContext == nil {
                             draft.materialContext = FeedbackMaterialContext(document: nil, sample: request.sample, originalURL: nil, provenance: "user-reviewed-fragment", mode: "sample")
@@ -870,14 +998,23 @@ enum ErrorFeedback {
         }
         alert.addButton(withTitle: text("Continue in FluxMarkdown")); alert.addButton(withTitle: text("Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let opSig = "hostMaterials|rev:\(draft.materialRevision)|notes:\(draft.notes)|sample:\(draft.materialContext?.sample ?? "")"
         var request = IncidentFeedbackRequest(incident: draft.incident, includeDiagnostics: draft.includeDiagnostics, notes: draft.notes)
         request.materialReview = true; request.sample = draft.materialContext?.sample
+        request.operationID = draft.quickLookOperationID(forSignature: opSig)
         guard let data = try? JSONEncoder().encode(request), IncidentFeedbackRequest.decode(data) != nil else { showDraft(draft, failed: true); return }
-        let finish: (Bool) -> Void = { success in if !success { showDraft(draft, failed: true) } }
-        if let sender = quickLookReportSenderForTesting {
-            sender(data, false, finish)
+        let finish: (SearchLaunchOutcome) -> Void = { outcome in
+            if outcome != .unconfirmedTimeout {
+                draft.clearQuickLookOperationID(forSignature: opSig)
+            }
+            if outcome != .confirmed { showDraft(draft, failed: true) }
+        }
+        if let outcomeSender = quickLookReportOutcomeSenderForTesting {
+            outcomeSender(data, .hostMaterials, finish)
+        } else if let sender = quickLookReportSenderForTesting {
+            sender(data, false) { finish($0 ? .confirmed : .failed) }
         } else {
-            SearchLaunchClient.reportError(data, completion: finish)
+            SearchLaunchClient.reportErrorWithOutcome(data, completion: finish)
         }
     }
     static func openFollowUp(_ incident: ErrorIncident) {
@@ -1107,7 +1244,11 @@ final class RendererErrorRegistry {
             targetScope = scope
             resolvedOverrides = explicitOverrides ?? captureSettingsOverrides?() ?? [:]
         }
-        let key = "native:\(targetScope.uuidString):" + kind.rawValue + ":" + (reason?.rawValue ?? "none") + ":" + (renderingBlocker?.rawValue ?? "none") + ":" + (stage ?? "none")
+        let settingsSignature = ErrorFeedback.effectiveDiagnosticDeduplicationSignature(
+            for: kind,
+            settingsOverrides: resolvedOverrides
+        )
+        let key = "native:\(targetScope.uuidString):" + kind.rawValue + ":" + (reason?.rawValue ?? "none") + ":" + (renderingBlocker?.rawValue ?? "none") + ":" + (stage ?? "none") + ":" + settingsSignature
         let codes = ErrorIncident(kind: kind, source: .app, error: error).codes
         if let existing = incidents[key], existing.codes == codes { return existing }
         let incident = ErrorFeedback.capture(

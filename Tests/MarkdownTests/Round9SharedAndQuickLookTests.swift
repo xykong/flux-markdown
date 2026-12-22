@@ -1076,15 +1076,30 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
         }
 
         // Case 1: Short followed document (< 2 MiB, both offsets == 0, Follow enabled) -> close must NOT save scroll!
+        controller.markCommittedVisibleRenderForTesting()
         controller.startFollowingForTesting()
         XCTAssertTrue(controller.isFollowEnabledForTesting)
         controller.viewWillDisappear()
         XCTAssertNil(controller.appearancePreferences.getScrollPosition(for: file.path))
 
-        // Case 2: Ordinary browsing (Follow disabled, both offsets == 0) -> close DOES save scroll!
-        XCTAssertFalse(controller.isFollowEnabledForTesting)
-        controller.viewWillDisappear()
-        XCTAssertEqual(controller.appearancePreferences.getScrollPosition(for: file.path), 420.0)
+        // Case 2: Ordinary browsing with a visible committed render (Follow disabled, both offsets == 0) -> close DOES save scroll!
+        let controller2 = PreviewViewController()
+        controller2.appearancePreferences = controller.appearancePreferences
+        controller2.loadView()
+        controller2.view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        controller2.viewDidLoad()
+        controller2.currentURL = file
+        controller2.isWebViewLoaded = true
+        controller2.setPendingMarkdownForTesting("# Short\n\nLine\n")
+        controller2.setWindowOffsetsForTesting(startByte: 0, startLine: 0)
+        controller2.setCommittedWindowStartByteForTesting(0)
+        controller2.markCommittedVisibleRenderForTesting()
+        controller2.evalScriptRunnerForTesting = { _, cb in
+            cb(420.0, nil)
+        }
+        XCTAssertFalse(controller2.isFollowEnabledForTesting)
+        controller2.viewWillDisappear()
+        XCTAssertEqual(controller2.appearancePreferences.getScrollPosition(for: file.path), 420.0)
     }
 
     // MARK: - Q9-20: Windows-1252 `Café` (`43 61 66 E9`) explicit ambiguity & growing UTF-8 completion

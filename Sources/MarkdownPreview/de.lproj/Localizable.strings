@@ -327,3 +327,10 @@
 "Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "Anhangsmetadaten konnten nicht gelesen werden. Der lokale Löscheintrag wurde beibehalten; prüfen Sie die Berechtigungen und versuchen Sie es erneut.";
 "Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "Der lokale Anhangseintrag ist beschädigt und kann entfernte Uploads nicht löschen. Klicken Sie erneut, um ihn lokal zu verwerfen.";
 "Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead." = "Direktes Speichern ist in dieser übergroßen Vorschau nicht verfügbar. Sie können dieses Diagramm stattdessen als PNG kopieren.";
+
+/* Round 14 Quick Look & Shared Core */
+"FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again." = "FluxMarkdown hat das Öffnen dieses Berichts nicht rechtzeitig bestätigt. Wenn sich das Berichtsfenster nicht geöffnet hat, kopieren Sie den Bericht oder versuchen Sie es erneut.";
+"Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment." = "Die Vorbereitung des Anhangs hat das Zeitlimit überschritten. Versuchen Sie es erneut, wählen Sie ein anderes Dokument oder fahren Sie ohne Anhang fort.";
+"The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "Das Speicherlimit für Anhänge (100 gespeicherte Anhänge) wurde erreicht. Öffnen Sie „Mein Feedback“, um einen älteren Anhang zu löschen, und versuchen Sie es erneut, oder schließen Sie die Datei aus, um fortzufahren.";
+"Open My Feedback" = "Mein Feedback öffnen";
+"Choose another folder to save this report, or copy it to the clipboard instead." = "Wählen Sie einen anderen Ordner zum Speichern dieses Berichts oder kopieren Sie ihn stattdessen in die Zwischenablage.";

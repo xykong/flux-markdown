@@ -72,15 +72,25 @@ final class IncidentNotice: NSView {
     static let didChangeVisibilityNotification = Notification.Name("FluxMarkdownIncidentNoticeVisibilityChanged")
     /// Weak-keyed per-view bottom inset table so retired views never leak entries or collide on address reuse (Q10-13).
     private static let bottomInsets = NSMapTable<NSView, NSNumber>.weakToStrongObjects()
+    /// Weak-keyed per-host document token so replacing a notice in place keeps delayed Report/Review
+    /// failure fallbacks reachable while genuine document switches or view disposal drop stale replies (Q14-07).
+    private static let documentTokens = NSMapTable<NSView, NSUUID>.weakToStrongObjects()
+
+    private final class ExplicitDismissalFlag {
+        var dismissed = false
+    }
+
     var failureKind: FailureKind { draft.incident.kind }
     var incidentScope: UUID { draft.incident.scope }
     var hasRenderingBlocker: Bool { draft.incident.renderingBlocker != nil }
     let attemptSequence: UInt64
+    let noticeGroupKey: String?
     private let draft: IncidentDraft
     private let recovery: (() -> Void)?
     private let onDismiss: (() -> Void)?
     private let dismissesOnRecovery: Bool
     let isFallbackOverlay: Bool
+    private let dismissalFlag = ExplicitDismissalFlag()
     private var bottomConstraint: NSLayoutConstraint?
     private var buttonStack: NSStackView?
     private let contentStack = NSStackView()
@@ -90,6 +100,8 @@ final class IncidentNotice: NSView {
     private var saveReportAttemptID: UInt64 = 0
     /// Test hook for verifying fallback copy failures without mutating system pasteboard behavior.
     static var copyReportWriter: ((String) -> Bool)?
+    /// Test hook capturing detached Save Report failures (after close or starting another destination save) (Q14-11).
+    static var detachedSaveFailurePresenterForTesting: ((IncidentDraft, String, URL, Error, @escaping () -> Void) -> Void)?
 
     private final class FlippedNoticeDocumentView: NSView {
         override var isFlipped: Bool { true }
@@ -97,6 +109,19 @@ final class IncidentNotice: NSView {
 
     internal var contentStackForTesting: NSStackView { contentStack }
     internal var outerScrollViewForTesting: NSScrollView { outerScrollView }
+
+    static func setDocumentToken(_ token: UUID?, for view: NSView) {
+        if let token {
+            documentTokens.setObject(token as NSUUID, forKey: view)
+        } else {
+            documentTokens.removeObject(forKey: view)
+        }
+    }
+
+    static func documentToken(for view: NSView?) -> UUID? {
+        guard let view else { return nil }
+        return documentTokens.object(forKey: view) as UUID?
+    }
 
     static func setBottomInset(_ inset: CGFloat, for view: NSView) {
         let clamped = max(0, inset)
@@ -153,7 +178,8 @@ final class IncidentNotice: NSView {
         dismissesOnRecovery: Bool = true,
         onDismiss: (() -> Void)? = nil,
         isFallbackOverlay: Bool = false,
-        attemptSequence: UInt64 = 0
+        attemptSequence: UInt64 = 0,
+        noticeGroupKey: String? = nil
     ) {
         self.draft = draft
         self.recovery = recovery
@@ -161,6 +187,7 @@ final class IncidentNotice: NSView {
         self.onDismiss = onDismiss
         self.isFallbackOverlay = isFallbackOverlay
         self.attemptSequence = attemptSequence
+        self.noticeGroupKey = noticeGroupKey
         super.init(frame: .zero)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
@@ -213,6 +240,9 @@ final class IncidentNotice: NSView {
                                 ("My Feedback", #selector(openFollowUp))] {
             let item = NSMenuItem(title: ErrorFeedback.text(title), action: action, keyEquivalent: "")
             item.target = self
+            if title == "Review Feedback…" {
+                item.toolTip = ErrorFeedback.reviewActionHelp
+            }
             options.menu?.addItem(item)
         }
         buttons.addArrangedSubview(options)
@@ -303,19 +333,135 @@ final class IncidentNotice: NSView {
         }
         return collect(self)
     }
-    @objc private func report() { ErrorFeedback.report(draft, failure: { [weak self] draft in self?.showFallback(draft) }) }
-    @objc private func review() { ErrorFeedback.report(draft, review: true, failure: { [weak self] draft in self?.showFallback(draft) }) }
+    private func makeHostBoundFailurePresenter() -> (IncidentDraft, Bool) -> Void {
+        weak var hostView = superview
+        let capturedToken = Self.documentToken(for: hostView)
+        let flag = dismissalFlag
+        return { failedDraft, unconfirmed in
+            guard let hostView, !flag.dismissed else { return }
+            guard Self.documentToken(for: hostView) == capturedToken else { return }
+            Self.fallback(in: hostView, draft: failedDraft, unconfirmed: unconfirmed)
+        }
+    }
+
+    @objc private func report() {
+        let onFailure = makeHostBoundFailurePresenter()
+        ErrorFeedback.report(draft, onDeliveryFailure: onFailure)
+    }
+    @objc private func review() {
+        let onFailure = makeHostBoundFailurePresenter()
+        ErrorFeedback.report(draft, review: true, onDeliveryFailure: onFailure)
+    }
+    internal func triggerReportForTesting() { report() }
+    internal func triggerReviewForTesting() { review() }
+    internal func triggerCloseForTesting() { close() }
     @objc private func prepareMaterials() { ErrorFeedback.prepareMaterials(draft) }
     @objc private func openFollowUp() { ErrorFeedback.openFollowUp(draft.incident) }
-    private func showFallback(_ draft: IncidentDraft) {
+    private func showFallback(_ draft: IncidentDraft, unconfirmed: Bool = false) {
         guard let parent = superview else { return }
-        Self.fallback(in: parent, draft: draft)
+        Self.fallback(in: parent, draft: draft, unconfirmed: unconfirmed)
     }
     static var saveReportDestinationProvider: (() -> URL?)?
     static var saveReportFileWriterForTesting: ((String, URL) throws -> Void)?
     static var saveReportPublicationQueue: DestinationPublicationQueue = .shared
-    static func fallback(in view: NSView, draft: IncidentDraft) {
-        let status = NSTextField(wrappingLabelWithString: ErrorFeedback.text("The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown."))
+
+    static func presentDetachedSaveReportFailure(
+        draft: IncidentDraft,
+        reportText: String,
+        destination: URL,
+        error: Error,
+        copyWriter: @escaping (String) -> Bool = { text in
+            if let override = copyReportWriter { return override(text) }
+            NSPasteboard.general.clearContents()
+            return NSPasteboard.general.setString(text, forType: .string)
+        },
+        destinationProvider: (() -> URL?)? = nil,
+        fileWriter: ((String, URL) throws -> Void)? = nil,
+        publicationQueue: DestinationPublicationQueue = .shared,
+        detachedPresenterOverride: ((IncidentDraft, String, URL, Error, @escaping () -> Void) -> Void)? = nil
+    ) {
+        let retrySave: () -> Void = {
+            let chosenURL: URL?
+            if let provider = destinationProvider ?? saveReportDestinationProvider {
+                chosenURL = provider()
+            } else {
+                let panel = NSSavePanel()
+                panel.nameFieldStringValue = "FluxMarkdown-Report.txt"
+                chosenURL = panel.runModal() == .OK ? panel.url : nil
+            }
+            guard let retryDest = chosenURL else { return }
+            let writer = fileWriter ?? saveReportFileWriterForTesting ?? { report, url in
+                try PrivateFileWriter.writeAtomic(Data(report.utf8), to: url)
+            }
+            let ticket = publicationQueue.reserveTicket()
+            publicationQueue.enqueueConfirmedWriteWithOutcome(ticket: ticket, to: retryDest) { isSuperseded, done in
+                guard !isSuperseded() else {
+                    done(.superseded)
+                    return
+                }
+                let result = Result { try writer(reportText, retryDest) }
+                switch result {
+                case .success:
+                    done(.succeeded)
+                case .failure(let retryError):
+                    done(.failed)
+                    DispatchQueue.main.async {
+                        presentDetachedSaveReportFailure(
+                            draft: draft,
+                            reportText: reportText,
+                            destination: retryDest,
+                            error: retryError,
+                            copyWriter: copyWriter,
+                            destinationProvider: destinationProvider,
+                            fileWriter: fileWriter,
+                            publicationQueue: publicationQueue,
+                            detachedPresenterOverride: detachedPresenterOverride
+                        )
+                    }
+                }
+            }
+        }
+        if let presenter = detachedPresenterOverride ?? detachedSaveFailurePresenterForTesting {
+            presenter(draft, reportText, destination, error, retrySave)
+            return
+        }
+        guard !FeedbackPanelStyle.isRunningUnderXCTest else { return }
+        let alert = NSAlert()
+        alert.messageText = ErrorFeedback.text("Could not save the report.")
+        alert.informativeText = ErrorFeedback.text("Choose another folder to save this report, or copy it to the clipboard instead.")
+        alert.addButton(withTitle: ErrorFeedback.text("Save Report…"))
+        alert.addButton(withTitle: ErrorFeedback.text("Copy Report"))
+        alert.addButton(withTitle: ErrorFeedback.text("Close"))
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            retrySave()
+        } else if response == .alertSecondButtonReturn {
+            if !copyWriter(reportText) {
+                let fallbackAlert = NSAlert()
+                fallbackAlert.messageText = ErrorFeedback.text("Could not copy the report. Select the text or save it instead.")
+                let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 460, height: 180))
+                let textView = NSTextView(frame: scroll.bounds)
+                textView.isEditable = false
+                textView.isSelectable = true
+                textView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+                textView.string = reportText
+                scroll.documentView = textView
+                scroll.hasVerticalScroller = true
+                fallbackAlert.accessoryView = scroll
+                fallbackAlert.addButton(withTitle: ErrorFeedback.text("Save Report…"))
+                fallbackAlert.addButton(withTitle: ErrorFeedback.text("Close"))
+                if fallbackAlert.runModal() == .alertFirstButtonReturn {
+                    retrySave()
+                }
+            }
+        }
+    }
+
+    static func fallback(in view: NSView, draft: IncidentDraft, unconfirmed: Bool = false) {
+        let initialStatusKey = unconfirmed
+            ? "FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again."
+            : "The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown."
+        let status = NSTextField(wrappingLabelWithString: ErrorFeedback.text(initialStatusKey))
         var selectableBox: NSScrollView?
         var selectableTextView: NSTextView?
         var saveButton: NSButton?
@@ -382,24 +528,46 @@ final class IncidentNotice: NSView {
                                     try PrivateFileWriter.writeAtomic(Data(report.utf8), to: url)
                                 }
                                 let pubQueue = saveReportPublicationQueue
+                                let destProvider = saveReportDestinationProvider
                                 let ticket = pubQueue.reserveTicket()
-                                pubQueue.enqueueConfirmedWrite(ticket: ticket, to: destination) { [weak mountedNotice, weak status] isSuperseded, done in
+                                pubQueue.enqueueConfirmedWriteWithOutcome(ticket: ticket, to: destination) { [weak mountedNotice, weak status] isSuperseded, done in
                                     guard !isSuperseded() else {
-                                        done()
+                                        done(.superseded)
                                         return
                                     }
                                     let writeResult = Result { try writer(latestReport, destination) }
-                                    done()
+                                    switch writeResult {
+                                    case .success:
+                                        done(.succeeded)
+                                    case .failure:
+                                        done(.failed)
+                                    }
                                     DispatchQueue.main.async {
-                                        guard let notice = mountedNotice,
-                                              notice.superview != nil,
-                                              notice.draft === draft,
-                                              notice.saveReportAttemptID == attemptID else { return }
+                                        let noticeActiveForAttempt = mountedNotice != nil
+                                            && mountedNotice?.superview != nil
+                                            && mountedNotice?.draft === draft
+                                            && mountedNotice?.saveReportAttemptID == attemptID
                                         switch writeResult {
                                         case .success:
-                                            status?.stringValue = ErrorFeedback.text("Report saved.")
-                                        case .failure:
-                                            status?.stringValue = ErrorFeedback.text("Could not save the report.")
+                                            if noticeActiveForAttempt {
+                                                status?.stringValue = ErrorFeedback.text("Report saved.")
+                                            }
+                                        case .failure(let writeError):
+                                            if noticeActiveForAttempt {
+                                                status?.stringValue = ErrorFeedback.text("Could not save the report.")
+                                            } else {
+                                                // Confirmed report save failed after notice dismissal or after starting
+                                                // another Save to a different destination: route to recoverable Copy/Save As (Q14-11).
+                                                Self.presentDetachedSaveReportFailure(
+                                                    draft: draft,
+                                                    reportText: latestReport,
+                                                    destination: destination,
+                                                    error: writeError,
+                                                    destinationProvider: destProvider,
+                                                    fileWriter: writer,
+                                                    publicationQueue: pubQueue
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -441,10 +609,13 @@ final class IncidentNotice: NSView {
         notices.last?.isHidden = false
     }
 
-    private static func isSameNoticeGroup(_ lhs: FailureKind, _ rhs: FailureKind) -> Bool {
-        if lhs == rhs { return true }
+    private static func isSameNoticeGroup(_ lhs: IncidentNotice, _ rhs: IncidentNotice) -> Bool {
+        if lhs.noticeGroupKey != nil || rhs.noticeGroupKey != nil {
+            return lhs.noticeGroupKey == rhs.noticeGroupKey
+        }
+        if lhs.failureKind == rhs.failureKind { return true }
         let limitGroup: Set<FailureKind> = [.previewLimit, .previewLimitBeyondApp]
-        return limitGroup.contains(lhs) && limitGroup.contains(rhs)
+        return limitGroup.contains(lhs.failureKind) && limitGroup.contains(rhs.failureKind)
     }
 
     private static func mount(_ notice: IncidentNotice, in view: NSView, preserveOtherKinds: Bool) {
@@ -460,7 +631,7 @@ final class IncidentNotice: NSView {
         } else if preserveOtherKinds {
             let hasNewerSameGroup = notice.attemptSequence > 0 && existing.contains {
                 !$0.isFallbackOverlay
-                    && isSameNoticeGroup($0.failureKind, notice.failureKind)
+                    && isSameNoticeGroup($0, notice)
                     && $0.attemptSequence > notice.attemptSequence
             }
             if hasNewerSameGroup {
@@ -468,7 +639,7 @@ final class IncidentNotice: NSView {
                 // keep the newer notice on top while retaining this failed snapshot underneath (H9-12).
                 keepNewerOnTop = true
             } else {
-                for old in existing where !old.isFallbackOverlay && isSameNoticeGroup(old.failureKind, notice.failureKind) {
+                for old in existing where !old.isFallbackOverlay && isSameNoticeGroup(old, notice) {
                     old.removeFromSuperview()
                 }
             }
@@ -505,7 +676,11 @@ final class IncidentNotice: NSView {
         NotificationCenter.default.post(name: Self.didChangeVisibilityNotification, object: view)
     }
 
-    @objc private func close() { onDismiss?(); removeFromSuperview() }
+    @objc private func close() {
+        dismissalFlag.dismissed = true
+        onDismiss?()
+        removeFromSuperview()
+    }
     @discardableResult
     static func attach(
         to view: NSView,
@@ -516,7 +691,8 @@ final class IncidentNotice: NSView {
         dismissesOnRecovery: Bool = true,
         preserveOtherKinds: Bool = true,
         onDismiss: (() -> Void)? = nil,
-        attemptSequence: UInt64 = 0
+        attemptSequence: UInt64 = 0,
+        noticeGroupKey: String? = nil
     ) -> IncidentNotice {
         let notice = IncidentNotice(
             draft: IncidentDraft(incident),
@@ -525,7 +701,8 @@ final class IncidentNotice: NSView {
             recovery: recovery,
             dismissesOnRecovery: dismissesOnRecovery,
             onDismiss: onDismiss,
-            attemptSequence: attemptSequence
+            attemptSequence: attemptSequence,
+            noticeGroupKey: noticeGroupKey
         )
         mount(notice, in: view, preserveOtherKinds: preserveOtherKinds)
         return notice

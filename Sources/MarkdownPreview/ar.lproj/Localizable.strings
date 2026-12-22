@@ -322,3 +322,10 @@
 "Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "تعذرت قراءة البيانات الوصفية للمرفق. تم الاحتفاظ بسجل الحذف المحلي؛ تحقق من الأذونات وأعد المحاولة.";
 "Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "سجل المرفق المحلي تالف ولا يمكنه حذف الملفات المرفوعة عن بُعد. انقر مرة أخرى لتجاهله محلياً.";
 "Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead." = "الحفظ المباشر غير متاح لهذه المعاينة الكبيرة جدًا. يمكنك نسخ هذا المخطط بصيغة PNG بدلاً من ذلك.";
+
+/* Round 14 Quick Look & Shared Core */
+"FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again." = "لم يؤكد FluxMarkdown فتح هذا التقرير في الوقت المحدد. إذا لم تُفتح نافذة التقرير، فانسخ التقرير أو حاول مرة أخرى.";
+"Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment." = "انتهت مهلة تحضير المرفق. يمكنك المحاولة مرة أخرى، أو اختيار مستند آخر، أو المتابعة بدون مرفق.";
+"The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "تم الوصول إلى حد تخزين المرفقات (100 مرفق محفوظ). افتح «ملاحظاتي» لحذف مرفق قديم ثم حاول مرة أخرى، أو استبعد الملف للمتابعة.";
+"Open My Feedback" = "فتح ملاحظاتي";
+"Choose another folder to save this report, or copy it to the clipboard instead." = "اختر مجلدًا آخر لحفظ هذا التقرير، أو انسخه إلى الحافظة بدلًا من ذلك.";

@@ -626,3 +626,10 @@
 "Quick Look repair failed and could not restore your previous default Quick Look extension setting. Open Extension Settings to check its status." = "快速查看修复失败，且无法恢复之前的默认快速查看扩展设置。请打开扩展设置检查其状态。";
 "Quick Look repair failed and could not confirm restoring the previous extension election. Inspect System Settings > Login Items & Extensions > Quick Look instead of re-enabling automatically." = "快速查看修复失败，且无法确认已恢复之前的扩展启用状态。请前往“系统设置 > 登录项与扩展 > 快速查看”手动检查，不要直接自动重新启用。";
 "Quick Look repair restored the extension setting, but could not record that cleanup on disk. Inspect System Settings > Login Items & Extensions > Quick Look before retrying." = "快速查看修复已恢复扩展设置，但未能将该清理记录写入磁盘。重试前请检查“系统设置 > 登录项与扩展 > 快速查看”。";
+
+/* Round 14 Quick Look & Shared Core */
+"FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again." = "FluxMarkdown 未在限定时间内确认打开此报告。如果报告窗口未打开，请复制报告或重试。";
+"Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment." = "准备附件超时。您可以重试、选择其他文档，或不附带附件继续。";
+"The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "已达到附件存储上限（100 个已保存附件）。请打开“我的反馈”删除较早的附件后重试，或排除此文件以继续。";
+"Open My Feedback" = "打开“我的反馈”";
+"Choose another folder to save this report, or copy it to the clipboard instead." = "请选择其他文件夹保存此报告，或将其复制到剪贴板。";

@@ -64,7 +64,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var collapsedPreferredHeight: CGFloat = 580
     private var activePrepareToken: UUID?
     private var activePrepareCancel: AttachmentPrepareCancellationToken?
+    private var activePrepareTimeoutWorkItem: DispatchWorkItem?
     private var isPreparingAttachment: Bool { activePrepareToken != nil }
+    /// Test-injectable logical deadline for attachment ZIP preparation (Q14-10).
+    var attachmentPrepareTimeoutForTesting: TimeInterval?
+    private let defaultAttachmentPrepareTimeout: TimeInterval = 20.0
     private var activeDocumentReplaceToken: UUID?
     private var activeDocumentReplaceTimeoutWorkItem: DispatchWorkItem?
     private var isReplacingDocument: Bool { activeDocumentReplaceToken != nil }
@@ -104,12 +108,21 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
     private let submit = NSButton()
     private let deleteAttachment = NSButton()
+    private let manageAttachmentsButton = NSButton()
     private let restoreArchivedNotesButton = NSButton()
     private var pendingConsent: ConsentSnapshot?
     private var reviewedPackage: ReviewedPackage?
     /// Tracks temporary preparation ZIP URLs created by this window so superseded or abandoned
     /// temporary UUID directories are retired promptly instead of accumulating without bound (Q8-09).
     private var ownedTemporaryAttachmentURLs: Set<URL> = []
+
+    private func cancelActivePrepare() {
+        activePrepareTimeoutWorkItem?.cancel()
+        activePrepareTimeoutWorkItem = nil
+        activePrepareCancel?.cancel()
+        activePrepareCancel = nil
+        activePrepareToken = nil
+    }
 
     private func adoptOwnedTemporaryAttachment(_ url: URL) {
         let rootStd = IncidentDraft.attachmentDirectory.standardizedFileURL.path
@@ -145,8 +158,43 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private static let documentReplaceCapLock = NSLock()
     private static var activeDocumentReplacePhysicalReads = 0
     private static let maxConcurrentDocumentReplaceReads = 4
-    /// Dedicated serial queue for cancelling and coalescing attachment ZIP preparations (Q7-21).
-    private static let attachmentPrepareQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackAttachmentPrepare", qos: .utility)
+    /// Dedicated bounded concurrent queue for attachment ZIP preparation so one stalled volume
+    /// never blocks unrelated report windows, while per-incident and global caps prevent unbounded
+    /// worker accumulation (Q7-21, Q14-10).
+    private static let attachmentPrepareQueue = DispatchQueue(
+        label: "com.xykong.Markdown.FeedbackAttachmentPrepare",
+        qos: .utility,
+        attributes: .concurrent
+    )
+    private static let attachmentPrepareCapLock = NSLock()
+    private static var activeAttachmentPrepareTotal = 0
+    private static var activeAttachmentPreparesByIncident: [UUID: Int] = [:]
+    private static let maxConcurrentAttachmentPreparesTotal = 4
+    private static let maxConcurrentAttachmentPreparesPerIncident = 2
+
+    private static func tryAcquireAttachmentPrepareSlot(for incidentID: UUID) -> Bool {
+        attachmentPrepareCapLock.lock()
+        defer { attachmentPrepareCapLock.unlock() }
+        guard activeAttachmentPrepareTotal < maxConcurrentAttachmentPreparesTotal,
+              (activeAttachmentPreparesByIncident[incidentID] ?? 0) < maxConcurrentAttachmentPreparesPerIncident else {
+            return false
+        }
+        activeAttachmentPrepareTotal += 1
+        activeAttachmentPreparesByIncident[incidentID, default: 0] += 1
+        return true
+    }
+
+    private static func releaseAttachmentPrepareSlot(for incidentID: UUID) {
+        attachmentPrepareCapLock.lock()
+        activeAttachmentPrepareTotal = max(0, activeAttachmentPrepareTotal - 1)
+        let rem = (activeAttachmentPreparesByIncident[incidentID] ?? 1) - 1
+        if rem <= 0 {
+            activeAttachmentPreparesByIncident.removeValue(forKey: incidentID)
+        } else {
+            activeAttachmentPreparesByIncident[incidentID] = rem
+        }
+        attachmentPrepareCapLock.unlock()
+    }
     private var displayedMaterialRevision: UInt64
     private var displayedDeleteJobState: DeleteJobBindingState = .none
     private var displayedDeleteJobKey: String? {
@@ -201,6 +249,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     var includeDocumentStateForTesting: Bool { includeFile.state == .on }
     var isDeleteAttachmentHiddenForTesting: Bool { deleteAttachment.isHidden }
     var deleteAttachmentTitleForTesting: String { deleteAttachment.title }
+    var isManageAttachmentsHiddenForTesting: Bool { manageAttachmentsButton.isHidden }
+    func clickManageAttachmentsForTesting() { openAttachmentManager() }
     var hasArchivedNotesRecoveryForTesting: Bool { !restoreArchivedNotesButton.isHidden && !draft.archivedUnrelatedJobNotes.isEmpty }
     func clickRestoreArchivedNotesForTesting() { restoreArchivedNotes() }
     func setShareAttachmentForTesting(_ enabled: Bool) {
@@ -391,6 +441,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             deleteAttachment.isHidden = true
         }
         attachmentStack.addArrangedSubview(deleteAttachment)
+
+        manageAttachmentsButton.title = ErrorFeedback.text("Open My Feedback")
+        FeedbackPanelStyle.styleSecondaryButton(manageAttachmentsButton, symbolName: "tray.full", fallbacks: ["folder"])
+        manageAttachmentsButton.target = self
+        manageAttachmentsButton.action = #selector(openAttachmentManager)
+        manageAttachmentsButton.isHidden = true
+        attachmentStack.addArrangedSubview(manageAttachmentsButton)
 
         let privacyIcon = NSImageView()
         privacyIcon.translatesAutoresizingMaskIntoConstraints = false
@@ -1293,8 +1350,21 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             if let consent { pendingConsent = consent }
             return
         }
+        let incidentID = draft.incident.id
+        guard Self.tryAcquireAttachmentPrepareSlot(for: incidentID) else {
+            pendingConsent = nil
+            revealFile.isEnabled = false
+            let busyMsg = ErrorFeedback.text("Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment.")
+            attachmentInfo.stringValue = busyMsg
+            status.stringValue = busyMsg
+            setEditingEnabled(true)
+            updateSubmitAvailability()
+            return
+        }
         let token = UUID()
         activePrepareCancel?.cancel()
+        activePrepareTimeoutWorkItem?.cancel()
+        activePrepareTimeoutWorkItem = nil
         let prepareCancel = AttachmentPrepareCancellationToken()
         activePrepareCancel = prepareCancel
         activePrepareToken = token
@@ -1302,6 +1372,24 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         reviewedPackage = nil
         revealFile.isEnabled = false
         attachmentInfo.stringValue = ErrorFeedback.text("Preparing current document…")
+        let prepareTimeout = attachmentPrepareTimeoutForTesting ?? defaultAttachmentPrepareTimeout
+        let timeoutWork = DispatchWorkItem { [weak self] in
+            guard let self, !self.isClosed, self.activePrepareToken == token else { return }
+            self.activePrepareTimeoutWorkItem = nil
+            prepareCancel.cancel()
+            self.activePrepareCancel = nil
+            self.activePrepareToken = nil
+            self.pendingConsent = nil
+            self.reviewedPackage = nil
+            self.revealFile.isEnabled = false
+            let timeoutMessage = ErrorFeedback.text("Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment.")
+            self.attachmentInfo.stringValue = timeoutMessage
+            self.status.stringValue = timeoutMessage
+            self.setEditingEnabled(true)
+            self.updateSubmitAvailability()
+        }
+        activePrepareTimeoutWorkItem = timeoutWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + prepareTimeout, execute: timeoutWork)
         draft.notes = notes.string
         let capturedRevGen = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: draft.incident.id)
         let snapshot = IncidentDraft(draft.incident)
@@ -1321,11 +1409,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let snapshotExplicitMaterial = draft.explicitMaterialSelection
         let snapshotRequiresDiagReview = draft.requiresDiagnosticsReview
         let snapshotCustomDiagDigest = draft.customDiagnosticsDigest
-        let incidentID = draft.incident.id
         let persistedProbeHook = Self.onPersistedJobReadForTesting
         let metadataInspector = currentMetadataInspector()
         let metadataThreadHook = Self.onMetadataInspectThreadForTesting
         Self.attachmentPrepareQueue.async { [weak self] in
+            defer { Self.releaseAttachmentPrepareSlot(for: incidentID) }
             if prepareCancel.isCancelled { return }
             // Inspect persisted metadata off-main FIRST so restored/blocked jobs never touch job.json
             // on the main actor or build redundant temporary ZIPs (Q7-22, Q9-17, Q11-15).
@@ -1455,6 +1543,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     retireIfTemp()
                     return
                 }
+                self.activePrepareTimeoutWorkItem?.cancel()
+                self.activePrepareTimeoutWorkItem = nil
                 self.activePrepareToken = nil
                 self.activePrepareCancel = nil
                 let requestedConsent = self.pendingConsent
@@ -1781,19 +1871,30 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     expectedRevocationGeneration: capturedRevGen,
                     onWorkerThread: threadProbe
                 )
+            } catch FeedbackAttachmentError.capacityReached {
+                guard !self.isClosed else { return }
+                self.deleteAttachment.isHidden = !self.hasPersistedJob()
+                self.manageAttachmentsButton.isHidden = false
+                let capacityMsg = ErrorFeedback.text("The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue.")
+                self.refreshAttachmentInfoFromPersistedState(fallback: capacityMsg)
+                self.status.stringValue = capacityMsg
+                return
             } catch FeedbackAttachmentError.tampered {
                 guard !self.isClosed else { return }
+                self.manageAttachmentsButton.isHidden = true
                 self.deleteAttachment.isHidden = !self.hasPersistedJob()
                 self.refreshAttachmentInfoFromPersistedState(fallback: ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing."))
                 self.status.stringValue = ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing.")
                 return
             } catch {
                 guard !self.isClosed else { return }
+                self.manageAttachmentsButton.isHidden = true
                 self.deleteAttachment.isHidden = !self.hasPersistedJob()
                 self.refreshAttachmentInfoFromPersistedState(fallback: ErrorFeedback.text("Could not prepare upload. Delete the previous uploaded attachment before changing it, or exclude the file to continue."))
                 self.status.stringValue = ErrorFeedback.text("Could not prepare upload. Delete the previous uploaded attachment before changing it, or exclude the file to continue.")
                 return
             }
+            self.manageAttachmentsButton.isHidden = true
 
             guard !self.isClosed, !Task.isCancelled else { return }
             guard self.displayedMaterialRevision == capturedMaterialRevision,
@@ -2085,9 +2186,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         guard uploadTask == nil else { sender.state = draft.includeDocument ? .on : .off; return }
         pendingConsent = nil
         reviewedPackage = nil
-        activePrepareCancel?.cancel()
-        activePrepareCancel = nil
-        activePrepareToken = nil
+        cancelActivePrepare()
         activeVerifyToken = nil
         draft.includeDocument = sender.state == .on
         prepareAttachment()
@@ -2114,7 +2213,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         activeDocumentReplaceTimeoutWorkItem?.cancel()
         activeDocumentReplaceTimeoutWorkItem = nil
         activeDocumentReplaceToken = token
-        activePrepareToken = nil
+        cancelActivePrepare()
         pendingConsent = nil
         reviewedPackage = nil
         reviewedResourceDigests = nil
@@ -2257,7 +2356,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         pendingConsent = nil
         reviewedPackage = nil
         reviewedResourceDigests = nil
-        activePrepareToken = nil
+        cancelActivePrepare()
         activeVerifyToken = nil
         commitChosenDocumentResult(Result { try FeedbackReproduction.document(url) }, url: url)
     }
@@ -2313,9 +2412,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             status.stringValue = ErrorFeedback.text("Could not copy the report. Select the text or save it instead.")
         }
     }
-    /// Test hooks for asynchronous DestinationPublicationQueue-ordered Save Report verification (Q12-02).
+    @objc private func openAttachmentManager() {
+        ErrorFeedback.openFollowUp(draft.incident)
+    }
+
+    /// Test hooks for asynchronous DestinationPublicationQueue-ordered Save Report verification (Q12-02, Q14-11).
     var saveReportDestinationProviderForTesting: (() -> URL?)?
     var saveReportFileWriterForTesting: ((String, URL) throws -> Void)?
+    var detachedSaveFailurePresenterForTesting: ((IncidentDraft, String, URL, Error, @escaping () -> Void) -> Void)?
     var reportPublicationQueue: DestinationPublicationQueue = .shared
 
     func saveReportForTesting() {
@@ -2326,6 +2430,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         draft.notes = notes.string
         let reportText = draft.finalReportText
         let expectedDraftID = draft.incident.id
+        let snapshotDraft = IncidentDraft(draft.incident)
+        snapshotDraft.notes = draft.notes
+        snapshotDraft.includeDiagnostics = draft.includeDiagnostics
+        snapshotDraft.customDiagnostics = draft.customDiagnostics
+        snapshotDraft.includeDocument = draft.includeDocument
+        snapshotDraft.shareAttachment = draft.shareAttachment
+        snapshotDraft.uploadedAttachment = draft.uploadedAttachment
+        snapshotDraft.uploadedAttachmentReference = draft.uploadedAttachmentReference
         let destination: URL?
         if let provider = saveReportDestinationProviderForTesting {
             destination = provider()
@@ -2339,26 +2451,54 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let writer = saveReportFileWriterForTesting ?? { text, dest in
             try PrivateFileWriter.writeAtomic(Data(text.utf8), to: dest)
         }
-        let ticket = reportPublicationQueue.reserveTicket()
-        reportPublicationQueue.enqueueConfirmedWrite(ticket: ticket, to: url) { [weak self] isSuperseded, done in
+        let copyWriter = copyToPasteboard
+        let destProvider = saveReportDestinationProviderForTesting
+        let detachedPresenter = detachedSaveFailurePresenterForTesting
+        let pubQueue = reportPublicationQueue
+        let ticket = pubQueue.reserveTicket()
+        pubQueue.enqueueConfirmedWriteWithOutcome(ticket: ticket, to: url) { [weak self] isSuperseded, done in
             guard !isSuperseded() else {
-                done()
+                done(.superseded)
                 return
             }
             let result = Result { try writer(reportText, url) }
-            done()
+            switch result {
+            case .success:
+                done(.succeeded)
+            case .failure:
+                done(.failed)
+            }
             DispatchQueue.main.async {
-                guard let self,
-                      !self.isClosed,
-                      self.draft.incident.id == expectedDraftID,
-                      self.saveReportAttemptID == attemptID else { return }
+                let windowActiveForAttempt = self != nil
+                    && self?.isClosed == false
+                    && self?.draft.incident.id == expectedDraftID
+                    && self?.saveReportAttemptID == attemptID
                 switch result {
                 case .success:
-                    self.status.stringValue = ErrorFeedback.text("Report saved.")
-                case .failure:
-                    self.status.stringValue = ErrorFeedback.text("Could not save the report. You can copy it instead.")
+                    if windowActiveForAttempt, let self {
+                        self.status.stringValue = ErrorFeedback.text("Report saved.")
+                        self.syncStatusBannerAppearance(for: self.status.stringValue)
+                    }
+                case .failure(let writeError):
+                    if windowActiveForAttempt, let self {
+                        self.status.stringValue = ErrorFeedback.text("Could not save the report. You can copy it instead.")
+                        self.syncStatusBannerAppearance(for: self.status.stringValue)
+                    } else {
+                        // Confirmed Save Report failed after window closure or after another Save to a
+                        // different destination started: surface recoverable Copy / Save As for this exact snapshot (Q14-11).
+                        IncidentNotice.presentDetachedSaveReportFailure(
+                            draft: snapshotDraft,
+                            reportText: reportText,
+                            destination: url,
+                            error: writeError,
+                            copyWriter: copyWriter,
+                            destinationProvider: destProvider,
+                            fileWriter: writer,
+                            publicationQueue: pubQueue,
+                            detachedPresenterOverride: detachedPresenter
+                        )
+                    }
                 }
-                self.syncStatusBannerAppearance(for: self.status.stringValue)
             }
         }
     }
@@ -2369,6 +2509,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             self.jobsObserver = nil
         }
         pendingConsent = nil
+        activePrepareTimeoutWorkItem?.cancel()
+        activePrepareTimeoutWorkItem = nil
         activePrepareCancel?.cancel()
         activePrepareCancel = nil
         activePrepareToken = nil

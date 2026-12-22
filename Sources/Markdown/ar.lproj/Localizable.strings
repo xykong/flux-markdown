@@ -621,3 +621,10 @@
 "Quick Look repair failed and could not restore your previous default Quick Look extension setting. Open Extension Settings to check its status." = "فشل إصلاح المعاينة السريعة وتعذر استعادة الإعداد الافتراضي السابق لملحق المعاينة السريعة. افتح إعدادات الملحقات للتحقق من حالته.";
 "Quick Look repair failed and could not confirm restoring the previous extension election. Inspect System Settings > Login Items & Extensions > Quick Look instead of re-enabling automatically." = "فشل إصلاح المعاينة السريعة وتعذر تأكيد استعادة حالة الملحق السابقة. افحص إعدادات النظام > عناصر تسجيل الدخول والملحقات > المعاينة السريعة بدلًا من إعادة التمكين تلقائيًا.";
 "Quick Look repair restored the extension setting, but could not record that cleanup on disk. Inspect System Settings > Login Items & Extensions > Quick Look before retrying." = "استعاد إصلاح المعاينة السريعة إعداد الملحق، لكنه لم يتمكن من تسجيل هذا التنظيف على القرص. افحص إعدادات النظام > عناصر تسجيل الدخول والملحقات > المعاينة السريعة قبل إعادة المحاولة.";
+
+/* Round 14 Quick Look & Shared Core */
+"FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again." = "لم يؤكد FluxMarkdown فتح هذا التقرير في الوقت المحدد. إذا لم تُفتح نافذة التقرير، فانسخ التقرير أو حاول مرة أخرى.";
+"Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment." = "انتهت مهلة تحضير المرفق. يمكنك المحاولة مرة أخرى، أو اختيار مستند آخر، أو المتابعة بدون مرفق.";
+"The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "تم الوصول إلى حد تخزين المرفقات (100 مرفق محفوظ). افتح «ملاحظاتي» لحذف مرفق قديم ثم حاول مرة أخرى، أو استبعد الملف للمتابعة.";
+"Open My Feedback" = "فتح ملاحظاتي";
+"Choose another folder to save this report, or copy it to the clipboard instead." = "اختر مجلدًا آخر لحفظ هذا التقرير، أو انسخه إلى الحافظة بدلًا من ذلك.";
