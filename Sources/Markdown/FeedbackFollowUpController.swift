@@ -478,6 +478,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     }
                 case .serverRevoked:
                     self.status = ErrorFeedback.text("Uploaded attachment deleted.")
+                case .absentOnServerDiscarded:
+                    self.status = ErrorFeedback.text("No server upload was found; local draft removed.")
                 case .pendingConfirmation:
                     self.status = ErrorFeedback.text("Deletion pending confirmation. Keep this entry and retry Delete shortly.")
                 }

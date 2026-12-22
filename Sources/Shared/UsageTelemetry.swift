@@ -242,6 +242,21 @@ final class UsageTelemetry {
             return nil
         }
     }
+    enum AvailabilityState: Equatable {
+        case enabled(installationID: String, disclosed: Bool)
+        case disabled
+        case unavailable
+    }
+
+    /// Distinguishes confirmed enabled, confirmed disabled, and unreadable/locked store state (H7-19).
+    var availabilityState: AvailabilityState {
+        guard let snap = readSnapshot() else { return .unavailable }
+        if snap.enabled {
+            return .enabled(installationID: snap.installationID, disclosed: snap.disclosed)
+        }
+        return .disabled
+    }
+
     var enabled: Bool { readSnapshot()?.enabled ?? false }
     @discardableResult
     func setEnabled(_ enabled: Bool) -> Bool {

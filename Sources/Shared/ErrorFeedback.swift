@@ -39,8 +39,14 @@ final class IncidentDraft {
     var lastPreparedResourceDigests: [String: String] = [:]
     var preparedAttachmentJobKey: String?
     var restoredUpload = false
+    /// Non-empty when a Quick Look handoff requested document material that could not be consumed (Q7-19).
+    var handoffMaterialUnavailableNotice: String?
     var documentName: String { materialContext?.displayName ?? materialContext?.originalURL?.lastPathComponent ?? "document.md" }
     var diagnosticsText: String { customDiagnostics ?? incident.report }
+    var customDiagnosticsDigest: String? {
+        guard includeDiagnostics, let edited = customDiagnostics else { return nil }
+        return FeedbackAttachmentClient.digest(Data(edited.utf8))
+    }
     func prepareDefaultContent() {
         guard !didPrepareDefaultContent else { return }; didPrepareDefaultContent = true
         guard notes.isEmpty else { return }
@@ -55,7 +61,11 @@ final class IncidentDraft {
     /// Test-only isolation hook so feedback tests never touch or prune the live temp attachment directory (P2-16).
     static var attachmentDirectoryOverride: URL?
     static var attachmentDirectory: URL { attachmentDirectoryOverride ?? FileManager.default.temporaryDirectory.appendingPathComponent("FluxMarkdown-FeedbackAttachments", isDirectory: true) }
-    func prepareDocumentAttachment(in root: URL = IncidentDraft.attachmentDirectory) throws -> URL {
+    func prepareDocumentAttachment(
+        in root: URL = IncidentDraft.attachmentDirectory,
+        shouldCancel: (() -> Bool)? = nil
+    ) throws -> URL {
+        if shouldCancel?() == true { throw CancellationError() }
         guard includeDocument, let document = materialContext?.document else { throw CocoaError(.fileReadNoSuchFile) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard try root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { throw CocoaError(.fileWriteNoPermission) }
@@ -69,16 +79,36 @@ final class IncidentDraft {
         // Give each preparation its own immutable private directory so concurrent/reopened preparations never overwrite a reviewed ZIP.
         let prepFolder = incidentFolder.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: prepFolder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var succeeded = false
+        defer {
+            if !succeeded {
+                try? FileManager.default.removeItem(at: prepFolder)
+            }
+        }
+        if shouldCancel?() == true { throw CancellationError() }
         let mode = materialContext?.mode ?? "document"
-        let package = try FeedbackReproduction.prepare(source: document, mode: mode, diagnostics: includeDiagnostics ? report : "", incident: incident.id, originalURL: materialContext?.originalURL, resources: attachmentResources, provenance: materialContext?.provenance ?? "unknown")
+        let package = try FeedbackReproduction.prepare(
+            source: document,
+            mode: mode,
+            diagnostics: includeDiagnostics ? report : "",
+            incident: incident.id,
+            originalURL: materialContext?.originalURL,
+            resources: attachmentResources,
+            provenance: materialContext?.provenance ?? "unknown",
+            shouldCancel: shouldCancel
+        )
+        if shouldCancel?() == true { throw CancellationError() }
         let url = prepFolder.appendingPathComponent("FluxMarkdown-reproduction.zip")
-        try package.writeZIP(to: url)
+        try package.writeZIP(to: url, shouldCancel: shouldCancel)
+        if shouldCancel?() == true { throw CancellationError() }
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         let zipBytes = try BoundedFileReader.read(url, maxBytes: FeedbackAttachmentJob.maxArchiveBytes, rejectSymlink: true)
+        if shouldCancel?() == true { throw CancellationError() }
         attachmentURL = url
         attachmentZipSHA256 = FeedbackAttachmentClient.digest(zipBytes)
         attachmentFingerprint = Self.packageFingerprint(package)
         lastPreparedResourceDigests = Self.resourceDigests(package)
+        succeeded = true
         return url
     }
     static func resourceDigests(_ package: FeedbackReproduction.Package) -> [String: String] {
@@ -210,12 +240,60 @@ enum ErrorFeedback {
         }
         return (incoming, false)
     }
-    static func restorePendingUploads() {
-        IncidentDocumentTransfer.sweepExpired()
-        FeedbackAttachmentJob.pruneExpired()
-        // Inspect metadata lazily so startup never loads 20 MB document bodies for already-opened jobs.
-        for meta in FeedbackAttachmentJob.allMetadata().filter({ !$0.opened }).prefix(3) {
-            showDraft(meta.draft())
+    /// Caches user-edited notes and diagnostics toggle from Review Feedback so closing an outer
+    /// alert or taking a recovery action never discards edited notes (H7-17).
+    static func rememberEditedDraft(_ incoming: IncidentDraft) {
+        incoming.textEditRevision &+= 1
+        if let existing = drafts[incoming.incident.id] {
+            if existing !== incoming {
+                existing.notes = incoming.notes
+                existing.textEditRevision = max(existing.textEditRevision &+ 1, incoming.textEditRevision)
+                existing.includeDiagnostics = incoming.includeDiagnostics
+                existing.explicitDiagnosticsChoice = existing.explicitDiagnosticsChoice || incoming.explicitDiagnosticsChoice
+                existing.diagnosticsEditRevision = max(existing.diagnosticsEditRevision, incoming.diagnosticsEditRevision)
+            }
+            return
+        }
+        drafts[incoming.incident.id] = incoming
+        draftOrder.append(incoming.incident.id)
+        while draftOrder.count > 100 {
+            let oldest = draftOrder.removeFirst()
+            if windows[oldest] == nil { drafts.removeValue(forKey: oldest) }
+        }
+    }
+
+    static func cachedDraft(for incidentID: UUID) -> IncidentDraft? {
+        drafts[incidentID]
+    }
+
+    private static let restoreIOQueue = DispatchQueue(label: "com.markdownquicklook.app.feedback-restore-io", qos: .utility)
+
+    /// Restores up to 3 un-opened pending uploads off the main thread so startup never blocks
+    /// reading 20 MB sidecar documents or hashing 25 MB archives on the UI thread (Q7-22).
+    static func restorePendingUploads(completion: (() -> Void)? = nil) {
+        restoreIOQueue.async {
+            IncidentDocumentTransfer.sweepExpired()
+            FeedbackAttachmentJob.pruneExpired()
+            let pending = FeedbackAttachmentJob.allMetadata().filter { !$0.opened }.prefix(3)
+            let hydrated: [(draft: IncidentDraft, zipSHA256: String?)] = pending.map { meta in
+                let draft = meta.draft()
+                var verifiedSHA: String? = nil
+                if let jobSHA = meta.zipSHA256,
+                   FileManager.default.fileExists(atPath: meta.zip.path),
+                   (try? meta.readVerifiedZIP()) != nil {
+                    verifiedSHA = jobSHA
+                }
+                return (draft, verifiedSHA)
+            }
+            DispatchQueue.main.async {
+                for item in hydrated {
+                    if let sha = item.zipSHA256 {
+                        item.draft.attachmentZipSHA256 = sha
+                    }
+                    showDraft(item.draft)
+                }
+                completion?()
+            }
         }
     }
     static func clearHistory() {
@@ -224,7 +302,19 @@ enum ErrorFeedback {
         draftOrder = draftOrder.filter { drafts[$0] != nil }
     }
     static func text(_ key: String) -> String { NSLocalizedString(key, comment: "Error guidance and contextual feedback") }
-    static var disclosure: String { text("Opens GitHub with this error and system information. You confirm publication there.") + " " + text("FluxMarkdown can check this public Issue for replies while running. Manage reminders in My Feedback.") }
+    static var isQuickLookProcess: Bool { Bundle.main.bundleIdentifier == "com.xykong.Markdown.QuickLook" }
+    static var reportActionHelp: String {
+        if isQuickLookProcess {
+            return text("Opens FluxMarkdown to review this error and system information before you confirm on GitHub.")
+        }
+        return text("Opens GitHub with this error and system information. You confirm publication there.")
+    }
+    static var disclosure: String {
+        if isQuickLookProcess {
+            return text("Opens FluxMarkdown to review this error and system information before you confirm on GitHub.")
+        }
+        return text("Opens GitHub with this error and system information. You confirm publication there.") + " " + text("FluxMarkdown can check this public Issue for replies while running. Manage reminders in My Feedback.")
+    }
 
     /// Test-injectable preference provider so error-capture tests never touch live user preferences (P2-03).
     static var preferenceProvider: () -> AppearancePreference = { .shared }
@@ -355,11 +445,21 @@ enum ErrorFeedback {
     static func receive(
         _ url: URL,
         handoffDirectory: URL = IncidentDocumentTransfer.directory,
-        reportHandler: ((IncidentDraft, Bool) -> Void)? = nil
+        reportHandler: ((IncidentDraft, Bool) -> Void)? = nil,
+        handoffFailureHandler: ((IncidentDraft) -> Void)? = nil
     ) -> Bool {
         guard url.scheme == "markdownpreview", url.host == "report-error" else { return false }
+        let presentHandoffFailure: (IncidentDraft) -> Void = handoffFailureHandler ?? { failedDraft in
+            showDraft(failedDraft, failed: false)
+        }
         guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
-              items.count == 1, let value = items[0].value else { return true }
+              items.count == 1, let value = items[0].value else {
+            let incident = capture(.quickLook, reason: .operationFailed, stage: "handoff-expired")
+            let fallbackDraft = IncidentDraft(incident)
+            fallbackDraft.handoffMaterialUnavailableNotice = text("The Quick Look feedback handoff expired or could not be read. You can still describe the issue and continue here.")
+            presentHandoffFailure(fallbackDraft)
+            return true
+        }
         let dispatchReport: (IncidentDraft, Bool) -> Void = reportHandler ?? { draft, review in
             report(draft, review: review)
         }
@@ -368,21 +468,32 @@ enum ErrorFeedback {
             // authenticate the local file writer without a live broker exchange, assign a fresh
             // incident identity (never merging into an existing local draft) and always require review.
             guard let token = UUID(uuidString: value),
-                  let request = try? IncidentFeedbackHandoff.consume(token: token, in: handoffDirectory) else { return true }
+                  let request = try? IncidentFeedbackHandoff.consume(token: token, in: handoffDirectory) else {
+                // Surface host-side recovery instead of silently dropping an expired/unreadable handoff (Q7-19).
+                let incident = capture(.quickLook, reason: .operationFailed, stage: "handoff-expired")
+                let fallbackDraft = IncidentDraft(incident)
+                fallbackDraft.handoffMaterialUnavailableNotice = text("The Quick Look feedback handoff expired or could not be read. You can still describe the issue and continue here.")
+                presentHandoffFailure(fallbackDraft)
+                return true
+            }
             let freshIncident = request.incident.withFreshIdentity()
             let draft = IncidentDraft(freshIncident)
             draft.includeDiagnostics = request.includeDiagnostics
             draft.notes = request.notes
-            if let transferToken = request.transferToken,
-               let transfer = try? IncidentDocumentTransfer.consume(token: transferToken, in: handoffDirectory),
-               transfer.request.incident.id == request.incident.id {
-                draft.materialContext = FeedbackMaterialContext(
-                    document: transfer.document,
-                    sample: transfer.sample,
-                    originalURL: nil,
-                    provenance: "captured-quicklook-render-input",
-                    displayName: transfer.displayName
-                )
+            if let transferToken = request.transferToken {
+                if let transfer = try? IncidentDocumentTransfer.consume(token: transferToken, in: handoffDirectory),
+                   transfer.request.incident.id == request.incident.id {
+                    draft.materialContext = FeedbackMaterialContext(
+                        document: transfer.document,
+                        sample: transfer.sample,
+                        originalURL: nil,
+                        provenance: "captured-quicklook-render-input",
+                        displayName: transfer.displayName
+                    )
+                } else {
+                    // Explain clearly when requested Quick Look document material could not be consumed (Q7-19).
+                    draft.handoffMaterialUnavailableNotice = text("The attached Quick Look document expired or could not be transferred. Choose the file again or continue without it.")
+                }
             }
             // Only enable document attachment by default when actual document material was transferred (S5-26).
             draft.includeDocument = (draft.materialContext?.document != nil) && (request.includeDocument ?? true)
@@ -401,7 +512,13 @@ enum ErrorFeedback {
         // local drafts by caller UUID, and always require explicit review.
         guard items[0].name == "payload", value.utf8.count <= 24000,
               let data = Data(base64Encoded: value),
-              let request = IncidentFeedbackRequest.decode(data) else { return true }
+              let request = IncidentFeedbackRequest.decode(data) else {
+            let incident = capture(.quickLook, reason: .operationFailed, stage: "handoff-expired")
+            let fallbackDraft = IncidentDraft(incident)
+            fallbackDraft.handoffMaterialUnavailableNotice = text("The Quick Look feedback handoff expired or could not be read. You can still describe the issue and continue here.")
+            presentHandoffFailure(fallbackDraft)
+            return true
+        }
         let freshIncident = request.incident.withFreshIdentity()
         let draft = IncidentDraft(freshIncident)
         draft.includeDiagnostics = request.includeDiagnostics
@@ -446,7 +563,7 @@ enum ErrorFeedback {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { present(incident, guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery) }; return
         }
-        let draft = IncidentDraft(incident), alert = NSAlert()
+        let draft = cachedDraft(for: incident.id) ?? IncidentDraft(incident), alert = NSAlert()
         alert.messageText = text(incident.displayTitle)
         alert.informativeText = text(guidance ?? incident.guidance)
         if let recoveryTitle, recovery != nil { alert.addButton(withTitle: text(recoveryTitle)) }
@@ -488,7 +605,7 @@ enum ErrorFeedback {
     }
     static func showLatest() {
         guard let incident = store.incidents.last(where: { $0.phase == .failed || $0.phase == .timeout }) else { return }
-        showDraft(IncidentDraft(incident))
+        showDraft(cachedDraft(for: incident.id) ?? IncidentDraft(incident))
     }
     static func windowForTesting(incidentID: UUID) -> IncidentReportWindow? {
         windows[incidentID]
@@ -579,6 +696,17 @@ final class RendererErrorRegistry {
     func scopeUUID(forGeneration generation: String) -> UUID {
         if stagedScope?.uuidString == generation, let staged = stagedScope { return staged }
         return scope
+    }
+
+    /// Discards an uncommitted staged scope when a render times out or is cancelled so a late
+    /// `domCommitted` message can never promote a timed-out reload (Q7-04).
+    func discardStagedDocument(generation: String) {
+        guard stagedScope?.uuidString == generation else { return }
+        stagedScope = nil
+        stagedSourceContext = nil
+        stagedSourceLineOffset = nil
+        stagedSourceVirtualWrapperLines = nil
+        stagedCaptureSettingsOverrides = nil
     }
 
     /// Atomically promotes a staged scope to active when the new DOM commits (S2-05).

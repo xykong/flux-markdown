@@ -103,62 +103,134 @@ public class UpdateRestorationManager {
         restoreLastOpenedFile(controller: NSDocumentController.shared, delay: 0.5)
     }
 
-    func restoreLastOpenedFile(controller: DocumentOpening = NSDocumentController.shared, delay: TimeInterval = 0.5) {
-        guard let snapshot = takePendingRestorationSnapshot() else { return }
-        let fileURL = URL(fileURLWithPath: snapshot.path)
+    /// Optional test hook intercepting unavailable-file restoration recovery without blocking on a modal alert (H7-18).
+    var unavailablePresenterForTesting: ((ErrorIncident, URL, _ retry: @escaping () -> Void, _ chooseAnother: @escaping () -> Void, _ dismiss: @escaping () -> Void) -> Void)?
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self,
-                  self.isGenerationCurrent(snapshot.generation),
-                  LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
-
-            Self.ioQueue.async { [weak self] in
-                guard let self else { return }
-                let exists = FileManager.default.fileExists(atPath: snapshot.path)
-                DispatchQueue.main.async { [weak self] in
-                    guard let self,
-                          self.isGenerationCurrent(snapshot.generation),
-                          LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
-                    guard exists else {
-                        self.clearLastOpenedFile(ifMatchingPath: snapshot.path)
-                        return
-                    }
-                    DocumentOpenSupport.resolveForOpeningAsync(fileURL) { [weak self] result in
+    private func attemptRestoreUnavailableTarget(
+        path: String,
+        generation: UInt64,
+        controller: DocumentOpening
+    ) {
+        let fileURL = URL(fileURLWithPath: path)
+        Self.ioQueue.async { [weak self] in
+            guard let self else { return }
+            let exists = FileManager.default.fileExists(atPath: path)
+            DispatchQueue.main.async { [weak self] in
+                guard let self,
+                      self.isGenerationCurrent(generation),
+                      LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
+                guard exists else {
+                    // Keep the saved path intact when a removable/network volume is temporarily absent
+                    // and present nonblocking retry / choose-another recovery (H7-18).
+                    let missingError = CocoaError(.fileReadNoSuchFile, userInfo: [NSURLErrorKey: fileURL])
+                    DocumentOpenSupport.captureOpenFailureAsync(missingError, for: fileURL) { [weak self] incident in
                         guard let self,
-                              self.isGenerationCurrent(snapshot.generation),
+                              self.isGenerationCurrent(generation),
                               LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
-                        switch result {
-                        case .failure(let error):
-                            os_log("Could not resolve the previous document after the update", log: Self.logger, type: .error)
-                            self.clearLastOpenedFile(ifMatchingPath: snapshot.path)
-                            DocumentOpenSupport.captureOpenFailureAsync(error, for: fileURL) { incident in
-                                let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: fileURL) {
-                                    controller.openDocument(nil)
-                                }
-                                ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                        let retry: () -> Void = { [weak self] in
+                            guard let self, self.isGenerationCurrent(generation) else { return }
+                            self.attemptRestoreUnavailableTarget(path: path, generation: generation, controller: controller)
+                        }
+                        let chooseAnother: () -> Void = { [weak self] in
+                            self?.clearLastOpenedFile(ifMatchingPath: path)
+                            controller.openDocument(nil)
+                        }
+                        let dismiss: () -> Void = { [weak self] in
+                            self?.clearLastOpenedFile(ifMatchingPath: path)
+                        }
+                        if let hook = self.unavailablePresenterForTesting {
+                            hook(incident, fileURL, retry, chooseAnother, dismiss)
+                        } else {
+                            self.presentUnavailableRecoveryAlert(
+                                incident: incident,
+                                retry: retry,
+                                chooseAnother: chooseAnother,
+                                dismiss: dismiss
+                            )
+                        }
+                    }
+                    return
+                }
+                DocumentOpenSupport.resolveForOpeningAsync(fileURL) { [weak self] result in
+                    guard let self,
+                          self.isGenerationCurrent(generation),
+                          LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
+                    switch result {
+                    case .failure(let error):
+                        os_log("Could not resolve the previous document after the update", log: Self.logger, type: .error)
+                        self.clearLastOpenedFile(ifMatchingPath: path)
+                        DocumentOpenSupport.captureOpenFailureAsync(error, for: fileURL) { incident in
+                            let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: fileURL) {
+                                controller.openDocument(nil)
                             }
-                        case .success(let resolvedURL):
-                            controller.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
-                                DispatchQueue.main.async {
-                                    guard self.isGenerationCurrent(snapshot.generation) else { return }
-                                    if let error {
-                                        os_log("Could not reopen the previous document after the update", log: Self.logger, type: .error)
-                                        self.clearLastOpenedFile(ifMatchingPath: snapshot.path)
-                                        DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { incident in
-                                            let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: resolvedURL) {
-                                                controller.openDocument(nil)
-                                            }
-                                            ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                            ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                        }
+                    case .success(let resolvedURL):
+                        controller.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
+                            DispatchQueue.main.async {
+                                guard self.isGenerationCurrent(generation) else { return }
+                                if let error {
+                                    os_log("Could not reopen the previous document after the update", log: Self.logger, type: .error)
+                                    self.clearLastOpenedFile(ifMatchingPath: path)
+                                    DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { incident in
+                                        let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: resolvedURL) {
+                                            controller.openDocument(nil)
                                         }
-                                    } else {
-                                        os_log("Reopened the previous document after the update", log: Self.logger, type: .info)
+                                        ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
                                     }
+                                } else {
+                                    os_log("Reopened the previous document after the update", log: Self.logger, type: .info)
                                 }
                             }
                         }
                     }
                 }
             }
+        }
+    }
+
+    private func presentUnavailableRecoveryAlert(
+        incident: ErrorIncident,
+        retry: @escaping () -> Void,
+        chooseAnother: @escaping () -> Void,
+        dismiss: @escaping () -> Void
+    ) {
+        let draft = ErrorFeedback.cachedDraft(for: incident.id) ?? IncidentDraft(incident)
+        let alert = NSAlert()
+        alert.messageText = ErrorFeedback.text(incident.displayTitle)
+        alert.informativeText = ErrorFeedback.text("The previous document is currently unavailable. Reconnect its drive and try again, or choose another file.")
+        alert.addButton(withTitle: ErrorFeedback.text("Try Again"))
+        alert.addButton(withTitle: ErrorFeedback.text("Choose Another File…"))
+        alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
+        alert.addButton(withTitle: ErrorFeedback.text("Close"))
+        alert.accessoryView = IncidentFeedbackControls(draft: draft)
+        let response = alert.runModal()
+        switch response {
+        case .alertFirstButtonReturn:
+            retry()
+        case .alertSecondButtonReturn:
+            chooseAnother()
+        case .alertThirdButtonReturn:
+            ErrorFeedback.report(draft, failure: { failedDraft in
+                ErrorFeedback.showDraft(failedDraft, failed: true)
+            })
+        default:
+            dismiss()
+        }
+    }
+
+    func restoreLastOpenedFile(controller: DocumentOpening = NSDocumentController.shared, delay: TimeInterval = 0.5) {
+        guard let snapshot = takePendingRestorationSnapshot() else { return }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self,
+                  self.isGenerationCurrent(snapshot.generation),
+                  LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
+            self.attemptRestoreUnavailableTarget(
+                path: snapshot.path,
+                generation: snapshot.generation,
+                controller: controller
+            )
         }
     }
 }

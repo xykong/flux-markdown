@@ -288,3 +288,11 @@
 "Keep #%d" = "الاحتفاظ بـ #%d";
 "Switch to #%d" = "التبديل إلى #%d";
 "Conflict: saved history points to #%d, while this session linked #%d." = "تعارض: يشير السجل المحفوظ إلى #%1$d بينما ربطت هذه الجلسة #%2$d.";
+
+/* Round 7 Quick Look, Handoff & Recovery Feedback */
+"Opens FluxMarkdown to review this error and system information before you confirm on GitHub." = "يفتح FluxMarkdown لمراجعة هذا الخطأ ومعلومات النظام قبل التأكيد على GitHub.";
+"No server upload was found; local draft removed." = "لم يتم العثور على أي ملف مرفوع على الخادم؛ تمت إزالة المسودة المحلية.";
+"The Quick Look feedback handoff expired or could not be read. You can still describe the issue and continue here." = "انتهت صلاحية نقل الملاحظات من المعاينة السريعة أو تعذرت قراءته. لا يزال بإمكانك وصف المشكلة والمتابعة هنا.";
+"The attached Quick Look document expired or could not be transferred. Choose the file again or continue without it." = "انتهت صلاحية مستند المعاينة السريعة المرفق أو تعذر نقله. اختر الملف مرة أخرى أو تابع بدونه.";
+"The previous document is currently unavailable. Reconnect its drive and try again, or choose another file." = "المستند السابق غير متاح حالياً. أعد توصيل محرك الأقراص وحاول مرة أخرى، أو اختر ملفاً آخر.";
+"Choose Another File…" = "اختر ملفاً آخر…";

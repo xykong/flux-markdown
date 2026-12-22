@@ -168,7 +168,17 @@ enum DocumentTextDecoder {
                 let skip = min(3, slice.prefix { $0 >= 0x80 && $0 <= 0xBF }.count)
                 slice = slice.dropFirst(skip)
             }
-            guard let text = truncatedEnd ? completeUTF8Prefix(slice) : String(data: slice, encoding: .utf8),
+            let text: String?
+            if truncatedEnd {
+                text = completeUTF8Prefix(slice)
+            } else if String(data: slice, encoding: .utf8) != nil {
+                // Validate strict UTF-8 via Foundation, then decode via Swift UTF8 so an interior
+                // U+FEFF at a nonzero slice offset is never stripped as a file BOM (Q7-11).
+                text = String(decoding: slice, as: UTF8.self)
+            } else {
+                text = nil
+            }
+            guard let text,
                   !text.unicodeScalars.contains(where: isBinaryScalar) else {
                 throw CocoaError(.fileReadInapplicableStringEncoding)
             }
@@ -626,14 +636,16 @@ enum DocumentTextDecoder {
     /// Malformed or impossible UTF-8 prefixes (such as E0 80, ED A0, F4 BF) are never concealed.
     static func completeUTF8Prefix(_ data: Data) -> String? {
         guard !containsBinaryASCIIControlByte(data) else { return nil }
-        if let text = String(data: data, encoding: .utf8) { return text }
+        // Validate strict UTF-8 via Foundation, then decode via Swift UTF8 so a leading U+FEFF
+        // is NOT silently stripped here (file-start BOMs are handled explicitly at byte 0; Q7-11).
+        if String(data: data, encoding: .utf8) != nil { return String(decoding: data, as: UTF8.self) }
         guard !data.isEmpty else { return "" }
         for removed in 1...min(3, data.count) {
             let prefix = data.dropLast(removed)
             let tail = Array(data.suffix(removed))
             if isValidIncompleteUTF8Tail(tail),
-               let text = String(data: prefix, encoding: .utf8) {
-                return text
+               String(data: prefix, encoding: .utf8) != nil {
+                return String(decoding: prefix, as: UTF8.self)
             }
         }
         return nil
@@ -1065,6 +1077,25 @@ struct MarkdownLineScanner {
     /// Tracks UTF-8 BOM (EF BB BF) at physical file offset 0 (0=expecting EF, 1=saw EF, 2=saw EF BB, 3=done). (S2-06)
     private var bomPhase: UInt8 = 0
 
+    /// Resets per-line scanning state and positions the scanner at `newOffset` for bounded lookback scans (Q7-09).
+    mutating func seek(toByteOffset newOffset: UInt64) {
+        offset = newOffset
+        line = 0
+        inFence = false
+        fenceByte = 0
+        fenceLength = 0
+        phase = 0
+        leading = 0
+        markerByte = 0
+        run = 0
+        trailing = false
+        infoHasBacktick = false
+        blank = true
+        pendingCR = false
+        pendingCROffset = 0
+        bomPhase = newOffset == 0 ? 0 : 3
+    }
+
     private mutating func closeCurrentLine(nextOffset: UInt64) -> Bool {
         if run >= 3 {
             if !inFence {
@@ -1336,10 +1367,14 @@ enum PreviewFileReader {
         var tailCheckpoint: TailScanCheckpoint? = nil
         /// Diagnostic metric: bytes scanned while locating the tail window start.
         var bytesScanned: UInt64 = 0
+        /// True when an oversized growing file exceeded `maxPrefixScanBytes` and bounded tail lookback was used (Q7-09).
+        var prefixScanBounded: Bool = false
         /// Detected text encoding of the document.
         var encoding: String.Encoding = .utf8
     }
     static let previewLimit = 500 * 1024
+    /// Default bounded prefix-scan budget for ordinary non-append-only growing files in Follow mode (Q7-09).
+    static let defaultMaxPrefixScanBytes: UInt64 = 16 * 1024 * 1024
 
     static func wrapMermaidIfNeeded(_ content: String, for url: URL) -> String {
         url.pathExtension.lowercased() == "mmd" ? "```mermaid\n\(content)\n```" : content
@@ -1404,11 +1439,13 @@ enum PreviewFileReader {
         _ url: URL,
         limit: Int = previewLimit,
         rejectSymlink: Bool = false,
-        shouldCancel: (() -> Bool)? = nil
+        shouldCancel: (() -> Bool)? = nil,
+        onRevisionOpened: ((PreviewFileRevision) -> Void)? = nil
     ) throws -> Snapshot {
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
         let (file, revision) = try openRegularFile(url, rejectSymlink: rejectSymlink)
         defer { try? file.close() }
+        onRevisionOpened?(revision)
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
         let data = try file.read(upToCount: limit + 1) ?? Data()
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
@@ -1445,6 +1482,7 @@ enum PreviewFileReader {
         window: Int,
         previous: Snapshot? = nil,
         rejectSymlink: Bool = false,
+        maxPrefixScanBytes: UInt64 = defaultMaxPrefixScanBytes,
         shouldCancel: (() -> Bool)? = nil
     ) throws -> Snapshot {
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
@@ -1462,6 +1500,7 @@ enum PreviewFileReader {
                     revision: revision,
                     cut: cut,
                     info: fixedUTF,
+                    maxPrefixScanBytes: maxPrefixScanBytes,
                     shouldCancel: shouldCancel
                 )
             }
@@ -1474,16 +1513,19 @@ enum PreviewFileReader {
         var bytesReadForScan: UInt64 = 0
         var lastBeforeCutScanner = scanner
         var lastBeforeCutWasBlank = false
+        var prefixScanBounded = false
 
         // Sound checkpoint reuse: only when the revision is completely unchanged,
         // or BOTH the previous checkpoint AND current revision were OS-enforced append-only
         // (preventing a middle-of-file edit followed by chflags uappend from reusing stale state).
+        var reusedCheckpoint = false
         if cut > 0, let cp = previous?.tailCheckpoint,
            cp.device == revision.device, cp.inode == revision.inode,
            cp.scanner.offset > 0, cp.scanner.offset <= cut {
             let canReuseUnchanged = (cp.revision == revision)
             let canReuseAppendOnly = cp.revision.isAppendOnly && revision.isAppendOnly && size > cp.revision.size
             if canReuseUnchanged || canReuseAppendOnly {
+                reusedCheckpoint = true
                 scanner = cp.scanner
                 lastBeforeCutScanner = cp.scanner
                 lastBeforeCutWasBlank = cp.lastLineWasBlank
@@ -1492,6 +1534,42 @@ enum PreviewFileReader {
                 finder = WindowStartFinder(cut: cut, size: size)
                 _ = finder.lineEnded(next: cp.scanner.offset, wasBlank: cp.lastLineWasBlank, lines: cp.scanner.line, inFence: cp.scanner.inFence)
                 try file.seek(toOffset: scanned)
+            }
+        }
+        if cut > 0 && !reusedCheckpoint {
+            if cut > maxPrefixScanBytes {
+                // Bounded tail lookback for oversized ordinary growing files so Follow never
+                // re-scans 100+ MiB from byte 0 on every append (Q7-09).
+                prefixScanBounded = true
+                let rawStart = cut - maxPrefixScanBytes
+                try file.seek(toOffset: rawStart)
+                var alignedStart = rawStart
+                if rawStart > 0 {
+                    // Probe 4 KiB first (expanding up to 64 KiB only if a single line is longer)
+                    // to align to a line boundary without scanning excess bytes (Q7-09).
+                    var probeOffset = rawStart
+                    let maxEnd = min(size, rawStart + UInt64(64 * 1024))
+                    var step = 4 * 1024
+                    while probeOffset < maxEnd {
+                        let toRead = Int(min(UInt64(step), maxEnd - probeOffset))
+                        guard let probe = try file.read(upToCount: toRead), !probe.isEmpty else { break }
+                        bytesReadForScan += UInt64(probe.count)
+                        if let nlIdx = probe.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+                            var skip = probe.distance(from: probe.startIndex, to: nlIdx) + 1
+                            if probe[nlIdx] == 0x0D, nlIdx + 1 < probe.endIndex, probe[nlIdx + 1] == 0x0A {
+                                skip += 1
+                            }
+                            alignedStart = probeOffset + UInt64(skip)
+                            break
+                        }
+                        probeOffset += UInt64(probe.count)
+                        step = 16 * 1024
+                    }
+                    try file.seek(toOffset: alignedStart)
+                }
+                scanned = alignedStart
+                scanner.seek(toByteOffset: alignedStart)
+                lastBeforeCutScanner = scanner
             } else {
                 try file.seek(toOffset: 0)
             }
@@ -1560,7 +1638,7 @@ enum PreviewFileReader {
             chosen.byte = 3
         }
         var checkpoint: TailScanCheckpoint? = nil
-        if cut > 0 && lastBeforeCutScanner.offset > 0 {
+        if cut > 0 && !prefixScanBounded && lastBeforeCutScanner.offset > 0 {
             checkpoint = TailScanCheckpoint(
                 device: revision.device,
                 inode: revision.inode,
@@ -1595,6 +1673,31 @@ enum PreviewFileReader {
                 decodedText = partial.text
                 finalEncoding = partial.encoding
             }
+        } else if detectedEncoding == .utf8 && chosen.byte > 0 {
+            // Confirmed nonzero UTF-8 tail slice: never strip an interior U+FEFF as a file BOM (Q7-11).
+            decodedText = try DocumentTextDecoder.decode(
+                data,
+                using: .utf8,
+                truncatedStart: cutMidLine,
+                truncatedEnd: true
+            )
+            finalEncoding = .utf8
+        } else if chosen.byte > 0 {
+            // Pure-ASCII prefix with nonzero tail: try strict UTF-8 without BOM stripping first so
+            // an interior U+FEFF is preserved (Q7-11), falling back to legacy detection if non-UTF-8.
+            if let utf8 = try? DocumentTextDecoder.decode(
+                data,
+                using: .utf8,
+                truncatedStart: cutMidLine,
+                truncatedEnd: true
+            ) {
+                decodedText = utf8
+                finalEncoding = .utf8
+            } else {
+                let decoded = try DocumentTextDecoder.decode(data, truncated: true)
+                decodedText = decoded.text
+                finalEncoding = decoded.encoding
+            }
         } else {
             let decoded = try DocumentTextDecoder.decode(data, truncated: true)
             decodedText = decoded.text
@@ -1606,9 +1709,10 @@ enum PreviewFileReader {
             isTruncated: false,
             revision: revision,
             startByte: chosen.byte,
-            startLine: chosen.line,
+            startLine: prefixScanBounded ? 0 : chosen.line,
             tailCheckpoint: checkpoint,
             bytesScanned: bytesReadForScan,
+            prefixScanBounded: prefixScanBounded,
             encoding: finalEncoding
         )
     }
@@ -1618,6 +1722,7 @@ enum PreviewFileReader {
         revision: PreviewFileRevision,
         cut: UInt64,
         info: DocumentTextDecoder.FixedWidthUTFInfo,
+        maxPrefixScanBytes: UInt64 = defaultMaxPrefixScanBytes,
         shouldCancel: (() -> Bool)?
     ) throws -> Snapshot {
         let size = revision.size
@@ -1633,13 +1738,23 @@ enum PreviewFileReader {
         }
         if alignedCut > size { alignedCut = size }
 
-        // Stream fixed-width units from BOM through the same fence & blank-line window finder as UTF-8 (S2-16).
+        // Stream fixed-width units through the same fence & blank-line window finder as UTF-8,
+        // bounding lookback to `maxPrefixScanBytes` for oversized files (S2-16, Q7-09).
         var finder = WindowStartFinder(cut: alignedCut, size: size)
         var scanner = MarkdownLineScanner()
         var pos = bom
+        var prefixScanBounded = false
+        if alignedCut > bom && (alignedCut - bom) > maxPrefixScanBytes {
+            prefixScanBounded = true
+            var lookbackStart = alignedCut - maxPrefixScanBytes
+            let startRem = (lookbackStart - bom) % unit64
+            if startRem != 0 { lookbackStart += unit64 - startRem }
+            pos = min(lookbackStart, alignedCut)
+            scanner.seek(toByteOffset: pos)
+        }
         var bytesScanned: UInt64 = 0
         let alignedSize = bom + ((size >= bom ? (size - bom) : 0) / unit64) * unit64
-        try file.seek(toOffset: bom)
+        try file.seek(toOffset: pos)
 
         let chunkBytes = 1024 * 1024 // multiple of 4
         while finder.safe == nil && pos < alignedSize {
@@ -1713,9 +1828,10 @@ enum PreviewFileReader {
             isTruncated: false,
             revision: revision,
             startByte: chosen.byte,
-            startLine: chosen.line,
+            startLine: prefixScanBounded ? 0 : chosen.line,
             tailCheckpoint: nil,
             bytesScanned: bytesScanned,
+            prefixScanBounded: prefixScanBounded,
             encoding: info.encoding
         )
     }

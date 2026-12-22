@@ -387,7 +387,7 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
             client: makeIsolatedClient(),
             now: { Date().addingTimeInterval(3600) }
         )
-        XCTAssertEqual(secondOutcome, .serverRevoked, "Confirmed deletion must succeed independent of document.txt readability")
+        XCTAssertEqual(secondOutcome, .absentOnServerDiscarded, "Grace-elapsed 404 retirement must succeed independent of document.txt readability without claiming confirmed server deletion")
         XCTAssertNil(try FeedbackAttachmentJob.loadMetadataIfPresent(incident.id))
     }
 

@@ -468,3 +468,11 @@
 "Keep #%d" = "保留 #%d";
 "Switch to #%d" = "切换到 #%d";
 "Conflict: saved history points to #%d, while this session linked #%d." = "关联冲突：磁盘历史指向 #%1$d，本次会话关联了 #%2$d。";
+
+/* Round 7 Quick Look, Handoff & Recovery Feedback */
+"Opens FluxMarkdown to review this error and system information before you confirm on GitHub." = "将打开 FluxMarkdown 以检查此错误和系统信息，随后在 GitHub 上由您确认提交。";
+"No server upload was found; local draft removed." = "未找到服务器上的上传记录；已移除本地草稿。";
+"The Quick Look feedback handoff expired or could not be read. You can still describe the issue and continue here." = "快速查看的反馈传递已过期或无法读取。您仍可在此描述问题并继续提交。";
+"The attached Quick Look document expired or could not be transferred. Choose the file again or continue without it." = "随快速查看传递的文档已过期或无法传输。请重新选择该文件，或在不附带文件的情况下继续。";
+"The previous document is currently unavailable. Reconnect its drive and try again, or choose another file." = "之前的文档当前不可用。请重新连接其所在磁盘后重试，或选择其他文件。";
+"Choose Another File…" = "选择其他文件…";

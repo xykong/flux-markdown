@@ -53,6 +53,7 @@ enum FeedbackAttachmentError: Error, Equatable {
 enum FeedbackAttachmentRevokeOutcome: Equatable {
     case localDiscarded
     case serverRevoked
+    case absentOnServerDiscarded
     case pendingConfirmation
     case notFound
 }
@@ -355,12 +356,15 @@ private struct FeedbackAttachmentMetadataProjection: Decodable {
     let lastAttemptAt: Date?
     let uncertainDeletionRequestedAt: Date?
     let hasCustomDiagnosticsSidecar: Bool?
+    let linkedIssueNumber: Int?
+    let resourceCount: Int?
+    let customDiagnosticsSHA256: String?
 
     enum CodingKeys: String, CodingKey {
         case incident, notes, includeDiagnostics, displayName, fingerprint, key
         case receipt, sharePublic, opened, linked, created, zipSHA256, zipSize
         case uploadState, revision, mode, lastAttemptAt, uncertainDeletionRequestedAt
-        case hasCustomDiagnosticsSidecar
+        case hasCustomDiagnosticsSidecar, linkedIssueNumber, resourceCount, customDiagnosticsSHA256
     }
 
     init(from decoder: Decoder) throws {
@@ -384,6 +388,9 @@ private struct FeedbackAttachmentMetadataProjection: Decodable {
         lastAttemptAt = try c.decodeIfPresent(Date.self, forKey: .lastAttemptAt)
         uncertainDeletionRequestedAt = try c.decodeIfPresent(Date.self, forKey: .uncertainDeletionRequestedAt)
         hasCustomDiagnosticsSidecar = try c.decodeIfPresent(Bool.self, forKey: .hasCustomDiagnosticsSidecar)
+        linkedIssueNumber = try c.decodeIfPresent(Int.self, forKey: .linkedIssueNumber)
+        resourceCount = try c.decodeIfPresent(Int.self, forKey: .resourceCount)
+        customDiagnosticsSHA256 = try c.decodeIfPresent(String.self, forKey: .customDiagnosticsSHA256)
     }
 
     func toJob() throws -> FeedbackAttachmentJob {
@@ -407,7 +414,10 @@ private struct FeedbackAttachmentMetadataProjection: Decodable {
             mode: mode,
             lastAttemptAt: lastAttemptAt,
             uncertainDeletionRequestedAt: uncertainDeletionRequestedAt,
-            hasCustomDiagnosticsSidecar: hasCustomDiagnosticsSidecar
+            hasCustomDiagnosticsSidecar: hasCustomDiagnosticsSidecar,
+            linkedIssueNumber: linkedIssueNumber,
+            resourceCount: resourceCount,
+            customDiagnosticsSHA256: customDiagnosticsSHA256
         )
         try job.validateMetadata()
         return job
@@ -446,6 +456,11 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     var lastAttemptAt: Date? = nil
     var uncertainDeletionRequestedAt: Date? = nil
     var hasCustomDiagnosticsSidecar: Bool? = nil
+    /// Tracks the specific GitHub Issue number acknowledged by `associate` so switching
+    /// a tracked incident to another Issue triggers reassociation (H7-14, Q7-25).
+    var linkedIssueNumber: Int? = nil
+    var resourceCount: Int? = nil
+    var customDiagnosticsSHA256: String? = nil
     /// Transient in-memory carrier used only when rewriting nonterminal metadata of a legacy job
     /// that has no verified `document.txt` sidecar yet, so the inline `"document"` field is never lost (S2-03).
     private var preservedInlineLegacyDocument: String? = nil
@@ -509,7 +524,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         case incident, notes, includeDiagnostics, document, displayName, fingerprint, key
         case receipt, sharePublic, opened, linked, created, zipSHA256, zipSize
         case uploadState, revision, mode, lastAttemptAt, uncertainDeletionRequestedAt
-        case hasCustomDiagnosticsSidecar
+        case hasCustomDiagnosticsSidecar, linkedIssueNumber, resourceCount, customDiagnosticsSHA256
     }
 
     init(
@@ -532,7 +547,10 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         mode: String? = nil,
         lastAttemptAt: Date? = nil,
         uncertainDeletionRequestedAt: Date? = nil,
-        hasCustomDiagnosticsSidecar: Bool? = nil
+        hasCustomDiagnosticsSidecar: Bool? = nil,
+        linkedIssueNumber: Int? = nil,
+        resourceCount: Int? = nil,
+        customDiagnosticsSHA256: String? = nil
     ) {
         self.incident = incident
         self.notes = notes
@@ -554,6 +572,9 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         self.lastAttemptAt = lastAttemptAt
         self.uncertainDeletionRequestedAt = uncertainDeletionRequestedAt
         self.hasCustomDiagnosticsSidecar = hasCustomDiagnosticsSidecar
+        self.linkedIssueNumber = linkedIssueNumber
+        self.resourceCount = resourceCount
+        self.customDiagnosticsSHA256 = customDiagnosticsSHA256
     }
 
     init(from decoder: Decoder) throws {
@@ -578,6 +599,9 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         lastAttemptAt = try c.decodeIfPresent(Date.self, forKey: .lastAttemptAt)
         uncertainDeletionRequestedAt = try c.decodeIfPresent(Date.self, forKey: .uncertainDeletionRequestedAt)
         hasCustomDiagnosticsSidecar = try c.decodeIfPresent(Bool.self, forKey: .hasCustomDiagnosticsSidecar)
+        linkedIssueNumber = try c.decodeIfPresent(Int.self, forKey: .linkedIssueNumber)
+        resourceCount = try c.decodeIfPresent(Int.self, forKey: .resourceCount)
+        customDiagnosticsSHA256 = try c.decodeIfPresent(String.self, forKey: .customDiagnosticsSHA256)
         try validateMetadata()
     }
 
@@ -607,6 +631,9 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         try c.encodeIfPresent(lastAttemptAt, forKey: .lastAttemptAt)
         try c.encodeIfPresent(uncertainDeletionRequestedAt, forKey: .uncertainDeletionRequestedAt)
         try c.encodeIfPresent(hasCustomDiagnosticsSidecar, forKey: .hasCustomDiagnosticsSidecar)
+        try c.encodeIfPresent(linkedIssueNumber, forKey: .linkedIssueNumber)
+        try c.encodeIfPresent(resourceCount, forKey: .resourceCount)
+        try c.encodeIfPresent(customDiagnosticsSHA256, forKey: .customDiagnosticsSHA256)
     }
 
     func validateMetadata() throws {
@@ -967,7 +994,10 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                 uploadState: .staged,
                 revision: 1,
                 mode: draft.materialContext?.mode ?? "document",
-                hasCustomDiagnosticsSidecar: customDiagPayload != nil
+                hasCustomDiagnosticsSidecar: customDiagPayload != nil,
+                linkedIssueNumber: nil,
+                resourceCount: draft.attachmentResources.count,
+                customDiagnosticsSHA256: customDiagPayload.map { FeedbackAttachmentClient.digest($0) }
             )
 
             // Stage a complete private job directory atomically before exposing it under the incident UUID.
@@ -1539,7 +1569,8 @@ actor FeedbackAttachmentCoordinator {
                 continue
             }
             advanceRevocationGeneration(for: incident)
-            return .serverRevoked
+            // Distinguish confirmed absence after grace window from an executed server DELETE (Q7-23).
+            return .absentOnServerDiscarded
         }
         throw FeedbackAttachmentError.busy
     }
@@ -1567,13 +1598,16 @@ actor FeedbackAttachmentCoordinator {
     }
 
     func associate(incident: UUID, issue: Int, client: FeedbackAttachmentClient = FeedbackAttachmentClient()) async {
+        guard issue > 0 else { return }
         await acquire(incident)
         defer { release(incident) }
 
-        guard let job = try? FeedbackAttachmentJob.loadMetadata(incident),
-              !job.linked,
+        guard let job = try? FeedbackAttachmentJob.loadMetadataIfPresent(incident),
               job.effectiveUploadState == .uploaded,
               let receipt = job.receipt else { return }
+        // Skip only when the exact requested Issue number was already acknowledged; switching to
+        // a different Issue after conflict resolution must associate the new target (H7-14, Q7-25).
+        if job.linkedIssueNumber == issue { return }
         let expectedKey = job.key
         do {
             try await client.associate(receipt, issue: issue)
@@ -1581,7 +1615,7 @@ actor FeedbackAttachmentCoordinator {
                 guard let latest = try? FeedbackAttachmentJob.loadMetadataIfPresent(incident),
                       latest.key == expectedKey,
                       latest.effectiveUploadState == .uploaded else { return }
-                if latest.linked { return }
+                if latest.linkedIssueNumber == issue && latest.linked { return }
                 if (try? FeedbackAttachmentJob.updateMetadataCAS(
                     incident: incident,
                     expectedKey: expectedKey,
@@ -1589,6 +1623,7 @@ actor FeedbackAttachmentCoordinator {
                     mutate: { current in
                         guard current.effectiveUploadState == .uploaded else { return false }
                         current.linked = true
+                        current.linkedIssueNumber = issue
                         return true
                     }
                 )) != nil {

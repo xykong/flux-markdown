@@ -468,3 +468,11 @@
 "Keep #%d" = "#%d behalten";
 "Switch to #%d" = "Zu #%d wechseln";
 "Conflict: saved history points to #%d, while this session linked #%d." = "Konflikt: Der gespeicherte Verlauf verweist auf #%1$d, diese Sitzung auf #%2$d.";
+
+/* Round 7 Quick Look, Handoff & Recovery Feedback */
+"Opens FluxMarkdown to review this error and system information before you confirm on GitHub." = "Öffnet FluxMarkdown, damit Sie diesen Fehler und Systeminformationen prüfen können, bevor Sie auf GitHub bestätigen.";
+"No server upload was found; local draft removed." = "Auf dem Server wurde kein Upload gefunden; lokaler Entwurf entfernt.";
+"The Quick Look feedback handoff expired or could not be read. You can still describe the issue and continue here." = "Die Quick-Look-Feedbackübergabe ist abgelaufen oder konnte nicht gelesen werden. Sie können das Problem trotzdem hier beschreiben und fortfahren.";
+"The attached Quick Look document expired or could not be transferred. Choose the file again or continue without it." = "Das angehängte Quick-Look-Dokument ist abgelaufen oder konnte nicht übertragen werden. Wählen Sie die Datei erneut aus oder fahren Sie ohne sie fort.";
+"The previous document is currently unavailable. Reconnect its drive and try again, or choose another file." = "Das vorherige Dokument ist derzeit nicht verfügbar. Verbinden Sie das Laufwerk erneut und versuchen Sie es noch einmal, oder wählen Sie eine andere Datei.";
+"Choose Another File…" = "Andere Datei auswählen …";

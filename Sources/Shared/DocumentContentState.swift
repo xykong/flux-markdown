@@ -8,7 +8,15 @@ struct DocumentContentState {
     private var diskText: String?
 
     mutating func resolve(modelText: String, fileURL: URL?) -> String {
-        if self.fileURL != fileURL || self.modelText != modelText {
+        // Compare exact UTF-8 bytes rather than Swift canonical String equality so NFC/NFD
+        // model edits invalidate any stale disk override (Q7-12).
+        let modelChanged: Bool
+        if let existingModel = self.modelText {
+            modelChanged = !existingModel.utf8.elementsEqual(modelText.utf8)
+        } else {
+            modelChanged = true
+        }
+        if self.fileURL != fileURL || modelChanged {
             diskText = nil
         }
         self.fileURL = fileURL

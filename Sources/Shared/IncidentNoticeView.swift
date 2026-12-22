@@ -39,6 +39,9 @@ final class IncidentFeedbackControls: NSStackView {
         notesScroll.widthAnchor.constraint(equalToConstant: 520).isActive = true; notesScroll.heightAnchor.constraint(equalToConstant: 80).isActive = true
         alert.accessoryView = stack; alert.addButton(withTitle: ErrorFeedback.text("Done")); alert.runModal()
         draft.notes = notes.string
+        // Persist edited notes in ErrorFeedback's draft cache so closing the outer alert or choosing
+        // a recovery action never discards notes entered in Review Feedback (H7-17).
+        ErrorFeedback.rememberEditedDraft(draft)
     }
 }
 
@@ -81,7 +84,7 @@ final class IncidentNotice: NSView {
         buttonStack = buttons
         if let recoveryTitle, recovery != nil { buttons.addArrangedSubview(NSButton(title: ErrorFeedback.text(recoveryTitle), target: self, action: #selector(recover))) }
         let reportButton = NSButton(title: ErrorFeedback.text("Report This Problem"), target: self, action: #selector(report))
-        let reportHelp = ErrorFeedback.text("Opens GitHub with this error and system information. You confirm publication there.")
+        let reportHelp = ErrorFeedback.reportActionHelp
         reportButton.toolTip = reportHelp
         reportButton.setAccessibilityHelp(reportHelp)
         buttons.addArrangedSubview(reportButton)
@@ -222,10 +225,16 @@ final class IncidentNotice: NSView {
         notices.last?.isHidden = false
     }
 
+    private static func isSameNoticeGroup(_ lhs: FailureKind, _ rhs: FailureKind) -> Bool {
+        if lhs == rhs { return true }
+        let limitGroup: Set<FailureKind> = [.previewLimit, .previewLimitBeyondApp]
+        return limitGroup.contains(lhs) && limitGroup.contains(rhs)
+    }
+
     private static func mount(_ notice: IncidentNotice, in view: NSView, preserveOtherKinds: Bool) {
         let existing = view.subviews.compactMap { $0 as? IncidentNotice }
         if preserveOtherKinds {
-            for old in existing where old.failureKind == notice.failureKind {
+            for old in existing where isSameNoticeGroup(old.failureKind, notice.failureKind) {
                 old.removeFromSuperview()
             }
             var remaining = view.subviews.compactMap { $0 as? IncidentNotice }

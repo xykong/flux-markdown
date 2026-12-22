@@ -113,11 +113,22 @@ struct FeedbackFollowUpState: Codable {
                                 merged.reports[existingIdx].lastReplyDate = sd
                             }
                         }
+                        // Preserve an unresolved conflict across equal-primary recovery saves until explicit resolution (Q7-24).
+                        if merged.reports[existingIdx].conflictingIssue == nil,
+                           let sessionConflict = sessionReport.conflictingIssue,
+                           sessionConflict.number != diskIssue.number {
+                            merged.reports[existingIdx].conflictingIssue = sessionConflict
+                        }
                         merged.merge(number: diskIssue.number, replies: sessionReport.replies)
                     } else {
                         // Conflicting Issue numbers for the same incident: keep diskIssue intact and record
                         // the conflict without mixing replies, read marks, or lastReplyDate cursors (S2-09, H6-10).
                         merged.reports[existingIdx].conflictingIssue = sessionIssue
+                    }
+                } else if diskIssue == nil, sessionIssue == nil {
+                    if merged.reports[existingIdx].conflictingIssue == nil,
+                       let sessionConflict = sessionReport.conflictingIssue {
+                        merged.reports[existingIdx].conflictingIssue = sessionConflict
                     }
                 }
             } else {

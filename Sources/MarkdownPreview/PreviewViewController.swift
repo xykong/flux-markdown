@@ -172,24 +172,146 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal var handshakeTimeoutIntervalForTesting: TimeInterval?
     /// Test-injectable post-handshake render timeout override for deterministic stall tests (S2-04).
     internal var renderTimeoutIntervalForTesting: TimeInterval?
+    private final class RenderSubmissionOwner {
+        let renderVersion: Int
+        let documentGeneration: Int
+        let url: URL?
+        let stagedFeedbackGeneration: String
+        let submittedContent: String?
+        let submittedWindowStartByte: UInt64
+        private var deadlineWorkItem: DispatchWorkItem?
+        private var probeWorkItem: DispatchWorkItem?
+        private var onTimeout: (() -> Void)?
+        private var completion: ((QuickLookReloadOutcome) -> Void)?
+        private(set) var isSettled = false
+
+        init(
+            renderVersion: Int,
+            documentGeneration: Int,
+            url: URL?,
+            stagedFeedbackGeneration: String,
+            submittedContent: String?,
+            submittedWindowStartByte: UInt64,
+            completion: ((QuickLookReloadOutcome) -> Void)?
+        ) {
+            self.renderVersion = renderVersion
+            self.documentGeneration = documentGeneration
+            self.url = url
+            self.stagedFeedbackGeneration = stagedFeedbackGeneration
+            self.submittedContent = submittedContent
+            self.submittedWindowStartByte = submittedWindowStartByte
+            self.completion = completion
+        }
+
+        func arm(after delay: TimeInterval, onTimeout: @escaping () -> Void) {
+            guard !isSettled else { return }
+            deadlineWorkItem?.cancel()
+            probeWorkItem?.cancel()
+            probeWorkItem = nil
+            self.onTimeout = onTimeout
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.isSettled else { return }
+                self.deadlineWorkItem = nil
+                self.onTimeout?()
+            }
+            deadlineWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+
+        func armSelectionProbe(timeout: TimeInterval, onTimeout: @escaping () -> Void) {
+            guard !isSettled else { return }
+            probeWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.isSettled else { return }
+                self.probeWorkItem = nil
+                onTimeout()
+            }
+            probeWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: work)
+        }
+
+        func cancelSelectionProbe() {
+            probeWorkItem?.cancel()
+            probeWorkItem = nil
+        }
+
+        /// Idempotently settles this submission and invokes its completion callback AT MOST ONCE (Q7-01, S2-04).
+        func settle(_ outcome: QuickLookReloadOutcome) {
+            guard !isSettled else { return }
+            isSettled = true
+            deadlineWorkItem?.cancel()
+            deadlineWorkItem = nil
+            probeWorkItem?.cancel()
+            probeWorkItem = nil
+            onTimeout = nil
+            let cb = completion
+            completion = nil
+            cb?(outcome)
+        }
+
+        /// Retires this submission and transfers ownership of its completion closure to a replacement submission.
+        func takeCompletionForHandoff() -> ((QuickLookReloadOutcome) -> Void)? {
+            guard !isSettled else { return nil }
+            isSettled = true
+            deadlineWorkItem?.cancel()
+            deadlineWorkItem = nil
+            probeWorkItem?.cancel()
+            probeWorkItem = nil
+            onTimeout = nil
+            let cb = completion
+            completion = nil
+            return cb
+        }
+
+        func retire(outcome: QuickLookReloadOutcome = .cancelled) {
+            settle(outcome)
+        }
+
+        deinit {
+            deadlineWorkItem?.cancel()
+            probeWorkItem?.cancel()
+        }
+    }
+
     private let renderTimeoutInterval: TimeInterval = 20.0
-    private var renderTimeoutWorkItem: DispatchWorkItem?
+    /// Test-injectable timeout for the selection status probe during render deadline checks (Q7-03).
+    internal var selectionProbeTimeoutForTesting: TimeInterval?
+    /// Test-injectable runner for `evaluateJavaScript` in `renderSourceView` and selection probe (Q7-03).
+    internal var evalScriptRunnerForTesting: ((String, @escaping (Any?, Error?) -> Void) -> Void)?
+    /// Test-injectable opener for GitHub repository link clicks (Q7-16).
+    internal var githubRepositoryOpenerForTesting: ((@escaping (Bool) -> Void) -> Void)?
+    private var activeRenderOwner: RenderSubmissionOwner?
+    private var stagedCommittedSnapshot: (generation: String, content: String, windowStartByte: UInt64)?
+    private var activePrepareReadCancellation: ReadCancellationToken?
     /// Exposes active copy bridge generation for S2-05 synchronization tests.
     internal var currentCopyGenerationForTesting: String { activeCopyGeneration.isEmpty ? errorRegistry.scope.uuidString : activeCopyGeneration }
-    /// Directly processes a synthetic `domCommitted` bridge payload in unit tests (S2-05).
+    /// Directly processes a synthetic `domCommitted` bridge payload in unit tests (S2-05, Q7-05, Q7-15).
     internal func handleDOMCommittedForTesting(generation: String) {
-        if errorRegistry.commitStagedDocument(generation: generation) || errorRegistry.scope.uuidString == generation {
-            activeCopyGeneration = generation
-        }
+        commitDOMGeneration(generation)
     }
     /// Directly processes a synthetic `errorFeedback` bridge payload in unit tests (S2-05).
     internal func receiveErrorFeedbackForTesting(_ body: [String: Any]) -> Bool {
         errorRegistry.receive(body) != nil
     }
 
+    private func commitDOMGeneration(_ generation: String) {
+        let promoted = errorRegistry.commitStagedDocument(generation: generation)
+        if promoted || errorRegistry.scope.uuidString == generation {
+            activeCopyGeneration = generation
+            if promoted {
+                if let staged = stagedCommittedSnapshot, staged.generation == generation {
+                    lastCommittedPreviewContent = staged.content
+                    lastCommittedWindowStartByte = staged.windowStartByte
+                    stagedCommittedSnapshot = nil
+                }
+                diagramExportBridge.retireNotices(forScopeChangedTo: generation)
+            }
+        }
+    }
+
     private func cancelRenderTimeout() {
-        renderTimeoutWorkItem?.cancel()
-        renderTimeoutWorkItem = nil
+        activeRenderOwner?.retire()
+        activeRenderOwner = nil
     }
 
     private static func contentBytesEqual(_ lhs: String?, _ rhs: String?) -> Bool {
@@ -208,6 +330,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private let prepareVersion = RenderVersionCounter()
 
     private func cancelActiveRead() {
+        activePrepareReadCancellation?.cancel()
+        activePrepareReadCancellation = nil
         activeReadCancellation?.cancel()
         activeReadCancellation = nil
         activeReadToken = nil
@@ -320,9 +444,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                       self.documentGeneration == capturedDocGen,
                       url == capturedURL else { return }
                 // Bind same-document "Open in FluxMarkdown" recovery to documentGeneration + URL
-                // (never dismissing before acceptance and never breaking across same-doc mode switches, S5-05).
+                // and re-verify the current size limit category at activation time (S5-05, Q7-13).
                 if isLimitNotice {
                     guard self.previewIsTruncated else { return }
+                    if self.hasLoadedPreviewFileSize && self.previewFileSize > UInt64(BoundedFileReader.documentLimit) {
+                        let oversizedIncident = self.errorRegistry.nativeFailure(.previewLimitBeyondApp)
+                        IncidentNotice.attachDocumentHandoffFailure(to: self.view, incident: oversizedIncident, fileURL: url, isOversized: true)
+                        return
+                    }
                 }
                 self.readingDocumentOpener(url) { [weak self] success in
                     guard let self,
@@ -331,8 +460,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     if success {
                         mountedNotice?.removeFromSuperview()
                     } else {
-                        // Dedicated document-handoff failure recovery rather than feedback-page fallback (S5-31, S2-12).
-                        let oversized = (kind == .previewLimitBeyondApp) || (self.previewFileSize > UInt64(BoundedFileReader.documentLimit))
+                        // Dedicated document-handoff failure recovery rather than feedback-page fallback (S5-31, S2-12, Q7-14).
+                        let oversized = (kind == .previewLimitBeyondApp) || (self.hasLoadedPreviewFileSize && self.previewFileSize > UInt64(BoundedFileReader.documentLimit))
                         IncidentNotice.attachDocumentHandoffFailure(to: self.view, incident: incident, fileURL: url, isOversized: oversized)
                     }
                 }
@@ -352,6 +481,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var didReceiveHandshakeForCurrentLoad = false
     /// Size of the file at the last complete read, and where a tail window starts in it.
     private var previewFileSize: UInt64 = 0
+    private var hasLoadedPreviewFileSize = false
     private var windowStartByte: UInt64 = 0
     private var windowStartLine = 0
     private var showsTailWindow: Bool { windowStartByte > 0 }
@@ -377,6 +507,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         lastTailSnapshot = snapshot.tailCheckpoint != nil ? snapshot : nil
         previewReadLimit = limit
         previewFileSize = snapshot.size
+        hasLoadedPreviewFileSize = true
         windowStartByte = snapshot.startByte
         windowStartLine = snapshot.startLine
     }
@@ -1054,6 +1185,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     
     private func cleanupWebView() {
         cancelHandshakeTimeout()
+        cancelRenderTimeout()
         didReceiveHandshakeForCurrentLoad = false
         isWebViewLoaded = false
         isSearchReady = false
@@ -1064,6 +1196,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         cancelActiveRead()
         lastCommittedPreviewContent = nil
         lastCommittedWindowStartByte = 0
+        stagedCommittedSnapshot = nil
         blockCopyBridge.reset()
         diagramExportBridge.cancelAll()
         localSchemeHandler?.invalidateResources()
@@ -1547,28 +1680,30 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         self.prevMarkdown = nil
 
         let feedbackGeneration = errorRegistry.beginDocument()
+        diagramExportBridge.retireNotices(forScopeChangedTo: feedbackGeneration)
         let sourceURL = currentURL
         let capturedDocGen = documentGeneration
         let capturedLineOffset = windowStartLine
+        let capturedPreviewMode = self.currentPreviewMode
+        let capturedBaseFont = appearancePreferences.baseFontSize
+        let capturedFinderFont = appearancePreferences.finderPaneFontSize
+        let capturedFontSize: Double = (capturedPreviewMode == .compact) ? capturedFinderFont : capturedBaseFont
+        let capturedPreferences = WebRendererHost.RenderingPreferences(from: appearancePreferences, fontSizeOverride: capturedFontSize)
         let frozenMode = effectiveAppearanceMode.rawValue
-        let frozenBaseFont = appearancePreferences.baseFontSize
-        let frozenFinderFont = appearancePreferences.finderPaneFontSize
+        let frozenOverrides: [String: Any] = [
+            "preferredAppearanceMode": frozenMode,
+            "baseFontSize": capturedBaseFont,
+            "finderPaneFontSize": capturedFinderFont,
+            "showLineNumbers": capturedPreferences.showLineNumbers,
+            "showCopyButtons": capturedPreferences.showCopyButtons,
+            "uiLanguage": capturedPreferences.uiLanguage,
+            "codeHighlightTheme": capturedPreferences.codeHighlightTheme,
+        ]
         errorRegistry.sourceContext = { (content, sourceURL) }
         errorRegistry.sourceLineOffset = { capturedLineOffset }
-        errorRegistry.captureSettingsOverrides = {
-            [
-                "preferredAppearanceMode": frozenMode,
-                "baseFontSize": frozenBaseFont,
-                "finderPaneFontSize": frozenFinderFont
-            ]
-        }
+        errorRegistry.captureSettingsOverrides = { frozenOverrides }
         activeCopyGeneration = feedbackGeneration
         activeWebView.evaluateJavaScript("window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)', { sameDocument: false });", completionHandler: nil)
-        let capturedPreviewMode = self.currentPreviewMode
-        let capturedFontSize: Double = (capturedPreviewMode == .compact)
-            ? appearancePreferences.finderPaneFontSize
-            : appearancePreferences.baseFontSize
-        let capturedPreferences = WebRendererHost.RenderingPreferences(from: appearancePreferences, fontSizeOverride: capturedFontSize)
         var sourceOptionsObject: [String: Any] = [
             "format": currentURL?.pathExtension.lowercased() == "tsv" ? "tsv" : "markdown",
             "isTruncated": previewIsTruncated,
@@ -1576,6 +1711,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             "documentGeneration": feedbackGeneration,
             "selectionCopy": SelectionCopyBridge.enabled(expanded: capturedPreviewMode != .compact, visible: true, fileExtension: currentURL?.pathExtension),
         ]
+        // Pass active tail window line offset so Source view never labels a followed tail as line 1 (Q7-10).
+        if capturedLineOffset > 0 {
+            sourceOptionsObject["sourceLineStart"] = capturedLineOffset
+        }
         // Apply full rendering preference snapshot (fontSize, showLineNumbers, uiLanguage, contentsSide,
         // showCopyButtons, defaultCopyFormat) so Source mode matches Preview on reuse and rebuild (S2-21).
         WebRendererHost.applyRenderingPreferences(to: &sourceOptionsObject, preferences: capturedPreferences)
@@ -1611,13 +1750,54 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         })();
         """
         
-        activeWebView.evaluateJavaScript(callJs) { [weak self, weak activeWebView] (innerResult, innerError) in
-            guard let self else { completion?(.cancelled); return }
+        let sourceOwner = RenderSubmissionOwner(
+            renderVersion: usageRenderVersion,
+            documentGeneration: capturedDocGen,
+            url: sourceURL,
+            stagedFeedbackGeneration: feedbackGeneration,
+            submittedContent: content,
+            submittedWindowStartByte: windowStartByte,
+            completion: completion
+        )
+        cancelRenderTimeout()
+        activeRenderOwner = sourceOwner
+        let sourceDeadlineSeconds = renderTimeoutIntervalForTesting ?? renderTimeoutInterval
+        sourceOwner.arm(after: sourceDeadlineSeconds) { [weak self, weak activeWebView, weak sourceOwner] in
+            guard let self, let sourceOwner,
+                  self.activeRenderOwner === sourceOwner,
+                  !sourceOwner.isSettled,
+                  let activeWebView, self.webView === activeWebView,
+                  self.documentGeneration == capturedDocGen,
+                  self.renderVersion.isCurrent(usageRenderVersion) else { return }
+            self.activeRenderOwner = nil
+            _ = self.renderVersion.next()
+            self.clearRenderBusy(token: usageRenderVersion)
+            self.stopFollowing()
+            self.usageReady = false
+            self.isSearchReady = false
+            activeWebView.evaluateJavaScript("window.invalidateRender && window.invalidateRender();", completionHandler: nil)
+            os_log("🔴 Source render timed out (%{public}.1fs)! Showing recovery and resuming polling.", log: self.logger, type: .error, sourceDeadlineSeconds)
+            self.showFailure(.source)
+            sourceOwner.settle(.failed)
+        }
+
+        let handleSourceResult: (Any?, Error?) -> Void = { [weak self, weak activeWebView] (innerResult, innerError) in
+            guard let self else {
+                sourceOwner.settle(.cancelled)
+                return
+            }
+            // Check per-render ownership BEFORE disarming the active deadline so a superseded source render
+            // can never cancel a newer render's timeout (Q7-01, Q7-03).
+            guard self.activeRenderOwner === sourceOwner, !sourceOwner.isSettled else {
+                sourceOwner.settle(.cancelled)
+                return
+            }
+            self.activeRenderOwner = nil
             self.clearRenderBusy(token: usageRenderVersion)
             guard let activeWebView, self.webView === activeWebView,
                   self.documentGeneration == capturedDocGen,
                   self.renderVersion.isCurrent(usageRenderVersion) else {
-                completion?(.cancelled)
+                sourceOwner.settle(.cancelled)
                 return
             }
             if self.scrollToTopAfterRender {
@@ -1630,7 +1810,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 self.usageReady = false
                 self.isSearchReady = false
                 self.showFailure(.source, error: innerError)
-                completion?(.failed)
+                sourceOwner.settle(.failed)
             } else {
                 let statusDict = innerResult as? [String: Any]
                 let status = statusDict?["status"] as? String
@@ -1643,7 +1823,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     ok = (innerResult == nil)
                 }
                 if status == "superseded" {
-                    completion?(.cancelled)
+                    sourceOwner.settle(.cancelled)
                     return
                 }
                 if ok {
@@ -1654,16 +1834,21 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     self.usage.rendered()
                     self.isSearchReady = true
                     os_log("🔵 JS Execution Result (renderSource): completed", log: self.logger, type: .debug)
-                    completion?(.succeeded)
+                    sourceOwner.settle(.succeeded)
                     self.completePendingSearchRequest()
                 } else {
                     self.usageReady = false
                     self.isSearchReady = false
                     os_log("🔴 renderSource reported failed render status", log: self.logger, type: .error)
                     self.showFailure(.source)
-                    completion?(.failed)
+                    sourceOwner.settle(.failed)
                 }
             }
+        }
+        if let runner = evalScriptRunnerForTesting {
+            runner(callJs, handleSourceResult)
+        } else {
+            activeWebView.evaluateJavaScript(callJs, completionHandler: handleSourceResult)
         }
     }
     
@@ -1839,18 +2024,31 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         refreshLocalizedToolbarLabels()
         documentGeneration += 1
         let capturedDocGen = documentGeneration
-        finishPendingPrepare(CocoaError(.userCancelled))
-        finishPendingManualReloads(outcome: .cancelled)
-        toastPresenter.dismiss()
         let capturedPrepareVersion = prepareVersion.next()
+        // Atomically install this preparation and detach any previous completion BEFORE invoking external
+        // callbacks so a reentrant `preparePreviewOfFile` (A -> B -> C) can never lose C's handler (Q7-07).
+        let supersededPrepare = pendingPrepare
         pendingPrepare = (version: capturedPrepareVersion, handler: handler)
         initialPreparationInFlight = true
+        supersededPrepare?.handler(CocoaError(.userCancelled))
+        guard documentGeneration == capturedDocGen, prepareVersion.isCurrent(capturedPrepareVersion) else {
+            return
+        }
+        finishPendingManualReloads(outcome: .cancelled)
+        guard documentGeneration == capturedDocGen, prepareVersion.isCurrent(capturedPrepareVersion) else {
+            return
+        }
+        toastPresenter.dismiss()
         pendingFollowReloadAfterPrepare = false
         currentURLOriginallySymlink = PreviewFileReader.isSymbolicLink(at: url)
 
         windowStartByte = 0; windowStartLine = 0; scrollToTopAfterRender = false
+        previewFileSize = 0
+        hasLoadedPreviewFileSize = false
         lastCommittedPreviewContent = nil
         lastCommittedWindowStartByte = 0
+        stagedCommittedSnapshot = nil
+        cancelRenderTimeout()
         stopFollowing()
         stopFileMonitoring()
         clearRenderBusy()
@@ -1975,11 +2173,22 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             self.updateThemeButtonState()
             
             let limit = MarkdownPreviewPolicy.readLimit(for: url)
+            let prepareReadCancel = ReadCancellationToken()
+            self.activePrepareReadCancellation?.cancel()
+            self.activePrepareReadCancellation = prepareReadCancel
+            let capturedAttempt = self.diagnosticAttempt
+            let capturedProbeToken = QuickLookProbeEvidence.token(for: url) ?? "none"
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let result = Result { try PreviewFileReader.read(url, limit: limit) }
+                let result = Result {
+                    try PreviewFileReader.read(url, limit: limit, shouldCancel: { prepareReadCancel.isCancelled })
+                }
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    guard self.documentGeneration == capturedDocGen,
+                    if self.activePrepareReadCancellation === prepareReadCancel {
+                        self.activePrepareReadCancellation = nil
+                    }
+                    guard !prepareReadCancel.isCancelled,
+                          self.documentGeneration == capturedDocGen,
                           self.prepareVersion.isCurrent(capturedPrepareVersion),
                           self.currentURL == url,
                           self.webView != nil else {
@@ -1992,9 +2201,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.pendingMarkdown = snapshot.content
                         self.applyWindow(snapshot, limit: limit)
                         os_log(
-                            "FluxQuickLookTruncation truncated=%{public}@ readLimit=%llu fileSize=%llu",
+                            "FluxQuickLookTruncation token=%{public}@ attempt=%{public}@ truncated=%{public}@ readLimit=%llu fileSize=%llu",
                             log: self.logger,
                             type: .default,
+                            capturedProbeToken,
+                            capturedAttempt.uuidString,
                             snapshot.isTruncated ? "true" : "false",
                             UInt64(limit),
                             snapshot.size
@@ -2002,6 +2213,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.previewHasUnreadableImages = false
                         self.updateTruncationNotice(snapshot.isTruncated)
                         self.finishPendingPrepare(nil, forVersion: capturedPrepareVersion)
+                        // Recheck ownership after external completion callback returns in case Quick Look
+                        // immediately switched documents or dismissed the preview (Q7-07).
+                        guard self.documentGeneration == capturedDocGen,
+                              self.prepareVersion.isCurrent(capturedPrepareVersion),
+                              self.currentURL == url,
+                              self.webView != nil else {
+                            return
+                        }
                         self.startFileMonitoring()
                         let queuedReloads = self.pendingReloadCompletionsAfterPrepare
                         self.pendingReloadCompletionsAfterPrepare.removeAll()
@@ -2088,9 +2307,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
         let capturedPrevMarkdown = self.prevMarkdown.map { WebRendererHost.prepareRenderContent($0, for: capturedURL, isSourceView: false) }
         let capturedPreviewMode = self.currentPreviewMode
+        let capturedBaseFontSize = appearancePreferences.baseFontSize
+        let capturedFinderFontSize = appearancePreferences.finderPaneFontSize
         let capturedFontSize: Double = (capturedPreviewMode == .compact)
-            ? appearancePreferences.finderPaneFontSize
-            : appearancePreferences.baseFontSize
+            ? capturedFinderFontSize
+            : capturedBaseFontSize
         let capturedPreferences = WebRendererHost.RenderingPreferences(from: appearancePreferences, fontSizeOverride: capturedFontSize)
         self.prevMarkdown = nil
         usage.rendering()
@@ -2227,14 +2448,27 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     self.dismissedImageFailureGeneration = nil
                 }
                 let feedbackGeneration = capturedDocumentGeneration
+                // Derive diagnostic overrides strictly from the exact preference snapshot encoded into
+                // this render submission (plus resolved final appearance) so later external preference
+                // edits cannot misdescribe what this render actually used (Q7-17).
                 let frozenMode = self.effectiveAppearanceMode.rawValue
-                let frozenBaseFont = self.appearancePreferences.baseFontSize
-                let frozenFinderFont = self.appearancePreferences.finderPaneFontSize
                 let frozenOverrides: [String: Any] = [
                     "preferredAppearanceMode": frozenMode,
-                    "baseFontSize": frozenBaseFont,
-                    "finderPaneFontSize": frozenFinderFont
+                    "baseFontSize": capturedBaseFontSize,
+                    "finderPaneFontSize": capturedFinderFontSize,
+                    "enableMermaid": capturedPreferences.enableMermaid,
+                    "enableKatex": capturedPreferences.enableKatex,
+                    "enableTypst": capturedPreferences.enableTypst,
+                    "enableEmoji": capturedPreferences.enableEmoji,
+                    "showLineNumbers": capturedPreferences.showLineNumbers,
+                    "showCopyButtons": capturedPreferences.showCopyButtons,
+                    "collapseBlockquotesByDefault": capturedPreferences.collapseBlockquotesByDefault,
+                    "codeHighlightTheme": capturedPreferences.codeHighlightTheme,
+                    "contentsSide": capturedPreferences.contentsSide,
+                    "uiLanguage": capturedPreferences.uiLanguage,
+                    "defaultCopyFormat": capturedPreferences.defaultCopyFormat,
                 ]
+                self.stagedCommittedSnapshot = (feedbackGeneration, rawContent, capturedWindowStart)
                 self.errorRegistry.setStagedContext(
                     forGeneration: feedbackGeneration,
                     sourceContext: { (rawContent, capturedURL) },
@@ -2252,32 +2486,53 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     completionHandler: nil
                 )
                 self.logDiagnosticStage(.renderStarted)
-                var settled = false
+
+                // Per-render owner binds deadline, selection probe, and completion together with
+                // zero recursive closure cycles so superseded renders can never disarm active deadlines (Q7-01..Q7-05).
+                let renderOwner = RenderSubmissionOwner(
+                    renderVersion: capturedRenderVersion,
+                    documentGeneration: capturedDocGen,
+                    url: capturedURL,
+                    stagedFeedbackGeneration: feedbackGeneration,
+                    submittedContent: rawContent,
+                    submittedWindowStartByte: capturedWindowStart,
+                    completion: completion
+                )
+                self.cancelRenderTimeout()
+                self.activeRenderOwner = renderOwner
+
                 let handleAsyncResult: (Result<Any, Error>) -> Void = { [weak self, weak currentWebView] result in
                     guard let self else {
-                        if !settled { settled = true; completion?(.cancelled) }
+                        renderOwner.settle(.cancelled)
                         return
                     }
-                    guard !settled else { return }
-                    settled = true
-                    self.cancelRenderTimeout()
+                    // Verify ownership BEFORE cancelling any deadline or clearing busy token (Q7-01).
+                    guard self.activeRenderOwner === renderOwner, !renderOwner.isSettled else {
+                        renderOwner.settle(.cancelled)
+                        return
+                    }
+                    self.activeRenderOwner = nil
                     self.clearRenderBusy(token: capturedRenderVersion)
                     guard let currentWebView, self.webView === currentWebView,
                           self.documentGeneration == capturedDocGen,
                           self.renderVersion.isCurrent(capturedRenderVersion),
                           self.currentURL == capturedURL else {
-                        completion?(.cancelled)
+                        renderOwner.settle(.cancelled)
                         return
                     }
                     switch result {
                     case .failure(let error):
                         let nsError = error as NSError
+                        self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
+                        if self.stagedCommittedSnapshot?.generation == feedbackGeneration {
+                            self.stagedCommittedSnapshot = nil
+                        }
                         self.stopFollowing()
                         self.usageReady = false
                         self.isSearchReady = false
                         os_log("🔴 JS Execution Error (renderMarkdown domain=%{public}@ code=%ld)", log: self.logger, type: .error, nsError.domain, nsError.code)
                         self.showFailure(.renderer, error: error)
-                        completion?(.failed)
+                        renderOwner.settle(.failed)
                     case .success(let value):
                         let envelope = value as? [String: Any]
                         let innerResult = envelope?["result"] as? [String: Any]
@@ -2285,34 +2540,41 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         let statusName = statusObj?["status"] as? String
 
                         if innerResult?["needsFullRender"] as? Bool == true || (value as? [String: Any])?["needsFullRender"] as? Bool == true {
-                            self.renderPendingMarkdown(completion: completion)
+                            let handoff = renderOwner.takeCompletionForHandoff()
+                            self.renderPendingMarkdown(completion: handoff)
                             return
                         }
                         if statusName == "superseded" {
-                            completion?(.cancelled)
+                            renderOwner.settle(.cancelled)
                             return
                         }
                         if statusName == "failed" {
+                            self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
+                            if self.stagedCommittedSnapshot?.generation == feedbackGeneration {
+                                self.stagedCommittedSnapshot = nil
+                            }
                             self.stopFollowing()
                             self.usageReady = false
                             self.isSearchReady = false
                             os_log("🔴 renderMarkdown reported failed status", log: self.logger, type: .error)
                             self.showFailure(.renderer)
-                            completion?(.failed)
+                            renderOwner.settle(.failed)
                             return
                         }
                         let probeVerified = (envelope?["verified"] as? Bool) ?? (value as? Bool)
                         if probeToken != nil && probeVerified != true {
                             self.logDiagnosticStage(.renderUnverified)
                             os_log("Quick Look probe did not verify the rendered fixture", log: self.logger, type: .default)
-                            completion?(.failed)
+                            renderOwner.settle(.failed)
                             break
                         }
                         currentWebView.isHidden = false
-                        _ = self.errorRegistry.commitStagedDocument(generation: feedbackGeneration)
-                        self.activeCopyGeneration = feedbackGeneration
+                        self.commitDOMGeneration(feedbackGeneration)
                         self.lastCommittedPreviewContent = rawContent
                         self.lastCommittedWindowStartByte = capturedWindowStart
+                        if self.stagedCommittedSnapshot?.generation == feedbackGeneration {
+                            self.stagedCommittedSnapshot = nil
+                        }
                         self.removeResolvedRenderNotices()
                         // Clean render commit: retire stale image notices if no new read failures occurred,
                         // and rebind any still-mounted limit recovery notice to the committed render (S2-08).
@@ -2335,7 +2597,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                                    QuickLookProbeEvidence.marker(token: token, version: version, build: build, stage: "rendered", nonce: probeNonce))
                         }
                         self.isSearchReady = true
-                        completion?(.succeeded)
+                        renderOwner.settle(.succeeded)
                         self.completePendingSearchRequest()
                     }
                     
@@ -2366,55 +2628,21 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         }
                     }
                 }
-                // Arm bounded post-handshake render deadline so a stalled Vega/diagram promise cannot
-                // keep the initial preview permanently hidden or stall file polling, while still
-                // preserving active user text selection waits on visible previews (S2-04).
+                // Arm bounded post-handshake render deadline on `renderOwner` via a controller method
+                // so neither `RenderSubmissionOwner` nor the probe closure holds a strong reference
+                // cycle to `self`, `currentWebView`, or `owner` (Q7-01..Q7-04).
                 let renderDeadlineSeconds = self.renderTimeoutIntervalForTesting ?? self.renderTimeoutInterval
-                var armRenderDeadline: (() -> Void)!
-                armRenderDeadline = { [weak self, weak currentWebView] in
-                    guard let self else { return }
-                    self.cancelRenderTimeout()
-                    let work = DispatchWorkItem { [weak self, weak currentWebView] in
-                        guard let self, !settled,
-                              let currentWebView, self.webView === currentWebView,
-                              self.documentGeneration == capturedDocGen,
-                              self.renderVersion.isCurrent(capturedRenderVersion),
-                              self.currentURL == capturedURL else { return }
-                        let failForTimeout = { [weak self] in
-                            guard let self, !settled,
-                                  self.documentGeneration == capturedDocGen,
-                                  self.renderVersion.isCurrent(capturedRenderVersion),
-                                  self.currentURL == capturedURL else { return }
-                            settled = true
-                            self.cancelRenderTimeout()
-                            _ = self.renderVersion.next()
-                            self.clearRenderBusy(token: capturedRenderVersion)
-                            self.stopFollowing()
-                            self.usageReady = false
-                            self.isSearchReady = false
-                            os_log("🔴 Post-handshake render timed out (%{public}.1fs)! Showing recovery and resuming polling.", log: self.logger, type: .error, renderDeadlineSeconds)
-                            self.showFailure(.renderer)
-                            completion?(.failed)
-                        }
-                        if !currentWebView.isHidden && self.asyncScriptRunnerForTesting == nil {
-                            currentWebView.evaluateJavaScript("window.quickLookFollowStatus ? window.quickLookFollowStatus() : null;") { [weak self] value, _ in
-                                guard let self, !settled else { return }
-                                if let dict = value as? [String: Any],
-                                   (dict["selected"] as? Bool == true || dict["copying"] as? Bool == true) {
-                                    // User is actively selecting/copying text: keep waiting politely.
-                                    armRenderDeadline()
-                                    return
-                                }
-                                failForTimeout()
-                            }
-                        } else {
-                            failForTimeout()
-                        }
-                    }
-                    self.renderTimeoutWorkItem = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + renderDeadlineSeconds, execute: work)
-                }
-                armRenderDeadline()
+                let probeTimeoutSeconds = self.selectionProbeTimeoutForTesting ?? min(3.0, max(0.05, renderDeadlineSeconds))
+                self.scheduleRenderDeadline(
+                    owner: renderOwner,
+                    currentWebView: currentWebView,
+                    capturedDocGen: capturedDocGen,
+                    capturedRenderVersion: capturedRenderVersion,
+                    capturedURL: capturedURL,
+                    feedbackGeneration: feedbackGeneration,
+                    renderDeadlineSeconds: renderDeadlineSeconds,
+                    probeTimeoutSeconds: probeTimeoutSeconds
+                )
                 if let runner = self.asyncScriptRunnerForTesting {
                     runner(callJs, handleAsyncResult)
                 } else {
@@ -2426,6 +2654,92 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         completionHandler: handleAsyncResult
                     )
                 }
+            }
+        }
+    }
+
+    @MainActor
+    private func scheduleRenderDeadline(
+        owner: RenderSubmissionOwner,
+        currentWebView: WKWebView,
+        capturedDocGen: Int,
+        capturedRenderVersion: Int,
+        capturedURL: URL?,
+        feedbackGeneration: String,
+        renderDeadlineSeconds: TimeInterval,
+        probeTimeoutSeconds: TimeInterval
+    ) {
+        owner.arm(after: renderDeadlineSeconds) { [weak self, weak currentWebView, weak owner] in
+            guard let self, let owner,
+                  self.activeRenderOwner === owner,
+                  !owner.isSettled,
+                  let currentWebView, self.webView === currentWebView,
+                  self.documentGeneration == capturedDocGen,
+                  self.renderVersion.isCurrent(capturedRenderVersion),
+                  self.currentURL == capturedURL else { return }
+            let failForTimeout: @MainActor () -> Void = { [weak self, weak currentWebView, weak owner] in
+                guard let self, let owner,
+                      self.activeRenderOwner === owner,
+                      !owner.isSettled,
+                      self.documentGeneration == capturedDocGen,
+                      self.renderVersion.isCurrent(capturedRenderVersion),
+                      self.currentURL == capturedURL else { return }
+                self.activeRenderOwner = nil
+                self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
+                if self.stagedCommittedSnapshot?.generation == feedbackGeneration {
+                    self.stagedCommittedSnapshot = nil
+                }
+                _ = self.renderVersion.next()
+                self.clearRenderBusy(token: capturedRenderVersion)
+                self.stopFollowing()
+                self.usageReady = false
+                self.isSearchReady = false
+                currentWebView?.evaluateJavaScript("window.invalidateRender && window.invalidateRender();", completionHandler: nil)
+                os_log("🔴 Post-handshake render timed out (%{public}.1fs)! Showing recovery and resuming polling.", log: self.logger, type: .error, renderDeadlineSeconds)
+                self.showFailure(.renderer)
+                owner.settle(.failed)
+            }
+            let shouldProbeSelection = !currentWebView.isHidden && (self.asyncScriptRunnerForTesting == nil || self.evalScriptRunnerForTesting != nil)
+            if shouldProbeSelection {
+                var probeSettled = false
+                owner.armSelectionProbe(timeout: probeTimeoutSeconds) {
+                    guard !probeSettled else { return }
+                    probeSettled = true
+                    failForTimeout()
+                }
+                let handleProbeReply: (Any?, Error?) -> Void = { [weak self, weak currentWebView, weak owner] value, _ in
+                    guard let self, let owner,
+                          !probeSettled,
+                          self.activeRenderOwner === owner,
+                          !owner.isSettled else { return }
+                    probeSettled = true
+                    owner.cancelSelectionProbe()
+                    if let dict = value as? [String: Any],
+                       (dict["selected"] as? Bool == true || dict["copying"] as? Bool == true),
+                       let currentWebView {
+                        // User is actively selecting/copying text: keep waiting politely.
+                        self.scheduleRenderDeadline(
+                            owner: owner,
+                            currentWebView: currentWebView,
+                            capturedDocGen: capturedDocGen,
+                            capturedRenderVersion: capturedRenderVersion,
+                            capturedURL: capturedURL,
+                            feedbackGeneration: feedbackGeneration,
+                            renderDeadlineSeconds: renderDeadlineSeconds,
+                            probeTimeoutSeconds: probeTimeoutSeconds
+                        )
+                        return
+                    }
+                    failForTimeout()
+                }
+                let probeScript = "window.quickLookFollowStatus ? window.quickLookFollowStatus() : null;"
+                if let runner = self.evalScriptRunnerForTesting {
+                    runner(probeScript, handleProbeReply)
+                } else {
+                    currentWebView.evaluateJavaScript(probeScript, completionHandler: handleProbeReply)
+                }
+            } else {
+                failForTimeout()
             }
         }
     }
@@ -2573,9 +2887,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         if message.name == "domCommitted" {
             if let body = message.body as? [String: Any],
                let generation = body["generation"] as? String, !generation.isEmpty {
-                if errorRegistry.commitStagedDocument(generation: generation) || errorRegistry.scope.uuidString == generation {
-                    activeCopyGeneration = generation
-                }
+                commitDOMGeneration(generation)
             }
             return
         }
@@ -2647,8 +2959,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     
     private func handleLinkClick(href: String) {
         if href == GitHubStar.repository.absoluteString {
-            SearchLaunchClient.openGitHubRepository { [weak self] success in
-                guard let self else { return }
+            let capturedDocGen = documentGeneration
+            let capturedURL = currentURL
+            let opener = githubRepositoryOpenerForTesting ?? SearchLaunchClient.openGitHubRepository
+            opener { [weak self] success in
+                guard let self,
+                      self.documentGeneration == capturedDocGen,
+                      self.currentURL == capturedURL else { return }
                 os_log("GitHub repository browser handoff: %{public}@", log: self.logger,
                        type: .default, success ? "SUCCESS" : "FAILED")
                 if !success {
@@ -3251,8 +3568,38 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     internal func setPendingMarkdownForTesting(_ text: String, truncated: Bool = false, fileSize: UInt64? = nil) {
         pendingMarkdown = text
-        if let fileSize { previewFileSize = fileSize }
+        if let fileSize {
+            previewFileSize = fileSize
+            hasLoadedPreviewFileSize = true
+        }
         updateTruncationNotice(truncated, presentIncident: truncated)
+    }
+
+    internal var hasActiveRenderOwnerForTesting: Bool { activeRenderOwner != nil }
+    internal var stagedFeedbackGenerationForTesting: String? { stagedCommittedSnapshot?.generation }
+    internal var previewFileSizeForTesting: UInt64 { previewFileSize }
+    internal var hasLoadedPreviewFileSizeForTesting: Bool { hasLoadedPreviewFileSize }
+    internal var windowStartLineForTesting: Int { windowStartLine }
+
+    internal func setWindowOffsetsForTesting(startByte: UInt64, startLine: Int) {
+        windowStartByte = startByte
+        windowStartLine = startLine
+    }
+
+    internal func simulateDOMCommittedForTesting(generation: String) {
+        commitDOMGeneration(generation)
+    }
+
+    internal func simulateLinkClickForTesting(_ href: String) {
+        handleLinkClick(href: href)
+    }
+
+    internal func setWebViewHiddenForTesting(_ hidden: Bool) {
+        webView?.isHidden = hidden
+    }
+
+    internal func currentAllNoticesForTesting() -> [IncidentNotice] {
+        view.subviews.compactMap { $0 as? IncidentNotice }
     }
 
     internal func triggerPreviewRenderForTesting(completion: ((QuickLookReloadOutcome) -> Void)? = nil) {

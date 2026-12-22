@@ -39,6 +39,17 @@ final class DiagramExportBridge {
         service.cancelAll()
     }
 
+    /// Retires stale diagram notices and pending attempts when the rendered document scope rotates (H7-07, Q7-15).
+    func retireNotices(forScopeChangedTo newScope: String) {
+        guard !scope.isEmpty, scope != newScope else { return }
+        cancelAll()
+    }
+
+    internal func trackNoticeForTesting(_ notice: IncidentNotice, scope testScope: String) {
+        scope = testScope
+        trackNotice(notice)
+    }
+
     private func trackNotice(_ notice: IncidentNotice?) {
         activeNotices.removeAll { $0.notice == nil }
         if let notice {
