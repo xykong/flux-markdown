@@ -8,6 +8,7 @@ export type OwnedNodeCategory =
     | 'ui-wrapper'
     | 'blockquote-placeholder'
     | 'diff-marker'
+    | 'diff-char-added'
     | 'diff-styled';
 
 const registries: Record<OwnedNodeCategory, WeakSet<Element>> = {
@@ -20,6 +21,7 @@ const registries: Record<OwnedNodeCategory, WeakSet<Element>> = {
     'ui-wrapper': new WeakSet(),
     'blockquote-placeholder': new WeakSet(),
     'diff-marker': new WeakSet(),
+    'diff-char-added': new WeakSet(),
     'diff-styled': new WeakSet(),
 };
 

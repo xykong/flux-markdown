@@ -117,8 +117,14 @@ export function updateReadingControlsLayout(): void {
     const handler = window.webkit?.messageHandlers.readingToolsLayout;
     const key = `${rightInset}:${window.innerWidth}:${window.devicePixelRatio}`;
     if (handler && sentLayout.get(controls) !== key) {
-        sentLayout.set(controls, key);
-        handler.postMessage({ rightInset });
+        try {
+            handler.postMessage({ rightInset });
+            sentLayout.set(controls, key);
+        } catch {
+            try {
+                window.webkit?.messageHandlers.logger?.postMessage('JS Warning: readingToolsLayout bridge error');
+            } catch { /* ignore */ }
+        }
     }
     const height = visible && toolbar ? Math.ceil(toolbar.getBoundingClientRect().height) : 0;
     root.style.setProperty('--reading-controls-height', `${height}px`);

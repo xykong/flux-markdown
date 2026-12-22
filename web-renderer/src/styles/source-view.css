@@ -81,7 +81,8 @@ body.source-mode-active {
 }
 
 /* Hide line number gutter in source view when line numbers are disabled */
-html[data-line-numbers="false"] .source-diff-gutter {
+html[data-line-numbers="false"] .source-diff-gutter,
+html[data-line-numbers="false"] .source-static-row > .source-diff-line-num {
   display: none;
 }
 

@@ -29,6 +29,11 @@ export type RendererLabels = {
     imageNotFound: string;
     mathUnsupportedResource: string;
     diffDeleted: string;
+    linkOpenFailed: string;
+    copyLink: string;
+    linkCopied: string;
+    reportProblem: string;
+    dismiss: string;
 };
 
 const labels: Record<SupportedLanguage, RendererLabels> = {
@@ -54,6 +59,11 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         imageNotFound: '⚠️ Couldn’t load image',
         mathUnsupportedResource: 'This formula references an unsupported image resource.',
         diffDeleted: 'deleted',
+        linkOpenFailed: 'Could not open this link.',
+        copyLink: 'Copy Link',
+        linkCopied: 'Link copied.',
+        reportProblem: 'Report This Problem',
+        dismiss: 'Dismiss',
     },
     zh: {
         tsvColumn: '列',
@@ -77,6 +87,11 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         imageNotFound: '⚠️ 无法加载图片',
         mathUnsupportedResource: '此公式包含不受支持的图片资源。',
         diffDeleted: '已删除',
+        linkOpenFailed: '无法打开此链接。',
+        copyLink: '复制链接',
+        linkCopied: '已复制链接。',
+        reportProblem: '报告此问题',
+        dismiss: '关闭',
     },
     de: {
         tsvColumn: 'Spalte',
@@ -100,6 +115,11 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         imageNotFound: '⚠️ Bild konnte nicht geladen werden',
         mathUnsupportedResource: 'Diese Formel enthält eine nicht unterstützte Bildressource.',
         diffDeleted: 'gelöscht',
+        linkOpenFailed: 'Dieser Link konnte nicht geöffnet werden.',
+        copyLink: 'Link kopieren',
+        linkCopied: 'Link kopiert.',
+        reportProblem: 'Problem melden',
+        dismiss: 'Schließen',
     },
     fr: {
         tsvColumn: 'Colonne',
@@ -123,6 +143,11 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         imageNotFound: '⚠️ Impossible de charger l’image',
         mathUnsupportedResource: 'Cette formule contient une image non prise en charge.',
         diffDeleted: 'supprimé',
+        linkOpenFailed: 'Impossible d’ouvrir ce lien.',
+        copyLink: 'Copier le lien',
+        linkCopied: 'Lien copié.',
+        reportProblem: 'Signaler ce problème',
+        dismiss: 'Fermer',
     },
     es: {
         tsvColumn: 'Columna',
@@ -146,6 +171,11 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         imageNotFound: '⚠️ No se pudo cargar la imagen',
         mathUnsupportedResource: 'Esta fórmula incluye una imagen que no es compatible.',
         diffDeleted: 'eliminado',
+        linkOpenFailed: 'No se pudo abrir este enlace.',
+        copyLink: 'Copiar enlace',
+        linkCopied: 'Enlace copiado.',
+        reportProblem: 'Informar del problema',
+        dismiss: 'Cerrar',
     },
     ar: {
         tsvColumn: 'عمود',
@@ -169,6 +199,11 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         imageNotFound: '⚠️ تعذر تحميل الصورة',
         mathUnsupportedResource: 'تحتوي هذه الصيغة على صورة غير مدعومة.',
         diffDeleted: 'محذوف',
+        linkOpenFailed: 'تعذر فتح هذا الرابط.',
+        copyLink: 'نسخ الرابط',
+        linkCopied: 'تم نسخ الرابط.',
+        reportProblem: 'الإبلاغ عن هذه المشكلة',
+        dismiss: 'إغلاق',
     },
 };
 

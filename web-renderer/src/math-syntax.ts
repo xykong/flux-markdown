@@ -22,7 +22,6 @@ const PROTECTED_HTML_TAG_RE = /^<\s*(\/?)\s*(code|pre|script|style|textarea)\b[^
 /** Recognize math before Markdown escapes, leaving TeX interpretation to the engine. */
 export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSource[] {
     const sources: MathSource[] = [];
-    let originalLines: string[] = [];
 
     // Incremental O(1)-amortized protected-tag, newline, and link-bracket-depth state per inline
     // parse state so dense emphasis/inline-token/formula paragraphs never rescale quadratically (W9-20).
@@ -136,7 +135,8 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
     }
 
     md.core.ruler.before('normalize', 'flux_math_original_lines', state => {
-        originalLines = state.src.match(/[^\r\n]*(?:\r\n|\r|\n|$)/g) || [];
+        (state.env as { __fluxMathOriginalLines?: string[] }).__fluxMathOriginalLines =
+            state.src.match(/[^\r\n]*(?:\r\n|\r|\n|$)/g) || [];
     });
 
     md.inline.ruler.before('escape', 'flux_math_inline', (state, silent) => {
@@ -372,6 +372,8 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
     }, { alt: ['paragraph', 'reference', 'blockquote', 'list'] });
 
     md.core.ruler.after('inline', 'flux_math_sources', state => {
+        const mathEnv = state.env as { __fluxMathOriginalLines?: string[] };
+        const originalLines = mathEnv.__fluxMathOriginalLines ?? [];
         sources.length = 0;
         const ranges: Array<[number, number] | null> = [];
         let table: { original: string; normalized: string; offsets: number[]; cursor: number } | null = null;
@@ -487,6 +489,8 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 registerMathToken(token, token, sourceRange, table, tableStart);
             }
         }
+        // Release per-parse line array immediately so reused parser instances never retain old document text (W10-06).
+        delete mathEnv.__fluxMathOriginalLines;
     });
     const render: NonNullable<typeof md.renderer.rules.text> = (tokens, index) => {
         const token = tokens[index];

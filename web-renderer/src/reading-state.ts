@@ -275,8 +275,15 @@ function post(action: string, extra: Record<string,unknown>={}): boolean {
     if (payload.after && typeof payload.after === 'object') {
         payload.after = sanitizeReadingSnapshot(payload.after as ReadingState);
     }
-    bridge.postMessage(payload);
-    return true;
+    try {
+        bridge.postMessage(payload);
+        return true;
+    } catch {
+        try {
+            window.webkit?.messageHandlers.logger?.postMessage(`JS Warning: readingJourney bridge error (${action})`);
+        } catch { /* ignore */ }
+        return false;
+    }
 }
 export function saveReadingState(): void {
     const focusDialogOpen = !!document.querySelector('body > section#diagram-focus[role="dialog"]');

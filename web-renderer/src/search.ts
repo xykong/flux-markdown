@@ -41,12 +41,22 @@ const SKIP_ANCESTOR_SELECTOR = [
     'mjx-assistive-mml',
     '.error-feedback-controls',
     '.source-diff-gutter',
-    '.source-diff-line.diff-exiting',
-    '.diff-char-removed',
     '.blockquote-placeholder',
-    '.render-diff-deleted-marker',
     '[hidden]',
 ].join(', ');
+
+function hasSkippedDiffMarkerAncestor(element: Element, root: HTMLElement): boolean {
+    const isSourceMode = root.classList.contains('source-mode');
+    let cur: Element | null = element;
+    while (cur && cur !== root) {
+        if (isRendererOwned(cur, 'diff-marker')) return true;
+        if (isSourceMode && (cur.classList.contains('diff-char-removed') || cur.matches('.source-diff-line.diff-exiting'))) {
+            return true;
+        }
+        cur = cur.parentElement;
+    }
+    return false;
+}
 
 const INLINE_ELEMENTS = new Set([
     'A', 'ABBR', 'B', 'BDI', 'BDO', 'CITE', 'CODE', 'DATA', 'DEL', 'DFN', 'EM',
@@ -456,7 +466,7 @@ export class SearchEngine {
             {
                 acceptNode: (node) => {
                     const parent = node.parentElement;
-                    if (!parent || parent.closest(SKIP_ANCESTOR_SELECTOR)) return NodeFilter.FILTER_REJECT;
+                    if (!parent || parent.closest(SKIP_ANCESTOR_SELECTOR) || hasSkippedDiffMarkerAncestor(parent, root)) return NodeFilter.FILTER_REJECT;
 
                     const tagName = parent.tagName.toLowerCase();
                     if (['script', 'style', 'noscript', 'defs', 'title', 'desc'].includes(tagName)) {

@@ -163,20 +163,28 @@ describe('Codex Round 6 Web Renderer Regressions (W6-01..W6-28)', () => {
         expect(() => transpileTypstToLatex('"a/" + x/y')).not.toThrow();
         expect(() => transpileTypstToLatex('x/y // trailing /')).not.toThrow();
 
-        // Simulate real compiler SourceDiagnostic on native path in app context.
+        // Simulate real compiler SourceDiagnostic on native path in app context with an input (`x/y`)
+        // that the transpiler WOULD accept, proving compile errors stay on native diagnostics and
+        // never fall back to tex2typst transpilation (W10-29).
+        const transpileSpy = jest.fn(() => '\\frac{x}{y}');
         jest.doMock('../src/typst-native', () => {
             const actual = jest.requireActual('../src/typst-native');
             return {
                 ...actual,
                 renderTypstViaNative: jest.fn().mockRejectedValue(
-                    new actual.TypstCompileError('SourceDiagnostic { message: "expected expression" }')
+                    new actual.TypstCompileError('SourceDiagnostic { message: "native compile diag" }')
                 ),
             };
         });
+        jest.doMock('tex2typst', () => ({
+            typst2tex: transpileSpy,
+        }));
         const { renderTypstBlock: mockedRenderTypstBlock } = await import('../src/typst-renderer');
-        const html = await mockedRenderTypstBlock('x/', 'app');
+        const html = await mockedRenderTypstBlock('x/y', 'app');
+        expect(transpileSpy).not.toHaveBeenCalled();
         expect(html).toContain('typst-error');
-        expect(html).toContain('x/');
+        expect(html).toContain('native compile diag');
+        expect(html).toContain('x/y');
         expect(html).not.toContain('typst-transpiled');
         expect(new TypstCompileError('diag').name).toBe('TypstCompileError');
     });

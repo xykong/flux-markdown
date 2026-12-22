@@ -142,9 +142,9 @@ interface Window {
     waitForSearchAvailable: (timeoutMs?: number) => Promise<boolean>;
     hideSearch: () => void;
     toggleSearch: () => void;
-    showHelp: () => void;
+    showHelp: () => boolean;
     hideHelp: () => void;
-    toggleHelp: () => void;
+    toggleHelp: () => boolean;
     setQuickLookFollow: (enabled: boolean) => void;
     quickLookFollowStatus: () => { active: boolean; paused: boolean; selected: boolean; copying?: boolean };
     copyQuickLookSelection?: (format?: 'plain' | 'markdown') => void;

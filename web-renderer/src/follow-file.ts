@@ -98,12 +98,27 @@ export function blockElement(root: ParentNode, sourceLine: number, allowEarlier 
     return undefined;
 }
 
-/** Same algorithm as markdown-it-anchor, but sharing slugs with blocks parsed earlier. */
-export function uniqueHeadingSlug(slug: string, env: { headingSlugs?: Set<string> }): string {
+/** Same algorithm as markdown-it-anchor, with O(1) amortized counter cache per slug (W10-07). */
+export function uniqueHeadingSlug(
+    slug: string,
+    env: { headingSlugs?: Set<string>; headingSlugCounters?: Map<string, number> }
+): string {
     const used = env.headingSlugs;
     if (!used) return slug;
-    let candidate = slug;
-    for (let suffix = 1; used.has(candidate); suffix++) candidate = `${slug}-${suffix}`;
+    const counters = env.headingSlugCounters ?? (env.headingSlugCounters = new Map<string, number>());
+    let candidate: string;
+    if (!used.has(slug)) {
+        candidate = slug;
+        if (!counters.has(slug)) counters.set(slug, 1);
+    } else {
+        let suffix = counters.get(slug) ?? 1;
+        candidate = `${slug}-${suffix}`;
+        while (used.has(candidate)) {
+            suffix++;
+            candidate = `${slug}-${suffix}`;
+        }
+        counters.set(slug, suffix + 1);
+    }
     used.add(candidate);
     return candidate;
 }

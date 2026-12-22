@@ -78,10 +78,15 @@ export function clearOwnedDiffMarks(container: HTMLElement): boolean {
       el.remove();
     }
   });
-  // Unwrap renderer-owned added character spans while preserving child nodes (including active search marks) (W5-16).
+  // Unwrap ONLY renderer-owned source added-character spans (never authored elements styled by preview block diffs, W10-14)
+  // while preserving child nodes (including active search marks) (W5-16).
   container.querySelectorAll<HTMLElement>('.diff-char-added').forEach(el => {
-    if (isRendererOwned(el, 'diff-styled')) {
+    if (isRendererOwned(el, 'diff-char-added')) {
       removedStructuralMarks = true;
+      unmarkRendererOwned(el, 'diff-char-added');
+      diffStyledOriginals.delete(el);
+      diffStyledElements.delete(el);
+      unmarkRendererOwned(el, 'diff-styled');
       el.replaceWith(...Array.from(el.childNodes));
     }
   });
@@ -124,25 +129,23 @@ function freezeBackgroundOnAnimationEnd(el: HTMLElement, color: string, animatio
   el.addEventListener('animationend', handler);
 }
 
-/** Builds clean static source HTML for exports/printing with zero diff history or deleted rows. */
+/** Builds clean static source HTML for exports/printing with row-paired line numbers and zero diff history (W10-16). */
 export function buildCleanStaticSourceHTML(text: string, theme: string, lineOffset = 0, relativeLines = false): string {
   const themeClass = theme === 'dark' ? 'source-view-dark' : 'source-view-light';
   // Match computeLineDiff(..., { sourceView: true }) line-ending normalization for CRLF/CR parity.
   const normalized = text.replace(/\r\n?/g, '\n');
   const lines = normalized.split('\n');
-  let gutterHtml = '';
-  let contentHtml = '';
+  let rowsHtml = '';
   const linePrefix = relativeLines ? '+' : '';
   for (let i = 0; i < lines.length; i++) {
     const lineNum = lineOffset + i + 1;
     const escaped = escapeHtml(lines[i]);
-    gutterHtml += `<span class="source-diff-line-num">${linePrefix}${lineNum}</span>`;
-    contentHtml += `<div class="source-diff-line" data-source-line="${lineNum}" data-source-line-end="${lineNum}">${escaped || '\n'}</div>`;
+    rowsHtml += `<div class="source-static-row" data-source-line="${lineNum}" data-source-line-end="${lineNum}">` +
+      `<span class="source-diff-line-num">${linePrefix}${lineNum}</span>` +
+      `<div class="source-diff-line" data-source-line="${lineNum}" data-source-line-end="${lineNum}">${escaped || '\n'}</div>` +
+      `</div>`;
   }
-  return `<div class="source-diff-wrap ${themeClass}">` +
-    `<div class="source-diff-gutter">${gutterHtml}</div>` +
-    `<div class="source-diff-content">${contentHtml}</div>` +
-    `</div>`;
+  return `<div class="source-diff-wrap source-static-table ${themeClass}">${rowsHtml}</div>`;
 }
 
 /**
@@ -252,6 +255,7 @@ export class DiffAnimator {
       markRendererOwned(el, 'diff-marker');
     });
     container.querySelectorAll<HTMLElement>('.diff-char-added').forEach(el => {
+      markRendererOwned(el, 'diff-char-added');
       recordDiffStyledElement(el, ['diff-char-added']);
     });
     container.querySelectorAll<HTMLElement>('.source-diff-line-num.diff-added, .source-diff-line-num.diff-modified, .source-diff-line-num.diff-entering').forEach(el => {

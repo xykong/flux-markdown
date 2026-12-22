@@ -391,10 +391,8 @@ describe('Round 8 Web Renderer Regressions (W8-01..W8-19, Q8-04, H8-01, H8-25)',
 
     test('W8-14: transparent Vega-Lite charts receive readable light labels on dark mode', async () => {
         const root = document.getElementById('markdown-preview')!;
-        const vegaLite = jest.requireActual('vega-lite') as typeof import('vega-lite');
-        const vega = jest.requireActual('vega') as typeof import('vega');
-        expect(vegaLite).toBeDefined();
-        expect(vega).toBeDefined();
+        const vegaMod = (await import('vega-lite')) as unknown as { compile: jest.Mock };
+        vegaMod.compile.mockClear();
 
         const spec = JSON.stringify({
             background: 'transparent',
@@ -406,13 +404,11 @@ describe('Round 8 Web Renderer Regressions (W8-01..W8-19, Q8-04, H8-01, H8-25)',
             context: 'app',
             theme: 'dark',
         });
-        const vegaMod = jest.requireMock('vega-lite') as { compile?: jest.Mock };
-        // In Jest, vega-lite is mocked; verify the compiled spec received dark text color config!
-        if (vegaMod.compile && vegaMod.compile.mock?.calls?.length) {
-            const lastArg = vegaMod.compile.mock.calls[vegaMod.compile.mock.calls.length - 1][0];
-            expect(lastArg.background).toBe('transparent');
-            expect(lastArg.config?.text?.color).toBe('#e6edf3');
-        }
+        // Unconditionally assert vega-lite compilation ran with dark readable text defaults (W10-30).
+        expect(vegaMod.compile).toHaveBeenCalledTimes(1);
+        const compiledArg = vegaMod.compile.mock.calls[0][0];
+        expect(compiledArg.background).toBe('transparent');
+        expect(compiledArg.config?.text?.color).toBe('#e6edf3');
         expect(root.querySelector('.vega-diagram')).not.toBeNull();
     });
 

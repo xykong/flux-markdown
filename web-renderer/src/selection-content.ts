@@ -8,7 +8,7 @@ import { isRendererOwned } from './renderer-owned';
 
 export type CopyFormat = 'plain' | 'markdown';
 export type DefaultCopyFormat = 'rich-text' | 'markdown' | 'plain-text';
-const ignored = '.block-copy-tools,.selection-copy-tools,.diagram-tools,.mermaid-tools,.error-feedback-controls,.blockquote-placeholder,.source-diff-gutter,.diff-char-removed,script,style,[hidden],[aria-hidden="true"]';
+const ignored = '.block-copy-tools,.selection-copy-tools,.diagram-tools,.mermaid-tools,.error-feedback-controls,.blockquote-placeholder,.source-diff-gutter,script,style,[hidden],[aria-hidden="true"]';
 const editableInput = 'input,textarea,select,[contenteditable="true"]';
 const converter = new TurndownService({ codeBlockStyle: 'fenced', emDelimiter: '*', bulletListMarker: '-' });
 converter.use(gfm);
@@ -29,10 +29,43 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
     const rendered = !source && format === 'markdown' ? renderedSource.get(root) : undefined;
     // Match markdown-it line normalization (CRLF, bare CR, and LF) so CR-only files map per line.
     const lines = rendered?.text.split(/\r\n|\r|\n/);
+    const isIgnoredElement = (el: Element): boolean =>
+        el.matches(ignored) || isRendererOwned(el, 'diff-marker') || (source && el.classList.contains('diff-char-removed'));
+    const hasIgnoredAncestor = (el: Element | null): boolean => {
+        let cur: Element | null = el;
+        while (cur && cur !== root) {
+            if (isIgnoredElement(cur)) return true;
+            cur = cur.parentElement;
+        }
+        return false;
+    };
+    /**
+     * Checks CSS/SVG `visibility` walking upward to `root`, respecting descendant `visibility: visible`
+     * overrides inside a `visibility: hidden` ancestor (matching SearchEngine, W10-10).
+     */
+    const isVisibilityHidden = (el: Element | null): boolean => {
+        let cur: Element | null = el;
+        while (cur && cur !== root) {
+            const inlineVis = (cur as HTMLElement).style?.visibility?.trim().toLowerCase() || '';
+            const computedVis = typeof getComputedStyle === 'function'
+                ? (getComputedStyle(cur).visibility?.trim().toLowerCase() || '')
+                : '';
+            const isSvg = cur.namespaceURI === 'http://www.w3.org/2000/svg' || !!cur.closest('svg');
+            const attrVis = isSvg ? (cur.getAttribute('visibility')?.trim().toLowerCase() || '') : '';
+            if (inlineVis === 'visible') return false;
+            if (inlineVis === 'hidden' || inlineVis === 'collapse') return true;
+            if (computedVis === 'hidden' || computedVis === 'collapse') return true;
+            if (isSvg && (attrVis === 'hidden' || attrVis === 'collapse') && (!computedVis || computedVis === 'visible')) return true;
+            if (isSvg && attrVis === 'visible') return false;
+            cur = cur.parentElement;
+        }
+        return false;
+    };
     /** All of the node's visible text is selected; a drag need not start before the node. */
     function wholly(node: Element): boolean {
         for (const leaf of node.querySelectorAll('img, br, hr')) {
-            if (leaf.closest(ignored) || getComputedStyle(leaf).display === 'none') continue;
+            if (hasIgnoredAncestor(leaf) || getComputedStyle(leaf).display === 'none') continue;
+            if (!source && format === 'plain' && isVisibilityHidden(leaf)) continue;
             const parent = leaf.parentNode!;
             const index = Array.prototype.indexOf.call(parent.childNodes, leaf);
             if (range.comparePoint(parent, index) !== 0 || range.comparePoint(parent, index + 1) !== 0) return false;
@@ -40,7 +73,9 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         const texts: Text[] = [];
         const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
         for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
-            if (/\S/.test(text.data) && !text.parentElement?.closest(ignored)) texts.push(text);
+            if (!/\S/.test(text.data) || hasIgnoredAncestor(text.parentElement)) continue;
+            if (!source && format === 'plain' && isVisibilityHidden(text.parentElement)) continue;
+            texts.push(text);
         }
         if (!texts.length) {
             const whole = document.createRange(); whole.selectNodeContents(node);
@@ -49,6 +84,27 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         const first = texts[0], last = texts[texts.length - 1];
         return range.comparePoint(first, first.data.search(/\S/)) === 0 &&
             range.comparePoint(last, last.data.length - (last.data.match(/\s*$/)?.[0].length ?? 0)) === 0;
+    }
+    /**
+     * Exact boundary check for `<pre>` code blocks where leading indentation and blank lines
+     * are semantically meaningful (W10-08): only returns true when every visible code text node
+     * (including leading whitespace and blank lines) falls inside `range`.
+     */
+    function whollyPre(pre: Element): boolean {
+        const codeRoot = pre.querySelector('code') ?? pre;
+        const texts: Text[] = [];
+        const walker = document.createTreeWalker(codeRoot, NodeFilter.SHOW_TEXT);
+        for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
+            if (!text.data.length || hasIgnoredAncestor(text.parentElement)) continue;
+            if (isVisibilityHidden(text.parentElement)) continue;
+            texts.push(text);
+        }
+        if (!texts.length) {
+            const whole = document.createRange(); whole.selectNodeContents(codeRoot);
+            return range.compareBoundaryPoints(Range.START_TO_START, whole) <= 0 && range.compareBoundaryPoints(Range.END_TO_END, whole) >= 0;
+        }
+        const first = texts[0], last = texts[texts.length - 1];
+        return range.comparePoint(first, 0) === 0 && range.comparePoint(last, last.data.length) === 0;
     }
     /** Lazily indexed sibling `(start:end)` counts per parent so copying N blocks stays O(N) (W5-09). */
     const siblingRangeCounts = new WeakMap<Element, Map<string, number>>();
@@ -121,7 +177,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             if (node.nodeType === Node.TEXT_NODE) {
                 return document.createTextNode(node.textContent || '');
             }
-            if (!(node instanceof Element) || node.matches(ignored) || node.matches('a.footnote-backref')) {
+            if (!(node instanceof Element) || isIgnoredElement(node) || node.matches('a.footnote-backref')) {
                 return null;
             }
             if (getComputedStyle(node).display === 'none') return null;
@@ -203,11 +259,12 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
     function clone(node: Node, nested = false): Node | null {
         if (!range.intersectsNode(node)) return null;
         if (node.nodeType === Node.TEXT_NODE) {
+            if (!source && format === 'plain' && isVisibilityHidden(node.parentElement)) return null;
             const start = node === range.startContainer ? range.startOffset : 0;
             const end = node === range.endContainer ? range.endOffset : node.textContent?.length;
             return document.createTextNode((node.textContent || '').slice(start, end));
         }
-        if (!(node instanceof Element) || node.matches(ignored)) return null;
+        if (!(node instanceof Element) || isIgnoredElement(node)) return null;
         if (source && node.matches('.source-diff-line:not([data-source-line])')) return null;
         if (getComputedStyle(node).display === 'none') return null;
         // Flatten renderer-owned UI wrappers (e.g. .block-copy-host around <pre> or math) so enabling
@@ -321,9 +378,9 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                 }
             }
         }
-        // When selecting an entire code block as plain text, read the pre-line-number snapshot
-        // from the original <pre> so trailing LF matches block-copy and non-numbered mode (W5-19).
-        if (!source && format === 'plain' && node.tagName === 'PRE' && wholly(node)) {
+        // When selecting an entire code block (including leading indentation & blank lines) as plain text,
+        // read the pre-line-number snapshot from the original <pre> so trailing LF matches block-copy (W5-19, W10-08).
+        if (!source && format === 'plain' && node.tagName === 'PRE' && whollyPre(node)) {
             const rawCode = preOriginalSnapshot(node);
             if (rawCode !== undefined) {
                 const pre = document.createElement('pre');

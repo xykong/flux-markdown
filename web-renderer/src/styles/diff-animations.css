@@ -138,6 +138,31 @@
   white-space: pre;
 }
 
+.source-diff-wrap.source-static-table {
+  display: table;
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.source-static-row {
+  display: table-row;
+}
+
+.source-static-row > .source-diff-line-num {
+  display: table-cell;
+  width: 52px;
+  height: auto;
+  vertical-align: top;
+  text-align: right;
+  user-select: none;
+  border-right: 1px solid var(--diff-gutter-border, rgba(128,128,128,0.2));
+}
+
+.source-static-row > .source-diff-line {
+  display: table-cell;
+  vertical-align: top;
+}
+
 /* ── Exit animation (deleted lines collapse) ── */
 .source-diff-line.diff-exiting,
 .source-diff-line-num.diff-exiting {
@@ -250,5 +275,13 @@
   .diff-char-removed {
     animation: none !important;
     transition: none !important;
+  }
+
+  .render-diff-block-enter {
+    background-color: var(--diff-add-bg);
+  }
+
+  .render-diff-block-modified {
+    background-color: var(--diff-mod-bg);
   }
 }

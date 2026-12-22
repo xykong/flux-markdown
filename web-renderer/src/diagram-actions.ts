@@ -187,19 +187,38 @@ export function requestDiagramAction(host: Element, action: string): void {
     if (!['copy', 'png', 'svg'].includes(action)) return;
     if (!canExportDiagramHost(host)) return;
     const bridge = window.webkit?.messageHandlers.diagramAction;
-    if (!bridge) return;
+    if (!bridge) {
+        showWorkflowStatus(workflowLabels().actionUnavailable);
+        return;
+    }
     const numericId = ++nextID;
     const id = String(numericId), generation = feedbackGeneration();
     pruneDiagramActions(generation);
     if (Array.from(pending.values()).some(value => value.host === host)) return;
+    let svg: string;
+    try {
+        svg = diagramSVG(host);
+    } catch {
+        // Serialization failure: notify native once (guarded) so native error UX can handle it,
+        // falling back to local status HUD if the bridge itself rejects (W10-22).
+        try {
+            bridge.postMessage({ id, generation, action, svg: '' });
+        } catch {
+            showWorkflowStatus(workflowLabels().actionUnavailable);
+        }
+        return;
+    }
     pending.set(id, { host, action, generation });
     latestRequestId = numericId;
     latestRequestGeneration = generation;
     showWorkflowStatus(workflowLabels().preparing);
-    try { bridge.postMessage({ id, generation, action, svg: diagramSVG(host) }); }
-    catch {
+    try {
+        bridge.postMessage({ id, generation, action, svg });
+    } catch {
+        // Transport failure: clean up pending state and surface local feedback without re-posting
+        // to the same failing bridge (W10-22).
         pending.delete(id);
-        bridge.postMessage({ id, generation, action, svg: '' });
+        showWorkflowStatus(workflowLabels().actionUnavailable);
     }
 }
 export function diagramActionResult(id: string, generation: string, status: string): void {

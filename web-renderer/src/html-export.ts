@@ -289,13 +289,13 @@ function buildCleanPreviewClone(
         if (hasOwned(el, 'search-active')) {
             el.classList.remove('search-highlight-active');
         }
+        if (hasOwned(el, 'diff-char-added')) {
+            el.replaceWith(...Array.from(el.childNodes));
+            continue;
+        }
         if (hasOwned(el, 'diff-styled') && el instanceof HTMLElement) {
             const orig = origins.get(el);
             if (orig instanceof HTMLElement) {
-                if (el.classList.contains('diff-char-added')) {
-                    el.replaceWith(document.createTextNode(el.textContent || ''));
-                    continue;
-                }
                 restoreDiffStyledElement(el, orig);
             }
         }

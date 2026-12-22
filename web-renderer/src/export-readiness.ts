@@ -121,20 +121,27 @@ function markSVGImageExportFailure(svgImg: Element): void {
 }
 
 /**
- * Decodes an SVG `<image>` URL via an offscreen HTMLImageElement when available (real WebKit)
- * so corrupt `data:` URIs or dynamically inserted diagram `<image>` marks fail export readiness
- * immediately instead of racing past `prepareExport()` (W14, W15).
+ * Decodes an SVG `<image>` URL via an offscreen HTMLImageElement when available (real WebKit).
+ * Pure probe: never mutates DOM state on its own so a late failure after the live `<image>`
+ * loaded or after export cancellation cannot poison subsequent exports (W10-15).
  */
-function probeSVGImageHref(svgImg: Element, href: string): Promise<void> {
+function probeSVGImageHref(href: string): Promise<void> {
     if (typeof Image !== 'function' || typeof Image.prototype.decode !== 'function') {
         return Promise.resolve();
     }
     const probe = new Image();
     probe.src = href;
     return probe.decode().catch(() => {
-        markSVGImageExportFailure(svgImg);
         throw new ImageExportError('Cannot export: an SVG image failed to decode');
     });
+}
+
+function readSVGImageHref(svgImg: Element): string {
+    return svgImg.getAttribute('href') ?? svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? '';
+}
+
+function isAllowedSVGExportHref(href: string): boolean {
+    return /^(?:data|blob|local-md|https?):/i.test(href);
 }
 
 export async function waitForExportReady(
@@ -241,24 +248,44 @@ export async function waitForExportReady(
                     if (svgImg.classList.contains('image-load-failed')) {
                         throw new ImageExportError('Cannot export: an SVG image failed to load');
                     }
-                    const href = svgImg.getAttribute('href') ?? svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? '';
+                    const href = readSVGImageHref(svgImg);
                     initialHrefBySvgImg.set(svgImg, href);
-                    if (href && !href.startsWith('data:') && !href.startsWith('blob:') && !href.startsWith('local-md:') && !/^https?:/i.test(href)) {
+                    if (href && !isAllowedSVGExportHref(href)) {
                         throw new ImageExportError('Cannot export: an SVG image reference could not be resolved');
                     }
+                    const isDataHref = /^data:/i.test(href);
                     const tracker = svgImageTrackers.get(svgImg);
                     if (tracker) {
                         if (tracker.state === 'failed') {
                             throw new ImageExportError('Cannot export: an SVG image failed to load');
                         }
                         if (tracker.state === 'pending') {
-                            if (href.startsWith('data:')) {
+                            if (isDataHref) {
                                 if (typeof Image === 'function' && typeof Image.prototype.decode === 'function') {
-                                    const probe = probeSVGImageHref(svgImg, href);
+                                    const capturedTracker = tracker;
+                                    const probe = probeSVGImageHref(href);
                                     probe.catch(() => {});
-                                    svgWaits.push(Promise.race([tracker.promise, probe]).then(() => {
-                                        resolvedSvgHrefInPass.set(svgImg, href);
-                                    }));
+                                    let waitSettled = false;
+                                    passCleanup.push(() => { waitSettled = true; });
+                                    svgWaits.push(Promise.race([
+                                        capturedTracker.promise.then(() => {
+                                            waitSettled = true;
+                                            resolvedSvgHrefInPass.set(svgImg, href);
+                                        }),
+                                        probe.then(() => {
+                                            waitSettled = true;
+                                            resolvedSvgHrefInPass.set(svgImg, href);
+                                        }, err => {
+                                            if (!waitSettled && !signal?.aborted && svgImg.isConnected &&
+                                                svgImageTrackers.get(svgImg) === capturedTracker &&
+                                                capturedTracker.state === 'pending' &&
+                                                readSVGImageHref(svgImg) === href) {
+                                                waitSettled = true;
+                                                markSVGImageExportFailure(svgImg);
+                                            }
+                                            throw err;
+                                        }),
+                                    ]));
                                 } else {
                                     resolvedSvgHrefInPass.set(svgImg, href);
                                 }
@@ -271,8 +298,19 @@ export async function waitForExportReady(
                             resolvedSvgHrefInPass.set(svgImg, href);
                         }
                     } else if (href) {
-                        svgWaits.push(probeSVGImageHref(svgImg, href).then(() => {
+                        let waitSettled = false;
+                        passCleanup.push(() => { waitSettled = true; });
+                        svgWaits.push(probeSVGImageHref(href).then(() => {
+                            waitSettled = true;
                             resolvedSvgHrefInPass.set(svgImg, href);
+                        }, err => {
+                            if (!waitSettled && !signal?.aborted && svgImg.isConnected &&
+                                !svgImageTrackers.get(svgImg) &&
+                                readSVGImageHref(svgImg) === href) {
+                                waitSettled = true;
+                                markSVGImageExportFailure(svgImg);
+                            }
+                            throw err;
                         }));
                     } else {
                         resolvedSvgHrefInPass.set(svgImg, href);
@@ -392,7 +430,7 @@ export async function waitForExportReady(
                 if (svgImg.classList.contains('image-load-failed')) {
                     throw new ImageExportError('Cannot export: an SVG image failed to load');
                 }
-                const currentHref = svgImg.getAttribute('href') ?? svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? '';
+                const currentHref = readSVGImageHref(svgImg);
                 const tracker = svgImageTrackers.get(svgImg);
                 if (tracker?.state === 'failed') {
                     throw new ImageExportError('Cannot export: an SVG image failed to load');
@@ -402,7 +440,7 @@ export async function waitForExportReady(
                     needsAnotherPass = true;
                 } else if (resolvedSvgHrefInPass.get(svgImg) !== currentHref) {
                     needsAnotherPass = true;
-                } else if (tracker?.state === 'pending' && !currentHref.startsWith('data:')) {
+                } else if (tracker?.state === 'pending' && !/^data:/i.test(currentHref)) {
                     needsAnotherPass = true;
                 }
             }

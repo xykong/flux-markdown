@@ -16,9 +16,14 @@ test('real renderer retains paragraphs and code through repeated appends without
  expect(root.querySelectorAll('.block-copy-tools')).toHaveLength(1);
  expect(pre?.querySelectorAll('.code-line .code-line')).toHaveLength(0);
 });
-test('reference appended at end updates earlier paragraph', async () => {
- await window.renderMarkdown('[link][ref]\n\n',options);
- await window.renderMarkdown('[link][ref]\n\n[ref]: https://example.com\n',options);
+test('reference appended at end updates earlier paragraph while Follow is active', async () => {
+ await window.renderMarkdown('# Keep\n\n[link][ref]\n\n', options);
+ window.setQuickLookFollow(true);
+ await window.renderMarkdown('# Keep\n\n[link][ref]\n\n', options);
+ const heading = document.querySelector('#markdown-preview h1');
+ await window.renderMarkdown('# Keep\n\n[link][ref]\n\n[ref]: https://example.com\n', options);
+ // Reference definitions invalidate incremental reuse and fall back to a full render so earlier links resolve (W10-25).
+ expect(document.querySelector('#markdown-preview h1')).not.toBe(heading);
  expect(document.querySelector('#markdown-preview a')?.getAttribute('href')).toBe('https://example.com');
 });
 test('app context cannot retain Quick Look nodes', async () => {
@@ -31,12 +36,21 @@ test.each([
  ['- first\n','- second\n'],
  ['| a | b |\n|---|---|\n|1|2|\n','|3|4|\n'],
  ['```text\nfirst\n','second\n```\n']
-])('extended ending agrees with fresh full render: %s',async (before,append) => {
- await window.renderMarkdown(before,options); await window.renderMarkdown(before+append,options);
- const root=document.getElementById('markdown-preview')!;
- const semantic=()=> { const clone=root.cloneNode(true) as HTMLElement; clone.querySelectorAll('.block-copy-tools,.selection-copy-tools').forEach(n=>n.remove()); return clone.textContent; };
- const updated=semantic();
- await window.renderMarkdown(before+append,{...options,followFile:false});
+])('extended ending agrees with fresh full render while Follow reuses stable prefix: %s', async (before, append) => {
+ const prefix = '# Stable Prefix\n\n';
+ await window.renderMarkdown(prefix + before, options);
+ window.setQuickLookFollow(true);
+ await window.renderMarkdown(prefix + before, options);
+ const root = document.getElementById('markdown-preview')!;
+ const keptHeading = root.querySelector('h1');
+ expect(keptHeading).not.toBeNull();
+ await window.renderMarkdown(prefix + before + append, options);
+ // Confirm incremental Follow path actually ran by preserving the stable prefix heading identity (W10-25).
+ expect(root.querySelector('h1')).toBe(keptHeading);
+ const semantic = () => { const clone = root.cloneNode(true) as HTMLElement; clone.querySelectorAll('.block-copy-tools,.selection-copy-tools').forEach(n => n.remove()); return clone.textContent; };
+ const updated = semantic();
+ window.setQuickLookFollow(false);
+ await window.renderMarkdown(prefix + before + append, { ...options, followFile: false });
  expect(semantic()).toBe(updated);
 });
 test('selected content survives a queued render until selection clears', async () => {

@@ -32,7 +32,7 @@ function isTransparentBackgroundValue(value: unknown): boolean {
     const v = value.trim().toLowerCase();
     if (!v || v === 'transparent' || v === 'none') return true;
     if (/^#(?:[0-9a-f]{3}0|[0-9a-f]{6}00)$/.test(v)) return true;
-    const fnMatch = /^(rgba?|hsla?|hwb|ok?(?:lab|lch)|color)\(([^()]+)\)$/.exec(v);
+    const fnMatch = /^(rgba?|hsla?|hwb|(?:ok)?(?:lab|lch)|color)\(([^()]+)\)$/.exec(v);
     if (!fnMatch) return false;
     const fn = fnMatch[1];
     const args = fnMatch[2].trim();
@@ -214,9 +214,17 @@ export async function renderMermaidDiagrams(
             mermaidCurrentTheme = mermaidTheme;
         }
 
-        if (mermaidDivs.some(div => (div.textContent || '').includes('$$'))) {
-            await import('katex/dist/katex.min.css');
-            if (!isCurrent()) return;
+        let katexCssFailed = false;
+        const needsKatex = mermaidDivs.some(div => (div.textContent || '').includes('$$'));
+        if (needsKatex) {
+            try {
+                await import('katex/dist/katex.min.css');
+                if (!isCurrent()) return;
+            } catch {
+                logToSwift('JS Error loading katex stylesheet for mermaid');
+                if (!isCurrent()) return;
+                katexCssFailed = true;
+            }
         }
 
         for (const div of mermaidDivs) {
@@ -224,6 +232,13 @@ export async function renderMermaidDiagrams(
             const stored = originalDiagramSource(div);
             const code = stored?.source ?? (div.textContent || '');
             rememberDiagramSource(div, 'mermaid', code);
+            if (katexCssFailed && code.includes('$$')) {
+                if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+                if (!isCurrent() || !div.isConnected) continue;
+                div.classList.add('mermaid-error', 'module-load-error');
+                markRendererOwned(div, 'error-node');
+                continue;
+            }
             const processedCode = preprocessMermaidNewlines(
                 preprocessMermaidGanttTaskColons(code)
             );
@@ -234,6 +249,7 @@ export async function renderMermaidDiagrams(
                 if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
                 if (!isCurrent()) return;
                 div.innerHTML = sanitizeDiagramHTML(svg);
+                div.querySelectorAll('.katex-error').forEach(el => markRendererOwned(el, 'error-node'));
                 onDiagramMounted?.(div);
             } catch (renderErr: unknown) {
                 if (!isCurrent()) return;
@@ -257,7 +273,9 @@ export async function renderMermaidDiagrams(
         if (!isCurrent()) return;
         if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
         if (isCurrent()) {
-            outputDiv.querySelectorAll('.mermaid').forEach(block => {
+            // Only mark pending Mermaid blocks from THIS batch (never already-rendered diagrams in Follow, W10-04).
+            mermaidDivs.forEach(block => {
+                if (!block.isConnected || block.querySelector('svg')) return;
                 block.classList.add('mermaid-error', 'module-load-error');
                 markRendererOwned(block, 'error-node');
             });
@@ -577,10 +595,12 @@ export async function refreshThemeDependentDiagrams(
         const viewport = div.querySelector<HTMLElement>('.mermaid-viewport');
         if (viewport) {
             viewport.innerHTML = sanitized;
+            viewport.querySelectorAll('.katex-error').forEach(el => markRendererOwned(el, 'error-node'));
             const newSvg = viewport.querySelector('svg');
             if (newSvg) rebindMermaidSVG(div, newSvg);
         } else {
             div.innerHTML = sanitized;
+            div.querySelectorAll('.katex-error').forEach(el => markRendererOwned(el, 'error-node'));
         }
         onDiagramMounted?.(div);
     }
@@ -713,6 +733,7 @@ export async function renderTypstDiagrams(
                     copySourceRange(fence, block);
                     fence.replaceWith(block);
                 } else {
+                    copySourceRange(placeholder, block);
                     placeholder.replaceWith(block);
                 }
                 onDiagramMounted?.(block);

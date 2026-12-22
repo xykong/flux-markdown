@@ -1,4 +1,4 @@
-import { DiffAnimator } from '../src/diff-animator';
+import { clearOwnedDiffMarks, DiffAnimator } from '../src/diff-animator';
 import { computeLineDiff } from '../src/diff-engine';
 import { copySelectionWithFormat, copySourceSelectionAsPlainText, selectedContent } from '../src/selection-content';
 import { rememberDiagramSource } from '../src/diagram-source-store';
@@ -178,8 +178,10 @@ describe('copySourceSelectionAsPlainText', () => {
         const root = document.createElement('div');
         root.id = 'markdown-preview';
         root.className = 'markdown-body source-mode';
-        root.innerHTML = new DiffAnimator().buildSourceHTML(computeLineDiff(prev, source, { sourceView: true }), 'light');
+        const animator = new DiffAnimator();
+        root.innerHTML = animator.buildSourceHTML(computeLineDiff(prev, source, { sourceView: true }), 'light');
         document.body.replaceChildren(root);
+        animator.attachSourceMarkListeners(root);
         return root;
     }
 
@@ -248,7 +250,7 @@ describe('copySourceSelectionAsPlainText', () => {
         ['a\nremoved\nlast\n', 'a\nlast\n\n', 'a\nlast\n\n'],
         ['a\nremoved\nlast\n', 'a\nlast', 'a\nlast'],
         ['a\nremoved\nlast\n', '\n', '\n'],
-    ])('preserves source lines before and after diff marks are cleared (%j → %j)', (previous, source, expected) => {
+    ])('preserves source lines before and after real clearOwnedDiffMarks (%j → %j)', (previous, source, expected) => {
         const root = renderSourceFixture(source, previous);
         const range = document.createRange();
         range.selectNodeContents(root);
@@ -256,7 +258,13 @@ describe('copySourceSelectionAsPlainText', () => {
 
         for (const clearMarks of [false, true]) {
             if (clearMarks) {
-                root.querySelectorAll('.diff-exiting').forEach(row => row.classList.remove('diff-exiting'));
+                clearOwnedDiffMarks(root);
+                expect(root.querySelector('.diff-exiting')).toBeNull();
+                expect(root.querySelector('.diff-char-removed')).toBeNull();
+                expect(root.querySelector('.diff-char-added')).toBeNull();
+                // Re-select across the post-clear DOM just as a user selecting after clearing marks does (W10-31).
+                range.selectNodeContents(root);
+                selectRange(range);
             }
             const { event, data } = makeCopyEvent(root);
             expect(copySourceSelectionAsPlainText(event, root)).toBe(true);

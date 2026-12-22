@@ -23,6 +23,7 @@ export class SearchUI {
 	private searchEngine: SearchEngine;
 	private isVisible: boolean = false;
 	private isComposing: boolean = false;
+	private hasValidQuery: boolean = false;
 
 	private toolbarEl!: HTMLDivElement;
 	private searchInput!: HTMLInputElement;
@@ -234,6 +235,7 @@ export class SearchUI {
 		this.hideError();
 
 		if (!query) {
+			this.hasValidQuery = false;
 			this.searchEngine.clear();
 			this.updateMatchCounter(0, 0, false);
 			this.updateButtonStates(false);
@@ -249,29 +251,33 @@ export class SearchUI {
 		const matchCount = this.searchEngine.search(query, options, searchOpts);
 
 		if (matchCount === -1) {
+			this.hasValidQuery = false;
 			this.showError(localizedSearchLabels().invalidRegex);
 			this.updateMatchCounter(0, 0, false);
 			this.updateButtonStates(false);
 			return;
 		}
 
+		this.hasValidQuery = true;
 		const currentIndex = this.searchEngine.getCurrentIndex();
 		this.updateMatchCounter(currentIndex, matchCount, true);
 		this.updateButtonStates(matchCount > 0);
 	}
 
 	private navigateNext(): void {
+		if (!this.hasValidQuery || this.searchEngine.getMatchCount() === 0) return;
 		this.searchEngine.next();
 		const currentIndex = this.searchEngine.getCurrentIndex();
 		const matchCount = this.searchEngine.getMatchCount();
-		this.updateMatchCounter(currentIndex, matchCount, Boolean(this.searchInput.value));
+		this.updateMatchCounter(currentIndex, matchCount, true);
 	}
 
 	private navigatePrevious(): void {
+		if (!this.hasValidQuery || this.searchEngine.getMatchCount() === 0) return;
 		this.searchEngine.previous();
 		const currentIndex = this.searchEngine.getCurrentIndex();
 		const matchCount = this.searchEngine.getMatchCount();
-		this.updateMatchCounter(currentIndex, matchCount, Boolean(this.searchInput.value));
+		this.updateMatchCounter(currentIndex, matchCount, true);
 	}
 
 	private updateMatchCounter(current: number, total: number, hasValidQuery = false): void {
@@ -347,6 +353,7 @@ export class SearchUI {
 	public hide(): void {
 		this.isVisible = false;
 		this.isComposing = false;
+		this.hasValidQuery = false;
 		this.container.style.display = "none";
 		this.searchEngine.clear();
 		this.searchInput.value = "";

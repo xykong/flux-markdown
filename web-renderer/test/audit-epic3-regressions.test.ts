@@ -81,11 +81,24 @@ describe('Epic 3 TDD regressions', () => {
     });
 
     test('Typst source containing entities and angle brackets is not double-decoded', async () => {
-        const md = '```typst\na &amp; b < c\n```';
-        await window.renderMarkdown(md, { context: 'quicklook', enableTypst: true });
-        // Even if transpilation errors or renders, raw source should preserve &amp; literally (not decode to &)
-        const preview = document.getElementById('markdown-preview')!;
-        expect(preview.querySelector('.typst-math-block')).not.toBeNull();
+        const typstMod = await import('../src/typst-renderer');
+        const spy = jest.spyOn(typstMod, 'renderTypstBlock');
+        try {
+            const md = '```typst\na &amp; b < c\nd > e\n```';
+            await window.renderMarkdown(md, { context: 'quicklook', enableTypst: true });
+            // Verify raw fence source passed to renderTypstBlock preserves literal `&amp;`, `<`, and line breaks (W10-28).
+            expect(spy).toHaveBeenCalledTimes(1);
+            expect(spy.mock.calls[0][0]).toContain('a &amp; b < c\nd > e');
+            expect(spy.mock.calls[0][0]).not.toContain('a & b');
+
+            spy.mockClear();
+            await window.renderMarkdown('```typst\nx + y\n```', { context: 'quicklook', enableTypst: true });
+            const preview = document.getElementById('markdown-preview')!;
+            expect(preview.querySelector('.typst-math-block.typst-transpiled')).not.toBeNull();
+            expect(preview.querySelector('.typst-error')).toBeNull();
+        } finally {
+            spy.mockRestore();
+        }
     });
 
     test('switching from math Markdown to non-math Markdown or TSV clears stale #flux-math-styles', async () => {

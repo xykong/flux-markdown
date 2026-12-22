@@ -1,6 +1,4 @@
 import '../src/index';
-import { SearchUI } from '../src/search-ui';
-import { SearchEngine } from '../src/search';
 
 beforeEach(() => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 700 });
@@ -36,24 +34,39 @@ test('HTML export expands collapsed quotes and omits reading controls and state'
 
 test('Escape closes narrow contents before the focused search input', async () => {
     await window.renderMarkdown('# One', { context: 'app' });
-    const search = new SearchUI('search-container', new SearchEngine());
-    search.show();
+    expect(window.showSearch()).toBe(true);
+    // Operate the single production SearchUI instance owned by index.ts (W10-27).
+    expect(document.querySelectorAll('.search-input')).toHaveLength(1);
+    const input = document.querySelector<HTMLInputElement>('.search-input')!;
+    input.value = 'One';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(document.getElementById('search-match-counter')?.textContent).toBe('1/1');
+
     document.querySelector<HTMLButtonElement>('.toc-toggle')!.click();
-    document.querySelector<HTMLInputElement>('.search-input')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     expect(document.querySelector<HTMLElement>('.toc-nav')!.hidden).toBe(true);
-    expect(search.isSearchVisible()).toBe(true);
+    expect(document.getElementById('search-container')!.style.display).toBe('flex');
+    expect(input.value).toBe('One');
+    expect(document.getElementById('search-match-counter')?.textContent).toBe('1/1');
 });
 
 test('side changes retain a closed directory and current search query', async () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1100 });
     await window.renderMarkdown('# One\n\n## Two', { context: 'app', contentsSide: 'right' });
     document.querySelector<HTMLButtonElement>('.toc-toggle')!.click();
-    const search = new SearchUI('search-container', new SearchEngine()); search.show();
-    document.querySelector<HTMLInputElement>('.search-input')!.value = 'One';
+    expect(window.showSearch()).toBe(true);
+    expect(document.querySelectorAll('.search-input')).toHaveLength(1);
+    const input = document.querySelector<HTMLInputElement>('.search-input')!;
+    input.value = 'One';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(document.getElementById('search-match-counter')?.textContent).toBe('1/1');
+
     window.setContentsSide('left');
     expect(document.documentElement.dataset.tocSide).toBe('left');
     expect(document.querySelector<HTMLElement>('.toc-nav')!.hidden).toBe(true);
-    expect(document.querySelector<HTMLInputElement>('.search-input')!.value).toBe('One');
+    expect(document.getElementById('search-container')!.style.display).toBe('flex');
+    expect(input.value).toBe('One');
+    expect(document.getElementById('search-match-counter')?.textContent).toBe('1/1');
     window.setContentsSide('invalid');
     expect(document.documentElement.dataset.tocSide).toBe('right');
 });

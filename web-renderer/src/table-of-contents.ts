@@ -160,6 +160,13 @@ export class TableOfContents {
         return list;
     }
 
+    /** Forces broadcasting the current active heading so ReadingStatus resyncs after reloads (W10-12). */
+    public syncActiveHeading(): void {
+        this.lastActiveHeadingId = '';
+        this.lastVisibleHeadingSignature = '';
+        this.updateActiveHeading();
+    }
+
     private updateActiveHeading(): void {
         if (!this.headings.length) return;
         const root = shellElementById('markdown-preview');
@@ -176,9 +183,17 @@ export class TableOfContents {
         const threshold = (Number.isFinite(scrollMargin) ? scrollMargin
             : Math.max(64, (controls && !controls.hidden ? controls.getBoundingClientRect().bottom : 0) + 8) + 16) + 2;
         let active = visibleHeadings[0];
-        for (const heading of visibleHeadings) {
-            if (readingRect(heading).top > threshold) break;
-            active = heading;
+        // When headings have no layout geometry yet (e.g. offscreen/unmocked jsdom where every rect is 0),
+        // keep the first visible heading active instead of walking to the last heading (W6-26, W10-12).
+        const hasHeadingGeometry = visibleHeadings.some(h => {
+            const r = readingRect(h);
+            return r.top !== 0 || r.bottom !== 0 || r.height !== 0;
+        });
+        if (hasHeadingGeometry) {
+            for (const heading of visibleHeadings) {
+                if (readingRect(heading).top > threshold) break;
+                active = heading;
+            }
         }
         this.setActiveItem(active.id, visibleHeadings, visibleSignature);
     }

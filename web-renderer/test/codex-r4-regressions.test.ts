@@ -375,19 +375,27 @@ describe('Codex Round 4 Web Renderer Regressions (W01-W30)', () => {
         const viewMock = vegaMod.View as unknown as jest.Mock;
         const origParseImpl = parseMock.getMockImplementation();
         const origViewImpl = viewMock.getMockImplementation();
-        let toSvgCalls = 0;
-        let onSecondDarkStart: (() => void) | null = null;
+        let darkCallIndex = 0;
+        let resolveFirstDark!: () => void;
+        let resolveSecondDark!: () => void;
+        let secondDarkStarted!: () => void;
+        const firstDarkGate = new Promise<void>(r => { resolveFirstDark = r; });
+        const secondDarkGate = new Promise<void>(r => { resolveSecondDark = r; });
+        const secondDarkStartedPromise = new Promise<void>(r => { secondDarkStarted = r; });
         parseMock.mockImplementation((spec: unknown) => spec);
         viewMock.mockImplementation((runtime: { config?: { background?: string } }) => {
             const bg = runtime?.config?.background || '#ffffff';
             return {
                 toSVG: async () => {
-                    toSvgCalls++;
-                    // When switching to dark, bounce back to light right after chart 1 finishes rendering!
-                    if (bg === '#0d1117' && toSvgCalls === 3) {
-                        onSecondDarkStart?.();
+                    if (bg === '#0d1117') {
+                        darkCallIndex++;
+                        if (darkCallIndex === 1) {
+                            await firstDarkGate;
+                        } else if (darkCallIndex === 2) {
+                            secondDarkStarted();
+                            await secondDarkGate;
+                        }
                     }
-                    await new Promise(r => setTimeout(r, 5));
                     return `<svg viewBox="0 0 20 20"><rect fill="${bg}" width="20" height="20"/></svg>`;
                 },
                 finalize: () => {},
@@ -399,20 +407,25 @@ describe('Codex Round 4 Web Renderer Regressions (W01-W30)', () => {
                 '```vega\n{"width":20,"height":20,"marks":[]}\n```\n\n```vega\n{"width":20,"height":20,"marks":[]}\n```',
                 { context: 'app', theme: 'light' }
             );
-            let bounced!: () => void;
-            const bouncedPromise = new Promise<void>(resolve => { bounced = resolve; });
-            onSecondDarkStart = () => {
-                window.updateTheme('light');
-                bounced();
-            };
             window.updateTheme('dark');
-            await bouncedPromise;
+            // Let dark chart #1 resolve completely while dark chart #2 is still suspended (W10-26).
+            resolveFirstDark();
+            await secondDarkStartedPromise;
+            // Mid-refresh assertion: chart #1 has resolved dark, chart #2 is pending -> BOTH live SVGs MUST still be light!
+            const midRects = Array.from(document.querySelectorAll('#markdown-preview .vega-diagram rect'));
+            expect(midRects.map(r => r.getAttribute('fill'))).toEqual(['#ffffff', '#ffffff']);
+
+            // Switch back to light before dark chart #2 resolves, then release stale dark chart #2.
+            window.updateTheme('light');
+            resolveSecondDark();
             await window.waitForExportReady(2000);
 
             const rects = Array.from(document.querySelectorAll('#markdown-preview .vega-diagram rect'));
             expect(rects).toHaveLength(2);
             expect(rects.map(r => r.getAttribute('fill'))).toEqual(['#ffffff', '#ffffff']);
         } finally {
+            resolveFirstDark();
+            resolveSecondDark();
             if (origParseImpl) parseMock.mockImplementation(origParseImpl);
             else parseMock.mockReturnValue({});
             if (origViewImpl) viewMock.mockImplementation(origViewImpl);

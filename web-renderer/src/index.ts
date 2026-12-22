@@ -419,17 +419,25 @@ function buildMd(enableTypst = true): MarkdownIt {
     // or renderer shell IDs (e.g. diagram-focus/toc-container) to stable prefixed IDs while keeping
     // the authored slug in `data-heading-slug` for anchor navigation and exported fragment links (W01, W03).
     instance.core.ruler.push('safe-heading-ids', state => {
-        const env = state.env as { headingDomIds?: Set<string> };
+        const env = state.env as { headingDomIds?: Set<string>; headingDomIdCounters?: Map<string, number> };
         const usedDomIds = env.headingDomIds ?? (env.headingDomIds = new Set<string>());
+        const domIdCounters = env.headingDomIdCounters ?? (env.headingDomIdCounters = new Map<string, number>());
         for (const token of state.tokens) {
             if (token.type !== 'heading_open') continue;
             const rawSlug = token.attrGet('id');
             if (!rawSlug) continue;
             const preferred = safeHeadingDomId(rawSlug);
             let domId = preferred;
-            let suffix = 2;
-            while (usedDomIds.has(domId)) {
-                domId = `${preferred}-${suffix++}`;
+            if (!usedDomIds.has(preferred)) {
+                if (!domIdCounters.has(preferred)) domIdCounters.set(preferred, 2);
+            } else {
+                let suffix = domIdCounters.get(preferred) ?? 2;
+                domId = `${preferred}-${suffix}`;
+                while (usedDomIds.has(domId)) {
+                    suffix++;
+                    domId = `${preferred}-${suffix}`;
+                }
+                domIdCounters.set(preferred, suffix + 1);
             }
             usedDomIds.add(domId);
             if (domId !== rawSlug) {
@@ -633,22 +641,32 @@ function buildMd(enableTypst = true): MarkdownIt {
     return instance;
 }
 
-let sourceMdWithEmoji: MarkdownIt | null = null;
-let sourceMdWithoutEmoji: MarkdownIt | null = null;
-function getSourceParser(enableEmoji = true): MarkdownIt {
+interface CachedSourceParser {
+    parser: MarkdownIt;
+    sources: ReturnType<typeof installMathSyntax>;
+}
+let sourceMdWithEmoji: CachedSourceParser | null = null;
+let sourceMdWithoutEmoji: CachedSourceParser | null = null;
+function getSourceParser(enableEmoji = true): CachedSourceParser {
     if (enableEmoji) {
         if (!sourceMdWithEmoji) {
-            sourceMdWithEmoji = buildMd();
-            sourceMdWithEmoji.use(emoji);
-            installMathSyntax(sourceMdWithEmoji, 'source-outline');
+            const parser = buildMd();
+            parser.use(emoji);
+            const sources = installMathSyntax(parser, 'source-outline');
+            sourceMdWithEmoji = { parser, sources };
         }
         return sourceMdWithEmoji;
     }
     if (!sourceMdWithoutEmoji) {
-        sourceMdWithoutEmoji = buildMd();
-        installMathSyntax(sourceMdWithoutEmoji, 'source-outline');
+        const parser = buildMd();
+        const sources = installMathSyntax(parser, 'source-outline');
+        sourceMdWithoutEmoji = { parser, sources };
     }
     return sourceMdWithoutEmoji;
+}
+function clearCachedSourceParserRetainedState(): void {
+    if (sourceMdWithEmoji) sourceMdWithEmoji.sources.length = 0;
+    if (sourceMdWithoutEmoji) sourceMdWithoutEmoji.sources.length = 0;
 }
 
 let renderGeneration = 0;
@@ -914,7 +932,130 @@ function syncDocumentBaseUrl(baseUrl?: string): void {
     }
 }
 
+let pendingSearchRefreshAfterDiagramFocus = false;
+let savedSearchIndexBeforeFocusTheme = -1;
+let linkFailureNoticeEl: HTMLElement | null = null;
+let linkFailureNoticeSeq = 0;
+
+function hideLinkOpenFailureNotice(): void {
+    if (linkFailureNoticeEl) {
+        linkFailureNoticeEl.remove();
+        linkFailureNoticeEl = null;
+    }
+}
+
+function showLinkOpenFailureNotice(href: string): void {
+    hideLinkOpenFailureNotice();
+    const labels = rendererLabels();
+    const notice = document.createElement('div');
+    notice.id = 'flux-link-open-failure-notice';
+    notice.className = 'link-open-failure-notice';
+    notice.setAttribute('role', 'alert');
+    notice.style.cssText = 'position:fixed;left:16px;right:16px;bottom:16px;z-index:2147483000;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 12px;border-radius:8px;border:1px solid var(--borderColor-default,#d1d9e0);background:var(--bgColor-default,#ffffff);color:var(--fgColor-default,#1f2328);box-shadow:0 6px 24px rgba(0,0,0,0.18);font-size:13px;';
+    markRendererOwned(notice, 'ui-control');
+
+    const msg = document.createElement('span');
+    msg.className = 'link-open-failure-message';
+    msg.textContent = labels.linkOpenFailed;
+    notice.appendChild(msg);
+
+    const status = document.createElement('span');
+    status.className = 'link-open-failure-status';
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'link-open-failure-copy';
+    copyBtn.textContent = labels.copyLink;
+    copyBtn.addEventListener('click', async ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        let copied = false;
+        try {
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                await navigator.clipboard.writeText(href);
+                copied = true;
+            }
+        } catch {
+            copied = false;
+        }
+        if (copied) {
+            status.textContent = labels.linkCopied;
+            return;
+        }
+        // Selectable fallback input when clipboard API is unavailable or denied.
+        let fallback = notice.querySelector<HTMLInputElement>('.link-open-failure-fallback-url');
+        if (!fallback) {
+            fallback = document.createElement('input');
+            fallback.type = 'text';
+            fallback.readOnly = true;
+            fallback.className = 'link-open-failure-fallback-url';
+            fallback.style.cssText = 'flex:1 1 200px;min-width:140px;font-family:monospace;font-size:12px;padding:2px 6px;';
+            notice.insertBefore(fallback, status);
+        }
+        fallback.value = href;
+        fallback.focus();
+        fallback.select();
+    });
+    notice.appendChild(copyBtn);
+
+    const reportBtn = document.createElement('button');
+    reportBtn.type = 'button';
+    reportBtn.className = 'link-open-failure-report';
+    reportBtn.textContent = labels.reportProblem;
+    reportBtn.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const gen = feedbackGeneration();
+        const bridge = window.webkit?.messageHandlers.errorFeedback;
+        if (bridge && gen) {
+            const id = `link-open-${++linkFailureNoticeSeq}`;
+            try {
+                bridge.postMessage({ action: 'record', kind: 'browser', generation: gen, id, reason: 'operationFailed' });
+                bridge.postMessage({ action: 'report', kind: 'browser', generation: gen, id, reason: 'operationFailed' });
+                return;
+            } catch {
+                // Fall through to selectable URL fallback below.
+            }
+        }
+        status.textContent = labels.linkOpenFailed;
+    });
+    notice.appendChild(reportBtn);
+
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'link-open-failure-dismiss';
+    dismissBtn.setAttribute('aria-label', labels.dismiss);
+    dismissBtn.textContent = '×';
+    dismissBtn.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        hideLinkOpenFailureNotice();
+    });
+    notice.appendChild(status);
+    notice.appendChild(dismissBtn);
+
+    document.body.appendChild(notice);
+    linkFailureNoticeEl = notice;
+}
+
+document.addEventListener('flux-overlay-changed', () => {
+    if (!isDiagramFocusOpen() && pendingSearchRefreshAfterDiagramFocus) {
+        pendingSearchRefreshAfterDiagramFocus = false;
+        const preserve = savedSearchIndexBeforeFocusTheme >= 0 ? savedSearchIndexBeforeFocusTheme : undefined;
+        savedSearchIndexBeforeFocusTheme = -1;
+        if (searchUI?.isSearchVisible()) {
+            searchUI.refresh({ scroll: false, preserveIndex: preserve });
+        }
+    }
+});
+
 function clearAuxiliaryUIOnFailure(outputDiv: HTMLElement): void {
+    pendingSearchRefreshAfterDiagramFocus = false;
+    savedSearchIndexBeforeFocusTheme = -1;
+    hideLinkOpenFailureNotice();
+    clearCachedSourceParserRetainedState();
     disposeBlockCopy();
     disposeMathLayout?.(); disposeMathLayout = undefined;
     disposeMermaidLayout?.(); disposeMermaidLayout = undefined;
@@ -935,6 +1076,9 @@ function clearAuxiliaryUIOnFailure(outputDiv: HTMLElement): void {
 }
 
 window.invalidateRender = () => {
+    pendingSearchRefreshAfterDiagramFocus = false;
+    savedSearchIndexBeforeFocusTheme = -1;
+    hideLinkOpenFailureNotice();
     discardStalePrintRestores();
     cancelPendingReadingFrames();
     cancelPendingReadingZoom();
@@ -954,6 +1098,10 @@ window.invalidateRender = () => {
     abortStaleExportWaits();
 };
 window.resetDocumentSurface = () => {
+    pendingSearchRefreshAfterDiagramFocus = false;
+    savedSearchIndexBeforeFocusTheme = -1;
+    hideLinkOpenFailureNotice();
+    clearCachedSourceParserRetainedState();
     discardStalePrintRestores();
     closeDiagramFocus({ restoreState: false });
     cancelPendingReadingFrames();
@@ -1460,6 +1608,9 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         options = { ...options, prevContent: base.text, followAppendBase: undefined };
     }
     discardStalePrintRestores();
+    pendingSearchRefreshAfterDiagramFocus = false;
+    savedSearchIndexBeforeFocusTheme = -1;
+    hideLinkOpenFailureNotice();
     const wasFollowing = followSnapshot !== undefined;
     closeDiagramFocus({ restoreState: false });
     const followingAtStart = sameDocument && followCapable && followFile?.status().active === true;
@@ -2058,7 +2209,8 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             // remove an SVG currently opened in Diagram Focus from the document and export) (W8-01).
             if (disposeSVGZoom) disposeSVGZoom.extend([outputDiv]);
             else disposeSVGZoom = installSVGZoom(outputDiv);
-            disposeSelectionCopy?.(); disposeSelectionCopy = installSelectionCopy(outputDiv, feedbackGeneration(), options);
+            // Keep the single selection-copy controller installed at batch 0 so in-flight copy
+            // receipts from the first batch are never cancelled when later batches finish (W10-01).
         }
 
         if (previous) {
@@ -2066,14 +2218,13 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             if (!isCurrent()) return;
         }
 
-        if (options.prevContent && options.prevContent.length > 0) {
-            const diffs = computeLineDiff(options.prevContent, text).map(diff => windowLine === 0 ? diff : {
+        const pendingDiffs = (options.prevContent && options.prevContent.length > 0)
+            ? computeLineDiff(options.prevContent, text).map(diff => windowLine === 0 ? diff : {
                 ...diff,
                 oldLineNumber: diff.oldLineNumber === null ? null : diff.oldLineNumber + windowLine,
                 newLineNumber: diff.newLineNumber === null ? null : diff.newLineNumber + windowLine,
-            });
-            diffAnimator.annotateRenderDOM(outputDiv, diffs);
-        }
+            })
+            : null;
 
         if (blockquoteCollapse) {
             blockquoteCollapse.setInitialState(options.collapseBlockquotes === true);
@@ -2091,8 +2242,12 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             prepareSVGImages([el], options);
         };
 
+        // Once this Quick Look preview DOM is live and interactive, protect active selections
+        // against async diagram replacement even after switching from Source -> Preview (W10-02).
+        const protectPostPublishSelection = options.context === 'quicklook';
+
         if (mermaidBlocks.length > 0) {
-            await renderMermaidDiagrams(roots, outputDiv, mermaidTheme, protectSelection, isCurrent, logToSwift, handleDiagramMounted);
+            await renderMermaidDiagrams(roots, outputDiv, mermaidTheme, protectPostPublishSelection, isCurrent, logToSwift, handleDiagramMounted);
             if (!isCurrent()) return;
         }
         if (outputDiv.querySelector('.mermaid')) {
@@ -2100,14 +2255,21 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         }
 
         if (!isCurrent()) return;
-        await renderVegaDiagrams(roots, currentTheme, isCurrent, logToSwift, outputDiv, protectSelection, handleDiagramMounted);
+        await renderVegaDiagrams(roots, currentTheme, isCurrent, logToSwift, outputDiv, protectPostPublishSelection, handleDiagramMounted);
         if (!isCurrent()) return;
-        await renderGraphvizDiagrams(roots, isCurrent, logToSwift, outputDiv, protectSelection, handleDiagramMounted);
+        await renderGraphvizDiagrams(roots, isCurrent, logToSwift, outputDiv, protectPostPublishSelection, handleDiagramMounted);
         if (!isCurrent()) return;
 
         if (enableTypst) {
-            await renderTypstDiagrams(roots, outputDiv, options.context || 'quicklook', protectSelection, isCurrent, logToSwift, handleDiagramMounted);
+            await renderTypstDiagrams(roots, outputDiv, options.context || 'quicklook', protectPostPublishSelection, isCurrent, logToSwift, handleDiagramMounted);
             if (!isCurrent()) return;
+        }
+
+        // Annotate block diffs AFTER diagram engines replace <pre> with final diagram containers
+        // so modified Graphviz/Vega/Typst diagrams keep their diff highlight and no detached <pre>
+        // lingers in diffStyledElements (W10-03).
+        if (pendingDiffs) {
+            diffAnimator.annotateRenderDOM(outputDiv, pendingDiffs);
         }
 
         // Reconcile mounted diagrams if `updateTheme()` arrived while async MathJax/Mermaid/Vega were still rendering.
@@ -2140,6 +2302,8 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         followFile?.endCommit();
         commitInFlight = false;
         window.dispatchEvent(new Event('scroll'));
+        // Force TOC -> ReadingStatus resync so reloading at the same section never leaves ReadingStatus on Section 1 (W10-12).
+        toc?.syncActiveHeading();
         finishReadingRender(followingAtStart ? undefined : options.readingState, preservedReading);
         followFile?.settle();
         if (pendingFollowSnapshot && isCurrent()) {
@@ -2180,6 +2344,9 @@ window.renderMarkdown = (text, options) => {
 };
 
 window.renderSource = function (text: string, theme: string, prevContent?: string, options: RenderOptions = {}) {
+    pendingSearchRefreshAfterDiagramFocus = false;
+    savedSearchIndexBeforeFocusTheme = -1;
+    hideLinkOpenFailureNotice();
     discardStalePrintRestores();
     followFile?.dispose(); followFile = undefined; followSnapshot = undefined; renderedDocumentIdentity = undefined;
     closeDiagramFocus({ restoreState: false });
@@ -2295,7 +2462,14 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         updateReadingControlsLayout();
         const suppressFrontMatter = windowLine > 0 || options.windowStartsAfterByteZero === true || unknownLineOffset;
         const prefix = suppressFrontMatter ? { yaml: null, body: text, closingLine: undefined } : extractFrontMatter(text);
-        const sourceTokens = getSourceParser(options.enableEmoji !== false).parse(prefix.body, {});
+        const cachedSource = getSourceParser(options.enableEmoji !== false);
+        let sourceTokens: ReturnType<MarkdownIt['parse']>;
+        try {
+            sourceTokens = cachedSource.parser.parse(prefix.body, {});
+        } finally {
+            // Release per-parse math sources immediately so cached outline parsers retain zero old document text (W10-06).
+            cachedSource.sources.length = 0;
+        }
         const offset = windowLine + (prefix.body.length === 0 && prefix.closingLine !== undefined
             ? prefix.closingLine
             : text.slice(0, text.length - prefix.body.length).split(/\r\n|\r|\n/).length - 1);
@@ -2361,6 +2535,12 @@ window.updateTheme = function (theme: string) {
             // rather than racing a concurrent Mermaid/Vega pass against partial DOM output.
             currentThemeRefresh = currentRender.then(() => {
                 if (isCurrent() && searchUI?.isSearchVisible()) {
+                    if (isDiagramFocusOpen()) {
+                        if (!pendingSearchRefreshAfterDiagramFocus && searchEngine) {
+                            savedSearchIndexBeforeFocusTheme = searchEngine.getCurrentIndex() - 1;
+                        }
+                        pendingSearchRefreshAfterDiagramFocus = true;
+                    }
                     searchUI.refresh({ scroll: false });
                 }
             });
@@ -2373,6 +2553,12 @@ window.updateTheme = function (theme: string) {
                 currentThemeRefresh = Promise.resolve();
                 if (followSnapshot) followSnapshot.renderedTheme = activeTheme;
                 if (searchUI?.isSearchVisible()) {
+                    if (isDiagramFocusOpen()) {
+                        if (!pendingSearchRefreshAfterDiagramFocus && searchEngine) {
+                            savedSearchIndexBeforeFocusTheme = searchEngine.getCurrentIndex() - 1;
+                        }
+                        pendingSearchRefreshAfterDiagramFocus = true;
+                    }
                     searchUI.refresh({ scroll: false });
                 }
                 return;
@@ -2390,6 +2576,12 @@ window.updateTheme = function (theme: string) {
                     if (followSnapshot) followSnapshot.renderedTheme = activeTheme;
                 }
                 if (isCurrent() && searchUI?.isSearchVisible()) {
+                    if (isDiagramFocusOpen()) {
+                        if (!pendingSearchRefreshAfterDiagramFocus && searchEngine) {
+                            savedSearchIndexBeforeFocusTheme = searchEngine.getCurrentIndex() - 1;
+                        }
+                        pendingSearchRefreshAfterDiagramFocus = true;
+                    }
                     searchUI.refresh({ scroll: false });
                 }
             });
@@ -2451,13 +2643,17 @@ function handleAnchorClick(e: Event): void {
     e.preventDefault();
     e.stopPropagation();
 
+    const linkBridge = window.webkit?.messageHandlers.linkClicked;
+    if (!linkBridge) {
+        showLinkOpenFailureNotice(href);
+        return;
+    }
+    saveReadingState();
     try {
-        if (window.webkit?.messageHandlers.linkClicked) {
-            saveReadingState();
-            window.webkit.messageHandlers.linkClicked.postMessage(href);
-        }
+        linkBridge.postMessage(href);
     } catch {
         logToSwift('[Click] bridge error');
+        showLinkOpenFailureNotice(href);
     }
 }
 
@@ -2590,18 +2786,28 @@ window.toggleSearch = function () {
     window.showSearch();
 };
 
-window.showHelp = function () {
+window.showHelp = function (): boolean {
     if (!helpOverlay) {
-        try { helpOverlay = new HelpOverlay(); } catch { return; }
+        try { helpOverlay = new HelpOverlay(); } catch { return false; }
     }
-    helpOverlay.show();
+    try {
+        helpOverlay.show();
+        return true;
+    } catch {
+        return false;
+    }
 };
 window.hideHelp = function () { if (helpOverlay) helpOverlay.hide(); };
-window.toggleHelp = function () {
+window.toggleHelp = function (): boolean {
     if (!helpOverlay) {
-        try { helpOverlay = new HelpOverlay(); } catch { return; }
+        try { helpOverlay = new HelpOverlay(); } catch { return false; }
     }
-    helpOverlay.toggle();
+    try {
+        helpOverlay.toggle();
+        return true;
+    } catch {
+        return false;
+    }
 };
 
 window.addEventListener('afterprint', () => {

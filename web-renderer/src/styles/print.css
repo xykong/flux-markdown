@@ -69,6 +69,39 @@
     overflow: visible !important;
   }
 
+  .source-diff-wrap.source-static-table {
+    display: table !important;
+    width: 100% !important;
+    table-layout: fixed !important;
+  }
+
+  .source-static-row {
+    display: table-row !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .source-static-row > .source-diff-line-num {
+    display: table-cell !important;
+    width: 3.5em !important;
+    height: auto !important;
+    vertical-align: top !important;
+  }
+
+  html[data-line-numbers="false"] .source-static-row > .source-diff-line-num {
+    display: none !important;
+  }
+
+  .source-static-row > .source-diff-line {
+    display: table-cell !important;
+    vertical-align: top !important;
+  }
+
+  .render-diff-block-enter,
+  .render-diff-block-modified {
+    background-color: transparent !important;
+  }
+
   .source-diff-content {
     min-width: 0 !important;
     overflow: visible !important;
