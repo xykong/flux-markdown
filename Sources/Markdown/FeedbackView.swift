@@ -96,30 +96,47 @@ final class FeedbackWindowController {
         window.makeKeyAndOrderFront(nil)
     }
 
-    func showFeatureFallback(copyWriter: (String) -> Bool = { text in
-        NSPasteboard.general.clearContents()
-        return NSPasteboard.general.setString(text, forType: .string)
-    }) {
+    /// Presents shared `.browser` incident recovery when the feature-suggestion URL cannot open,
+    /// without misclaiming a local report exists to copy or save, while offering Copy Link and
+    /// one-click contextual problem reporting (H5-31).
+    func showFeatureFallback(
+        copyWriter: (String) -> Bool = { SafePasteboard.write($0) },
+        presentAlert: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
+        reportIncident: (IncidentDraft) -> Void = { ErrorFeedback.report($0) }
+    ) {
+        let incident = ErrorFeedback.capture(.browser)
         let alert = NSAlert()
-        alert.messageText = feedbackText("Could not open the browser. Copy the report or save it and try again.")
-        alert.informativeText = FeedbackIssueLink.feature.absoluteString
+        alert.messageText = ErrorFeedback.text(incident.displayTitle)
+        alert.informativeText = ErrorFeedback.text(incident.guidance)
         let field = NSTextField(wrappingLabelWithString: FeedbackIssueLink.feature.absoluteString)
         field.isSelectable = true
         field.frame = NSRect(x: 0, y: 0, width: 420, height: 34)
         alert.accessoryView = field
         alert.addButton(withTitle: feedbackText("Copy Link"))
-        alert.addButton(withTitle: feedbackText("Cancel"))
-        if alert.runModal() == .alertFirstButtonReturn {
+        alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
+        alert.addButton(withTitle: feedbackText("Close"))
+        let response = presentAlert(alert)
+        if response == .alertFirstButtonReturn {
             if !copyWriter(FeedbackIssueLink.feature.absoluteString) {
                 let retryAlert = NSAlert()
-                retryAlert.messageText = feedbackText("Could not copy the link. Copy it manually from the text below.")
+                retryAlert.messageText = ErrorFeedback.text(incident.displayTitle)
+                retryAlert.informativeText = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.")
                 let selectable = NSTextField(wrappingLabelWithString: FeedbackIssueLink.feature.absoluteString)
                 selectable.isSelectable = true
                 selectable.frame = NSRect(x: 0, y: 0, width: 420, height: 34)
                 retryAlert.accessoryView = selectable
                 retryAlert.addButton(withTitle: feedbackText("Close"))
-                retryAlert.runModal()
+                retryAlert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
+                if presentAlert(retryAlert) == .alertSecondButtonReturn {
+                    var copyIncident = incident
+                    if copyIncident.steps.count < 12 {
+                        copyIncident.steps.append(IncidentStep(kind: .copy, phase: .failed, date: Date()))
+                    }
+                    reportIncident(IncidentDraft(copyIncident))
+                }
             }
+        } else if response == .alertSecondButtonReturn {
+            reportIncident(IncidentDraft(incident))
         }
     }
 }

@@ -249,6 +249,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     @objc func restorePreviousDocument() {
         guard let previous = previousDocumentSlot else { return }
+        // Commit any unsaved edits in the currently active sample/editor before restoring the prior document (H5-07).
+        commitCurrentEditorText()
+        resourceSelectionRevision &+= 1
         documentSlot = previous
         previousDocumentSlot = nil
         activeModeIndex = 1
@@ -260,14 +263,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         updateFiles()
     }
 
-    /// Exposed internally for unit testing complete replacement of document slot without NSOpenPanel.
-    func applyChosenDocument(_ url: URL) {
-        // Preserve any unsaved edits made in the currently visible sample/document slot BEFORE replacing the editor!
-        commitCurrentEditorText()
-        resourceSelectionRevision &+= 1
-        invalidatePendingZIP(clearStatusMessage: false)
-        do {
-            let snapshot = try FeedbackReproduction.document(url)
+    private func commitChosenDocumentResult(_ result: Result<FeedbackReproduction.Snapshot, Error>, url: URL) {
+        switch result {
+        case .success(let snapshot):
             previousDocumentSlot = nil
             documentSlot = MaterialSlot(
                 text: snapshot.source,
@@ -282,7 +280,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             status.stringValue = ErrorFeedback.text("This is the file selected now, not a verified snapshot from the failure.")
             updateActionAvailability()
             updateFiles()
-        } catch {
+        case .failure:
             // Preserve the previous edited document for explicit restore, clear active selection
             // so Save ZIP and Open Feedback Page cannot act on stale material after a failed replacement.
             if let existing = documentSlot {
@@ -298,11 +296,32 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
     }
 
+    /// Exposed internally for unit testing complete replacement of document slot without NSOpenPanel.
+    func applyChosenDocument(_ url: URL) {
+        // Preserve any unsaved edits made in the currently visible sample/document slot BEFORE replacing the editor!
+        commitCurrentEditorText()
+        resourceSelectionRevision &+= 1
+        invalidatePendingZIP(clearStatusMessage: false)
+        commitChosenDocumentResult(Result { try FeedbackReproduction.document(url) }, url: url)
+    }
+
     @objc private func chooseDocument() {
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         panel.allowedFileTypes = ["md", "markdown", "mdown", "mdx", "txt", "tsv"]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        applyChosenDocument(url)
+        // Read user-chosen replacement document off the main thread so slow volumes cannot freeze the window (H5-12).
+        commitCurrentEditorText()
+        resourceSelectionRevision &+= 1
+        let capturedRev = resourceSelectionRevision
+        invalidatePendingZIP(clearStatusMessage: false)
+        status.stringValue = ErrorFeedback.text("Preparing current document…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try FeedbackReproduction.document(url) }
+            DispatchQueue.main.async {
+                guard let self, self.resourceSelectionRevision == capturedRev else { return }
+                self.commitChosenDocumentResult(result, url: url)
+            }
+        }
     }
 
     /// Exposed internally for deterministic testing of overlapping resource validations and removals.

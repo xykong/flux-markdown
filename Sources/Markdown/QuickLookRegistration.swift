@@ -109,9 +109,9 @@ enum CLIArgumentRouter {
             guard positional.count == 1 || positional.count == 2 else {
                 return .invalid(message: "Usage: FluxMarkdown --export-pdf [--] <input.md> [output.pdf]", mode: "--export-pdf")
             }
-            // Reject conflicting CLI mode flags unless explicitly escaped with `--`.
-            if !hadTerminator && positional.contains(where: { knownModes.contains($0) }) {
-                return .invalid(message: "Conflicting CLI flags; use `--` before filenames starting with `--`.", mode: "--export-pdf")
+            // Reject reserved options and any unescaped `--...` long options unless separated by `--` (H5-19).
+            if !hadTerminator && positional.contains(where: { $0.hasPrefix("--") }) {
+                return .invalid(message: "Unexpected option after --export-pdf; use `--` before filenames starting with `--`.", mode: "--export-pdf")
             }
             guard !positional[0].isEmpty else {
                 return .invalid(message: "Input path must not be empty", mode: "--export-pdf")
@@ -192,6 +192,16 @@ struct QuickLookRepairResult {
             case .timeout: return "signature-timeout"
             case .invalid, .valid: return "signature-invalid"
             }
+        case "launchservices":
+            if parsed.code == -15 { return "launchservices-timeout" }
+            if parsed.code == -1 { return "launchservices-launch" }
+            return "launchservices"
+        case "preview-order":
+            return "preview-order"
+        case "editor-restore":
+            return "editor-restore"
+        case "editor-restore-unconfirmed":
+            return "editor-restore-unconfirmed"
         case "extension-add":
             return "pluginkit-add"
         case "extension-enable":
@@ -214,8 +224,17 @@ struct QuickLookRepairResult {
             if parsed.code == -1 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT)) }
             return CocoaError(.fileReadCorruptFile)
         }
+        if parsed.step == "editor-restore", let code = parsed.code {
+            return NSError(domain: NSOSStatusErrorDomain, code: code)
+        }
+        if parsed.step == "editor-restore-unconfirmed" {
+            return CocoaError(.fileWriteUnknown)
+        }
         if let code = parsed.code {
-            return NSError(domain: NSPOSIXErrorDomain, code: code)
+            if code == -15 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)) }
+            if code == -1 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT)) }
+            // Subprocess exit statuses are not POSIX errno values (H5-21).
+            return NSError(domain: "other", code: code)
         }
         return CocoaError(.fileReadUnknown)
     }
@@ -416,9 +435,37 @@ enum QuickLookRegistration {
         return RegistrationCommandResult(status: status, output: String(decoding: finalData, as: UTF8.self))
     }
 
+    enum SavedOrderState: Equatable {
+        case absent
+        case valid([String])
+        case unreadable
+    }
+
+    private static func isBenignSpotlightScanWarning(_ command: RegistrationCommandResult) -> Bool {
+        // Never downgrade a timeout (-15) or launch failure (-1) to a warning (H5-14).
+        guard command.status > 0 else { return false }
+        let nonEmptyLines = command.output
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !nonEmptyLines.isEmpty else { return false }
+        let saw10822 = nonEmptyLines.contains { $0.contains("-10822") }
+        guard saw10822 else { return false }
+        // Reject mixed failure output where an unrelated error line accompanied -10822.
+        return nonEmptyLines.allSatisfy { line in
+            line.contains("-10822") || line.localizedCaseInsensitiveContains("spotlight") || line.localizedCaseInsensitiveContains("throttle")
+        }
+    }
+
     /// A host/installer operation, never run by the sandboxed extension.
     /// Editor restoration is attempted even when registration fails.
     static func repair(appURL: URL, editors: [String: String], order: [String],
+                       runner: Runner = run,
+                       restore: ([String: String]) -> [String] = { restoreEditors($0) }) -> QuickLookRepairResult {
+        repair(appURL: appURL, editors: editors, orderState: order.isEmpty ? .absent : .valid(order), runner: runner, restore: restore)
+    }
+
+    static func repair(appURL: URL, editors: [String: String], orderState: SavedOrderState,
                        runner: Runner = run,
                        restore: ([String: String]) -> [String] = { restoreEditors($0) }) -> QuickLookRepairResult {
         var result = QuickLookRepairResult()
@@ -436,7 +483,7 @@ enum QuickLookRegistration {
         for (step, executable, args) in commands {
             let command = runner(executable, args)
             if command.status != 0 {
-                if step == "launchservices", command.output.contains("-10822") {
+                if step == "launchservices", isBenignSpotlightScanWarning(command) {
                     result.warnings.append("launchservices-spotlight-scan")
                 } else {
                     result.errors.append("\(step):\(command.status)"); break
@@ -444,23 +491,37 @@ enum QuickLookRegistration {
             }
         }
         if result.errors.isEmpty {
-            // Prioritize this preview provider without changing the default editor.
+            // Prioritize this preview provider without changing the default editor or dropping existing entries (H5-15).
             let preferences = "com.apple.preferences.extensions.QuickLook"
-            var seen = Set([identifier])
-            let others = order.compactMap { value -> String? in
-                let clean = value.trimmingCharacters(in: CharacterSet(charactersIn: "\" \t\n"))
-                guard clean.utf8.count <= 128,
-                      clean.range(of: "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)+$", options: .regularExpression) != nil,
-                      seen.insert(clean).inserted else { return nil }
-                return clean
+            switch orderState {
+            case .unreadable:
+                result.errors.append("preview-order:unreadable")
+            case .absent, .valid:
+                let previousEntries: [String]? = {
+                    if case .valid(let items) = orderState { return items }
+                    return nil
+                }()
+                // Move only our target identifier to index 0; preserve every other existing entry verbatim.
+                let preservedOthers = (previousEntries ?? []).filter { $0 != identifier }
+                let writeOrder = runner("/usr/bin/defaults", ["write", preferences, "displayOrder", "-array", identifier] + preservedOthers)
+                if writeOrder.status != 0 {
+                    result.errors.append("preview-order:\(writeOrder.status)")
+                } else {
+                    let writeFlag = runner("/usr/bin/defaults", ["write", preferences, "userHasOrdered", "-bool", "true"])
+                    if writeFlag.status != 0 {
+                        // Roll back displayOrder when userHasOrdered write fails so both keys remain consistent (H5-15).
+                        if let prior = previousEntries {
+                            _ = runner("/usr/bin/defaults", ["write", preferences, "displayOrder", "-array"] + prior)
+                        } else {
+                            _ = runner("/usr/bin/defaults", ["delete", preferences, "displayOrder"])
+                        }
+                        result.errors.append("preview-order:\(writeFlag.status)")
+                    } else {
+                        let reset = runner("/usr/bin/qlmanage", ["-r"])
+                        if reset.status != 0 { result.warnings.append("cache-reset:\(reset.status)") }
+                    }
+                }
             }
-            for args in [["write", preferences, "displayOrder", "-array", identifier] + others,
-                         ["write", preferences, "userHasOrdered", "-bool", "true"]] {
-                let command = runner("/usr/bin/defaults", args)
-                if command.status != 0 { result.errors.append("preview-order:\(command.status)") }
-            }
-            let reset = runner("/usr/bin/qlmanage", ["-r"])
-            if reset.status != 0 { result.warnings.append("cache-reset:\(reset.status)") }
         }
         result.errors += restore(editors)
         return result
@@ -526,12 +587,24 @@ enum QuickLookRegistration {
         }.joined(separator: "\n")
     }
 
+    static func currentOrderState() -> SavedOrderState {
+        guard let domain = UserDefaults.standard.persistentDomain(forName: "com.apple.preferences.extensions.QuickLook"),
+              let raw = domain["displayOrder"] else {
+            return .absent
+        }
+        guard let list = raw as? [String] else {
+            return .unreadable
+        }
+        return .valid(list)
+    }
+
     static func currentOrder() -> [String] {
-        UserDefaults.standard.persistentDomain(forName: "com.apple.preferences.extensions.QuickLook")?["displayOrder"] as? [String] ?? []
+        if case .valid(let items) = currentOrderState() { return items }
+        return []
     }
 
     static func repairCurrentApp(editors: [String: String]? = nil) -> QuickLookRepairResult {
-        repair(appURL: Bundle.main.bundleURL, editors: editors ?? editorState(), order: currentOrder())
+        repair(appURL: Bundle.main.bundleURL, editors: editors ?? editorState(), orderState: currentOrderState())
     }
 }
 

@@ -335,7 +335,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
 
     private func updateSubmitAvailability() {
-        deleteAttachment.isHidden = !hasPersistedJob()
+        let hasJob = hasPersistedJob()
+        // Bind displayedDeleteJobKey when a persisted job first appears in a window that had no
+        // prior delete target, without silently rebinding an already-displayed key if another
+        // process or window swaps the job underneath this window (H5-09, H03).
+        if hasJob && displayedDeleteJobKey == nil && !displayedDeleteJobCorrupt {
+            syncDisplayedDeleteJobBinding()
+        }
+        deleteAttachment.isHidden = !hasJob
         if uploadTask != nil {
             submit.isEnabled = false
             return

@@ -223,6 +223,7 @@ struct MarkdownApp: App {
     @ObservedObject var preference = AppearancePreference.shared
     @ObservedObject private var readingJourney=ReadingJourneyStore.shared
     @ObservedObject private var feedbackFollowUp = FeedbackFollowUpController.shared
+    @ObservedObject private var quickLookSelfTest = QuickLookSelfTest.shared
 
     var body: some Scene {
         WindowGroup {
@@ -309,7 +310,8 @@ struct MarkdownApp: App {
                 
                 Button(ErrorFeedback.text("My Feedback") + (feedbackFollowUp.unreadCount > 0 ? " (\(feedbackFollowUp.unreadCount))" : "")) { feedbackFollowUp.show() }
 
-                Button(NSLocalizedString("Test Quick Look", comment: "QuickLook self-test")) { QuickLookSelfTest.shared.show() }
+                Button(NSLocalizedString("Test Quick Look", comment: "QuickLook self-test")) { quickLookSelfTest.show() }
+                    .disabled(quickLookSelfTest.isRunning)
 
                 Button(action: GitHubStar.showRepository) {
                     Label(NSLocalizedString("Star on GitHub", comment: "Support project"), systemImage: "star")

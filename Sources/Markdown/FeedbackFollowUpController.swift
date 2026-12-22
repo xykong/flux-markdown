@@ -152,6 +152,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
 
     private let now: () -> Date
     private let file: URL
+    private let defaults: UserDefaults
+    private let attachmentJobsProvider: () -> [FeedbackAttachmentJob]
     private let github: FeedbackGitHubClient
     private let openURL: (URL) -> Bool
     private let systemNotificationsAvailable: Bool
@@ -160,7 +162,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var syncGeneration = 0
     private var activeRefreshTask: Task<Void, Never>?
     private var linkingIncidents = Set<UUID>()
-    private var historyUnavailable = false
+    @Published private(set) var historyUnavailable = false
+    @Published private(set) var hasUnsavedSessionChanges = false
     private var window: NSWindow?
     private var jobsObserver: NSObjectProtocol?
     private var inFlightNotificationIDs = Set<String>()
@@ -182,12 +185,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     }
 
     private var notifiedLog: [String] {
-        get { UserDefaults.standard.stringArray(forKey: "feedback.notifiedReplies") ?? [] }
-        set { UserDefaults.standard.set(Array(newValue.suffix(1000)), forKey: "feedback.notifiedReplies") }
+        get { defaults.stringArray(forKey: "feedback.notifiedReplies") ?? [] }
+        set { defaults.set(Array(newValue.suffix(1000)), forKey: "feedback.notifiedReplies") }
     }
 
     private var effectiveEnabled: Bool {
-        let current = UserDefaults.standard.bool(forKey: "feedback.followReplies")
+        let current = defaults.bool(forKey: "feedback.followReplies")
         if current != followRepliesEnabled { followRepliesEnabled = current }
         return current
     }
@@ -198,16 +201,20 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         file: URL = SharedPreferenceStore.applicationSupportDirectory().appendingPathComponent("feedback-follow-up.json"),
         session: URLSession = URLSession(configuration: .ephemeral),
         openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
-        now: @escaping () -> Date = Date.init
+        now: @escaping () -> Date = Date.init,
+        defaults: UserDefaults = .standard,
+        attachmentJobsProvider: @escaping () -> [FeedbackAttachmentJob] = { FeedbackAttachmentJob.allMetadata() }
     ) {
         self.file = file
+        self.defaults = defaults
+        self.attachmentJobsProvider = attachmentJobsProvider
         self.github = FeedbackGitHubClient(session: session, now: now)
         self.openURL = openURL
         self.now = now
         self.systemNotificationsAvailable = Bundle.main.bundleIdentifier == "com.xykong.Markdown"
         super.init()
-        UserDefaults.standard.register(defaults: ["feedback.followReplies": true])
-        followRepliesEnabled = UserDefaults.standard.bool(forKey: "feedback.followReplies")
+        defaults.register(defaults: ["feedback.followReplies": true])
+        followRepliesEnabled = defaults.bool(forKey: "feedback.followReplies")
         if FileManager.default.fileExists(atPath: file.path) {
             do { state = try FeedbackFollowUpState.load(from: file) }
             catch {
@@ -234,7 +241,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     }
 
     func reloadAttachmentJobs() {
-        attachmentJobs = FeedbackAttachmentJob.allMetadata()
+        attachmentJobs = attachmentJobsProvider()
     }
 
     func start() {
@@ -260,11 +267,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     }
 
     func enable(_ value: Bool) {
-        let currentStored = UserDefaults.standard.bool(forKey: "feedback.followReplies")
+        let currentStored = defaults.bool(forKey: "feedback.followReplies")
         if value == followRepliesEnabled && value == currentStored {
             return
         }
-        UserDefaults.standard.set(value, forKey: "feedback.followReplies")
+        defaults.set(value, forKey: "feedback.followReplies")
         followRepliesEnabled = value
         activeRefreshTask?.cancel()
         activeRefreshTask = nil
@@ -302,21 +309,53 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
     }
 
+    /// Retries loading on-disk history after an initial read failure, merging any in-memory reports
+    /// and associations gathered during the outage before atomically saving (H5-18).
+    @discardableResult
+    func retryLoadHistoryAndMerge() -> Bool {
+        guard historyUnavailable else { return true }
+        do {
+            if FileManager.default.fileExists(atPath: file.path) {
+                let recovered = try FeedbackFollowUpState.load(from: file)
+                state.mergeRecoveredDiskHistory(recovered)
+            }
+            historyUnavailable = false
+            if persist() {
+                hasUnsavedSessionChanges = false
+                status = ErrorFeedback.text("Feedback history restored and merged with this session.")
+                return true
+            }
+            return false
+        } catch {
+            historyUnavailable = true
+            status = ErrorFeedback.text("Feedback history could not be loaded. Your reports have not been overwritten.")
+            return false
+        }
+    }
+
     @discardableResult private func persist() -> Bool {
-        // Never replace an unreadable history with an empty state.
-        if historyUnavailable { return false }
+        // Never replace an unreadable history with an empty state (H5-18).
+        if historyUnavailable {
+            hasUnsavedSessionChanges = true
+            status = ErrorFeedback.text("Unsaved changes in this session could not be written until feedback history is reloaded.")
+            return false
+        }
         state.compactForStorage()
         do { try state.save(to: file) }
         catch {
+            hasUnsavedSessionChanges = true
             status = ErrorFeedback.text("Could not save feedback reminders. Keep this window open and try again.")
             return false
         }
+        hasUnsavedSessionChanges = false
         NSApp?.dockTile.badgeLabel = unreadCount > 0 ? String(unreadCount) : nil
         return true
     }
 
     func open(_ item: FeedbackUnreadReply) {
         if state.activate(item, open: openURL) {
+            // Clear any stale failed-copy fallback associated with the newly opened reply row (H5-25).
+            dismissFailedCopyLink(forItemID: item.id)
             persist()
             // Only this activated comment is acknowledged. Dismissing a banner never calls this path.
             if systemNotificationsAvailable {
@@ -593,6 +632,11 @@ private struct FeedbackFollowUpView: View {
             Text(ErrorFeedback.text("Checks public GitHub Issues while FluxMarkdown is running. Replies missed while offline are checked next time. Unread markers clear only when you click a reply.")).font(.caption)
             HStack {
                 Button(ErrorFeedback.text("Check Now")) { controller.refresh(force: true) }
+                if controller.historyUnavailable {
+                    Button(ErrorFeedback.text("Reload Feedback History")) {
+                        _ = controller.retryLoadHistoryAndMerge()
+                    }
+                }
                 Button(ErrorFeedback.text("Enable System Notifications…")) { controller.askNotifications() }
                 if controller.notificationsDenied {
                     Button(ErrorFeedback.text("Open Notification Settings…")) { controller.openNotificationSettings() }

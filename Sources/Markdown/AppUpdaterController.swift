@@ -38,6 +38,12 @@ final class UpdateErrorUserDriver: SPUStandardUserDriver {
             if shouldPrepareMaterialsAfterAcknowledgement { ErrorFeedback.prepareMaterials(draft) }
         }
         if response == .alertFirstButtonReturn, !openURL(Self.downloadURL) {
+            // Record the browser-launch failure step on the update incident so reporting from
+            // the fallback dialog preserves both the original update error and the download-page failure (H5-30).
+            if draft.incident.steps.count < 12 {
+                draft.incident.steps.append(IncidentStep(kind: .browser, phase: .failed, date: Date()))
+            }
+            draft.incident.stage = "open-download-page"
             // Preserve the update incident context and offer contextual reporting right from
             // the manual-download browser failure dialog, while keeping Sparkle acknowledgement once.
             let fallback = NSAlert()
@@ -50,6 +56,10 @@ final class UpdateErrorUserDriver: SPUStandardUserDriver {
             let fallbackResponse = presentAlert(fallback)
             if fallbackResponse == .alertFirstButtonReturn {
                 if !copyToPasteboard(Self.downloadURL.absoluteString) {
+                    if draft.incident.steps.count < 12 {
+                        draft.incident.steps.append(IncidentStep(kind: .copy, phase: .failed, date: Date()))
+                    }
+                    draft.incident.stage = "copy-download-link"
                     // Clipboard write failed: present explicit failure guidance with selectable URL,
                     // a working bounded retry, Close, and Report.
                     let retryAlert = NSAlert()
@@ -62,6 +72,9 @@ final class UpdateErrorUserDriver: SPUStandardUserDriver {
                     let retryResponse = presentAlert(retryAlert)
                     if retryResponse == .alertFirstButtonReturn {
                         if !copyToPasteboard(Self.downloadURL.absoluteString) {
+                            if draft.incident.steps.count < 12 {
+                                draft.incident.steps.append(IncidentStep(kind: .copy, phase: .failed, date: Date()))
+                            }
                             // Keep selectable download URL visible with explicit feedback on second clipboard rejection.
                             let finalAlert = NSAlert()
                             finalAlert.messageText = NSLocalizedString("Could Not Open Download Page", comment: "Browser launch failure")

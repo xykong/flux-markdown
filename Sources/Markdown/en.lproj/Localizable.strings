@@ -450,3 +450,11 @@
 "Could not start the system code-signature check. Try repairing Quick Look again." = "Could not start the system code-signature check. Try repairing Quick Look again.";
 "collapsed" = "collapsed";
 "expanded" = "expanded";
+
+/* Round 5 Host App Error Guidance, Follow-up History & Accessibility */
+"HTML export exceeded the 64 MB size limit. Export as PDF instead, or reduce embedded image sizes." = "HTML export exceeded the 64 MB size limit. Export as PDF instead, or reduce embedded image sizes.";
+"Images changed while preparing the HTML export. Reload the document and try exporting again." = "Images changed while preparing the HTML export. Reload the document and try exporting again.";
+"Reload Feedback History" = "Reload Feedback History";
+"Feedback history restored and merged with this session." = "Feedback history restored and merged with this session.";
+"Unsaved changes in this session could not be written until feedback history is reloaded." = "Unsaved changes in this session could not be written until feedback history is reloaded.";
+"PDF Font Size" = "PDF Font Size";

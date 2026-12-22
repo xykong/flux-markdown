@@ -75,8 +75,11 @@ final class StarReminderSession: ObservableObject {
             timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
         }
     }
-    func rendering() { ready = false; generation += 1 }
+    func rendering() { ready = false; stableSeconds = 0; probing = false; generation += 1 }
+    func pauseForRendererLoss() { ready = false; stableSeconds = 0; probing = false; generation += 1 }
     func rendered() { ready = true }
+    var isReadyForTesting: Bool { ready }
+    var stableSecondsForTesting: TimeInterval { stableSeconds }
     func cancelOpportunity() { attempted = true; generation += 1 }
     func invalidate() { generation += 1; timer?.invalidate(); timer = nil; StarReminderStore.shared.dismiss(id) }
     deinit { timer?.invalidate() }

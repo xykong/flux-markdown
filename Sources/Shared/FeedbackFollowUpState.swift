@@ -67,6 +67,42 @@ struct FeedbackFollowUpState: Codable {
     mutating func untrack(incident: UUID) {
         reports.removeAll { $0.incident == incident && $0.issue == nil }
     }
+    /// Merges recovered on-disk history with in-memory reports/associations collected during a temporary outage (H5-18).
+    mutating func mergeRecoveredDiskHistory(_ disk: FeedbackFollowUpState) {
+        var merged = disk
+        for sessionReport in reports {
+            if let existingIdx = merged.reports.firstIndex(where: { $0.incident == sessionReport.incident }) {
+                if merged.reports[existingIdx].issue == nil, let sessionIssue = sessionReport.issue,
+                   !merged.reports.contains(where: { $0.incident != sessionReport.incident && $0.issue?.number == sessionIssue.number }) {
+                    merged.reports[existingIdx].issue = sessionIssue
+                }
+                merged.reports[existingIdx].acknowledged.formUnion(sessionReport.acknowledged)
+                if let sw = sessionReport.acknowledgedThroughID {
+                    merged.reports[existingIdx].acknowledgedThroughID = max(merged.reports[existingIdx].acknowledgedThroughID ?? sw, sw)
+                }
+                if let sd = sessionReport.lastReplyDate {
+                    if let dd = merged.reports[existingIdx].lastReplyDate {
+                        merged.reports[existingIdx].lastReplyDate = max(dd, sd)
+                    } else {
+                        merged.reports[existingIdx].lastReplyDate = sd
+                    }
+                }
+                if let issue = merged.reports[existingIdx].issue {
+                    merged.merge(number: issue.number, replies: sessionReport.replies)
+                }
+            } else {
+                var candidate = sessionReport
+                if let issue = candidate.issue,
+                   merged.reports.contains(where: { $0.issue?.number == issue.number }) {
+                    candidate.issue = nil
+                    candidate.replies = []
+                }
+                merged.reports.append(candidate)
+            }
+        }
+        merged.compactForStorage()
+        self = merged
+    }
     mutating func associate(incident: UUID, candidates: [FeedbackIssue], manual: Bool = false) throws {
         let matches = candidates.filter { issue in
             guard issue.number > 0 else { return false }

@@ -16,7 +16,15 @@ case .repairQuickLook(let editorStateJSON):
     if let json = editorStateJSON {
         guard let data = json.data(using: .utf8),
               let state = try? JSONSerialization.jsonObject(with: data) as? [String: String],
-              QuickLookRegistration.validEditorState(state) else { exit(2) }
+              QuickLookRegistration.validEditorState(state) else {
+            fputs("""
+            Error: invalid --editor-state value.
+            Expected a JSON object mapping Markdown UTIs (net.daringfireball.markdown, public.markdown, net.ia.markdown) to valid bundle identifiers.
+            Next step: generate a valid snapshot with `FluxMarkdown --default-md-state`, or omit `--editor-state` to preserve the current default editors automatically.
+
+            """, stderr)
+            exit(2)
+        }
         editors = state
     }
     let result = QuickLookRegistration.repairCurrentApp(editors: editors)

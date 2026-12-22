@@ -2,7 +2,6 @@ import AppKit
 import Foundation
 import WebKit
 import XCTest
-@testable import FluxMarkdown
 
 /// Comprehensive regression tests for Round 5 Codex Slice 2 & shared-core findings
 /// (S5-01..S5-35, H5-01, H5-08..H5-13, H5-16, H5-22, H5-24, B5-35, B5-36).

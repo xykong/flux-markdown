@@ -1,9 +1,17 @@
 import AppKit
+import Combine
 import QuickLookUI
 
 /// User-initiated actual QuickLook preview. No default editor changes, cache deletion or content collection.
-final class QuickLookSelfTest {
+final class QuickLookSelfTest: ObservableObject {
+    enum Outcome: Equatable {
+        case passed
+        case unconfirmed
+        case alreadyRunning
+    }
+
     static let shared = QuickLookSelfTest()
+    @Published private(set) var isRunning = false
     private var window: NSWindow?
     private var preview: QLPreviewView?
     private var directory: URL?
@@ -11,11 +19,32 @@ final class QuickLookSelfTest {
     private var runID = UUID()
     private var runStartDate = Date()
     private var generation = UUID()
-    private var completion: ((Bool) -> Void)?
+    private var completion: ((Outcome) -> Void)?
     private var attempts = 0
 
+    @discardableResult
+    func bringToFrontIfRunning() -> Bool {
+        guard isRunning else { return false }
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        return true
+    }
+
     func start(probeToken: UUID = UUID(), completion: @escaping (Bool) -> Void) {
-        guard self.completion == nil else { completion(false); return }
+        startWithOutcome(probeToken: probeToken) { outcome in
+            completion(outcome == .passed)
+        }
+    }
+
+    func startWithOutcome(probeToken: UUID = UUID(), completion: @escaping (Outcome) -> Void) {
+        // Distinguish an already-running self-test from a failure so re-triggering brings the
+        // active test window forward instead of presenting a false failure alert (H5-32).
+        guard self.completion == nil else {
+            _ = bringToFrontIfRunning()
+            completion(.alreadyRunning)
+            return
+        }
+        isRunning = true
         self.completion = completion
         generation = UUID()
         runID = UUID()
@@ -85,6 +114,7 @@ final class QuickLookSelfTest {
 
     private func finish(_ passed: Bool) {
         let completion = self.completion; self.completion = nil
+        isRunning = false
         generation = UUID()
         preview?.close(); preview = nil
         window?.close(); window = nil
@@ -93,19 +123,34 @@ final class QuickLookSelfTest {
         UserDefaults.standard.set(passed ? "rendered" : "unconfirmed", forKey: "quickLookLastProbeResult")
         UserDefaults.standard.set(Date(), forKey: "quickLookLastProbeDate")
         UserDefaults.standard.set(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString"), forKey: "quickLookLastProbeVersion")
-        completion?(passed)
+        completion?(passed ? .passed : .unconfirmed)
     }
 
-    func show() {
-        start { passed in
-            if !passed {
-                ErrorFeedback.present(ErrorFeedback.capture(.quickLook), recoveryTitle: "Try Again", recovery: { self.show() })
+    /// Test hook to simulate an active run without launching QLPreviewView or writing UserDefaults.
+    func setRunningForTesting(_ active: Bool) {
+        isRunning = active
+        completion = active ? { _ in } : nil
+    }
+
+    func show(presentFailure: ((ErrorIncident) -> Void)? = nil) {
+        if bringToFrontIfRunning() { return }
+        startWithOutcome { outcome in
+            switch outcome {
+            case .alreadyRunning:
                 return
+            case .unconfirmed:
+                let incident = ErrorFeedback.capture(.quickLook)
+                if let presentFailure {
+                    presentFailure(incident)
+                } else {
+                    ErrorFeedback.present(incident, recoveryTitle: "Try Again", recovery: { self.show() })
+                }
+            case .passed:
+                let alert = NSAlert()
+                alert.messageText = NSLocalizedString("Quick Look preview verified", comment: "QuickLook probe result")
+                alert.informativeText = NSLocalizedString("The installed extension rendered the test document. Your default editor was preserved.", comment: "QuickLook probe guidance")
+                alert.runModal()
             }
-            let alert = NSAlert()
-            alert.messageText = NSLocalizedString(passed ? "Quick Look preview verified" : "Quick Look preview not confirmed", comment: "QuickLook probe result")
-            alert.informativeText = NSLocalizedString(passed ? "The installed extension rendered the test document. Your default editor was preserved." : "The test did not confirm a rendered preview. Include Quick Look diagnostics when reporting this issue.", comment: "QuickLook probe guidance")
-            alert.runModal()
         }
     }
 }

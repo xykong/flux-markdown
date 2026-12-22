@@ -170,15 +170,34 @@ struct WindowAccessor: NSViewRepresentable {
         coordinator.stopMonitoring()
     }
 
-    @discardableResult static func applyPendingSearchPlacement(to window: NSWindow, for url: URL) -> CGRect? {
-        guard let placement = DocumentWindowPlacementStore.shared.consume(for: url), !isInFullScreenContext(window) else { return nil }
-        let screens = NSScreen.screens.compactMap { screen -> SearchWindowPlacement.Screen? in
+    @discardableResult
+    static func applyPendingSearchPlacement(
+        to window: NSWindow,
+        for url: URL,
+        store: DocumentWindowPlacementStore = .shared,
+        fullScreenContextProvider: ((NSWindow) -> Bool)? = nil,
+        multiTabContextProvider: ((NSWindow) -> Bool)? = nil,
+        screensProvider: (() -> [SearchWindowPlacement.Screen])? = nil
+    ) -> CGRect? {
+        let isFullScreen = fullScreenContextProvider ?? isInFullScreenContext
+        let isMultiTab = multiTabContextProvider ?? isInMultiTabGroup
+        // Do NOT consume or report `.restoring` when the target window cannot be moved
+        // (full-screen or part of an existing multi-tab group, H5-17).
+        guard !isFullScreen(window), !isMultiTab(window) else { return nil }
+        let screens = screensProvider?() ?? NSScreen.screens.compactMap { screen -> SearchWindowPlacement.Screen? in
             guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
             return .init(id: id.uint32Value, visibleFrame: screen.visibleFrame)
         }
-        guard let frame = placement.fittedFrame(screens: screens) else { return nil }
+        guard let placement = store.consume(for: url),
+              let frame = placement.fittedFrame(screens: screens) else { return nil }
         if !initializedWindows.contains(window) { preAttachSearchFrames.setObject(NSValue(rect: frame), forKey: window) }
-        applyFrameApplications(to: window, targetFrame: frame, visibleFrames: screens.map(\.visibleFrame))
+        applyFrameApplications(
+            to: window,
+            targetFrame: frame,
+            visibleFrames: screens.map(\.visibleFrame),
+            fullScreenContextProvider: isFullScreen,
+            multiTabContextProvider: isMultiTab
+        )
         return frame
     }
 

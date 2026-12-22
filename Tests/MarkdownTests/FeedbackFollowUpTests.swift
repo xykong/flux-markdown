@@ -213,15 +213,23 @@ extension FeedbackFollowUpTests {
 
 extension FeedbackFollowUpTests {
     @MainActor func testFeedbackDialogHasNoMenuAndOnlyShowsFailureRecoveryAfterFailure() async throws {
-        let draft = IncidentDraft(ErrorIncident(kind: .math, source: .app))
-        let controller = IncidentReportWindow(draft: draft)
-        controller.updateStatus(failed: false)
-        let window = try XCTUnwrap(controller.window)
-        window.contentView?.layoutSubtreeIfNeeded()
+        // Without a captured document, default submission does not falsely require an unavailable attachment (S5-26/H5-16).
+        let noDocDraft = IncidentDraft(ErrorIncident(kind: .update, source: .app))
+        let noDocController = IncidentReportWindow(draft: noDocDraft)
+        defer { noDocController.window?.close() }
         func visibleButtons(_ view: NSView) -> [NSButton] {
             if view.isHidden { return [] }
             return (view as? NSButton).map { [$0] } ?? view.subviews.flatMap(visibleButtons)
         }
+        let noDocTitles = visibleButtons(try XCTUnwrap(noDocController.window?.contentView)).map(\.title)
+        XCTAssertTrue(noDocTitles.contains(ErrorFeedback.text("Continue Without Attachment…")))
+
+        let draft = IncidentDraft(ErrorIncident(kind: .math, source: .app))
+        draft.materialContext = .captured(document: "# Sample\n$x$", url: nil, first: 2, last: 2)
+        let controller = IncidentReportWindow(draft: draft)
+        controller.updateStatus(failed: false)
+        let window = try XCTUnwrap(controller.window)
+        window.contentView?.layoutSubtreeIfNeeded()
         let titles = visibleButtons(window.contentView!).map(\.title)
         XCTAssertTrue(titles.contains(ErrorFeedback.text("Upload Attachment and Continue…")))
         XCTAssertTrue(titles.contains(ErrorFeedback.text("Cancel")))

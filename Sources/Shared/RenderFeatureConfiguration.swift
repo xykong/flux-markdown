@@ -59,6 +59,29 @@ enum RenderExecutionPolicy {
             && lastCommittedNativeGeneration == requestedNativeGeneration
     }
 
+    /// True ONLY when a navigation failure callback belongs to the currently active renderer load/retry,
+    /// preventing a cancelled/superseded navigation A from cancelling retry B's timeout protection (H5-05).
+    static func shouldHandleNavigationFailure(
+        failingNavigationID: ObjectIdentifier?,
+        activeNavigationID: ObjectIdentifier?,
+        hasExplicitNavigationObject: Bool,
+        error: Error
+    ) -> Bool {
+        if let failingNavigationID {
+            if let activeNavigationID {
+                return failingNavigationID == activeNavigationID
+            }
+            if hasExplicitNavigationObject {
+                return false
+            }
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled && !hasExplicitNavigationObject {
+            return false
+        }
+        return true
+    }
+
     /// Notices retired upon a clean render commit. `.reload` notices are retired ONLY when the
     /// committed render came from a successful disk read whose read generation supersedes the latest read (H12).
     static func retiredNoticeKindsOnRenderCommit(
@@ -137,10 +160,11 @@ enum HostReloadPolicy {
         changedDuringRead: Bool,
         pendingReloadWhileReading: Bool,
         lastObservedDiskRevision: BoundedFileReader.FileRevisionSnapshot?,
-        internalRetryCount: Int
+        internalRetryCount: Int,
+        unverifiedWritePending: Bool = false
     ) -> HostReloadDecision {
         let dirtyDifferentRevision = pendingReloadWhileReading && (
-            lastObservedDiskRevision == nil || readRevision == nil || lastObservedDiskRevision != readRevision
+            unverifiedWritePending || lastObservedDiskRevision == nil || readRevision == nil || lastObservedDiskRevision != readRevision
         )
         guard changedDuringRead || dirtyDifferentRevision else {
             return .commit

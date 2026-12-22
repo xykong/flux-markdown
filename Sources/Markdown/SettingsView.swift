@@ -109,7 +109,8 @@ struct SettingsView: View {
                                 PreferenceSaveFailureBanner(
                                     incident: incident,
                                     onRetry: { _ = preference.retrySaveSharedPreferences() },
-                                    onReport: { ErrorFeedback.report(IncidentDraft(incident), review: true) }
+                                    onReport: { ErrorFeedback.report(IncidentDraft(incident)) },
+                                    onReview: { ErrorFeedback.report(IncidentDraft(incident), review: true) }
                                 )
                             }
                             switch tab {
@@ -596,7 +597,7 @@ struct EditorSettingsView: View {
                     Divider()
 
                     HStack(spacing: 8) {
-                        Text("A").font(.system(size: 11)).foregroundColor(.secondary)
+                        Text("A").font(.system(size: 11)).foregroundColor(.secondary).accessibilityHidden(true)
                         Slider(
                             value: Binding(
                                 get: { preference.baseFontSize },
@@ -606,7 +607,9 @@ struct EditorSettingsView: View {
                             step: 1
                         )
                         .accentColor(.accentColor)
-                        Text("A").font(.system(size: 20)).foregroundColor(.secondary)
+                        .accessibilityLabel(Text(NSLocalizedString("Font Size", comment: "Font size label")))
+                        .accessibilityValue(Text("\(Int(preference.baseFontSize))px"))
+                        Text("A").font(.system(size: 20)).foregroundColor(.secondary).accessibilityHidden(true)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
@@ -641,7 +644,7 @@ struct EditorSettingsView: View {
                     Divider()
 
                     HStack(spacing: 8) {
-                        Text("A").font(.system(size: 11)).foregroundColor(.secondary)
+                        Text("A").font(.system(size: 11)).foregroundColor(.secondary).accessibilityHidden(true)
                         Slider(
                             value: Binding(
                                 get: { preference.finderPaneFontSize },
@@ -651,7 +654,9 @@ struct EditorSettingsView: View {
                             step: 1
                         )
                         .accentColor(.accentColor)
-                        Text("A").font(.system(size: 20)).foregroundColor(.secondary)
+                        .accessibilityLabel(Text(NSLocalizedString("Finder Preview Font Size", comment: "Finder pane font size section title")))
+                        .accessibilityValue(Text("\(Int(preference.finderPaneFontSize))px"))
+                        Text("A").font(.system(size: 20)).foregroundColor(.secondary).accessibilityHidden(true)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
@@ -743,6 +748,7 @@ private struct PreferenceSaveFailureBanner: View {
     let incident: ErrorIncident
     let onRetry: () -> Void
     let onReport: () -> Void
+    let onReview: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -752,9 +758,14 @@ private struct PreferenceSaveFailureBanner: View {
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            Text(ErrorFeedback.disclosure)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
                 Button(ErrorFeedback.text("Try Again"), action: onRetry)
                 Button(ErrorFeedback.text("Report This Problem"), action: onReport)
+                Button(ErrorFeedback.text("Review Feedback…"), action: onReview)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

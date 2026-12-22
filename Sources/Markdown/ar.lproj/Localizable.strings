@@ -445,3 +445,11 @@
 "Could not start the system code-signature check. Try repairing Quick Look again." = "تعذّر بدء فحص توقيع الشيفرة في النظام. حاول إصلاح المعاينة السريعة مرة أخرى.";
 "collapsed" = "مطوي";
 "expanded" = "موسّع";
+
+/* Round 5 Host App Error Guidance, Follow-up History & Accessibility */
+"HTML export exceeded the 64 MB size limit. Export as PDF instead, or reduce embedded image sizes." = "تجاوز تصدير HTML حد الحجم البالغ 64 ميجابايت. صدّر بصيغة PDF بدلاً من ذلك أو قلّل حجم الصور المضمّنة.";
+"Images changed while preparing the HTML export. Reload the document and try exporting again." = "تغيّرت الصور أثناء تجهيز تصدير HTML. أعد تحميل المستند ثم حاول التصدير مرة أخرى.";
+"Reload Feedback History" = "إعادة تحميل سجل الملاحظات";
+"Feedback history restored and merged with this session." = "تمت استعادة سجل الملاحظات ودمجه مع هذه الجلسة.";
+"Unsaved changes in this session could not be written until feedback history is reloaded." = "لا يمكن حفظ التغييرات غير المحفوظة في هذه الجلسة حتى تتم إعادة تحميل سجل الملاحظات.";
+"PDF Font Size" = "حجم خط PDF";

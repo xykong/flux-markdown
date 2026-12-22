@@ -450,3 +450,11 @@
 "Could not start the system code-signature check. Try repairing Quick Look again." = "No se pudo iniciar la comprobación de firma de código del sistema. Intenta reparar Vista rápida de nuevo.";
 "collapsed" = "contraído";
 "expanded" = "expandido";
+
+/* Round 5 Host App Error Guidance, Follow-up History & Accessibility */
+"HTML export exceeded the 64 MB size limit. Export as PDF instead, or reduce embedded image sizes." = "La exportación HTML superó el límite de 64 MB. Exporte como PDF o reduzca el tamaño de las imágenes incrustadas.";
+"Images changed while preparing the HTML export. Reload the document and try exporting again." = "Las imágenes cambiaron mientras se preparaba la exportación HTML. Vuelva a cargar el documento e inténtelo de nuevo.";
+"Reload Feedback History" = "Recargar historial de comentarios";
+"Feedback history restored and merged with this session." = "Historial de comentarios restaurado y combinado con esta sesión.";
+"Unsaved changes in this session could not be written until feedback history is reloaded." = "Los cambios sin guardar de esta sesión no se pueden escribir hasta recargar el historial de comentarios.";
+"PDF Font Size" = "Tamaño de fuente PDF";

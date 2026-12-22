@@ -450,3 +450,11 @@
 "Could not start the system code-signature check. Try repairing Quick Look again." = "无法启动系统代码签名检查。请重试修复快速查看。";
 "collapsed" = "已折叠";
 "expanded" = "已展开";
+
+/* Round 5 Host App Error Guidance, Follow-up History & Accessibility */
+"HTML export exceeded the 64 MB size limit. Export as PDF instead, or reduce embedded image sizes." = "HTML 导出超出了 64 MB 大小限制。请改用导出 PDF，或减小内嵌图片体积。";
+"Images changed while preparing the HTML export. Reload the document and try exporting again." = "准备 HTML 导出期间图片已发生变化。请重新加载文档后再试。";
+"Reload Feedback History" = "重新加载反馈历史";
+"Feedback history restored and merged with this session." = "已恢复反馈历史并与本次会话合并。";
+"Unsaved changes in this session could not be written until feedback history is reloaded." = "重新加载反馈历史前，本次会话的新增记录暂未写入磁盘。";
+"PDF Font Size" = "PDF 字体大小";
