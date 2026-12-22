@@ -119,6 +119,11 @@ final class SettingsHistoryStore {
     private let appVersion: String
     private var pending: [String: SettingChange] = [:]
     private var scheduled: DispatchWorkItem?
+    private let pendingLock = NSLock()
+    private var queuedMutationCount = 0
+    private var hasDirtyState = false
+    /// Optional test hook invoked on the serial history queue right before atomic disk persistence (Q10-05).
+    var beforeWriteForTesting: (() -> Void)?
     /// Tracks when an existing settings-history file failed to read/decode on init so routine
     /// startup/setting writes never silently overwrite a temporarily unreadable or future-schema file (H8-23).
     private var unreadableExistingFile = false
@@ -163,10 +168,16 @@ final class SettingsHistoryStore {
         guard DiagnosticSettings.defaults[key] != nil else { return }
         let old = DiagnosticSettings.value(oldValue, key: key)
         let new = DiagnosticSettings.value(newValue, key: key)
+        pendingLock.lock()
+        queuedMutationCount += 1
+        pendingLock.unlock()
         queue.async {
             self.recordUnsafe(key: key, old: old, new: new, source: source,
                               oldWasDefault: oldWasDefault, date: date)
             self.scheduleWrite()
+            self.pendingLock.lock()
+            self.queuedMutationCount = max(0, self.queuedMutationCount - 1)
+            self.pendingLock.unlock()
         }
     }
 
@@ -194,8 +205,14 @@ final class SettingsHistoryStore {
 
     func observe(settings: [String: Any]) {
         let safe = DiagnosticSettings.sanitize(settings)
+        pendingLock.lock()
+        queuedMutationCount += 1
+        pendingLock.unlock()
         queue.async {
             if self.observeUnsafe(safe) { self.scheduleWrite() }
+            self.pendingLock.lock()
+            self.queuedMutationCount = max(0, self.queuedMutationCount - 1)
+            self.pendingLock.unlock()
         }
     }
 
@@ -215,19 +232,45 @@ final class SettingsHistoryStore {
     func startSession(settings: [String: Any], environment: [String: String]) {
         let safe = DiagnosticSettings.sanitize(settings)
         let env = DiagnosticEnvironment.sanitize(environment)
+        pendingLock.lock()
+        queuedMutationCount += 1
+        pendingLock.unlock()
         queue.async {
             self.observeUnsafe(safe)
             self.state.startups.append(DiagnosticStartup(session: self.session, date: Date(),
                                                          environment: env, settings: safe))
             self.scheduleWrite()
+            self.pendingLock.lock()
+            self.queuedMutationCount = max(0, self.queuedMutationCount - 1)
+            self.pendingLock.unlock()
         }
     }
 
     private func scheduleWrite() {
         scheduled?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.writeUnsafe() }
+        pendingLock.lock()
+        hasDirtyState = true
+        pendingLock.unlock()
+        weak var weakWork: DispatchWorkItem?
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if let current = weakWork, self.scheduled === current {
+                self.scheduled = nil
+            }
+            _ = self.writeUnsafe()
+        }
+        weakWork = work
         scheduled = work
         queue.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    /// True when queued or debounced settings-history edits have not yet been written to disk (Q10-11).
+    /// Lock-based so querying it never blocks the main thread behind slow disk I/O.
+    var hasPendingWrites: Bool {
+        pendingLock.lock()
+        let pendingNow = queuedMutationCount > 0 || hasDirtyState
+        pendingLock.unlock()
+        return pendingNow
     }
 
     func flush() {
@@ -238,17 +281,45 @@ final class SettingsHistoryStore {
         }
     }
 
-    /// Flushes pending settings history writes off the main thread (H9-38).
-    func flushAsync(completion: (() -> Void)? = nil) {
+    /// Flushes pending settings history writes off the main thread with an optional bounded
+    /// deadline so quit/restart timeouts cover BOTH plist and history writes (Q10-05, H10-19).
+    func flushAsync(timeout: TimeInterval? = nil, completion: ((Bool) -> Void)? = nil) {
+        let stateLock = NSLock()
+        var settled = false
+        var timer: DispatchSourceTimer?
+
+        func finish(_ ok: Bool) {
+            stateLock.lock()
+            guard !settled else { stateLock.unlock(); return }
+            settled = true
+            let activeTimer = timer
+            timer = nil
+            stateLock.unlock()
+            activeTimer?.cancel()
+            if let completion {
+                DispatchQueue.main.async { completion(ok) }
+            }
+        }
+
+        if let timeout {
+            let source = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+            source.schedule(deadline: .now() + max(0.05, timeout))
+            source.setEventHandler { finish(false) }
+            stateLock.lock()
+            timer = source
+            stateLock.unlock()
+            source.resume()
+        }
+
         queue.async { [weak self] in
             guard let self else {
-                if let completion { DispatchQueue.main.async(execute: completion) }
+                finish(false)
                 return
             }
             self.scheduled?.cancel()
             self.scheduled = nil
-            self.writeUnsafe()
-            if let completion { DispatchQueue.main.async(execute: completion) }
+            let ok = self.writeUnsafe()
+            finish(ok)
         }
     }
 
@@ -269,6 +340,9 @@ final class SettingsHistoryStore {
     /// Clears persisted settings history off the main thread so disk I/O never blocks UI interaction (H9-38).
     func clearAsync(settings: [String: Any], completion: @escaping (Bool) -> Void) {
         let sanitized = DiagnosticSettings.sanitize(settings)
+        pendingLock.lock()
+        queuedMutationCount += 1
+        pendingLock.unlock()
         queue.async { [weak self] in
             guard let self else {
                 DispatchQueue.main.async { completion(false) }
@@ -281,6 +355,9 @@ final class SettingsHistoryStore {
             self.state = SettingsHistorySnapshot()
             self.state.knownSettings = sanitized
             let ok = self.writeUnsafe(forceReset: true)
+            self.pendingLock.lock()
+            self.queuedMutationCount = max(0, self.queuedMutationCount - 1)
+            self.pendingLock.unlock()
             DispatchQueue.main.async { completion(ok) }
         }
     }
@@ -356,7 +433,13 @@ final class SettingsHistoryStore {
                 } else if !state.events.isEmpty { state.events.removeFirst() } else { state.startups.removeFirst() }
                 data = try encoder.encode(state)
             }
+            beforeWriteForTesting?()
             try PrivateFileWriter.writeAtomic(data, to: fileURL)
+            if scheduled == nil && pending.isEmpty {
+                pendingLock.lock()
+                hasDirtyState = false
+                pendingLock.unlock()
+            }
             return true
         } catch {
             state.warning = "history-unavailable-or-incomplete"

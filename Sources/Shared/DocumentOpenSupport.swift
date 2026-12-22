@@ -164,6 +164,16 @@ enum DocumentOpenSupport {
     /// bounded cycle-checked loop. Prevents AppKit from rejecting symlinks/aliases as
     /// `public.symlink` / `com.apple.alias-file` with `NSCocoaErrorDomain:256 → 256`,
     /// while leaving ordinary regular files on their original path (e.g. preserving `/var`).
+    /// Resolves one physical canonical path (including symlinked parent directories) for indexing
+    /// deep-link position, search, and reading-state requests consistently (H10-05).
+    static func canonicalPhysicalPath(for url: URL) -> String {
+        guard url.isFileURL else { return url.standardizedFileURL.path }
+        if case .success(let resolved) = realpathURL(for: url) {
+            return resolved.standardizedFileURL.path
+        }
+        return url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
     static func resolveForOpening(_ url: URL) -> Result<URL, Error> {
         guard url.isFileURL else { return .success(url) }
         var current = url

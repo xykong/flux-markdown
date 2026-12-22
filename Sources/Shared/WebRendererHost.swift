@@ -366,6 +366,7 @@ final class PDFPublicationArbiter {
         case running
         case committing
         case completed(Bool)
+        case cancelledByRunner
         case cancelled
     }
 
@@ -391,11 +392,27 @@ final class PDFPublicationArbiter {
     }
 
     /// Attempts to cancel before commit begins. Returns false if commit has already started or completed.
+    /// Also succeeds if the runner already marked pre-commit failure (`.cancelledByRunner`) and stalled
+    /// during staging cleanup so an outer watchdog can still finalize and exit cleanly (H10-11).
     func tryCancelBeforeCommit() -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        switch state {
+        case .running, .cancelledByRunner:
+            state = .cancelled
+            return true
+        case .committing, .completed, .cancelled:
+            return false
+        }
+    }
+
+    /// Marks pre-commit runner failure (failed print / protected output collision) without blocking
+    /// an external watchdog from finalizing if staging cleanup stalls on a disconnected volume (H10-11).
+    func tryMarkRunnerPreCommitFailure() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
         guard state == .running else { return false }
-        state = .cancelled
+        state = .cancelledByRunner
         return true
     }
 
@@ -403,12 +420,21 @@ final class PDFPublicationArbiter {
         lock.lock()
         defer { lock.unlock() }
         switch state {
-        case .running, .committing: return false
+        case .running, .committing, .cancelledByRunner: return false
         case .completed, .cancelled: return true
         }
     }
 
     var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        switch state {
+        case .cancelled, .cancelledByRunner: return true
+        case .running, .committing, .completed: return false
+        }
+    }
+
+    var isExternallyCancelled: Bool {
         lock.lock()
         defer { lock.unlock() }
         return state == .cancelled
@@ -506,8 +532,9 @@ final class PDFPrintOperationRunner: NSObject {
                 let attrs = try? fm.attributesOfItem(atPath: staging.path)
                 let fileSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
                 guard success && fileSize > 0 else {
-                    if self.arbiter.tryCancelBeforeCommit() {
+                    if self.arbiter.tryMarkRunnerPreCommitFailure() {
                         try? fm.removeItem(at: staging)
+                        guard !self.arbiter.isExternallyCancelled else { return }
                         DispatchQueue.main.async { callback(false) }
                     }
                     return
@@ -518,8 +545,9 @@ final class PDFPrintOperationRunner: NSObject {
                     protectedInputURLs: protectedURLs,
                     protectedInputIdentity: protectedIdentity
                 ) else {
-                    if self.arbiter.tryCancelBeforeCommit() {
+                    if self.arbiter.tryMarkRunnerPreCommitFailure() {
                         try? fm.removeItem(at: staging)
+                        guard !self.arbiter.isExternallyCancelled else { return }
                         DispatchQueue.main.async { callback(false) }
                     }
                     return

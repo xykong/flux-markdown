@@ -70,7 +70,8 @@ final class IncidentFeedbackControls: NSStackView {
 /// Native, persistent fallback for failed WebViews as well as lightweight notices.
 final class IncidentNotice: NSView {
     static let didChangeVisibilityNotification = Notification.Name("FluxMarkdownIncidentNoticeVisibilityChanged")
-    private static var bottomInsets: [ObjectIdentifier: CGFloat] = [:]
+    /// Weak-keyed per-view bottom inset table so retired views never leak entries or collide on address reuse (Q10-13).
+    private static let bottomInsets = NSMapTable<NSView, NSNumber>.weakToStrongObjects()
     var failureKind: FailureKind { draft.incident.kind }
     var incidentScope: UUID { draft.incident.scope }
     var hasRenderingBlocker: Bool { draft.incident.renderingBlocker != nil }
@@ -87,15 +88,26 @@ final class IncidentNotice: NSView {
 
     static func setBottomInset(_ inset: CGFloat, for view: NSView) {
         let clamped = max(0, inset)
-        let key = ObjectIdentifier(view)
         if clamped == 0 {
-            bottomInsets.removeValue(forKey: key)
+            bottomInsets.removeObject(forKey: view)
         } else {
-            bottomInsets[key] = clamped
+            bottomInsets.setObject(NSNumber(value: Double(clamped)), forKey: view)
         }
         for notice in view.subviews.compactMap({ $0 as? IncidentNotice }) {
             notice.bottomConstraint?.constant = -(12 + clamped)
         }
+    }
+
+    static func bottomInsetForTesting(for view: NSView) -> CGFloat {
+        CGFloat(bottomInsets.object(forKey: view)?.doubleValue ?? 0)
+    }
+
+    var primaryRecoveryTitleForTesting: String? {
+        buttonStack?.arrangedSubviews.compactMap { $0 as? NSButton }.first?.title
+    }
+
+    func performPrimaryRecoveryForTesting() {
+        buttonStack?.arrangedSubviews.compactMap { $0 as? NSButton }.first?.performClick(nil)
     }
 
     static func hasVisibleNotice(in view: NSView) -> Bool {
@@ -326,7 +338,7 @@ final class IncidentNotice: NSView {
         } else {
             view.addSubview(notice)
         }
-        let extraInset = bottomInsets[ObjectIdentifier(view)] ?? 0
+        let extraInset = CGFloat(bottomInsets.object(forKey: view)?.doubleValue ?? 0)
         let bottom = notice.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -(12 + extraInset))
         notice.bottomConstraint = bottom
         NSLayoutConstraint.activate([

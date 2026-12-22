@@ -313,3 +313,16 @@
 "Included fields: random installation UUID (reset when turned off and back on), app version, macOS version, CPU architecture, timezone, upload timestamp, daily active seconds and view counts by source (app or Quick Look), and one-time first-use lifecycle event metadata (event ID, timestamp, source, identity origin). Document paths, titles, and contents are never collected." = "包含字段：随机安装 UUID（关闭后重新开启会重置）、应用版本、macOS 版本、CPU 架构、时区、上传时间戳、按来源（主应用或快速查看）统计的每日活跃秒数与查看次数，以及一次性首次使用生命周期事件元数据（事件 ID、时间戳、来源、标识来源）。绝不收集文档路径、标题或内容。";
 "%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files." = "有 %d 个文件无法打开。请检查它们是否为 32 MB 以内的可读 Markdown 文件，或选择其他文件。";
 "Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings." = "使用统计已开启：包含随机安装标识符、应用/系统版本、CPU 架构、系统时区、每日阅读时长、查看次数及首次使用统计，不包含文档名称或内容。您可在“设置”中关闭。";
+
+/* Round 10 Quick Look & Shared Core */
+"Copy PNG" = "复制 PNG";
+"Restore Previous Draft Notes" = "恢复上一份草稿备注";
+"Restored previous draft notes." = "已恢复上一份草稿备注。";
+"Retry Reading Attachment" = "重试读取附件记录";
+"Discard Damaged Local Record…" = "丢弃损坏的本地记录…";
+"Discard Damaged Local Attachment Record?" = "要丢弃损坏的本地附件记录吗？";
+"This local upload record is damaged and cannot be used to delete any file already uploaded to the server. Any previously uploaded file may remain available remotely. Discard the damaged local record anyway?" = "此本地上传记录已损坏，无法用于删除已上传到服务器的文件。之前上传的文件可能仍会保留在远端。仍要丢弃损坏的本地记录吗？";
+"Discard Local Record" = "丢弃本地记录";
+"Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "附件记录已恢复可读。请确认后点击“删除已上传的附件”以将其移除。";
+"Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "无法读取附件元数据。已保留本地删除记录；请检查权限后重试。";
+"Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "本地附件记录已损坏，无法删除远端上传。再次点击可仅丢弃本地记录。";

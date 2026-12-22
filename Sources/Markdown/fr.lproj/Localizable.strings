@@ -544,3 +544,16 @@
 "Start a new report?" = "Commencer un nouveau rapport ?";
 "Start New Report" = "Commencer un nouveau rapport";
 "Your current report has unsaved edits. Save a copy first, or start a new report while keeping your previous draft recoverable." = "Votre rapport actuel contient des modifications non enregistrées. Enregistrez d’abord une copie ou commencez un nouveau rapport tout en conservant le brouillon précédent récupérable.";
+
+/* Round 10 Quick Look & Shared Core */
+"Copy PNG" = "Copier le PNG";
+"Restore Previous Draft Notes" = "Restaurer les notes du brouillon précédent";
+"Restored previous draft notes." = "Les notes du brouillon précédent ont été restaurées.";
+"Retry Reading Attachment" = "Relire les métadonnées de la pièce jointe";
+"Discard Damaged Local Record…" = "Supprimer l’enregistrement local endommagé…";
+"Discard Damaged Local Attachment Record?" = "Supprimer l’enregistrement local endommagé de la pièce jointe ?";
+"This local upload record is damaged and cannot be used to delete any file already uploaded to the server. Any previously uploaded file may remain available remotely. Discard the damaged local record anyway?" = "Cet enregistrement local d’envoi est endommagé et ne peut pas être utilisé pour supprimer un fichier déjà envoyé sur le serveur. Tout fichier envoyé précédemment peut rester disponible à distance. Supprimer tout de même l’enregistrement local endommagé ?";
+"Discard Local Record" = "Supprimer l’enregistrement local";
+"Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "L’enregistrement de la pièce jointe est de nouveau lisible. Vérifiez-le puis cliquez sur « Supprimer la pièce jointe envoyée » pour la retirer.";
+"Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "Impossible de lire les métadonnées de la pièce jointe. L’enregistrement local de suppression a été conservé ; vérifiez les autorisations et réessayez.";
+"Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "L’enregistrement local de la pièce jointe est endommagé et ne peut pas supprimer les envois distants. Cliquez à nouveau pour le supprimer localement.";

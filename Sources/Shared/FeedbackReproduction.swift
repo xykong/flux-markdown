@@ -16,6 +16,7 @@ enum FeedbackReproduction {
         func writeZIP(
             to url: URL,
             shouldCancel: (() -> Bool)? = nil,
+            beforeCommit: (() -> Bool)? = nil,
             compressorURL: URL = URL(fileURLWithPath: "/usr/bin/ditto")
         ) throws {
             if shouldCancel?() == true { throw CancellationError() }
@@ -95,6 +96,8 @@ enum FeedbackReproduction {
             if shouldCancel?() == true { throw CancellationError() }
             guard process.terminationStatus == 0 else { throw CocoaError(.fileWriteUnknown) }
             let archive = try BoundedFileReader.read(output, maxBytes: 25 * 1024 * 1024 - 1, rejectSymlink: true)
+            if shouldCancel?() == true { throw CancellationError() }
+            if let beforeCommit, !beforeCommit() { throw CancellationError() }
             try PrivateFileWriter.writeAtomic(archive, to: url)
         }
     }

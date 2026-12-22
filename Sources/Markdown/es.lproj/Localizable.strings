@@ -544,3 +544,16 @@
 "Start a new report?" = "¿Iniciar un nuevo informe?";
 "Start New Report" = "Iniciar nuevo informe";
 "Your current report has unsaved edits. Save a copy first, or start a new report while keeping your previous draft recoverable." = "Tu informe actual tiene cambios sin guardar. Guarda primero una copia o inicia un nuevo informe manteniendo recuperable tu borrador anterior.";
+
+/* Round 10 Quick Look & Shared Core */
+"Copy PNG" = "Copiar PNG";
+"Restore Previous Draft Notes" = "Restaurar notas del borrador anterior";
+"Restored previous draft notes." = "Se restauraron las notas del borrador anterior.";
+"Retry Reading Attachment" = "Reintentar lectura del adjunto";
+"Discard Damaged Local Record…" = "Descartar registro local dañado…";
+"Discard Damaged Local Attachment Record?" = "¿Descartar el registro local dañado del adjunto?";
+"This local upload record is damaged and cannot be used to delete any file already uploaded to the server. Any previously uploaded file may remain available remotely. Discard the damaged local record anyway?" = "Este registro local de carga está dañado y no se puede usar para eliminar ningún archivo que ya se haya subido al servidor. Cualquier archivo subido anteriormente puede seguir disponible de forma remota. ¿Descartar el registro local dañado de todos modos?";
+"Discard Local Record" = "Descartar registro local";
+"Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "El registro del adjunto vuelve a ser legible. Revíselo y haga clic en «Eliminar archivo adjunto subido» para quitarlo.";
+"Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "No se pudieron leer los metadatos del adjunto. Se conservó el registro local de eliminación; compruebe los permisos y vuelva a intentarlo.";
+"Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "El registro local del adjunto está dañado y no puede eliminar cargas remotas. Haga clic de nuevo para descartarlo localmente.";

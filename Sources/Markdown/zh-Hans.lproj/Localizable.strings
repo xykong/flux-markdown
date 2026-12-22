@@ -544,3 +544,16 @@
 "Start a new report?" = "开始新报告？";
 "Start New Report" = "开始新报告";
 "Your current report has unsaved edits. Save a copy first, or start a new report while keeping your previous draft recoverable." = "当前报告有未保存的编辑。您可以先保存副本，或开始新报告并保留上一份草稿以供随时恢复。";
+
+/* Round 10 Quick Look & Shared Core */
+"Copy PNG" = "复制 PNG";
+"Restore Previous Draft Notes" = "恢复上一份草稿备注";
+"Restored previous draft notes." = "已恢复上一份草稿备注。";
+"Retry Reading Attachment" = "重试读取附件记录";
+"Discard Damaged Local Record…" = "丢弃损坏的本地记录…";
+"Discard Damaged Local Attachment Record?" = "要丢弃损坏的本地附件记录吗？";
+"This local upload record is damaged and cannot be used to delete any file already uploaded to the server. Any previously uploaded file may remain available remotely. Discard the damaged local record anyway?" = "此本地上传记录已损坏，无法用于删除已上传到服务器的文件。之前上传的文件可能仍会保留在远端。仍要丢弃损坏的本地记录吗？";
+"Discard Local Record" = "丢弃本地记录";
+"Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "附件记录已恢复可读。请确认后点击“删除已上传的附件”以将其移除。";
+"Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "无法读取附件元数据。已保留本地删除记录；请检查权限后重试。";
+"Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "本地附件记录已损坏，无法删除远端上传。再次点击可仅丢弃本地记录。";

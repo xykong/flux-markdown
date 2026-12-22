@@ -138,7 +138,7 @@ struct ErrorIncident: Codable {
     var updateSession: UpdateSessionSnapshot?
 
     static let allowedStages: Set<String> = [
-        "preference-save", "relaunch",
+        "preference-save", "relaunch", "quit-save", "history-clear", "help-open", "promotion-claim",
         "usage-enable", "usage-disable", "usage-read",
         "signature-launch", "signature-timeout", "signature-invalid",
         "launchservices", "launchservices-launch", "launchservices-timeout",
@@ -147,9 +147,16 @@ struct ErrorIncident: Codable {
         "editor-restore", "editor-restore-unconfirmed", "editor-preservation-unconfirmed",
         "pluginkit-add", "pluginkit-use", "qlmanage-reset",
         "launchservices-spotlight-scan", "repair-warning",
-        "repair-failed", "self-test-setup", "self-test-unconfirmed",
+        "repair-warn-cache-editor", "repair-warn-cache-spotlight",
+        "repair-warn-editor-spotlight", "repair-warn-cache-editor-spotlight",
+        "repair-validate-arguments", "repair-failed",
+        "self-test-setup", "self-test-log-unavailable", "self-test-unconfirmed",
         "handoff-expired",
-        "follow-up-load", "follow-up-save", "follow-up-sync", "attachment-delete",
+        "follow-up-load", "follow-up-save", "follow-up-sync",
+        "follow-up-conflict-resolve", "follow-up-notifications-auth", "follow-up-notifications-settings",
+        "follow-up-open-reply", "follow-up-manual-link-url", "follow-up-manual-link",
+        "attachment-delete", "attachment-review", "attachment-scan",
+        "material-read", "material-validate", "material-package",
         "validate-input", "read-input", "load-renderer", "render-markdown",
         "prepare-export", "write-html", "print-pdf", "commit-pdf", "timeout",
         "export-diagram", "export-image", "export-timeout",
@@ -470,14 +477,27 @@ final class ErrorIncidentStore {
         while values.count > 100 { values.removeFirst() }
         persist()
     }
-    func clear() {
+    /// Clears persisted error history atomically. On disk write failure, restores the in-memory
+    /// snapshot so the user keeps their review/retry context and receives an honest failure result (H10-22).
+    @discardableResult
+    func clear() -> Bool {
         lock.lock(); defer { lock.unlock() }
+        let previousValues = values
+        let previousRecovery = needsHistoryRecovery
+        let previousUnavailable = unavailable
         values.removeAll()
         needsHistoryRecovery = false
-        persist()
+        let persisted = persist()
+        if !persisted {
+            values = previousValues
+            needsHistoryRecovery = previousRecovery
+            unavailable = previousUnavailable || true
+        }
+        return persisted
     }
-    private func persist() {
-        guard let fileURL else { return }
+    @discardableResult
+    private func persist() -> Bool {
+        guard let fileURL else { return true }
         if needsHistoryRecovery {
             switch Self.loadHistory(from: fileURL) {
             case .loaded(let recovered):
@@ -494,7 +514,7 @@ final class ErrorIncidentStore {
             case .unreadableOrInvalid:
                 // Keep new events in memory without overwriting the unreadable pre-existing file (Q9-07).
                 unavailable = true
-                return
+                return false
             }
         }
         do {
@@ -502,7 +522,11 @@ final class ErrorIncidentStore {
             while data.count > 65536, !values.isEmpty { values.removeFirst(); data = try JSONEncoder().encode(values) }
             try PrivateFileWriter.writeAtomic(data, to: fileURL)
             unavailable = false
-        } catch { unavailable = true }
+            return true
+        } catch {
+            unavailable = true
+            return false
+        }
     }
 }
 

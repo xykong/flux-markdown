@@ -308,3 +308,16 @@
 "Included fields: random installation UUID (reset when turned off and back on), app version, macOS version, CPU architecture, timezone, upload timestamp, daily active seconds and view counts by source (app or Quick Look), and one-time first-use lifecycle event metadata (event ID, timestamp, source, identity origin). Document paths, titles, and contents are never collected." = "الحقول المضمّنة: معرّف UUID عشوائي للتثبيت (يُعاد تعيينه عند الإيقاف وإعادة التشغيل)، إصدار التطبيق، إصدار macOS، بنية المعالج، المنطقة الزمنية، الطابع الزمني للرفع، الثواني النشطة اليومية وعدد مرات العرض حسب المصدر (التطبيق أو المعاينة السريعة)، وبيانات حدث الاستخدام الأول لمرة واحدة (معرّف الحدث، الطابع الزمني، المصدر، أصل المعرّف). لا يتم جمع مسارات المستندات أو عناوينها أو محتواها أبداً.";
 "%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files." = "تعذر فتح %d ملفات. تحقق من أنها ملفات Markdown قابلة للقراءة ضمن حد 32 ميغابايت، أو اختر ملفات أخرى.";
 "Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings." = "إحصاءات الاستخدام مفعّلة: معرّف تثبيت عشوائي وإصدارات التطبيق والنظام وبنية المعالج والمنطقة الزمنية ووقت القراءة اليومي وعدد مرات العرض وقياس الاستخدام الأول. دون أسماء أو محتوى المستندات. يمكنك إيقافها في الإعدادات.";
+
+/* Round 10 Quick Look & Shared Core */
+"Copy PNG" = "نسخ PNG";
+"Restore Previous Draft Notes" = "استعادة ملاحظات المسودة السابقة";
+"Restored previous draft notes." = "تمت استعادة ملاحظات المسودة السابقة.";
+"Retry Reading Attachment" = "إعادة محاولة قراءة المرفق";
+"Discard Damaged Local Record…" = "تجاهل السجل المحلي التالف…";
+"Discard Damaged Local Attachment Record?" = "تجاهل سجل المرفق المحلي التالف؟";
+"This local upload record is damaged and cannot be used to delete any file already uploaded to the server. Any previously uploaded file may remain available remotely. Discard the damaged local record anyway?" = "سجل الرفع المحلي هذا تالف ولا يمكن استخدامه لحذف أي ملف تم رفعه بالفعل إلى الخادم. قد يظل أي ملف تم رفعه سابقاً متاحاً عن بُعد. هل تريد تجاهل السجل المحلي التالف على أي حال؟";
+"Discard Local Record" = "تجاهل السجل المحلي";
+"Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "أصبح سجل المرفق قابلاً للقراءة مرة أخرى. راجعه وانقر على «حذف المرفق المرفوع» لإزالته.";
+"Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "تعذرت قراءة البيانات الوصفية للمرفق. تم الاحتفاظ بسجل الحذف المحلي؛ تحقق من الأذونات وأعد المحاولة.";
+"Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "سجل المرفق المحلي تالف ولا يمكنه حذف الملفات المرفوعة عن بُعد. انقر مرة أخرى لتجاهله محلياً.";

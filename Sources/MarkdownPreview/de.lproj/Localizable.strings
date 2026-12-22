@@ -313,3 +313,16 @@
 "Included fields: random installation UUID (reset when turned off and back on), app version, macOS version, CPU architecture, timezone, upload timestamp, daily active seconds and view counts by source (app or Quick Look), and one-time first-use lifecycle event metadata (event ID, timestamp, source, identity origin). Document paths, titles, and contents are never collected." = "Enthaltene Felder: zufällige Installations-UUID (wird beim Aus- und Wiedereinschalten zurückgesetzt), App-Version, macOS-Version, CPU-Architektur, Zeitzone, Übertragungszeitstempel, tägliche aktive Sekunden und Ansichtsanzahl je Quelle (App oder Quick Look) sowie einmalige Erstnutzungs-Ereignismetadaten (Ereignis-ID, Zeitstempel, Quelle, Kennungsherkunft). Dokumentpfade, Titel und Inhalte werden niemals erfasst.";
 "%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files." = "%d Dateien konnten nicht geöffnet werden. Prüfen Sie, ob es lesbare Markdown-Dateien innerhalb des 32-MB-Limits sind, oder wählen Sie andere Dateien.";
 "Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings." = "Nutzungsstatistiken sind aktiv: zufällige Installationskennung, App-/Systemversionen, CPU-Architektur, Systemzeitzone, tägliche Lesezeit, Ansichtsanzahl und Erstnutzungsmessung. Keine Dokumentnamen oder -inhalte. Sie können dies in den Einstellungen deaktivieren.";
+
+/* Round 10 Quick Look & Shared Core */
+"Copy PNG" = "PNG kopieren";
+"Restore Previous Draft Notes" = "Vorherige Entwurfsnotizen wiederherstellen";
+"Restored previous draft notes." = "Vorherige Entwurfsnotizen wurden wiederhergestellt.";
+"Retry Reading Attachment" = "Anhangsdaten erneut lesen";
+"Discard Damaged Local Record…" = "Beschädigten lokalen Eintrag verwerfen…";
+"Discard Damaged Local Attachment Record?" = "Beschädigten lokalen Anhangseintrag verwerfen?";
+"This local upload record is damaged and cannot be used to delete any file already uploaded to the server. Any previously uploaded file may remain available remotely. Discard the damaged local record anyway?" = "Dieser lokale Upload-Eintrag ist beschädigt und kann nicht zum Löschen bereits auf den Server hochgeladener Dateien verwendet werden. Zuvor hochgeladene Dateien bleiben möglicherweise extern verfügbar. Beschädigten lokalen Eintrag trotzdem verwerfen?";
+"Discard Local Record" = "Lokalen Eintrag verwerfen";
+"Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "Der Anhangseintrag ist wieder lesbar. Prüfen Sie ihn und klicken Sie auf „Hochgeladenen Anhang löschen“, um ihn zu entfernen.";
+"Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "Anhangsmetadaten konnten nicht gelesen werden. Der lokale Löscheintrag wurde beibehalten; prüfen Sie die Berechtigungen und versuchen Sie es erneut.";
+"Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "Der lokale Anhangseintrag ist beschädigt und kann entfernte Uploads nicht löschen. Klicken Sie erneut, um ihn lokal zu verwerfen.";

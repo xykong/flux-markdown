@@ -656,7 +656,7 @@ enum DocumentTextDecoder {
 enum BoundedFileReader {
     static let documentLimit = 32 * 1024 * 1024
 
-    private static func mapPOSIXError(_ err: Int32, symlinkAsUnsupportedScheme: Bool = false) -> Error {
+    static func mapPOSIXError(_ err: Int32, symlinkAsUnsupportedScheme: Bool = false) -> Error {
         switch err {
         case ENOENT, ENOTDIR:
             return CocoaError(.fileReadNoSuchFile)
@@ -1464,23 +1464,54 @@ enum PreviewFileReader {
         shouldCancel: (() -> Bool)? = nil,
         onRevisionOpened: ((PreviewFileRevision) -> Void)? = nil
     ) throws -> Snapshot {
+        try readWithRevision(
+            url,
+            limit: limit,
+            rejectSymlink: rejectSymlink,
+            shouldCancel: shouldCancel,
+            onRevisionOpened: onRevisionOpened
+        ).snapshot
+    }
+
+    /// Reads at most `limit` bytes on a single open descriptor and verifies pre/post `fstat`
+    /// and path revision so concurrent in-place rewrites are detected (H10-12).
+    static func readWithRevision(
+        _ url: URL,
+        limit: Int = previewLimit,
+        rejectSymlink: Bool = false,
+        shouldCancel: (() -> Bool)? = nil,
+        onRevisionOpened: ((PreviewFileRevision) -> Void)? = nil
+    ) throws -> (snapshot: Snapshot, fileRevision: BoundedFileReader.FileRevisionSnapshot, changedDuringRead: Bool) {
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
         let (file, revision) = try openRegularFile(url, rejectSymlink: rejectSymlink)
         defer { try? file.close() }
+        var preStat = stat()
+        guard Darwin.fstat(file.fileDescriptor, &preStat) == 0 else {
+            throw BoundedFileReader.mapPOSIXError(errno)
+        }
+        let preFileRevision = BoundedFileReader.FileRevisionSnapshot(preStat)
         onRevisionOpened?(revision)
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
         let data = try file.read(upToCount: limit + 1) ?? Data()
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
+        var postStat = stat()
+        let postOK = Darwin.fstat(file.fileDescriptor, &postStat) == 0
+        let postFileRevision = postOK ? BoundedFileReader.FileRevisionSnapshot(postStat) : preFileRevision
+        let pathRevision = BoundedFileReader.revision(at: url)
+        let changedDuringRead = !postOK
+            || postFileRevision != preFileRevision
+            || pathRevision != preFileRevision
         let truncated = data.count > limit
         let prefix = Data(data.prefix(limit))
         let decoded = try DocumentTextDecoder.decode(prefix, truncated: truncated)
-        return Snapshot(
+        let snapshot = Snapshot(
             content: decoded.text,
             isTruncated: truncated,
             revision: revision,
             encoding: decoded.encoding,
             rawData: truncated ? nil : prefix
         )
+        return (snapshot, preFileRevision, changedDuringRead)
     }
 
     private static func readSample(_ file: FileHandle, at offset: UInt64, length: Int) -> Data {
@@ -1675,10 +1706,15 @@ enum PreviewFileReader {
         try file.seek(toOffset: chosen.byte)
         let data = try file.read(upToCount: Int(size - chosen.byte)) ?? Data()
 
+        // Only inherit a prior non-UTF-8 encoding for a demonstrably continuous tail window (cut > 0
+        // and non-shrinking size); when the whole file fits (cut == 0), fresh BOM/whole-file detection
+        // always takes precedence so in-place replacement with e.g. UTF-16LE never fails (Q10-01).
         let inheritedEncoding: String.Encoding? = {
-            guard let prev = previous,
+            guard cut > 0,
+                  let prev = previous,
                   prev.revision.device == revision.device,
                   prev.revision.inode == revision.inode,
+                  size >= prev.revision.size,
                   !prev.hasIncompleteTrailingSequence,
                   prev.encoding != .utf8 else { return nil }
             return prev.encoding

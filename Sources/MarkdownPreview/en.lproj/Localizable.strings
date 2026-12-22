@@ -313,3 +313,16 @@
 "Included fields: random installation UUID (reset when turned off and back on), app version, macOS version, CPU architecture, timezone, upload timestamp, daily active seconds and view counts by source (app or Quick Look), and one-time first-use lifecycle event metadata (event ID, timestamp, source, identity origin). Document paths, titles, and contents are never collected." = "Included fields: random installation UUID (reset when turned off and back on), app version, macOS version, CPU architecture, timezone, upload timestamp, daily active seconds and view counts by source (app or Quick Look), and one-time first-use lifecycle event metadata (event ID, timestamp, source, identity origin). Document paths, titles, and contents are never collected.";
 "%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files." = "%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files.";
 "Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings." = "Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings.";
+
+/* Round 10 Quick Look & Shared Core */
+"Copy PNG" = "Copy PNG";
+"Restore Previous Draft Notes" = "Restore Previous Draft Notes";
+"Restored previous draft notes." = "Restored previous draft notes.";
+"Retry Reading Attachment" = "Retry Reading Attachment";
+"Discard Damaged Local Record…" = "Discard Damaged Local Record…";
+"Discard Damaged Local Attachment Record?" = "Discard Damaged Local Attachment Record?";
+"This local upload record is damaged and cannot be used to delete any file already uploaded to the server. Any previously uploaded file may remain available remotely. Discard the damaged local record anyway?" = "This local upload record is damaged and cannot be used to delete any file already uploaded to the server. Any previously uploaded file may remain available remotely. Discard the damaged local record anyway?";
+"Discard Local Record" = "Discard Local Record";
+"Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it.";
+"Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "Could not read attachment metadata. Local deletion record was preserved; check permissions and retry.";
+"Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally.";

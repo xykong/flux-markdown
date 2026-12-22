@@ -440,12 +440,20 @@ enum ErrorFeedback {
         }
         if Thread.isMainThread { post() } else { DispatchQueue.main.async(execute: post) }
     }
-    static func clearHistory() {
-        store.clear()
-        drafts = drafts.filter { windows[$0.key] != nil }
-        draftOrder = draftOrder.filter { drafts[$0] != nil }
+    @discardableResult
+    static func clearHistory() -> Bool {
+        let cleared = store.clear()
+        if cleared {
+            drafts = drafts.filter { windows[$0.key] != nil }
+            draftOrder = draftOrder.filter { drafts[$0] != nil }
+        }
         notifyHistoryChanged()
+        return cleared
     }
+
+    /// Returns a read-only view of the latest live parent diagnostic settings for an incident,
+    /// used by an already-open materials window before packaging or handoff (H10-02).
+    static var liveGeneralDraftSnapshotProvider: ((UUID) -> IncidentDraft?)?
     static func text(_ key: String) -> String { NSLocalizedString(key, comment: "Error guidance and contextual feedback") }
     static var isQuickLookProcess: Bool { Bundle.main.bundleIdentifier == "com.xykong.Markdown.QuickLook" }
     static var reportActionHelp: String {

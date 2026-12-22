@@ -95,12 +95,20 @@ public class SharedPreferenceStore {
         return lock
     }
 
-    private func withFileWriteLock<T>(_ body: () -> T) -> T? {
+    private func withFileWriteLock<T>(timeout: TimeInterval? = nil, _ body: () -> T) -> T? {
         let dir = fileURL.deletingLastPathComponent()
         let lockURL = dir.appendingPathComponent(".\(fileURL.lastPathComponent).lock")
         let lockKey = lockURL.standardizedFileURL.path
         let localLock = Self.processLock(for: lockKey)
-        localLock.lock()
+        if let timeout {
+            let deadline = Date(timeIntervalSinceNow: max(0.01, timeout))
+            guard localLock.lock(before: deadline) else {
+                os_log("Timed out waiting for in-process preference lock", log: logger, type: .error)
+                return nil
+            }
+        } else {
+            localLock.lock()
+        }
         defer { localLock.unlock() }
 
         var fd = lockURL.withUnsafeFileSystemRepresentation { path -> Int32 in
@@ -132,10 +140,27 @@ public class SharedPreferenceStore {
             if locked { _ = flock(fd, LOCK_UN) }
             Darwin.close(fd)
         }
-        while flock(fd, LOCK_EX) != 0 {
-            if errno == EINTR { continue }
-            os_log("Failed to acquire preference lock file (errno=%d)", log: logger, type: .error, errno)
-            return nil
+        if let timeout {
+            let deadline = ProcessInfo.processInfo.systemUptime + max(0.01, timeout)
+            while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+                let err = errno
+                if err == EINTR { continue }
+                if err != EWOULDBLOCK {
+                    os_log("Failed to acquire preference lock file (errno=%d)", log: logger, type: .error, err)
+                    return nil
+                }
+                if ProcessInfo.processInfo.systemUptime >= deadline {
+                    os_log("Timed out acquiring preference lock file", log: logger, type: .error)
+                    return nil
+                }
+                usleep(10_000)
+            }
+        } else {
+            while flock(fd, LOCK_EX) != 0 {
+                if errno == EINTR { continue }
+                os_log("Failed to acquire preference lock file (errno=%d)", log: logger, type: .error, errno)
+                return nil
+            }
         }
         locked = true
         return body()
@@ -272,7 +297,14 @@ public class SharedPreferenceStore {
     /// Safe to call multiple times — runs only once per installation.
     /// Runs through `ioQueue` with the exact same lock ordering as `_synchronizeOnIOQueue`
     /// (`ioQueue -> path lock -> short queue.sync`) so migration and concurrent flushes can never deadlock (Q9-06).
-    public func migrateFromAppGroupIfNeeded(legacyDefaults: UserDefaults? = nil, onMigration: ((String, Any) -> Void)? = nil) {
+    /// When `lockTimeout` is set (default `0.25s` for startup), contention never stalls GUI launch:
+    /// bootstrap continues with the validated snapshot and retries migration asynchronously without
+    /// prematurely marking migration complete (H10-17).
+    public func migrateFromAppGroupIfNeeded(
+        legacyDefaults: UserDefaults? = nil,
+        lockTimeout: TimeInterval? = 0.25,
+        onMigration: ((String, Any) -> Void)? = nil
+    ) {
         let shouldRun: Bool = queue.sync {
             guard ensureWritableLocked() else { return false }
             reloadIfNeeded()
@@ -304,6 +336,7 @@ public class SharedPreferenceStore {
         beforeMigrationLockForTesting?()
 
         // Run locked disk merge through `ioQueue` with strict lock order: ioQueue -> withFileWriteLock -> queue.sync.
+        var deferredDueToLockContention = false
         let committedMigrations: [(String, Any)] = ioQueue.sync {
             let canProceed: Bool = queue.sync {
                 guard ensureWritableLocked() else { return false }
@@ -311,7 +344,7 @@ public class SharedPreferenceStore {
             }
             guard canProceed else { return [] }
 
-            return withFileWriteLock {
+            guard let result: [(String, Any)] = withFileWriteLock(timeout: lockTimeout, {
                 let outcome: DiskReadOutcome
                 do {
                     outcome = try readDiskDictionaryThrowing()
@@ -385,7 +418,19 @@ public class SharedPreferenceStore {
                     return applied
                 }
                 return []
-            } ?? []
+            }) else {
+                deferredDueToLockContention = true
+                return []
+            }
+            return result
+        }
+
+        if deferredDueToLockContention {
+            // Retry migration asynchronously after startup contention clears without blocking GUI bootstrap (H10-17).
+            ioQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.migrateFromAppGroupIfNeeded(legacyDefaults: resolvedLegacy, lockTimeout: 2.0, onMigration: onMigration)
+            }
+            return
         }
 
         // Invoke caller callback completely outside all store locks.

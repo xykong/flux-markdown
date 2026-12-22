@@ -92,9 +92,9 @@ final class ReadingJourneyStore:ObservableObject {
     func state(for url:URL)->ReadingSnapshot? {
         state(canonicalPath: Self.path(url))
     }
-    func save(_ state:ReadingSnapshot,for url:URL) {
+    func save(_ state:ReadingSnapshot,for url:URL,canonicalPath:String? = nil) {
         guard url.isFileURL,state.valid else{return}
-        let path=Self.path(url)
+        let path = canonicalPath ?? Self.path(url)
         // Serialize mutation, defaults publication, and committed history update under one lock
         // so concurrent saves can never persist an older snapshot last (S2-24).
         recordsLock.lock()
@@ -137,41 +137,44 @@ final class ReadingJourneyStore:ObservableObject {
         changed()
     }
 
-    func jump(in url: URL, from before: ReadingSnapshot, to after: ReadingSnapshot) {
+    func jump(in url: URL, from before: ReadingSnapshot, to after: ReadingSnapshot, canonicalPath: String? = nil) {
+        let resolvedPath = canonicalPath ?? Self.path(url)
         invalidateInFlightNavigation()
-        start(Entry(path: Self.path(url), state: before))
-        append(Entry(path: Self.path(url), state: after))
-        save(after, for: url)
+        start(Entry(path: resolvedPath, state: before))
+        append(Entry(path: resolvedPath, state: after))
+        save(after, for: url, canonicalPath: resolvedPath)
     }
 
-    func followedLink(from origin: URL, state: ReadingSnapshot, to target: URL) {
+    func followedLink(from origin: URL, state: ReadingSnapshot, to target: URL, originCanonicalPath: String? = nil, targetCanonicalPath: String? = nil) {
+        let origPath = originCanonicalPath ?? Self.path(origin)
+        let tgtPath = targetCanonicalPath ?? Self.path(target)
         invalidateInFlightNavigation()
-        start(Entry(path: Self.path(origin), state: state))
-        append(Entry(path: Self.path(target), state: self.state(for: target) ?? .initial))
+        start(Entry(path: origPath, state: state))
+        append(Entry(path: tgtPath, state: self.state(canonicalPath: tgtPath) ?? .initial))
     }
 
-    func step(_ direction: Int, from url: URL, state: ReadingSnapshot) -> Entry? {
+    func step(_ direction: Int, from url: URL, state: ReadingSnapshot, canonicalPath: String? = nil) -> Entry? {
         invalidateInFlightNavigation()
-        save(state, for: url)
+        save(state, for: url, canonicalPath: canonicalPath)
         let next = committedCursor + (direction < 0 ? -1 : 1)
         guard history.indices.contains(next) else { return nil }
         committedCursor = next
         let entry = history[next]
         pending[entry.path] = (navigationToken, entry.state)
-        save(entry.state, for: entry.url)
+        save(entry.state, for: entry.url, canonicalPath: entry.path)
         changed()
         return entry
     }
 
-    func consumeRestore(for url: URL) -> ReadingSnapshot? {
-        let key = Self.path(url)
+    func consumeRestore(for url: URL, canonicalPath: String? = nil) -> ReadingSnapshot? {
+        let key = canonicalPath ?? Self.path(url)
         guard let item = pending.removeValue(forKey: key) else { return nil }
         guard item.token == navigationToken else { return nil }
         return item.state
     }
 
-    func navigate(_ direction: Int, from url: URL, state: ReadingSnapshot, controller: DocumentOpening = NSDocumentController.shared) {
-        save(state, for: url)
+    func navigate(_ direction: Int, from url: URL, state: ReadingSnapshot, canonicalPath: String? = nil, controller: DocumentOpening = NSDocumentController.shared) {
+        save(state, for: url, canonicalPath: canonicalPath)
         let base = pendingTargetCursor ?? committedCursor
         let next = base + (direction < 0 ? -1 : 1)
         guard history.indices.contains(next) else { return }
@@ -259,26 +262,27 @@ final class ReadingJourneyBridge {
         let store=ReadingJourneyStore.shared
         webView.callAsyncJavaScript("window.updateReadingNavigation?.(back,forward)",arguments:["back":store.canBack,"forward":store.canForward],in:nil,in:.page,completionHandler:nil)
     }
-    static func restore(_ webView:WKWebView,url:URL,store:ReadingJourneyStore = .shared) {
-        guard let state=store.consumeRestore(for:url) else{return}
+    static func restore(_ webView:WKWebView,url:URL,canonicalPath:String? = nil,store:ReadingJourneyStore = .shared) {
+        guard let state=store.consumeRestore(for:url,canonicalPath:canonicalPath) else{return}
         webView.callAsyncJavaScript("window.closeDiagramFocus?.();window.restoreReadingState?.(state)",arguments:["state":state.object],in:nil,in:.page){_ in}
         (webView as? NativeMagnifyingWebView)?.adoptReadingZoom(CGFloat(state.zoom))
     }
-    static func handle(_ message:WKScriptMessage,url:URL?,generation:String,allowNavigation:Bool,allowSave:Bool = true) {
-        guard RendererBridgePolicy.accepts(message),let url,
-              let body=message.body as? [String:Any],body["generation"] as? String==generation,
-              body["documentId"] as? String==ReadingJourneyStore.documentID(url),
+    static func handle(_ message:WKScriptMessage,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true) {
+        guard RendererBridgePolicy.accepts(message),let url else { return }
+        let expectedDocID = canonicalPath.map { ReadingJourneyStore.documentID(canonicalPath: $0) } ?? ReadingJourneyStore.documentID(url)
+        guard let body=message.body as? [String:Any],body["generation"] as? String==generation,
+              body["documentId"] as? String==expectedDocID,
               Set(body.keys).isSubset(of:["action","generation","documentId","state","before","after","direction"]),
               let action=body["action"] as? String else{return}
         let store=ReadingJourneyStore.shared
         switch action {
         case "save":
             if allowSave, let state=body["state"].flatMap(ReadingSnapshot.init(body:)){
-                store.save(state,for:url)
+                store.save(state,for:url,canonicalPath:canonicalPath)
                 (message.webView as? NativeMagnifyingWebView)?.adoptReadingZoom(CGFloat(state.zoom))
             }
-        case "jump":if allowNavigation,let before=body["before"].flatMap(ReadingSnapshot.init(body:)),let after=body["after"].flatMap(ReadingSnapshot.init(body:)){store.jump(in:url,from:before,to:after)}
-        case "navigate":if allowNavigation,let direction=body["direction"] as? Int,[-1,1].contains(direction),let state=body["state"].flatMap(ReadingSnapshot.init(body:)){store.navigate(direction,from:url,state:state)}
+        case "jump":if allowNavigation,let before=body["before"].flatMap(ReadingSnapshot.init(body:)),let after=body["after"].flatMap(ReadingSnapshot.init(body:)){store.jump(in:url,from:before,to:after,canonicalPath:canonicalPath)}
+        case "navigate":if allowNavigation,let direction=body["direction"] as? Int,[-1,1].contains(direction),let state=body["state"].flatMap(ReadingSnapshot.init(body:)){store.navigate(direction,from:url,state:state,canonicalPath:canonicalPath)}
         case "availability":break
         default:return
         }

@@ -544,3 +544,16 @@
 "Start a new report?" = "Start a new report?";
 "Start New Report" = "Start New Report";
 "Your current report has unsaved edits. Save a copy first, or start a new report while keeping your previous draft recoverable." = "Your current report has unsaved edits. Save a copy first, or start a new report while keeping your previous draft recoverable.";
+
+/* Round 10 Quick Look & Shared Core */
+"Copy PNG" = "Copy PNG";
+"Restore Previous Draft Notes" = "Restore Previous Draft Notes";
+"Restored previous draft notes." = "Restored previous draft notes.";
+"Retry Reading Attachment" = "Retry Reading Attachment";
+"Discard Damaged Local Record…" = "Discard Damaged Local Record…";
+"Discard Damaged Local Attachment Record?" = "Discard Damaged Local Attachment Record?";
+"This local upload record is damaged and cannot be used to delete any file already uploaded to the server. Any previously uploaded file may remain available remotely. Discard the damaged local record anyway?" = "This local upload record is damaged and cannot be used to delete any file already uploaded to the server. Any previously uploaded file may remain available remotely. Discard the damaged local record anyway?";
+"Discard Local Record" = "Discard Local Record";
+"Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it.";
+"Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "Could not read attachment metadata. Local deletion record was preserved; check permissions and retry.";
+"Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally.";

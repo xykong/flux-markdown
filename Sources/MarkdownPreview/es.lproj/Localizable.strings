@@ -313,3 +313,16 @@
 "Included fields: random installation UUID (reset when turned off and back on), app version, macOS version, CPU architecture, timezone, upload timestamp, daily active seconds and view counts by source (app or Quick Look), and one-time first-use lifecycle event metadata (event ID, timestamp, source, identity origin). Document paths, titles, and contents are never collected." = "Campos incluidos: UUID aleatorio de instalación (se restablece al desactivar y volver a activar), versión de la app, versión de macOS, arquitectura de CPU, zona horaria, marca de tiempo del envío, segundos activos diarios y vistas por origen (app o Vista Rápida), y metadatos únicos de primer uso (ID de evento, marca de tiempo, origen, procedencia del identificador). Nunca se recopilan rutas, títulos ni contenidos de documentos.";
 "%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files." = "No se pudieron abrir %d archivos. Compruebe que sean archivos Markdown legibles dentro del límite de 32 MB o elija otros archivos.";
 "Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings." = "Las estadísticas de uso están activadas: identificador aleatorio de instalación, versiones de la app y del sistema, arquitectura de CPU, zona horaria, tiempo de lectura diario, recuentos de vistas y medición de primer uso. Sin nombres ni contenidos de documentos. Puede desactivarlas en Ajustes.";
+
+/* Round 10 Quick Look & Shared Core */
+"Copy PNG" = "Copiar PNG";
+"Restore Previous Draft Notes" = "Restaurar notas del borrador anterior";
+"Restored previous draft notes." = "Se restauraron las notas del borrador anterior.";
+"Retry Reading Attachment" = "Reintentar lectura del adjunto";
+"Discard Damaged Local Record…" = "Descartar registro local dañado…";
+"Discard Damaged Local Attachment Record?" = "¿Descartar el registro local dañado del adjunto?";
+"This local upload record is damaged and cannot be used to delete any file already uploaded to the server. Any previously uploaded file may remain available remotely. Discard the damaged local record anyway?" = "Este registro local de carga está dañado y no se puede usar para eliminar ningún archivo que ya se haya subido al servidor. Cualquier archivo subido anteriormente puede seguir disponible de forma remota. ¿Descartar el registro local dañado de todos modos?";
+"Discard Local Record" = "Descartar registro local";
+"Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "El registro del adjunto vuelve a ser legible. Revíselo y haga clic en «Eliminar archivo adjunto subido» para quitarlo.";
+"Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "No se pudieron leer los metadatos del adjunto. Se conservó el registro local de eliminación; compruebe los permisos y vuelva a intentarlo.";
+"Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "El registro local del adjunto está dañado y no puede eliminar cargas remotas. Haga clic de nuevo para descartarlo localmente.";

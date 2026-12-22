@@ -373,13 +373,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     private func removeResolvedRenderNotices() {
         let resolvedKinds: Set<FailureKind> = [.fileRead, .renderer, .source]
-        for notice in view.subviews.compactMap({ $0 as? IncidentNotice }) where resolvedKinds.contains(notice.failureKind) {
+        // Keep active feedback fallback overlays intact across automatic recovery (Q10-04).
+        for notice in view.subviews.compactMap({ $0 as? IncidentNotice }) where !notice.isFallbackOverlay && resolvedKinds.contains(notice.failureKind) {
             notice.removeFromSuperview()
         }
     }
 
     private func removeImageNotices() {
-        for notice in view.subviews.compactMap({ $0 as? IncidentNotice }) where notice.failureKind == .images {
+        for notice in view.subviews.compactMap({ $0 as? IncidentNotice }) where !notice.isFallbackOverlay && notice.failureKind == .images {
             notice.removeFromSuperview()
         }
     }
@@ -617,6 +618,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var saveSizeWorkItem: DispatchWorkItem?
     private var resizeTrackingWorkItem: DispatchWorkItem?
     private var currentSize: CGSize?
+    /// Last validated user live-resize size; programmatic layouts never overwrite this (Q10-08).
+    private var lastUserResizedSize: CGSize?
 
     private var isResizeTrackingEnabled = false
     private var didUserResizeSinceOpen = false
@@ -910,6 +913,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let userContentController = WKUserContentController()
         errorRegistry.onRecover = { [weak self] incident in
             guard let self, let url = self.currentURL else { return }
+            // Retry inline module/renderer/source failures in-place instead of launching the host app (Q10-02, W10-21).
+            if incident.reason == .moduleUnavailable || incident.kind == .renderer || incident.kind == .source {
+                self.reloadFileManually()
+                return
+            }
             let capturedDocGen = self.documentGeneration
             // Apply the shared host size limit BEFORE attempting a reading handoff so oversized
             // (>32 MiB) documents reveal in Finder instead of launching the host to be rejected (Q9-10).
@@ -1169,7 +1177,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
         if shouldPersistWindowSize,
            didUserResizeSinceOpen,
-           let size = self.currentSize,
+           let size = self.lastUserResizedSize,
            Self.isSizeValidForPersistence(size) {
             os_log("📊 [viewWillDisappear] Saving final size after user resize: %.0fx%.0f", log: logger, type: .default, size.width, size.height)
             appearancePreferences.quickLookSize = size
@@ -1200,7 +1208,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         os_log("📊 [viewWillDisappear] Disabling tracking NOW", log: logger, type: .debug)
         isResizeTrackingEnabled = false
         didUserResizeSinceOpen = false
+        lastUserResizedSize = nil
         sawLiveResizeStartForWindow = nil
+        if isViewLoaded {
+            IncidentNotice.setBottomInset(0, for: view)
+        }
         saveSizeWorkItem?.cancel()
         saveSizeWorkItem = nil
         resizeTrackingWorkItem?.cancel()
@@ -1259,6 +1271,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         os_log("🔵 PreviewViewController DEINIT called (PID: %d)", log: logger, type: .default, getpid())
         finishPendingPrepare(CocoaError(.userCancelled))
         finishPendingManualReloads(outcome: .cancelled)
+        if isViewLoaded {
+            IncidentNotice.setBottomInset(0, for: view)
+        }
         cleanupWebView()
         stopFileMonitoring()
         stopSecurityScopedAccessIfNeeded()
@@ -1971,6 +1986,18 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
               let url = DocumentOpenRequest.searchURL(for: currentURL, placement: placement) else { return }
         pendingSearchRequest = false
         pendingSearchRequestBoundToDocument = false
+        // Apply the known host size limit BEFORE launching FluxMarkdown so oversized (>32 MiB) files
+        // never switch focus to a guaranteed file-too-large error; keep early requests working while size is unknown (Q10-03).
+        if hasLoadedPreviewFileSize && previewFileSize > UInt64(BoundedFileReader.documentLimit) {
+            showFailure(.search)
+            showToast(
+                message: NSLocalizedString("Search in FluxMarkdown", comment: "Search guidance title"),
+                hint: PreviewLimitNotice.revealGuidance,
+                iconName: "info.circle.fill",
+                duration: 6
+            )
+            return
+        }
         let capturedDocGen = documentGeneration
         searchDocumentOpener(url) { [weak self] succeeded in
             guard let self, self.documentGeneration == capturedDocGen, !succeeded else { return }
@@ -2450,6 +2477,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             let probeInfo = effectiveAppended == nil ? capturedURL.flatMap { QuickLookProbeEvidence.probeInfo(for: $0) } : nil
             let probeToken = probeInfo?.token
             let probeNonce = probeInfo?.nonce
+            // Strict Markdown self-test fixture verification applies ONLY to nonce-bearing Markdown
+            // self-test probes; ordinary `.tsv` / non-nonce diagnostic probes still log stages and reveal normally (Q10-09).
+            let requiresSelfTestFixtureVerification = probeNonce != nil && capturedURL?.pathExtension.lowercased() == "md"
             let preparedOptions = options
             
             await MainActor.run {
@@ -2492,7 +2522,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     completion?(.failed)
                     return
                 }
-                let callJs = probeToken == nil
+                let callJs = !requiresSelfTestFixtureVerification
                     ? "const result = await window.renderMarkdown(\(safeContentArg), \(optionsJson)); const status = typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null; return { result, status };"
                     : "await window.renderMarkdown(\(safeContentArg), \(optionsJson)); const status = typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null; const verified = window.verifyQuickLookProbe(probeHeading, probeBoldText); return { verified, status };"
 
@@ -2625,7 +2655,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             return
                         }
                         let probeVerified = (envelope?["verified"] as? Bool) ?? (value as? Bool)
-                        if probeToken != nil && probeVerified != true {
+                        if requiresSelfTestFixtureVerification && probeVerified != true {
                             self.logDiagnosticStage(.renderUnverified)
                             os_log("Quick Look probe did not verify the rendered fixture", log: self.logger, type: .default)
                             renderOwner.settle(.failed)
@@ -2653,7 +2683,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.usageReady = true
                         self.usage.rendered()
                         os_log("🔵 renderMarkdown completed successfully", log: self.logger, type: .debug)
-                        if let token = probeToken, probeVerified == true {
+                        if let token = probeToken, (!requiresSelfTestFixtureVerification || probeVerified == true) {
                             self.logDiagnosticStage(.rendered)
                             let bundle = Bundle(for: type(of: self))
                             let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
@@ -2845,6 +2875,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         os_log("🔴 WebView didFail navigation (domain=%{public}@ code=%ld)", log: logger, type: .error, nsError.domain, nsError.code)
         activeRendererNavigation = nil
         rendererNeedsReload = true
+        stopFollowing()
         renderVersion.next()
         cancelActiveRead()
         diagramExportBridge.cancelAll()
@@ -2865,6 +2896,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         os_log("🔴 WebView didFailProvisionalNavigation (domain=%{public}@ code=%ld)", log: logger, type: .error, nsError.domain, nsError.code)
         activeRendererNavigation = nil
         rendererNeedsReload = true
+        stopFollowing()
         renderVersion.next()
         cancelActiveRead()
         diagramExportBridge.cancelAll()
@@ -2970,7 +3002,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         if message.name == "diagramAction" {
             let generation=errorRegistry.scope.uuidString
-            diagramExportBridge.handle(message,generation:generation,fileURL:currentURL,quickLook:true,isCurrent:{[weak self] in self?.errorRegistry.scope.uuidString==generation},reload:{[weak self] in self?.reloadFileManually()});return
+            let canOpenInHostApp = !(hasLoadedPreviewFileSize && previewFileSize > UInt64(BoundedFileReader.documentLimit))
+            diagramExportBridge.handle(message,generation:generation,fileURL:currentURL,quickLook:true,canOpenInHostApp:canOpenInHostApp,isCurrent:{[weak self] in self?.errorRegistry.scope.uuidString==generation},reload:{[weak self] in self?.reloadFileManually()});return
         }
         if message.name == "readingJourney" {
             ReadingJourneyBridge.handle(
@@ -3040,7 +3073,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 os_log("GitHub repository browser handoff: %{public}@", log: self.logger,
                        type: .default, success ? "SUCCESS" : "FAILED")
                 if !success {
-                    self.showFailure(.browser)
+                    // Offer Copy Link targeting the GitHub repository URL instead of opening/revealing currentURL (Q10-10).
+                    let incident = self.errorRegistry.nativeFailure(.browser)
+                    IncidentNotice.attachCopyLinkFailure(
+                        to: self.view,
+                        incident: incident,
+                        text: GitHubStar.repository.absoluteString
+                    )
                     self.showToast(message: NSLocalizedString("Could not open GitHub", comment: "GitHub support browser error"),
                                    hint: GitHubStar.repository.absoluteString, iconName: "info.circle.fill")
                 }
@@ -3104,6 +3143,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             os_log("🔴 Renderer Handshake Timeout (%{public}.1fs)! Showing non-destructive error.", log: self.logger, type: .error, timeoutSeconds)
             self.activeRendererNavigation = nil
             self.rendererNeedsReload = true
+            self.stopFollowing()
             self.renderVersion.next()
             self.cancelActiveRead()
             self.diagramExportBridge.cancelAll()
@@ -3257,6 +3297,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             measuredSize = nil
         }
         if let size = measuredSize {
+            self.lastUserResizedSize = size
             os_log("📊 [windowDidEndLiveResize] Saving size: %.0fx%.0f", log: logger, type: .default, size.width, size.height)
             appearancePreferences.quickLookSize = size
         } else {
@@ -3530,7 +3571,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     guard let snapshot = try result.get() else {
                         self.followState.succeeded()
                         if self.pollingTimer == nil { self.startFileMonitoring() }
-                        for notice in self.view.subviews.compactMap({ $0 as? IncidentNotice }) where notice.failureKind == .reload {
+                        for notice in self.view.subviews.compactMap({ $0 as? IncidentNotice }) where !notice.isFallbackOverlay && notice.failureKind == .reload {
                             notice.removeFromSuperview()
                         }
                         completion?(.succeeded)
@@ -3540,7 +3581,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     if self.pollingTimer == nil { self.startFileMonitoring() }
                     for notice in self.view.subviews.compactMap({ $0 as? IncidentNotice })
                         // Following shows the end, so the incomplete-preview panel goes until Follow is off.
-                        where notice.failureKind == .reload || notice.failureKind == .fileRead || ([.previewLimit, .previewLimitBeyondApp].contains(notice.failureKind) && !snapshot.isTruncated) {
+                        // Preserve any active feedback fallback overlay until explicitly dismissed or document changes (Q10-04).
+                        where !notice.isFallbackOverlay && (notice.failureKind == .reload || notice.failureKind == .fileRead || ([.previewLimit, .previewLimitBeyondApp].contains(notice.failureKind) && !snapshot.isTruncated)) {
                         notice.removeFromSuperview()
                     }
                     let moved = snapshot.startByte != self.windowStartByte
@@ -3551,7 +3593,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     let previous = self.pendingMarkdown
                     if moved && !following { self.scrollToTopAfterRender = true }
                     self.applyWindow(snapshot, limit: limit)
-                    let needsRender = force || moved || !Self.contentBytesEqual(snapshot.content, previous) || snapshot.isTruncated != self.previewIsTruncated
+                    // Include limitKindChanged so crossing the 32 MiB threshold refreshes renderer `canOpenInHostApp` and inline recovery labels (Q10-07).
+                    let needsRender = force || moved || limitKindChanged || !Self.contentBytesEqual(snapshot.content, previous) || snapshot.isTruncated != self.previewIsTruncated
                     if needsRender { self.previewHasUnreadableImages = false }
                     if needsRender || sizeChanged {
                         let presentIncident = force || limitKindChanged || snapshot.isTruncated != self.previewIsTruncated

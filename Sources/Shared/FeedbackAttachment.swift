@@ -47,7 +47,20 @@ struct FeedbackAttachmentReceipt: Codable {
 }
 
 enum FeedbackAttachmentError: Error, Equatable {
-    case invalid, http(Int), tooLarge, busy, tampered, unreadableJournal, persistenceFailed
+    case invalid, http(Int), tooLarge, busy, tampered, unreadableJournal, transientReadError, persistenceFailed
+}
+
+enum FeedbackAttachmentMetadataInspection {
+    case absent
+    case loaded(FeedbackAttachmentJob)
+    case corruptJournal
+    case transientIOError(Error)
+}
+
+struct FeedbackAttachmentMetadataScanResult {
+    let jobs: [FeedbackAttachmentJob]
+    let unreadableIncidentIDs: [UUID]
+    let corruptIncidentIDs: [UUID]
 }
 
 enum FeedbackAttachmentRevokeOutcome: Equatable {
@@ -747,8 +760,37 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         return try decodeMetadata(from: url, expectedID: id)
     }
 
-    /// Distinguishes an absent job folder from a corrupt/unreadable `job.json` WITHOUT touching `document.txt`.
-    static func loadMetadataIfPresent(_ id: UUID) throws -> Self? {
+    /// Classifies a metadata read error into confirmed corruption vs transient I/O / permission outage (H10-01).
+    static func isConfirmedMetadataCorruption(_ error: Error) -> Bool {
+        if let attErr = error as? FeedbackAttachmentError {
+            return attErr == .invalid || attErr == .tooLarge
+        }
+        if error is DecodingError { return true }
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain {
+            if ns.code == NSFileReadNoSuchFileError || ns.code == NSFileReadUnsupportedSchemeError || ns.code == NSFileReadTooLargeError {
+                return true
+            }
+            if ns.code == NSFileReadNoPermissionError { return false }
+        }
+        if ns.domain == NSPOSIXErrorDomain {
+            let code = Int32(ns.code)
+            if code == ENOENT || code == EISDIR || code == ENOTDIR || code == ELOOP {
+                return true
+            }
+            if code == EACCES || code == EPERM || code == EIO || code == EBUSY || code == EMFILE || code == ENFILE || code == EAGAIN || code == ESTALE {
+                return false
+            }
+        }
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isConfirmedMetadataCorruption(underlying)
+        }
+        return false
+    }
+
+    /// Inspects an incident's job folder without touching `document.txt`, distinguishing absent,
+    /// valid loaded metadata, confirmed journal corruption, and transient I/O/permission failures (H10-01).
+    static func inspectMetadata(_ id: UUID) -> FeedbackAttachmentMetadataInspection {
         let folderURL = root.appendingPathComponent(id.uuidString, isDirectory: true)
         var st = stat()
         let exists = folderURL.withUnsafeFileSystemRepresentation { path -> Bool in
@@ -756,13 +798,31 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             return lstat(path, &st) == 0
         }
         if !exists {
-            if errno == ENOENT { return nil }
-            throw FeedbackAttachmentError.unreadableJournal
+            let err = errno
+            if err == ENOENT { return .absent }
+            return .transientIOError(NSError(domain: NSPOSIXErrorDomain, code: Int(err)))
         }
         do {
-            return try loadMetadata(id)
+            return .loaded(try loadMetadata(id))
         } catch {
+            if isConfirmedMetadataCorruption(error) {
+                return .corruptJournal
+            }
+            return .transientIOError(error)
+        }
+    }
+
+    /// Distinguishes an absent job folder from a corrupt or temporarily unreadable `job.json` WITHOUT touching `document.txt`.
+    static func loadMetadataIfPresent(_ id: UUID) throws -> Self? {
+        switch inspectMetadata(id) {
+        case .absent:
+            return nil
+        case .loaded(let job):
+            return job
+        case .corruptJournal:
             throw FeedbackAttachmentError.unreadableJournal
+        case .transientIOError:
+            throw FeedbackAttachmentError.transientReadError
         }
     }
 
@@ -1102,12 +1162,37 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         if removedAny { postJobsDidChange() }
     }
 
+    /// Full per-folder metadata scan distinguishing loaded jobs, temporarily unreadable folders,
+    /// and confirmed corrupt folders so unreadable folders never silently vanish while still
+    /// occupying the 100-job slot limit (H10-41).
+    static func scanAllMetadata() -> FeedbackAttachmentMetadataScanResult {
+        let children = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        var jobs: [Self] = []
+        var unreadable: [UUID] = []
+        var corrupt: [UUID] = []
+        for child in children {
+            guard let id = UUID(uuidString: child.lastPathComponent) else { continue }
+            switch inspectMetadata(id) {
+            case .loaded(let job):
+                jobs.append(job)
+            case .transientIOError:
+                unreadable.append(id)
+            case .corruptJournal:
+                corrupt.append(id)
+            case .absent:
+                break
+            }
+        }
+        return FeedbackAttachmentMetadataScanResult(
+            jobs: jobs.sorted { $0.created > $1.created },
+            unreadableIncidentIDs: unreadable.sorted { $0.uuidString < $1.uuidString },
+            corruptIncidentIDs: corrupt.sorted { $0.uuidString < $1.uuidString }
+        )
+    }
+
     /// Lightweight listing for startup restoration and the upload manager UI (retains zero document text).
     static func allMetadata() -> [Self] {
-        let children = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
-        return children
-            .compactMap { UUID(uuidString: $0.lastPathComponent).flatMap { try? loadMetadata($0) } }
-            .sorted { $0.created > $1.created }
+        scanAllMetadata().jobs
     }
 
     static func all() -> [Self] {
@@ -1336,8 +1421,9 @@ actor FeedbackAttachmentCoordinator {
         }
     }
 
-    /// Discards ONLY a genuinely unreadable/corrupt local folder while refusing to delete any valid
-    /// readable replacement job discovered under the journal lock (H6-06).
+    /// Discards ONLY a confirmed-corrupt local folder while refusing to delete any valid readable job
+    /// OR any temporarily unreadable (permission/I/O error) folder that still holds the only remote
+    /// deletion capability (H6-06, H10-01).
     func discardCorruptLocalJob(incident: UUID) async throws -> FeedbackAttachmentRevokeOutcome {
         advanceRevocationGeneration(for: incident)
         await acquire(incident)
@@ -1345,14 +1431,17 @@ actor FeedbackAttachmentCoordinator {
 
         let removed: Bool = try FeedbackAttachmentJournalLock.withLock(root: FeedbackAttachmentJob.root) {
             let folder = FeedbackAttachmentJob.root.appendingPathComponent(incident.uuidString, isDirectory: true)
-            guard FileManager.default.fileExists(atPath: folder.path) else { return false }
-            do {
-                if try FeedbackAttachmentJob.loadMetadataIfPresent(incident) != nil {
-                    // A valid readable replacement job exists; refuse unkeyed deletion!
-                    return false
-                }
+            switch FeedbackAttachmentJob.inspectMetadata(incident) {
+            case .absent:
                 return false
-            } catch {
+            case .loaded:
+                // A valid readable job exists; refuse unkeyed deletion!
+                return false
+            case .transientIOError:
+                // Never destroy the only local deletion record on a transient I/O or permission error (H10-01)!
+                throw FeedbackAttachmentError.transientReadError
+            case .corruptJournal:
+                guard FileManager.default.fileExists(atPath: folder.path) else { return false }
                 try FileManager.default.removeItem(at: folder)
                 return true
             }

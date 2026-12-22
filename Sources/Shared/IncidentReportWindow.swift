@@ -68,8 +68,34 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var uploadTask: Task<Void, Never>?
     /// Retains browser-launch failure state across note edits / diagnostics toggles until retry succeeds (H7-16).
     private var browserLaunchFailed = false
+    private final class FlippedPanelDocumentView: NSView {
+        override var isFlipped: Bool { true }
+    }
+
+    private enum DeleteJobBindingState: Equatable {
+        case none
+        case keyed(String)
+        case transientReadFailure
+        case corruptJournal
+    }
+
+    /// Computes initial and minimum review-panel sizes that fit compact displays (e.g. 640pt height) (H10-53).
+    static func fittedWindowGeometry(forVisibleFrame visibleFrame: NSRect) -> (initialSize: NSSize, minSize: NSSize) {
+        let maxW = max(460, floor(visibleFrame.width - 40))
+        let maxH = max(360, floor(visibleFrame.height - 60))
+        let minW = min(540, maxW)
+        let minH = min(460, maxH)
+        let initW = min(580, maxW)
+        let initH = min(680, maxH)
+        return (
+            initialSize: NSSize(width: max(initW, minW), height: max(initH, minH)),
+            minSize: NSSize(width: minW, height: minH)
+        )
+    }
+
     private let submit = NSButton()
     private let deleteAttachment = NSButton()
+    private let restoreArchivedNotesButton = NSButton()
     private var pendingConsent: ConsentSnapshot?
     private var reviewedPackage: ReviewedPackage?
     /// Tracks temporary preparation ZIP URLs created by this window so superseded or abandoned
@@ -100,9 +126,15 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     /// Dedicated serial queue for cancelling and coalescing attachment ZIP preparations (Q7-21).
     private static let attachmentPrepareQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackAttachmentPrepare", qos: .utility)
     private var displayedMaterialRevision: UInt64
-    private var displayedDeleteJobKey: String?
-    private var displayedDeleteJobCorrupt = false
+    private var displayedDeleteJobState: DeleteJobBindingState = .none
+    private var displayedDeleteJobKey: String? {
+        if case .keyed(let key) = displayedDeleteJobState { return key }
+        return nil
+    }
+    private var lastRestoredArchivedBucket: String?
     private var pendingRefreshState: (invalidateConsent: Bool, failed: Bool)?
+    /// Test hook for explicit local-discard confirmation on confirmed-corrupt attachment metadata (H10-01).
+    var confirmCorruptLocalDiscardForTesting: (() -> Bool)?
     private var lastObservedRevocationGeneration: UInt64
     private var isClosed = false
     private let status = NSTextField(wrappingLabelWithString: "")
@@ -130,6 +162,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     var isTechnicalHiddenForTesting: Bool { technical.isHidden }
     var includeDiagnosticsStateForTesting: Bool { includeDiagnosticsCheckbox.state == .on }
     var includeDocumentStateForTesting: Bool { includeFile.state == .on }
+    var isDeleteAttachmentHiddenForTesting: Bool { deleteAttachment.isHidden }
+    var deleteAttachmentTitleForTesting: String { deleteAttachment.title }
+    var hasArchivedNotesRecoveryForTesting: Bool { !restoreArchivedNotesButton.isHidden && !draft.archivedUnrelatedJobNotes.isEmpty }
+    func clickRestoreArchivedNotesForTesting() { restoreArchivedNotes() }
     func setShareAttachmentForTesting(_ enabled: Bool) {
         shareFile.state = enabled ? .on : .off
         toggleSharing(shareFile)
@@ -169,10 +205,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         self.displayedMaterialRevision = draft.materialRevision
         self.lastObservedRevocationGeneration = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: draft.incident.id)
         draft.prepareDefaultContent()
-        let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 580, height: 700), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        let visibleFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let geometry = Self.fittedWindowGeometry(forVisibleFrame: visibleFrame)
+        let window = NSPanel(contentRect: NSRect(origin: .zero, size: geometry.initialSize), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         super.init(window: window); window.delegate = self; window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false; window.isFloatingPanel = false
-        window.title = ErrorFeedback.text("Report This Problem"); window.minSize = NSSize(width: 540, height: 700)
+        window.title = ErrorFeedback.text("Report This Problem"); window.minSize = geometry.minSize
         let content = NSStackView(); content.orientation = .vertical; content.alignment = .leading; content.spacing = 12; content.translatesAutoresizingMaskIntoConstraints = false
         let heading = NSTextField(wrappingLabelWithString: ErrorFeedback.text(draft.incident.displayTitle)); heading.font = .boldSystemFont(ofSize: 16)
         content.addArrangedSubview(heading)
@@ -189,6 +227,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         }
         notes.string = draft.notes; notes.delegate = self; notes.setAccessibilityLabel(ErrorFeedback.text("Feedback description"))
         content.addArrangedSubview(scroll(notes, height: 100))
+        restoreArchivedNotesButton.title = ErrorFeedback.text("Restore Previous Draft Notes")
+        restoreArchivedNotesButton.bezelStyle = .rounded
+        restoreArchivedNotesButton.target = self
+        restoreArchivedNotesButton.action = #selector(restoreArchivedNotes)
+        restoreArchivedNotesButton.isHidden = draft.archivedUnrelatedJobNotes.isEmpty
+        content.addArrangedSubview(restoreArchivedNotesButton)
         includeFile.target = self; includeFile.action = #selector(toggleDocument(_:)); includeFile.state = draft.includeDocument ? .on : .off
         content.addArrangedSubview(includeFile)
         shareFile.target = self; shareFile.action = #selector(toggleSharing(_:)); shareFile.state = draft.shareAttachment ? .on : .off; shareFile.isEnabled = draft.includeDocument
@@ -202,7 +246,6 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         attachmentActions.addArrangedSubview(chooseFileButton)
         deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment"); deleteAttachment.target = self; deleteAttachment.action = #selector(revokeAttachment)
         syncDisplayedDeleteJobBinding()
-        deleteAttachment.isHidden = !hasPersistedJob()
         content.addArrangedSubview(attachmentActions)
         content.addArrangedSubview(deleteAttachment)
         let sharing = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Attachments go to FluxMarkdown (t.xykong.cc), privately by default. Only maintainers can retrieve private files; GitHub shows a reference only. Enable public sharing to publish a download link. Unlinked files expire in 7 days; private files within 30 days. You can delete uploaded files here.")); sharing.font = .systemFont(ofSize: 11); sharing.textColor = .secondaryLabelColor
@@ -223,15 +266,40 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             failureActions.addArrangedSubview(NSButton(title: ErrorFeedback.text(title), target: self, action: action))
         }
         failureActions.isHidden = true; content.addArrangedSubview(failureActions)
-        let actions = NSStackView(); actions.spacing = 10
+        let actions = NSStackView(); actions.spacing = 10; actions.translatesAutoresizingMaskIntoConstraints = false
         let cancel = NSButton(title: ErrorFeedback.text("Cancel"), target: self, action: #selector(dismiss)); cancel.keyEquivalent = "\u{1b}"
         submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…"); submit.target = self; submit.action = #selector(openPage); submit.keyEquivalent = "\r"
-        actions.addArrangedSubview(cancel); actions.addArrangedSubview(submit); content.addArrangedSubview(actions)
+        actions.addArrangedSubview(cancel); actions.addArrangedSubview(submit)
         for text in [heading, guidance, status, attachmentInfo] { text.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true }
+        // Place scrollable form body inside an outer NSScrollView with pinned footer buttons so
+        // compact 640pt screens keep Cancel and Continue reachable even when Diagnostics expands (H10-53).
         if let rootView = window.contentView {
-            rootView.addSubview(content)
+            let outerScroll = NSScrollView()
+            outerScroll.hasVerticalScroller = true
+            outerScroll.hasHorizontalScroller = false
+            outerScroll.drawsBackground = false
+            outerScroll.borderType = .noBorder
+            outerScroll.translatesAutoresizingMaskIntoConstraints = false
+            let documentContainer = FlippedPanelDocumentView()
+            documentContainer.translatesAutoresizingMaskIntoConstraints = false
+            outerScroll.documentView = documentContainer
+            documentContainer.addSubview(content)
             for scroll in scrollViews { scroll.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true }
-            NSLayoutConstraint.activate([content.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: 24), content.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -24), content.topAnchor.constraint(equalTo: rootView.topAnchor, constant: 20), content.bottomAnchor.constraint(lessThanOrEqualTo: rootView.bottomAnchor, constant: -20)])
+            rootView.addSubview(outerScroll)
+            rootView.addSubview(actions)
+            NSLayoutConstraint.activate([
+                outerScroll.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+                outerScroll.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+                outerScroll.topAnchor.constraint(equalTo: rootView.topAnchor),
+                outerScroll.bottomAnchor.constraint(equalTo: actions.topAnchor, constant: -12),
+                documentContainer.widthAnchor.constraint(equalTo: outerScroll.contentView.widthAnchor),
+                content.leadingAnchor.constraint(equalTo: documentContainer.leadingAnchor, constant: 24),
+                content.trailingAnchor.constraint(equalTo: documentContainer.trailingAnchor, constant: -24),
+                content.topAnchor.constraint(equalTo: documentContainer.topAnchor, constant: 20),
+                content.bottomAnchor.constraint(equalTo: documentContainer.bottomAnchor, constant: -12),
+                actions.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -24),
+                actions.bottomAnchor.constraint(equalTo: rootView.bottomAnchor, constant: -16),
+            ])
         }
         window.initialFirstResponder = notes; window.center()
         jobsObserver = NotificationCenter.default.addObserver(
@@ -272,12 +340,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         updateStatus(failed: failed)
         notes.string = draft.notes
         details.string = draft.diagnosticsText
+        restoreArchivedNotesButton.isHidden = draft.archivedUnrelatedJobNotes.isEmpty
         includeFile.state = draft.includeDocument ? .on : .off
         includeDiagnosticsCheckbox.state = draft.includeDiagnostics ? .on : .off
         shareFile.state = draft.shareAttachment ? .on : .off
         shareFile.isEnabled = draft.includeDocument
         syncDisplayedDeleteJobBinding()
-        deleteAttachment.isHidden = !hasPersistedJob()
         submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
         if invalidateConsent {
             // Retire any in-flight file-picker read and restore controls when a newer material revision arrives (Q9-03).
@@ -327,26 +395,63 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         }
     }
 
+    /// Restores or copies unsent notes archived when switching to a replacement attachment job (H10-43).
+    @objc private func restoreArchivedNotes() {
+        let sortedKeys = draft.archivedUnrelatedJobNotes.keys.sorted()
+        guard !sortedKeys.isEmpty else {
+            restoreArchivedNotesButton.isHidden = true
+            return
+        }
+        // Round-robin across all archived buckets so multiple preserved drafts remain reachable (H10-43).
+        let bucket: String
+        if let last = lastRestoredArchivedBucket, let next = sortedKeys.first(where: { $0 > last }) {
+            bucket = next
+        } else {
+            bucket = sortedKeys[0]
+        }
+        guard let archivedText = draft.archivedUnrelatedJobNotes.removeValue(forKey: bucket) else { return }
+        lastRestoredArchivedBucket = bucket
+        let currentNotes = notes.string
+        if !currentNotes.isEmpty && currentNotes != archivedText {
+            let currentBucket = draft.preparedAttachmentJobKey ?? "current"
+            draft.archivedUnrelatedJobNotes[currentBucket] = currentNotes
+        }
+        notes.string = archivedText
+        draft.notes = archivedText
+        draft.textEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
+        pendingConsent = nil
+        restoreArchivedNotesButton.isHidden = draft.archivedUnrelatedJobNotes.isEmpty
+        status.stringValue = ErrorFeedback.text("Restored previous draft notes.")
+    }
+
     private func syncDisplayedDeleteJobBinding() {
-        do {
-            if let meta = try FeedbackAttachmentJob.loadMetadataIfPresent(draft.incident.id) {
-                displayedDeleteJobKey = meta.key
-                displayedDeleteJobCorrupt = false
-            } else {
-                displayedDeleteJobKey = nil
-                displayedDeleteJobCorrupt = false
-            }
-        } catch {
-            displayedDeleteJobKey = nil
-            displayedDeleteJobCorrupt = true
+        switch FeedbackAttachmentJob.inspectMetadata(draft.incident.id) {
+        case .absent:
+            displayedDeleteJobState = .none
+            deleteAttachment.isHidden = true
+            deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
+        case .loaded(let meta):
+            displayedDeleteJobState = .keyed(meta.key)
+            deleteAttachment.isHidden = false
+            deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
+        case .transientIOError:
+            // Preserve the local deletion record on transient I/O/permission failures and offer Retry (H10-01).
+            displayedDeleteJobState = .transientReadFailure
+            deleteAttachment.isHidden = false
+            deleteAttachment.title = ErrorFeedback.text("Retry Reading Attachment")
+        case .corruptJournal:
+            // Confirmed corruption: separate explicit local-discard action with remote-retention warning (H10-01).
+            displayedDeleteJobState = .corruptJournal
+            deleteAttachment.isHidden = false
+            deleteAttachment.title = ErrorFeedback.text("Discard Damaged Local Record…")
         }
     }
 
     private func hasPersistedJob() -> Bool {
-        do {
-            return try FeedbackAttachmentJob.loadMetadataIfPresent(draft.incident.id) != nil
-        } catch {
-            // Corrupt/unreadable journal still occupies this incident slot; keep Delete reachable.
+        switch FeedbackAttachmentJob.inspectMetadata(draft.incident.id) {
+        case .absent:
+            return false
+        case .loaded, .transientIOError, .corruptJournal:
             return true
         }
     }
@@ -412,11 +517,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
     private func updateSubmitAvailability() {
         let hasJob = hasPersistedJob()
-        // Bind displayedDeleteJobKey when a persisted job first appears in a window that had no
+        // Bind displayedDeleteJobState when a persisted job first appears in a window that had no
         // prior delete target, without silently rebinding an already-displayed key if another
-        // process or window swaps the job underneath this window (H5-09, H03).
-        if hasJob && displayedDeleteJobKey == nil && !displayedDeleteJobCorrupt {
+        // process or window swaps the job underneath this window (H5-09, H03, H10-01).
+        if hasJob, case .none = displayedDeleteJobState {
             syncDisplayedDeleteJobBinding()
+        } else if !hasJob {
+            displayedDeleteJobState = .none
+            deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
         }
         deleteAttachment.isHidden = !hasJob
         if uploadTask != nil || isReplacingDocument {
@@ -501,8 +609,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         disclosure.title = "▾ " + ErrorFeedback.text("Diagnostic report")
         disclosure.setAccessibilityValue(ErrorFeedback.text("expanded"))
         if let window {
+            let maxH = max(window.minSize.height, floor((window.screen?.visibleFrame.height ?? 800) - 40))
             var frame = window.frame
-            frame.size.height = max(frame.height, 860)
+            frame.size.height = min(maxH, max(frame.height, 860))
             window.setFrame(frame, display: true)
         }
     }
@@ -513,7 +622,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 draft.requiresDiagnosticsReview = false
                 updateStatus(failed: nil)
             }
-            if let window { var frame = window.frame; frame.size.height = max(frame.height, 860); window.setFrame(frame, display: true) }
+            if let window {
+                let maxH = max(window.minSize.height, floor((window.screen?.visibleFrame.height ?? 800) - 40))
+                var frame = window.frame
+                frame.size.height = min(maxH, max(frame.height, 860))
+                window.setFrame(frame, display: true)
+            }
         }
     }
     @objc private func toggle(_ sender: NSButton) {
@@ -603,8 +717,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 draft.attachmentZipSHA256 = jobSHA
                 draft.attachmentZipVerified = true
                 draft.preparedAttachmentJobKey = jobMeta.key
-                displayedDeleteJobKey = jobMeta.key
-                displayedDeleteJobCorrupt = false
+                displayedDeleteJobState = .keyed(jobMeta.key)
+                deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
                 let live = currentConsentSnapshot(fingerprint: jobMeta.fingerprint, zipSHA256: jobSHA)
                 reviewedPackage = ReviewedPackage(url: jobMeta.zip, fingerprint: jobMeta.fingerprint, zipSHA256: jobSHA, selection: live)
                 let restoredStatus = Self.restoredStatusMessage(for: jobMeta)
@@ -676,8 +790,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                             self.draft.attachmentZipSHA256 = verifiedSHA
                             self.draft.attachmentZipVerified = true
                             self.draft.preparedAttachmentJobKey = verifiedJob.key
-                            self.displayedDeleteJobKey = verifiedJob.key
-                            self.displayedDeleteJobCorrupt = false
+                            self.displayedDeleteJobState = .keyed(verifiedJob.key)
+                            self.deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
                             self.reviewedPackage = ReviewedPackage(url: verifiedJob.zip, fingerprint: verifiedJob.fingerprint, zipSHA256: verifiedSHA, selection: live)
                             let restoredStatus = Self.restoredStatusMessage(for: verifiedJob)
                             self.attachmentInfo.stringValue = self.draft.documentName + " · " + restoredStatus.text
@@ -882,8 +996,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                             return
                         }
                         self.draft.preparedAttachmentJobKey = adoptedKey
-                        self.displayedDeleteJobKey = adoptedKey
-                        self.displayedDeleteJobCorrupt = false
+                        self.displayedDeleteJobState = .keyed(adoptedKey)
+                        self.deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
                         self.retireSupersededTemporaryAttachments(keeping: nil)
                     } else {
                         self.adoptOwnedTemporaryAttachment(finalURL)
@@ -1166,8 +1280,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             let key = preparedJob.key
             let incidentID = preparedJob.incident.id
             self.draft.preparedAttachmentJobKey = key
-            self.displayedDeleteJobKey = key
-            self.displayedDeleteJobCorrupt = false
+            self.displayedDeleteJobState = .keyed(key)
+            self.deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
             self.deleteAttachment.isHidden = false
             self.attachmentInfo.stringValue = ErrorFeedback.text("Uploading and verifying attachment…")
 
@@ -1204,7 +1318,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.draft.attachmentFingerprint = preparedJob.fingerprint
                 self.draft.attachmentZipSHA256 = expectedSHA
                 self.draft.preparedAttachmentJobKey = key
-                self.displayedDeleteJobKey = key
+                self.displayedDeleteJobState = .keyed(key)
+                self.deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
                 self.reviewedPackage = ReviewedPackage(url: preparedJob.zip, fingerprint: preparedJob.fingerprint, zipSHA256: expectedSHA, selection: live)
                 self.draft.uploadedAttachment = receipt.visibility == "public" && sharePublic ? receipt.url : nil
                 self.draft.uploadedAttachmentReference = receipt.visibility == "private" ? receipt.reference : nil
@@ -1223,6 +1338,17 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         }
     }
 
+    private func confirmLocalDiscardOfCorruptJournal() -> Bool {
+        if let hook = confirmCorruptLocalDiscardForTesting { return hook() }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = ErrorFeedback.text("Discard Damaged Local Attachment Record?")
+        alert.informativeText = ErrorFeedback.text("This local upload record is damaged and cannot be used to delete any file already uploaded to the server. Any previously uploaded file may remain available remotely. Discard the damaged local record anyway?")
+        alert.addButton(withTitle: ErrorFeedback.text("Discard Local Record"))
+        alert.addButton(withTitle: ErrorFeedback.text("Cancel"))
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
     @objc private func revokeAttachment() {
         guard uploadTask == nil else { return }
         let incidentID = draft.incident.id
@@ -1231,32 +1357,55 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let targetKey = displayedDeleteJobKey ?? draft.preparedAttachmentJobKey
         var discardCorruptOnly = false
         if targetKey == nil {
-            guard displayedDeleteJobCorrupt else {
+            switch displayedDeleteJobState {
+            case .none:
                 updateSubmitAvailability()
                 refreshAttachmentInfoFromPersistedState()
                 return
-            }
-            // Re-read metadata before taking action on a previously unreadable job: if a valid job is now
-            // readable, bind its key and require renewed user confirmation instead of deleting blindly (H6-06).
-            do {
-                if let liveMeta = try FeedbackAttachmentJob.loadMetadataIfPresent(incidentID) {
-                    displayedDeleteJobKey = liveMeta.key
-                    displayedDeleteJobCorrupt = false
+            case .transientReadFailure:
+                // Re-read metadata cleanly WITHOUT deleting the folder so transient permission/I/O
+                // outages never destroy the only server deletion capability (H10-01).
+                syncDisplayedDeleteJobBinding()
+                refreshAttachmentInfoFromPersistedState()
+                switch displayedDeleteJobState {
+                case .keyed:
+                    status.stringValue = ErrorFeedback.text("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it.")
+                case .transientReadFailure:
+                    status.stringValue = ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry.")
+                case .corruptJournal:
+                    status.stringValue = ErrorFeedback.text("Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally.")
+                case .none:
+                    status.stringValue = ""
+                }
+                updateSubmitAvailability()
+                return
+            case .corruptJournal:
+                // Re-inspect right before discarding: if readable or transiently unreadable, never delete blindly!
+                switch FeedbackAttachmentJob.inspectMetadata(incidentID) {
+                case .loaded(let liveMeta):
+                    displayedDeleteJobState = .keyed(liveMeta.key)
+                    deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
                     deleteAttachment.isHidden = false
                     refreshAttachmentInfoFromPersistedState()
                     status.stringValue = ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing.")
                     return
-                } else {
-                    displayedDeleteJobKey = nil
-                    displayedDeleteJobCorrupt = false
+                case .absent:
+                    displayedDeleteJobState = .none
                     deleteAttachment.isHidden = true
                     refreshAttachmentInfoFromPersistedState()
                     return
+                case .transientIOError:
+                    displayedDeleteJobState = .transientReadFailure
+                    deleteAttachment.title = ErrorFeedback.text("Retry Reading Attachment")
+                    deleteAttachment.isHidden = false
+                    status.stringValue = ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry.")
+                    return
+                case .corruptJournal:
+                    guard confirmLocalDiscardOfCorruptJournal() else { return }
+                    discardCorruptOnly = true
                 }
-            } catch {
-                // Still genuinely unreadable/corrupt: use the locked corrupt-only discard path which refuses
-                // to delete if a valid job appears before the lock is acquired (H6-06).
-                discardCorruptOnly = true
+            case .keyed:
+                break
             }
         }
         // Invalidate any in-flight preparation/verification AND retire any active document replacement
@@ -1290,15 +1439,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.draft.uploadedAttachment = nil
                     self.draft.uploadedAttachmentReference = nil
                     self.draft.restoredUpload = false
-                    self.displayedDeleteJobKey = nil
-                    self.displayedDeleteJobCorrupt = false
+                    self.displayedDeleteJobState = .none
                     self.invalidateInFlightAttachmentWork()
                     self.deleteAttachment.isHidden = true
                     self.attachmentInfo.stringValue = ErrorFeedback.text("Local attachment draft discarded.")
                 case .keyMismatch:
                     // Another process replaced the job with a new key; bind and require renewed review (H5-09, H9-32).
                     self.syncDisplayedDeleteJobBinding()
-                    self.deleteAttachment.isHidden = !self.hasPersistedJob()
                     self.refreshAttachmentInfoFromPersistedState()
                     self.status.stringValue = ErrorFeedback.text("Attachment changed since review. Review the updated attachment before deleting.")
                 case .notFound:
@@ -1306,8 +1453,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.draft.uploadedAttachment = nil
                     self.draft.uploadedAttachmentReference = nil
                     self.draft.restoredUpload = false
-                    self.displayedDeleteJobKey = nil
-                    self.displayedDeleteJobCorrupt = false
+                    self.displayedDeleteJobState = .none
                     self.invalidateInFlightAttachmentWork()
                     self.deleteAttachment.isHidden = true
                     self.attachmentInfo.stringValue = ErrorFeedback.text("Local attachment draft discarded.")
@@ -1315,8 +1461,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.draft.uploadedAttachment = nil
                     self.draft.uploadedAttachmentReference = nil
                     self.draft.restoredUpload = false
-                    self.displayedDeleteJobKey = nil
-                    self.displayedDeleteJobCorrupt = false
+                    self.displayedDeleteJobState = .none
                     self.invalidateInFlightAttachmentWork()
                     self.deleteAttachment.isHidden = true
                     self.attachmentInfo.stringValue = ErrorFeedback.text("Uploaded attachment deleted.")
@@ -1324,8 +1469,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.draft.uploadedAttachment = nil
                     self.draft.uploadedAttachmentReference = nil
                     self.draft.restoredUpload = false
-                    self.displayedDeleteJobKey = nil
-                    self.displayedDeleteJobCorrupt = false
+                    self.displayedDeleteJobState = .none
                     self.invalidateInFlightAttachmentWork()
                     self.deleteAttachment.isHidden = true
                     self.attachmentInfo.stringValue = ErrorFeedback.text("No server upload was found; local draft removed.")
@@ -1334,7 +1478,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.status.stringValue = ErrorFeedback.text("Deletion pending confirmation. Keep this entry and retry Delete shortly.")
                     self.updateSubmitAvailability()
                 }
+            } catch FeedbackAttachmentError.transientReadError {
+                self.syncDisplayedDeleteJobBinding()
+                self.refreshAttachmentInfoFromPersistedState()
+                self.status.stringValue = ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry.")
             } catch {
+                self.syncDisplayedDeleteJobBinding()
                 self.refreshAttachmentInfoFromPersistedState()
                 self.status.stringValue = ErrorFeedback.text("Could not delete attachment. Keep this window and retry.")
             }

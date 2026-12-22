@@ -464,34 +464,82 @@ public class AppearancePreference: ObservableObject {
     private func scheduleSyncToSharedStore() {
         syncObservedBaselinesAfterLocalWrite()
         pendingSyncWorkItem?.cancel()
+        weak var weakItem: DispatchWorkItem?
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
+            // Clear pendingSyncWorkItem once this matching debounce fires so completed saves
+            // no longer look pending at quit (Q10-11), while preserving any newer scheduled item.
+            if let current = weakItem, self.pendingSyncWorkItem === current {
+                self.pendingSyncWorkItem = nil
+            }
             self.sharedStore.synchronizeAsync { [weak self] saved in
                 self?.recordSyncOutcome(saved)
             }
         }
+        weakItem = workItem
         pendingSyncWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + syncDebounceInterval, execute: workItem)
     }
 
-    /// Returns true when local preference edits are queued and not yet confirmed on disk (H9-16).
+    /// Returns true when local preference edits or settings history writes are queued and not yet confirmed on disk (H9-16, Q10-11).
     public var hasPendingSharedPreferenceWrites: Bool {
-        sharedStore.hasPendingDirtyWrites || pendingSyncWorkItem != nil
+        sharedStore.hasPendingDirtyWrites || pendingSyncWorkItem != nil || (history?.hasPendingWrites == true)
     }
 
     /// Force-flush any pending shared preference writes and settings history to disk asynchronously
-    /// without blocking the main thread on cross-process lock contention or history I/O (H7-12, H9-16, H9-38).
+    /// under ONE shared deadline so slow history I/O can never hang quit or restart (Q10-05, H10-19).
     public func flushSharedPreferencesAsync(timeout: TimeInterval? = nil, completion: @escaping (Bool) -> Void) {
         pendingSyncWorkItem?.cancel()
         pendingSyncWorkItem = nil
+        let deadlineUptime = timeout.map { ProcessInfo.processInfo.systemUptime + max(0.05, $0) }
+        let settleLock = NSLock()
+        var settled = false
+        var outerTimer: DispatchSourceTimer?
+
+        func finishOnce(_ ok: Bool) {
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            settled = true
+            let t = outerTimer
+            outerTimer = nil
+            settleLock.unlock()
+            t?.cancel()
+            if Thread.isMainThread {
+                completion(ok)
+            } else {
+                DispatchQueue.main.async { completion(ok) }
+            }
+        }
+
+        if let timeout {
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+            timer.schedule(deadline: .now() + max(0.05, timeout))
+            timer.setEventHandler { finishOnce(false) }
+            settleLock.lock()
+            outerTimer = timer
+            settleLock.unlock()
+            timer.resume()
+        }
+
         sharedStore.synchronizeAsync(timeout: timeout) { [weak self] saved in
             self?.recordSyncOutcome(saved)
-            if let history = self?.history {
-                history.flushAsync {
-                    completion(saved)
+            guard let history = self?.history else {
+                finishOnce(saved)
+                return
+            }
+            let remaining: TimeInterval?
+            if let deadlineUptime {
+                let left = deadlineUptime - ProcessInfo.processInfo.systemUptime
+                if left <= 0 {
+                    finishOnce(false)
+                    return
                 }
+                remaining = left
             } else {
-                completion(saved)
+                remaining = nil
+            }
+            history.flushAsync(timeout: remaining) { historyOK in
+                finishOnce(saved && historyOK)
             }
         }
     }

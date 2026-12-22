@@ -62,6 +62,10 @@ struct FeedbackTrackedReport: Codable, Identifiable {
     var acknowledged: Set<Int64> = []
     var acknowledgedThroughID: Int64? = nil
     var lastReplyDate: Date? = nil
+    /// Completed comment-scan watermark across ALL validated comments (including author-only pages)
+    /// so author-only threads advance incrementally instead of repeating from issue creation (H10-34).
+    var lastScannedCommentDate: Date? = nil
+    var lastScannedCommentID: Int64? = nil
     /// Preserves a conflicting manual association discovered during history recovery instead of
     /// mixing replies or cursors across different GitHub Issues (S2-09, H6-10).
     var conflictingIssue: FeedbackIssue? = nil
@@ -69,13 +73,8 @@ struct FeedbackTrackedReport: Codable, Identifiable {
     var commentCursor: FeedbackCommentCursor? = nil
 
     var effectiveLastReplyDate: Date? {
-        let maxStored = replies.map(\.createdAt).max()
-        switch (maxStored, lastReplyDate) {
-        case let (a?, b?): return max(a, b)
-        case let (a?, nil): return a
-        case let (nil, b?): return b
-        case (nil, nil): return nil
-        }
+        let candidates = [replies.map(\.createdAt).max(), lastReplyDate, lastScannedCommentDate].compactMap { $0 }
+        return candidates.max()
     }
 
     func isAcknowledged(_ replyID: Int64) -> Bool {
@@ -167,6 +166,19 @@ struct FeedbackFollowUpState: Codable {
                                 merged.reports[existingIdx].lastReplyDate = sd
                             }
                         }
+                        if let ssd = sessionReport.lastScannedCommentDate {
+                            if let dsd = merged.reports[existingIdx].lastScannedCommentDate {
+                                if ssd > dsd {
+                                    merged.reports[existingIdx].lastScannedCommentDate = ssd
+                                    merged.reports[existingIdx].lastScannedCommentID = sessionReport.lastScannedCommentID
+                                } else if ssd == dsd, let sid = sessionReport.lastScannedCommentID {
+                                    merged.reports[existingIdx].lastScannedCommentID = max(merged.reports[existingIdx].lastScannedCommentID ?? sid, sid)
+                                }
+                            } else {
+                                merged.reports[existingIdx].lastScannedCommentDate = ssd
+                                merged.reports[existingIdx].lastScannedCommentID = sessionReport.lastScannedCommentID
+                            }
+                        }
                         merged.merge(number: sessionIssue.number, replies: sessionReport.replies, preferIncomingOnTie: false, compact: false)
                     } else {
                         merged.reports[existingIdx].conflictingIssue = sessionIssue
@@ -193,6 +205,19 @@ struct FeedbackFollowUpState: Codable {
                                 merged.reports[existingIdx].lastReplyDate = max(dd, sd)
                             } else {
                                 merged.reports[existingIdx].lastReplyDate = sd
+                            }
+                        }
+                        if let ssd = sessionReport.lastScannedCommentDate {
+                            if let dsd = merged.reports[existingIdx].lastScannedCommentDate {
+                                if ssd > dsd {
+                                    merged.reports[existingIdx].lastScannedCommentDate = ssd
+                                    merged.reports[existingIdx].lastScannedCommentID = sessionReport.lastScannedCommentID
+                                } else if ssd == dsd, let sid = sessionReport.lastScannedCommentID {
+                                    merged.reports[existingIdx].lastScannedCommentID = max(merged.reports[existingIdx].lastScannedCommentID ?? sid, sid)
+                                }
+                            } else {
+                                merged.reports[existingIdx].lastScannedCommentDate = ssd
+                                merged.reports[existingIdx].lastScannedCommentID = sessionReport.lastScannedCommentID
                             }
                         }
                         // Preserve an unresolved conflict across equal-primary recovery saves until explicit resolution (Q7-24).
@@ -235,6 +260,8 @@ struct FeedbackFollowUpState: Codable {
                     candidate.acknowledged = []
                     candidate.acknowledgedThroughID = nil
                     candidate.lastReplyDate = nil
+                    candidate.lastScannedCommentDate = nil
+                    candidate.lastScannedCommentID = nil
                     candidate.commentCursor = nil
                 }
                 merged.reports.append(candidate)
@@ -428,6 +455,23 @@ struct FeedbackFollowUpState: Codable {
             compactForStorage()
         }
     }
+    /// Advances the completed comment-scan watermark across ALL validated comments (including author-only
+    /// comments filtered out from unread reminders) so incremental sync never restarts from Issue creation (H10-34).
+    mutating func advanceCommentScanWatermark(number: Int, maxDate: Date, maxID: Int64) {
+        guard let index = reports.firstIndex(where: { $0.issue?.number == number }) else { return }
+        if let existing = reports[index].lastScannedCommentDate {
+            if maxDate > existing {
+                reports[index].lastScannedCommentDate = maxDate
+                reports[index].lastScannedCommentID = maxID
+            } else if maxDate == existing {
+                reports[index].lastScannedCommentID = max(reports[index].lastScannedCommentID ?? maxID, maxID)
+            }
+        } else {
+            reports[index].lastScannedCommentDate = maxDate
+            reports[index].lastScannedCommentID = maxID
+        }
+    }
+
     mutating func merge(number: Int, replies: [FeedbackReply], preferIncomingOnTie: Bool = true, compact: Bool = true) {
         guard let index = reports.firstIndex(where: { $0.issue?.number == number }), let issue = reports[index].issue else { return }
         var known = Dictionary(uniqueKeysWithValues: reports[index].replies.map { ($0.id, $0) })
@@ -633,12 +677,38 @@ struct FeedbackFollowUpState: Codable {
         }
     }
 
+    static let maxPersistedPaginationPage = 10_000
+
     static func load(from url: URL) throws -> Self {
         let data = try BoundedFileReader.read(url, maxBytes: Self.maxEncodedBytes)
         let state = try JSONDecoder().decode(Self.self, from: data)
+        let iso = ISO8601DateFormatter()
         guard Set(state.reports.map(\.incident)).count == state.reports.count,
               state.reports.allSatisfy({ report in
-                  (report.issue == nil || report.issue!.number > 0) && Set(report.replies.map(\.id)).count == report.replies.count && report.replies.allSatisfy { $0.id > 0 }
+                  guard (report.issue == nil || report.issue!.number > 0),
+                        Set(report.replies.map(\.id)).count == report.replies.count,
+                        report.replies.allSatisfy({ $0.id > 0 }) else { return false }
+                  // Reject malformed pagination cursors / duplicate matched Issues on load so automatic
+                  // refresh can never trap in Dictionary(uniqueKeysWithValues:) or Int overflow (H10-35).
+                  if let dp = report.discoveryProgress {
+                      guard dp.nextPage >= 1,
+                            dp.nextPage <= Self.maxPersistedPaginationPage,
+                            !dp.sinceISO.isEmpty,
+                            iso.date(from: dp.sinceISO) != nil,
+                            dp.matchedIssues.allSatisfy({ $0.number > 0 }),
+                            Set(dp.matchedIssues.map(\.number)).count == dp.matchedIssues.count else {
+                          return false
+                      }
+                  }
+                  if let cc = report.commentCursor {
+                      guard cc.nextPage >= 1,
+                            cc.nextPage <= Self.maxPersistedPaginationPage,
+                            !cc.sinceISO.isEmpty,
+                            iso.date(from: cc.sinceISO) != nil else {
+                          return false
+                      }
+                  }
+                  return true
               }) else { throw FeedbackStateError.invalidData }
         return state
     }

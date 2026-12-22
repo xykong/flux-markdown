@@ -21,7 +21,7 @@ struct PromotionClaimRequest: CustomStringConvertible {
     }
 }
 enum PromotionClaimError: Int, Error, CustomNSError {
-    case invalidLink = 1, disabled, identityChanged, expired, conflict, network, service, invalidResponse, cancelled
+    case invalidLink = 1, disabled, identityChanged, expired, conflict, network, service, invalidResponse, cancelled, unavailable
     static var errorDomain: String { "FluxMarkdownPromotion" }
     var errorCode: Int { rawValue }
     var errorUserInfo: [String: Any] { [:] }
@@ -43,7 +43,9 @@ final class PromotionClaimClient {
     static let promotionPage = URL(string: "https://t.xykong.cc/promo")!
     private let configuration: URLSessionConfiguration
     private let installation: () -> String?
+    private let availabilityLookup: (() -> UsageTelemetry.AvailabilityState)?
     private let authorizeResume: ((String, () -> Void) -> Bool)?
+    private let authorizeResumeDetailed: ((String, () -> Void) -> UsageTelemetry.AuthorizeResumeOutcome)?
     private let clientVersion: String
     private var operation: ClaimExchange?
     private var operationID: UUID?
@@ -52,12 +54,19 @@ final class PromotionClaimClient {
 
     init(configuration: URLSessionConfiguration = .ephemeral,
          installation: @escaping () -> String?,
+         availabilityLookup: (() -> UsageTelemetry.AvailabilityState)? = nil,
          authorizeResume: ((String, () -> Void) -> Bool)? = nil,
+         authorizeResumeDetailed: ((String, () -> Void) -> UsageTelemetry.AuthorizeResumeOutcome)? = nil,
          clientVersion: String) {
         let config = configuration.copy() as! URLSessionConfiguration
         config.timeoutIntervalForRequest = 10; config.timeoutIntervalForResource = 15
         config.httpCookieStorage = nil; config.urlCache = nil; config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        self.configuration = config; self.installation = installation; self.authorizeResume = authorizeResume; self.clientVersion = clientVersion
+        self.configuration = config
+        self.installation = installation
+        self.availabilityLookup = availabilityLookup
+        self.authorizeResume = authorizeResume
+        self.authorizeResumeDetailed = authorizeResumeDetailed
+        self.clientVersion = clientVersion
     }
     func redeem(_ request: PromotionClaimRequest, installationID: String,
                 completion: @escaping (Result<PromotionClaimAcknowledgement, PromotionClaimError>) -> Void) {
@@ -76,7 +85,8 @@ final class PromotionClaimClient {
         wire.setValue("application/json", forHTTPHeaderField: "Accept")
         let id = UUID(); operationID = id
         let exchange = ClaimExchange(configuration: configuration, wire: wire, claim: request, installationID: installationID,
-                                     currentInstallation: installation, authorizeResume: authorizeResume,
+                                     currentInstallation: installation, availabilityLookup: availabilityLookup,
+                                     authorizeResume: authorizeResume, authorizeResumeDetailed: authorizeResumeDetailed,
                                      beforeResumeHook: beforeResumeHook) { [weak self] result in
             if self?.operationID == id { self?.operation = nil; self?.operationID = nil }
             completion(result)
@@ -97,7 +107,9 @@ private final class ClaimExchange: NSObject, URLSessionDataDelegate, @unchecked 
     private let claim: PromotionClaimRequest
     private let installationID: String
     private let currentInstallation: () -> String?
+    private let availabilityLookup: (() -> UsageTelemetry.AvailabilityState)?
     private let authorizeResume: ((String, () -> Void) -> Bool)?
+    private let authorizeResumeDetailed: ((String, () -> Void) -> UsageTelemetry.AuthorizeResumeOutcome)?
     private let beforeResumeHook: (() -> Void)?
     private let completion: (Result<PromotionClaimAcknowledgement, PromotionClaimError>) -> Void
     private let lock = NSLock()
@@ -108,27 +120,50 @@ private final class ClaimExchange: NSObject, URLSessionDataDelegate, @unchecked 
     private var status = 0
     init(configuration: URLSessionConfiguration, wire: URLRequest, claim: PromotionClaimRequest,
          installationID: String, currentInstallation: @escaping () -> String?,
+         availabilityLookup: (() -> UsageTelemetry.AvailabilityState)?,
          authorizeResume: ((String, () -> Void) -> Bool)?,
+         authorizeResumeDetailed: ((String, () -> Void) -> UsageTelemetry.AuthorizeResumeOutcome)?,
          beforeResumeHook: (() -> Void)?,
          completion: @escaping (Result<PromotionClaimAcknowledgement, PromotionClaimError>) -> Void) {
-        self.configuration=configuration;self.wire=wire;self.claim=claim;self.installationID=installationID
-        self.currentInstallation=currentInstallation;self.authorizeResume=authorizeResume;self.beforeResumeHook=beforeResumeHook
-        self.completion=completion
+        self.configuration = configuration; self.wire = wire; self.claim = claim; self.installationID = installationID
+        self.currentInstallation = currentInstallation; self.availabilityLookup = availabilityLookup
+        self.authorizeResume = authorizeResume; self.authorizeResumeDetailed = authorizeResumeDetailed
+        self.beforeResumeHook = beforeResumeHook
+        self.completion = completion
     }
     private static let startQueue = DispatchQueue(label: "FluxMarkdown.promotion.start", qos: .userInitiated)
 
+    private func evaluateCurrentInstallation() -> Result<String, PromotionClaimError> {
+        if let availabilityLookup {
+            switch availabilityLookup() {
+            case .enabled(let id, _):
+                guard id == installationID, UUID(uuidString: id)?.uuidString.lowercased() == id else {
+                    return .failure(.identityChanged)
+                }
+                return .success(id)
+            case .disabled:
+                return .failure(.disabled)
+            case .unavailable:
+                return .failure(.unavailable)
+            }
+        }
+        guard let current = currentInstallation() else { return .failure(.disabled) }
+        guard current == installationID, UUID(uuidString: current)?.uuidString.lowercased() == current else {
+            return .failure(.identityChanged)
+        }
+        return .success(current)
+    }
+
     func start() {
         // Perform cross-process lock verification and task authorization off the main thread
-        // while preserving atomic installation revalidation inside `authorizeResume` (H8-21).
+        // while preserving atomic installation revalidation inside `authorizeResume` (H8-21, H10-52).
         Self.startQueue.async { [weak self] in
             guard let self, !self.isFinished else { return }
-            guard let current = self.currentInstallation() else {
-                self.finish(.failure(.disabled))
-                return
-            }
-            guard current == self.installationID,
-                  UUID(uuidString: current)?.uuidString.lowercased() == current else {
-                self.finish(.failure(.identityChanged))
+            switch self.evaluateCurrentInstallation() {
+            case .success:
+                break
+            case .failure(let err):
+                self.finish(.failure(err))
                 return
             }
             guard !self.isFinished else { return }
@@ -153,7 +188,24 @@ private final class ClaimExchange: NSObject, URLSessionDataDelegate, @unchecked 
                 task.cancel()
                 return
             }
-            if let authorizeResume = self.authorizeResume {
+            if let authorizeResumeDetailed = self.authorizeResumeDetailed {
+                let outcome = authorizeResumeDetailed(self.installationID) {
+                    task.resume()
+                }
+                switch outcome {
+                case .authorized:
+                    break
+                case .disabled:
+                    task.cancel()
+                    self.finish(.failure(.disabled))
+                case .identityChanged:
+                    task.cancel()
+                    self.finish(.failure(.identityChanged))
+                case .unavailable:
+                    task.cancel()
+                    self.finish(.failure(.unavailable))
+                }
+            } else if let authorizeResume = self.authorizeResume {
                 let authorized = authorizeResume(self.installationID) {
                     task.resume()
                 }
@@ -162,12 +214,13 @@ private final class ClaimExchange: NSObject, URLSessionDataDelegate, @unchecked 
                     self.finish(.failure(.identityChanged))
                 }
             } else {
-                guard self.currentInstallation() == self.installationID else {
+                switch self.evaluateCurrentInstallation() {
+                case .success:
+                    task.resume()
+                case .failure(let err):
                     task.cancel()
-                    self.finish(.failure(.identityChanged))
-                    return
+                    self.finish(.failure(err))
                 }
-                task.resume()
             }
         }
     }

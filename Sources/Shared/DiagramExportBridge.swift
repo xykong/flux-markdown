@@ -98,14 +98,14 @@ final class DiagramExportBridge {
         return action == "copy" ? "Try Again" : "Choose Another Folder"
     }
 
-    func handle(_ message: WKScriptMessage, generation: String, fileURL: URL?, quickLook: Bool, isCurrent: @escaping () -> Bool, reload: @escaping () -> Void) {
+    func handle(_ message: WKScriptMessage, generation: String, fileURL: URL?, quickLook: Bool, canOpenInHostApp: Bool = true, isCurrent: @escaping () -> Bool, reload: @escaping () -> Void) {
         guard RendererBridgePolicy.accepts(message),
               let request = DiagramExportRequest.decode(message.body, generation: generation),
               let webView = message.webView else { return }
-        handleRequest(request, webView: webView, generation: generation, fileURL: fileURL, quickLook: quickLook, isCurrent: isCurrent, reload: reload)
+        handleRequest(request, webView: webView, generation: generation, fileURL: fileURL, quickLook: quickLook, canOpenInHostApp: canOpenInHostApp, isCurrent: isCurrent, reload: reload)
     }
 
-    func handleRequest(_ request: DiagramExportRequest, webView: WKWebView, generation: String, fileURL: URL?, quickLook: Bool, isCurrent: @escaping () -> Bool, reload: @escaping () -> Void) {
+    func handleRequest(_ request: DiagramExportRequest, webView: WKWebView, generation: String, fileURL: URL?, quickLook: Bool, canOpenInHostApp: Bool = true, isCurrent: @escaping () -> Bool, reload: @escaping () -> Void) {
         if scope != generation {
             scope = generation
             lastExternalRequestID = 0
@@ -146,6 +146,64 @@ final class DiagramExportBridge {
         weak var notice: IncidentNotice?
         if quickLook && request.action != "copy" {
             guard let fileURL else { reply("failed"); return }
+            if !canOpenInHostApp {
+                // Do not launch the host app for files above its 32 MiB limit; offer local Copy PNG instead (Q10-03).
+                reply("failed")
+                let localCopyRequest = DiagramExportRequest(
+                    id: request.id,
+                    generation: request.generation,
+                    action: "copy",
+                    svg: request.svg
+                )
+                let incident = ErrorFeedback.capture(.previewLimitBeyondApp, scope: UUID(uuidString: generation), stage: "export-diagram")
+                weak var weakWebView = webView
+                func copyLocalPNG() {
+                    guard isCurrent(), self.scope == generation, let currentWebView = weakWebView else { return }
+                    self.nextCopyAttemptToken &+= 1
+                    let attempt = self.nextCopyAttemptToken
+                    self.latestCopyAttemptToken = attempt
+                    let initialChangeCount = self.pasteboard.changeCount
+                    self.service.prepareData(localCopyRequest) { [weak self, weak currentWebView] copyResult in
+                        guard let self, isCurrent(), self.scope == generation else { return }
+                        switch copyResult {
+                        case .success(let data):
+                            guard self.latestCopyAttemptToken == attempt else { return }
+                            do {
+                                if try DiagramExportService.writeToPasteboard(data, pasteboard: self.pasteboard, expectedChangeCount: initialChangeCount) {
+                                    notice?.removeFromSuperview()
+                                    reply("copied")
+                                } else {
+                                    reply("cancelled")
+                                }
+                            } catch {
+                                if let view = currentWebView {
+                                    let errInc = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), stage: "export-diagram")
+                                    IncidentNotice.attach(to: view, incident: errInc, recoveryTitle: "Try Again", recovery: copyLocalPNG)
+                                    self.trackNotice(view.subviews.compactMap { $0 as? IncidentNotice }.last)
+                                }
+                            }
+                        case .failure(let error):
+                            if let view = currentWebView {
+                                let errInc = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), stage: "export-diagram")
+                                IncidentNotice.attach(to: view, incident: errInc, recoveryTitle: Self.failureRecoveryTitle(for: error, action: "copy"), recovery: reload)
+                                self.trackNotice(view.subviews.compactMap { $0 as? IncidentNotice }.last)
+                            }
+                        }
+                    }
+                }
+                IncidentNotice.attach(
+                    to: webView,
+                    incident: incident,
+                    guidance: PreviewLimitNotice.revealGuidance,
+                    recoveryTitle: "Copy PNG",
+                    recovery: copyLocalPNG,
+                    dismissesOnRecovery: false
+                )
+                let attached = webView.subviews.compactMap { $0 as? IncidentNotice }.last
+                notice = attached
+                trackNotice(attached)
+                return
+            }
             func openApp() {
                 guard isCurrent(), self.scope == generation else { reply("cancelled"); return }
                 self.openForReading(fileURL) { [weak self, weak webView] success in

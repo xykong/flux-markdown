@@ -197,16 +197,37 @@ final class UsageTelemetry {
         }
     }
 
+    enum AuthorizeResumeOutcome: Equatable {
+        case authorized
+        case disabled
+        case identityChanged
+        case unavailable
+    }
+
+    /// Atomically verifies `enabled` and `installationID` under the shared cross-process `flock`,
+    /// distinguishing transient lock/store unavailability from disabled or rotated identity (H10-52).
+    func authorizeAndResumeDetailed(
+        installationID: String,
+        timeout: TimeInterval? = nil,
+        resume: () -> Void
+    ) -> AuthorizeResumeOutcome {
+        guard let result: AuthorizeResumeOutcome = transaction(wait: true, lockTimeout: timeout, recoverMalformedAsDisabled: false, { state -> AuthorizeResumeOutcome in
+            guard state.enabled else { return .disabled }
+            guard state.installationID == installationID else { return .identityChanged }
+            resume()
+            return .authorized
+        }) else {
+            return .unavailable
+        }
+        return result
+    }
+
     /// Atomically verifies `enabled` and `installationID` under the shared cross-process `flock`
     /// and invokes `resume` while holding the lock so a concurrent opt-out from another process
     /// cannot race an outbound claim or telemetry request. Supports an optional bounded lock
     /// timeout so stalled cross-process lock holders cannot hang callers indefinitely (H8-21).
     func authorizeAndResume(installationID: String, timeout: TimeInterval? = nil, resume: () -> Void) -> Bool {
-        return transaction(wait: true, lockTimeout: timeout, recoverMalformedAsDisabled: false) { state -> Bool in
-            guard state.enabled, state.installationID == installationID else { return false }
-            resume()
-            return true
-        } == true
+        authorizeAndResumeDetailed(installationID: installationID, timeout: timeout, resume: resume) == .authorized
     }
 
     private func acquireFileLock(descriptor: Int32, wait: Bool, timeout: TimeInterval?) -> Bool {
@@ -296,6 +317,50 @@ final class UsageTelemetry {
     /// Dedicated background queue for UI-initiated telemetry preference reads/writes so cross-process
     /// lock contention never blocks the main thread (H8-21).
     private static let interactivePreferenceQueue = DispatchQueue(label: "com.xykong.Markdown.UsageTelemetry.PreferenceIO", qos: .userInitiated)
+    private let preferenceWriteStateLock = NSLock()
+    private var pendingPreferenceWriteCount = 0
+    private var pendingPreferenceWriteAllSucceeded = true
+    private var pendingPreferenceWriteWaiters: [(id: UUID, timer: DispatchSourceTimer?, completion: (Bool) -> Void)] = []
+    /// Test hook executed on `interactivePreferenceQueue` before `setEnabled` runs (for deterministic quit-flush testing, H10-03).
+    var beforeInteractivePreferenceWriteHook: (() -> Void)?
+
+    /// True while any asynchronous enable/disable preference write is still queued or running (H10-03).
+    var hasPendingPreferenceWrites: Bool {
+        preferenceWriteStateLock.lock()
+        defer { preferenceWriteStateLock.unlock() }
+        return pendingPreferenceWriteCount > 0
+    }
+
+    /// Waits up to `timeout` seconds for all queued telemetry preference writes (including opt-out)
+    /// to finish persisting so immediate quit never silently drops an explicit disable (H10-03).
+    func flushPendingPreferenceWritesAsync(timeout: TimeInterval = 2.5, completion: @escaping (Bool) -> Void) {
+        let waiterID = UUID()
+        preferenceWriteStateLock.lock()
+        if pendingPreferenceWriteCount == 0 {
+            let ok = pendingPreferenceWriteAllSucceeded
+            pendingPreferenceWriteAllSucceeded = true
+            preferenceWriteStateLock.unlock()
+            DispatchQueue.main.async { completion(ok) }
+            return
+        }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        timer.schedule(deadline: .now() + max(0.05, timeout))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.preferenceWriteStateLock.lock()
+            guard let idx = self.pendingPreferenceWriteWaiters.firstIndex(where: { $0.id == waiterID }) else {
+                self.preferenceWriteStateLock.unlock()
+                return
+            }
+            let entry = self.pendingPreferenceWriteWaiters.remove(at: idx)
+            self.preferenceWriteStateLock.unlock()
+            entry.timer?.cancel()
+            DispatchQueue.main.async { entry.completion(false) }
+        }
+        pendingPreferenceWriteWaiters.append((id: waiterID, timer: timer, completion: completion))
+        preferenceWriteStateLock.unlock()
+        timer.resume()
+    }
 
     func readAvailabilityStateAsync(completion: @escaping (AvailabilityState) -> Void) {
         Self.interactivePreferenceQueue.async {
@@ -305,8 +370,32 @@ final class UsageTelemetry {
     }
 
     func setEnabledAsync(_ enabled: Bool, timeout: TimeInterval = 2.0, completion: @escaping (Bool) -> Void) {
+        preferenceWriteStateLock.lock()
+        if pendingPreferenceWriteCount == 0 {
+            pendingPreferenceWriteAllSucceeded = true
+        }
+        pendingPreferenceWriteCount += 1
+        preferenceWriteStateLock.unlock()
+
         Self.interactivePreferenceQueue.async {
+            self.beforeInteractivePreferenceWriteHook?()
             let saved = self.setEnabled(enabled, wait: true, lockTimeout: timeout)
+            var waitersToNotify: [(id: UUID, timer: DispatchSourceTimer?, completion: (Bool) -> Void)] = []
+            var batchSucceeded = true
+            self.preferenceWriteStateLock.lock()
+            self.pendingPreferenceWriteCount = max(0, self.pendingPreferenceWriteCount - 1)
+            if !saved { self.pendingPreferenceWriteAllSucceeded = false }
+            if self.pendingPreferenceWriteCount == 0 {
+                batchSucceeded = self.pendingPreferenceWriteAllSucceeded
+                self.pendingPreferenceWriteAllSucceeded = true
+                waitersToNotify = self.pendingPreferenceWriteWaiters
+                self.pendingPreferenceWriteWaiters.removeAll()
+            }
+            self.preferenceWriteStateLock.unlock()
+            for waiter in waitersToNotify {
+                waiter.timer?.cancel()
+                DispatchQueue.main.async { waiter.completion(batchSucceeded) }
+            }
             DispatchQueue.main.async { completion(saved) }
         }
     }
