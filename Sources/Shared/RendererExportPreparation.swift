@@ -25,13 +25,31 @@ struct ExportImageCandidate: Equatable {
     let descriptor: String?
     let isLocal: Bool
     let fragment: String?
+    let selected: Bool
+
+    init(url: String, descriptor: String?, isLocal: Bool, fragment: String?, selected: Bool = false) {
+        self.url = url
+        self.descriptor = descriptor
+        self.isLocal = isLocal
+        self.fragment = fragment
+        self.selected = selected
+    }
 }
 
 struct ExportImageSlot: Equatable {
     let token: String
     let attribute: String
     let required: Bool
+    let groupId: String?
     let candidates: [ExportImageCandidate]
+
+    init(token: String, attribute: String, required: Bool, candidates: [ExportImageCandidate], groupId: String? = nil) {
+        self.token = token
+        self.attribute = attribute
+        self.required = required
+        self.groupId = groupId
+        self.candidates = candidates
+    }
 }
 
 struct HTMLExportPackage: Equatable {
@@ -108,9 +126,23 @@ enum RendererExportPreparation: Equatable {
                     } else {
                         fragment = nil
                     }
-                    candidates.append(ExportImageCandidate(url: url, descriptor: descriptor, isLocal: isLocal, fragment: fragment))
+                    let selected: Bool
+                    if let rawSel = rawCand["selected"], !(rawSel is NSNull) {
+                        guard let sel = rawSel as? Bool else { return nil }
+                        selected = sel
+                    } else {
+                        selected = false
+                    }
+                    candidates.append(ExportImageCandidate(url: url, descriptor: descriptor, isLocal: isLocal, fragment: fragment, selected: selected))
                 }
-                slots.append(ExportImageSlot(token: token, attribute: attribute, required: required, candidates: candidates))
+                let groupId: String?
+                if let rawGroup = raw["groupId"], !(rawGroup is NSNull) {
+                    guard let gid = rawGroup as? String, !gid.isEmpty else { return nil }
+                    groupId = gid
+                } else {
+                    groupId = nil
+                }
+                slots.append(ExportImageSlot(token: token, attribute: attribute, required: required, candidates: candidates, groupId: groupId))
             }
             return .readyPackage(HTMLExportPackage(html: html, slots: slots))
         }
@@ -519,7 +551,20 @@ enum HTMLExportAssembler {
         var planned: [PlannedReplacement] = []
         planned.reserveCapacity(package.slots.count)
 
+        // Track responsive `<picture>` alternative groups (W14-05) so a loaded `<picture>`
+        // succeeds when an unused fallback is missing, while a `<picture>` with NO surviving
+        // representation fails instead of emitting a broken empty image.
+        var groupHadUsable: [String: Bool] = [:]
+        var groupFirstFailure: [String: RendererExportFailure] = [:]
+        var groupBestDataURI: [String: String] = [:]
+        var groupEmptySrcPlannedIndex: [String: Int] = [:]
+        var groupOrder: [String] = []
+        var seenGroups: Set<String> = []
+
         for slot in package.slots {
+            if let gid = slot.groupId, seenGroups.insert(gid).inserted {
+                groupOrder.append(gid)
+            }
             if shouldCancel?() == true {
                 return .failure(.documentChanged)
             }
@@ -536,6 +581,7 @@ enum HTMLExportAssembler {
             var slotBytes = 0
             var candidateCount = 0
             var firstFailure: RendererExportFailure?
+            var slotBestDataURI: String?
 
             for candidate in slot.candidates {
                 if shouldCancel?() == true {
@@ -553,6 +599,7 @@ enum HTMLExportAssembler {
                     : ""
 
                 let rawCandidateValue: String
+                var candidatePlainURI: String?
                 if candidate.isLocal {
                     guard let resource = snapshot.resolve(rawTarget: candidate.url) else {
                         if firstFailure == nil { firstFailure = .missingResource }
@@ -609,8 +656,10 @@ enum HTMLExportAssembler {
                             continue
                         }
                     }
+                    candidatePlainURI = frag.isEmpty ? baseDataURI : (baseDataURI + frag)
                     rawCandidateValue = frag.isEmpty ? (baseDataURI + descSuffix) : (baseDataURI + frag + descSuffix)
                 } else {
+                    candidatePlainURI = candidate.url
                     rawCandidateValue = candidate.url + descSuffix
                 }
 
@@ -632,14 +681,31 @@ enum HTMLExportAssembler {
                 slotEscaped.append(escapedPart)
                 slotBytes += escapedPart.utf8.count
                 candidateCount += 1
+                if let plain = candidatePlainURI, (candidate.selected || slotBestDataURI == nil) {
+                    slotBestDataURI = plain
+                }
             }
 
             if candidateCount == 0 {
+                if let gid = slot.groupId, groupFirstFailure[gid] == nil, let ff = firstFailure {
+                    groupFirstFailure[gid] = ff
+                }
                 if slot.required {
                     return .failure(firstFailure ?? .missingResource)
                 }
+                if let gid = slot.groupId, slot.attribute == "src" {
+                    groupEmptySrcPlannedIndex[gid] = planned.count
+                }
                 planned.append(PlannedReplacement(range: tokenRange, value: ""))
                 continue
+            }
+
+            if let gid = slot.groupId {
+                groupHadUsable[gid] = true
+                if let best = slotBestDataURI,
+                   (slot.candidates.contains(where: { $0.selected }) || groupBestDataURI[gid] == nil) {
+                    groupBestDataURI[gid] = best
+                }
             }
 
             let (nextTotal, overflow) = totalBytes.addingReportingOverflow(slotBytes)
@@ -648,6 +714,26 @@ enum HTMLExportAssembler {
             }
             totalBytes = nextTotal
             planned.append(PlannedReplacement(range: tokenRange, value: slotEscaped))
+        }
+
+        // Verify every `<picture>` group retained at least one usable representation, and backfill
+        // an unavailable `<img src>` fallback inside that `<picture>` with the surviving selected
+        // representation when within byte budget (W14-05).
+        for gid in groupOrder {
+            if groupHadUsable[gid] != true {
+                return .failure(groupFirstFailure[gid] ?? .missingResource)
+            }
+            if let emptyIdx = groupEmptySrcPlannedIndex[gid], let bestURI = groupBestDataURI[gid] {
+                let remainingBudget = maxTotalOutputBytes - totalBytes
+                if remainingBudget > 0,
+                   case .success(let escapedFallback) = escapeHTMLAttributeBounded(bestURI, maxBytes: remainingBudget, shouldCancel: shouldCancel) {
+                    let (nextTotal, ov) = totalBytes.addingReportingOverflow(escapedFallback.utf8.count)
+                    if !ov && nextTotal <= maxTotalOutputBytes {
+                        planned[emptyIdx] = PlannedReplacement(range: planned[emptyIdx].range, value: escapedFallback)
+                        totalBytes = nextTotal
+                    }
+                }
+            }
         }
 
         // Single-pass assembly over sorted, non-overlapping ranges with guaranteed preflight byte cap.

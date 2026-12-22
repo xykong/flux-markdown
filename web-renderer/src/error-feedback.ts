@@ -2,7 +2,7 @@ import './styles/error-feedback.css';
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
 import { currentRendererLanguage, rendererLabels } from './renderer-strings';
 
-type ErrorKind = 'renderer' | 'source' | 'mermaid' | 'typst' | 'graphviz' | 'vega' | 'math' | 'search' | 'images' | 'copy' | 'link';
+export type ErrorKind = 'renderer' | 'source' | 'mermaid' | 'typst' | 'graphviz' | 'vega' | 'math' | 'search' | 'images' | 'copy' | 'link';
 
 const MAX_DISTINCT_INCIDENTS = 90;
 
@@ -370,18 +370,26 @@ function allocateIncidentID(kind: ErrorKind, reason: string, allowDistinct: bool
 }
 
 /**
- * Captures a link-open failure incident immediately at failure time through the shared numeric ID
- * allocator and builds disclosure + optional Review… + accessible fallback controls (W11-02).
+ * Captures a standalone renderer incident immediately at failure time through the shared numeric ID
+ * allocator and builds disclosure + optional Review… + accessible fallback controls (W11-02, W14-10).
  */
-export function createLinkFailureFeedbackControls(): {
+export function createStandaloneIncidentFeedbackControls(options: {
+    kind: ErrorKind;
+    reason?: string;
+    lineStart?: number;
+    lineEnd?: number;
+    extraClassName?: string;
+}): {
     controls: HTMLElement;
     reportButton: HTMLButtonElement;
     inspectButton: HTMLButtonElement;
     dispose: () => void;
 } {
     const eventGeneration = generation;
-    const kind: ErrorKind = 'link';
-    const reason = 'operationFailed';
+    const kind = options.kind;
+    const reason = options.reason ?? 'operationFailed';
+    const lineStart = options.lineStart;
+    const lineEnd = options.lineEnd;
     let id = '';
     let isFirstAllocationForID = false;
     if (eventGeneration && !renderCommitPending) {
@@ -391,7 +399,7 @@ export function createLinkFailureFeedbackControls(): {
     }
 
     const controls = document.createElement('span');
-    controls.className = 'error-feedback-controls link-open-failure-feedback';
+    controls.className = `error-feedback-controls ${options.extraClassName ?? 'link-open-failure-feedback'}`;
     markRendererOwned(controls, 'ui-control');
 
     const reportButton = document.createElement('button');
@@ -407,6 +415,15 @@ export function createLinkFailureFeedbackControls(): {
 
     let disposed = false;
 
+    const buildPayload = (action: 'record' | 'report' | 'inspect') => ({
+        action,
+        kind,
+        generation: eventGeneration,
+        id,
+        reason,
+        ...(lineStart !== undefined && lineEnd !== undefined ? { lineStart, lineEnd } : {}),
+    });
+
     const post = (action: 'record' | 'report' | 'inspect'): void => {
         if (disposed) return;
         if (!eventGeneration || !id || generation !== eventGeneration || renderCommitPending) {
@@ -420,7 +437,7 @@ export function createLinkFailureFeedbackControls(): {
         }
         if (action !== 'record' && !deliveredRecordIDsInGeneration.has(id)) {
             try {
-                bridge.postMessage({ action: 'record', kind, generation: eventGeneration, id, reason });
+                bridge.postMessage(buildPayload('record'));
                 deliveredRecordIDsInGeneration.add(id);
             } catch {
                 fallback.show(action);
@@ -428,7 +445,7 @@ export function createLinkFailureFeedbackControls(): {
             }
         }
         try {
-            bridge.postMessage({ action, kind, generation: eventGeneration, id, reason });
+            bridge.postMessage(buildPayload(action));
             if (action === 'record') {
                 deliveredRecordIDsInGeneration.add(id);
             } else if (fallback.isShown()) {
@@ -442,7 +459,7 @@ export function createLinkFailureFeedbackControls(): {
     const fallback = createFeedbackBridgeFallback(
         controls,
         reportButton,
-        () => ({ id, kind, reason }),
+        () => ({ id, kind, reason, lineStart, lineEnd }),
         action => post(action === 'inspect' ? 'inspect' : 'report')
     );
 
@@ -488,6 +505,19 @@ export function createLinkFailureFeedbackControls(): {
     activeInvalidators.add(onInvalidate);
 
     return { controls, reportButton, inspectButton, dispose };
+}
+
+export function createLinkFailureFeedbackControls(): {
+    controls: HTMLElement;
+    reportButton: HTMLButtonElement;
+    inspectButton: HTMLButtonElement;
+    dispose: () => void;
+} {
+    return createStandaloneIncidentFeedbackControls({
+        kind: 'link',
+        reason: 'operationFailed',
+        extraClassName: 'link-open-failure-feedback',
+    });
 }
 
 const selectors: Array<[string, ErrorKind]> = [
@@ -964,6 +994,13 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         scanSubtree(root);
     }
 
+    function isOwnedSearchHighlightLeaf(node: Node): boolean {
+        return node instanceof HTMLElement
+            && node.classList.contains('search-highlight')
+            && isRendererOwned(node, 'search-highlight')
+            && node.childElementCount === 0;
+    }
+
     function handleMutations(records: MutationRecord[]): void {
         const dirtyScopes = new Set<Element>();
         let needsPrune = false;
@@ -975,12 +1012,25 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             if (targetEl.closest(IGNORED_MUTATION_CONTAINERS)) continue;
 
             if (record.type === 'attributes') {
+                // Skip class toggles on renderer-owned text-only search highlight leaves (W14-14).
+                if (isOwnedSearchHighlightLeaf(targetEl)) continue;
                 needsPrune = true;
                 dirtyScopes.add(targetEl);
             } else if (record.type === 'childList') {
-                if (record.removedNodes.length > 0) needsPrune = true;
+                if (record.removedNodes.length > 0) {
+                    for (const rem of Array.from(record.removedNodes)) {
+                        if (!isOwnedSearchHighlightLeaf(rem)) {
+                            needsPrune = true;
+                            break;
+                        }
+                    }
+                }
                 for (const node of Array.from(record.addedNodes)) {
-                    if (node instanceof Element && !node.closest(IGNORED_MUTATION_CONTAINERS)) {
+                    if (!(node instanceof Element)) continue;
+                    // Skip renderer-owned text-only search highlight leaves so dense Find results
+                    // never trigger O(matches * selectors) DOM rescans (W14-14).
+                    if (isOwnedSearchHighlightLeaf(node)) continue;
+                    if (!node.closest(IGNORED_MUTATION_CONTAINERS)) {
                         dirtyScopes.add(node);
                     }
                 }
@@ -990,8 +1040,19 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         if (needsPrune) pruneResolved();
         if (!dirtyScopes.size || !generation || renderCommitPending) return;
 
+        // Coalesce overlapping dirty scopes: skip any scope whose ancestor is already queued (W14-14).
         for (const scope of dirtyScopes) {
-            if (scope.isConnected && root.contains(scope)) {
+            if (!scope.isConnected || !root.contains(scope)) continue;
+            let coveredByAncestor = false;
+            let parent = scope.parentElement;
+            while (parent && parent !== root.parentElement) {
+                if (dirtyScopes.has(parent)) {
+                    coveredByAncestor = true;
+                    break;
+                }
+                parent = parent.parentElement;
+            }
+            if (!coveredByAncestor) {
                 scanSubtree(scope);
             }
         }

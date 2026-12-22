@@ -214,6 +214,77 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             return from + 1;
         };
 
+        // Check whether a `$` at `pos` is actually the opening delimiter of a complete inner `$...$`
+        // wrapped in a Markdown emphasis/strike run or link label that started after `start` (W14-02).
+        const findInnerDollarClose = (innerOpen: number, stopAt: number): number => {
+            if (innerOpen + 1 >= stopAt || /\s/.test(state.src[innerOpen + 1]) || state.src[innerOpen + 1] === '$') {
+                return -1;
+            }
+            let p = innerOpen + 1;
+            while (p < stopAt) {
+                const ch2 = state.src[p];
+                if (ch2 === '\\') { p += 2; continue; }
+                if (ch2 === '%') { p = skipTexComment(p); continue; }
+                if (ch2 === '`') { p = skipMatchedCodeSpan(p); continue; }
+                if (ch2 === '\n' && state.src[p + 1] === '\n') return -1;
+                if (ch2 === '$') {
+                    const ok = !/\s/.test(state.src[p - 1])
+                        && !/\d/.test(state.src[p + 1] || '')
+                        && state.src[p + 1] !== '$';
+                    return ok ? p : -1;
+                }
+                p++;
+            }
+            return -1;
+        };
+
+        const stealsInnerDelimitedMath = (candidateClose: number, bracketDepth: number): boolean => {
+            // Only an unescaped `$` that could itself open inline math can be stolen from an inner span.
+            const innerClose = findInnerDollarClose(candidateClose, limit);
+            if (innerClose < 0) return false;
+
+            // Case 1: Crossed an unclosed Markdown link/image `[` before `candidateClose`,
+            // and the matching `]` appears after the inner `$...$` closes (e.g. `Costs $5; see [$x$](price.md).`).
+            if (bracketDepth > 0) {
+                let depth = bracketDepth;
+                for (let q = innerClose + 1; q < limit; q++) {
+                    const ch2 = state.src[q];
+                    if (ch2 === '\\') { q++; continue; }
+                    if (ch2 === '[') depth++;
+                    else if (ch2 === ']') {
+                        depth--;
+                        if (depth === 0) return true;
+                    }
+                }
+            }
+
+            // Case 2: Immediately preceded by a left-flanking Markdown emphasis/strikethrough run
+            // (`*`, `**`, `***`, `_`, `__`, `~~`) that began after `start`, and a matching closing run
+            // appears after the inner `$...$` closes (e.g. `Only $5 for **$x$**.`).
+            const prev = state.src[candidateClose - 1];
+            if (prev === '*' || prev === '_' || prev === '~') {
+                let runStart = candidateClose - 1;
+                while (runStart > start && state.src[runStart - 1] === prev) runStart--;
+                const runLen = candidateClose - runStart;
+                const beforeRun = runStart > 0 ? state.src[runStart - 1] : '';
+                const leftBoundaryOk = runStart > start + 1
+                    && (!beforeRun || /[\s([{"'“‘\-–—:;,.!?/]/.test(beforeRun));
+                if (leftBoundaryOk) {
+                    const closingRun = prev.repeat(runLen);
+                    let q = innerClose + 1;
+                    while (q < limit) {
+                        if (state.src[q] === '\\') { q += 2; continue; }
+                        if (state.src[q] === '\n' && state.src[q + 1] === '\n') break;
+                        if (state.src.startsWith(closingRun, q) && state.src[q - 1] !== prev && state.src[q + runLen] !== prev) {
+                            return true;
+                        }
+                        q++;
+                    }
+                }
+            }
+            return false;
+        };
+
         if (open === '$') {
             let innerBracketDepth = 0;
             let cursor = start + 1;
@@ -255,6 +326,11 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                     continue;
                 }
                 if (c === '$') {
+                    // Prefer literal currency when closing here would steal an inner `$...$` inside
+                    // Markdown emphasis or a link label (W14-02).
+                    if (stealsInnerDelimitedMath(cursor, innerBracketDepth)) {
+                        return false;
+                    }
                     // An unescaped `$` cannot appear inside inline TeX math: the very first unescaped `$`
                     // must either be a valid closer or this `$` is literal currency (not an opener) (W8-05).
                     const validCloser = !/\s/.test(state.src[cursor - 1])

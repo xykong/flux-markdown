@@ -1,5 +1,7 @@
 import { diagramForHost } from './diagram-zoom-controls';
-import { feedbackGeneration } from './error-feedback';
+import { createStandaloneIncidentFeedbackControls, feedbackGeneration, type ErrorKind } from './error-feedback';
+import { markRendererOwned } from './renderer-owned';
+import { rendererLabels } from './renderer-strings';
 import { sanitizeDiagramHTML } from './safe-html';
 import { resolveSVGExportDimensions } from './svg-image-layout';
 import { workflowLabels, showWorkflowStatus } from './reading-workflow-ui';
@@ -10,7 +12,108 @@ let latestRequestGeneration = '';
 const completed = new Map<string, string>();
 const expiredCopyIds = new Set<string>();
 const pending = new Map<string, { host: Element; action: string; generation: string; timer?: ReturnType<typeof setTimeout> }>();
+const hostFailureNotices = new WeakMap<Element, { element: HTMLElement; dispose: () => void }>();
 let copyConfirmationTimeoutMs = 5000;
+
+function clearHostDiagramActionFailure(host: Element): void {
+    const existing = hostFailureNotices.get(host);
+    if (existing) {
+        existing.dispose();
+        existing.element.remove();
+        hostFailureNotices.delete(host);
+    }
+}
+
+function diagramErrorKindForHost(host: Element, action: string): ErrorKind {
+    if (action === 'copy') return 'copy';
+    if (host.classList.contains('mermaid') || host.closest('.mermaid')) return 'mermaid';
+    if (host.classList.contains('vega-diagram') || host.closest('.vega-diagram')) return 'vega';
+    if (host.classList.contains('graphviz-diagram') || host.closest('.graphviz-diagram')) return 'graphviz';
+    if (host.classList.contains('typst-math-block') || host.closest('.typst-math-block')) return 'typst';
+    return 'images';
+}
+
+function readBoundedSourceRange(host: Element): { lineStart?: number; lineEnd?: number } {
+    const startRaw = host.getAttribute('data-source-line');
+    const endRaw = host.getAttribute('data-source-line-end') ?? startRaw;
+    const lineStart = startRaw ? Number.parseInt(startRaw, 10) : NaN;
+    const lineEnd = endRaw ? Number.parseInt(endRaw, 10) : NaN;
+    if (Number.isInteger(lineStart) && lineStart >= 1 && lineStart <= 1_000_000) {
+        const boundedEnd = Number.isInteger(lineEnd) && lineEnd >= lineStart && lineEnd <= 1_000_000 ? lineEnd : lineStart;
+        return { lineStart, lineEnd: boundedEnd };
+    }
+    return {};
+}
+
+/**
+ * Mounts a persistent, dismissible, owned failure notice beside the originating diagram (and inside
+ * `#diagram-focus` when focused) with explicit Retry + contextual Report/Review controls (W14-10).
+ */
+function showHostDiagramActionFailure(host: Element, action: string): void {
+    if (!host.isConnected) return;
+    clearHostDiagramActionFailure(host);
+    const lbl = rendererLabels();
+    const notice = document.createElement('div');
+    notice.className = 'diagram-action-error';
+    notice.setAttribute('role', 'alert');
+    markRendererOwned(notice, 'ui-control');
+    markRendererOwned(notice, 'error-node');
+
+    const msg = document.createElement('span');
+    msg.className = 'diagram-action-error-message';
+    msg.textContent = lbl.diagramActionFailed;
+
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'diagram-action-error-retry';
+    retryBtn.textContent = lbl.retry;
+    retryBtn.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        clearHostDiagramActionFailure(host);
+        requestDiagramAction(host, action);
+    });
+
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'diagram-action-error-dismiss';
+    dismissBtn.textContent = lbl.dismiss;
+    dismissBtn.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        clearHostDiagramActionFailure(host);
+    });
+
+    const { lineStart, lineEnd } = readBoundedSourceRange(host);
+    const feedback = createStandaloneIncidentFeedbackControls({
+        kind: diagramErrorKindForHost(host, action),
+        reason: 'operationFailed',
+        lineStart,
+        lineEnd,
+        extraClassName: 'diagram-action-error-feedback',
+    });
+
+    notice.append(msg, retryBtn, feedback.controls, dismissBtn);
+    host.appendChild(notice);
+    hostFailureNotices.set(host, { element: notice, dispose: feedback.dispose });
+}
+
+/**
+ * Removes redundant unnamespaced `xmlns` attributes on non-root descendants whose value already
+ * matches `el.namespaceURI` so `XMLSerializer` emits strictly well-formed XML without duplicate
+ * `xmlns` declarations on Mermaid HTML labels inside `<foreignObject>` (W14-21).
+ */
+function normalizeDescendantXMLNamespaces(svg: SVGSVGElement): void {
+    svg.querySelectorAll('*').forEach(el => {
+        const ns = el.namespaceURI;
+        if (!ns) return;
+        for (const attr of Array.from(el.attributes)) {
+            if (attr.namespaceURI === null && attr.name === 'xmlns' && attr.value === ns) {
+                el.removeAttributeNode(attr);
+            }
+        }
+    });
+}
 
 /** Test seam for deterministic clipboard confirmation expiry without long waits (W13-13). */
 export function setDiagramCopyTimeoutForTesting(ms: number): void {
@@ -175,6 +278,7 @@ export function diagramSVG(host: Element): string {
     svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg'); svg.setAttribute('width', String(width)); svg.setAttribute('height', String(height));
     svg.style.width = width + 'px'; svg.style.height = height + 'px'; svg.style.maxWidth = 'none'; svg.style.margin = '0'; svg.style.display = 'block';
     svg.style.backgroundColor = getComputedStyle(document.body).backgroundColor;
+    normalizeDescendantXMLNamespaces(svg);
     const result = new XMLSerializer().serializeToString(svg);
     if (new TextEncoder().encode(result).length > 8 * 1024 * 1024) throw new Error('diagram export budget exceeded');
     return result;
@@ -184,6 +288,7 @@ export function pruneDiagramActions(activeGeneration?: string): void {
         if (!entry.host.isConnected || (activeGeneration !== undefined && entry.generation !== activeGeneration)) {
             if (entry.timer !== undefined) clearTimeout(entry.timer);
             pending.delete(id);
+            clearHostDiagramActionFailure(entry.host);
         }
     }
     if (activeGeneration !== undefined && activeGeneration !== latestRequestGeneration) {
@@ -194,25 +299,32 @@ export function pruneDiagramActions(activeGeneration?: string): void {
 export function requestDiagramAction(host: Element, action: string): void {
     if (!['copy', 'png', 'svg'].includes(action)) return;
     if (!canExportDiagramHost(host)) return;
-    const bridge = window.webkit?.messageHandlers.diagramAction;
-    if (!bridge) {
-        showWorkflowStatus(workflowLabels().actionUnavailable);
-        return;
-    }
     const numericId = ++nextID;
     const id = String(numericId), generation = feedbackGeneration();
     pruneDiagramActions(generation);
     if (Array.from(pending.values()).some(value => value.host === host)) return;
+    clearHostDiagramActionFailure(host);
+    const bridge = window.webkit?.messageHandlers.diagramAction;
+    if (!bridge) {
+        latestRequestId = numericId;
+        latestRequestGeneration = generation;
+        showWorkflowStatus(workflowLabels().actionUnavailable);
+        showHostDiagramActionFailure(host, action);
+        return;
+    }
     let svg: string;
     try {
         svg = diagramSVG(host);
     } catch {
         // Serialization failure: notify native once (guarded) so native error UX can handle it,
-        // falling back to local status HUD if the bridge itself rejects (W10-22).
+        // mounting persistent local error/report controls if the bridge itself rejects (W10-22, W14-10).
+        latestRequestId = numericId;
+        latestRequestGeneration = generation;
         try {
             bridge.postMessage({ id, generation, action, svg: '' });
         } catch {
             showWorkflowStatus(workflowLabels().actionUnavailable);
+            showHostDiagramActionFailure(host, action);
         }
         return;
     }
@@ -230,7 +342,11 @@ export function requestDiagramAction(host: Element, action: string): void {
                 expiredCopyIds.delete(oldest);
             }
             if (generation === feedbackGeneration()) {
-                showWorkflowStatus(workflowLabels().actionUnavailable);
+                // Keep failure actionable beside originating host A without overwriting newer HUD status on B (W14-10, W14-18).
+                showHostDiagramActionFailure(active.host, active.action);
+                if (generation === latestRequestGeneration && numericId === latestRequestId) {
+                    showWorkflowStatus(workflowLabels().actionUnavailable);
+                }
             }
         }, copyConfirmationTimeoutMs)
         : undefined;
@@ -241,11 +357,12 @@ export function requestDiagramAction(host: Element, action: string): void {
     try {
         bridge.postMessage({ id, generation, action, svg });
     } catch {
-        // Transport failure: clean up pending state and surface local feedback without re-posting
-        // to the same failing bridge (W10-22).
+        // Transport failure: clean up pending state and mount persistent contextual failure controls
+        // without re-posting to the same failing bridge (W10-22, W14-10).
         if (timer !== undefined) clearTimeout(timer);
         pending.delete(id);
         showWorkflowStatus(workflowLabels().actionUnavailable);
+        showHostDiagramActionFailure(host, action);
     }
 }
 export function diagramActionResult(id: string, generation: string, status: string): void {
@@ -253,12 +370,15 @@ export function diagramActionResult(id: string, generation: string, status: stri
     const request = pending.get(id);
     if ((!request && completed.get(id) !== generation) || (request && request.generation !== generation)) return;
     if (request?.timer !== undefined) clearTimeout(request.timer);
+    if (request && (status === 'copied' || status === 'saved' || status === 'cancelled')) {
+        clearHostDiagramActionFailure(request.host);
+    }
     pending.delete(id); completed.set(id, generation);
     while (completed.size > 100) { const oldest = completed.keys().next().value; if (oldest === undefined) break; completed.delete(oldest); }
     if (generation !== feedbackGeneration()) return;
     const numericId = Number(id);
-    // Suppress obsolete cancellation feedback once a newer diagram copy owns the HUD (W27).
-    if (status === 'cancelled' && generation === latestRequestGeneration && Number.isFinite(numericId) && numericId < latestRequestId) {
+    // Single ownership guard: ignore obsolete HUD updates once a newer request owns the shared status (W27, W14-18).
+    if (generation === latestRequestGeneration && Number.isFinite(numericId) && numericId < latestRequestId) {
         return;
     }
     const s = workflowLabels();

@@ -39,6 +39,7 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
     tools.setAttribute('role', 'group'); tools.setAttribute('aria-label', strings[0]);
     const status = document.createElement('span'); status.setAttribute('role', 'status');
     let snapshot: Range | null = null, busy = false, disposed = false, dragging = false, revision = 0;
+    let activeFeedback: { kind: 'success' | 'error'; revision: number; range: Range } | null = null;
     let pendingID: string | undefined;
     let suppressPopup = false;
     let suppressedSelection: Range | null = null;
@@ -88,8 +89,13 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
         const previous = snapshot;
         snapshot = capture();
         if (previous && (!snapshot || !sameRange(snapshot, previous))) ++revision;
-        // Keep the "Copied …" report while the same text stays selected.
-        if (feedbackTimer && snapshot && previous && sameRange(snapshot, previous)) { tools.hidden = false; position(); return; }
+        // Keep active success OR failure feedback controls visible through same-range updates
+        // until retry, dismissal, or an actual selection change (W14-09).
+        if (activeFeedback && snapshot && activeFeedback.revision === revision && sameRange(snapshot, activeFeedback.range)) {
+            tools.hidden = false;
+            position();
+            return;
+        }
         clearFeedback();
         tools.hidden = !snapshot || options.showCopyButtons !== true;
         position();
@@ -99,6 +105,7 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
     }
     function clearFeedback(): void {
         if (feedbackTimer) { clearTimeout(feedbackTimer); feedbackTimer = undefined; }
+        activeFeedback = null;
         status.replaceChildren();
         if (!busy) delete tools.dataset.copyState;
         plainButton.textContent = '⧉'; markdownButton.textContent = 'MD';
@@ -124,6 +131,7 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
         if (revision !== startedAt || !current || !sameRange(copied, current)) return;
         tools.hidden = false;
         tools.dataset.copyState = success ? 'success' : 'error';
+        activeFeedback = { kind: success ? 'success' : 'error', revision: startedAt, range: copied };
         if (success) {
             button.textContent = '✓';
             status.textContent = copiedMessage(language, text, format);
@@ -197,7 +205,13 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
     });
     listen(window, 'pointerup', event => {
         const pointer = event as PointerEvent;
-        if (!(pointer.target instanceof Node) || !tools.contains(pointer.target)) {
+        const insideTools = pointer.target instanceof Node && tools.contains(pointer.target);
+        if (insideTools && !dragging) {
+            // Clicking a toolbar control must not schedule a redundant update that tears down
+            // just-mounted failure controls on the next animation frame (W14-09).
+            return;
+        }
+        if (!insideTools) {
             const { clientX, clientY } = pointer;
             const inside = clientX >= 0 && clientX < innerWidth && clientY >= 0 && clientY < innerHeight;
             pointerEnd = inside ? { pageX: clientX + scrollX, pageY: clientY + scrollY } : null;

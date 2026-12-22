@@ -1,4 +1,4 @@
-import { LineDiff, computeCharDiff } from './diff-engine';
+import { LineDiff, computeCharDiffBounded } from './diff-engine';
 import { rendererLabels } from './renderer-strings';
 import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 import { collapsedPlaceholderForQuote } from './blockquote-collapse';
@@ -107,8 +107,19 @@ function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-function renderCharDiffHtml(oldText: string, newText: string): string {
-  const parts = computeCharDiff(oldText, newText);
+const MAX_AGGREGATE_CHAR_DIFF_WORK = 16000;
+
+function renderCharDiffHtml(oldText: string, newText: string, budget: { remaining: number }): string {
+  const cost = oldText.length + newText.length;
+  if (cost > budget.remaining) {
+    return escapeHtml(newText);
+  }
+  budget.remaining -= cost;
+  const parts = computeCharDiffBounded(oldText, newText);
+  if (!parts) {
+    // Whole-line highlight fallback when character diff exceeds budget (W14-13).
+    return escapeHtml(newText);
+  }
   return parts.map(p => {
     if (p.type === 'equal')   return escapeHtml(p.value);
     if (p.type === 'added')   return `<span class="diff-char-added">${escapeHtml(p.value)}</span>`;
@@ -176,6 +187,7 @@ export class DiffAnimator {
     let contentHtml = '';
     let staggerIdx = 0;
     const linePrefix = relativeLines ? '+' : '';
+    const charDiffBudget = { remaining: MAX_AGGREGATE_CHAR_DIFF_WORK };
 
     for (const diff of diffs) {
       const rawLineNum = diff.newLineNumber ?? diff.oldLineNumber;
@@ -207,7 +219,7 @@ export class DiffAnimator {
           gutterClass += ' diff-modified diff-entering';
           contentClass += ' diff-modified diff-entering';
           badge = `<span class="diff-gutter-badge">~</span>`;
-          lineContent = renderCharDiffHtml(diff.oldContent, diff.newContent);
+          lineContent = renderCharDiffHtml(diff.oldContent, diff.newContent, charDiffBudget);
           staggerStyle = `style="animation-delay:${staggerIdx * 25}ms"`;
           staggerIdx++;
           break;

@@ -362,10 +362,16 @@ export function resetReadingHistory(): void {
 export function abortReadingRender(): void {
     rendering=false;
 }
-export function finishReadingRender(saved?: ReadingState, preserved?: ReadingState): void {
+export function finishReadingRender(saved?: ReadingState, preserved?: ReadingState, initialZoom?: number): void {
     rendering=false;renderAnchor=undefined;
     const nextState=preserved || saved;
-    if(nextState)restoreReadingState(nextState);
+    if(nextState) {
+        restoreReadingState(nextState);
+    } else if (typeof initialZoom === 'number' && Number.isFinite(initialZoom)) {
+        // Apply host's initial global zoom preference when no per-document snapshot exists so
+        // cancelling earlier queued zoom frames in `beginReadingRender` never resets to 100% (H14-11).
+        setReadingZoom(initialZoom, undefined, { silent: true });
+    }
     installNavigation();saveReadingState();
 }
 function same(a: ReadingState, b: ReadingState): boolean {

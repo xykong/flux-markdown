@@ -14,8 +14,13 @@ interface MermaidEntry {
     relayout: () => void;
 }
 
+interface MermaidRootController {
+    attach: (host: HTMLElement, options?: { deferLayout?: boolean }) => void;
+    layout: () => void;
+}
+
 const activeEntriesByHost = new WeakMap<HTMLElement, MermaidEntry>();
-const activeControllersByRoot = new WeakMap<HTMLElement, (host: HTMLElement) => void>();
+const activeControllersByRoot = new WeakMap<HTMLElement, MermaidRootController>();
 
 function measureMermaidSVG(svg: SVGSVGElement): { width: number; font: number } | null {
     const viewBox = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
@@ -29,7 +34,11 @@ function measureMermaidSVG(svg: SVGSVGElement): { width: number; font: number } 
 }
 
 /** Rebinds an active Mermaid layout/zoom entry after theme refresh swaps the rendered SVG node. */
-export function rebindMermaidSVG(host: HTMLElement, newSvg: SVGSVGElement): void {
+export function rebindMermaidSVG(
+    host: HTMLElement,
+    newSvg: SVGSVGElement,
+    options?: { deferLayout?: boolean }
+): void {
     const entry = activeEntriesByHost.get(host);
     if (!entry) return;
     entry.svg = newSvg;
@@ -41,41 +50,59 @@ export function rebindMermaidSVG(host: HTMLElement, newSvg: SVGSVGElement): void
         entry.width = measured.width;
         entry.font = measured.font;
     }
-    entry.relayout();
+    if (!options?.deferLayout) {
+        entry.relayout();
+    }
 }
 
 /**
  * Registers a Mermaid diagram host that received its first usable SVG after initial layout
  * (for example after recovering from a transient module-load failure on theme switch, W11-05).
  */
-export function ensureMermaidLayoutHost(root: HTMLElement, host: HTMLElement): boolean {
+export function ensureMermaidLayoutHost(
+    root: HTMLElement,
+    host: HTMLElement,
+    options?: { deferLayout?: boolean }
+): boolean {
     if (activeEntriesByHost.has(host)) return true;
-    const attach = activeControllersByRoot.get(root);
-    if (!attach) return false;
-    attach(host);
+    const controller = activeControllersByRoot.get(root);
+    if (!controller) return false;
+    controller.attach(host, options);
     return activeEntriesByHost.has(host);
+}
+
+/** Runs one batched Mermaid layout pass for `root` after deferred attaches or theme rebinds (W14-17). */
+export function relayoutMermaidRoot(root: HTMLElement): void {
+    activeControllersByRoot.get(root)?.layout();
 }
 
 export function installMermaidLayout(root: HTMLElement): () => void {
     const entries: MermaidEntry[] = [];
+    // Batch all geometry reads before applying any SVG width writes (W14-17).
     function layout(): void {
+        if (entries.length === 0) return;
         const bodyFont = parseFloat(getComputedStyle(root).fontSize) || 16;
+        const readingZoom = parseFloat(root.style.getPropertyValue('zoom')) || 1;
+        const rootClientWidth = root.clientWidth;
+        const plannedWidths: Array<{ svg: SVGSVGElement; width: string }> = [];
         for (const entry of entries) {
             const inFocusDialog = !!entry.host.closest('body > section#diagram-focus[role="dialog"]');
-            const readingZoom = parseFloat(root.style.getPropertyValue('zoom')) || 1;
             // Fit against the column at 100%. When the viewport is hidden/collapsed (`clientWidth <= 0`),
             // pass `available = 0` so diagramScale uses the diagram's intrinsic size instead of clamping to 1px (W17).
-            const available = entry.viewport.clientWidth > 0
-                ? entry.viewport.clientWidth + root.clientWidth * (readingZoom - 1)
+            const viewportWidth = entry.viewport.clientWidth;
+            const available = viewportWidth > 0
+                ? viewportWidth + rootClientWidth * (readingZoom - 1)
                 : 0;
             const base = diagramScale(entry.width, inFocusDialog ? 0 : available, bodyFont, entry.font);
             const factor = entry.controls.factor;
-            const width = `${entry.width * base * factor}px`;
-            if (entry.svg.style.width !== width) entry.svg.style.width = width;
+            plannedWidths.push({ svg: entry.svg, width: `${entry.width * base * factor}px` });
+        }
+        for (const { svg, width } of plannedWidths) {
+            if (svg.style.width !== width) svg.style.width = width;
         }
     }
     const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(layout);
-    const attachHost = (host: HTMLElement): void => {
+    const attachHost = (host: HTMLElement, options?: { deferLayout?: boolean }): void => {
         if (activeEntriesByHost.has(host)) return;
         const svg = host.querySelector('svg');
         if (!svg) return;
@@ -91,16 +118,19 @@ export function installMermaidLayout(root: HTMLElement): () => void {
         activeEntriesByHost.set(host, entry);
         svg.style.maxWidth = 'none'; svg.style.height = 'auto'; svg.style.display = 'block';
         resize?.observe(viewport);
-        layout();
+        if (!options?.deferLayout) {
+            layout();
+        }
     };
-    activeControllersByRoot.set(root, attachHost);
-    root.querySelectorAll<HTMLElement>('.mermaid').forEach(attachHost);
+    const controller: MermaidRootController = { attach: attachHost, layout };
+    activeControllersByRoot.set(root, controller);
+    root.querySelectorAll<HTMLElement>('.mermaid').forEach(host => attachHost(host, { deferLayout: true }));
     const mutation = new MutationObserver(layout);
     mutation.observe(root, { attributes: true, attributeFilter: ['style', 'class'] });
     window.addEventListener('resize', layout);
     layout();
     return () => {
-        if (activeControllersByRoot.get(root) === attachHost) activeControllersByRoot.delete(root);
+        if (activeControllersByRoot.get(root) === controller) activeControllersByRoot.delete(root);
         resize?.disconnect(); mutation.disconnect(); window.removeEventListener('resize', layout);
         entries.forEach(entry => {
             if (activeEntriesByHost.get(entry.host) === entry) activeEntriesByHost.delete(entry.host);

@@ -63,6 +63,28 @@ export function trackSVGImageLoad(svgImg: Element): { markLoaded: () => void; ma
 }
 
 /**
+ * Shared source-eligibility check between image registration and export readiness (W14-06).
+ * Returns false for intentional source-less `<img alt="...">` placeholders (which never load
+ * in HTML5), while returning true for images with `src`, `srcset`, a `<picture>` `<source srcset>`,
+ * an invalidated authored source, or an existing failure class.
+ */
+export function hasEligibleImageSource(img: HTMLImageElement): boolean {
+    if (img.classList.contains('image-load-failed')) return true;
+    if (img.getAttribute('data-invalid-image-source') === 'true') return true;
+    if (img.getAttribute('src')?.trim()) return true;
+    if (img.getAttribute('srcset')?.trim()) return true;
+    const picture = img.closest('picture');
+    if (picture) {
+        for (const child of Array.from(picture.children)) {
+            if (child.tagName === 'SOURCE' && child.getAttribute('srcset')?.trim()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/**
  * Verifies whether a completed HTMLImageElement with naturalWidth === 0 actually decoded
  * (for example, a 1x1 PNG selected as a 2x srcset candidate whose density-adjusted integer
  * naturalWidth rounds to 0 in WebKit) rather than failing to load.
@@ -256,14 +278,16 @@ export async function waitForExportReady(
             const resolvedSvgHrefInPass = new Map<Element, string>();
 
             try {
-                const imgs = Array.from(root.querySelectorAll('img'));
+                const imgs = Array.from(root.querySelectorAll('img')).filter(hasEligibleImageSource);
                 forceEagerImages(imgs);
                 for (const img of imgs) {
                     initialSrcByImg.set(img, imageCandidateKey(img));
                 }
 
                 const svgImages = Array.from(root.querySelectorAll('svg image'));
-                const svgWaits: Array<Promise<void>> = [];
+                // Pass 1 (W14-16): validate ALL immediate SVG image failures synchronously BEFORE
+                // creating any derived tracker/probe promises so an early throw can never leave an
+                // unhandled rejection on an earlier pending image!
                 for (const svgImg of svgImages) {
                     if (svgImg.classList.contains('image-load-failed')) {
                         throw new ImageExportError('Cannot export: an SVG image failed to load');
@@ -273,12 +297,22 @@ export async function waitForExportReady(
                     if (href && !isAllowedSVGExportHref(href)) {
                         throw new ImageExportError('Cannot export: an SVG image reference could not be resolved');
                     }
+                    const tracker = svgImageTrackers.get(svgImg);
+                    if (tracker && tracker.state === 'failed') {
+                        throw new ImageExportError('Cannot export: an SVG image failed to load');
+                    }
+                }
+
+                const svgWaits: Array<Promise<void>> = [];
+                const trackSvgWait = (p: Promise<void>) => {
+                    p.catch(() => {});
+                    svgWaits.push(p);
+                };
+                for (const svgImg of svgImages) {
+                    const href = initialHrefBySvgImg.get(svgImg) ?? '';
                     const isDataHref = /^data:/i.test(href);
                     const tracker = svgImageTrackers.get(svgImg);
                     if (tracker) {
-                        if (tracker.state === 'failed') {
-                            throw new ImageExportError('Cannot export: an SVG image failed to load');
-                        }
                         if (tracker.state === 'pending') {
                             if (isDataHref) {
                                 if (typeof Image === 'function' && typeof Image.prototype.decode === 'function') {
@@ -287,30 +321,31 @@ export async function waitForExportReady(
                                     probe.catch(() => {});
                                     let waitSettled = false;
                                     passCleanup.push(() => { waitSettled = true; });
-                                    svgWaits.push(Promise.race([
-                                        capturedTracker.promise.then(() => {
+                                    const p1 = capturedTracker.promise.then(() => {
+                                        waitSettled = true;
+                                        resolvedSvgHrefInPass.set(svgImg, href);
+                                    });
+                                    p1.catch(() => {});
+                                    const p2 = probe.then(() => {
+                                        waitSettled = true;
+                                        resolvedSvgHrefInPass.set(svgImg, href);
+                                    }, err => {
+                                        if (!waitSettled && !signal?.aborted && svgImg.isConnected &&
+                                            svgImageTrackers.get(svgImg) === capturedTracker &&
+                                            capturedTracker.state === 'pending' &&
+                                            readSVGImageHref(svgImg) === href) {
                                             waitSettled = true;
-                                            resolvedSvgHrefInPass.set(svgImg, href);
-                                        }),
-                                        probe.then(() => {
-                                            waitSettled = true;
-                                            resolvedSvgHrefInPass.set(svgImg, href);
-                                        }, err => {
-                                            if (!waitSettled && !signal?.aborted && svgImg.isConnected &&
-                                                svgImageTrackers.get(svgImg) === capturedTracker &&
-                                                capturedTracker.state === 'pending' &&
-                                                readSVGImageHref(svgImg) === href) {
-                                                waitSettled = true;
-                                                markSVGImageExportFailure(svgImg);
-                                            }
-                                            throw err;
-                                        }),
-                                    ]));
+                                            markSVGImageExportFailure(svgImg);
+                                        }
+                                        throw err;
+                                    });
+                                    p2.catch(() => {});
+                                    trackSvgWait(Promise.race([p1, p2]));
                                 } else {
                                     resolvedSvgHrefInPass.set(svgImg, href);
                                 }
                             } else {
-                                svgWaits.push(tracker.promise.then(() => {
+                                trackSvgWait(tracker.promise.then(() => {
                                     resolvedSvgHrefInPass.set(svgImg, href);
                                 }));
                             }
@@ -320,7 +355,7 @@ export async function waitForExportReady(
                     } else if (href) {
                         let waitSettled = false;
                         passCleanup.push(() => { waitSettled = true; });
-                        svgWaits.push(probeSVGImageHref(href).then(() => {
+                        trackSvgWait(probeSVGImageHref(href).then(() => {
                             waitSettled = true;
                             resolvedSvgHrefInPass.set(svgImg, href);
                         }, err => {
@@ -442,7 +477,7 @@ export async function waitForExportReady(
             // No bare awaits occur here: if any image switched candidate, became incomplete, or
             // still needs a zero-width decode, another bounded pass runs inside the deadline/abort race.
             assertNoDocumentErrors();
-            const postImgs = Array.from(root.querySelectorAll('img'));
+            const postImgs = Array.from(root.querySelectorAll('img')).filter(hasEligibleImageSource);
             const postSvgImgs = Array.from(root.querySelectorAll('svg image'));
             let needsAnotherPass = false;
 

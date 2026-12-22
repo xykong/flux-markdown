@@ -392,26 +392,88 @@ function buildCleanPreviewClone(
         // Generate an unpredictable per-export token prefix verified absent from serialized document content.
         const tokenPrefix = generateUniqueExportNonce(clone.innerHTML);
         let slotIndex = 0;
+        let pictureGroupIndex = 0;
         const nextToken = () => `${tokenPrefix}${slotIndex++}__`;
+
+        // Model responsive `<picture>` alternatives as one group carrying the live image's
+        // selected `currentSrc` so an unavailable unused fallback never blocks a loaded `<picture>`
+        // AND a `<picture>` whose only local source disappears never exports an empty image (W14-05).
+        const pictureGroupByEl = new WeakMap<Element, { id: string; selectedURL: string; hasNonLocalFallback: boolean }>();
+        clone.querySelectorAll<HTMLPictureElement>('picture').forEach(picture => {
+            const img = Array.from(picture.children).find((c): c is HTMLImageElement => c.tagName === 'IMG') ?? picture.querySelector('img');
+            if (!img) return;
+            const origImg = origins.get(img);
+            const selectedURL = origImg instanceof HTMLImageElement ? (origImg.currentSrc || '').trim() : '';
+            let hasNonLocalFallback = false;
+            const imgAttrSrc = (img.getAttribute('src') || '').trim();
+            if (imgAttrSrc && (imgAttrSrc.startsWith('data:') || !isLocalExportURL(imgAttrSrc))) {
+                hasNonLocalFallback = true;
+            }
+            const imgAttrSrcset = (img.getAttribute('srcset') || '').trim();
+            if (!hasNonLocalFallback && imgAttrSrcset) {
+                if (parseSrcset(imgAttrSrcset).some(c => c.url.startsWith('data:') || !isLocalExportURL(c.url))) {
+                    hasNonLocalFallback = true;
+                }
+            }
+            if (!hasNonLocalFallback) {
+                for (const child of Array.from(picture.children)) {
+                    if (child.tagName !== 'SOURCE') continue;
+                    const ss = (child.getAttribute('srcset') || '').trim();
+                    if (ss && parseSrcset(ss).some(c => c.url.startsWith('data:') || !isLocalExportURL(c.url))) {
+                        hasNonLocalFallback = true;
+                        break;
+                    }
+                }
+            }
+            pictureGroupByEl.set(picture, {
+                id: `pic-${pictureGroupIndex++}`,
+                selectedURL,
+                hasNonLocalFallback,
+            });
+        });
+
+        const matchesSelectedURL = (candidateURL: string, selectedURL: string): boolean => {
+            if (!selectedURL) return false;
+            if (candidateURL === selectedURL) return true;
+            try {
+                return new URL(candidateURL, window.location.href).href === selectedURL;
+            } catch {
+                return false;
+            }
+        };
 
         clone.querySelectorAll<HTMLSourceElement | HTMLImageElement>('source[srcset], img[srcset]').forEach(el => {
             const rawSrcset = el.getAttribute('srcset');
             if (!rawSrcset) return;
+            const picture = el.closest('picture');
+            const picGroup = picture ? pictureGroupByEl.get(picture) : undefined;
             const parsed = parseSrcset(rawSrcset);
             const candidates: ExportImageCandidate[] = parsed.map(({ url, descriptor }) => {
                 const { path, suffix } = splitLocalImageSuffix(url);
                 const fragment = preservedSVGFragment(path, suffix) || undefined;
+                const selected = picGroup ? (matchesSelectedURL(url, picGroup.selectedURL) || undefined) : undefined;
                 return {
                     url,
                     descriptor: descriptor || undefined,
                     isLocal: isLocalExportURL(url),
                     fragment,
+                    selected,
                 };
             });
             if (!candidates.some(c => c.isLocal)) return;
             const token = nextToken();
-            const isRequired = el.tagName === 'IMG' && !el.getAttribute('src');
-            slots.push({ token, attribute: 'srcset', required: isRequired, candidates });
+            if (picGroup) {
+                slots.push({
+                    token,
+                    attribute: 'srcset',
+                    required: false,
+                    groupId: picGroup.hasNonLocalFallback ? undefined : picGroup.id,
+                    candidates,
+                });
+            } else {
+                const isRequired = el.tagName === 'IMG' && !el.getAttribute('src');
+                slots.push({ token, attribute: 'srcset', required: isRequired, candidates });
+            }
             el.setAttribute('srcset', token);
         });
 
@@ -423,12 +485,25 @@ function buildCleanPreviewClone(
                 const { path, suffix } = splitLocalImageSuffix(resolved);
                 const fragment = preservedSVGFragment(path, suffix) || undefined;
                 const token = nextToken();
-                slots.push({
-                    token,
-                    attribute: 'src',
-                    required: true,
-                    candidates: [{ url: resolved, isLocal: true, fragment }],
-                });
+                const picture = img.closest('picture');
+                const picGroup = picture ? pictureGroupByEl.get(picture) : undefined;
+                if (picGroup) {
+                    const selected = matchesSelectedURL(resolved, picGroup.selectedURL) || undefined;
+                    slots.push({
+                        token,
+                        attribute: 'src',
+                        required: false,
+                        groupId: picGroup.hasNonLocalFallback ? undefined : picGroup.id,
+                        candidates: [{ url: resolved, isLocal: true, fragment, selected }],
+                    });
+                } else {
+                    slots.push({
+                        token,
+                        attribute: 'src',
+                        required: true,
+                        candidates: [{ url: resolved, isLocal: true, fragment }],
+                    });
+                }
                 img.setAttribute('src', token);
             } else {
                 img.setAttribute('src', resolved);

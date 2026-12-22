@@ -52,7 +52,7 @@ function captureAnchor(root: HTMLElement, point?: ZoomPoint): ReadingAnchor {
     };
 }
 
-export function setReadingZoom(level: number, point?: ZoomPoint): number {
+export function setReadingZoom(level: number, point?: ZoomPoint, options?: { silent?: boolean }): number {
     if (!Number.isFinite(level)) return getCurrentReadingZoom();
     pending = undefined;
     const zoom = Math.max(0.5, Math.min(3, level));
@@ -73,7 +73,7 @@ export function setReadingZoom(level: number, point?: ZoomPoint): number {
     root.style.setProperty('width', 'auto');
     if (zoom === 1) document.documentElement.style.removeProperty('--zoom-scale');
     else document.documentElement.style.setProperty('--zoom-scale', String(zoom));
-    showZoomFeedback(zoom, 'document');
+    if (!options?.silent) showZoomFeedback(zoom, 'document');
     window.dispatchEvent(new CustomEvent('readingZoomChanged', { detail: zoom }));
     const after = readingRect(anchor.target);
     window.scrollBy({ top: after.top + after.height * anchor.fraction - anchor.viewportY, left: 0, behavior: 'instant' as ScrollBehavior });

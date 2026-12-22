@@ -187,6 +187,7 @@ const documentPolicy = {
 
 let documentSrcsetHookDepth = 0;
 let documentSrcsetHookInstalled = false;
+let invalidSrcsetNodes = new WeakSet<Element>();
 
 function ensureDocumentSrcsetHook(): void {
     if (documentSrcsetHookInstalled) return;
@@ -196,23 +197,43 @@ function ensureDocumentSrcsetHook(): void {
         if (data.attrName !== 'srcset') return;
         const tag = node.tagName?.toLowerCase();
         if (tag !== 'img' && tag !== 'source') return;
-        const sanitized = sanitizeSrcsetValue(data.attrValue || '');
+        const raw = (data.attrValue || '').trim();
+        const sanitized = sanitizeSrcsetValue(raw);
         if (sanitized !== null) {
             data.attrValue = sanitized;
             data.forceKeepAttr = true;
         } else {
             data.keepAttr = false;
+            if (raw.length > 0 && node instanceof Element) {
+                invalidSrcsetNodes.add(node);
+            }
         }
     });
 }
 
 function enforceSanitizedSrcsets(fragment: DocumentFragment): void {
     fragment.querySelectorAll('img[srcset], source[srcset]').forEach(el => {
-        const sanitized = sanitizeSrcsetValue(el.getAttribute('srcset') || '');
+        const raw = (el.getAttribute('srcset') || '').trim();
+        const sanitized = sanitizeSrcsetValue(raw);
         if (sanitized !== null) {
             el.setAttribute('srcset', sanitized);
         } else {
             el.removeAttribute('srcset');
+            if (raw.length > 0) invalidSrcsetNodes.add(el);
+        }
+    });
+    // Tag any `<img>` whose authored non-empty `srcset` was stripped to empty with no surviving
+    // `src` or `<picture>` `<source srcset>` so image preparation registers an owned error (W14-06).
+    fragment.querySelectorAll('img').forEach(img => {
+        if (!invalidSrcsetNodes.has(img)) return;
+        const hasSrc = Boolean(img.getAttribute('src')?.trim());
+        const hasSrcset = Boolean(img.getAttribute('srcset')?.trim());
+        const pic = img.closest('picture');
+        const hasPicSource = Boolean(pic && Array.from(pic.children).some(c =>
+            c.tagName === 'SOURCE' && Boolean(c.getAttribute('srcset')?.trim())
+        ));
+        if (!hasSrc && !hasSrcset && !hasPicSource) {
+            img.setAttribute('data-invalid-image-source', 'true');
         }
     });
 }
@@ -228,6 +249,7 @@ export function sanitizeDocumentHTML(html: string): string {
 /** Keep nodes inert until mathematical inputs have been extracted. */
 export function sanitizeDocumentFragment(html: string): DocumentFragment {
     ensureDocumentSrcsetHook();
+    invalidSrcsetNodes = new WeakSet<Element>();
     documentSrcsetHookDepth++;
     let fragment: DocumentFragment;
     try {

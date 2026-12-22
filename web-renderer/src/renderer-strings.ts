@@ -13,6 +13,10 @@ export type RendererLabels = {
     typstModuleUnavailable: string;
     diagramThemeRefreshError: string;
     mermaidSyntaxError: string;
+    mermaidSizeLimitError: string;
+    mermaidSizeLimitGuidance: string;
+    diagramActionFailed: string;
+    retry: string;
     showSourceCode: string;
     graphvizError: string;
     vegaError: string;
@@ -47,6 +51,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstModuleUnavailable: '⚠️ Typst renderer unavailable',
         diagramThemeRefreshError: '⚠️ Diagram could not refresh for the current theme',
         mermaidSyntaxError: '⚠️ Mermaid Syntax Error',
+        mermaidSizeLimitError: '⚠️ Mermaid Diagram Exceeds Size Limit',
+        mermaidSizeLimitGuidance: 'This diagram exceeds Mermaid’s 50,000-character limit. Split it into smaller diagrams to preview or export it.',
+        diagramActionFailed: 'Could not complete the diagram action.',
+        retry: 'Try Again',
         showSourceCode: 'Show source code',
         graphvizError: 'GraphViz error',
         vegaError: 'Vega error',
@@ -77,6 +85,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstModuleUnavailable: '⚠️ Typst 渲染模块不可用',
         diagramThemeRefreshError: '⚠️ 图表未能随当前主题刷新',
         mermaidSyntaxError: '⚠️ Mermaid 语法错误',
+        mermaidSizeLimitError: '⚠️ Mermaid 图表超过大小限制',
+        mermaidSizeLimitGuidance: '此图表超过了 Mermaid 的 50,000 字符上限。请将其拆分为更小的图表后再预览或导出。',
+        diagramActionFailed: '无法完成图表操作。',
+        retry: '重试',
         showSourceCode: '显示源代码',
         graphvizError: 'GraphViz 错误',
         vegaError: 'Vega 错误',
@@ -107,6 +119,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstModuleUnavailable: '⚠️ Typst-Renderer nicht verfügbar',
         diagramThemeRefreshError: '⚠️ Diagramm konnte für das aktuelle Design nicht aktualisiert werden',
         mermaidSyntaxError: '⚠️ Mermaid-Syntaxfehler',
+        mermaidSizeLimitError: '⚠️ Mermaid-Diagramm überschreitet das Größenlimit',
+        mermaidSizeLimitGuidance: 'Dieses Diagramm überschreitet das Limit von 50.000 Zeichen in Mermaid. Teile es in kleinere Diagramme auf.',
+        diagramActionFailed: 'Die Diagrammaktion konnte nicht abgeschlossen werden.',
+        retry: 'Erneut versuchen',
         showSourceCode: 'Quellcode anzeigen',
         graphvizError: 'GraphViz-Fehler',
         vegaError: 'Vega-Fehler',
@@ -137,6 +153,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstModuleUnavailable: '⚠️ Module de rendu Typst indisponible',
         diagramThemeRefreshError: '⚠️ Le diagramme n’a pas pu être actualisé pour le thème actuel',
         mermaidSyntaxError: '⚠️ Erreur de syntaxe Mermaid',
+        mermaidSizeLimitError: '⚠️ Le diagramme Mermaid dépasse la limite de taille',
+        mermaidSizeLimitGuidance: 'Ce diagramme dépasse la limite de 50 000 caractères de Mermaid. Divisez-le en diagrammes plus petits.',
+        diagramActionFailed: 'Impossible de terminer l’action sur le diagramme.',
+        retry: 'Réessayer',
         showSourceCode: 'Afficher le code source',
         graphvizError: 'Erreur GraphViz',
         vegaError: 'Erreur Vega',
@@ -167,6 +187,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstModuleUnavailable: '⚠️ Renderizador de Typst no disponible',
         diagramThemeRefreshError: '⚠️ El diagrama no pudo actualizarse para el tema actual',
         mermaidSyntaxError: '⚠️ Error de sintaxis de Mermaid',
+        mermaidSizeLimitError: '⚠️ El diagrama de Mermaid supera el límite de tamaño',
+        mermaidSizeLimitGuidance: 'Este diagrama supera el límite de 50 000 caracteres de Mermaid. Divídelo en diagramas más pequeños.',
+        diagramActionFailed: 'No se pudo completar la acción del diagrama.',
+        retry: 'Reintentar',
         showSourceCode: 'Mostrar código fuente',
         graphvizError: 'Error de GraphViz',
         vegaError: 'Error de Vega',
@@ -197,6 +221,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstModuleUnavailable: '⚠️ وحدة عرض Typst غير متاحة',
         diagramThemeRefreshError: '⚠️ تعذر تحديث المخطط للسمة الحالية',
         mermaidSyntaxError: '⚠️ خطأ في صياغة Mermaid',
+        mermaidSizeLimitError: '⚠️ مخطط Mermaid يتجاوز حد الحجم',
+        mermaidSizeLimitGuidance: 'يتجاوز هذا المخطط حد Mermaid البالغ 50,000 حرف. قسّمه إلى مخططات أصغر للمعاينة أو التصدير.',
+        diagramActionFailed: 'تعذر إكمال إجراء المخطط.',
+        retry: 'إعادة المحاولة',
         showSourceCode: 'عرض الشيفرة المصدرية',
         graphvizError: 'خطأ GraphViz',
         vegaError: 'خطأ Vega',

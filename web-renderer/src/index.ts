@@ -175,33 +175,81 @@ let disposeSVGZoom: SVGZoomHandle | undefined;
 let disposeMermaidLayout: (() => void) | undefined;
 
 interface SourceSelectionAnchor {
-    rowIndex: number;
+    sourceLine: string | null;
+    survivingRowIndex: number;
     charOffset: number;
 }
 
+function isOwnedRemovedDiffNode(node: Node, row: HTMLElement): boolean {
+    let cur: Element | null = node instanceof Element ? node : node.parentElement;
+    while (cur && cur !== row) {
+        if (cur.classList.contains('diff-char-removed')) return true;
+        cur = cur.parentElement;
+    }
+    return false;
+}
+
+function survivingSourceRows(root: HTMLElement): HTMLElement[] {
+    return Array.from(root.querySelectorAll<HTMLElement>('.source-diff-line:not(.diff-exiting)'));
+}
+
+/**
+ * Anchors a Source View selection endpoint by `data-source-line` + character offset in surviving
+ * source text (excluding `.diff-exiting` rows and `.diff-char-removed` spans) so exiting diff
+ * timers or print-time diff cleanup never shift restored selections onto the wrong line (W14-11).
+ */
 function captureSourceSelectionPoint(root: HTMLElement, rows: HTMLElement[], node: Node, offset: number): SourceSelectionAnchor | null {
     const el = node instanceof Element ? node : node.parentElement;
     const row = el?.closest<HTMLElement>('.source-diff-line');
-    if (!row || !root.contains(row)) return null;
-    const rowIndex = rows.indexOf(row);
-    if (rowIndex < 0) return null;
+    if (!row || !root.contains(row) || row.classList.contains('diff-exiting')) return null;
+    const survivingRowIndex = rows.indexOf(row);
+    if (survivingRowIndex < 0) return null;
+    const sourceLine = row.getAttribute('data-source-line');
     try {
         const prefixRange = document.createRange();
         prefixRange.selectNodeContents(row);
         prefixRange.setEnd(node, offset);
-        return { rowIndex, charOffset: prefixRange.toString().length };
+        let charOffset = 0;
+        const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+        for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
+            if (isOwnedRemovedDiffNode(text, row)) continue;
+            if (text === node) {
+                charOffset += Math.max(0, Math.min(offset, text.data.length));
+                break;
+            }
+            const nodeRange = document.createRange();
+            nodeRange.selectNodeContents(text);
+            // Range.START_TO_END compares `prefixRange.end` against `nodeRange.start`:
+            // <= 0 means `prefixRange` ends at or before `text` starts.
+            if (prefixRange.compareBoundaryPoints(Range.START_TO_END, nodeRange) <= 0) break;
+            if (prefixRange.compareBoundaryPoints(Range.END_TO_END, nodeRange) >= 0) {
+                charOffset += text.data.length;
+            } else {
+                const partial = document.createRange();
+                partial.setStart(text, 0);
+                partial.setEnd(node, offset);
+                charOffset += partial.toString().length;
+                break;
+            }
+        }
+        return { sourceLine, survivingRowIndex, charOffset };
     } catch {
         return null;
     }
 }
 
-function resolveSourceSelectionPoint(rows: HTMLElement[], anchor: SourceSelectionAnchor): { node: Node; offset: number } | null {
-    const row = rows[anchor.rowIndex];
-    if (!row || !row.isConnected) return null;
+function resolveSourceSelectionPoint(root: HTMLElement, rows: HTMLElement[], anchor: SourceSelectionAnchor): { node: Node; offset: number } | null {
+    let row: HTMLElement | undefined;
+    if (anchor.sourceLine) {
+        row = rows.find(r => r.getAttribute('data-source-line') === anchor.sourceLine);
+    }
+    if (!row) row = rows[anchor.survivingRowIndex];
+    if (!row || !row.isConnected || !root.contains(row)) return null;
     let remaining = anchor.charOffset;
     const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
     let lastText: Text | null = null;
     for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
+        if (isOwnedRemovedDiffNode(text, row)) continue;
         lastText = text;
         if (remaining <= text.data.length) {
             return { node: text, offset: remaining };
@@ -250,7 +298,7 @@ window.addEventListener('beforeprint', () => {
     if (root.classList.contains('source-mode') && sourceSnap) {
         const sel = window.getSelection();
         if (sel && sel.rangeCount > 0 && !sel.isCollapsed && sel.anchorNode && sel.focusNode) {
-            const rows = Array.from(root.querySelectorAll<HTMLElement>('.source-diff-line'));
+            const rows = survivingSourceRows(root);
             const anchorPos = captureSourceSelectionPoint(root, rows, sel.anchorNode, sel.anchorOffset);
             const focusPos = captureSourceSelectionPoint(root, rows, sel.focusNode, sel.focusOffset);
             if (anchorPos && focusPos) {
@@ -258,9 +306,9 @@ window.addEventListener('beforeprint', () => {
                     if (!isSamePrintDoc()) return;
                     const liveSel = window.getSelection();
                     if (!liveSel || (!liveSel.isCollapsed && liveSel.rangeCount > 0)) return;
-                    const liveRows = Array.from(root.querySelectorAll<HTMLElement>('.source-diff-line'));
-                    const startPt = resolveSourceSelectionPoint(liveRows, anchorPos);
-                    const endPt = resolveSourceSelectionPoint(liveRows, focusPos);
+                    const liveRows = survivingSourceRows(root);
+                    const startPt = resolveSourceSelectionPoint(root, liveRows, anchorPos);
+                    const endPt = resolveSourceSelectionPoint(root, liveRows, focusPos);
                     if (!startPt || !endPt) return;
                     try {
                         if (typeof liveSel.setBaseAndExtent === 'function') {
@@ -1362,9 +1410,28 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
         if (rewritten !== srcset) sourceEl.setAttribute('srcset', rewritten);
     });
 
-    (queryRoots(roots, 'img[src], img[srcset], picture img') as HTMLImageElement[]).forEach(img => {
-        const candidateOriginMap = new Map<string, string>();
+    (queryRoots(roots, 'img[src], img[srcset], img[data-invalid-image-source="true"], picture img') as HTMLImageElement[]).forEach(img => {
+        if (img.getAttribute('data-invalid-image-source') === 'true') {
+            // Authored non-empty `srcset` was stripped as invalid by sanitizer (W14-06): mark
+            // as an owned local image failure so inline recovery, Report controls, and export
+            // readiness agree instead of silently blocking export without an inline incident.
+            img.dataset.imageProvenance = 'local';
+            delete img.dataset.chooseImageFolder;
+            img.setAttribute('data-missing-label', rendererLabels().imageNotFound);
+            img.classList.add('image-load-failed');
+            markRendererOwned(img, 'error-node');
+            return;
+        }
         const picture = img.closest('picture');
+        const originalSrc = img.getAttribute('src');
+        const originalSrcset = img.getAttribute('srcset');
+        const pictureHasSource = Boolean(picture && Array.from(picture.children).some(c =>
+            c.tagName === 'SOURCE' && Boolean(c.getAttribute('srcset')?.trim())
+        ));
+        if (!originalSrc?.trim() && !originalSrcset?.trim() && !pictureHasSource) {
+            return;
+        }
+        const candidateOriginMap = new Map<string, string>();
         if (picture) {
             const picMap = pictureCandidateOrigins.get(picture);
             if (picMap) {
@@ -1372,8 +1439,6 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
             }
         }
 
-        const originalSrc = img.getAttribute('src');
-        const originalSrcset = img.getAttribute('srcset');
         const originalCandidates: string[] = [];
         if (originalSrc) originalCandidates.push(originalSrc);
         if (originalSrcset) originalCandidates.push(...parseSrcset(originalSrcset).map(c => c.url));
@@ -2337,11 +2402,13 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         else disposeBlockCopy();
         disposeMermaidLayout?.(); disposeMermaidLayout = undefined;
         disposeSVGZoom?.(); disposeSVGZoom = undefined;
-        // Preserve active match index across same-document re-renders when search bar stays open (W5-15).
+        // Preserve active match index across same-document re-renders ONLY if the user does not
+        // modify query, options, visibility, or navigation while async diagrams are rendering (W5-15, W14-12).
         const sameSearchDoc = lastSearchedDocumentIdentity === documentIdentity;
         const savedSearchIndex = sameSearchDoc && searchUI?.isSearchVisible() && searchEngine
             ? (searchEngine.getCurrentIndex() - 1)
             : -1;
+        const savedSearchRevision = searchUI?.getStateRevision() ?? 0;
         lastSearchedDocumentIdentity = documentIdentity;
         searchEngine?.clear();
         const newRestartLine = lastBlockLine(tokens);
@@ -2437,6 +2504,13 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         } else if (toc) {
             toc.render(buildHeadingTree(headings.map(({ level, text, id }): HeadingNode => ({ level, text, id, children: [] }))));
         }
+        // Complete code line numbering (which records raw `<pre>` copy snapshots first) BEFORE
+        // binding image listeners/recovery so `<pre class="hljs"><code><img ...>` nodes keep
+        // listeners intact, while keeping `installBlockCopy` after `publishCommittedFeedbackGeneration`
+        // so copy requests carry the newly committed generation (W14-07).
+        if (showLineNumbers) {
+            addLineNumbersToCodeBlocks(roots);
+        }
         prepareRenderedImages(roots, options);
         // Commit feedback generation ONLY now that the new DOM is published.
         publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
@@ -2449,20 +2523,16 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             else blockCopy = installBlockCopy(outputDiv, feedbackGeneration());
         }
 
-        if (showLineNumbers) {
-            addLineNumbersToCodeBlocks(roots);
-        }
-
         for (let index = 1; index < batchCount; index++) {
             await nextTask();
             if (!isCurrent()) return;
             const slice = batches.length ? Array.from(renderBatch(index).childNodes) : slices[index];
             if (following) outputDiv.prepend(...slice); else outputDiv.append(...slice);
             const sliceRoots = slice.filter((node): node is Element => node instanceof Element);
+            if (showLineNumbers) addLineNumbersToCodeBlocks(sliceRoots);
             prepareRenderedImages(sliceRoots, options);
             disposeSVGZoom?.extend(sliceRoots);
             blockCopy?.extend(sliceRoots);
-            if (showLineNumbers) addLineNumbersToCodeBlocks(sliceRoots);
         }
         if (batchCount > 1) {
             await (document.visibilityState === 'hidden' ? nextTask() : new Promise<void>(resolve => setTimeout(resolve, 16)));
@@ -2564,17 +2634,20 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             }
         }
 
-        const preserveIdx = savedSearchIndex >= 0 ? savedSearchIndex : undefined;
+        const resolvePreserveIdx = (): number | undefined => {
+            if (!searchUI || searchUI.getStateRevision() !== savedSearchRevision) return undefined;
+            return savedSearchIndex >= 0 ? savedSearchIndex : undefined;
+        };
         // Defer final Quick Look highlight rebuild if the user started selecting text after domCommitted (W13-02).
         if (protectPostPublishSelection && searchUI?.isSearchVisible() && (documentSelection(outputDiv) || copyPending(outputDiv))) {
             void waitForSafeCommit(outputDiv, isCurrent).then(safe => {
                 if (!safe || !isCurrent()) return;
                 if (!searchUI?.isSearchVisible()) return;
                 if (documentSelection(outputDiv) || copyPending(outputDiv)) return;
-                searchUI.refresh({ scroll: false, preserveIndex: preserveIdx });
+                searchUI.refresh({ scroll: false, preserveIndex: resolvePreserveIdx() });
             });
         } else {
-            searchUI?.refresh({ scroll: false, preserveIndex: preserveIdx });
+            searchUI?.refresh({ scroll: false, preserveIndex: resolvePreserveIdx() });
         }
         readingStatus?.render(text, options.filename, options.prevContent);
         followFile?.restoreAnchor();
@@ -2582,7 +2655,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         window.dispatchEvent(new Event('scroll'));
         // Force TOC -> ReadingStatus resync so reloading at the same section never leaves ReadingStatus on Section 1 (W10-12).
         toc?.syncActiveHeading();
-        finishReadingRender(followingAtStart ? undefined : options.readingState, preservedReading);
+        finishReadingRender(followingAtStart ? undefined : options.readingState, preservedReading, options.initialZoom);
         followFile?.settle();
         if (pendingFollowSnapshot && isCurrent()) {
             pendingFollowSnapshot.hasSchemeImages = rootHasSchemeImages(outputDiv);

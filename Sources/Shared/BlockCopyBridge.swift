@@ -17,11 +17,12 @@ final class BlockCopyBridge {
               let id = fields["id"] as? String, !id.isEmpty, id.utf8.count <= 32,
               id.utf8.allSatisfy({ (48...57).contains($0) }), UInt64(id) != nil,
               let document = fields["generation"] as? String, !document.isEmpty, document == generation,
-              let text = fields["text"] as? String, text.utf8.count <= 4 * 1024 * 1024 else { return nil }
+              let text = fields["text"] as? String, !text.isEmpty, text.utf8.count <= 4 * 1024 * 1024 else { return nil }
         return Request(id: id, generation: document, text: text)
     }
 
     static func write(_ text: String, to pasteboard: NSPasteboard = .general) -> Bool {
+        guard !text.isEmpty else { return false }
         pasteboard.clearContents()
         return pasteboard.setString(text, forType: .string)
     }

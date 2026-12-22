@@ -315,7 +315,9 @@ invalid syntax here
     await window.renderMarkdown(markdown);
 
     const preview = document.getElementById('markdown-preview');
-    const paragraph = preview?.querySelector('p');
-    expect(paragraph?.querySelector('br')).not.toBeNull();
+    expect(preview).toBeInstanceOf(HTMLElement);
+    const paragraph = preview!.querySelector('p');
+    expect(paragraph).toBeInstanceOf(HTMLElement);
+    expect(paragraph!.querySelector('br')).toBeInstanceOf(HTMLBRElement);
   });
 });

@@ -83,8 +83,13 @@ function prepareTypstMathForTranspile(typstCode: string): string {
         }
         if (ch === '\\') {
             // In Typst math, `\/` is an escaped literal slash (not a fraction operator), while `\\` is escaped backslash.
+            // Translate `\/` to a Typst string literal `"/"` so `typst2tex` emits `\text{/}` matching native Typst (W14-03).
             if (i + 1 < len) {
-                out.push(ch, typstCode[i + 1]);
+                if (typstCode[i + 1] === '/') {
+                    out.push('"/"');
+                } else {
+                    out.push(ch, typstCode[i + 1]);
+                }
                 i += 2;
             } else {
                 out.push(ch);
@@ -140,10 +145,13 @@ export function transpileTypstToLatex(typstCode: string): string {
 }
 
 function formatTypstError(typstCode: string, err: unknown): string {
+    const lbl = rendererLabels();
     return `<div class="typst-math-block typst-error">
-            <div class="typst-error-title">${rendererLabels().typstRenderError}</div>
-            <pre class="typst-error-source">${escapeHtml(typstCode)}</pre>
+            <div class="typst-error-title">${lbl.typstRenderError}</div>
+            <details class="typst-error-details"><summary>${lbl.technicalDetails}</summary>
             <pre class="typst-error-message">${escapeHtml(String(err))}</pre>
+            <pre class="typst-error-source">${escapeHtml(typstCode)}</pre>
+            </details>
         </div>`;
 }
 

@@ -24,6 +24,11 @@ export class SearchUI {
 	private isVisible: boolean = false;
 	private isComposing: boolean = false;
 	private hasValidQuery: boolean = false;
+	private stateRevision: number = 0;
+
+	public getStateRevision(): number {
+		return this.stateRevision;
+	}
 
 	private toolbarEl!: HTMLDivElement;
 	private searchInput!: HTMLInputElement;
@@ -174,18 +179,26 @@ export class SearchUI {
 		this.searchInput.addEventListener("compositionend", () => {
 			this.isComposing = false;
 		});
-		this.searchInput.addEventListener("input", () => this.performSearch());
+		this.searchInput.addEventListener("input", () => {
+			this.stateRevision++;
+			this.performSearch();
+		});
 		this.searchInput.addEventListener("keydown", (e) =>
 			this.handleInputKeydown(e),
 		);
 
-		this.caseSensitiveCheckbox.addEventListener("change", () =>
-			this.performSearch(),
-		);
-		this.wholeWordCheckbox.addEventListener("change", () =>
-			this.performSearch(),
-		);
-		this.regexCheckbox.addEventListener("change", () => this.performSearch());
+		this.caseSensitiveCheckbox.addEventListener("change", () => {
+			this.stateRevision++;
+			this.performSearch();
+		});
+		this.wholeWordCheckbox.addEventListener("change", () => {
+			this.stateRevision++;
+			this.performSearch();
+		});
+		this.regexCheckbox.addEventListener("change", () => {
+			this.stateRevision++;
+			this.performSearch();
+		});
 
 		this.prevButton.addEventListener("click", () => this.navigatePrevious());
 		this.nextButton.addEventListener("click", () => this.navigateNext());
@@ -266,6 +279,7 @@ export class SearchUI {
 
 	private navigateNext(): void {
 		if (!this.hasValidQuery || this.searchEngine.getMatchCount() === 0) return;
+		this.stateRevision++;
 		this.searchEngine.next();
 		const currentIndex = this.searchEngine.getCurrentIndex();
 		const matchCount = this.searchEngine.getMatchCount();
@@ -274,6 +288,7 @@ export class SearchUI {
 
 	private navigatePrevious(): void {
 		if (!this.hasValidQuery || this.searchEngine.getMatchCount() === 0) return;
+		this.stateRevision++;
 		this.searchEngine.previous();
 		const currentIndex = this.searchEngine.getCurrentIndex();
 		const matchCount = this.searchEngine.getMatchCount();
@@ -342,6 +357,7 @@ export class SearchUI {
 	}
 
 	public show(): void {
+		this.stateRevision++;
 		this.isVisible = true;
 		this.container.style.display = "flex";
 		updateReadingControlsLayout();
@@ -351,6 +367,7 @@ export class SearchUI {
 	}
 
 	public hide(): void {
+		this.stateRevision++;
 		this.isVisible = false;
 		this.isComposing = false;
 		this.hasValidQuery = false;

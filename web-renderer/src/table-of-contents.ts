@@ -101,11 +101,21 @@ export class TableOfContents {
             event.preventDefault();
             const preview = shellElementById('markdown-preview');
             let target: HTMLElement | null = null;
-            if (preview && link.dataset.target) {
-                const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(link.dataset.target) : link.dataset.target;
-                try { target = preview.querySelector<HTMLElement>(`#${escaped}`); } catch { /* fallback below */ }
+            const targetId = link.dataset.target;
+            if (targetId) {
+                // Resolve TOC links against heading elements first so diagram SVG IDs can never
+                // shadow a heading target (W14-04).
+                target = this.headings.find(h => h.id === targetId && h.isConnected) ?? null;
+                if (!target && preview) {
+                    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(targetId) : targetId;
+                    try {
+                        target = preview.querySelector<HTMLElement>(
+                            `h1#${escaped}, h2#${escaped}, h3#${escaped}, h4#${escaped}, h5#${escaped}, h6#${escaped}`
+                        ) ?? preview.querySelector<HTMLElement>(`#${escaped}`);
+                    } catch { /* fallback below */ }
+                }
             }
-            if (!target) target = findElementByAnchor(link.dataset.target);
+            if (!target) target = findElementByAnchor(targetId);
             if (!target) return;
             // Only close the narrow overlay and update aria-current when the jump succeeds (W9-15).
             if (!jumpToReadingTarget(target)) return;

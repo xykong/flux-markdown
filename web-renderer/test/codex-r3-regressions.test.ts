@@ -209,8 +209,20 @@ describe('Codex Round 3 Web Renderer Regressions (R01-R25)', () => {
             reason: 'resourceUnavailable',
         }));
         const region = outerSvg.closest('.error-feedback-region');
-        expect(region?.querySelector('[data-feedback-action="inspect"]')).not.toBeNull();
-        expect(region?.querySelector('[data-feedback-action="recover"]')).not.toBeNull();
+        expect(region).toBeInstanceOf(HTMLElement);
+        const inspectBtn = region!.querySelector<HTMLButtonElement>('[data-feedback-action="inspect"]');
+        const recoverBtn = region!.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]');
+        expect(inspectBtn).toBeInstanceOf(HTMLButtonElement);
+        expect(recoverBtn).toBeInstanceOf(HTMLButtonElement);
+        const recordCall = feedback.mock.calls.find(c => c[0]?.action === 'record')?.[0];
+        expect(recordCall?.id).toBeTruthy();
+        inspectBtn!.click();
+        expect(feedback).toHaveBeenCalledWith(expect.objectContaining({
+            action: 'inspect',
+            kind: 'images',
+            generation: 'gen-svg-r03',
+            id: recordCall.id,
+        }));
 
         const prep = await prepareExport(() => waitForExportReady(2000));
         expect(prep).toEqual({ status: 'image' });

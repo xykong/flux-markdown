@@ -114,6 +114,11 @@ test('failed mathematics has only feedback while valid mathematics keeps its cop
     const failed=Array.from(root.querySelectorAll<HTMLElement>('.flux-math-source.math-error'));
     expect(failed).toHaveLength(2);
     for(const formula of failed)expect(formula.closest('.math-copy-host')?.querySelector('.block-copy-tools')).toBeFalsy();
-    expect(root.querySelector('.flux-math-source:not(.math-error)')?.closest('.math-copy-host')?.querySelector('.block-copy-tools button')).not.toBeNull();
+    const validFormula=root.querySelector<HTMLElement>('.flux-math-source:not(.math-error)');
+    expect(validFormula).toBeInstanceOf(HTMLElement);
+    const validHost=validFormula!.closest('.math-copy-host');
+    expect(validHost).toBeInstanceOf(HTMLElement);
+    const validBtn=validHost!.querySelector<HTMLButtonElement>('.block-copy-tools button');
+    expect(validBtn).toBeInstanceOf(HTMLButtonElement);
     controller.dispose();
 });

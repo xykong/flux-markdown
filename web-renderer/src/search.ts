@@ -354,11 +354,14 @@ export class SearchEngine {
         wholeWord: false,
         useRegex: false
     };
+    private static readonly MAX_MATERIALIZED_HIGHLIGHTS = 400;
     private highlightClassName = 'search-highlight';
     private activeHighlightClassName = 'search-highlight-active';
     private ownedSpans = new Set<HTMLElement>();
     private ownedClassTargets = new Set<Element>();
     private activeTargets: Element[] = [];
+    private materializedStart = -1;
+    private materializedEnd = -1;
 
     constructor() {}
 
@@ -379,13 +382,13 @@ export class SearchEngine {
 
         try {
             this.matches = this.findMatches(contentDiv, query, options);
-            this.highlightMatches();
 
             if (this.matches.length > 0) {
                 const desired = searchOpts?.preserveIndex !== undefined && searchOpts.preserveIndex >= 0
                     ? Math.min(searchOpts.preserveIndex, this.matches.length - 1)
                     : 0;
                 this.currentIndex = desired;
+                this.materializeWindowAround(desired);
                 this.setActiveMatch(desired, searchOpts?.scroll !== false);
             }
 
@@ -402,6 +405,7 @@ export class SearchEngine {
         if (this.matches.length === 0) return;
 
         this.currentIndex = (this.currentIndex + 1) % this.matches.length;
+        this.ensureActiveMatchMaterialized();
         this.setActiveMatch(this.currentIndex);
     }
 
@@ -409,10 +413,11 @@ export class SearchEngine {
         if (this.matches.length === 0) return;
 
         this.currentIndex = (this.currentIndex - 1 + this.matches.length) % this.matches.length;
+        this.ensureActiveMatchMaterialized();
         this.setActiveMatch(this.currentIndex);
     }
 
-    public clear(): void {
+    private clearHighlightNodes(): void {
         for (const el of this.activeTargets) {
             el.classList.remove(this.activeHighlightClassName);
             unmarkRendererOwned(el, 'search-active');
@@ -440,7 +445,44 @@ export class SearchEngine {
         }
         this.ownedSpans.clear();
         dirtyParents.forEach(parent => parent.normalize());
+        this.materializedStart = -1;
+        this.materializedEnd = -1;
+    }
 
+    private materializeWindowAround(centerIndex: number): void {
+        const total = this.matches.length;
+        if (total === 0) return;
+        const limit = SearchEngine.MAX_MATERIALIZED_HIGHLIGHTS;
+        let winStart = 0;
+        let winEnd = total;
+        if (total > limit) {
+            const half = Math.floor(limit / 2);
+            winStart = Math.max(0, Math.min(centerIndex - half, total - limit));
+            winEnd = Math.min(total, winStart + limit);
+        }
+        this.materializedStart = winStart;
+        this.materializedEnd = winEnd;
+        this.highlightMatches(winStart, winEnd);
+    }
+
+    private ensureActiveMatchMaterialized(): void {
+        if (this.currentIndex >= this.materializedStart && this.currentIndex < this.materializedEnd) {
+            return;
+        }
+        const contentDiv = shellElementById('markdown-preview');
+        if (!contentDiv || !this.searchQuery) return;
+        this.clearHighlightNodes();
+        this.matches = this.findMatches(contentDiv, this.searchQuery, this.options);
+        if (this.matches.length === 0) {
+            this.currentIndex = -1;
+            return;
+        }
+        this.currentIndex = Math.max(0, Math.min(this.currentIndex, this.matches.length - 1));
+        this.materializeWindowAround(this.currentIndex);
+    }
+
+    public clear(): void {
+        this.clearHighlightNodes();
         this.matches = [];
         this.currentIndex = -1;
         this.searchQuery = '';
@@ -654,7 +696,7 @@ export class SearchEngine {
      * Groups match slices by Text node and builds ONE fragment per Text node so multiple
      * occurrences (and matches spanning inline markup) each receive connected highlight spans.
      */
-    private highlightMatches(): void {
+    private highlightMatches(rangeStart = 0, rangeEnd = this.matches.length): void {
         interface SliceRef {
             match: SearchMatch;
             startOffset: number;
@@ -663,7 +705,8 @@ export class SearchEngine {
         }
         const byTextNode = new Map<Text, SliceRef[]>();
 
-        for (const match of this.matches) {
+        for (let mIdx = rangeStart; mIdx < rangeEnd; mIdx++) {
+            const match = this.matches[mIdx];
             if (match.mathematical) {
                 match.element.classList.add('math-search-highlight');
                 markRendererOwned(match.element, 'math-search-highlight');

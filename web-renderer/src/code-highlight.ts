@@ -198,6 +198,13 @@ function buildLineNumberedFragment(codeEl: HTMLElement): DocumentFragment {
             return;
         }
         if (node instanceof Element) {
+            // Move atomic media/embedded elements intact rather than cloning them so attached
+            // load/error listeners and WeakMap recovery registrations survive line numbering (W14-07).
+            const tag = node.tagName.toUpperCase();
+            if (tag === 'IMG' || tag === 'PICTURE' || tag === 'SVG' || tag === 'VIDEO' || tag === 'AUDIO' || tag === 'CANVAS') {
+                appendToCurrentLine(node);
+                return;
+            }
             if (!node.hasChildNodes()) {
                 appendToCurrentLine(node.cloneNode(false));
                 return;

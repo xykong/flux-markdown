@@ -1,5 +1,6 @@
 /** Plain-text copying. Document contents stay in memory, never in diagnostic messages. */
 import { originalMathSource } from './math-source-store';
+import { originalDiagramSource } from './diagram-source-store';
 import { markRendererOwned } from './renderer-owned';
 import { currentRendererLanguage } from './renderer-strings';
 export interface CopyRequest { id: string; generation: string; text: string }
@@ -87,6 +88,10 @@ export function blockPlainText(element: Element): string {
         if (!(node instanceof Element) || node.matches(ignored)) return '';
         const math = originalMathSource(node);
         if (math !== undefined) return math;
+        // Serialize renderer-owned diagrams (Mermaid, Graphviz, Vega, Typst) from stored source
+        // so copying a diagram-containing blockquote never drops it or sends an empty string (W14-08).
+        const diagram = originalDiagramSource(node);
+        if (diagram !== undefined) return diagram.source;
         if (node.tagName === 'PRE') return snapshots.get(node) ?? readPreText(node);
         if (node.tagName === 'IMG') return node.getAttribute('alt') || '';
         if (node.tagName === 'BR') return '\n';
@@ -188,8 +193,10 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
             const id = nextCopyID(); requestIDs.add(id);
             const text = blockPlainText(block);
             let success = false;
-            // The same UTF-8 bound is enforced natively; never truncate silently.
-            if (new TextEncoder().encode(text).length <= 4 * 1024 * 1024) {
+            // Never send an empty generated payload to native copy (which would wipe the clipboard
+            // with nothing useful — W14-08), while preserving intentional whitespace in code blocks (`text.length > 0`).
+            // The same 4 MiB UTF-8 bound is enforced natively; never truncate silently.
+            if (text.length > 0 && new TextEncoder().encode(text).length <= 4 * 1024 * 1024) {
                 try { success = await send({ id, generation, text }); } catch { success = false; }
             }
             requestIDs.delete(id);
@@ -243,8 +250,8 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
         },
     };
     const attach = (roots: readonly Element[]) => {
-    // Snapshot before line-number decoration. Quotes use these same snapshots for nested code.
-    within(roots, 'pre').forEach(pre => snapshots.set(pre, readPreText(pre)));
+    // Snapshot before line-number decoration (preserving any snapshot already taken before line numbering, W14-07).
+    within(roots, 'pre').forEach(pre => recordPreSnapshot(pre));
     within(roots, 'pre, blockquote, .markdown-alert, .flux-math-source').forEach(block => {
         const math = originalMathSource(block);
         if (block.classList.contains('flux-math-source') && math === undefined) return;

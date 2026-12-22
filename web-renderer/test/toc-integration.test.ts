@@ -28,8 +28,13 @@ test('HTML export expands collapsed quotes and omits reading controls and state'
     expect(output.querySelector('#toc-container')).toBeNull();
     expect(output.documentElement.hasAttribute('data-toc-docked')).toBe(false);
     expect(output.querySelector('.blockquote-placeholder')).toBeNull();
-    expect(output.querySelector('blockquote')?.style.display).not.toBe('none');
-    expect(document.querySelector('blockquote')?.style.display).toBe('none');
+    const exportedQuote = output.querySelector('blockquote');
+    expect(exportedQuote).toBeInstanceOf(HTMLElement);
+    expect(exportedQuote!.textContent?.trim()).toBe('Important quote');
+    expect(exportedQuote!.style.display).not.toBe('none');
+    const liveQuote = document.querySelector('blockquote');
+    expect(liveQuote).toBeInstanceOf(HTMLElement);
+    expect(liveQuote!.style.display).toBe('none');
 });
 
 test('W11-01: deleting a paragraph before a collapsed HTML quote preserves visibility in both export and live expand', async () => {

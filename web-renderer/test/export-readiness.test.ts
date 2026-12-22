@@ -64,6 +64,9 @@ test('resource timeout rejects and removes pending listeners', async () => {
 });
 
 test('failed images reject export', async () => {
- document.body.innerHTML = '<div id="markdown-preview"><img></div>';
+ document.body.innerHTML = '<div id="markdown-preview"><img src="missing.png"></div>';
+ const img = document.querySelector('img')!;
+ Object.defineProperty(img, 'complete', { value: true, configurable: true });
+ Object.defineProperty(img, 'naturalWidth', { value: 0, configurable: true });
  await expect(window.waitForExportReady()).rejects.toThrow('failed to load');
 });

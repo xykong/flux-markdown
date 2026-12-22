@@ -15,6 +15,7 @@ export interface RenderOptions {
     codeHighlightTheme?: string;
     documentId?: string;
     readingState?: ReadingState;
+    initialZoom?: number;
     enableMermaid?: boolean;
     enableKatex?: boolean;
     enableTypst?: boolean;
@@ -58,12 +59,14 @@ export interface ExportImageCandidate {
     descriptor?: string;
     isLocal: boolean;
     fragment?: string;
+    selected?: boolean;
 }
 
 export interface ExportImageSlot {
     token: string;
     attribute: 'src' | 'srcset' | 'href' | 'xlink:href';
     required: boolean;
+    groupId?: string;
     candidates: ExportImageCandidate[];
 }
 
