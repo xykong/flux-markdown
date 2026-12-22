@@ -52,6 +52,37 @@ function fingerprint(element: HTMLElement): string {
     for(const c of text.replace(/\s+/g,' ').trim().slice(0,4096))value=Math.imul(value^c.charCodeAt(0),16777619);
     return (value>>>0).toString(16);
 }
+const MAX_SNAPSHOT_ID_UTF8_BYTES = 1024;
+const snapshotUtf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function utf8ByteLength(value: string): number {
+    if (snapshotUtf8Encoder) return snapshotUtf8Encoder.encode(value).length;
+    let bytes = 0;
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code < 0x80) bytes += 1;
+        else if (code < 0x800) bytes += 2;
+        else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+            bytes += 4;
+            i++;
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+
+/**
+ * Keeps DOM IDs intact while omitting IDs longer than the native 1,024 UTF-8 byte ceiling
+ * from serialized reading snapshots so fingerprint, index, sourceLine and offsets still persist (W7-19).
+ */
+export function sanitizeReadingSnapshot(state: ReadingState): ReadingState {
+    if (!state.id || utf8ByteLength(state.id) <= MAX_SNAPSHOT_ID_UTF8_BYTES) {
+        return state;
+    }
+    return { ...state, id: '' };
+}
+
 export function captureReadingState(): ReadingState {
     const root=shellElementById('markdown-preview');
     const list=blocks();
@@ -192,7 +223,18 @@ export function restoreReadingState(state: ReadingState): boolean {
 function post(action: string, extra: Record<string,unknown>={}): boolean {
     const bridge=window.webkit?.messageHandlers.readingJourney;
     if(!bridge || !documentId)return false;
-    bridge.postMessage({action,generation:feedbackGeneration(),documentId,...extra});return true;
+    const payload: Record<string, unknown> = { action, generation: feedbackGeneration(), documentId, ...extra };
+    if (payload.state && typeof payload.state === 'object') {
+        payload.state = sanitizeReadingSnapshot(payload.state as ReadingState);
+    }
+    if (payload.before && typeof payload.before === 'object') {
+        payload.before = sanitizeReadingSnapshot(payload.before as ReadingState);
+    }
+    if (payload.after && typeof payload.after === 'object') {
+        payload.after = sanitizeReadingSnapshot(payload.after as ReadingState);
+    }
+    bridge.postMessage(payload);
+    return true;
 }
 export function saveReadingState(): void {
     const focusDialogOpen = !!document.querySelector('body > section#diagram-focus[role="dialog"]');

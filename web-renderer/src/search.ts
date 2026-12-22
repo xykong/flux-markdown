@@ -171,18 +171,19 @@ function matchesWholeWordBoundary(
 }
 
 function isHiddenNode(element: Element, root: HTMLElement, cache?: Map<Element, boolean>): boolean {
+    // Pass 1: Display / [hidden] check (non-overridable by descendants, safe to cache per ancestor).
     const chain: Element[] = [];
     let cur: Element | null = element;
-    let hidden = false;
+    let displayHidden = false;
     while (cur && cur !== root) {
         const cached = cache?.get(cur);
         if (cached !== undefined) {
-            hidden = cached;
+            displayHidden = cached;
             break;
         }
         chain.push(cur);
         if ((cur as HTMLElement).hidden) {
-            hidden = true;
+            displayHidden = true;
             break;
         }
         const isCollapsedQuote = isRendererCollapsedQuote(cur)
@@ -192,27 +193,21 @@ function isHiddenNode(element: Element, root: HTMLElement, cache?: Map<Element, 
         const inlineDisplay = (cur as HTMLElement).style?.display;
         if (inlineDisplay === 'none') {
             if (!isCollapsedQuote) {
-                hidden = true;
+                displayHidden = true;
                 break;
             }
         } else if (!isCollapsedQuote) {
-            // Respect SVG presentation attribute display="none" and computed display/visibility (W5-17),
-            // while allowing explicit CSS rules to override SVG presentation attributes.
+            const computed = typeof getComputedStyle === 'function' ? getComputedStyle(cur) : null;
+            const computedDisplay = computed?.display?.trim().toLowerCase() || '';
+            if (computedDisplay === 'none') {
+                displayHidden = true;
+                break;
+            }
             const isSvg = cur.namespaceURI === 'http://www.w3.org/2000/svg' || !!cur.closest('svg');
             if (isSvg) {
                 const attrDisplay = cur.getAttribute('display')?.trim().toLowerCase();
-                const computed = typeof getComputedStyle === 'function' ? getComputedStyle(cur) : null;
-                const computedDisplay = computed?.display?.trim().toLowerCase() || '';
-                const attrVisibility = cur.getAttribute('visibility')?.trim().toLowerCase();
-                const computedVisibility = computed?.visibility?.trim().toLowerCase() || '';
-                if (
-                    computedDisplay === 'none'
-                    || (attrDisplay === 'none' && !inlineDisplay && (!computedDisplay || computedDisplay === 'inline'))
-                    || computedVisibility === 'hidden'
-                    || computedVisibility === 'collapse'
-                    || ((attrVisibility === 'hidden' || attrVisibility === 'collapse') && !(cur as HTMLElement).style?.visibility && (!computedVisibility || computedVisibility === 'visible'))
-                ) {
-                    hidden = true;
+                if (attrDisplay === 'none' && !inlineDisplay && (!computedDisplay || computedDisplay === 'inline')) {
+                    displayHidden = true;
                     break;
                 }
             }
@@ -220,13 +215,39 @@ function isHiddenNode(element: Element, root: HTMLElement, cache?: Map<Element, 
         cur = cur.parentElement;
     }
     if (cache) {
-        if (hidden) {
-            for (const el of chain) cache.set(el, true);
-        } else {
-            for (const el of chain) cache.set(el, false);
-        }
+        for (const el of chain) cache.set(el, displayHidden);
     }
-    return hidden;
+    if (displayHidden) return true;
+
+    // Pass 2: CSS/SVG `visibility` check for BOTH HTML and SVG elements (W7-17).
+    // Descendants can override inherited `visibility: hidden` with `visibility: visible`,
+    // so walk upward stopping at the nearest explicit `visible` vs `hidden`/`collapse`.
+    let visCur: Element | null = element;
+    while (visCur && visCur !== root) {
+        const isCollapsedQuote = isRendererCollapsedQuote(visCur)
+            || (visCur.matches('blockquote, .markdown-alert')
+                && !!visCur.previousElementSibling?.classList.contains('blockquote-placeholder')
+                && isRendererOwned(visCur.previousElementSibling, 'blockquote-placeholder'));
+        if (isCollapsedQuote) {
+            visCur = visCur.parentElement;
+            continue;
+        }
+        const inlineVis = (visCur as HTMLElement).style?.visibility?.trim().toLowerCase() || '';
+        const computed = typeof getComputedStyle === 'function' ? getComputedStyle(visCur) : null;
+        const computedVis = computed?.visibility?.trim().toLowerCase() || '';
+        const isSvg = visCur.namespaceURI === 'http://www.w3.org/2000/svg' || !!visCur.closest('svg');
+        const attrVis = isSvg ? (visCur.getAttribute('visibility')?.trim().toLowerCase() || '') : '';
+
+        if (inlineVis === 'visible') return false;
+        if (inlineVis === 'hidden' || inlineVis === 'collapse') return true;
+        if (computedVis === 'hidden' || computedVis === 'collapse') return true;
+        if (isSvg && (attrVis === 'hidden' || attrVis === 'collapse') && (!computedVis || computedVis === 'visible')) {
+            return true;
+        }
+        if (isSvg && attrVis === 'visible') return false;
+        visCur = visCur.parentElement;
+    }
+    return false;
 }
 
 function findInlineBlockHost(element: Element, root: HTMLElement): Element {

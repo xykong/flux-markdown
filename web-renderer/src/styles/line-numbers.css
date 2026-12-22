@@ -21,12 +21,14 @@ html[data-line-numbers="true"] #markdown-preview:not(.source-mode) {
 
 /* Only direct children get position:relative — prevents nested li/p inside
    ul/blockquote from creating a new positioning context for ::before */
-html[data-line-numbers="true"] #markdown-preview:not(.source-mode) > [data-source-line] {
+html[data-line-numbers="true"] #markdown-preview:not(.source-mode) > [data-source-line],
+html[data-line-numbers="true"] #markdown-preview:not(.source-mode) > .math-copy-host[data-gutter-line] {
   position: relative;
 }
 
 /* Gutter number: only on direct children, pulled into the left padding area */
-html[data-line-numbers="true"] #markdown-preview:not(.source-mode) > [data-source-line]::before {
+html[data-line-numbers="true"] #markdown-preview:not(.source-mode) > [data-source-line]::before,
+html[data-line-numbers="true"] #markdown-preview:not(.source-mode) > .math-copy-host[data-gutter-line]::before {
   content: attr(data-source-line);
   position: absolute;
   /* Anchored on the right and kept on one line, so numbers of any length grow
@@ -43,6 +45,16 @@ html[data-line-numbers="true"] #markdown-preview:not(.source-mode) > [data-sourc
   user-select: none;
   pointer-events: none;
   box-sizing: border-box;
+}
+
+html[data-line-numbers="true"] #markdown-preview:not(.source-mode) > .math-copy-host[data-gutter-line]::before {
+  content: attr(data-gutter-line);
+}
+
+@media print {
+  html[data-line-numbers="true"] #markdown-preview:not(.source-mode) > .math-copy-host[data-gutter-line]::before {
+    display: none;
+  }
 }
 
 /* Dark theme */

@@ -208,6 +208,11 @@ export async function waitForExportReady(
         const imageCandidateKey = (img: HTMLImageElement): string =>
             img.currentSrc || img.getAttribute('src') || '';
 
+        // Remember completed zero-width decodes keyed by (img, candidateKey) across passes
+        // so unchanged candidates are not redundantly re-decoded, while any candidate switch
+        // forces a fresh decode inside the unified deadline + abort race (W7-05, W7-07).
+        const verifiedZeroWidthCandidate = new WeakMap<HTMLImageElement, string>();
+
         const MAX_RESOURCE_PASSES = 6;
         for (let pass = 0; pass < MAX_RESOURCE_PASSES; pass++) {
             assertNoDocumentErrors();
@@ -269,6 +274,8 @@ export async function waitForExportReady(
                         svgWaits.push(probeSVGImageHref(svgImg, href).then(() => {
                             resolvedSvgHrefInPass.set(svgImg, href);
                         }));
+                    } else {
+                        resolvedSvgHrefInPass.set(svgImg, href);
                     }
                 }
 
@@ -276,14 +283,23 @@ export async function waitForExportReady(
                     if (img.classList.contains('image-load-failed')) {
                         return Promise.reject(new ImageExportError('Cannot export: an image failed to load'));
                     }
+                    const candidateAtStart = imageCandidateKey(img);
                     if (img.complete) {
                         if (img.naturalWidth > 0 || img.naturalHeight > 0) {
-                            resolvedImgSrcInPass.set(img, imageCandidateKey(img));
+                            resolvedImgSrcInPass.set(img, candidateAtStart);
+                            return Promise.resolve();
+                        }
+                        if (verifiedZeroWidthCandidate.get(img) === candidateAtStart) {
+                            resolvedImgSrcInPass.set(img, candidateAtStart);
                             return Promise.resolve();
                         }
                         return verifyCompletedZeroWidthImage(img).then(ok => {
-                            if (!ok) throw new ImageExportError('Cannot export: an image failed to load');
-                            resolvedImgSrcInPass.set(img, imageCandidateKey(img));
+                            if (!ok || img.classList.contains('image-load-failed')) {
+                                throw new ImageExportError('Cannot export: an image failed to load');
+                            }
+                            const currentKey = imageCandidateKey(img);
+                            verifiedZeroWidthCandidate.set(img, currentKey);
+                            resolvedImgSrcInPass.set(img, currentKey);
                         });
                     }
                     return new Promise<void>((resolve, reject) => {
@@ -292,14 +308,17 @@ export async function waitForExportReady(
                                 reject(new ImageExportError('Cannot export: an image failed to load'));
                                 return;
                             }
+                            const currentKey = imageCandidateKey(img);
                             if (img.naturalWidth > 0 || img.naturalHeight > 0 || typeof img.decode !== 'function') {
-                                resolvedImgSrcInPass.set(img, imageCandidateKey(img));
+                                resolvedImgSrcInPass.set(img, currentKey);
                                 resolve();
                                 return;
                             }
                             verifyCompletedZeroWidthImage(img).then(ok => {
-                                if (ok) {
-                                    resolvedImgSrcInPass.set(img, imageCandidateKey(img));
+                                if (ok && !img.classList.contains('image-load-failed')) {
+                                    const settledKey = imageCandidateKey(img);
+                                    verifiedZeroWidthCandidate.set(img, settledKey);
+                                    resolvedImgSrcInPass.set(img, settledKey);
                                     resolve();
                                 } else {
                                     reject(new ImageExportError('Cannot export: an image failed to load'));
@@ -356,8 +375,10 @@ export async function waitForExportReady(
                 passCleanup.forEach(dispose => dispose());
             }
 
-            // Re-verify ALL connected images after slow resources settle so a responsive <picture>
-            // candidate switch or mid-wait image failure can never return ready (W6-07).
+            // Perform a strictly synchronous final stability sweep over ALL connected images and
+            // SVG images after every async wait in this pass has settled (W6-07, W7-05, W7-07).
+            // No bare awaits occur here: if any image switched candidate, became incomplete, or
+            // still needs a zero-width decode, another bounded pass runs inside the deadline/abort race.
             assertNoDocumentErrors();
             const postImgs = Array.from(root.querySelectorAll('img'));
             const postSvgImgs = Array.from(root.querySelectorAll('svg image'));
@@ -375,7 +396,9 @@ export async function waitForExportReady(
                 const initialHref = initialHrefBySvgImg.get(svgImg);
                 if (initialHref === undefined || initialHref !== currentHref) {
                     needsAnotherPass = true;
-                } else if (tracker?.state === 'pending' && resolvedSvgHrefInPass.get(svgImg) !== currentHref) {
+                } else if (resolvedSvgHrefInPass.get(svgImg) !== currentHref) {
+                    needsAnotherPass = true;
+                } else if (tracker?.state === 'pending' && !currentHref.startsWith('data:')) {
                     needsAnotherPass = true;
                 }
             }
@@ -387,14 +410,7 @@ export async function waitForExportReady(
                 const currentKey = imageCandidateKey(img);
                 const initialKey = initialSrcByImg.get(img);
                 const resolvedKey = resolvedImgSrcInPass.get(img);
-                if (initialKey === undefined || initialKey !== currentKey) {
-                    if (img.complete && img.naturalWidth === 0 && img.naturalHeight === 0) {
-                        const ok = await verifyCompletedZeroWidthImage(img);
-                        checkCurrent();
-                        if (!ok || img.classList.contains('image-load-failed')) {
-                            throw new ImageExportError('Cannot export: an image failed to load');
-                        }
-                    }
+                if (initialKey === undefined || initialKey !== currentKey || resolvedKey !== currentKey) {
                     needsAnotherPass = true;
                     continue;
                 }
@@ -404,12 +420,8 @@ export async function waitForExportReady(
                     }
                     continue;
                 }
-                if (img.naturalWidth === 0 && img.naturalHeight === 0) {
-                    const ok = await verifyCompletedZeroWidthImage(img);
-                    checkCurrent();
-                    if (!ok || img.classList.contains('image-load-failed')) {
-                        throw new ImageExportError('Cannot export: an image failed to load');
-                    }
+                if (img.naturalWidth === 0 && img.naturalHeight === 0 && verifiedZeroWidthCandidate.get(img) !== currentKey) {
+                    needsAnotherPass = true;
                 }
             }
 

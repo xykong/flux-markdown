@@ -45,6 +45,8 @@ export interface RenderStatusSnapshot {
     status: RenderLifecycleStatus;
     generation: number;
     mode: 'preview' | 'source';
+    tsvLimited?: boolean;
+    tsvTruncated?: boolean;
 }
 
 export interface ExportImageCandidate {

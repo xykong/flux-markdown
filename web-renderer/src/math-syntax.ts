@@ -131,23 +131,50 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         const open = environment ? environment[0] : line.startsWith('$$') ? '$$' : line.startsWith('\\[') ? '\\[' : '';
         if (!open) return false;
         const close = environment ? `\\end{${environment[1]}}` : open === '$$' ? '$$' : '\\]';
+        const hasUnescapedCloser = (text: string): boolean => {
+            let idx = 0;
+            while ((idx = text.indexOf(close, idx)) >= 0) {
+                if (!escaped(text, idx)) return true;
+                idx += close.length;
+            }
+            return false;
+        };
         let last = start;
         let payload: string;
-        if (line.length > open.length && line.endsWith(close)) {
+        const afterOpenOnFirstLine = line.slice(open.length);
+        if (afterOpenOnFirstLine.length > 0 && line.endsWith(close) && !escaped(line, line.length - close.length) && line.length >= open.length + close.length) {
             payload = line.slice(open.length, -close.length);
         } else {
-            if (line !== open) return false;
+            // Reject lines that already close the delimiter mid-line (e.g. `$$a$$ + prose`) so
+            // they do not swallow subsequent paragraphs as a multiline display block.
+            if (hasUnescapedCloser(afterOpenOnFirstLine)) return false;
             for (last = start + 1; last < end; last++) {
                 if (state.sCount[last] < state.blkIndent && state.src.slice(state.bMarks[last], state.eMarks[last]).trim()) return false;
                 const candidate = state.src.slice(state.bMarks[last] + state.tShift[last], state.eMarks[last]).trim();
-                if (candidate === close) break;
+                const closesOnThisLine = candidate === close
+                    || (candidate.length > close.length && candidate.endsWith(close) && !escaped(candidate, candidate.length - close.length));
+                if (closesOnThisLine) break;
                 // A new explicit display opener cannot nest in this display
                 // environment. Leave the unmatched source readable so the later
                 // independent block can be parsed normally.
                 if (open !== close && candidate.startsWith(open)) return false;
             }
             if (last === end) return false;
-            payload = state.getLines(start + 1, last, state.blkIndent, false);
+            if (environment) {
+                payload = state.getLines(start, last + 1, state.blkIndent, false);
+            } else {
+                const rawBlock = state.getLines(start, last + 1, state.blkIndent, false);
+                const openIdx = rawBlock.indexOf(open);
+                const trimmedRight = rawBlock.replace(/[ \t]*(?:\r\n|\r|\n)?$/, '');
+                const closeIdx = trimmedRight.lastIndexOf(close);
+                if (openIdx < 0 || closeIdx < openIdx + open.length) return false;
+                let inner = trimmedRight.slice(openIdx + open.length, closeIdx);
+                // Preserve exact payload formatting when delimiters occupy their own lines.
+                if (afterOpenOnFirstLine.length === 0) {
+                    inner = inner.replace(/^[ \t]*(?:\r\n|\r|\n)/, '');
+                }
+                payload = inner;
+            }
         }
         if (silent) return true;
         if (environment) payload = state.getLines(start, last + 1, state.blkIndent, false);
@@ -170,7 +197,8 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             parentToken: (typeof state.tokens)[number],
             sourceRange: [number, number] | null,
             activeTable: typeof table,
-            tableStart: number
+            tableStart: number,
+            extraLineOffset = 0
         ) => {
             const meta = child.meta as MathMeta | undefined;
             if (!meta || meta.source) return;
@@ -179,17 +207,18 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 const last = activeTable.offsets[tableStart + meta.localOffset + meta.raw.length - 1];
                 if (first !== undefined && last !== undefined) meta.raw = activeTable.original.slice(first, last + 1);
             }
+            const effectiveLocalLine = (meta.localLine || 0) + extraLineOffset;
             if (meta.display && parentToken.map) {
                 // Markdown-it normalizes CRLF before parsing. Recover the
                 // exact original block for copy/fallback from its source map.
                 meta.raw = originalLines.slice(parentToken.map[0], parentToken.map[1]).join('').replace(/(?:\r\n|\r|\n)$/, '');
             } else if (meta.raw.includes('\n') && parentToken.map) {
-                const first = parentToken.map[0] + (meta.localLine || 0);
+                const first = parentToken.map[0] + effectiveLocalLine;
                 const lines = meta.raw.split('\n');
                 meta.raw = lines.map((line, index) => line + (index === lines.length - 1 ? '' :
                     originalLines[first + index]?.match(/(\r\n|\r|\n)$/)?.[0] || '\n')).join('');
             }
-            const firstLine = (sourceRange?.[0] || 0) + (meta.localLine || 0) + 1 + Number(state.env.sourceLineOffset || 0);
+            const firstLine = (sourceRange?.[0] || 0) + effectiveLocalLine + 1 + Number(state.env.sourceLineOffset || 0);
             const source: MathSource = {
                 id: `${namespace}-${sources.length}`, raw: meta.raw, payload: meta.payload,
                 display: meta.display, firstLine, lastLine: firstLine + meta.raw.split(/\r\n|\r|\n/).length - 1
@@ -198,25 +227,41 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             sources.push(source);
         };
 
-        const footnoteList = (state.env as { footnotes?: { list?: Array<{ label?: string; tokens?: typeof state.tokens }> } })?.footnotes?.list;
+        const footnoteList = (state.env as { footnotes?: { list?: Array<{ label?: string; content?: string; tokens?: typeof state.tokens }> } })?.footnotes?.list;
         const collectInlineChildren = (
             children: typeof state.tokens,
             parentToken: (typeof state.tokens)[number],
             sourceRange: [number, number] | null,
             activeTable: typeof table,
-            tableStart: number
+            tableStart: number,
+            parentContent: string,
+            extraLineOffset = 0
         ) => {
+            let fnSearchCursor = 0;
             for (const child of children) {
                 if (child.type.startsWith('flux_math_')) {
-                    registerMathToken(child, parentToken, sourceRange, activeTable, tableStart);
+                    registerMathToken(child, parentToken, sourceRange, activeTable, tableStart, extraLineOffset);
                 } else if (child.type === 'footnote_ref' && child.meta && child.meta.label === undefined) {
                     // Inline footnotes (`^[foo $a$]`) are deferred to `footnote_tail` by markdown-it-footnote.
-                    // Collect their math tokens right at the reference site in source order while keeping
-                    // definition footnotes in their original source-order position (W6-01).
+                    // Collect their math tokens right at the reference site in source order while composing
+                    // the opening `^[` line offset relative to the enclosing paragraph (W6-01, W7-10).
                     const fnId = Number(child.meta.id);
-                    if (Number.isInteger(fnId) && !visitedInlineFootnotes.has(fnId) && footnoteList?.[fnId]?.tokens) {
+                    const fnEntry = Number.isInteger(fnId) ? footnoteList?.[fnId] : undefined;
+                    if (Number.isInteger(fnId) && !visitedInlineFootnotes.has(fnId) && fnEntry?.tokens) {
                         visitedInlineFootnotes.add(fnId);
-                        collectInlineChildren(footnoteList[fnId].tokens!, parentToken, sourceRange, null, -1);
+                        let nestedLineOffset = extraLineOffset;
+                        const fnContent = fnEntry.content ?? '';
+                        const needle = `^[${fnContent}]`;
+                        const matchIdx = parentContent.indexOf(needle, fnSearchCursor);
+                        if (matchIdx >= 0) {
+                            let nlCount = 0;
+                            for (let p = 0; p < matchIdx + 2; p++) {
+                                if (parentContent.charCodeAt(p) === 10) nlCount++;
+                            }
+                            nestedLineOffset += nlCount;
+                            fnSearchCursor = matchIdx + needle.length;
+                        }
+                        collectInlineChildren(fnEntry.tokens, parentToken, sourceRange, null, -1, fnContent, nestedLineOffset);
                     }
                 }
             }
@@ -252,7 +297,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 token.meta = { payload: token.content, raw, display: true } satisfies MathMeta;
             }
             if (token.type === 'inline') {
-                collectInlineChildren(token.children || [], token, sourceRange, table, tableStart);
+                collectInlineChildren(token.children || [], token, sourceRange, table, tableStart, token.content, 0);
             } else if (token.type.startsWith('flux_math_')) {
                 registerMathToken(token, token, sourceRange, table, tableStart);
             }

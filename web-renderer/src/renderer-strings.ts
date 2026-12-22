@@ -44,7 +44,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         sourceRenderingError: 'Source Rendering Error',
         tsvEmpty: 'Empty TSV file',
         tsvPreviewLimited: 'Preview limited to the readable TSV range.',
-        imageNotFound: '⚠️ Image not found',
+        imageNotFound: '⚠️ Couldn’t load image',
         diffDeleted: 'deleted',
     },
     zh: {
@@ -63,7 +63,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         sourceRenderingError: '源码渲染错误',
         tsvEmpty: 'TSV 文件为空',
         tsvPreviewLimited: '预览仅显示可读取的 TSV 范围。',
-        imageNotFound: '⚠️ 图片未找到',
+        imageNotFound: '⚠️ 无法加载图片',
         diffDeleted: '已删除',
     },
     de: {
@@ -82,7 +82,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         sourceRenderingError: 'Quellcode-Renderfehler',
         tsvEmpty: 'Leere TSV-Datei',
         tsvPreviewLimited: 'Vorschau auf den lesbaren TSV-Bereich begrenzt.',
-        imageNotFound: '⚠️ Bild nicht gefunden',
+        imageNotFound: '⚠️ Bild konnte nicht geladen werden',
         diffDeleted: 'gelöscht',
     },
     fr: {
@@ -101,7 +101,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         sourceRenderingError: 'Erreur de rendu du code source',
         tsvEmpty: 'Fichier TSV vide',
         tsvPreviewLimited: 'Aperçu limité à la plage TSV lisible.',
-        imageNotFound: '⚠️ Image introuvable',
+        imageNotFound: '⚠️ Impossible de charger l’image',
         diffDeleted: 'supprimé',
     },
     es: {
@@ -120,7 +120,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         sourceRenderingError: 'Error de renderizado del código fuente',
         tsvEmpty: 'Archivo TSV vacío',
         tsvPreviewLimited: 'La vista previa está limitada al rango TSV legible.',
-        imageNotFound: '⚠️ Imagen no encontrada',
+        imageNotFound: '⚠️ No se pudo cargar la imagen',
         diffDeleted: 'eliminado',
     },
     ar: {
@@ -139,7 +139,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         sourceRenderingError: 'خطأ في عرض الشيفرة المصدرية',
         tsvEmpty: 'ملف TSV فارغ',
         tsvPreviewLimited: 'المعاينة محدودة بنطاق TSV القابل للقراءة.',
-        imageNotFound: '⚠️ الصورة غير موجودة',
+        imageNotFound: '⚠️ تعذر تحميل الصورة',
         diffDeleted: 'محذوف',
     },
 };

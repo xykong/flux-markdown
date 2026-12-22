@@ -470,6 +470,7 @@ interface DocumentExportMetadata {
     docLang: string;
     docDir: string | null;
     docTheme: string | null;
+    docCodeTheme: string | null;
     lineNumbers: string | null;
     previewDir: string | null;
     previewClass: string;
@@ -480,6 +481,7 @@ function captureDocumentExportMetadata(previewDiv: HTMLElement | null): Document
         docLang: document.documentElement.getAttribute('lang') || 'en',
         docDir: document.documentElement.getAttribute('dir'),
         docTheme: document.documentElement.getAttribute('data-theme'),
+        docCodeTheme: document.documentElement.getAttribute('data-code-theme'),
         lineNumbers: document.documentElement.getAttribute('data-line-numbers'),
         previewDir: previewDiv?.getAttribute('dir') ?? null,
         previewClass: previewDiv?.className || 'markdown-body',
@@ -491,6 +493,7 @@ function assembleStandaloneHTML(cssText: string, meta: DocumentExportMetadata, i
         `lang="${escapeHtml(meta.docLang)}"`,
         meta.docDir ? `dir="${escapeHtml(meta.docDir)}"` : '',
         meta.docTheme ? `data-theme="${escapeHtml(meta.docTheme)}"` : '',
+        meta.docCodeTheme ? `data-code-theme="${escapeHtml(meta.docCodeTheme)}"` : '',
         meta.lineNumbers ? `data-line-numbers="${escapeHtml(meta.lineNumbers)}"` : '',
     ].filter(Boolean).join(' ');
 

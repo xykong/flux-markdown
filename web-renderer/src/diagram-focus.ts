@@ -66,10 +66,18 @@ export function openDiagramFocus(host: HTMLElement): boolean {
     const key=(event:KeyboardEvent)=>{
         if(event.key==='Escape' && document.documentElement.dataset.context==='app'){event.preventDefault();event.stopImmediatePropagation();closeCurrent?.();}
         if(isPlainTab(event)){
-            const buttons=Array.from(dialog.querySelectorAll<HTMLElement>('button:not([disabled]),summary,[tabindex="0"]')).filter(el=>el.getClientRects().length>0);
-            const first=buttons[0],last=buttons[buttons.length-1];
-            if(event.shiftKey && document.activeElement===first){event.preventDefault();last?.focus();}
-            else if(!event.shiftKey && document.activeElement===last){event.preventDefault();first?.focus();}
+            // Include naturally tabbable HTML/SVG links alongside buttons and explicit tabbable elements (W7-16).
+            const focusables = Array.from(dialog.querySelectorAll<HTMLElement>(
+                'a[href],area[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),summary,[tabindex]:not([tabindex="-1"])'
+            )).filter(el => {
+                if (el.hasAttribute('hidden') || el.closest('[hidden], [aria-hidden="true"]')) return false;
+                if (el.getClientRects().length === 0) return false;
+                const style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+                return style?.display !== 'none' && style?.visibility !== 'hidden';
+            });
+            const first = focusables[0], last = focusables[focusables.length - 1];
+            if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+            else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
         }
     };
     document.addEventListener('keydown',key,true);

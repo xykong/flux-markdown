@@ -36,17 +36,36 @@ export function lineStart(text: string, line: number): number {
     return index;
 }
 
-/** First line of the last top-level block in a token stream. */
-export function lastBlockLine(tokens: Array<{ level: number; nesting: number; map: [number, number] | null }>): number | undefined {
+/**
+ * First line of the last top-level block in a token stream.
+ * If the last top-level block is a paragraph immediately following a definition list (`dl_open`),
+ * back up to the preceding `dl_open` because appending `: description` can merge the trailing
+ * paragraph as a new `<dt>/<dd>` into that single `<dl>` (W7-11).
+ */
+export function lastBlockLine(tokens: Array<{ type?: string; level: number; nesting: number; map: [number, number] | null }>): number | undefined {
+    let lastIndex = -1;
     for (let index = tokens.length - 1; index >= 0; index--) {
         const token = tokens[index];
-        if (token.level === 0 && token.nesting !== -1 && token.map) return token.map[0];
+        if (token.level === 0 && token.nesting !== -1 && token.map) {
+            lastIndex = index;
+            break;
+        }
     }
-    return undefined;
+    if (lastIndex < 0) return undefined;
+    if (tokens[lastIndex].type === 'paragraph_open') {
+        for (let prev = lastIndex - 1; prev >= 0; prev--) {
+            const token = tokens[prev];
+            if (token.level === 0 && token.nesting !== -1 && token.map) {
+                if (token.type === 'dl_open') return token.map[0];
+                break;
+            }
+        }
+    }
+    return tokens[lastIndex].map![0];
 }
 
 /** The direct child that starts at a 1-based source line, searched from the end. */
-export function blockElement(root: ParentNode, sourceLine: number): Element | undefined {
+export function blockElement(root: ParentNode, sourceLine: number, allowEarlier = false): Element | undefined {
     for (let element = root.lastElementChild; element; element = element.previousElementSibling) {
         // Skip standalone sibling diagram error notices (e.g. .vega-error/.graphviz-error wrapped
         // in .error-feedback-region) so we match the actual source block preceding them (W6-04).
@@ -63,7 +82,9 @@ export function blockElement(root: ParentNode, sourceLine: number): Element | un
         }
         const value = source?.getAttribute('data-source-line') ?? null;
         if (value === null) continue;
-        return Number(value) === sourceLine ? element : undefined;
+        const num = Number(value);
+        if (num === sourceLine) return element;
+        if (!allowEarlier || num < sourceLine) return undefined;
     }
     return undefined;
 }
@@ -141,16 +162,18 @@ export function detectUnresolvedPrefixContext(text: string, restartLine: number 
         if (inFence) continue;
 
         if (openDisplayMath) {
-            if (trimmed === openDisplayMath) openDisplayMath = null;
+            if (trimmed === openDisplayMath || (trimmed.length > openDisplayMath.length && trimmed.endsWith(openDisplayMath))) {
+                openDisplayMath = null;
+            }
             continue;
         }
-        if (trimmed === '$$') {
+        if (trimmed.startsWith('$$') && !(trimmed.length >= 4 && trimmed.endsWith('$$'))) {
             openDisplayMath = '$$';
-        } else if (trimmed === '\\[') {
+        } else if (trimmed.startsWith('\\[') && !(trimmed.length >= 4 && trimmed.endsWith('\\]'))) {
             openDisplayMath = '\\]';
         } else {
-            const env = /^\\begin\{((?:equation|align|gather)\*?)\}$/.exec(trimmed);
-            if (env) openDisplayMath = `\\end{${env[1]}}`;
+            const env = /^\\begin\{((?:equation|align|gather)\*?)\}/.exec(trimmed);
+            if (env && !trimmed.endsWith(`\\end{${env[1]}}`)) openDisplayMath = `\\end{${env[1]}}`;
         }
         if (/\([abde-z]\)/i.test(rawLine)) {
             hasLetterSequence = true;

@@ -105,4 +105,8 @@ span.math-inline-overflow {
     .flux-math mjx-container > svg {
         overflow: visible !important;
     }
+    div.flux-math-source mjx-container > svg {
+        max-width: 100%;
+        height: auto;
+    }
 }

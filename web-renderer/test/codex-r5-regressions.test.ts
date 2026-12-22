@@ -161,10 +161,10 @@ describe('Round 5 Codex Web Renderer Regressions (W5-01..W5-24, S5-12)', () => {
         }
     });
 
-    test('W5-07: highlight-adaptive.css locks explicit dark/light data-theme independently of OS prefers-color-scheme', () => {
+    test('W5-07: highlight-adaptive.css locks explicit dark/light data-theme independently of OS prefers-color-scheme and custom palettes', () => {
         const css = fs.readFileSync(path.join(__dirname, '../src/styles/highlight-adaptive.css'), 'utf8');
-        expect(css).toContain('[data-theme="dark"] .hljs-string');
-        expect(css).toContain(':root:not([data-theme="default"]):not([data-theme="light"]) .hljs-string');
+        expect(css).toContain('html[data-theme="dark"]:not([data-code-theme="monokai"]):not([data-code-theme="atom-one-dark"]) .hljs-string');
+        expect(css).toContain(':root:not([data-theme="default"]):not([data-theme="light"]):not([data-code-theme="monokai"]):not([data-code-theme="atom-one-dark"]) .hljs-string');
         expect(css).not.toMatch(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*\.hljs\b/);
     });
 

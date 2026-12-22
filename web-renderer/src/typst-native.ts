@@ -66,7 +66,9 @@ export async function renderTypstViaNative(
 
         let svg: string;
         try {
-            const mainContent = `#set page(width: auto, height: auto, margin: 0pt)\n$ ${typstCode} $`;
+            // Place the closing `$` on its own line so a trailing `// line comment` in the
+            // Typst fence can never swallow the closing math delimiter (W7-09).
+            const mainContent = `#set page(width: auto, height: auto, margin: 0pt)\n$ ${typstCode}\n$`;
             svg = await $typst.svg({ mainContent });
             nativeRuntimeReady = true;
         } catch (error) {

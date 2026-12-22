@@ -248,24 +248,45 @@ window.onerror = function (_message, _source, lineno) {
 
 logToSwift('JS: index.ts loaded, starting execution...');
 
+const HTML_VOID_ELEMENTS = new Set([
+    'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
+]);
+
 function isSingleRootHtmlBlock(html: string): boolean {
     const trimmed = html.trim();
     if (!trimmed.startsWith('<') || trimmed.startsWith('<!--') || /^<\//.test(trimmed)) return false;
     if (typeof document === 'undefined') return false;
     const tpl = document.createElement('template');
     tpl.innerHTML = trimmed;
-    let elementCount = 0;
+    let rootElement: Element | null = null;
     for (const child of Array.from(tpl.content.childNodes)) {
         if (child.nodeType === Node.ELEMENT_NODE) {
-            elementCount++;
-            if (elementCount > 1) return false;
+            if (rootElement) return false;
+            rootElement = child as Element;
         } else if (child.nodeType === Node.COMMENT_NODE) {
             return false;
         } else if (child.nodeType === Node.TEXT_NODE && /\S/.test(child.nodeValue || '')) {
             return false;
         }
     }
-    return elementCount === 1;
+    if (!rootElement) return false;
+    const tagName = rootElement.tagName.toLowerCase();
+    // Void HTML elements and self-closing elements (e.g. `<hr>`, `<img ...>`, `<svg .../>`) are complete blocks.
+    if (HTML_VOID_ELEMENTS.has(tagName) || /\/\s*>$/.test(trimmed)) return true;
+    // Reject opening-only HTML block fragments (`<div>\n`, `<details>\n`) that the template parser
+    // implicitly closed, because in the full document they wrap subsequent Markdown blocks (W7-06).
+    const escapedTag = tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const closeTagRe = new RegExp(`</${escapedTag}\\s*>\\s*$`, 'i');
+    if (!closeTagRe.test(trimmed)) return false;
+    const tagScanRe = new RegExp(`<(\\/?)${escapedTag}(?=[\\s/>])[^>]*>`, 'gi');
+    let depth = 0;
+    let m: RegExpExecArray | null;
+    while ((m = tagScanRe.exec(trimmed)) !== null) {
+        if (m[1]) depth--;
+        else if (!/\/\s*>$/.test(m[0])) depth++;
+        if (depth < 0) return false;
+    }
+    return depth === 0;
 }
 
 interface MathMLBlockEntry {
@@ -387,9 +408,82 @@ function buildMd(enableTypst = true): MarkdownIt {
         }
     });
     instance.use(githubAlerts);
+    // Record pre-alert inline content BEFORE `github-alerts` strips the `[!TYPE]` header line,
+    // then advance `firstContent.map[0]` AFTER `github-alerts` runs so formula error line ranges
+    // inside GitHub alerts stay aligned with exact source lines (W7-10).
+    instance.core.ruler.before('github-alerts', 'flux-alert-origin-before', state => {
+        for (const token of state.tokens) {
+            if (token.type === 'inline' && token.map) {
+                token.meta = Object.assign(token.meta || {}, { preAlertContent: token.content });
+            }
+        }
+    });
+    instance.core.ruler.after('github-alerts', 'flux-alert-origin-after', state => {
+        const tokens = state.tokens;
+        for (let i = 0; i < tokens.length; i++) {
+            if (tokens[i].type !== 'alert_open') continue;
+            for (let j = i + 1; j < tokens.length && tokens[j].type !== 'alert_close'; j++) {
+                const tok = tokens[j];
+                if (tok.type !== 'inline') continue;
+                const pre = (tok.meta as { preAlertContent?: string } | null)?.preAlertContent;
+                if (typeof pre === 'string' && pre.length > tok.content.length && tok.map) {
+                    const strippedPrefix = pre.slice(0, pre.length - tok.content.length);
+                    let removedNewlines = 0;
+                    for (let k = 0; k < strippedPrefix.length; k++) {
+                        if (strippedPrefix.charCodeAt(k) === 10) removedNewlines++;
+                    }
+                    if (removedNewlines > 0) {
+                        const shiftedStart = Math.min(tok.map[0] + removedNewlines, Math.max(tok.map[0], tok.map[1] - 1));
+                        tok.map = [shiftedStart, Math.max(shiftedStart + 1, tok.map[1])];
+                        if (j > i + 1 && tokens[j - 1].type === 'paragraph_open' && tokens[j - 1].map) {
+                            tokens[j - 1].map = [shiftedStart, Math.max(shiftedStart + 1, tokens[j - 1].map![1])];
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    });
     instance.use(definitionLists);
     instance.use(abbreviations);
     instance.use(insertions);
+
+    // Normalize definition list source maps from markdown-it-deflist (`dt_open` emits `[line, line]`
+    // and subsequent `dd_open` can start at the preceding `dt` line) before line offsetting (W7-12).
+    instance.core.ruler.push('normalize-deflist-maps', state => {
+        let srcLines: string[] | null = null;
+        let lastDtLine = -1;
+        for (let i = 0; i < state.tokens.length; i++) {
+            const tok = state.tokens[i];
+            if (tok.type === 'dt_open' && tok.map && tok.map.length >= 2) {
+                const dtStart = tok.map[0];
+                tok.map = [dtStart, Math.max(dtStart + 1, tok.map[1])];
+                lastDtLine = dtStart;
+            } else if (tok.type === 'dd_open' && tok.map && tok.map.length >= 2) {
+                let ddStart = tok.map[0];
+                const ddEnd = Math.max(ddStart + 1, tok.map[1]);
+                if (lastDtLine >= 0 && ddStart <= lastDtLine) {
+                    if (!srcLines) srcLines = state.src.split(/\r\n|\r|\n/);
+                    for (let probe = lastDtLine + 1; probe < ddEnd; probe++) {
+                        if (/^[ \t]*[:~](?:[ \t]|$)/.test(srcLines[probe] ?? '')) {
+                            ddStart = probe;
+                            break;
+                        }
+                    }
+                }
+                tok.map = [ddStart, Math.max(ddStart + 1, ddEnd)];
+                // Keep direct child inline/paragraph tokens aligned if deflist assigned them the term's line.
+                for (let j = i + 1; j < state.tokens.length && state.tokens[j].type !== 'dd_close'; j++) {
+                    const child = state.tokens[j];
+                    if (child.map && child.map[0] < ddStart) {
+                        child.map = [ddStart, Math.max(ddStart + 1, child.map[1])];
+                    }
+                }
+            } else if (tok.type === 'dl_close') {
+                lastDtLine = -1;
+            }
+        }
+    });
 
     const defaultImageRender = instance.renderer.rules.image || ((tokens, idx, options, _env, self) => {
         return self.renderToken(tokens, idx, options);
@@ -401,7 +495,10 @@ function buildMd(enableTypst = true): MarkdownIt {
         if (srcIndex >= 0 && token.attrs) {
             const originalSrc = token.attrs[srcIndex][1];
             const renderEnv = env as RenderOptions;
-            if (renderEnv.canChooseImageFolder && isAbsoluteLocalImageSource(originalSrc)) token.attrSet('data-choose-image-folder', 'true');
+            const isLocalOrig = isAbsoluteLocalImageSource(originalSrc) || !!relativeImageSource(originalSrc);
+            if (isLocalOrig) token.attrSet('data-image-provenance', 'local');
+            else if (isRemoteImageSource(originalSrc)) token.attrSet('data-image-provenance', 'remote');
+            if (renderEnv.canChooseImageFolder && isLocalOrig) token.attrSet('data-choose-image-folder', 'true');
             if (isRemoteImageSource(originalSrc)) token.attrSet('referrerpolicy', 'no-referrer');
             if (relativeImageSource(originalSrc)) token.attrSet('data-original-image-source', originalSrc);
             token.attrs[srcIndex][1] = resolveImageSource(originalSrc, renderEnv);
@@ -469,8 +566,10 @@ function buildMd(enableTypst = true): MarkdownIt {
     instance.renderer.renderToken = function (tokens, idx, options): string {
         const token = tokens[idx];
         if (token.map && token.map.length >= 2 && (token.nesting === 1 || token.nesting === 0)) {
-            token.attrSet('data-source-line', String(token.map[0] + 1));
-            token.attrSet('data-source-line-end', String(token.map[1]));
+            const startLine = token.map[0] + 1;
+            const endLine = Math.max(startLine, token.map[1]);
+            token.attrSet('data-source-line', String(startLine));
+            token.attrSet('data-source-line-end', String(endLine));
         }
         return defaultRenderToken(tokens, idx, options);
     };
@@ -591,7 +690,7 @@ function reusableSnapshot(
     if ((snapshot.imageSignature ?? '') !== imageSig) return undefined;
     if (snapshot.hasSchemeImages && renderVersion !== undefined && snapshot.renderVersion !== renderVersion) return undefined;
     if (snapshot.firstMathLine !== undefined && snapshot.firstMathLine <= restart.line) return undefined;
-    return blockElement(root, restart.line + 1) ? { ...snapshot, restart } : undefined;
+    return blockElement(root, restart.line + 1, true) ? { ...snapshot, restart } : undefined;
 }
 
 function hasDefinitions(environment: { references: Record<string, unknown>; abbreviations?: Record<string, string>; footnotes?: unknown }): boolean {
@@ -633,7 +732,12 @@ Object.assign(window, {
         followFile?.set(enabled);
     },
     quickLookFollowWaiting: (on: boolean) => readingStatus?.waiting(on),
-    quickLookFollowStatus: () => followFile?.status() ?? { active: desiredQuickLookFollow === true, paused: false, selected: false },
+    quickLookFollowStatus: () => {
+        if (followFile) return followFile.status();
+        const root = shellElementById('markdown-preview');
+        const selected = !!root && (documentSelection(root) || copyPending(root));
+        return { active: desiredQuickLookFollow === true, paused: false, selected };
+    },
 });
 
 let currentRender: Promise<RenderResult> = Promise.resolve();
@@ -645,10 +749,15 @@ function abortStaleExportWaits(): void {
     activeExportAbort = new AbortController();
 }
 
+let lastTsvLimited = false;
+let lastTsvTruncated = false;
+
 window.lastRenderStatus = (): RenderStatusSnapshot => ({
     status: renderStatus,
     generation: renderGeneration,
     mode: renderMode,
+    tsvLimited: lastTsvLimited,
+    tsvTruncated: lastTsvTruncated,
 });
 
 window.waitForExportReady = async (timeoutMs = 15000) => {
@@ -947,10 +1056,14 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
         }
 
         const presetAbsoluteLocal = img.dataset.chooseImageFolder === 'true';
+        const presetLocalProvenance = img.dataset.imageProvenance === 'local'
+            || !!img.getAttribute('data-original-image-source');
         const imgOwnCandidates: string[] = [];
         if (originalSrc) imgOwnCandidates.push(originalSrc);
         if (originalSrcset) imgOwnCandidates.push(...parseSrcset(originalSrcset).map(c => c.url));
-        const imgOwnHasAbsoluteLocal = presetAbsoluteLocal || imgOwnCandidates.some(c => isAbsoluteLocalImageSource(c));
+        const isLocalOrigin = (value: string | undefined): boolean =>
+            !!value && (isAbsoluteLocalImageSource(value) || !!relativeImageSource(value) || /^local-md:/i.test(value));
+        const imgOwnHasLocal = presetAbsoluteLocal || presetLocalProvenance || imgOwnCandidates.some(c => isLocalOrigin(c));
 
         const resolveFailingOriginal = (): string | undefined => {
             const failing = img.currentSrc || '';
@@ -965,27 +1078,39 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
                 // If currentSrc is explicitly remote, do not misattribute it to an unused local candidate.
                 if (isRemoteImageSource(failing)) return failing;
                 if (isAbsoluteLocalImageSource(failing)) return failing;
+                if (/^local-md:/i.test(failing)) return originalSrc || '/local';
             }
             if (presetAbsoluteLocal) return originalSrc || '/local';
             if (originalSrc) return originalSrc;
-            if (originalSrcset) return imgOwnCandidates.find(c => isAbsoluteLocalImageSource(c)) ?? imgOwnCandidates[0];
+            if (originalSrcset) return imgOwnCandidates.find(c => isLocalOrigin(c)) ?? imgOwnCandidates[0];
             return undefined;
         };
 
         const syncFolderRecoveryAttr = () => {
-            if (!options.canChooseImageFolder) {
-                delete img.dataset.chooseImageFolder;
-                return;
-            }
             const failingOrig = resolveFailingOriginal();
-            if (failingOrig && (isAbsoluteLocalImageSource(failingOrig) || (presetAbsoluteLocal && failingOrig === originalSrc))) {
+            const failingIsLocal = isLocalOrigin(failingOrig) || (presetAbsoluteLocal && failingOrig === originalSrc);
+            if (failingIsLocal) {
+                img.dataset.imageProvenance = 'local';
+            } else if (failingOrig && isRemoteImageSource(failingOrig)) {
+                img.dataset.imageProvenance = 'remote';
+            } else {
+                delete img.dataset.imageProvenance;
+            }
+            if (options.canChooseImageFolder && failingIsLocal) {
                 img.dataset.chooseImageFolder = 'true';
             } else {
                 delete img.dataset.chooseImageFolder;
             }
         };
-        // Set initial attribute from Markdown provenance or img's own src/srcset (not unused <picture> <source> media rules).
-        if (!options.canChooseImageFolder || !imgOwnHasAbsoluteLocal) {
+        // Set initial attributes from Markdown provenance or img's own src/srcset (not unused <picture> <source> media rules).
+        if (imgOwnHasLocal) {
+            img.dataset.imageProvenance = 'local';
+        } else if (imgOwnCandidates.some(c => isRemoteImageSource(c))) {
+            img.dataset.imageProvenance = 'remote';
+        } else {
+            delete img.dataset.imageProvenance;
+        }
+        if (!options.canChooseImageFolder || !imgOwnHasLocal) {
             delete img.dataset.chooseImageFolder;
         } else {
             img.dataset.chooseImageFolder = 'true';
@@ -1043,8 +1168,15 @@ function prepareSVGImages(roots: readonly Element[], options: RenderOptions): vo
         if (relativeImageSource(rawHref)) svgImg.setAttribute('data-original-image-source', rawHref);
         const resolved = resolveImageSource(rawHref, options);
 
-        const canRecoverFolder = options.canChooseImageFolder === true
-            && (!!relativeImageSource(rawHref) || isAbsoluteLocalImageSource(rawHref));
+        const isLocalSvgHref = !!relativeImageSource(rawHref) || isAbsoluteLocalImageSource(rawHref);
+        if (isLocalSvgHref) {
+            svgImg.setAttribute('data-image-provenance', 'local');
+        } else if (isRemoteImageSource(rawHref)) {
+            svgImg.setAttribute('data-image-provenance', 'remote');
+        } else {
+            svgImg.removeAttribute('data-image-provenance');
+        }
+        const canRecoverFolder = options.canChooseImageFolder === true && isLocalSvgHref;
         if (canRecoverFolder) {
             svgImg.setAttribute('data-choose-image-folder', 'true');
         } else {
@@ -1069,10 +1201,16 @@ function prepareSVGImages(roots: readonly Element[], options: RenderOptions): vo
                 } else {
                     outer.removeAttribute('data-choose-image-folder');
                 }
+                if (outer.querySelector('image.image-load-failed[data-image-provenance="local"]')) {
+                    outer.setAttribute('data-image-provenance', 'local');
+                } else {
+                    outer.removeAttribute('data-image-provenance');
+                }
                 markRendererOwned(outer, 'error-node');
             } else {
                 outer.classList.remove('svg-image-load-failed');
                 outer.removeAttribute('data-choose-image-folder');
+                outer.removeAttribute('data-image-provenance');
                 unmarkRendererOwned(outer, 'error-node');
             }
         };
@@ -1328,6 +1466,8 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
 
     let commitInFlight = false;
     try {
+        lastTsvLimited = false;
+        lastTsvTruncated = false;
         document.documentElement.dataset.largeDocument = String(options.format !== 'tsv' && text.length > LARGE_DOCUMENT_CHARS);
         if (options.format === 'tsv') {
             disposeMathLayout?.(); disposeMathLayout = undefined;
@@ -1342,6 +1482,8 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             document.documentElement.setAttribute('data-document-format', 'tsv');
             searchEngine?.clear();
             const rendered = renderTSVTable(text, options.isTruncated === true);
+            lastTsvLimited = rendered.result.limited;
+            lastTsvTruncated = rendered.result.truncated;
             outputDiv.innerHTML = '';
             outputDiv.appendChild(rendered.element);
             outputDiv.setAttribute('dir', 'ltr');
@@ -1486,46 +1628,108 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         tempDiv.appendChild(documentFragment);
 
         if (options.enableKatex !== false && mathSources.length) {
-            const placeholders = uniqueMathTargets(tempDiv, mathSources.map(source => source.id));
-            const sourceById = new Map(mathSources.map(source => [source.id, source]));
-            try {
-                const { renderMathSources } = await import('./math-engine');
-                if (!isCurrent()) return;
-                const result = await renderMathSources(mathSources, mathNamespace, outputDiv, isCurrent);
-                if (!isCurrent()) return;
-                let style = document.getElementById('flux-math-styles');
-                if (!style) { style = document.createElement('style'); style.id = 'flux-math-styles'; document.head.appendChild(style); }
-                style.textContent = result.css;
-                const errorById = new Map(result.errors.map(error => [error.sourceId, error]));
-                for (const item of result.items) {
-                    const target = placeholders.get(item.id);
-                    if (!target) continue;
-                    target.innerHTML = item.html;
-                    target.classList.add('flux-math');
-                    separateMathLinks(target);
-                    const failure = errorById.get(item.id);
-                    if (failure) {
-                        target.classList.add('math-error');
-                        markRendererOwned(target, 'error-node');
-                        target.setAttribute('data-math-failure', failure.code);
-                        const failedSource = sourceById.get(item.id);
-                        if (failedSource) {
-                            target.setAttribute('data-math-first', String(failedSource.firstLine));
-                            target.setAttribute('data-math-last', String(failedSource.lastLine));
+            // Filter out math sources whose placeholders never reached the DOM (e.g. unreferenced
+            // footnote definitions pruned by markdown-it-footnote) BEFORE compiling with MathJax so
+            // they neither consume equation numbers nor satisfy body `\eqref` links, and surface
+            // ambiguous multi-match placeholders as explicit errors (W7-03).
+            const placeholderCounts = new Map<string, HTMLElement[]>();
+            for (const el of Array.from(tempDiv.querySelectorAll<HTMLElement>('[data-math-id]'))) {
+                const mid = el.dataset.mathId;
+                if (!mid) continue;
+                const list = placeholderCounts.get(mid) ?? [];
+                list.push(el);
+                placeholderCounts.set(mid, list);
+            }
+            const placeholders = new Map<string, HTMLElement>();
+            const activeMathSources: typeof mathSources = [];
+            for (const source of mathSources) {
+                const matches = placeholderCounts.get(source.id);
+                if (!matches || matches.length === 0) {
+                    continue;
+                }
+                if (matches.length > 1) {
+                    for (const dup of matches) {
+                        dup.classList.add('math-error');
+                        markRendererOwned(dup, 'error-node');
+                        dup.setAttribute('data-math-failure', 'output');
+                        dup.setAttribute('data-math-first', String(source.firstLine));
+                        dup.setAttribute('data-math-last', String(source.lastLine));
+                    }
+                    continue;
+                }
+                placeholders.set(source.id, matches[0]);
+                activeMathSources.push(source);
+            }
+            const sourceById = new Map(activeMathSources.map(source => [source.id, source]));
+            if (activeMathSources.length > 0) {
+                try {
+                    const { renderMathSources } = await import('./math-engine');
+                    if (!isCurrent()) return;
+                    const result = await renderMathSources(activeMathSources, mathNamespace, outputDiv, isCurrent);
+                    if (!isCurrent()) return;
+                    let style = document.getElementById('flux-math-styles');
+                    if (!style) { style = document.createElement('style'); style.id = 'flux-math-styles'; document.head.appendChild(style); }
+                    style.textContent = result.css;
+                    const errorById = new Map(result.errors.map(error => [error.sourceId, error]));
+                    for (const item of result.items) {
+                        const target = placeholders.get(item.id);
+                        if (!target) continue;
+                        target.innerHTML = item.html;
+                        target.classList.add('flux-math');
+                        separateMathLinks(target);
+                        const failure = errorById.get(item.id);
+                        if (failure) {
+                            target.classList.add('math-error');
+                            markRendererOwned(target, 'error-node');
+                            target.setAttribute('data-math-failure', failure.code);
+                            const failedSource = sourceById.get(item.id);
+                            if (failedSource) {
+                                target.setAttribute('data-math-first', String(failedSource.firstLine));
+                                target.setAttribute('data-math-last', String(failedSource.lastLine));
+                            }
+                            if (failure.code === 'input-limit') target.classList.add('math-input-limit');
+                            if (failure.code === 'unsupported-resource') target.classList.add('math-resource-unsupported');
                         }
-                        if (failure.code === 'input-limit') target.classList.add('math-input-limit');
-                        if (failure.code === 'unsupported-resource') target.classList.add('math-resource-unsupported');
+                    }
+                    // Verify every rendered math reference link resolves to an actual surviving ID in tempDiv.
+                    const survivingIds = new Set<string>();
+                    tempDiv.querySelectorAll('[id]').forEach(el => { if (el.id) survivingIds.add(el.id); });
+                    for (const [sourceId, target] of placeholders.entries()) {
+                        if (target.classList.contains('math-error')) continue;
+                        const refLinks = Array.from(target.querySelectorAll<HTMLAnchorElement>('a.math-reference-link[href^="#"], .math-reference-links a[href^="#"]'));
+                        let broken = false;
+                        for (const link of refLinks) {
+                            let dest = '';
+                            try { dest = decodeURIComponent((link.getAttribute('href') || '').slice(1)); } catch { broken = true; }
+                            if (!dest || !survivingIds.has(dest)) {
+                                link.removeAttribute('href');
+                                broken = true;
+                            }
+                        }
+                        if (broken) {
+                            const failedSource = sourceById.get(sourceId);
+                            target.textContent = failedSource?.raw ?? target.textContent ?? '';
+                            target.classList.add('math-error');
+                            markRendererOwned(target, 'error-node');
+                            target.setAttribute('data-math-failure', 'unresolved-reference');
+                            if (failedSource) {
+                                target.setAttribute('data-math-first', String(failedSource.firstLine));
+                                target.setAttribute('data-math-last', String(failedSource.lastLine));
+                            }
+                        }
+                    }
+                } catch {
+                    if (!isCurrent()) return;
+                    logToSwift('Math module/render failed');
+                    for (const target of placeholders.values()) {
+                        if (target) {
+                            target.classList.add('math-error', 'module-load-error');
+                            markRendererOwned(target, 'error-node');
+                        }
                     }
                 }
-            } catch {
-                if (!isCurrent()) return;
-                logToSwift('Math module/render failed');
-                for (const target of placeholders.values()) {
-                    if (target) {
-                        target.classList.add('math-error', 'module-load-error');
-                        markRendererOwned(target, 'error-node');
-                    }
-                }
+            } else if (!previous) {
+                clearMathStyles();
             }
         } else if (!previous) {
             clearMathStyles();
@@ -1579,12 +1783,12 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         lastSearchedDocumentIdentity = documentIdentity;
         searchEngine?.clear();
         const newRestartLine = lastBlockLine(tokens);
-        const restartNode = newRestartLine === undefined ? undefined : blockElement(tempDiv, newRestartLine + 1);
+        const restartNode = newRestartLine === undefined ? undefined : blockElement(tempDiv, newRestartLine + 1, true);
         let restartHtml = restartNode?.outerHTML;
         let roots: Element[] = [outputDiv];
         let slices: ChildNode[][] = [];
         if (previous) {
-            const cut = blockElement(outputDiv, previous.restart.line + 1);
+            const cut = blockElement(outputDiv, previous.restart.line + 1, true);
             if (!cut) {
                 followFile?.endCommit();
                 commitInFlight = false;
@@ -1893,10 +2097,14 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         sourceLineStart: windowLine,
     });
 
+    lastTsvLimited = false;
+    lastTsvTruncated = false;
     if (docFormat === 'tsv') {
         outputDiv.classList.add('source-mode');
         outputDiv.setAttribute('dir', 'ltr');
         const preview = renderTSVTable(text, options.isTruncated === true);
+        lastTsvLimited = preview.result.limited;
+        lastTsvTruncated = preview.result.truncated;
         outputDiv.replaceChildren();
         const notice = preview.element.querySelector('.tsv-truncated, .tsv-empty');
         if (notice) outputDiv.appendChild(notice);
@@ -2163,14 +2371,16 @@ window.adjustFontSize = function (delta: number) {
     }
 };
 
-window.showSearch = function () {
-    // Do not move focus behind an open modal dialog (Help or Diagram Focus).
-    if (helpOverlay?.isOpen() || isDiagramFocusOpen()) return;
+window.showSearch = function (): boolean {
+    // Do not move focus behind an open modal dialog (Help or Diagram Focus); return false
+    // so native callers know the search handoff was deferred rather than silently consumed (H7-08).
+    if (helpOverlay?.isOpen() || isDiagramFocusOpen()) return false;
     if (!searchEngine || !searchUI || !searchUI.isMounted()) {
         searchEngine = new SearchEngine();
         searchUI = new SearchUI('search-container', searchEngine);
     }
     searchUI.show();
+    return true;
 };
 window.hideSearch = function () { if (searchUI) searchUI.hide(); };
 window.toggleSearch = function () {

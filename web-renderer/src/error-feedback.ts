@@ -141,16 +141,41 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
 
     function recoveryTitleFor(element: Element, kind: ErrorKind, reason: string, language: string): string | null {
         if (kind === 'images') {
-            if (element.getAttribute('data-choose-image-folder') !== 'true') return null;
-            const titles: Record<string, string> = {
-                en: 'Choose Image Folder…',
-                zh: '选择图片文件夹…',
-                de: 'Bildordner auswählen…',
-                fr: 'Choisir le dossier des images…',
-                es: 'Elegir carpeta de imágenes…',
-                ar: 'اختيار مجلد الصور…',
-            };
-            return titles[language] || titles.en;
+            if (element.getAttribute('data-choose-image-folder') === 'true') {
+                const titles: Record<string, string> = {
+                    en: 'Choose Image Folder…',
+                    zh: '选择图片文件夹…',
+                    de: 'Bildordner auswählen…',
+                    fr: 'Choisir le dossier des images…',
+                    es: 'Elegir carpeta de imágenes…',
+                    ar: 'اختيار مجلد الصور…',
+                };
+                return titles[language] || titles.en;
+            }
+            if (element.getAttribute('data-image-provenance') === 'local') {
+                const ctx = document.documentElement.getAttribute('data-context');
+                if (ctx === 'quicklook' || ctx === 'finder') {
+                    const openAppTitles: Record<string, string> = {
+                        en: 'Open in FluxMarkdown',
+                        zh: '在 FluxMarkdown 中打开',
+                        de: 'In FluxMarkdown öffnen',
+                        fr: 'Ouvrir dans FluxMarkdown',
+                        es: 'Abrir en FluxMarkdown',
+                        ar: 'فتح في FluxMarkdown',
+                    };
+                    return openAppTitles[language] || openAppTitles.en;
+                }
+                const openEditorTitles: Record<string, string> = {
+                    en: 'Open in Editor',
+                    zh: '在编辑器中打开',
+                    de: 'Im Editor öffnen',
+                    fr: 'Ouvrir dans l’éditeur',
+                    es: 'Abrir en el editor',
+                    ar: 'فتح في المحرر',
+                };
+                return openEditorTitles[language] || openEditorTitles.en;
+            }
+            return null;
         }
         if (reason === 'moduleUnavailable' || kind === 'renderer' || kind === 'source') {
             const retryTitles: Record<string, string> = {

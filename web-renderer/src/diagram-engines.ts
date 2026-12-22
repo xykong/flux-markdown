@@ -215,6 +215,50 @@ export async function renderMermaidDiagrams(
     }
 }
 
+function createMonitoredVegaView(
+    vegaModule: typeof import('vega'),
+    runtime: ReturnType<(typeof import('vega'))['parse']>
+): { view: InstanceType<(typeof import('vega'))['View']>; getLoadFailure: () => string | null } {
+    let loadFailure: string | null = null;
+    const recordFailure = (reason: string) => {
+        if (!loadFailure) loadFailure = reason;
+    };
+    const logger = {
+        level: () => 2,
+        error: (...args: unknown[]) => {
+            recordFailure(args.map(a => (a instanceof Error ? a.message : String(a))).join(' ').trim() || 'Vega runtime error');
+        },
+        warn: (...args: unknown[]) => {
+            const first = typeof args[0] === 'string' ? args[0] : '';
+            if (/loading failed|data ingestion failed/i.test(first)) {
+                recordFailure(args.map(a => (a instanceof Error ? a.message : String(a))).join(' ').trim());
+            }
+        },
+        info: () => {},
+        debug: () => {},
+    };
+    const view = new vegaModule.View(runtime, { renderer: 'svg', logger: logger as never });
+    const dfView = view as unknown as {
+        request?: (url: string, format?: unknown) => Promise<{ data?: unknown; status?: number }>;
+    };
+    if (typeof dfView.request === 'function') {
+        const originalRequest = dfView.request.bind(dfView);
+        dfView.request = async (url: string, format?: unknown) => {
+            try {
+                const res = await originalRequest(url, format);
+                if (res && typeof res.status === 'number' && res.status < 0) {
+                    recordFailure(res.status === -2 ? 'Vega dataset parse failed' : 'Vega dataset load failed');
+                }
+                return res;
+            } catch (err) {
+                recordFailure(err instanceof Error ? err.message : 'Vega dataset load failed');
+                throw err;
+            }
+        };
+    }
+    return { view, getLoadFailure: () => loadFailure };
+}
+
 export async function renderVegaDiagrams(
     roots: readonly Element[],
     theme: string,
@@ -281,9 +325,14 @@ export async function renderVegaDiagrams(
             const vegaSpec = isVegaLite ? vegaLiteModule!.compile(compiledInput as never).spec : rawSpec;
             applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark, authorBg);
             const runtime = vegaModule!.parse(vegaSpec);
-            view = new vegaModule!.View(runtime, { renderer: 'svg' });
+            const monitored = createMonitoredVegaView(vegaModule!, runtime);
+            view = monitored.view;
             const svgStr = await view.toSVG();
             if (!isCurrent()) return;
+            const dataFailure = monitored.getLoadFailure();
+            if (dataFailure) {
+                throw new Error(dataFailure);
+            }
             if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, isCurrent)) return;
             if (!isCurrent()) return;
             if (!pre.isConnected) continue;
@@ -436,9 +485,14 @@ export async function refreshThemeDependentDiagrams(
                     const vegaSpec = isVL && vegaLiteModule ? vegaLiteModule.compile(compiledInput as never).spec : rawSpec;
                     applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark, authorBg);
                     const runtime = vegaModule.parse(vegaSpec);
-                    view = new vegaModule.View(runtime, { renderer: 'svg' });
+                    const monitored = createMonitoredVegaView(vegaModule, runtime);
+                    view = monitored.view;
                     const svgStr = await view.toSVG();
                     if (!isCurrent() || !div.isConnected) return 'stale';
+                    const dataFailure = monitored.getLoadFailure();
+                    if (dataFailure) {
+                        throw new Error(dataFailure);
+                    }
                     stagedVega.push({ div, sanitized: sanitizeDiagramHTML(svgStr) });
                 } catch {
                     if (!isCurrent()) return 'stale';

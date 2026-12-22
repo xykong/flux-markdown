@@ -12,87 +12,131 @@ import { typst2tex } from 'tex2typst';
 let typstTranspileCounter = 0;
 
 /**
- * Rejects dangling binary fraction operators (`/`) missing a right-hand operand outside
- * strings, comments, and escaped `\/` so tex2typst 0.6.2 never silently drops `/` (W6-03).
+ * Single lexical pass over Typst math input before `tex2typst` transpilation (W6-03, W7-02):
+ * - Strips nested block comments and line comments into whitespace while preserving line breaks
+ *   so comments are never misinterpreted as division/multiplication operators by `tex2typst`.
+ * - Rejects unclosed string literals and unclosed block comments.
+ * - Rejects dangling binary fraction operators (`/`) missing a right-hand operand outside
+ *   strings, comments, and escaped `\/`.
  */
-function validateTypstMathForTranspile(typstCode: string): void {
+function prepareTypstMathForTranspile(typstCode: string): string {
     const len = typstCode.length;
+    const out: string[] = [];
     let i = 0;
     let inString = false;
     let blockCommentDepth = 0;
-    const skipTrivia = (pos: number): number => {
-        let p = pos;
-        while (p < len) {
-            const ch = typstCode[p];
-            if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') { p++; continue; }
-            if (ch === '/' && typstCode[p + 1] === '/') {
-                p += 2;
-                while (p < len && typstCode[p] !== '\n' && typstCode[p] !== '\r') p++;
-                continue;
-            }
-            if (ch === '/' && typstCode[p + 1] === '*') {
-                p += 2;
-                let depth = 1;
-                while (p < len && depth > 0) {
-                    if (typstCode[p] === '/' && typstCode[p + 1] === '*') { depth++; p += 2; }
-                    else if (typstCode[p] === '*' && typstCode[p + 1] === '/') { depth--; p += 2; }
-                    else p++;
-                }
-                continue;
-            }
-            break;
-        }
-        return p;
-    };
 
     while (i < len) {
         const ch = typstCode[i];
         if (blockCommentDepth > 0) {
-            if (ch === '/' && typstCode[i + 1] === '*') { blockCommentDepth++; i += 2; continue; }
-            if (ch === '*' && typstCode[i + 1] === '/') { blockCommentDepth--; i += 2; continue; }
+            if (ch === '/' && typstCode[i + 1] === '*') {
+                blockCommentDepth++;
+                out.push('  ');
+                i += 2;
+                continue;
+            }
+            if (ch === '*' && typstCode[i + 1] === '/') {
+                blockCommentDepth--;
+                out.push('  ');
+                i += 2;
+                continue;
+            }
+            if (ch === '\n' || ch === '\r') {
+                out.push(ch);
+            } else {
+                out.push(' ');
+            }
             i++;
             continue;
         }
         if (inString) {
-            if (ch === '\\') { i += 2; continue; }
+            if (ch === '\\') {
+                if (i + 1 >= len) {
+                    throw new Error('Typst syntax error: unclosed string literal');
+                }
+                out.push(ch, typstCode[i + 1]);
+                i += 2;
+                continue;
+            }
+            out.push(ch);
             if (ch === '"') inString = false;
             i++;
             continue;
         }
         if (ch === '/' && typstCode[i + 1] === '/') {
+            out.push(' ');
             i += 2;
             while (i < len && typstCode[i] !== '\n' && typstCode[i] !== '\r') i++;
             continue;
         }
         if (ch === '/' && typstCode[i + 1] === '*') {
             blockCommentDepth = 1;
+            out.push(' ');
             i += 2;
             continue;
         }
-        if (ch === '"') { inString = true; i++; continue; }
+        if (ch === '"') {
+            inString = true;
+            out.push(ch);
+            i++;
+            continue;
+        }
         if (ch === '\\') {
             // In Typst math, `\/` is an escaped literal slash (not a fraction operator), while `\\` is escaped backslash.
-            i += 2;
+            if (i + 1 < len) {
+                out.push(ch, typstCode[i + 1]);
+                i += 2;
+            } else {
+                out.push(ch);
+                i++;
+            }
             continue;
         }
-        if (ch === '/') {
-            const nextPos = skipTrivia(i + 1);
-            const nextCh = nextPos < len ? typstCode[nextPos] : '';
+        out.push(ch);
+        i++;
+    }
+
+    if (inString) {
+        throw new Error('Typst syntax error: unclosed string literal');
+    }
+    if (blockCommentDepth > 0) {
+        throw new Error('Typst syntax error: unclosed block comment');
+    }
+
+    const cleaned = out.join('');
+    // Validate binary fraction operators on the comment-stripped stream.
+    let k = 0;
+    let str = false;
+    while (k < cleaned.length) {
+        const c = cleaned[k];
+        if (str) {
+            if (c === '\\') { k += 2; continue; }
+            if (c === '"') str = false;
+            k++;
+            continue;
+        }
+        if (c === '"') { str = true; k++; continue; }
+        if (c === '\\') { k += 2; continue; }
+        if (c === '/') {
+            let nextPos = k + 1;
+            while (nextPos < cleaned.length && /\s/.test(cleaned[nextPos])) nextPos++;
+            const nextCh = nextPos < cleaned.length ? cleaned[nextPos] : '';
             if (!nextCh || nextCh === ')' || nextCh === ']' || nextCh === '}' ||
                 nextCh === ',' || nextCh === ';' || nextCh === '&' || nextCh === '/' || nextCh === '=') {
                 throw new Error('Typst syntax error: expected expression after /');
             }
-            if (nextCh === '\\' && (nextPos + 1 >= len || /\s/.test(typstCode[nextPos + 1]))) {
+            if (nextCh === '\\' && (nextPos + 1 >= cleaned.length || /\s/.test(cleaned[nextPos + 1]))) {
                 throw new Error('Typst syntax error: expected expression after /');
             }
         }
-        i++;
+        k++;
     }
+    return cleaned;
 }
 
 export function transpileTypstToLatex(typstCode: string): string {
-    validateTypstMathForTranspile(typstCode);
-    return typst2tex(typstCode, { blockMathMode: true });
+    const cleaned = prepareTypstMathForTranspile(typstCode);
+    return typst2tex(cleaned, { blockMathMode: true });
 }
 
 function formatTypstError(typstCode: string, err: unknown): string {

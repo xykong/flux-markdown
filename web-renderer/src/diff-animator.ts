@@ -293,19 +293,84 @@ export class DiffAnimator {
     }
 
     const newLinesWithDeletedAbove = new Set<number>();
-    for (const oldLn of removedOldLines) {
-      for (let probe = oldLn + 1; probe <= oldLn + 200; probe++) {
-        const newLn = oldToNewLine.get(probe);
-        if (newLn !== undefined) { newLinesWithDeletedAbove.add(newLn); break; }
-        if (!removedOldLines.has(probe)) break;
+    let hasTrailingDeletion = false;
+    // Walk diffs in order to group contiguous deletion hunks and map each hunk to either
+    // its immediately following surviving new line or a trailing end-of-document marker (W7-20).
+    let inRemovedHunk = false;
+    for (const d of diffs) {
+      if (d.type === 'removed') {
+        inRemovedHunk = true;
+      } else {
+        if (inRemovedHunk && d.newLineNumber !== null) {
+          newLinesWithDeletedAbove.add(d.newLineNumber);
+        }
+        inRemovedHunk = false;
       }
+    }
+    if (inRemovedHunk) {
+      hasTrailingDeletion = true;
     }
 
     const rootStyle = getComputedStyle(document.documentElement);
     const addBg = rootStyle.getPropertyValue('--diff-add-bg').trim();
     const modBg = rootStyle.getPropertyValue('--diff-mod-bg').trim();
 
-    const elements = container.querySelectorAll<HTMLElement>('[data-source-line]');
+    const elements = Array.from(container.querySelectorAll<HTMLElement>('[data-source-line]'));
+    const RESTRICTED_MARKER_PARENTS = new Set(['TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'UL', 'OL', 'DL']);
+    const validMarkerAnchor = (target: HTMLElement): HTMLElement | null => {
+      let anchor: HTMLElement | null = target;
+      while (anchor && anchor !== container) {
+        const parent: HTMLElement | null = anchor.parentElement;
+        if (!parent) return null;
+        if (RESTRICTED_MARKER_PARENTS.has(parent.tagName)) {
+          anchor = parent;
+          continue;
+        }
+        return anchor;
+      }
+      return null;
+    };
+
+    // Place at most one valid block-level marker per deleted-above line at its most specific
+    // valid structural boundary (never duplicating across ancestors or inserting divs inside tables/lists).
+    const placedBeforeAnchors = new Set<HTMLElement>();
+    for (const targetNewLn of newLinesWithDeletedAbove) {
+      let bestEl: HTMLElement | null = null;
+      let bestSpan = Number.POSITIVE_INFINITY;
+      for (const el of elements) {
+        const startAttr = el.getAttribute('data-source-line');
+        if (!startAttr) continue;
+        const startLine = parseInt(startAttr, 10);
+        if (isNaN(startLine)) continue;
+        const endAttr = el.getAttribute('data-source-line-end');
+        const endLine = endAttr ? parseInt(endAttr, 10) : startLine;
+        if (startLine <= targetNewLn && targetNewLn <= Math.max(startLine, endLine)) {
+          const span = Math.max(startLine, endLine) - startLine;
+          if (span < bestSpan || (span === bestSpan && bestEl && bestEl.contains(el))) {
+            bestEl = el;
+            bestSpan = span;
+          }
+        }
+      }
+      if (!bestEl) continue;
+      const anchor = validMarkerAnchor(bestEl);
+      if (!anchor || placedBeforeAnchors.has(anchor)) continue;
+      placedBeforeAnchors.add(anchor);
+      const marker = document.createElement('div');
+      marker.className = 'render-diff-deleted-marker';
+      marker.setAttribute('data-deleted-label', rendererLabels().diffDeleted);
+      markRendererOwned(marker, 'diff-marker');
+      anchor.parentNode?.insertBefore(marker, anchor);
+    }
+
+    if (hasTrailingDeletion) {
+      const marker = document.createElement('div');
+      marker.className = 'render-diff-deleted-marker';
+      marker.setAttribute('data-deleted-label', rendererLabels().diffDeleted);
+      markRendererOwned(marker, 'diff-marker');
+      container.appendChild(marker);
+    }
+
     let staggerIdx = 0;
 
     for (const el of elements) {
@@ -317,18 +382,6 @@ export class DiffAnimator {
       const endAttr = el.getAttribute('data-source-line-end');
       // token.map[1] is the exclusive end line in markdown-it, stored as data-source-line-end.
       const endLine = endAttr ? parseInt(endAttr, 10) : startLine;
-
-      let hasDeletedAbove = false;
-      for (let ln = startLine; ln <= endLine; ln++) {
-        if (newLinesWithDeletedAbove.has(ln)) { hasDeletedAbove = true; break; }
-      }
-      if (hasDeletedAbove) {
-        const marker = document.createElement('div');
-        marker.className = 'render-diff-deleted-marker';
-        marker.setAttribute('data-deleted-label', rendererLabels().diffDeleted);
-        markRendererOwned(marker, 'diff-marker');
-        el.parentNode?.insertBefore(marker, el);
-      }
 
       let blockType: 'added' | 'modified' | null = null;
       for (let ln = startLine; ln <= endLine; ln++) {

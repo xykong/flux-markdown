@@ -80,6 +80,15 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         if (parent && sourceRangeCountForParent(parent, `${start}:${end}`) > 1) {
             return undefined;
         }
+        // Reject a block-level source shortcut whenever a descendant carries a source range outside
+        // `[start, end]` (for example an unclosed opening HTML tag wrapping later Markdown blocks) (W7-06).
+        for (const desc of Array.from(node.querySelectorAll('[data-source-line]'))) {
+            const ds = Number(desc.getAttribute('data-source-line'));
+            const de = Number(desc.getAttribute('data-source-line-end') || ds);
+            if (Number.isInteger(ds) && (ds < start || (Number.isInteger(de) && de > end))) {
+                return undefined;
+            }
+        }
         const text = lines.slice(start - 1 - rendered.firstLine, end - rendered.firstLine).join('\n').replace(/\s+$/, '');
         // Reference links and images can depend on definitions outside this block.
         // Convert the rendered selection so its destinations survive a standalone paste.

@@ -1,4 +1,4 @@
-interface SVGMetrics { width: number; textWidthInEm?: number }
+interface SVGMetrics { width: number; height?: number; textWidthInEm?: number }
 
 export function parseSVGLengthPx(value: string | null): number | undefined {
     const match = value?.trim().match(/^([\d.]+)(px|pt|in|cm|mm)?$/i);
@@ -7,15 +7,34 @@ export function parseSVGLengthPx(value: string | null): number | undefined {
     return Number.isFinite(number) && number > 0 ? number : undefined;
 }
 
-export function resolveSVGExportDimensions(svg: SVGSVGElement): { width: number; height: number } | null {
+function parseViewBox(svg: SVGSVGElement): [number, number, number, number] | null {
     const box = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
     if (box.length === 4 && box.every(Number.isFinite) && box[2] > 0 && box[3] > 0) {
-        return { width: box[2], height: box[3] };
+        return [box[0], box[1], box[2], box[3]];
     }
-    const width = parseSVGLengthPx(svg.getAttribute('width'));
-    const height = parseSVGLengthPx(svg.getAttribute('height'));
-    if (width !== undefined && height !== undefined) {
-        return { width, height };
+    return null;
+}
+
+/**
+ * Resolves authored display/export pixel dimensions per SVG sizing rules (W7-08):
+ * explicit CSS lengths on `width` / `height` take precedence over logical `viewBox` user units;
+ * `viewBox` supplies missing aspect ratio or fallback dimensions when explicit lengths are absent.
+ */
+export function resolveSVGExportDimensions(svg: SVGSVGElement): { width: number; height: number } | null {
+    const explicitWidth = parseSVGLengthPx(svg.getAttribute('width'));
+    const explicitHeight = parseSVGLengthPx(svg.getAttribute('height'));
+    const box = parseViewBox(svg);
+    if (explicitWidth !== undefined && explicitHeight !== undefined) {
+        return { width: explicitWidth, height: explicitHeight };
+    }
+    if (explicitWidth !== undefined && box) {
+        return { width: explicitWidth, height: explicitWidth * box[3] / box[2] };
+    }
+    if (explicitHeight !== undefined && box) {
+        return { width: explicitHeight * box[2] / box[3], height: explicitHeight };
+    }
+    if (box) {
+        return { width: box[2], height: box[3] };
     }
     return null;
 }
@@ -56,14 +75,45 @@ function readSVG(source: string): SVGSVGElement | undefined {
 }
 
 function metricsForSVG(svg: SVGSVGElement): SVGMetrics | undefined {
-    const box = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
-    const viewWidth = box.length === 4 && box.every(Number.isFinite) && box[2] > 0 && box[3] > 0 ? box[2] : undefined;
-    const intrinsic = pixels(svg.getAttribute('width'));
+    const box = parseViewBox(svg);
+    const viewWidth = box ? box[2] : undefined;
+    const viewHeight = box ? box[3] : undefined;
+    const explicitWidth = pixels(svg.getAttribute('width'));
+    const explicitHeight = pixels(svg.getAttribute('height'));
     const declaredMax = pixels(svg.getAttribute('style')?.match(/(?:^|;)\s*max-width\s*:\s*([^;]+)/i)?.[1] || null);
-    const widths = [viewWidth, intrinsic, declaredMax].filter((value): value is number => value !== undefined);
-    const width = widths.length ? Math.min(...widths) : undefined;
-    if (!width) return undefined;
-    if (!svg.querySelector('text, tspan, foreignObject')) return { width };
+
+    // Prefer authored CSS dimensions over logical viewBox user units (W7-08).
+    // Only fall back to viewBox width when no explicit CSS width (e.g. `width="100%"` or omitted) is given.
+    let baseWidth: number | undefined;
+    let baseHeight: number | undefined;
+    if (explicitWidth !== undefined && explicitHeight !== undefined) {
+        baseWidth = explicitWidth;
+        baseHeight = explicitHeight;
+    } else if (explicitWidth !== undefined) {
+        baseWidth = explicitWidth;
+        baseHeight = (viewWidth && viewHeight) ? (explicitWidth * viewHeight / viewWidth) : undefined;
+    } else if (explicitHeight !== undefined && viewWidth && viewHeight) {
+        baseWidth = explicitHeight * viewWidth / viewHeight;
+        baseHeight = explicitHeight;
+    } else if (viewWidth !== undefined && viewHeight !== undefined) {
+        baseWidth = viewWidth;
+        baseHeight = viewHeight;
+    }
+    if (baseWidth === undefined && declaredMax !== undefined) {
+        baseWidth = declaredMax;
+    }
+    if (!baseWidth) return undefined;
+
+    let width = baseWidth;
+    let height = baseHeight;
+    if (declaredMax !== undefined && declaredMax < width) {
+        if (height !== undefined) height = height * (declaredMax / width);
+        width = declaredMax;
+    }
+
+    if (!svg.querySelector('text, tspan, foreignObject')) {
+        return height !== undefined ? { width, height } : { width };
+    }
     // A conservative cap from declared font sizes, including embedded CSS.
     // This is metadata, not computed CSS: no external styles/fonts are fetched.
     const declarations = Array.from(svg.querySelectorAll('style, [style], [font-size]'))
@@ -77,12 +127,15 @@ function metricsForSVG(svg: SVGSVGElement): SVGMetrics | undefined {
     for (const match of values) {
         if (/^(em|rem|%)$/i.test(match[2] || '')) relative = Math.max(relative, Number(match[1]) / (match[2] === '%' ? 100 : 1));
     }
-    return { width, textWidthInEm: (viewWidth || width) / (font * relative) };
+    const textWidthInEm = (viewWidth || width) / (font * relative);
+    return height !== undefined ? { width, height, textWidthInEm } : { width, textWidthInEm };
 }
 
-export function svgImageMetrics(source: string): SVGMetrics | undefined {
+export function svgImageMetrics(source: string): { width: number; textWidthInEm?: number } | undefined {
     const svg = readSVG(source);
-    return svg ? metricsForSVG(svg) : undefined;
+    const m = svg ? metricsForSVG(svg) : undefined;
+    if (!m) return undefined;
+    return m.textWidthInEm !== undefined ? { width: m.width, textWidthInEm: m.textWidthInEm } : { width: m.width };
 }
 
 /** Center a diagram paragraph without turning inline icons into blocks. */
@@ -114,12 +167,14 @@ export function constrainSVGImage(img: HTMLImageElement, source: string): string
         if (metrics.textWidthInEm) limits.push(`${metrics.textWidthInEm}em`);
         if (img.style.maxWidth && img.style.maxWidth !== 'none') limits.push(img.style.maxWidth);
         img.style.maxWidth = `min(${limits.join(', ')})`;
-        const box = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
-        if (box.length === 4 && box.every(Number.isFinite) && box[2] > 0 && box[3] > 0) {
+        const box = parseViewBox(svg);
+        if (box && metrics.height !== undefined) {
             // WebKit can scale the viewport and the drawing independently for
-            // percentage-sized SVG images. Normalize BOTH intrinsic dimensions
-            // in the isolated image, not just the surrounding HTML image box.
-            const width = metrics.width, height = width * box[3] / box[2];
+            // percentage-sized SVG images. Preserve authored CSS dimensions and aspect ratio
+            // (including non-uniform `preserveAspectRatio="none"`), using viewBox aspect only
+            // when explicit height was omitted (W7-08).
+            const width = metrics.width;
+            const height = metrics.height;
             svg.setAttribute('width', String(width));
             svg.setAttribute('height', String(height));
             svg.style.setProperty('width', `${width}px`, 'important');

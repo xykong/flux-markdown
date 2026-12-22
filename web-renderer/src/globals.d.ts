@@ -137,7 +137,7 @@ interface Window {
     setFontSize: (px: number) => void;
     setDefaultCopyFormat: (format: string) => void;
     adjustFontSize: (delta: number) => void;
-    showSearch: () => void;
+    showSearch: () => boolean;
     hideSearch: () => void;
     toggleSearch: () => void;
     showHelp: () => void;
