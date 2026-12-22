@@ -246,19 +246,26 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
 
         receivedDraft = nil
         receivedReview = nil
+        let handoffDelivered = expectation(description: "broker handoff delivered")
         XCTAssertTrue(ErrorFeedback.receive(handoffURL, handoffDirectory: dir) { draft, review in
             receivedDraft = draft
             receivedReview = review
+            handoffDelivered.fulfill()
         })
+        wait(for: [handoffDelivered], timeout: 5.0)
         XCTAssertNotEqual(receivedDraft?.incident.id, originalIncident.id, "File-backed handoff without live peer proof must get fresh identity")
         XCTAssertEqual(receivedReview, true, "File-backed handoff without live peer proof must always require review")
         XCTAssertEqual(receivedDraft?.materialContext?.document, "# Quick Look content\n")
 
-        // Replay must do nothing.
+        // Replay must do nothing (consumed token is single-use).
         receivedDraft = nil
-        XCTAssertTrue(ErrorFeedback.receive(handoffURL, handoffDirectory: dir) { draft, _ in
+        let replayFailure = expectation(description: "replay triggers failure handler, not report handler")
+        XCTAssertTrue(ErrorFeedback.receive(handoffURL, handoffDirectory: dir, reportHandler: { draft, _ in
             receivedDraft = draft
-        })
+        }, handoffFailureHandler: { _ in
+            replayFailure.fulfill()
+        }))
+        wait(for: [replayFailure], timeout: 5.0)
         XCTAssertNil(receivedDraft, "Handoff token must be single-use")
     }
 

@@ -20,6 +20,31 @@ final class DiagramExportBridge {
     private var latestCopyAttemptToken: UInt64 = 0
     private var scope = ""
     private var activeNotices: [WeakNoticeBox] = []
+    private var pendingFileWrites: [PendingFileWrite] = []
+
+    /// Coordinates cancellation vs committed execution between main-thread scope retirement and `fileWriteQueue` (Q9-05).
+    private final class PendingFileWrite {
+        private enum State { case queued, claimed, cancelled }
+        private let lock = NSLock()
+        private var state: State = .queued
+
+        func tryClaimForWrite() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard state == .queued else { return false }
+            state = .claimed
+            return true
+        }
+
+        @discardableResult
+        func tryCancelBeforeWrite() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard state == .queued else { return false }
+            state = .cancelled
+            return true
+        }
+    }
 
     private final class WeakNoticeBox {
         weak var notice: IncidentNotice?
@@ -31,12 +56,16 @@ final class DiagramExportBridge {
         self.pasteboard = pasteboard
     }
 
-    /// Cancels all in-flight rasterizations, removes tracked notices, and invalidates pending completions.
+    /// Cancels all in-flight rasterizations, unclaimed file writes, tracked notices, and pending completions.
     func cancelAll() {
         scope = ""
         lastExternalRequestID = 0
         nextCopyAttemptToken = 0
         latestCopyAttemptToken = 0
+        for pendingWrite in pendingFileWrites {
+            pendingWrite.tryCancelBeforeWrite()
+        }
+        pendingFileWrites.removeAll()
         for box in activeNotices {
             box.notice?.removeFromSuperview()
         }
@@ -82,6 +111,10 @@ final class DiagramExportBridge {
             lastExternalRequestID = 0
             nextCopyAttemptToken = 0
             latestCopyAttemptToken = 0
+            for pendingWrite in pendingFileWrites {
+                pendingWrite.tryCancelBeforeWrite()
+            }
+            pendingFileWrites.removeAll()
             for box in activeNotices {
                 box.notice?.removeFromSuperview()
             }
@@ -187,23 +220,39 @@ final class DiagramExportBridge {
                         }
                     } else if let destination {
                         // Perform blocking file write + readback verification off the main thread (H8-06).
+                        // Share a cancellation/claim state with `fileWriteQueue` so retired queued writes
+                        // never overwrite destination, while already-claimed writes report their true outcome (Q9-05).
                         let writer = self.fileWriter
+                        let writeToken = PendingFileWrite()
+                        self.pendingFileWrites.append(writeToken)
                         self.fileWriteQueue.async { [weak self, weak webView] in
+                            guard writeToken.tryClaimForWrite() else {
+                                DispatchQueue.main.async {
+                                    self?.pendingFileWrites.removeAll { $0 === writeToken }
+                                    reply("cancelled")
+                                }
+                                return
+                            }
                             let writeResult = Result { try writer(data, destination) }
                             DispatchQueue.main.async {
-                                guard let self else { return }
+                                guard let self else {
+                                    if case .success = writeResult { reply("saved") } else { reply("failed") }
+                                    return
+                                }
+                                self.pendingFileWrites.removeAll { $0 === writeToken }
                                 let currentAfterWrite = isCurrent() && self.scope == generation
                                 switch writeResult {
                                 case .success:
                                     if currentAfterWrite {
                                         notice?.removeFromSuperview()
-                                        reply("saved")
-                                    } else {
-                                        reply("cancelled")
                                     }
+                                    reply("saved")
                                 case .failure(let error):
-                                    guard currentAfterWrite else { reply("cancelled"); return }
-                                    presentFailure(error, in: webView, attemptToken: attemptToken)
+                                    if currentAfterWrite {
+                                        presentFailure(error, in: webView, attemptToken: attemptToken)
+                                    } else {
+                                        reply("failed")
+                                    }
                                 }
                             }
                         }

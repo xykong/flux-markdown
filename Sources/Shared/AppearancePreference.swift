@@ -195,6 +195,25 @@ public class AppearancePreference: ObservableObject {
 
     static let baseFontSizeRange: ClosedRange<Double> = ErrorIncident.baseFontSizeRange
     static let finderPaneFontSizeRange: ClosedRange<Double> = ErrorIncident.finderPaneFontSizeRange
+    static let defaultBaseFontSize: Double = 14
+    static let defaultFinderPaneFontSize: Double = 13
+    static let defaultCodeHighlightTheme: String = "default"
+
+    static func validatedBaseFontSize(_ raw: Any?) -> Double {
+        validatedFontSize(raw, range: baseFontSizeRange, defaultValue: defaultBaseFontSize)
+    }
+
+    static func validatedCodeHighlightTheme(_ raw: Any?) -> String {
+        guard let str = raw as? String, !str.isEmpty else { return defaultCodeHighlightTheme }
+        return str
+    }
+
+    static func validatedBool(_ raw: Any?, defaultValue: Bool) -> Bool {
+        guard let raw else { return defaultValue }
+        if let b = raw as? Bool { return b }
+        if let n = raw as? NSNumber { return n.boolValue }
+        return defaultValue
+    }
 
     private static func validatedFontSize(_ raw: Any?, range: ClosedRange<Double>, defaultValue: Double) -> Double {
         let parsed: Double?
@@ -220,10 +239,10 @@ public class AppearancePreference: ObservableObject {
 
     public var baseFontSize: Double {
         get {
-            Self.validatedFontSize(sharedStore.object(forKey: baseFontSizeKey), range: Self.baseFontSizeRange, defaultValue: 14)
+            Self.validatedBaseFontSize(sharedStore.object(forKey: baseFontSizeKey))
         }
         set {
-            let sanitized = Self.validatedFontSize(newValue, range: Self.baseFontSizeRange, defaultValue: 14)
+            let sanitized = Self.validatedBaseFontSize(newValue)
             objectWillChange.send()
             recordSetting(key: baseFontSizeKey, newValue: sanitized, source: .settings)
             sharedStore.set(sanitized, forKey: baseFontSizeKey)
@@ -232,7 +251,7 @@ public class AppearancePreference: ObservableObject {
     }
 
     public var codeHighlightTheme: String {
-        get { sharedStore.string(forKey: codeHighlightThemeKey) ?? "default" }
+        get { Self.validatedCodeHighlightTheme(sharedStore.object(forKey: codeHighlightThemeKey)) }
         set {
             objectWillChange.send()
             recordSetting(key: codeHighlightThemeKey, newValue: newValue, source: .settings)

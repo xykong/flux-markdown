@@ -6,6 +6,8 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
 
     private let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "RendererBundleSchemeHandler")
     private let rootDirectory: URL
+    private let taskLock = NSLock()
+    private var activeTasks: [ObjectIdentifier: UUID] = [:]
 
     init(rootDirectory: URL) {
         self.rootDirectory = rootDirectory.standardizedFileURL.resolvingSymlinksInPath()
@@ -19,31 +21,64 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
         self.init(rootDirectory: indexURL.deletingLastPathComponent())
     }
 
+    private func isTaskActive(_ key: ObjectIdentifier, token: UUID) -> Bool {
+        taskLock.lock()
+        defer { taskLock.unlock() }
+        return activeTasks[key] == token
+    }
+
+    private func claimTerminalDelivery(_ key: ObjectIdentifier, token: UUID) -> Bool {
+        taskLock.lock()
+        defer { taskLock.unlock() }
+        guard activeTasks[key] == token else { return false }
+        activeTasks.removeValue(forKey: key)
+        return true
+    }
+
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        let key = ObjectIdentifier(urlSchemeTask)
+        let token = UUID()
+        taskLock.lock()
+        activeTasks[key] = token
+        taskLock.unlock()
+
         guard let url = urlSchemeTask.request.url,
               let fileURL = resolveContainedFileURL(from: url) else {
-            urlSchemeTask.didFailWithError(NSError(
-                domain: "RendererBundleSchemeHandler",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Renderer resource not found or outside bundle"]
-            ))
+            if claimTerminalDelivery(key, token: token) {
+                urlSchemeTask.didFailWithError(NSError(
+                    domain: "RendererBundleSchemeHandler",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "Renderer resource not found or outside bundle"]
+                ))
+            }
             return
         }
 
         do {
             let data = try Data(contentsOf: fileURL)
             let response = buildResponse(for: url, fileURL: fileURL, data: data)
+            // Recheck task ownership around each synchronous WebKit callback so a synchronous `stop`
+            // invoked during `didReceive(response)` or `didReceive(data)` halts further delivery (Q9-14).
+            guard isTaskActive(key, token: token) else { return }
             urlSchemeTask.didReceive(response)
+            guard isTaskActive(key, token: token) else { return }
             urlSchemeTask.didReceive(data)
+            guard claimTerminalDelivery(key, token: token) else { return }
             urlSchemeTask.didFinish()
         } catch {
             let nsError = error as NSError
             os_log("Failed to load renderer resource %{private}@ (domain=%{public}@ code=%ld)", log: logger, type: .error, fileURL.lastPathComponent, nsError.domain, nsError.code)
-            urlSchemeTask.didFailWithError(error)
+            if claimTerminalDelivery(key, token: token) {
+                urlSchemeTask.didFailWithError(error)
+            }
         }
     }
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        let key = ObjectIdentifier(urlSchemeTask)
+        taskLock.lock()
+        activeTasks.removeValue(forKey: key)
+        taskLock.unlock()
         os_log("Stopped renderer resource load: %{private}@", log: logger, type: .debug, urlSchemeTask.request.url?.path ?? "unknown")
     }
 

@@ -1387,6 +1387,9 @@ enum PreviewFileReader {
         var prefixScanBounded: Bool = false
         /// Detected text encoding of the document.
         var encoding: String.Encoding = .utf8
+        /// True when decoding dropped 1–3 incomplete trailing UTF-8 bytes (e.g. a growing UTF-8 stream
+        /// or an ambiguous unencoded ending like `43 61 66 E9` without a known encoding; Q9-20).
+        var hasIncompleteTrailingSequence: Bool = false
         /// Exact raw file bytes when the entire file fit within the preview limit (non-truncated),
         /// enabling byte-faithful reload synchronization for TSV documents without a second read (H8-04).
         var rawData: Data? = nil
@@ -1501,6 +1504,7 @@ enum PreviewFileReader {
         _ url: URL,
         window: Int,
         previous: Snapshot? = nil,
+        preferredEncoding: String.Encoding? = nil,
         rejectSymlink: Bool = false,
         maxPrefixScanBytes: UInt64 = defaultMaxPrefixScanBytes,
         shouldCancel: (() -> Bool)? = nil
@@ -1671,29 +1675,54 @@ enum PreviewFileReader {
         try file.seek(toOffset: chosen.byte)
         let data = try file.read(upToCount: Int(size - chosen.byte)) ?? Data()
 
+        let inheritedEncoding: String.Encoding? = {
+            guard let prev = previous,
+                  prev.revision.device == revision.device,
+                  prev.revision.inode == revision.inode,
+                  !prev.hasIncompleteTrailingSequence,
+                  prev.encoding != .utf8 else { return nil }
+            return prev.encoding
+        }()
+        let resolvedKnownEncoding = preferredEncoding ?? detectedEncoding ?? inheritedEncoding
+
         let decodedText: String
         let finalEncoding: String.Encoding
-        if let known = detectedEncoding, known != .utf8 {
+        var hasIncompleteTrailingSequence = false
+        if let known = resolvedKnownEncoding, known != .utf8 {
             decodedText = try DocumentTextDecoder.decode(
                 data,
                 using: known,
                 truncatedStart: cutMidLine,
-                truncatedEnd: !DocumentTextDecoder.isSingleByteLegacyEncoding(known)
+                truncatedEnd: cut > 0 && !DocumentTextDecoder.isSingleByteLegacyEncoding(known)
             )
             finalEncoding = known
         } else if cut == 0 {
-            // Whole file fits inside the window: prefer non-truncated decode first so complete
-            // legacy text (such as Windows-1252 "Café") is not mistaken for a partial UTF-8 scalar,
-            // falling back to truncated UTF-8 only when an incomplete trailing sequence is present.
-            if let complete = try? DocumentTextDecoder.decode(data, truncated: false) {
+            if preferredEncoding == .utf8 {
+                if let strictUTF8 = try? DocumentTextDecoder.decode(data, using: .utf8, truncatedStart: false, truncatedEnd: false) {
+                    decodedText = strictUTF8
+                    finalEncoding = .utf8
+                } else {
+                    let partial = try DocumentTextDecoder.decode(data, using: .utf8, truncatedStart: false, truncatedEnd: true)
+                    decodedText = partial
+                    finalEncoding = .utf8
+                    hasIncompleteTrailingSequence = true
+                }
+            } else if let complete = try? DocumentTextDecoder.decode(data, truncated: false) {
+                // Whole file fits inside the window and decodes cleanly without dropping trailing bytes.
                 decodedText = complete.text
                 finalEncoding = complete.encoding
             } else {
+                // Without encoding metadata, a trailing high byte such as `43 61 66 E9` is inherently
+                // ambiguous between a complete Windows-1252 character ("Café") and the leading byte of
+                // a partial UTF-8 scalar being appended. Keep that ambiguity explicit via
+                // `hasIncompleteTrailingSequence` rather than presenting a silently shortened complete
+                // snapshot; callers with a known encoding pass `preferredEncoding` or `previous` (Q9-20).
                 let partial = try DocumentTextDecoder.decode(data, truncated: true)
                 decodedText = partial.text
                 finalEncoding = partial.encoding
+                hasIncompleteTrailingSequence = true
             }
-        } else if detectedEncoding == .utf8 && chosen.byte > 0 {
+        } else if resolvedKnownEncoding == .utf8 && chosen.byte > 0 {
             // Confirmed nonzero UTF-8 tail slice: never strip an interior U+FEFF as a file BOM (Q7-11).
             decodedText = try DocumentTextDecoder.decode(
                 data,
@@ -1702,6 +1731,7 @@ enum PreviewFileReader {
                 truncatedEnd: true
             )
             finalEncoding = .utf8
+            hasIncompleteTrailingSequence = !cutMidLine && String(data: data, encoding: .utf8) == nil
         } else if chosen.byte > 0 {
             // Pure-ASCII prefix with nonzero tail: try strict UTF-8 without BOM stripping first so
             // an interior U+FEFF is preserved (Q7-11), falling back to legacy detection if non-UTF-8.
@@ -1713,6 +1743,7 @@ enum PreviewFileReader {
             ) {
                 decodedText = utf8
                 finalEncoding = .utf8
+                hasIncompleteTrailingSequence = !cutMidLine && String(data: data, encoding: .utf8) == nil
             } else {
                 let decoded = try DocumentTextDecoder.decode(data, truncated: true)
                 decodedText = decoded.text
@@ -1722,6 +1753,7 @@ enum PreviewFileReader {
             let decoded = try DocumentTextDecoder.decode(data, truncated: true)
             decodedText = decoded.text
             finalEncoding = decoded.encoding
+            hasIncompleteTrailingSequence = true
         }
 
         return Snapshot(
@@ -1733,7 +1765,8 @@ enum PreviewFileReader {
             tailCheckpoint: checkpoint,
             bytesScanned: bytesReadForScan,
             prefixScanBounded: prefixScanBounded,
-            encoding: finalEncoding
+            encoding: finalEncoding,
+            hasIncompleteTrailingSequence: hasIncompleteTrailingSequence
         )
     }
 

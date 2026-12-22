@@ -478,8 +478,8 @@ enum HTMLExportAssembler {
         shouldCancel: (() -> Bool)? = nil,
         readResource: ((AuthorizedLocalResource, Int, (() -> Bool)?) throws -> Data)? = nil
     ) -> Result<String, RendererExportFailure> {
-        var totalBytes = package.html.utf8.count
-        guard totalBytes <= maxTotalOutputBytes else {
+        let inputBytes = package.html.utf8.count
+        guard inputBytes <= maxTotalOutputBytes else {
             return .failure(.budgetExceeded)
         }
         if package.slots.isEmpty {
@@ -496,6 +496,17 @@ enum HTMLExportAssembler {
         ) else {
             if shouldCancel?() == true { return .failure(.documentChanged) }
             return .failure(.renderFailed)
+        }
+
+        // Subtract all verified unique token lengths ONCE before accumulating replacement bytes
+        // so the output budget check is strictly independent of slot order (Q9-22).
+        let totalTokenBytes = package.slots.reduce(0) { $0 + $1.token.utf8.count }
+        guard totalTokenBytes <= inputBytes else {
+            return .failure(.renderFailed)
+        }
+        var totalBytes = inputBytes - totalTokenBytes
+        guard totalBytes <= maxTotalOutputBytes else {
+            return .failure(.budgetExceeded)
         }
 
         let perImageLimit = Int(min(snapshot.limits.maxImageBytes, UInt64(maxTotalOutputBytes)))
@@ -516,9 +527,7 @@ enum HTMLExportAssembler {
                 return .failure(.renderFailed)
             }
 
-            let tokenBytes = slot.token.utf8.count
-            let baseBytesWithoutToken = max(0, totalBytes - tokenBytes)
-            let slotMaxBytes = maxTotalOutputBytes - baseBytesWithoutToken
+            let slotMaxBytes = maxTotalOutputBytes - totalBytes
             guard slotMaxBytes >= 0 else {
                 return .failure(.budgetExceeded)
             }
@@ -629,12 +638,11 @@ enum HTMLExportAssembler {
                 if slot.required {
                     return .failure(firstFailure ?? .missingResource)
                 }
-                totalBytes = baseBytesWithoutToken
                 planned.append(PlannedReplacement(range: tokenRange, value: ""))
                 continue
             }
 
-            let (nextTotal, overflow) = baseBytesWithoutToken.addingReportingOverflow(slotBytes)
+            let (nextTotal, overflow) = totalBytes.addingReportingOverflow(slotBytes)
             if overflow || nextTotal > maxTotalOutputBytes {
                 return .failure(.budgetExceeded)
             }

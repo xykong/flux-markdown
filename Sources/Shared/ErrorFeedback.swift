@@ -540,6 +540,16 @@ enum ErrorFeedback {
         }
     }
 
+    /// Serial I/O queue for consuming Quick Look handoff and document transfer files off the main thread (Q9-16).
+    private static let handoffReceiveQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackHandoffReceive", qos: .userInitiated)
+    /// Test hook invoked on `handoffReceiveQueue` right before consuming a file-backed handoff (Q9-16).
+    static var beforeHandoffConsumeForTesting: (() -> Void)?
+
+    /// Test helper: drains pending async handoff-receive disk operations deterministically.
+    static func waitForHandoffReceiveQueueForTesting() {
+        handoffReceiveQueue.sync {}
+    }
+
     static func receive(
         _ url: URL,
         handoffDirectory: URL = IncidentDocumentTransfer.directory,
@@ -562,48 +572,65 @@ enum ErrorFeedback {
             report(draft, review: review)
         }
         if items[0].name == "handoff" {
-            // Single-use private handoff file. Because the receiving app cannot independently
-            // authenticate the local file writer without a live broker exchange, assign a fresh
-            // incident identity (never merging into an existing local draft) and always require review.
-            guard let token = UUID(uuidString: value),
-                  let request = try? IncidentFeedbackHandoff.consume(token: token, in: handoffDirectory) else {
-                // Surface host-side recovery instead of silently dropping an expired/unreadable handoff (Q7-19).
+            // Recognize the URL synchronously and consume the file-backed handoff + optional document
+            // transfer on a serial I/O queue so a contending broker writer never blocks AppKit event handling (Q9-16).
+            guard let token = UUID(uuidString: value) else {
                 let incident = capture(.quickLook, reason: .operationFailed, stage: "handoff-expired")
                 let fallbackDraft = IncidentDraft(incident)
                 fallbackDraft.handoffMaterialUnavailableNotice = text("The Quick Look feedback handoff expired or could not be read. You can still describe the issue and continue here.")
                 presentHandoffFailure(fallbackDraft)
                 return true
             }
-            let freshIncident = request.incident.withFreshIdentity()
-            let draft = IncidentDraft(freshIncident)
-            draft.includeDiagnostics = request.includeDiagnostics
-            draft.notes = request.notes
-            if let transferToken = request.transferToken {
-                if let transfer = try? IncidentDocumentTransfer.consume(token: transferToken, in: handoffDirectory),
-                   transfer.request.incident.id == request.incident.id {
-                    draft.materialContext = FeedbackMaterialContext(
-                        document: transfer.document,
-                        sample: transfer.sample,
-                        originalURL: nil,
-                        provenance: "captured-quicklook-render-input",
-                        displayName: transfer.displayName
-                    )
-                } else {
-                    // Explain clearly when requested Quick Look document material could not be consumed (Q7-19).
-                    draft.handoffMaterialUnavailableNotice = text("The attached Quick Look document expired or could not be transferred. Choose the file again or continue without it.")
+            let preConsumeHook = beforeHandoffConsumeForTesting
+            handoffReceiveQueue.async {
+                preConsumeHook?()
+                let consumedRequest = try? IncidentFeedbackHandoff.consume(token: token, in: handoffDirectory)
+                var consumedTransfer: IncidentDocumentTransfer? = nil
+                var transferFailed = false
+                if let request = consumedRequest, let transferToken = request.transferToken {
+                    if let transfer = try? IncidentDocumentTransfer.consume(token: transferToken, in: handoffDirectory),
+                       transfer.request.incident.id == request.incident.id {
+                        consumedTransfer = transfer
+                    } else {
+                        transferFailed = true
+                    }
+                }
+                DispatchQueue.main.async {
+                    guard let request = consumedRequest else {
+                        let incident = capture(.quickLook, reason: .operationFailed, stage: "handoff-expired")
+                        let fallbackDraft = IncidentDraft(incident)
+                        fallbackDraft.handoffMaterialUnavailableNotice = text("The Quick Look feedback handoff expired or could not be read. You can still describe the issue and continue here.")
+                        presentHandoffFailure(fallbackDraft)
+                        return
+                    }
+                    let freshIncident = request.incident.withFreshIdentity()
+                    let draft = IncidentDraft(freshIncident)
+                    draft.includeDiagnostics = request.includeDiagnostics
+                    draft.notes = request.notes
+                    if let transfer = consumedTransfer {
+                        draft.materialContext = FeedbackMaterialContext(
+                            document: transfer.document,
+                            sample: transfer.sample,
+                            originalURL: nil,
+                            provenance: "captured-quicklook-render-input",
+                            displayName: transfer.displayName
+                        )
+                    } else if transferFailed {
+                        draft.handoffMaterialUnavailableNotice = text("The attached Quick Look document expired or could not be transferred. Choose the file again or continue without it.")
+                    }
+                    // Only enable document attachment by default when actual document material was transferred (S5-26).
+                    draft.includeDocument = (draft.materialContext?.document != nil) && (request.includeDocument ?? true)
+                    if request.materialReview == true {
+                        if draft.materialContext == nil {
+                            draft.materialContext = FeedbackMaterialContext(document: nil, sample: request.sample, originalURL: nil, provenance: "user-reviewed-fragment", mode: "sample")
+                        }
+                        materialPresenter?(draft)
+                        return
+                    }
+                    if request.followUp == true { showFollowUp?(); return }
+                    dispatchReport(draft, true)
                 }
             }
-            // Only enable document attachment by default when actual document material was transferred (S5-26).
-            draft.includeDocument = (draft.materialContext?.document != nil) && (request.includeDocument ?? true)
-            if request.materialReview == true {
-                if draft.materialContext == nil {
-                    draft.materialContext = FeedbackMaterialContext(document: nil, sample: request.sample, originalURL: nil, provenance: "user-reviewed-fragment", mode: "sample")
-                }
-                materialPresenter?(draft)
-                return true
-            }
-            if request.followUp == true { showFollowUp?(); return true }
-            dispatchReport(draft, true)
             return true
         }
         // Unauthenticated external URL: assign fresh identity, ignore caller transferToken, never merge

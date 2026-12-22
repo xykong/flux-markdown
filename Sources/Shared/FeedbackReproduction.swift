@@ -113,17 +113,16 @@ enum FeedbackReproduction {
     }
 
     static func relativeName(_ reference: String) -> String? {
-        // Strip valid trailing image query/fragment suffixes (`lake.png?v=2`, `map.svg#detail`)
-        // using the exact same rule as preview image resolution while preserving literal `?`/`#` in filenames (S5-21).
+        // Use the exact same trailing image suffix stripper and lenient one-pass percent decoder
+        // as preview resolution so encoded punctuation (`plot%231.png` -> `plot#1.png`) and stray
+        // `%` characters (`100%.png`) remain selectable in reproduction archives (S5-21, Q9-21).
         let baseReference = MarkdownImageDataCollector.stripLocalImageSuffix(reference)
-        guard let decoded = baseReference.removingPercentEncoding,
-              !decoded.isEmpty,
+        let decoded = MarkdownImageDataCollector.decodePercentEscapesLenient(baseReference)
+        guard !decoded.isEmpty,
               !decoded.hasPrefix("/"),
               !decoded.contains(":"),
               !decoded.contains("\\"),
-              !decoded.contains("\0"),
-              !decoded.contains("#"),
-              !decoded.contains("?") else { return nil }
+              !decoded.contains("\0") else { return nil }
         let parts = decoded.split(separator: "/", omittingEmptySubsequences: false).filter { $0 != "." }
         guard !parts.isEmpty, parts.allSatisfy({ !$0.isEmpty && $0 != ".." }), decoded.utf8.count < 1024 else { return nil }
         let result = parts.joined(separator: "/")

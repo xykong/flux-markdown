@@ -343,20 +343,21 @@ final class Round8SharedAndQuickLookTests: XCTestCase {
         try other.associate(incident: id, candidates: [issue20], manual: true)
         other.mergeRecoveredDiskHistory(base) // primary = #10, conflict = #20
 
-        // Session B switches to #20 and saves to disk.
-        var diskAfterB = other
-        _ = try diskAfterB.resolveIssueConflict(incident: id, adoptConflicting: true)
-        XCTAssertEqual(diskAfterB.reports.first?.issue?.number, 20)
-        XCTAssertNil(diskAfterB.reports.first?.conflictingIssue)
+        // Case 1 (Q8-10): Disk has an UNRESOLVED swapped conflict pair (primary = #20, conflicting = #10).
+        // Conditional resolution with explicit chosen=#10 honors #10 instead of blindly keeping disk primary #20!
+        var diskWith20 = FeedbackFollowUpState()
+        diskWith20.register(incident: id, date: t0)
+        try diskWith20.associate(incident: id, candidates: [issue20], manual: true)
+        var swappedUnresolvedDisk = base
+        swappedUnresolvedDisk.mergeRecoveredDiskHistory(diskWith20) // base (#10) merged onto disk (#20) -> primary=#20, conflict=#10
+        XCTAssertEqual(swappedUnresolvedDisk.reports.first?.issue?.number, 20)
+        XCTAssertEqual(swappedUnresolvedDisk.reports.first?.conflictingIssue?.number, 10)
 
-        // Session A chose Keep #10 (before B saved): resolution explicitly encodes chosen=#10!
         var sessionA = other
         let resolutionA = try XCTUnwrap(try sessionA.resolveIssueConflict(incident: id, adoptConflicting: false))
         XCTAssertEqual(resolutionA.chosenIssueNumber, 10)
 
-        // When A merges against diskAfterB, disk has #20 and local has #10 -> swapped conflict pair (#20, #10).
-        // Conditional resolution honors A's explicit choice of #10 instead of silently keeping #20!
-        var merged = diskAfterB
+        var merged = swappedUnresolvedDisk
         try merged.mergeAtomicDelta(
             from: sessionA,
             loadedFromDisk: [id],
@@ -365,6 +366,26 @@ final class Round8SharedAndQuickLookTests: XCTestCase {
         )
         XCTAssertEqual(merged.reports.first?.issue?.number, 10)
         XCTAssertNil(merged.reports.first?.conflictingIssue)
+
+        // Case 2 (Q9-01): If Session B already RESOLVED and saved #20 (conflictingIssue == nil),
+        // stale Session A choosing #10 must be rejected with conflictChanged instead of overwriting #20!
+        var diskAfterB = other
+        _ = try diskAfterB.resolveIssueConflict(incident: id, adoptConflicting: true)
+        XCTAssertEqual(diskAfterB.reports.first?.issue?.number, 20)
+        XCTAssertNil(diskAfterB.reports.first?.conflictingIssue)
+
+        var rejectedMerge = diskAfterB
+        XCTAssertThrowsError(try rejectedMerge.mergeAtomicDelta(
+            from: sessionA,
+            loadedFromDisk: [id],
+            untracked: [],
+            conflictResolutions: [id: resolutionA]
+        )) { error in
+            guard case FeedbackStateError.conflictChanged = error else {
+                XCTFail("Expected conflictChanged, got \(error)")
+                return
+            }
+        }
     }
 
     func testQ8_11_LinkingNewIssueClearsObsoleteUnlinkedConflictAcrossAtomicSave() throws {

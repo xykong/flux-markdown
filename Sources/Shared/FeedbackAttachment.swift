@@ -467,7 +467,11 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
 
     /// Receipt-less legacy jobs (missing `uploadState`) MUST default to `.uncertain` so
     /// Delete reconciles with the server and pruning never discards a live server key.
+    /// Any active `uncertainDeletionRequestedAt` keeps non-revoked jobs in `.uncertain` so
+    /// Continue stays blocked until deletion is reconciled (Q9-04).
     var effectiveUploadState: UploadState {
+        if uploadState == .revoked { return .revoked }
+        if uncertainDeletionRequestedAt != nil { return .uncertain }
         if let uploadState { return uploadState }
         return receipt != nil ? .uploaded : .uncertain
     }
@@ -921,7 +925,14 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
 
         let prepared: FeedbackAttachmentJob = try FeedbackAttachmentJournalLock.withLock(root: Self.root, createRoot: true) {
             if var previous = try loadIfPresent(draft.incident.id) {
-                if previous.fingerprint == fingerprint && (previous.sharePublic ?? false) == draft.shareAttachment {
+                // Only reuse an existing persisted ZIP when diagnostics/notes inputs ALSO match what
+                // was archived inside `diagnostics.txt` and no deletion is pending (Q9-02, Q9-04).
+                let diagnosticsInputsMatch = previous.includeDiagnostics == draft.includeDiagnostics
+                    && (!previous.includeDiagnostics || (previous.notes == draft.notes && previous.customDiagnosticsSHA256 == draft.customDiagnosticsDigest))
+                if previous.fingerprint == fingerprint
+                    && (previous.sharePublic ?? false) == draft.shareAttachment
+                    && diagnosticsInputsMatch
+                    && previous.uncertainDeletionRequestedAt == nil {
                     if FileManager.default.fileExists(atPath: previous.zip.path) {
                         let verified = try previous.readVerifiedZIP()
                         var changed = false
@@ -1404,18 +1415,28 @@ actor FeedbackAttachmentCoordinator {
         do {
             let receipt = try await client.upload(bytes, incident: job.incident.id, key: job.key, sharePublic: sharePublic)
             // Durably persist the confirmed receipt via metadata-only CAS (never depends on document.txt).
+            // Preserve a concurrent cross-instance deletion request (`uncertainDeletionRequestedAt`) while
+            // recording the receipt so Delete can now revoke the server object and Continue stays gated (Q9-04).
+            var preservedPendingDeletion = false
             let saved = try FeedbackAttachmentJob.updateMetadataCAS(
                 incident: incident,
                 expectedKey: expectedKey
             ) { current in
                 current.receipt = receipt
-                current.uploadState = .uploaded
-                current.uncertainDeletionRequestedAt = nil
+                if current.uncertainDeletionRequestedAt != nil {
+                    current.uploadState = .uncertain
+                    preservedPendingDeletion = true
+                } else {
+                    current.uploadState = .uploaded
+                }
                 return true
             }
             guard saved != nil else {
                 // Job disappeared or changed unexpectedly; surface persistence failure rather than claiming receipt is saved.
                 throw FeedbackAttachmentError.persistenceFailed
+            }
+            if preservedPendingDeletion {
+                throw FeedbackAttachmentError.busy
             }
             return receipt
         } catch {

@@ -31,9 +31,9 @@ public class UpdateRestorationManager {
     public func saveLastOpenedFile(url: URL) {
         lock.lock()
         restorationGeneration &+= 1
-        lock.unlock()
         store.set(url.path, forKey: lastOpenedFileKey)
         store.synchronize()
+        lock.unlock()
     }
 
     /// Updates the persisted restoration target when a mounted document scene's URL changes
@@ -63,15 +63,36 @@ public class UpdateRestorationManager {
     }
 
     public func clearLastOpenedFile() {
+        // Explicit target clear invalidates any pending delayed restoration attempt (Q9-25).
+        lock.lock()
+        restorationGeneration &+= 1
         store.removeObject(forKey: lastOpenedFileKey)
         store.synchronize()
+        lock.unlock()
     }
 
     /// Clears the persisted last-opened file ONLY if it still matches `expectedPath`,
-    /// preventing a failed restoration of document A from erasing a newly opened document B.
+    /// advancing the generation on explicit user cancellation/override while keeping
+    /// internal failure recovery cleanup separate (`clearStoredPathWithoutInvalidatingGeneration`).
     func clearLastOpenedFile(ifMatchingPath expectedPath: String) {
-        guard store.string(forKey: lastOpenedFileKey) == expectedPath else { return }
-        clearLastOpenedFile()
+        lock.lock()
+        guard store.string(forKey: lastOpenedFileKey) == expectedPath else {
+            lock.unlock()
+            return
+        }
+        restorationGeneration &+= 1
+        store.removeObject(forKey: lastOpenedFileKey)
+        store.synchronize()
+        lock.unlock()
+    }
+
+    private func clearStoredPathWithoutInvalidatingGeneration(ifMatchingPath expectedPath: String) {
+        lock.lock()
+        if store.string(forKey: lastOpenedFileKey) == expectedPath {
+            store.removeObject(forKey: lastOpenedFileKey)
+            store.synchronize()
+        }
+        lock.unlock()
     }
 
     public func markUpdatePending() {
@@ -97,14 +118,14 @@ public class UpdateRestorationManager {
     }
 
     private func takePendingRestorationSnapshot() -> (path: String, generation: UInt64)? {
+        lock.lock()
+        defer { lock.unlock() }
         guard isUpdatePending() else { return nil }
         clearUpdatePending()
         guard LaunchDocumentRestoration.isEnabled(in: store),
               let path = store.string(forKey: lastOpenedFileKey),
               !path.isEmpty else { return nil }
-        lock.lock()
         let generation = restorationGeneration
-        lock.unlock()
         return (path, generation)
     }
 
@@ -175,7 +196,7 @@ public class UpdateRestorationManager {
                     switch result {
                     case .failure(let error):
                         os_log("Could not resolve the previous document after the update", log: Self.logger, type: .error)
-                        self.clearLastOpenedFile(ifMatchingPath: path)
+                        self.clearStoredPathWithoutInvalidatingGeneration(ifMatchingPath: path)
                         DocumentOpenSupport.captureOpenFailureAsync(error, for: fileURL) { [weak self] incident in
                             self?.presentRestorationFailureIfCurrent(
                                 incident: incident,
@@ -192,7 +213,7 @@ public class UpdateRestorationManager {
                                       LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
                                 if let error {
                                     os_log("Could not reopen the previous document after the update", log: Self.logger, type: .error)
-                                    self.clearLastOpenedFile(ifMatchingPath: path)
+                                    self.clearStoredPathWithoutInvalidatingGeneration(ifMatchingPath: path)
                                     DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { [weak self] incident in
                                         self?.presentRestorationFailureIfCurrent(
                                             incident: incident,

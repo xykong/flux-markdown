@@ -277,6 +277,13 @@ final class HostFileMonitor {
                 self.lastObservedDiskRevision = initialRev
                 onInitialRevision(initialRev)
 
+                // Recheck generation and activity AFTER `onInitialRevision` so calling `stop()` from
+                // the initial callback closes the unadopted descriptor once without installing handles (Q9-24).
+                guard self.monitorGeneration == capturedGen, isStillActive() else {
+                    if fd >= 0 { closeFD(fd) }
+                    return
+                }
+
                 if fd >= 0 {
                     let source = DispatchSource.makeFileSystemObjectSource(
                         fileDescriptor: fd,

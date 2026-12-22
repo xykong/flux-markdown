@@ -71,7 +71,11 @@ struct FeedbackUnreadReply: Identifiable {
     var id: String { "\(issue.number):\(reply.id)" }
     var url: URL { URL(string: "https://github.com/xykong/flux-markdown/issues/\(issue.number)#issuecomment-\(reply.id)")! }
 }
-enum FeedbackStateError: Error { case association, invalidData, conflictChanged }
+enum FeedbackStateError: Error {
+    case association
+    case invalidData
+    case conflictChanged(incidentID: UUID, latestDiskState: FeedbackFollowUpState)
+}
 struct FeedbackFollowUpState: Codable {
     static let maxEncodedBytes = 8 * 1024 * 1024
     static let compactTargetBytes = 7 * 1024 * 1024
@@ -176,9 +180,15 @@ struct FeedbackFollowUpState: Codable {
     }
 
     /// Resolves a recorded issue-association conflict using explicit expected/chosen Issue numbers so
-    /// concurrent saves that swap primary and conflicting slots never select the opposite Issue (Q8-10, H8-16).
+    /// concurrent saves that swap primary and conflicting slots never select the opposite Issue (Q8-10, H8-16, Q9-01).
     mutating func resolveIssueConflict(incident: UUID, resolution: FeedbackConflictResolution) throws {
-        guard let index = reports.firstIndex(where: { $0.incident == incident }) else { return }
+        let untouched = self
+        guard let index = reports.firstIndex(where: { $0.incident == incident }) else {
+            if resolution.chosenIssueNumber != nil {
+                throw FeedbackStateError.conflictChanged(incidentID: incident, latestDiskState: untouched)
+            }
+            return
+        }
         let currentPrimary = reports[index].issue
         let currentConflict = reports[index].conflictingIssue
 
@@ -186,7 +196,7 @@ struct FeedbackFollowUpState: Codable {
             // Dismissing a duplicate conflict on an unlinked report.
             if currentConflict == nil { return }
             guard currentPrimary == nil, currentConflict?.number == resolution.expectedConflictingIssueNumber else {
-                throw FeedbackStateError.conflictChanged
+                throw FeedbackStateError.conflictChanged(incidentID: incident, latestDiskState: untouched)
             }
             reports[index].conflictingIssue = nil
             compactForStorage()
@@ -200,12 +210,12 @@ struct FeedbackFollowUpState: Codable {
 
         // Verify the live pair still consists of the exact expected pair (in either order if swapped concurrently).
         guard let currentPrimary, let currentConflict else {
-            throw FeedbackStateError.conflictChanged
+            throw FeedbackStateError.conflictChanged(incidentID: incident, latestDiskState: untouched)
         }
         let expectedSet = Set([resolution.expectedPrimaryIssueNumber, resolution.expectedConflictingIssueNumber].compactMap { $0 })
         let liveSet = Set([currentPrimary.number, currentConflict.number])
         guard expectedSet.count == 2, liveSet == expectedSet else {
-            throw FeedbackStateError.conflictChanged
+            throw FeedbackStateError.conflictChanged(incidentID: incident, latestDiskState: untouched)
         }
 
         if currentPrimary.number == chosenNumber {
@@ -214,7 +224,7 @@ struct FeedbackFollowUpState: Codable {
             return
         }
         guard currentConflict.number == chosenNumber else {
-            throw FeedbackStateError.conflictChanged
+            throw FeedbackStateError.conflictChanged(incidentID: incident, latestDiskState: untouched)
         }
         guard !reports.contains(where: { $0.incident != incident && $0.issue?.number == currentConflict.number }) else {
             throw FeedbackStateError.association
@@ -254,7 +264,9 @@ struct FeedbackFollowUpState: Codable {
 
     /// Merges an instance's local session mutations into the freshly locked on-disk state (`self`)
     /// without clobbering concurrent writes or resurrecting reports untracked by another instance (H6-09).
-    /// Throws if a conditional conflict resolution encounters an incompatible concurrent change (Q8-10, H8-16).
+    /// Validates and applies every pending conflict resolution against the UNTOUCHED locked disk state
+    /// BEFORE merging local state so a stale local choice can never recreate a resolved conflict or
+    /// overwrite another instance's accepted primary Issue and unread replies (Q9-01, H9-03).
     mutating func mergeAtomicDelta(
         from local: FeedbackFollowUpState,
         loadedFromDisk: Set<UUID>,
@@ -262,17 +274,37 @@ struct FeedbackFollowUpState: Codable {
         conflictResolutions: [UUID: FeedbackConflictResolution] = [:],
         clearedUnlinkedConflicts: [UUID: Int] = [:]
     ) throws {
-        let onDiskIDs = Set(reports.map(\.incident))
+        let untouchedDisk = self
+        var resolvedDisk = self
+        for conflictID in conflictResolutions.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
+            guard let resolution = conflictResolutions[conflictID] else { continue }
+            do {
+                try resolvedDisk.resolveIssueConflict(incident: conflictID, resolution: resolution)
+            } catch FeedbackStateError.conflictChanged(let failedID, _) {
+                throw FeedbackStateError.conflictChanged(incidentID: failedID, latestDiskState: untouchedDisk)
+            }
+        }
+
+        let onDiskIDs = Set(resolvedDisk.reports.map(\.incident))
         var filteredLocal = local
         filteredLocal.reports.removeAll { report in
             loadedFromDisk.contains(report.incident) && !onDiskIDs.contains(report.incident)
         }
-        filteredLocal.mergeRecoveredDiskHistory(self, clearedUnlinkedConflicts: clearedUnlinkedConflicts)
+        // For incidents whose conflict was just validated and resolved on `resolvedDisk`, ensure
+        // local state only contributes replies/acks for the exact accepted Issue and never reintroduces
+        // a divergent primary or stale conflict.
+        for (conflictID, resolution) in conflictResolutions {
+            if let localIdx = filteredLocal.reports.firstIndex(where: { $0.incident == conflictID }) {
+                if filteredLocal.reports[localIdx].issue?.number != resolution.chosenIssueNumber {
+                    filteredLocal.reports.remove(at: localIdx)
+                } else {
+                    filteredLocal.reports[localIdx].conflictingIssue = nil
+                }
+            }
+        }
+        filteredLocal.mergeRecoveredDiskHistory(resolvedDisk, clearedUnlinkedConflicts: clearedUnlinkedConflicts)
         for removedID in untracked {
             filteredLocal.untrack(incident: removedID)
-        }
-        for (conflictID, resolution) in conflictResolutions {
-            try filteredLocal.resolveIssueConflict(incident: conflictID, resolution: resolution)
         }
         self = filteredLocal
         compactForStorage()

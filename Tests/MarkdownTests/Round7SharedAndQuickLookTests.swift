@@ -714,13 +714,15 @@ final class Round7SharedAndQuickLookTests: XCTestCase {
         let url = try XCTUnwrap(URL(string: "markdownpreview://report-error?handoff=\(expiredToken.uuidString)"))
 
         var recoveredDraft: IncidentDraft?
+        let expiredDelivered = expectation(description: "expired handoff recovery delivered")
         let handled = ErrorFeedback.receive(
             url,
             handoffDirectory: dir,
-            reportHandler: { draft, _ in recoveredDraft = draft },
-            handoffFailureHandler: { draft in recoveredDraft = draft }
+            reportHandler: { draft, _ in recoveredDraft = draft; expiredDelivered.fulfill() },
+            handoffFailureHandler: { draft in recoveredDraft = draft; expiredDelivered.fulfill() }
         )
         XCTAssertTrue(handled)
+        wait(for: [expiredDelivered], timeout: 5.0)
         let draft = try XCTUnwrap(recoveredDraft, "Expired handoff must surface a recovery draft instead of silently dropping")
         XCTAssertEqual(draft.incident.stage, "handoff-expired")
         XCTAssertNotNil(draft.handoffMaterialUnavailableNotice)
@@ -738,15 +740,18 @@ final class Round7SharedAndQuickLookTests: XCTestCase {
         let validURL = try XCTUnwrap(URL(string: "markdownpreview://report-error?handoff=\(token.uuidString)"))
         var openedDraft: IncidentDraft?
         var forcedReview = false
+        let validDelivered = expectation(description: "valid handoff delivered")
         let handled2 = ErrorFeedback.receive(
             validURL,
             handoffDirectory: dir,
             reportHandler: { d, review in
                 openedDraft = d
                 forcedReview = review
+                validDelivered.fulfill()
             }
         )
         XCTAssertTrue(handled2)
+        wait(for: [validDelivered], timeout: 5.0)
         XCTAssertTrue(forcedReview)
         let d2 = try XCTUnwrap(openedDraft)
         XCTAssertEqual(d2.notes, "my note")

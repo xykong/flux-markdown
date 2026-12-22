@@ -104,20 +104,19 @@ enum WebRendererHost {
 
         /// Builds an immutable rendering preference snapshot purely from a non-migrating read-only
         /// disk read WITHOUT initializing `AppearancePreference.shared`, creating directories, or
-        /// running App Group migration (H8-08). Safe for CLI PDF export and noninteractive modes.
+        /// running App Group migration (H8-08). Uses the exact same pure defaults and validation
+        /// helpers as `AppearancePreference` so fresh CLI and interactive renders always match (Q9-26, H9-40).
         static func readOnly(from fileURL: URL? = nil, fontSizeOverride: Double? = nil) -> RenderingPreferences {
             let dict = SharedPreferenceStore.readOnlySnapshot(from: fileURL)
-            let rawBaseFont = (dict["baseFontSize"] as? NSNumber)?.doubleValue ?? 16.0
-            let clampedBaseFont = min(max(rawBaseFont, AppearancePreference.baseFontSizeRange.lowerBound), AppearancePreference.baseFontSizeRange.upperBound)
-            let effectiveFont = fontSizeOverride ?? (rawBaseFont.isFinite ? clampedBaseFont : 16.0)
-            let highlight = (dict["codeHighlightTheme"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "github"
-            let enableMermaid = (dict["enableMermaid"] as? Bool) ?? true
-            let enableKatex = (dict["enableKatex"] as? Bool) ?? true
-            let enableEmoji = (dict["enableEmoji"] as? Bool) ?? true
-            let enableTypst = (dict["enableTypst"] as? Bool) ?? true
-            let collapseBlockquotes = (dict["collapseBlockquotesByDefault"] as? Bool) ?? false
-            let showLineNumbers = (dict["showLineNumbers"] as? Bool) ?? false
-            let showCopyButtons = (dict["showCopyButtons"] as? Bool) ?? true
+            let effectiveFont = fontSizeOverride ?? AppearancePreference.validatedBaseFontSize(dict["baseFontSize"])
+            let highlight = AppearancePreference.validatedCodeHighlightTheme(dict["codeHighlightTheme"])
+            let enableMermaid = AppearancePreference.validatedBool(dict["enableMermaid"], defaultValue: true)
+            let enableKatex = AppearancePreference.validatedBool(dict["enableKatex"], defaultValue: true)
+            let enableEmoji = AppearancePreference.validatedBool(dict["enableEmoji"], defaultValue: true)
+            let enableTypst = AppearancePreference.validatedBool(dict["enableTypst"], defaultValue: true)
+            let collapseBlockquotes = AppearancePreference.validatedBool(dict["collapseBlockquotesByDefault"], defaultValue: false)
+            let showLineNumbers = AppearancePreference.validatedBool(dict["showLineNumbers"], defaultValue: false)
+            let showCopyButtons = AppearancePreference.validatedBool(dict["showCopyButtons"], defaultValue: true)
             let defaultCopyFormat = DefaultCopyFormat(rawValue: (dict["defaultCopyFormat"] as? String) ?? "")?.rawValue ?? DefaultCopyFormat.richText.rawValue
             let contentsSide = ContentsSidebarSide(rawValue: (dict["contentsSide"] as? String) ?? "")?.rawValue ?? ContentsSidebarSide.right.rawValue
             let uiLanguage = AppearancePreference.validatedUILanguage(dict["uiLanguage"] as? String)

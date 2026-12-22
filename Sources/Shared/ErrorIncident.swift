@@ -415,19 +415,53 @@ struct ErrorIncident: Codable {
 }
 
 final class ErrorIncidentStore {
+    private enum HistoryLoadOutcome {
+        case loaded([ErrorIncident])
+        case absent
+        case unreadableOrInvalid
+    }
+
     private let fileURL: URL?
     private let lock = NSRecursiveLock()
     private var values: [ErrorIncident] = []
+    private var needsHistoryRecovery = false
     private(set) var unavailable = false
     var incidents: [ErrorIncident] { lock.lock(); defer { lock.unlock() }; return values }
+
+    private static func loadHistory(from fileURL: URL) -> HistoryLoadOutcome {
+        var st = stat()
+        let exists = fileURL.withUnsafeFileSystemRepresentation { path -> Bool in
+            guard let path else { return false }
+            return lstat(path, &st) == 0
+        }
+        if !exists {
+            return errno == ENOENT ? .absent : .unreadableOrInvalid
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG, st.st_size <= 65536 else {
+            return .unreadableOrInvalid
+        }
+        guard let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode([ErrorIncident].self, from: data),
+              decoded.count <= 100,
+              decoded.allSatisfy(\.isValid) else {
+            return .unreadableOrInvalid
+        }
+        return .loaded(decoded)
+    }
+
     init(fileURL: URL? = nil) {
         self.fileURL = fileURL
-        guard let fileURL, FileManager.default.fileExists(atPath: fileURL.path) else { return }
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
-           (attrs[.size] as? NSNumber)?.intValue ?? Int.max <= 65536,
-           let data = try? Data(contentsOf: fileURL), let decoded = try? JSONDecoder().decode([ErrorIncident].self, from: data),
-           decoded.count <= 100, decoded.allSatisfy(\.isValid) { values = decoded }
-        else { unavailable = true }
+        guard let fileURL else { return }
+        switch Self.loadHistory(from: fileURL) {
+        case .loaded(let decoded):
+            values = decoded
+        case .absent:
+            break
+        case .unreadableOrInvalid:
+            // Preserve pre-existing unreadable history instead of clobbering it on the first new event (Q9-07).
+            unavailable = true
+            needsHistoryRecovery = true
+        }
     }
     func record(_ incident: ErrorIncident) {
         guard incident.isValid else { return }
@@ -436,12 +470,36 @@ final class ErrorIncidentStore {
         while values.count > 100 { values.removeFirst() }
         persist()
     }
-    func clear() { lock.lock(); defer { lock.unlock() }; values.removeAll(); persist() }
+    func clear() {
+        lock.lock(); defer { lock.unlock() }
+        values.removeAll()
+        needsHistoryRecovery = false
+        persist()
+    }
     private func persist() {
+        guard let fileURL else { return }
+        if needsHistoryRecovery {
+            switch Self.loadHistory(from: fileURL) {
+            case .loaded(let recovered):
+                var merged = recovered
+                for item in values {
+                    merged.removeAll { $0.id == item.id }
+                    merged.append(item)
+                }
+                while merged.count > 100 { merged.removeFirst() }
+                values = merged
+                needsHistoryRecovery = false
+            case .absent:
+                needsHistoryRecovery = false
+            case .unreadableOrInvalid:
+                // Keep new events in memory without overwriting the unreadable pre-existing file (Q9-07).
+                unavailable = true
+                return
+            }
+        }
         do {
             var data = try JSONEncoder().encode(values)
             while data.count > 65536, !values.isEmpty { values.removeFirst(); data = try JSONEncoder().encode(values) }
-            guard let fileURL else { return }
             try PrivateFileWriter.writeAtomic(data, to: fileURL)
             unavailable = false
         } catch { unavailable = true }

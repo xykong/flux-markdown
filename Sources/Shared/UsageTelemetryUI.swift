@@ -95,7 +95,17 @@ final class UsageTelemetrySession {
     /// Pauses reading counters during renderer termination while preserving session identity,
     /// visibility, and view-counted state so same-window recovery resumes seconds without double-counting views.
     func pauseForRendererLoss() { flush(); timer?.invalidate(); timer = nil; ready = false }
-    func stop() { flush(); timer?.invalidate(); timer = nil; ready = false; counted = false; document = nil; hostVisible = false }
+    func stop() {
+        flush()
+        timer?.invalidate()
+        timer = nil
+        ready = false
+        counted = false
+        document = nil
+        hostVisible = false
+        pendingDeferredDisclosure = false
+        view = nil
+    }
     /// Test hook allowing deterministic tick advancement without waiting for a 1s RunLoop timer.
     func simulateTickForTesting(seconds: Int = 1, now: Date = Date()) { sample(seconds: seconds, now: now) }
     deinit {
@@ -175,6 +185,18 @@ final class UsageTelemetrySession {
         bottomOverlayInset = clamped
         disclosureBottomConstraint?.constant = -(8 + clamped)
     }
+    private func isCurrentlyVisibleForDisclosure(in view: NSView) -> Bool {
+        guard ready, document != nil else { return false }
+        if source == "quicklook" {
+            return hostVisible
+        }
+        guard let window = view.window, window.isVisible, !window.isMiniaturized,
+              window.occlusionState.contains(.visible), NSApp.isActive, window.isKeyWindow else {
+            return false
+        }
+        return true
+    }
+
     func handleNoticeVisibilityChanged(in observedView: NSView) {
         guard let view, view === observedView else { return }
         let hasNotice = IncidentNotice.hasVisibleNotice(in: view)
@@ -187,9 +209,18 @@ final class UsageTelemetrySession {
             return
         }
         guard pendingDeferredDisclosure else { return }
+        // Revalidate readiness, active document, visibility, and current installation before
+        // marking first-use disclosure as shown (Q9-15).
+        guard isCurrentlyVisibleForDisclosure(in: view) else { return }
         guard let state = telemetry.readSnapshot(), state.enabled, !state.disclosed else {
             pendingDeferredDisclosure = false
             return
+        }
+        if generation != state.installationID {
+            pendingSeconds = 0
+            pendingSpans.removeAll(keepingCapacity: true)
+            counted = false
+            generation = state.installationID
         }
         pendingDeferredDisclosure = false
         telemetry.markDisclosed(for: state.installationID)

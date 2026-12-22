@@ -159,6 +159,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal var appearancePreferences: AppearancePreference = PreviewViewController.defaultAppearancePreferencesProvider()
     /// Test-injectable opener for "Open in FluxMarkdown" reading handoffs (defaults to `SearchLaunchClient.openForReading`).
     internal var readingDocumentOpener: (URL, @escaping (Bool) -> Void) -> Void = SearchLaunchClient.openForReading
+    /// Test-injectable revealer for "Reveal in Finder" recovery actions (Q9-10).
+    internal var fileRevealer: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
     /// Test-injectable runner for `callAsyncJavaScript` in `renderPendingMarkdown`.
     internal var asyncScriptRunnerForTesting: ((String, @escaping (Result<Any, Error>) -> Void) -> Void)?
     /// Test-injectable hook called during background image analysis before hopping back to MainActor (S5-06).
@@ -440,9 +442,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 ? PreviewLimitNotice.revealGuidance
                 : nil
             mountedNotice = IncidentNotice.attach(to: view, incident: incident, guidance: revealGuidance, recoveryTitle: PreviewLimitNotice.revealTitle, recovery: { [weak self] in
-                guard let url = self?.currentURL else { return }
+                guard let self, let url = self.currentURL else { return }
                 mountedNotice?.removeFromSuperview()
-                NSWorkspace.shared.activateFileViewerSelecting([url])
+                self.fileRevealer(url)
             }, dismissesOnRecovery: false, onDismiss: onDismiss)
         case .openInApp:
             let guidance = kind == .images ? unreadableImageCause?.guidance
@@ -496,6 +498,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var hasLoadedPreviewFileSize = false
     private var windowStartByte: UInt64 = 0
     private var windowStartLine = 0
+    private var windowStartLineUnknown = false
     private var showsTailWindow: Bool { windowStartByte > 0 }
     /// Leaving the end of a file for its beginning starts at the top, not at the old offset.
     private var scrollToTopAfterRender = false
@@ -523,6 +526,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         hasLoadedPreviewFileSize = true
         windowStartByte = snapshot.startByte
         windowStartLine = snapshot.startLine
+        windowStartLineUnknown = snapshot.prefixScanBounded
     }
 
     private func updateTruncationNotice(_ truncated: Bool, presentIncident: Bool = true) {
@@ -907,12 +911,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         errorRegistry.onRecover = { [weak self] incident in
             guard let self, let url = self.currentURL else { return }
             let capturedDocGen = self.documentGeneration
+            // Apply the shared host size limit BEFORE attempting a reading handoff so oversized
+            // (>32 MiB) documents reveal in Finder instead of launching the host to be rejected (Q9-10).
+            let isBeyondAppLimit = self.hasLoadedPreviewFileSize && self.previewFileSize > UInt64(BoundedFileReader.documentLimit)
+            if PreviewLimitNotice.recovery(for: incident.kind, followAvailable: false, isBeyondAppLimit: isBeyondAppLimit) == .revealInFinder {
+                self.fileRevealer(url)
+                return
+            }
             self.readingDocumentOpener(url) { [weak self] success in
                 guard let self,
                       self.documentGeneration == capturedDocGen,
                       self.currentURL == url else { return }
                 if !success {
-                    let oversized = (incident.kind == .previewLimitBeyondApp) || (self.previewFileSize > UInt64(BoundedFileReader.documentLimit))
+                    let oversized = (incident.kind == .previewLimitBeyondApp) || (self.hasLoadedPreviewFileSize && self.previewFileSize > UInt64(BoundedFileReader.documentLimit))
                     IncidentNotice.attachDocumentHandoffFailure(to: self.view, incident: incident, fileURL: url, isOversized: oversized)
                 }
             }
@@ -1112,6 +1123,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     
     public override func viewWillDisappear() {
         super.viewWillDisappear()
+        // Capture active Follow state BEFORE stopFollowing() clears it so closing a short
+        // followed document (< 2 MiB) never persists the Follow tail scroll offset as normal
+        // reading progress (Q9-19).
+        let wasFollowing = followState.enabled
         documentGeneration += 1
         finishPendingPrepare(CocoaError(.userCancelled))
         finishPendingManualReloads(outcome: .cancelled)
@@ -1162,13 +1177,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             os_log("📊 [viewWillDisappear] Skipping save - no user resize detected or size too small", log: logger, type: .default)
         }
 
-        // An offset in a tail window means nothing for the beginning shown next time.
-        // Check BOTH committed and requested window offsets so leaving Follow before the head DOM commits
-        // never saves the old tail scroll position as the normal document position (Q8-03).
-        if let url = currentURL, !showsTailWindow, !committedShowsTailWindow, !followState.enabled {
+        // An offset in a tail window or an active Follow session means nothing for the beginning shown next time.
+        // Check committed/requested window offsets AND whether Follow was active before stopFollowing() (Q8-03, Q9-19).
+        if let url = currentURL, !showsTailWindow, !committedShowsTailWindow, !wasFollowing, !followState.enabled {
             let log = self.logger
             let preferences = self.appearancePreferences
-            webView?.evaluateJavaScript("window.scrollY || document.documentElement.scrollTop") { result, error in
+            let evalJS: (String, @escaping (Any?, Error?) -> Void) -> Void = evalScriptRunnerForTesting
+                ?? { [weak webView] js, cb in webView?.evaluateJavaScript(js, completionHandler: cb) }
+            evalJS("window.scrollY || document.documentElement.scrollTop") { result, error in
                 if let scrollY = result as? Double, scrollY >= 0 {
                     preferences.setScrollPosition(for: url.path, value: scrollY)
                     os_log("📊 [viewWillDisappear] Saved scroll position: %.0f for %{private}@",
@@ -1698,10 +1714,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         self.prevMarkdown = nil
 
         let feedbackGeneration = errorRegistry.beginDocument()
+        stagedCommittedSnapshot = nil
         diagramExportBridge.retireNotices(forScopeChangedTo: feedbackGeneration)
         let sourceURL = currentURL
         let capturedDocGen = documentGeneration
         let capturedLineOffset = windowStartLine
+        let capturedWindowLineUnknown = windowStartLineUnknown
+        let capturedCanOpenInHostApp = !(hasLoadedPreviewFileSize && previewFileSize > UInt64(BoundedFileReader.documentLimit))
         let capturedPreviewMode = self.currentPreviewMode
         let capturedBaseFont = appearancePreferences.baseFontSize
         let capturedFinderFont = appearancePreferences.finderPaneFontSize
@@ -1727,14 +1746,18 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             "isTruncated": previewIsTruncated,
             "context": capturedPreviewMode == .compact ? "finder" : "quicklook",
             "documentGeneration": feedbackGeneration,
+            "canOpenInHostApp": capturedCanOpenInHostApp,
             "selectionCopy": SelectionCopyBridge.enabled(expanded: capturedPreviewMode != .compact, visible: true, fileExtension: currentURL?.pathExtension),
         ]
-        // Pass active tail window line offset and byte-offset flag so Source view never labels a followed
-        // tail as line 1 or treats middle-of-file `---` as YAML front matter (Q7-10, Q8-04).
-        if capturedLineOffset > 0 {
-            sourceOptionsObject["sourceLineStart"] = capturedLineOffset
-        }
+        // Pass active tail window line offset, bounded-unknown line flag, and byte-offset flag so
+        // Source view never labels a followed tail as line 1 or treats middle-of-file `---` as
+        // YAML front matter (Q7-10, Q8-04, Q9-09).
         if windowStartByte > 0 {
+            if capturedWindowLineUnknown {
+                sourceOptionsObject["sourceLineStartUnknown"] = true
+            } else if capturedLineOffset > 0 {
+                sourceOptionsObject["sourceLineStart"] = capturedLineOffset
+            }
             sourceOptionsObject["windowStartsAfterByteZero"] = true
         }
         // Apply full rendering preference snapshot (fontSize, showLineNumbers, uiLanguage, contentsSide,
@@ -1849,6 +1872,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     return
                 }
                 if ok {
+                    // Commit the source owner's window offset on successful render so switching
+                    // directly from a followed tail to Source restores head position saving (Q9-08).
+                    self.lastCommittedWindowStartByte = sourceOwner.submittedWindowStartByte
                     activeWebView.isHidden = false
                     self.removeResolvedRenderNotices()
                     self.refreshLimitRecovery()
@@ -2064,7 +2090,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         pendingFollowReloadAfterPrepare = false
         currentURLOriginallySymlink = PreviewFileReader.isSymbolicLink(at: url)
 
-        windowStartByte = 0; windowStartLine = 0; scrollToTopAfterRender = false
+        windowStartByte = 0; windowStartLine = 0; windowStartLineUnknown = false; scrollToTopAfterRender = false
         previewFileSize = 0
         hasLoadedPreviewFileSize = false
         lastCommittedPreviewContent = nil
@@ -2342,6 +2368,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let capturedFollowCapability = followEligible
         let capturedWindowStart = windowStartByte
         let capturedWindowLine = windowStartLine
+        let capturedWindowLineUnknown = windowStartLineUnknown
+        let capturedCanOpenInHostApp = !(hasLoadedPreviewFileSize && previewFileSize > UInt64(BoundedFileReader.documentLimit))
         let suppressTailReadingSave = showsTailWindow || followState.enabled
         // Snapshot ReadingJourney options and RenderVersionCounter on MainActor before detaching
         // so background preparation never reads mutable ReadingJourneyStore state concurrently.
@@ -2362,9 +2390,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             // same-file reloads preserve Quick Look text selection protection (S2-09).
             options["documentId"] = capturedURL.map { ReadingJourneyStore.documentID($0) } ?? "quicklook-doc-\(capturedDocGen)"
             options["followFile"] = capturedFollowCapability
+            options["canOpenInHostApp"] = capturedCanOpenInHostApp
             if effectiveAppended != nil { options["followAppendBase"] = baseLength }
             if capturedWindowStart > 0 {
-                options["sourceLineStart"] = capturedWindowLine
+                if capturedWindowLineUnknown {
+                    // Bounded tail lookback does not know the absolute starting line (Q9-09).
+                    options["sourceLineStartUnknown"] = true
+                } else {
+                    options["sourceLineStart"] = capturedWindowLine
+                }
                 // Explicitly indicate a non-zero byte slice even when bounded prefix scan left startLine == 0 (Q8-04).
                 options["windowStartsAfterByteZero"] = true
             }
@@ -3509,7 +3543,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         where notice.failureKind == .reload || notice.failureKind == .fileRead || ([.previewLimit, .previewLimitBeyondApp].contains(notice.failureKind) && !snapshot.isTruncated) {
                         notice.removeFromSuperview()
                     }
-                    let moved = snapshot.startByte != self.windowStartByte || snapshot.startLine != self.windowStartLine
+                    let moved = snapshot.startByte != self.windowStartByte
+                        || snapshot.startLine != self.windowStartLine
+                        || snapshot.prefixScanBounded != self.windowStartLineUnknown
                     let sizeChanged = snapshot.size != self.previewFileSize
                     let limitKindChanged = PreviewLimitNotice.failureKind(fileSize: self.previewFileSize) != PreviewLimitNotice.failureKind(fileSize: snapshot.size)
                     let previous = self.pendingMarkdown
@@ -3633,10 +3669,25 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal var previewFileSizeForTesting: UInt64 { previewFileSize }
     internal var hasLoadedPreviewFileSizeForTesting: Bool { hasLoadedPreviewFileSize }
     internal var windowStartLineForTesting: Int { windowStartLine }
+    internal var windowStartLineUnknownForTesting: Bool { windowStartLineUnknown }
+    internal var committedWindowStartByteForTesting: UInt64 { lastCommittedWindowStartByte }
 
-    internal func setWindowOffsetsForTesting(startByte: UInt64, startLine: Int) {
+    internal func setWindowOffsetsForTesting(startByte: UInt64, startLine: Int, lineUnknown: Bool = false) {
         windowStartByte = startByte
         windowStartLine = startLine
+        windowStartLineUnknown = lineUnknown
+    }
+
+    internal func setCommittedWindowStartByteForTesting(_ startByte: UInt64) {
+        lastCommittedWindowStartByte = startByte
+    }
+
+    internal func handleErrorFeedbackForTesting(_ body: [String: Any]) {
+        errorRegistry.handle(body)
+    }
+
+    internal var canSaveReadingJourneyForTesting: Bool {
+        !committedShowsTailWindow && !showsTailWindow && !followState.enabled
     }
 
     internal func simulateDOMCommittedForTesting(generation: String) {

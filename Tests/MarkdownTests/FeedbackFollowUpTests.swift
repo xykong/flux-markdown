@@ -432,15 +432,18 @@ extension FeedbackFollowUpTests {
         XCTAssertTrue(ErrorFeedback.receive(legacyURL, handoffDirectory: dir) { draft, _ in legacyDraft = draft })
         XCTAssertNil(legacyDraft?.materialContext)
 
-        // Positive control: single-use handoff= URL delivers document to explicit review once.
+        // Positive control: single-use handoff= URL delivers document to explicit review once (async off-main; Q9-16).
         let handoffToken = try IncidentFeedbackHandoff(request: request, createdAt: Date()).persist(in: dir)
         let handoffURL = IncidentFeedbackHandoff.hostURL(for: handoffToken)
         var receivedDraft: IncidentDraft?
         var receivedReview = false
+        let handoffDelivered = expectation(description: "handoff delivered on main")
         XCTAssertTrue(ErrorFeedback.receive(handoffURL, handoffDirectory: dir) { draft, review in
             receivedDraft = draft
             receivedReview = review
+            handoffDelivered.fulfill()
         })
+        wait(for: [handoffDelivered], timeout: 5.0)
         XCTAssertTrue(receivedReview)
         XCTAssertTrue(receivedDraft?.materialContext?.document?.contains("自动反馈验收") == true)
     }

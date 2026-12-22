@@ -320,6 +320,39 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         return (combined.count, combined.values.reduce(0, +))
     }
 
+    /// Registers an immediate failure task with cancellable ownership BEFORE notifying observers,
+    /// then claims terminal delivery under `stateLock` so a synchronous `stop` from an observer
+    /// prevents invoking `didFailWithError` on a stopped task (Q9-18).
+    private func failImmediateTask(
+        _ urlSchemeTask: WKURLSchemeTask,
+        generation: Int,
+        error: Error,
+        notifyObservers: Bool
+    ) {
+        let key = ObjectIdentifier(urlSchemeTask)
+        let token = UUID()
+        let sentinelGroup = UUID()
+        stateLock.lock()
+        activeTasks[key] = (token: token, generation: generation, canonicalPath: "", groupID: sentinelGroup)
+        stateLock.unlock()
+
+        if notifyObservers {
+            onReadFailure?()
+            onReadFailureWithGeneration?(generation)
+        }
+
+        stateLock.lock()
+        let taskToFail: WKURLSchemeTask?
+        if let active = activeTasks[key], active.token == token, active.groupID == sentinelGroup {
+            activeTasks.removeValue(forKey: key)
+            taskToFail = urlSchemeTask
+        } else {
+            taskToFail = nil
+        }
+        stateLock.unlock()
+        taskToFail?.didFailWithError(error)
+    }
+
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
         guard let url = urlSchemeTask.request.url else { return }
 
@@ -341,9 +374,12 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
 
         guard let resource else {
             os_log("Local image unavailable or not in the document allowlist", log: logger, type: .error)
-            onReadFailure?()
-            onReadFailureWithGeneration?(generation)
-            urlSchemeTask.didFailWithError(NSError(domain: "LocalSchemeHandler", code: -3, userInfo: [NSLocalizedDescriptionKey: "Resource unavailable or not allowed"]))
+            failImmediateTask(
+                urlSchemeTask,
+                generation: generation,
+                error: NSError(domain: "LocalSchemeHandler", code: -3, userInfo: [NSLocalizedDescriptionKey: "Resource unavailable or not allowed"]),
+                notifyObservers: true
+            )
             return
         }
 
@@ -376,18 +412,14 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         if usageWithoutPath.distinctCount >= readLimits.maxImageCount {
             stateLock.unlock()
             LocalResourceDiagnostics.log(CocoaError(.fileReadTooLarge), operation: "scheme-budget-count")
-            onReadFailure?()
-            onReadFailureWithGeneration?(generation)
-            urlSchemeTask.didFailWithError(CocoaError(.fileReadTooLarge))
+            failImmediateTask(urlSchemeTask, generation: generation, error: CocoaError(.fileReadTooLarge), notifyObservers: true)
             return
         }
         let estimatedBytes = Int(min(resource.size, UInt64(Int.max)))
         if estimatedBytes > perImageLimit || usageWithoutPath.totalBytes > totalLimit || estimatedBytes > (totalLimit - usageWithoutPath.totalBytes) {
             stateLock.unlock()
             LocalResourceDiagnostics.log(CocoaError(.fileReadTooLarge), operation: "scheme-budget-bytes")
-            onReadFailure?()
-            onReadFailureWithGeneration?(generation)
-            urlSchemeTask.didFailWithError(CocoaError(.fileReadTooLarge))
+            failImmediateTask(urlSchemeTask, generation: generation, error: CocoaError(.fileReadTooLarge), notifyObservers: true)
             return
         }
 
