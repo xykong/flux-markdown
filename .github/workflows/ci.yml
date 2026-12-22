@@ -42,12 +42,13 @@ jobs:
       - name: Test release failure and retry behavior
         run: python3 scripts/tests/release-publication.test.py
 
-      - name: Build and test web renderer (build before Jest so dist assertions execute)
+      - name: Test, build, and verify web renderer bundle
         working-directory: web-renderer
         run: |
           npm run typecheck
-          npm run build
           npm test
+          npm run build
+          npm run test:bundle
 
       - name: Verify production renderer asset closure
         run: python3 scripts/issue64/asset-closure.py

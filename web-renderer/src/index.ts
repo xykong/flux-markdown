@@ -63,7 +63,10 @@ import {
     installErrorFeedback,
     beginPendingFeedbackGeneration,
     commitFeedbackGeneration,
+    createLinkFailureFeedbackControls,
+    isFeedbackCommitPending,
     refreshErrorFeedbackLanguage,
+    registerLocalRecoveryAction,
     stagePendingFeedbackGeneration,
     feedbackGeneration,
     pendingFeedbackGeneration,
@@ -669,6 +672,11 @@ function clearCachedSourceParserRetainedState(): void {
     if (sourceMdWithoutEmoji) sourceMdWithoutEmoji.sources.length = 0;
 }
 
+type DiagramThemeRefreshOptions = Pick<
+    RenderOptions,
+    'baseUrl' | 'canChooseImageFolder' | 'renderVersion' | 'imageData' | 'imageAssets' | 'imageAliases'
+>;
+
 let renderGeneration = 0;
 let completedRenderGeneration = -1;
 let feedbackEpoch = 0;
@@ -677,12 +685,44 @@ let committedThemeRevision = 0;
 let activeTheme: 'dark' | 'default' = 'default';
 let currentThemeRefresh: Promise<void> = Promise.resolve();
 let currentThemeRefreshGen = 0;
-let lastRenderOptions: RenderOptions = {};
+let diagramThemeRefreshOptions: DiagramThemeRefreshOptions = {};
+let activeRenderAbort = new AbortController();
+let activeThemeAbort = new AbortController();
 let renderStatus: RenderLifecycleStatus = 'idle';
 let renderMode: 'preview' | 'source' = 'preview';
 let followFile: FollowFile | undefined;
 let renderedDocumentIdentity: string | undefined;
 let followSnapshot: FollowSnapshot | undefined;
+
+export function getRetainedDiagramRefreshOptionsForTesting(): Readonly<DiagramThemeRefreshOptions> {
+    return diagramThemeRefreshOptions;
+}
+
+function updateDiagramThemeRefreshCache(options: RenderOptions, hasDiagrams: boolean): void {
+    const next: DiagramThemeRefreshOptions = {};
+    if (options.baseUrl !== undefined) next.baseUrl = options.baseUrl;
+    if (options.canChooseImageFolder !== undefined) next.canChooseImageFolder = options.canChooseImageFolder;
+    if (options.renderVersion !== undefined) next.renderVersion = options.renderVersion;
+    if (hasDiagrams) {
+        if (options.imageData !== undefined) next.imageData = options.imageData;
+        if (options.imageAssets !== undefined) next.imageAssets = options.imageAssets;
+        if (options.imageAliases !== undefined) next.imageAliases = options.imageAliases;
+    }
+    diagramThemeRefreshOptions = next;
+}
+
+function clearDiagramThemeRefreshCache(): void {
+    diagramThemeRefreshOptions = {};
+}
+
+function abortActiveWork(includeRender: boolean): void {
+    activeThemeAbort.abort();
+    activeThemeAbort = new AbortController();
+    if (includeRender) {
+        activeRenderAbort.abort();
+        activeRenderAbort = new AbortController();
+    }
+}
 
 setExportRevisionProvider(() => ({
     generation: renderGeneration,
@@ -935,9 +975,11 @@ function syncDocumentBaseUrl(baseUrl?: string): void {
 let pendingSearchRefreshAfterDiagramFocus = false;
 let savedSearchIndexBeforeFocusTheme = -1;
 let linkFailureNoticeEl: HTMLElement | null = null;
-let linkFailureNoticeSeq = 0;
+let disposeLinkFailureFeedback: (() => void) | null = null;
 
 function hideLinkOpenFailureNotice(): void {
+    disposeLinkFailureFeedback?.();
+    disposeLinkFailureFeedback = null;
     if (linkFailureNoticeEl) {
         linkFailureNoticeEl.remove();
         linkFailureNoticeEl = null;
@@ -1000,28 +1042,9 @@ function showLinkOpenFailureNotice(href: string): void {
     });
     notice.appendChild(copyBtn);
 
-    const reportBtn = document.createElement('button');
-    reportBtn.type = 'button';
-    reportBtn.className = 'link-open-failure-report';
-    reportBtn.textContent = labels.reportProblem;
-    reportBtn.addEventListener('click', ev => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        const gen = feedbackGeneration();
-        const bridge = window.webkit?.messageHandlers.errorFeedback;
-        if (bridge && gen) {
-            const id = `link-open-${++linkFailureNoticeSeq}`;
-            try {
-                bridge.postMessage({ action: 'record', kind: 'browser', generation: gen, id, reason: 'operationFailed' });
-                bridge.postMessage({ action: 'report', kind: 'browser', generation: gen, id, reason: 'operationFailed' });
-                return;
-            } catch {
-                // Fall through to selectable URL fallback below.
-            }
-        }
-        status.textContent = labels.linkOpenFailed;
-    });
-    notice.appendChild(reportBtn);
+    const feedback = createLinkFailureFeedbackControls();
+    disposeLinkFailureFeedback = feedback.dispose;
+    notice.appendChild(feedback.controls);
 
     const dismissBtn = document.createElement('button');
     dismissBtn.type = 'button';
@@ -1055,6 +1078,7 @@ function clearAuxiliaryUIOnFailure(outputDiv: HTMLElement): void {
     pendingSearchRefreshAfterDiagramFocus = false;
     savedSearchIndexBeforeFocusTheme = -1;
     hideLinkOpenFailureNotice();
+    clearDiagramThemeRefreshCache();
     clearCachedSourceParserRetainedState();
     disposeBlockCopy();
     disposeMathLayout?.(); disposeMathLayout = undefined;
@@ -1079,6 +1103,7 @@ window.invalidateRender = () => {
     pendingSearchRefreshAfterDiagramFocus = false;
     savedSearchIndexBeforeFocusTheme = -1;
     hideLinkOpenFailureNotice();
+    clearDiagramThemeRefreshCache();
     discardStalePrintRestores();
     cancelPendingReadingFrames();
     cancelPendingReadingZoom();
@@ -1092,6 +1117,7 @@ window.invalidateRender = () => {
     beginPendingFeedbackGeneration('');
     renderStatus = 'invalidated';
     ++renderGeneration;
+    abortActiveWork(true);
     currentThemeRefresh = Promise.resolve();
     currentThemeRefreshGen = renderGeneration;
     ++themeRevision;
@@ -1101,6 +1127,7 @@ window.resetDocumentSurface = () => {
     pendingSearchRefreshAfterDiagramFocus = false;
     savedSearchIndexBeforeFocusTheme = -1;
     hideLinkOpenFailureNotice();
+    clearDiagramThemeRefreshCache();
     clearCachedSourceParserRetainedState();
     discardStalePrintRestores();
     closeDiagramFocus({ restoreState: false });
@@ -1138,6 +1165,7 @@ window.resetDocumentSurface = () => {
     blockquoteCollapse?.reset();
     renderStatus = 'invalidated';
     ++renderGeneration;
+    abortActiveWork(true);
     currentThemeRefresh = Promise.resolve();
     currentThemeRefreshGen = renderGeneration;
     ++feedbackEpoch;
@@ -1351,6 +1379,31 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
         };
         img.addEventListener('error', markFailed);
         img.addEventListener('load', markLoaded);
+        // User-initiated retry for failed remote images keeps the existing incident until load
+        // succeeds and never invokes local folder selection or automatic retry loops (W11-11).
+        registerLocalRecoveryAction(img, () => {
+            if (!img.isConnected) return;
+            const hostPicture = img.closest('picture');
+            if (hostPicture) {
+                hostPicture.querySelectorAll<HTMLSourceElement>(':scope > source[srcset]').forEach(sourceNode => {
+                    const val = sourceNode.getAttribute('srcset');
+                    if (val !== null) {
+                        sourceNode.removeAttribute('srcset');
+                        sourceNode.setAttribute('srcset', val);
+                    }
+                });
+            }
+            const curSrcset = img.getAttribute('srcset');
+            if (curSrcset !== null) {
+                img.removeAttribute('srcset');
+                img.setAttribute('srcset', curSrcset);
+            }
+            const curSrc = img.getAttribute('src');
+            if (curSrc !== null) {
+                img.removeAttribute('src');
+                img.setAttribute('src', curSrc);
+            }
+        });
 
         // Catch fast-failing loads (including srcset-only and <picture> images) that errored
         // before listeners attached and did not trigger a fresh fetch via attribute rewrite.
@@ -1372,20 +1425,28 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
 }
 
 const preparedSVGImages = new WeakSet<Element>();
+const svgImageRetryHandlers = new WeakMap<Element, () => void>();
 
 /**
  * Rewrites and monitors inline and diagram-generated SVG `<image href / xlink:href>` references
- * through the same authorized pipeline, including `data:` URI load/error tracking (W14, W15)
- * and folder recovery for both relative and absolute local paths (W16).
+ * through the same authorized pipeline, including `data:` URI load/error tracking (W14, W15),
+ * dual-attribute normalization (W11-13), and folder/remote retry recovery (W16, W11-11).
  */
 function prepareSVGImages(roots: readonly Element[], options: RenderOptions): void {
     queryRoots(roots, 'svg image').forEach(svgImg => {
         if (preparedSVGImages.has(svgImg)) return;
         preparedSVGImages.add(svgImg);
-        const hasHref = svgImg.hasAttribute('href');
-        const rawHref = hasHref
-            ? svgImg.getAttribute('href') || ''
-            : (svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || svgImg.getAttribute('xlink:href') || '');
+        const rawStandardHref = svgImg.getAttribute('href');
+        const rawXlinkHref = svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? svgImg.getAttribute('xlink:href');
+        const hasHref = rawStandardHref !== null && rawStandardHref.trim() !== '';
+        const rawHref = hasHref ? rawStandardHref : (rawXlinkHref || '');
+        // Normalize dual `href` + `xlink:href` references so no superseded `file://` attribute survives (W11-13).
+        if (hasHref) {
+            svgImg.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+            svgImg.removeAttribute('xlink:href');
+        } else {
+            svgImg.removeAttribute('href');
+        }
         if (!rawHref) return;
         if (relativeImageSource(rawHref)) svgImg.setAttribute('data-original-image-source', rawHref);
         const resolved = resolveImageSource(rawHref, options);
@@ -1425,6 +1486,8 @@ function prepareSVGImages(roots: readonly Element[], options: RenderOptions): vo
                 }
                 if (outer.querySelector('image.image-load-failed[data-image-provenance="local"]')) {
                     outer.setAttribute('data-image-provenance', 'local');
+                } else if (outer.querySelector('image.image-load-failed[data-image-provenance="remote"]')) {
+                    outer.setAttribute('data-image-provenance', 'remote');
                 } else {
                     outer.removeAttribute('data-image-provenance');
                 }
@@ -1438,7 +1501,36 @@ function prepareSVGImages(roots: readonly Element[], options: RenderOptions): vo
         };
 
         const needsAsyncWait = /^(?:local-md|https?|blob|data):/i.test(resolved);
-        const tracker = needsAsyncWait ? trackSVGImageLoad(svgImg) : null;
+        let tracker = needsAsyncWait ? trackSVGImageLoad(svgImg) : null;
+
+        svgImageRetryHandlers.set(svgImg, () => {
+            if (!svgImg.isConnected) return;
+            const cur = hasHref
+                ? (svgImg.getAttribute('href') || '')
+                : (svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || svgImg.getAttribute('xlink:href') || '');
+            if (!cur) return;
+            if (/^(?:local-md|https?|blob|data):/i.test(cur)) {
+                tracker = trackSVGImageLoad(svgImg);
+            }
+            if (hasHref) {
+                svgImg.removeAttribute('href');
+                svgImg.setAttribute('href', cur);
+            } else {
+                svgImg.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+                svgImg.removeAttribute('xlink:href');
+                svgImg.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', cur);
+            }
+        });
+
+        const initialOuter = findOuterSVG();
+        if (initialOuter) {
+            registerLocalRecoveryAction(initialOuter, () => {
+                if (!initialOuter.isConnected) return;
+                initialOuter.querySelectorAll('image.image-load-failed[data-image-provenance="remote"]').forEach(imgNode => {
+                    svgImageRetryHandlers.get(imgNode)?.();
+                });
+            });
+        }
 
         svgImg.addEventListener('error', () => {
             svgImg.classList.add('image-load-failed');
@@ -1464,6 +1556,7 @@ function prepareSVGImages(roots: readonly Element[], options: RenderOptions): vo
                 svgImg.setAttribute('href', resolved);
             } else {
                 svgImg.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+                svgImg.removeAttribute('xlink:href');
                 svgImg.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', resolved);
             }
         }
@@ -1626,24 +1719,33 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         requestedTheme = 'default';
     }
     const startThemeRev = ++themeRevision;
+    abortActiveWork(true);
+    const renderSignal = activeRenderAbort.signal;
     abortStaleExportWaits();
     renderStatus = 'pending';
-    lastRenderOptions = options;
+    clearDiagramThemeRefreshCache();
     setActiveSourceSnapshot(null);
     const isCurrent = () => callId === renderGeneration && startFeedbackEpoch === feedbackEpoch;
 
     // Hold new feedback generation pending until the new DOM commits so old errors cannot
     // be attributed to the next document during async MathJax/module imports.
-    // For Quick Look same-document reloads, defer invalidating copy/selection tools until
-    // waitForSafeCommit finishes so "Copy as Markdown" remains live while text is selected (W5-08).
+    // For same-document reloads (in BOTH Host App and Quick Look), keep the previous generation's
+    // live controls active until DOM commit instead of blanking them before replacement (W5-08, W11-03).
     const targetFeedbackGen = options.documentGeneration || pendingFeedbackGeneration() || feedbackGeneration();
-    if (!protectSelection && options.documentGeneration && options.documentGeneration !== feedbackGeneration()) {
+    const stagedSameDocument = !!options.documentGeneration
+        && options.documentGeneration === pendingFeedbackGeneration()
+        && !isFeedbackCommitPending()
+        && !!feedbackGeneration();
+    const keepExistingFeedbackUntilCommit = (sameDocument || stagedSameDocument)
+        && !isFeedbackCommitPending()
+        && !!feedbackGeneration();
+    if (!keepExistingFeedbackUntilCommit && options.documentGeneration && options.documentGeneration !== feedbackGeneration()) {
         beginPendingFeedbackGeneration(options.documentGeneration);
-    } else if (protectSelection && targetFeedbackGen && targetFeedbackGen !== feedbackGeneration()) {
+    } else if (keepExistingFeedbackUntilCommit && targetFeedbackGen && targetFeedbackGen !== feedbackGeneration()) {
         stagePendingFeedbackGeneration(targetFeedbackGen);
     }
 
-    if (!protectSelection) {
+    if (!keepExistingFeedbackUntilCommit && !protectSelection) {
         pruneDiagramActions(targetFeedbackGen);
     }
     if (protectSelection && outputRoot) {
@@ -1651,7 +1753,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         if (!safe || !isCurrent()) return;
         pruneDiagramActions(targetFeedbackGen);
     }
-    if (!protectSelection) {
+    if (!keepExistingFeedbackUntilCommit && !protectSelection) {
         disposeBlockCopy();
         disposeMermaidLayout?.(); disposeMermaidLayout = undefined;
         disposeSVGZoom?.(); disposeSVGZoom = undefined;
@@ -1697,9 +1799,20 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         lastTsvTruncated = false;
         document.documentElement.dataset.largeDocument = String(options.format !== 'tsv' && text.length > LARGE_DOCUMENT_CHARS);
         if (options.format === 'tsv') {
+            if (keepExistingFeedbackUntilCommit && !protectSelection) {
+                pruneDiagramActions(targetFeedbackGen);
+            }
+            disposeBlockCopy();
+            disposeMermaidLayout?.(); disposeMermaidLayout = undefined;
+            disposeSVGZoom?.(); disposeSVGZoom = undefined;
             disposeMathLayout?.(); disposeMathLayout = undefined;
             clearMathStyles();
             clearRenderedSource(outputDiv);
+            // Reset line-number attributes cleanly at TSV entry so TSV preview never inherits
+            // a previous Markdown document's gutter or relative-line state (W11-15).
+            document.documentElement.setAttribute('data-line-numbers', 'false');
+            document.documentElement.setAttribute('data-line-numbers-relative', 'false');
+            lastShowLineNumbers = false;
             const sameSearchDoc = lastSearchedDocumentIdentity === documentIdentity;
             const savedSearchIndex = sameSearchDoc && searchUI?.isSearchVisible() && searchEngine
                 ? (searchEngine.getCurrentIndex() - 1)
@@ -2068,6 +2181,9 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         commitInFlight = true;
 
         rememberRenderedSource(outputDiv, text, windowLine, Object.keys(environment.references).length > 0);
+        if (keepExistingFeedbackUntilCommit && !protectSelection) {
+            pruneDiagramActions(targetFeedbackGen);
+        }
         if (previous && blockCopy) { disposeSelectionCopy?.(); disposeSelectionCopy = undefined; }
         else disposeBlockCopy();
         disposeMermaidLayout?.(); disposeMermaidLayout = undefined;
@@ -2255,7 +2371,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         }
 
         if (!isCurrent()) return;
-        await renderVegaDiagrams(roots, currentTheme, isCurrent, logToSwift, outputDiv, protectPostPublishSelection, handleDiagramMounted);
+        await renderVegaDiagrams(roots, currentTheme, isCurrent, logToSwift, outputDiv, protectPostPublishSelection, handleDiagramMounted, { signal: renderSignal });
         if (!isCurrent()) return;
         await renderGraphvizDiagrams(roots, isCurrent, logToSwift, outputDiv, protectPostPublishSelection, handleDiagramMounted);
         if (!isCurrent()) return;
@@ -2277,12 +2393,15 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         while (isCurrent() && renderedDiagramThemeRev !== themeRevision) {
             const targetTheme = activeTheme;
             const reconcileThemeRev = themeRevision;
+            abortActiveWork(false);
+            const reconcileSignal = activeThemeAbort.signal;
             const outcome = await refreshThemeDependentDiagrams(
                 outputDiv,
                 targetTheme,
                 () => isCurrent() && reconcileThemeRev === themeRevision,
                 logToSwift,
-                handleDiagramMounted
+                handleDiagramMounted,
+                { protectSelection: protectPostPublishSelection, signal: reconcileSignal }
             );
             if (!isCurrent()) return;
             if (outcome === 'committed' && reconcileThemeRev === themeRevision) {
@@ -2309,6 +2428,9 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         if (pendingFollowSnapshot && isCurrent()) {
             pendingFollowSnapshot.hasSchemeImages = rootHasSchemeImages(outputDiv);
             followSnapshot = pendingFollowSnapshot;
+        }
+        if (isCurrent()) {
+            updateDiagramThemeRefreshCache(options, !!outputDiv.querySelector('.mermaid, .vega-diagram'));
         }
         if (!themeReconcileFailed && renderedDiagramThemeRev === themeRevision) {
             committedThemeRevision = themeRevision;
@@ -2364,12 +2486,13 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
     disposeSVGZoom?.(); disposeSVGZoom = undefined;
     currentRender = Promise.resolve();
     const callId = ++renderGeneration;
+    abortActiveWork(true);
     currentThemeRefresh = Promise.resolve();
     currentThemeRefreshGen = callId;
     ++themeRevision;
     abortStaleExportWaits();
     renderStatus = 'pending';
-    lastRenderOptions = options;
+    clearDiagramThemeRefreshCache();
     const sourceDocIdentity = options.documentId || options.documentGeneration || `${options.context || ''}:${options.baseUrl || ''}/${options.filename || ''}`;
     const sameSearchDoc = !!sourceDocIdentity && lastSearchedDocumentIdentity === sourceDocIdentity;
     const savedSearchIndex = sameSearchDoc && searchUI?.isSearchVisible() && searchEngine
@@ -2421,6 +2544,8 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
     lastTsvLimited = false;
     lastTsvTruncated = false;
     if (docFormat === 'tsv') {
+        document.documentElement.setAttribute('data-line-numbers', 'false');
+        document.documentElement.setAttribute('data-line-numbers-relative', 'false');
         outputDiv.classList.add('source-mode');
         outputDiv.setAttribute('dir', 'ltr');
         const preview = renderTSVTable(text, options.isTruncated === true);
@@ -2524,6 +2649,8 @@ window.updateTheme = function (theme: string) {
     activeTheme = normalizedTheme === 'dark' ? 'dark' : 'default';
     document.documentElement.setAttribute('data-theme', normalizedTheme);
     const myThemeRev = ++themeRevision;
+    abortActiveWork(false);
+    const themeSignal = activeThemeAbort.signal;
     abortStaleExportWaits();
     const outputDiv = shellElementById('markdown-preview');
     if (outputDiv) {
@@ -2563,15 +2690,19 @@ window.updateTheme = function (theme: string) {
                 }
                 return;
             }
-            const refreshOptions = lastRenderOptions;
+            const refreshOptions = diagramThemeRefreshOptions;
             currentThemeRefresh = refreshThemeDependentDiagrams(
                 outputDiv,
                 normalizedTheme,
                 isCurrent,
                 logToSwift,
-                el => prepareSVGImages([el], refreshOptions)
+                el => prepareSVGImages([el], refreshOptions),
+                { protectSelection: currentContext === 'quicklook', signal: themeSignal }
             ).then((outcome) => {
                 if (outcome === 'committed' && isCurrent()) {
+                    if (!disposeMermaidLayout && outputDiv.querySelector('.mermaid svg')) {
+                        disposeMermaidLayout = installMermaidLayout(outputDiv);
+                    }
                     committedThemeRevision = myThemeRev;
                     if (followSnapshot) followSnapshot.renderedTheme = activeTheme;
                 }
@@ -2823,6 +2954,12 @@ window.navigateDocumentPosition = function (position: DocumentPosition): boolean
         : position.anchor ? findElementByAnchor(position.anchor) : null;
     if (!target || !root.contains(target)) return false;
     revealCollapsedAncestors(target, { focus: false });
+    if (typeof getComputedStyle === 'function') {
+        const computed = getComputedStyle(target);
+        if (computed.display === 'none' || computed.visibility === 'hidden' || computed.visibility === 'collapse') {
+            return false;
+        }
+    }
     const hasLayout = root.getBoundingClientRect().height > 0;
     if (hasLayout && typeof target.getClientRects === 'function' && target.getClientRects().length === 0) {
         return false;
@@ -2877,6 +3014,8 @@ const windowBridgeExports: Pick<
             } else {
                 ++feedbackEpoch;
                 ++renderGeneration;
+                abortActiveWork(true);
+                clearDiagramThemeRefreshCache();
                 renderStatus = 'invalidated';
                 currentThemeRefresh = Promise.resolve();
                 currentThemeRefreshGen = renderGeneration;

@@ -177,21 +177,52 @@ describe('Round 10 web-renderer regressions (W10-01..W10-32)', () => {
         expect(reducedBlock).toContain('var(--diff-mod-bg)');
     });
 
-    test('W10-04: Mermaid module load failure on Follow append does not mark already-rendered Mermaid diagrams as failed', async () => {
+    test('W10-04 & W11-18: Mermaid module load failure on real Follow append keeps original host/SVG intact and marks only appended block', async () => {
         const m = mermaidMock.default ?? mermaidMock;
         const firstMd = '# Doc\n\n```mermaid\ngraph TD\nA-->B\n```\n\nTail\n';
-        await window.renderMarkdown(firstMd, { context: 'quicklook', followFile: true, documentGeneration: 'gen-w10-04-a' });
+        const followOpts = {
+            context: 'quicklook' as const,
+            followFile: true,
+            documentId: 'doc-w10-04-follow',
+            documentGeneration: 'gen-w10-04',
+            theme: 'light',
+        };
+        // Establish stable Follow baseline with stable documentId.
+        await window.renderMarkdown(firstMd, followOpts);
         window.setQuickLookFollow(true);
-        await window.renderMarkdown(firstMd, { context: 'quicklook', followFile: true, documentGeneration: 'gen-w10-04-b' });
+        await window.renderMarkdown(firstMd, followOpts);
         const preview = document.getElementById('markdown-preview')!;
         const firstDiagram = preview.querySelector('.mermaid')!;
-        expect(firstDiagram.querySelector('svg')).not.toBeNull();
+        const firstSvg = firstDiagram.querySelector('svg')!;
+        expect(firstSvg).not.toBeNull();
 
-        // Simulate Mermaid runtime throwing during initialization on the appended block.
-        m.initialize.mockImplementationOnce(() => { throw new Error('mermaid init broken'); });
-        const appended = firstMd + '\n```mermaid\ngraph TD\nC-->D\n```\n';
-        // Force initialize path by toggling theme? No, keep theme same and reject render/init via reset:
-        // Directly call renderMermaidDiagrams against ONLY the appended root so we test the exact catch scope!
+        // Real Follow append via `followAppendBase` with a Mermaid failure in the appended batch!
+        const suffix = '\n```mermaid\ngraph TD\nC-->D\n```\n';
+        m.initialize.mockReset();
+        m.render.mockReset();
+        const renderCalls: string[] = [];
+        m.render.mockImplementation(async (_id: string, code: string) => {
+            renderCalls.push(code);
+            throw new Error('append diagram error');
+        });
+        const appendResult = await window.renderMarkdown(suffix, {
+            ...followOpts,
+            followAppendBase: firstMd.length,
+        });
+        expect(appendResult).toBeUndefined();
+        const diagrams = preview.querySelectorAll('.mermaid');
+        expect(diagrams).toHaveLength(2);
+        // Original host and SVG keep exact identity and have zero error markers!
+        expect(diagrams[0]).toBe(firstDiagram);
+        expect(diagrams[0].querySelector('svg')).toBe(firstSvg);
+        expect(diagrams[0].classList.contains('mermaid-error')).toBe(false);
+        expect(diagrams[0].querySelector('.mermaid-error')).toBeNull();
+        // Only the newly appended block received an error and was sent to Mermaid!
+        expect(renderCalls).toHaveLength(1);
+        expect(renderCalls[0]).toContain('C-->D');
+        expect(diagrams[1].querySelector('.mermaid-error')).not.toBeNull();
+
+        // Direct unit test for outer module-load catch scope (`mermaid.initialize` throwing on a pending root).
         const { renderMermaidDiagrams } = await import('../src/diagram-engines');
         const pendingDiv = document.createElement('div');
         pendingDiv.className = 'mermaid';
@@ -201,6 +232,7 @@ describe('Round 10 web-renderer regressions (W10-01..W10-32)', () => {
         try {
             await renderMermaidDiagrams([pendingDiv], preview, 'dark', false, () => true, () => {});
             expect(pendingDiv.classList.contains('mermaid-error')).toBe(true);
+            expect(pendingDiv.classList.contains('module-load-error')).toBe(true);
             expect(firstDiagram.classList.contains('mermaid-error')).toBe(false);
             expect(firstDiagram.classList.contains('module-load-error')).toBe(false);
         } finally {
@@ -273,9 +305,23 @@ describe('Round 10 web-renderer regressions (W10-01..W10-32)', () => {
         expect(selectedContent(preview, r2, 'plain')).toBe('PVisibleChildQ');
     });
 
-    test('W10-11: theme switch during Diagram Focus refreshes diagram search hits when focus closes', async () => {
+    test('W10-11 & W11-19: controlled theme switch during Diagram Focus replaces SVG while focused and highlights connected replacement on close', async () => {
+        const m = mermaidMock.default ?? mermaidMock;
+        let resolveDark!: (v: { svg: string }) => void;
+        let darkStarted!: () => void;
+        const darkStartedPromise = new Promise<void>(r => { darkStarted = r; });
+        m.render
+            .mockResolvedValueOnce({ svg: '<svg id="light-svg" viewBox="0 0 20 20"><text>GraphWord</text></svg>' })
+            .mockImplementationOnce(() => {
+                darkStarted();
+                return new Promise<{ svg: string }>(r => { resolveDark = r; });
+            });
+
         await window.renderMarkdown('# Intro\n\n```mermaid\ngraph TD\nA[GraphWord]\n```', { context: 'app', theme: 'light' });
         const preview = document.getElementById('markdown-preview')!;
+        const initialSvg = preview.querySelector<SVGSVGElement>('#light-svg')!;
+        expect(initialSvg).not.toBeNull();
+
         expect(window.showSearch()).toBe(true);
         const input = document.querySelector<HTMLInputElement>('.search-input')!;
         input.value = 'GraphWord';
@@ -285,10 +331,22 @@ describe('Round 10 web-renderer regressions (W10-01..W10-32)', () => {
         const host = preview.querySelector<HTMLElement>('.mermaid')!;
         expect(openDiagramFocus(host)).toBe(true);
         window.updateTheme('dark');
+        await darkStartedPromise;
+
+        // Resolve the controlled dark Mermaid render while Diagram Focus is STILL open!
+        resolveDark({ svg: '<svg id="dark-svg" viewBox="0 0 20 20"><text>GraphWord</text><text>GraphWord</text></svg>' });
         await new Promise(r => setTimeout(r, 20));
-        // Close diagram focus -> search MUST rebuild and recover the 1/1 match inside the diagram!
+        const darkSvgWhileFocused = host.querySelector<SVGSVGElement>('#dark-svg');
+        expect(darkSvgWhileFocused).not.toBeNull();
+        expect(darkSvgWhileFocused).not.toBe(initialSvg);
+
+        // Close diagram focus -> search MUST rebuild against the connected replacement SVG and show 1/2!
         closeDiagramFocus();
-        expect(document.getElementById('search-match-counter')?.textContent).toBe('1/1');
+        expect(document.getElementById('search-match-counter')?.textContent).toBe('1/2');
+        const activeHighlight = preview.querySelector('#dark-svg .svg-search-highlight.search-highlight-active');
+        expect(activeHighlight).not.toBeNull();
+        expect(activeHighlight?.isConnected).toBe(true);
+        expect(preview.contains(activeHighlight)).toBe(true);
     });
 
     test('W10-12: reloading at Section 2 keeps ReadingStatus synchronized with TOC active heading', async () => {
@@ -459,7 +517,7 @@ describe('Round 10 web-renderer regressions (W10-01..W10-32)', () => {
         expect(html).not.toContain('typst-error');
     });
 
-    test('W10-24: missing or throwing linkClicked bridge surfaces actionable Copy Link + Report notice', async () => {
+    test('W10-24 & W11-02: missing or throwing linkClicked bridge captures numeric link incident at failure time with disclosure and Review', async () => {
         await window.renderMarkdown('[External](https://example.com/docs)', {
             context: 'app',
             documentGeneration: 'gen-w10-24',
@@ -473,9 +531,18 @@ describe('Round 10 web-renderer regressions (W10-01..W10-32)', () => {
         const notice = document.getElementById('flux-link-open-failure-notice');
         expect(notice).not.toBeNull();
         expect(notice?.querySelector('.link-open-failure-copy')).not.toBeNull();
-        notice?.querySelector<HTMLButtonElement>('.link-open-failure-report')?.click();
+        // Incident MUST be recorded immediately at failure time with numeric ID and registry-supported kind `link`!
+        expect(feedbackPost).toHaveBeenCalledTimes(1);
+        const recordPayload = feedbackPost.mock.calls[0][0];
+        expect(recordPayload).toMatchObject({ action: 'record', kind: 'link', generation: 'gen-w10-24', reason: 'operationFailed' });
+        expect(/^\d+$/.test(recordPayload.id)).toBe(true);
+
+        const reportBtn = notice?.querySelector<HTMLButtonElement>('.link-open-failure-report');
+        expect(reportBtn?.getAttribute('aria-description')).toContain('GitHub Issues');
+        expect(notice?.querySelector('.link-open-failure-inspect')).not.toBeNull();
+        reportBtn?.click();
         expect(feedbackPost.mock.calls.map(c => c[0].action)).toEqual(['record', 'report']);
-        expect(feedbackPost.mock.calls[0][0].kind).toBe('browser');
+        expect(feedbackPost.mock.calls[1][0]).toMatchObject({ action: 'report', kind: 'link', generation: 'gen-w10-24', id: recordPayload.id });
 
         notice?.querySelector<HTMLButtonElement>('.link-open-failure-dismiss')?.click();
         expect(document.getElementById('flux-link-open-failure-notice')).toBeNull();

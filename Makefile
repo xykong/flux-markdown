@@ -31,7 +31,7 @@ app: check_toolchain generate
 	@echo "✅ Build completed: $(or $(CONFIGURATION),Release) configuration"
 
 test: check_toolchain generate
-	@cd web-renderer && npm run typecheck && npm test
+	@cd web-renderer && npm run typecheck && npm test && npm run test:bundle
 	@xcodebuild test -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Debug -destination 'platform=macOS,arch=$(HOST_ARCH)' $(if $(LOCAL_DEPLOYMENT_TARGET),MACOSX_DEPLOYMENT_TARGET=$(LOCAL_DEPLOYMENT_TARGET)) -skip-testing:MarkdownTests/RenderBenchmarkTests
 
 install:

@@ -1,6 +1,10 @@
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'jest-environment-jsdom',
+  testPathIgnorePatterns: [
+    '/node_modules/',
+    '\\.postbuild\\.test\\.ts$'
+  ],
   moduleNameMapper: {
     '^\\./math-font-loader$': '<rootDir>/test/mathFontLoaderMock.js',
     '^#default-font/(.*)$': '<rootDir>/node_modules/@mathjax/mathjax-newcm-font/cjs/$1',

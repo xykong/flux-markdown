@@ -1,6 +1,6 @@
 import TurndownService from 'turndown';
 import { gfm } from 'turndown-plugin-gfm';
-import { blockPlainText, directTableRows, preOriginalSnapshot } from './block-copy';
+import { blockPlainText, directTableRows, preOriginalSnapshot, soleCodeChild } from './block-copy';
 import { originalMathSource } from './math-source-store';
 import { originalDiagramSource } from './diagram-source-store';
 import { relativeImageSource } from './image-source';
@@ -87,16 +87,30 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
     }
     /**
      * Exact boundary check for `<pre>` code blocks where leading indentation and blank lines
-     * are semantically meaningful (W10-08): only returns true when every visible code text node
-     * (including leading whitespace and blank lines) falls inside `range`.
+     * are semantically meaningful (W10-08, W11-04): walks the exact same scope as `readPreText`
+     * (`soleCodeChild(pre) ?? pre`), falls back to the selected-node path if any author hidden or
+     * excluded text would leak through a restored snapshot, and requires every visible text node
+     * (including leading whitespace and blank lines) to fall inside `range`.
      */
+    const rendererChromeInPre = '.block-copy-tools,.selection-copy-tools,.diagram-tools,.mermaid-tools,.error-feedback-controls,.blockquote-placeholder,script,style';
+    function hasDisplayNoneBetween(el: Element | null, boundary: Element): boolean {
+        let cur: Element | null = el;
+        while (cur && cur !== boundary) {
+            if (getComputedStyle(cur).display === 'none') return true;
+            cur = cur.parentElement;
+        }
+        return false;
+    }
     function whollyPre(pre: Element): boolean {
-        const codeRoot = pre.querySelector('code') ?? pre;
+        const codeRoot = soleCodeChild(pre) ?? pre;
         const texts: Text[] = [];
         const walker = document.createTreeWalker(codeRoot, NodeFilter.SHOW_TEXT);
         for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
-            if (!text.data.length || hasIgnoredAncestor(text.parentElement)) continue;
-            if (isVisibilityHidden(text.parentElement)) continue;
+            if (!text.data.length) continue;
+            if (text.parentElement?.closest(rendererChromeInPre)) continue;
+            if (hasIgnoredAncestor(text.parentElement) || isVisibilityHidden(text.parentElement) || hasDisplayNoneBetween(text.parentElement, codeRoot)) {
+                return false;
+            }
             texts.push(text);
         }
         if (!texts.length) {

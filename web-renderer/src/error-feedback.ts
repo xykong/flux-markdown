@@ -2,7 +2,7 @@ import './styles/error-feedback.css';
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
 import { currentRendererLanguage, rendererLabels } from './renderer-strings';
 
-type ErrorKind = 'renderer' | 'source' | 'mermaid' | 'typst' | 'graphviz' | 'vega' | 'math' | 'search' | 'images' | 'copy';
+type ErrorKind = 'renderer' | 'source' | 'mermaid' | 'typst' | 'graphviz' | 'vega' | 'math' | 'search' | 'images' | 'copy' | 'link';
 
 const MAX_DISTINCT_INCIDENTS = 90;
 
@@ -16,9 +16,16 @@ const groupIDs = new Map<string, string>();
 const activeScanners = new Set<() => void>();
 const activeInvalidators = new Set<() => void>();
 const claimedErrorElements = new WeakSet<Element>();
+const localRecoveryActions = new WeakMap<Element, () => void>();
 
 export function feedbackGeneration(): string { return generation; }
 export function pendingFeedbackGeneration(): string | null { return pendingGeneration; }
+export function isFeedbackCommitPending(): boolean { return renderCommitPending; }
+
+/** Registers a user-initiated local recovery callback (such as retrying a failed remote image in-place, W11-11). */
+export function registerLocalRecoveryAction(element: Element, action: () => void): void {
+    localRecoveryActions.set(element, action);
+}
 
 function resetGenerationState(value: string): void {
     if (value !== generation) {
@@ -54,10 +61,14 @@ export function beginPendingFeedbackGeneration(value: string): void {
  */
 export function commitFeedbackGeneration(value?: string): void {
     const effective = value ?? pendingGeneration ?? generation;
+    const prevGeneration = generation;
     renderCommitPending = false;
     pendingGeneration = null;
     if (effective) {
         resetGenerationState(effective);
+        if (effective !== prevGeneration) {
+            for (const invalidate of activeInvalidators) invalidate();
+        }
         for (const scan of activeScanners) scan();
     }
 }
@@ -98,6 +109,166 @@ const FALLBACK_GUIDANCE: Record<string, string> = {
     es: 'Abre FluxMarkdown → Ayuda → Informar de un problema.',
     ar: 'افتح FluxMarkdown ← مساعدة ← الإبلاغ عن مشكلة.',
 };
+const RETRY_TITLES: Record<string, string> = {
+    en: 'Try Again',
+    zh: '重试',
+    de: 'Erneut versuchen',
+    fr: 'Réessayer',
+    es: 'Reintentar',
+    ar: 'إعادة المحاولة',
+};
+
+function allocateIncidentID(kind: ErrorKind, reason: string, allowDistinct: boolean): { id: string; isFirstAllocationForID: boolean; shareIncident: boolean } {
+    const group = kind + ':' + reason;
+    const isOverflow = allocatedIDsInGeneration.size >= MAX_DISTINCT_INCIDENTS;
+    const shareIncident = isOverflow || !allowDistinct;
+    const groupKey = isOverflow ? `overflow:${group}` : group;
+    const id = (shareIncident ? groupIDs.get(groupKey) : undefined) || String(++nextID);
+    if (shareIncident) groupIDs.set(groupKey, id);
+    const isFirstAllocationForID = !allocatedIDsInGeneration.has(id);
+    allocatedIDsInGeneration.add(id);
+    return { id, isFirstAllocationForID, shareIncident };
+}
+
+/**
+ * Captures a link-open failure incident immediately at failure time through the shared numeric ID
+ * allocator and builds disclosure + optional Review… + accessible fallback controls (W11-02).
+ */
+export function createLinkFailureFeedbackControls(): {
+    controls: HTMLElement;
+    reportButton: HTMLButtonElement;
+    inspectButton: HTMLButtonElement;
+    dispose: () => void;
+} {
+    const eventGeneration = generation;
+    const kind: ErrorKind = 'link';
+    const reason = 'operationFailed';
+    let id = '';
+    let isFirstAllocationForID = false;
+    if (eventGeneration && !renderCommitPending) {
+        const allocated = allocateIncidentID(kind, reason, false);
+        id = allocated.id;
+        isFirstAllocationForID = allocated.isFirstAllocationForID;
+    }
+
+    const controls = document.createElement('span');
+    controls.className = 'error-feedback-controls link-open-failure-feedback';
+    markRendererOwned(controls, 'ui-control');
+
+    const reportButton = document.createElement('button');
+    reportButton.type = 'button';
+    reportButton.className = 'error-feedback-trigger link-open-failure-report';
+    reportButton.dataset.feedbackAction = 'report';
+
+    const inspectButton = document.createElement('button');
+    inspectButton.type = 'button';
+    inspectButton.className = 'error-feedback-inspect link-open-failure-inspect';
+    inspectButton.dataset.feedbackAction = 'inspect';
+    inspectButton.setAttribute('aria-haspopup', 'dialog');
+
+    let fallbackShown = false;
+    let disposed = false;
+
+    const showAccessibleFallback = (): void => {
+        const lang = currentRendererLanguage();
+        const text = FALLBACK_GUIDANCE[lang] || FALLBACK_GUIDANCE.en;
+        fallbackShown = true;
+        reportButton.title = text;
+        reportButton.setAttribute('aria-description', text);
+        let status = controls.querySelector<HTMLElement>('.error-feedback-fallback');
+        if (!status) {
+            status = document.createElement('span');
+            status.className = 'error-feedback-fallback';
+            status.setAttribute('role', 'status');
+            status.setAttribute('aria-live', 'polite');
+            controls.append(status);
+        }
+        status.textContent = text;
+    };
+
+    const syncLanguage = (): void => {
+        if (disposed) return;
+        const lang = currentRendererLanguage();
+        reportButton.textContent = rendererLabels().reportProblem;
+        inspectButton.textContent = REVIEW_LABELS[lang] || REVIEW_LABELS.en;
+        if (fallbackShown) {
+            const text = FALLBACK_GUIDANCE[lang] || FALLBACK_GUIDANCE.en;
+            reportButton.title = text;
+            reportButton.setAttribute('aria-description', text);
+            const status = controls.querySelector<HTMLElement>('.error-feedback-fallback');
+            if (status) status.textContent = text;
+        } else {
+            const disclosureText = REPORT_DISCLOSURES[lang] || REPORT_DISCLOSURES.en;
+            reportButton.title = disclosureText;
+            reportButton.setAttribute('aria-description', disclosureText);
+        }
+    };
+
+    const post = (action: 'record' | 'report' | 'inspect'): void => {
+        if (disposed) return;
+        if (!eventGeneration || !id || generation !== eventGeneration || renderCommitPending) {
+            if (action !== 'record') showAccessibleFallback();
+            return;
+        }
+        const bridge = window.webkit?.messageHandlers.errorFeedback;
+        if (!bridge) {
+            if (action !== 'record') showAccessibleFallback();
+            return;
+        }
+        if (action !== 'record' && !deliveredRecordIDsInGeneration.has(id)) {
+            try {
+                bridge.postMessage({ action: 'record', kind, generation: eventGeneration, id, reason });
+                deliveredRecordIDsInGeneration.add(id);
+            } catch {
+                showAccessibleFallback();
+                return;
+            }
+        }
+        try {
+            bridge.postMessage({ action, kind, generation: eventGeneration, id, reason });
+            if (action === 'record') {
+                deliveredRecordIDsInGeneration.add(id);
+            }
+        } catch {
+            if (action !== 'record') showAccessibleFallback();
+        }
+    };
+
+    reportButton.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        post('report');
+    });
+    inspectButton.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        post('inspect');
+    });
+
+    controls.append(reportButton, inspectButton);
+    syncLanguage();
+
+    if (eventGeneration && id && (isFirstAllocationForID || !deliveredRecordIDsInGeneration.has(id))) {
+        post('record');
+    }
+
+    const onInvalidate = (): void => {
+        if (!generation || generation !== eventGeneration) {
+            dispose();
+            controls.remove();
+        }
+    };
+    const dispose = (): void => {
+        if (disposed) return;
+        disposed = true;
+        activeScanners.delete(syncLanguage);
+        activeInvalidators.delete(onInvalidate);
+    };
+    activeScanners.add(syncLanguage);
+    activeInvalidators.add(onInvalidate);
+
+    return { controls, reportButton, inspectButton, dispose };
+}
 
 const selectors: Array<[string, ErrorKind]> = [
     ['.block-copy-error', 'copy'],
@@ -123,12 +294,15 @@ function isElementHidden(element: Element): boolean {
     return element.hasAttribute('hidden') || (element as SVGElement).style?.display === 'none';
 }
 
-function isErrorStillActive(element: Element, kind: ErrorKind): boolean {
+function isErrorStillActive(element: Element, kind: ErrorKind, requireOwned: boolean): boolean {
     if (!element.isConnected || isElementHidden(element)) return false;
-    if (kind === 'images') {
-        return element.classList.contains('image-load-failed') || element.classList.contains('svg-image-load-failed');
+    if (requireOwned && !isRendererOwned(element, 'error-node')) return false;
+    for (const [selector, selectorKind] of selectors) {
+        if (selectorKind === kind && element.matches(selector)) {
+            return true;
+        }
     }
-    return true;
+    return false;
 }
 
 /**
@@ -217,6 +391,13 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         return openAppTitles[language] || openAppTitles.en;
     }
 
+    function isRemoteImageLocalRetry(element: Element, kind: ErrorKind): boolean {
+        return kind === 'images'
+            && element.getAttribute('data-choose-image-folder') !== 'true'
+            && element.getAttribute('data-image-provenance') === 'remote'
+            && localRecoveryActions.has(element);
+    }
+
     function recoveryTitleFor(element: Element, kind: ErrorKind, reason: string, language: string): string | null {
         if (kind === 'images') {
             if (element.getAttribute('data-choose-image-folder') === 'true') {
@@ -245,18 +426,13 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                 };
                 return openEditorTitles[language] || openEditorTitles.en;
             }
+            if (isRemoteImageLocalRetry(element, kind)) {
+                return RETRY_TITLES[language] || RETRY_TITLES.en;
+            }
             return null;
         }
         if (reason === 'moduleUnavailable' || kind === 'renderer' || kind === 'source') {
-            const retryTitles: Record<string, string> = {
-                en: 'Try Again',
-                zh: '重试',
-                de: 'Erneut versuchen',
-                fr: 'Réessayer',
-                es: 'Reintentar',
-                ar: 'إعادة المحاولة',
-            };
-            return retryTitles[language] || retryTitles.en;
+            return RETRY_TITLES[language] || RETRY_TITLES.en;
         }
         if (kind === 'mermaid' || kind === 'typst' || kind === 'graphviz' || kind === 'vega' || kind === 'math') {
             const ctx = document.documentElement.getAttribute('data-context');
@@ -297,21 +473,29 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
 
     function syncRecoverButton(element: Element, entry: ControlEntry): void {
         const title = recoveryTitleFor(element, entry.kind, entry.reason, entry.language);
+        const mode = isRemoteImageLocalRetry(element, entry.kind) ? 'retry-remote' : 'native';
         const existingRecover = entry.controls.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]');
         if (title && !existingRecover) {
             const recover = document.createElement('button');
             recover.type = 'button';
             recover.className = 'error-feedback-recover';
             recover.dataset.feedbackAction = 'recover';
+            recover.dataset.recoveryMode = mode;
             recover.textContent = title;
             recover.addEventListener('click', event => {
                 event.preventDefault();
                 event.stopPropagation();
+                if (isRemoteImageLocalRetry(element, entry.kind)) {
+                    if (generation !== entry.eventGeneration || renderCommitPending || !root.contains(element)) return;
+                    localRecoveryActions.get(element)?.();
+                    return;
+                }
                 entry.post('recover');
             });
             entry.controls.insertBefore(recover, entry.trigger);
         } else if (title && existingRecover) {
             existingRecover.textContent = title;
+            existingRecover.dataset.recoveryMode = mode;
         } else if (!title && existingRecover) {
             existingRecover.remove();
         }
@@ -394,7 +578,6 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                     ? 'invalidInput'
                     : mathReason || 'operationFailed';
 
-        const group = kind + ':' + reason;
         const relativeLineNumbers = document.documentElement.getAttribute('data-line-numbers-relative') === 'true';
         const sourceBlock = element.closest('[data-source-line]');
         const first = Number(element.getAttribute('data-math-first') ?? sourceBlock?.getAttribute('data-source-line'));
@@ -407,13 +590,11 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         // so the 101st failure remains actionable instead of silently becoming a dead button.
         // Positioned module failures each get their own ID within the limit so clicking the 2nd
         // failed Vega/Mermaid block opens its own source lines instead of the 1st block's (W5-12).
-        const isOverflow = allocatedIDsInGeneration.size >= MAX_DISTINCT_INCIDENTS;
-        const shareIncident = isOverflow || (kind !== 'math' && sourceRange.lineStart === undefined);
-        const groupKey = isOverflow ? `overflow:${group}` : group;
-        const id = (shareIncident ? groupIDs.get(groupKey) : undefined) || String(++nextID);
-        if (shareIncident) groupIDs.set(groupKey, id);
-        const isFirstAllocationForID = !allocatedIDsInGeneration.has(id);
-        allocatedIDsInGeneration.add(id);
+        const { id, isFirstAllocationForID, shareIncident } = allocateIncidentID(
+            kind,
+            reason,
+            kind === 'math' || sourceRange.lineStart !== undefined
+        );
 
         // Shared incidents never attach a single block's line range so they cannot misattribute source.
         const effectiveRange = shareIncident ? {} : sourceRange;
@@ -545,7 +726,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
 
     function pruneResolved(): void {
         for (const [element, entry] of Array.from(externalControls.entries())) {
-            if (!root.contains(element) || !isErrorStillActive(element, entry.kind)) {
+            if (!root.contains(element) || !isErrorStillActive(element, entry.kind, requireOwned)) {
                 removeEntry(element);
             }
         }
@@ -600,7 +781,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
     }
 
     const observer = new MutationObserver(handleMutations);
-    observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'data-choose-image-folder'] });
+    observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'data-choose-image-folder', 'data-image-provenance'] });
     activeScanners.add(fullScan);
     activeInvalidators.add(invalidateStaleControls);
     fullScan();

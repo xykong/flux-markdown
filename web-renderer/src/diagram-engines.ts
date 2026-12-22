@@ -3,14 +3,26 @@ import { escapeHtml } from './frontmatter';
 import { preprocessMermaidGanttTaskColons, preprocessMermaidNewlines } from './mermaid-preprocess';
 import { rendererLabels } from './renderer-strings';
 import { sanitizeDiagramHTML } from './safe-html';
-import { markRendererOwned } from './renderer-owned';
+import { markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 import { originalDiagramSource, rememberDiagramSource } from './diagram-source-store';
-import { rebindMermaidSVG } from './mermaid-layout';
+import { ensureMermaidLayoutHost, rebindMermaidSVG } from './mermaid-layout';
 
 let mermaidInstance: typeof import('mermaid')['default'] | null = null;
 let mermaidCurrentTheme: string | null = null;
 let mermaidRenderCounter = 0;
 let graphvizInstance: { dot: (src: string) => string } | null = null;
+let defaultVegaTimeoutMs = 15000;
+
+export function setVegaRenderTimeoutForTesting(ms: number): void {
+    defaultVegaTimeoutMs = ms;
+}
+
+class VegaAbortedError extends Error {
+    constructor() {
+        super('Vega render cancelled');
+        this.name = 'VegaAbortedError';
+    }
+}
 
 interface VegaBackgroundPolicy {
     /** Whether the author explicitly declared `background` (preserve it, do not paint over it). */
@@ -285,7 +297,8 @@ export async function renderMermaidDiagrams(
 
 function createMonitoredVegaView(
     vegaModule: typeof import('vega'),
-    runtime: ReturnType<(typeof import('vega'))['parse']>
+    runtime: ReturnType<(typeof import('vega'))['parse']>,
+    abortSignal?: AbortSignal
 ): { view: InstanceType<(typeof import('vega'))['View']>; getLoadFailure: () => string | null } {
     let loadFailure: string | null = null;
     const recordFailure = (reason: string) => {
@@ -305,7 +318,15 @@ function createMonitoredVegaView(
         info: () => {},
         debug: () => {},
     };
-    const view = new vegaModule.View(runtime, { renderer: 'svg', logger: logger as never });
+    const vegaLoaderFactory = (vegaModule as unknown as {
+        loader?: (opts?: { http?: { signal?: AbortSignal } }) => unknown;
+    }).loader;
+    const loader = typeof vegaLoaderFactory === 'function' && abortSignal
+        ? vegaLoaderFactory({ http: { signal: abortSignal } })
+        : undefined;
+    const viewOptions: Record<string, unknown> = { renderer: 'svg', logger };
+    if (loader) viewOptions.loader = loader;
+    const view = new vegaModule.View(runtime, viewOptions as never);
     const dfView = view as unknown as {
         request?: (url: string, format?: unknown) => Promise<{ data?: unknown; status?: number }>;
     };
@@ -327,6 +348,73 @@ function createMonitoredVegaView(
     return { view, getLoadFailure: () => loadFailure };
 }
 
+/**
+ * Runs a Vega `view.toSVG()` inside a bounded timeout and cancellation scope so a stalled
+ * dataset or SVG conversion never outlives its document or postpones `view.finalize()` (W11-07).
+ */
+async function renderMonitoredVegaSVG(
+    vegaModule: typeof import('vega'),
+    runtime: ReturnType<(typeof import('vega'))['parse']>,
+    signal?: AbortSignal,
+    timeoutMs = defaultVegaTimeoutMs
+): Promise<string> {
+    if (signal?.aborted) throw new VegaAbortedError();
+    const localController = typeof AbortController === 'function' ? new AbortController() : null;
+    const monitored = createMonitoredVegaView(vegaModule, runtime, localController?.signal);
+    const view = monitored.view;
+    let finalized = false;
+    const finalizeOnce = () => {
+        if (finalized) return;
+        finalized = true;
+        try { localController?.abort(); } catch { /* ignore */ }
+        try { view.finalize(); } catch { /* ignore */ }
+    };
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+        const svgPromise = Promise.resolve().then(() => view.toSVG());
+        // Silence late rejections if cancellation or timeout wins the race.
+        svgPromise.catch(() => {});
+
+        const racers: Array<Promise<string>> = [svgPromise];
+        if (signal) {
+            racers.push(new Promise<never>((_, reject) => {
+                if (signal.aborted) {
+                    finalizeOnce();
+                    reject(new VegaAbortedError());
+                    return;
+                }
+                onAbort = () => {
+                    finalizeOnce();
+                    reject(new VegaAbortedError());
+                };
+                signal.addEventListener('abort', onAbort, { once: true });
+            }));
+        }
+        if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+            racers.push(new Promise<never>((_, reject) => {
+                timer = setTimeout(() => {
+                    finalizeOnce();
+                    reject(new Error('Vega rendering timed out'));
+                }, timeoutMs);
+            }));
+        }
+
+        const svgStr = await Promise.race(racers);
+        if (signal?.aborted) throw new VegaAbortedError();
+        const dataFailure = monitored.getLoadFailure();
+        if (dataFailure) {
+            throw new Error(dataFailure);
+        }
+        return svgStr;
+    } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+        finalizeOnce();
+    }
+}
+
 export async function renderVegaDiagrams(
     roots: readonly Element[],
     theme: string,
@@ -334,10 +422,13 @@ export async function renderVegaDiagrams(
     logToSwift: (msg: string) => void,
     outputDiv?: HTMLElement,
     protectSelection = false,
-    onDiagramMounted?: (el: Element) => void
+    onDiagramMounted?: (el: Element) => void,
+    options?: { signal?: AbortSignal; timeoutMs?: number }
 ): Promise<void> {
     const vegaBlocks = queryRoots(roots, 'pre.hljs code.language-vega, pre.hljs code.language-vega-lite');
     if (vegaBlocks.length === 0) return;
+    const signal = options?.signal;
+    const timeoutMs = options?.timeoutMs ?? defaultVegaTimeoutMs;
 
     const needsVegaLite = vegaBlocks.some(block => block.classList.contains('language-vega-lite'));
     let vegaModule: typeof import('vega') | null = null;
@@ -346,10 +437,10 @@ export async function renderVegaDiagrams(
     // Load plain Vega independently from Vega-Lite so a Vega-Lite failure never blocks plain Vega charts.
     try {
         vegaModule = await import('vega');
-        if (!isCurrent()) return;
+        if (!isCurrent() || signal?.aborted) return;
     } catch {
         logToSwift('[Vega] Failed to load vega module');
-        if (isCurrent()) {
+        if (isCurrent() && !signal?.aborted) {
             vegaBlocks.forEach(block => {
                 const pre = block.parentElement;
                 if (pre) {
@@ -364,10 +455,10 @@ export async function renderVegaDiagrams(
     if (needsVegaLite) {
         try {
             vegaLiteModule = await import('vega-lite');
-            if (!isCurrent()) return;
+            if (!isCurrent() || signal?.aborted) return;
         } catch {
             logToSwift('[Vega] Failed to load vega-lite module');
-            if (!isCurrent()) return;
+            if (!isCurrent() || signal?.aborted) return;
             vegaBlocks.forEach(block => {
                 if (block.classList.contains('language-vega-lite') && block.parentElement) {
                     block.parentElement.classList.add('vega-error', 'module-load-error');
@@ -378,13 +469,12 @@ export async function renderVegaDiagrams(
     }
 
     for (const block of vegaBlocks) {
-        if (!isCurrent()) return;
+        if (!isCurrent() || signal?.aborted) return;
         const pre = block.parentElement;
         if (!pre || !pre.isConnected) continue;
         const isVegaLite = block.classList.contains('language-vega-lite');
         if (isVegaLite && !vegaLiteModule) continue;
         const src = block.textContent || '';
-        let view: InstanceType<(typeof import('vega'))['View']> | null = null;
         try {
             const rawSpec = JSON.parse(src);
             const authorBg = analyzeVegaAuthorBackground(rawSpec);
@@ -393,16 +483,10 @@ export async function renderVegaDiagrams(
             const vegaSpec = isVegaLite ? vegaLiteModule!.compile(compiledInput as never).spec : rawSpec;
             applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark, authorBg);
             const runtime = vegaModule!.parse(vegaSpec);
-            const monitored = createMonitoredVegaView(vegaModule!, runtime);
-            view = monitored.view;
-            const svgStr = await view.toSVG();
-            if (!isCurrent()) return;
-            const dataFailure = monitored.getLoadFailure();
-            if (dataFailure) {
-                throw new Error(dataFailure);
-            }
-            if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, isCurrent)) return;
-            if (!isCurrent()) return;
+            const svgStr = await renderMonitoredVegaSVG(vegaModule!, runtime, signal, timeoutMs);
+            if (!isCurrent() || signal?.aborted) return;
+            if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, () => isCurrent() && !signal?.aborted)) return;
+            if (!isCurrent() || signal?.aborted) return;
             if (!pre.isConnected) continue;
             const wrapper = document.createElement('div');
             wrapper.className = 'vega-diagram';
@@ -416,9 +500,9 @@ export async function renderVegaDiagrams(
             pre.replaceWith(wrapper);
             onDiagramMounted?.(wrapper);
         } catch (err: unknown) {
-            if (!isCurrent()) return;
-            if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, isCurrent)) return;
-            if (!isCurrent() || !pre.isConnected) continue;
+            if (err instanceof VegaAbortedError || !isCurrent() || signal?.aborted) return;
+            if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, () => isCurrent() && !signal?.aborted)) return;
+            if (!isCurrent() || signal?.aborted || !pre.isConnected) continue;
             const msg = err instanceof Error ? err.message : String(err);
             logToSwift('[Vega] Render error');
             const errDiv = document.createElement('div');
@@ -427,8 +511,6 @@ export async function renderVegaDiagrams(
             copySourceRange(pre, errDiv);
             markRendererOwned(errDiv, 'error-node');
             pre.insertAdjacentElement('afterend', errDiv);
-        } finally {
-            try { view?.finalize(); } catch { /* ignore */ }
         }
     }
 }
@@ -480,9 +562,14 @@ export async function refreshThemeDependentDiagrams(
     theme: string,
     isCurrent: () => boolean,
     logToSwift: (msg: string) => void,
-    onDiagramMounted?: (el: Element) => void
+    onDiagramMounted?: (el: Element) => void,
+    options?: { protectSelection?: boolean; signal?: AbortSignal; vegaTimeoutMs?: number }
 ): Promise<ThemeRefreshOutcome> {
     const mermaidTheme: 'dark' | 'default' = theme === 'dark' ? 'dark' : 'default';
+    const signal = options?.signal;
+    const protectSelection = options?.protectSelection === true;
+    const vegaTimeoutMs = options?.vegaTimeoutMs ?? defaultVegaTimeoutMs;
+    const stillActive = () => isCurrent() && !signal?.aborted;
     // Also check a focused diagram host moved out of `#markdown-preview` into the real focus dialog.
     const scopeRoots: Element[] = [outputDiv];
     const focusDialog = document.querySelector('body > section#diagram-focus[role="dialog"]');
@@ -498,33 +585,56 @@ export async function refreshThemeDependentDiagrams(
         try {
             if (!mermaidInstance) {
                 const mermaidModule = await import('mermaid');
-                if (!isCurrent()) return 'stale';
+                if (!stillActive()) return 'stale';
                 mermaidInstance = mermaidModule.default;
             }
             if (mermaidCurrentTheme !== mermaidTheme) {
                 mermaidInstance.initialize({ startOnLoad: false, theme: mermaidTheme, suppressErrorRendering: true });
                 mermaidCurrentTheme = mermaidTheme;
             }
+            // Retry KaTeX CSS if any Mermaid diagram in this batch needs `$$` math labels (W11-05).
+            let katexCssFailed = false;
+            const needsKatex = mermaidDivs.some(div => (originalDiagramSource(div)?.source || '').includes('$$'));
+            if (needsKatex) {
+                try {
+                    await import('katex/dist/katex.min.css');
+                    if (!stillActive()) return 'stale';
+                } catch {
+                    logToSwift('JS Error loading katex stylesheet for mermaid');
+                    if (!stillActive()) return 'stale';
+                    katexCssFailed = true;
+                }
+            }
             for (const div of mermaidDivs) {
-                if (!isCurrent() || !div.isConnected) return 'stale';
+                if (!stillActive() || !div.isConnected) return 'stale';
                 const code = originalDiagramSource(div)?.source || '';
                 if (!code) continue;
+                if (katexCssFailed && code.includes('$$')) {
+                    failedTargets.push({ div, kind: 'mermaid' });
+                    break;
+                }
                 const processedCode = preprocessMermaidNewlines(preprocessMermaidGanttTaskColons(code));
                 // Use a fresh unique render ID so Mermaid never removes the live SVG before parsing succeeds.
                 const freshRenderId = `mermaid-theme-${++mermaidRenderCounter}`;
                 try {
                     const { svg } = await mermaidInstance.render(freshRenderId, processedCode);
-                    if (!isCurrent() || !div.isConnected) return 'stale';
-                    stagedMermaid.push({ div, sanitized: sanitizeDiagramHTML(svg) });
+                    if (!stillActive() || !div.isConnected) return 'stale';
+                    const sanitized = sanitizeDiagramHTML(svg);
+                    const verifyTemplate = document.createElement('template');
+                    verifyTemplate.innerHTML = sanitized;
+                    if (!verifyTemplate.content.querySelector('svg')) {
+                        throw new Error('Mermaid returned no SVG');
+                    }
+                    stagedMermaid.push({ div, sanitized });
                 } catch {
-                    if (!isCurrent()) return 'stale';
+                    if (!stillActive()) return 'stale';
                     logToSwift('[Mermaid] Theme refresh failed; preserving previous batch');
                     failedTargets.push({ div, kind: 'mermaid' });
                     break;
                 }
             }
         } catch {
-            if (!isCurrent()) return 'stale';
+            if (!stillActive()) return 'stale';
             logToSwift('[Mermaid] Theme refresh module unavailable; preserving previous batch');
             failedTargets.push({ div: mermaidDivs[0], kind: 'mermaid' });
         }
@@ -535,18 +645,17 @@ export async function refreshThemeDependentDiagrams(
     if (failedTargets.length === 0 && vegaDivs.length > 0) {
         try {
             const vegaModule = await import('vega');
-            if (!isCurrent()) return 'stale';
+            if (!stillActive()) return 'stale';
             const needsVL = vegaDivs.some(d => (originalDiagramSource(d)?.language ?? d.getAttribute('data-vega-kind')) === 'vega-lite');
             const vegaLiteModule = needsVL ? await import('vega-lite') : null;
-            if (!isCurrent()) return 'stale';
+            if (!stillActive()) return 'stale';
             const isDark = theme === 'dark';
             for (const div of vegaDivs) {
-                if (!isCurrent() || !div.isConnected) return 'stale';
+                if (!stillActive() || !div.isConnected) return 'stale';
                 const stored = originalDiagramSource(div);
                 const src = stored?.source || '';
                 if (!src) continue;
                 const isVL = (stored?.language ?? div.getAttribute('data-vega-kind')) === 'vega-lite';
-                let view: InstanceType<(typeof import('vega'))['View']> | null = null;
                 try {
                     const rawSpec = JSON.parse(src);
                     const authorBg = analyzeVegaAuthorBackground(rawSpec);
@@ -554,32 +663,30 @@ export async function refreshThemeDependentDiagrams(
                     const vegaSpec = isVL && vegaLiteModule ? vegaLiteModule.compile(compiledInput as never).spec : rawSpec;
                     applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark, authorBg);
                     const runtime = vegaModule.parse(vegaSpec);
-                    const monitored = createMonitoredVegaView(vegaModule, runtime);
-                    view = monitored.view;
-                    const svgStr = await view.toSVG();
-                    if (!isCurrent() || !div.isConnected) return 'stale';
-                    const dataFailure = monitored.getLoadFailure();
-                    if (dataFailure) {
-                        throw new Error(dataFailure);
+                    const svgStr = await renderMonitoredVegaSVG(vegaModule, runtime, signal, vegaTimeoutMs);
+                    if (!stillActive() || !div.isConnected) return 'stale';
+                    const sanitized = sanitizeDiagramHTML(svgStr);
+                    const verifyTemplate = document.createElement('template');
+                    verifyTemplate.innerHTML = sanitized;
+                    if (!verifyTemplate.content.querySelector('svg')) {
+                        throw new Error('Vega returned no SVG');
                     }
-                    stagedVega.push({ div, sanitized: sanitizeDiagramHTML(svgStr) });
-                } catch {
-                    if (!isCurrent()) return 'stale';
+                    stagedVega.push({ div, sanitized });
+                } catch (err) {
+                    if (err instanceof VegaAbortedError || !stillActive()) return 'stale';
                     logToSwift('[Vega] Theme refresh failed; preserving previous batch');
                     failedTargets.push({ div, kind: 'vega' });
                     break;
-                } finally {
-                    try { view?.finalize(); } catch { /* ignore */ }
                 }
             }
         } catch {
-            if (!isCurrent()) return 'stale';
+            if (!stillActive()) return 'stale';
             logToSwift('[Vega] Theme refresh module unavailable; preserving previous batch');
             failedTargets.push({ div: vegaDivs[0], kind: 'vega' });
         }
     }
 
-    if (!isCurrent()) return 'stale';
+    if (!stillActive()) return 'stale';
 
     if (failedTargets.length > 0) {
         for (const { div, kind } of failedTargets) {
@@ -588,10 +695,21 @@ export async function refreshThemeDependentDiagrams(
         return 'failed';
     }
 
+    // Protect live Quick Look selections and pending copy receipts before replacing diagram subtrees (W11-08).
+    if (protectSelection && (stagedMermaid.length > 0 || stagedVega.length > 0)) {
+        if (!await waitForSafeCommit(outputDiv, stillActive)) return 'stale';
+        const activeFocusDialog = document.querySelector<HTMLElement>('body > section#diagram-focus[role="dialog"]');
+        if (activeFocusDialog && !await waitForSafeCommit(activeFocusDialog, stillActive)) return 'stale';
+        if (!stillActive()) return 'stale';
+    }
+
     // Publish all staged Mermaid and Vega SVGs synchronously in one atomic commit.
     for (const { div, sanitized } of stagedMermaid) {
         if (!div.isConnected) continue;
         clearThemeRefreshFailureNotice(div);
+        // Clear any initial host-level module-load failure & ownership on verified retry (W11-05).
+        div.classList.remove('mermaid-error', 'module-load-error');
+        unmarkRendererOwned(div, 'error-node');
         const viewport = div.querySelector<HTMLElement>('.mermaid-viewport');
         if (viewport) {
             viewport.innerHTML = sanitized;
@@ -601,6 +719,7 @@ export async function refreshThemeDependentDiagrams(
         } else {
             div.innerHTML = sanitized;
             div.querySelectorAll('.katex-error').forEach(el => markRendererOwned(el, 'error-node'));
+            ensureMermaidLayoutHost(outputDiv, div);
         }
         onDiagramMounted?.(div);
     }

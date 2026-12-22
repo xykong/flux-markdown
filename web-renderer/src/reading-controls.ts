@@ -72,6 +72,12 @@ export function isHeadingVisible(heading: HTMLElement, root: HTMLElement | null,
         }
         cur = cur.parentElement;
     }
+    if (typeof getComputedStyle === 'function') {
+        const computed = getComputedStyle(heading);
+        if (computed.display === 'none' || computed.visibility === 'hidden' || computed.visibility === 'collapse') {
+            return false;
+        }
+    }
     const hasLayout = hasLayoutOverride !== undefined ? hasLayoutOverride : ((root?.getBoundingClientRect().height || 0) > 0);
     if (hasLayout && typeof heading.getClientRects === 'function' && heading.getClientRects().length === 0) {
         return false;

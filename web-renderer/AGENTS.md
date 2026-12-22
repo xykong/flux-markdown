@@ -26,7 +26,8 @@ Strict TypeScript (`"strict": true`) + Vite 7 Markdown rendering engine for Flux
 ## COMMANDS
 - `npm ci`: Install locked dependencies
 - `npm run typecheck`: Strict TypeScript validation (`tsc --noEmit`)
-- `npm test`: Execute Jest test suites
+- `npm test`: Execute standalone Jest unit test suites (no `dist/` required)
 - `npm run build`: Typecheck + production Vite build
+- `npm run test:bundle`: Verify built `dist/` bundle assertions after `npm run build`
 - `python3 ../scripts/issue64/asset-closure.py`: Verify built asset reachability closure
 - `FLUX_TEST_WINDOW_POLICY=ci-foreground ../scripts/test-renderer-webkit.sh`: Run real macOS WebKit integration tests

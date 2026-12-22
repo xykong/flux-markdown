@@ -3,6 +3,11 @@
 let legacyElements: boolean | undefined;
 let legacyRanges: boolean | undefined;
 
+export function resetReadingGeometryProbeForTesting(): void {
+    legacyElements = undefined;
+    legacyRanges = undefined;
+}
+
 function measureClientRects(): void {
     const probe = document.createElement('span');
     probe.style.cssText = 'position:fixed;top:0;left:0;visibility:hidden;pointer-events:none;font:16px monospace';
@@ -11,10 +16,11 @@ function measureClientRects(): void {
     const range = document.createRange();
     range.selectNodeContents(probe);
     const elementWidth = probe.getBoundingClientRect().width;
-    const rangeWidth = range.getBoundingClientRect().width;
+    const hasRangeRect = typeof range.getBoundingClientRect === 'function';
+    const rangeWidth = hasRangeRect ? range.getBoundingClientRect().width : 0;
     probe.style.setProperty('zoom', '2');
     legacyElements = elementWidth > 0 && probe.getBoundingClientRect().width < elementWidth * 1.5;
-    legacyRanges = rangeWidth > 0 && range.getBoundingClientRect().width < rangeWidth * 1.5;
+    legacyRanges = hasRangeRect && rangeWidth > 0 && range.getBoundingClientRect().width < rangeWidth * 1.5;
     probe.remove();
 }
 
@@ -24,7 +30,9 @@ export function readingRect(target: Element | Range): DOMRect {
     const node = isRange ? target.commonAncestorContainer : target;
     const element = node instanceof Element ? node : node.parentElement;
     const root = element?.closest<HTMLElement>('#markdown-preview');
-    const zoom = parseFloat(root?.style.getPropertyValue('zoom') || '') || 1;
+    const zoom = parseFloat(root?.style.getPropertyValue('zoom') || '')
+        || parseFloat(document.documentElement.style.getPropertyValue('--zoom-scale') || '')
+        || 1;
     if (zoom === 1 || element?.closest('.diagram-tools')) return rect;
     if (legacyElements === undefined) measureClientRects();
     if (!(isRange ? legacyRanges : legacyElements)) return rect;

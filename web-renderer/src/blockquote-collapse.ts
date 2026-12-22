@@ -34,6 +34,10 @@ export function isRendererCollapsedQuote(target: Element): boolean {
     return target instanceof HTMLElement && collapsedByTarget.has(target);
 }
 
+export function collapsedPlaceholderForQuote(target: Element): HTMLButtonElement | undefined {
+    return target instanceof HTMLElement ? collapsedByTarget.get(target)?.placeholder : undefined;
+}
+
 export function originalDisplayForCollapsedQuote(target: Element): string | undefined {
     return target instanceof HTMLElement ? collapsedByTarget.get(target)?.prevDisplay : undefined;
 }
@@ -153,7 +157,16 @@ export class BlockquoteCollapse {
 
     private pruneOrphans(): void {
         for (const [target, record] of Array.from(this.ownedRecords.entries())) {
-            if (!this.preview.contains(target) || target.previousElementSibling !== record.placeholder) {
+            const targetInPreview = this.preview.contains(target);
+            const placeholderInPreview = this.preview.contains(record.placeholder);
+            const sameParent = targetInPreview && placeholderInPreview && target.parentNode === record.placeholder.parentNode;
+            if (!targetInPreview || !placeholderInPreview || !sameParent) {
+                // If the quote itself is still connected in the preview, restore its display
+                // before dropping the orphaned placeholder so a DOM edit never traps hidden content (W11-01).
+                if (targetInPreview && target.getAttribute('data-flux-collapsed') === 'true') {
+                    target.style.display = record.prevDisplay;
+                    target.removeAttribute('data-flux-collapsed');
+                }
                 unmarkRendererOwned(record.placeholder, 'blockquote-placeholder');
                 record.placeholder.remove();
                 this.ownedRecords.delete(target);

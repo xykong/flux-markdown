@@ -260,17 +260,18 @@ function buildCleanPreviewClone(
             continue;
         }
         if (hasOwned(el, 'blockquote-placeholder')) {
-            const quote = el.nextElementSibling as HTMLElement | null;
-            const origQuote = quote ? origins.get(quote) : undefined;
-            if (quote && origQuote) {
-                const origDisplay = originalDisplayForCollapsedQuote(origQuote);
-                if (origDisplay !== undefined) {
-                    quote.style.display = origDisplay;
-                }
-                quote.removeAttribute('data-flux-collapsed');
-            }
             el.remove();
             continue;
+        }
+        // Restore every renderer-collapsed blockquote directly via its registered live origin
+        // rather than relying on sibling adjacency to the placeholder button (W11-01).
+        if (el instanceof HTMLElement) {
+            const origQuote = origins.get(el);
+            const origDisplay = origQuote ? originalDisplayForCollapsedQuote(origQuote) : undefined;
+            if (origDisplay !== undefined) {
+                el.style.display = origDisplay;
+                el.removeAttribute('data-flux-collapsed');
+            }
         }
         if (hasOwned(el, 'ui-wrapper')) {
             el.replaceWith(...Array.from(el.childNodes));
@@ -424,10 +425,18 @@ function buildCleanPreviewClone(
         });
 
         clone.querySelectorAll('svg image').forEach(svgImg => {
-            const hasHref = svgImg.hasAttribute('href');
-            const rawHref = hasHref
-                ? svgImg.getAttribute('href') || ''
-                : (svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || svgImg.getAttribute('xlink:href') || '');
+            const standardHref = svgImg.getAttribute('href');
+            const xlinkHref = svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? svgImg.getAttribute('xlink:href');
+            const hasHref = standardHref !== null && standardHref.trim() !== '';
+            const rawHref = hasHref ? standardHref : (xlinkHref || '');
+            // Remove the superseded attribute unconditionally so dual `href` + `xlink:href`
+            // declarations can never leave an unpackaged `file://` or `local-md://` fallback (W11-13).
+            if (hasHref) {
+                svgImg.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+                svgImg.removeAttribute('xlink:href');
+            } else {
+                svgImg.removeAttribute('href');
+            }
             if (!rawHref || rawHref.startsWith('data:')) return;
             if (isLocalExportURL(rawHref)) {
                 const { path, suffix } = splitLocalImageSuffix(rawHref);
@@ -467,10 +476,16 @@ function buildCleanPreviewClone(
             }
         });
         clone.querySelectorAll('svg image').forEach(svgImg => {
-            const hasHref = svgImg.hasAttribute('href');
-            const rawHref = hasHref
-                ? svgImg.getAttribute('href') || ''
-                : (svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || svgImg.getAttribute('xlink:href') || '');
+            const standardHref = svgImg.getAttribute('href');
+            const xlinkHref = svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? svgImg.getAttribute('xlink:href');
+            const hasHref = standardHref !== null && standardHref.trim() !== '';
+            const rawHref = hasHref ? standardHref : (xlinkHref || '');
+            if (hasHref) {
+                svgImg.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+                svgImg.removeAttribute('xlink:href');
+            } else {
+                svgImg.removeAttribute('href');
+            }
             if (rawHref && isLocalExportURL(rawHref)) {
                 const rel = relativeOriginals.get(svgImg);
                 if (hasHref) {
@@ -478,7 +493,10 @@ function buildCleanPreviewClone(
                     else svgImg.removeAttribute('href');
                 } else {
                     if (rel) svgImg.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', rel);
-                    else svgImg.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+                    else {
+                        svgImg.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+                        svgImg.removeAttribute('xlink:href');
+                    }
                 }
             }
         });

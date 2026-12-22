@@ -585,11 +585,14 @@ describe('Codex Round 4 Web Renderer Regressions (W01-W30)', () => {
         await new Promise(r => setTimeout(r, 0));
 
         expect(s1.getAttribute('data-choose-image-folder')).toBe('true');
-        expect(s1.closest('.error-feedback-region')?.querySelector('[data-feedback-action="recover"]')).not.toBeNull();
+        expect(s1.closest('.error-feedback-region')?.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]')?.dataset.recoveryMode).toBe('native');
         expect(s2.getAttribute('data-choose-image-folder')).toBe('true');
-        expect(s2.closest('.error-feedback-region')?.querySelector('[data-feedback-action="recover"]')).not.toBeNull();
+        expect(s2.closest('.error-feedback-region')?.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]')?.dataset.recoveryMode).toBe('native');
         expect(s3.getAttribute('data-choose-image-folder')).toBeNull();
-        expect(s3.closest('.error-feedback-region')?.querySelector('[data-feedback-action="recover"]')).toBeNull();
+        const s3Recover = s3.closest('.error-feedback-region')?.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]');
+        expect(s3Recover).not.toBeNull();
+        expect(s3Recover?.dataset.recoveryMode).toBe('retry-remote');
+        expect(s3Recover?.textContent).toBe('Try Again');
     });
 
     test('W17: Mermaid diagram inside a collapsed blockquote exports with intrinsic width instead of 1px', async () => {
@@ -668,25 +671,26 @@ describe('Codex Round 4 Web Renderer Regressions (W01-W30)', () => {
         const remote = document.getElementById('remote')!;
         const local = document.getElementById('local')!;
 
-        // 1. Remote fails first -> Feedback only, NO recover button.
+        // 1. Remote fails first -> Retry Image recovery (no folder choice) and single record.
         remote.dispatchEvent(new Event('error'));
         await new Promise(r => setTimeout(r, 10));
-        expect(outer.closest('.error-feedback-region')?.querySelector('[data-feedback-action="recover"]')).toBeNull();
+        expect(outer.getAttribute('data-choose-image-folder')).toBeNull();
+        expect(outer.closest('.error-feedback-region')?.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]')?.dataset.recoveryMode).toBe('retry-remote');
         const recordCountAfterFirst = feedback.mock.calls.filter(c => c[0]?.action === 'record').length;
         expect(recordCountAfterFirst).toBe(1);
 
-        // 2. Local fails second -> Choose Image Folder button appears without duplicate record.
+        // 2. Local fails second -> switches in-place to Choose Image Folder without duplicate record.
         local.dispatchEvent(new Event('error'));
         await new Promise(r => setTimeout(r, 10));
         expect(outer.getAttribute('data-choose-image-folder')).toBe('true');
-        expect(outer.closest('.error-feedback-region')?.querySelector('[data-feedback-action="recover"]')).not.toBeNull();
+        expect(outer.closest('.error-feedback-region')?.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]')?.dataset.recoveryMode).toBe('native');
         expect(feedback.mock.calls.filter(c => c[0]?.action === 'record').length).toBe(1);
 
-        // 3. Local recovers while remote still failed -> Choose Image Folder button removed, Feedback stays.
+        // 3. Local recovers while remote still failed -> reverts in-place to remote retry, Feedback stays.
         local.dispatchEvent(new Event('load'));
         await new Promise(r => setTimeout(r, 10));
         expect(outer.getAttribute('data-choose-image-folder')).toBeNull();
-        expect(outer.closest('.error-feedback-region')?.querySelector('[data-feedback-action="recover"]')).toBeNull();
+        expect(outer.closest('.error-feedback-region')?.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]')?.dataset.recoveryMode).toBe('retry-remote');
         expect(outer.closest('.error-feedback-region')?.querySelector('[data-feedback-action="inspect"]')).not.toBeNull();
     });
 

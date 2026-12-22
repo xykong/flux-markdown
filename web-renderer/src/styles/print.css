@@ -204,6 +204,7 @@
   body > div#help-overlay[role="dialog"],
   body > .help-toast,
   body > #link-status-bar,
+  body > #flux-link-open-failure-notice,
   #markdown-preview.source-mode .source-diff-line.diff-exiting,
   #markdown-preview.source-mode .source-diff-line-num.diff-exiting,
   #markdown-preview.source-mode .source-diff-line .diff-char-removed,

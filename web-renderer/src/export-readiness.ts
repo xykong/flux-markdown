@@ -137,7 +137,9 @@ function probeSVGImageHref(href: string): Promise<void> {
 }
 
 function readSVGImageHref(svgImg: Element): string {
-    return svgImg.getAttribute('href') ?? svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? '';
+    const standard = svgImg.getAttribute('href');
+    if (standard !== null && standard.trim() !== '') return standard;
+    return svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? svgImg.getAttribute('xlink:href') ?? '';
 }
 
 function isAllowedSVGExportHref(href: string): boolean {

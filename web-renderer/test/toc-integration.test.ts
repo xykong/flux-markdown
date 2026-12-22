@@ -32,6 +32,38 @@ test('HTML export expands collapsed quotes and omits reading controls and state'
     expect(document.querySelector('blockquote')?.style.display).toBe('none');
 });
 
+test('W11-01: deleting a paragraph before a collapsed HTML quote preserves visibility in both export and live expand', async () => {
+    const before = '# Stable\n\nobsolete\n\n<blockquote>Keep this</blockquote>';
+    const after = '# Stable\n\n<blockquote>Keep this</blockquote>';
+    await window.renderMarkdown(before, { context: 'app', collapseBlockquotes: true });
+    await window.renderMarkdown(after, { context: 'app', collapseBlockquotes: true, prevContent: before });
+
+    const preview = document.getElementById('markdown-preview')!;
+    const liveQuote = preview.querySelector('blockquote') as HTMLElement;
+    const marker = preview.querySelector('.render-diff-deleted-marker') as HTMLElement;
+    const placeholder = preview.querySelector('.blockquote-placeholder') as HTMLButtonElement;
+    expect(liveQuote).not.toBeNull();
+    expect(marker).not.toBeNull();
+    expect(placeholder).not.toBeNull();
+    // Deletion marker must appear BEFORE the owned placeholder so placeholder stays paired with quote.
+    expect(placeholder.nextElementSibling).toBe(liveQuote);
+    expect(marker.nextElementSibling).toBe(placeholder);
+
+    // Exported HTML must restore the collapsed quote's visibility and strip controls/markers.
+    const exported = new DOMParser().parseFromString(window.exportHTML(), 'text/html');
+    const exportedQuote = exported.querySelector('blockquote') as HTMLElement | null;
+    expect(exportedQuote?.textContent).toContain('Keep this');
+    expect(exportedQuote?.style.display).not.toBe('none');
+    expect(exported.querySelector('.blockquote-placeholder')).toBeNull();
+    expect(exported.querySelector('.render-diff-deleted-marker')).toBeNull();
+
+    // Live Expand All must restore the collapsed quote cleanly instead of pruning its button.
+    document.querySelector<HTMLButtonElement>('.blockquote-collapse-toggle')!.click();
+    expect(liveQuote.style.display).not.toBe('none');
+    expect(liveQuote.hasAttribute('data-flux-collapsed')).toBe(false);
+    expect(preview.querySelector('.blockquote-placeholder')).toBeNull();
+});
+
 test('Escape closes narrow contents before the focused search input', async () => {
     await window.renderMarkdown('# One', { context: 'app' });
     expect(window.showSearch()).toBe(true);

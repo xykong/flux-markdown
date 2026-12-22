@@ -260,6 +260,12 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                     cursor += 2;
                     continue;
                 }
+                if (c === '%') {
+                    // Ignore unescaped TeX comments through end of line inside inline `\(...\)` (W11-09).
+                    cursor++;
+                    while (cursor < limit && state.src[cursor] !== '\n') cursor++;
+                    continue;
+                }
                 if (c === '`') {
                     cursor = skipMatchedCodeSpan(cursor);
                     continue;
@@ -307,20 +313,31 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         const open = environment ? environment[0] : line.startsWith('$$') ? '$$' : line.startsWith('\\[') ? '\\[' : '';
         if (!open) return false;
         const close = environment ? `\\end{${environment[1]}}` : open === '$$' ? '$$' : '\\]';
+        const stripTexComment = (text: string): string => {
+            for (let i = 0; i < text.length; i++) {
+                if (text[i] === '%' && !escaped(text, i)) {
+                    return text.slice(0, i);
+                }
+            }
+            return text;
+        };
         const firstUnescapedCloserIndex = (text: string): number => {
+            const active = stripTexComment(text);
             let idx = 0;
-            while ((idx = text.indexOf(close, idx)) >= 0) {
-                if (!escaped(text, idx)) return idx;
+            while ((idx = active.indexOf(close, idx)) >= 0) {
+                if (!escaped(active, idx)) return idx;
                 idx += close.length;
             }
             return -1;
         };
         const startsNewIndependentOpener = (candidate: string): boolean => {
+            const active = stripTexComment(candidate).trim();
+            if (!active) return false;
             if (open === '$$') {
                 // Keep an isolated `$$` terminator valid, but reject a new `$$...` opener line (e.g. `$$x$$`).
-                return candidate.startsWith('$$') && candidate !== '$$';
+                return active.startsWith('$$') && candidate !== '$$';
             }
-            return candidate.startsWith(open);
+            return active.startsWith(open);
         };
         let last = start;
         let payload: string;

@@ -158,16 +158,23 @@ export function resyncScrollPosition(): void {
         resyncing = false;
     });
 }
-function isElementVisibleInLayout(el: HTMLElement, root: HTMLElement | null): boolean {
-    if (!el.isConnected || el.hidden) return false;
-    let cur: HTMLElement | null = el;
+function isElementVisibleInLayout(el: Element, root: HTMLElement | null): boolean {
+    if (!el.isConnected) return false;
+    if (el instanceof HTMLElement && el.hidden) return false;
+    let cur: Element | null = el;
     while (cur && cur !== root) {
-        if (cur.hidden || cur.style.display === 'none') return false;
+        if (cur instanceof HTMLElement && (cur.hidden || cur.style.display === 'none')) return false;
         if (cur.tagName === 'DETAILS' && !(cur as HTMLDetailsElement).open) {
             const summary = cur.querySelector(':scope > summary');
             if (!summary || !summary.contains(el)) return false;
         }
         cur = cur.parentElement;
+    }
+    if (typeof getComputedStyle === 'function') {
+        const computed = getComputedStyle(el);
+        if (computed.display === 'none' || computed.visibility === 'hidden' || computed.visibility === 'collapse') {
+            return false;
+        }
     }
     const hasLayout = (root?.getBoundingClientRect().height || 0) > 0;
     if (hasLayout && typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return false;
@@ -359,8 +366,7 @@ export function recordReadingJump(before: ReadingState, after: ReadingState): vo
 export function jumpToReadingTarget(target: Element): boolean {
     revealCollapsedAncestors(target,{focus:false});
     const root=shellElementById('markdown-preview');
-    const hasLayout=(root?.getBoundingClientRect().height || 0)>0;
-    if(hasLayout && typeof target.getClientRects==='function' && target.getClientRects().length===0)return false;
+    if(!isElementVisibleInLayout(target, root))return false;
     const before=captureReadingState();
     const list=blocks();
     let block:Element=target;

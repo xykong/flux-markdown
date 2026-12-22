@@ -15,6 +15,7 @@ interface MermaidEntry {
 }
 
 const activeEntriesByHost = new WeakMap<HTMLElement, MermaidEntry>();
+const activeControllersByRoot = new WeakMap<HTMLElement, (host: HTMLElement) => void>();
 
 function measureMermaidSVG(svg: SVGSVGElement): { width: number; font: number } | null {
     const viewBox = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
@@ -43,6 +44,18 @@ export function rebindMermaidSVG(host: HTMLElement, newSvg: SVGSVGElement): void
     entry.relayout();
 }
 
+/**
+ * Registers a Mermaid diagram host that received its first usable SVG after initial layout
+ * (for example after recovering from a transient module-load failure on theme switch, W11-05).
+ */
+export function ensureMermaidLayoutHost(root: HTMLElement, host: HTMLElement): boolean {
+    if (activeEntriesByHost.has(host)) return true;
+    const attach = activeControllersByRoot.get(root);
+    if (!attach) return false;
+    attach(host);
+    return activeEntriesByHost.has(host);
+}
+
 export function installMermaidLayout(root: HTMLElement): () => void {
     const entries: MermaidEntry[] = [];
     function layout(): void {
@@ -61,7 +74,9 @@ export function installMermaidLayout(root: HTMLElement): () => void {
             if (entry.svg.style.width !== width) entry.svg.style.width = width;
         }
     }
-    root.querySelectorAll<HTMLElement>('.mermaid').forEach(host => {
+    const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(layout);
+    const attachHost = (host: HTMLElement): void => {
+        if (activeEntriesByHost.has(host)) return;
         const svg = host.querySelector('svg');
         if (!svg) return;
         const measured = measureMermaidSVG(svg);
@@ -75,14 +90,17 @@ export function installMermaidLayout(root: HTMLElement): () => void {
         entries.push(entry);
         activeEntriesByHost.set(host, entry);
         svg.style.maxWidth = 'none'; svg.style.height = 'auto'; svg.style.display = 'block';
-    });
-    const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(layout);
-    entries.forEach(entry => resize?.observe(entry.viewport));
+        resize?.observe(viewport);
+        layout();
+    };
+    activeControllersByRoot.set(root, attachHost);
+    root.querySelectorAll<HTMLElement>('.mermaid').forEach(attachHost);
     const mutation = new MutationObserver(layout);
     mutation.observe(root, { attributes: true, attributeFilter: ['style', 'class'] });
     window.addEventListener('resize', layout);
     layout();
     return () => {
+        if (activeControllersByRoot.get(root) === attachHost) activeControllersByRoot.delete(root);
         resize?.disconnect(); mutation.disconnect(); window.removeEventListener('resize', layout);
         entries.forEach(entry => {
             if (activeEntriesByHost.get(entry.host) === entry) activeEntriesByHost.delete(entry.host);

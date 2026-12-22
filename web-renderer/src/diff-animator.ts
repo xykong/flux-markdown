@@ -1,6 +1,7 @@
 import { LineDiff, computeCharDiff } from './diff-engine';
 import { rendererLabels } from './renderer-strings';
 import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
+import { collapsedPlaceholderForQuote } from './blockquote-collapse';
 
 interface SavedDiffStyle {
   classes: string[];
@@ -381,13 +382,20 @@ export class DiffAnimator {
         continue;
       }
       const anchor = validMarkerAnchor(chosen);
-      if (!anchor || placedBeforeAnchors.has(anchor)) continue;
-      placedBeforeAnchors.add(anchor);
+      if (!anchor) continue;
+      // When targeting a renderer-collapsed blockquote, place the deletion marker BEFORE
+      // its owned placeholder button so the button stays paired with the quote (W11-01).
+      const collapsedPlaceholder = collapsedPlaceholderForQuote(anchor);
+      const insertTarget = collapsedPlaceholder && collapsedPlaceholder.parentNode === anchor.parentNode
+        ? collapsedPlaceholder
+        : anchor;
+      if (placedBeforeAnchors.has(insertTarget)) continue;
+      placedBeforeAnchors.add(insertTarget);
       const marker = document.createElement('div');
       marker.className = 'render-diff-deleted-marker';
       marker.setAttribute('data-deleted-label', rendererLabels().diffDeleted);
       markRendererOwned(marker, 'diff-marker');
-      anchor.parentNode?.insertBefore(marker, anchor);
+      insertTarget.parentNode?.insertBefore(marker, insertTarget);
     }
 
     if (hasTrailingDeletion) {

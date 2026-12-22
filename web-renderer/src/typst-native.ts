@@ -52,17 +52,22 @@ async function getTypstInstance(): Promise<TypstInstance> {
  * Used only in Host App context where full fidelity is desired.
  */
 export async function renderTypstViaNative(
-    typstCode: string
+    typstCode: string,
+    isCurrent: () => boolean = () => true
 ): Promise<string> {
+    if (!isCurrent()) return '';
     const operation = nativeQueue.then(async () => {
+        if (!isCurrent()) return '';
         let $typst: TypstInstance;
         try {
             $typst = await getTypstInstance();
         } catch (error) {
+            if (!isCurrent()) return '';
             typstInitPromise = null;
             nativeRuntimeReady = false;
             throw error;
         }
+        if (!isCurrent()) return '';
 
         let svg: string;
         try {
@@ -71,7 +76,9 @@ export async function renderTypstViaNative(
             const mainContent = `#set page(width: auto, height: auto, margin: 0pt)\n$ ${typstCode}\n$`;
             svg = await $typst.svg({ mainContent });
             nativeRuntimeReady = true;
+            if (!isCurrent()) return '';
         } catch (error) {
+            if (!isCurrent()) return '';
             const msg = error instanceof Error ? error.message : String(error);
             if (/SourceDiagnostic/i.test(msg)) {
                 nativeRuntimeReady = true;
@@ -87,12 +94,15 @@ export async function renderTypstViaNative(
             }
             // First compile failed with an unclassified error before WASM readiness was established:
             // probe a trivial expression once to distinguish runtime/load failure from a syntax error.
+            if (!isCurrent()) return '';
             try {
                 await $typst.svg({ mainContent: '#set page(width: auto, height: auto, margin: 0pt)\n$ 1 $' });
                 nativeRuntimeReady = true;
+                if (!isCurrent()) return '';
                 throw new TypstCompileError(msg);
             } catch (probeError) {
                 if (probeError instanceof TypstCompileError) throw probeError;
+                if (!isCurrent()) return '';
                 typstInitPromise = null;
                 nativeRuntimeReady = false;
                 throw error;

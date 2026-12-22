@@ -1014,7 +1014,7 @@ final class RendererErrorRegistry {
               let generation = body["generation"] as? String, generation == scope.uuidString,
               let id = body["id"] as? String, id.utf8.count <= 32, !id.isEmpty, id.allSatisfy(\.isNumber),
               let rawKind = body["kind"] as? String, let kind = FailureKind(rawValue: rawKind),
-              [.renderer, .source, .mermaid, .typst, .graphviz, .vega, .math, .search, .images, .copy].contains(kind) else { return nil }
+              [.renderer, .source, .mermaid, .typst, .graphviz, .vega, .math, .search, .images, .copy, .link].contains(kind) else { return nil }
         let lineStart: Int?
         let lineEnd: Int?
         if body["lineStart"] != nil || body["lineEnd"] != nil {

@@ -348,7 +348,14 @@ describe('Round 7 Codex Web Renderer Regressions (W7-01..W7-22)', () => {
         expect(findSourceLineTarget(preview, 7)?.tagName).toBe('DD');
     });
 
-    test('W7-13: relative local image failures offer actionable recovery and neutral error wording, while remote failures stay separate', async () => {
+    test('W7-13 & W11-11: relative local image failures offer folder recovery while remote failures offer local retry without folder choice and clean up on load', async () => {
+        const feedbackPost = jest.fn();
+        (window as unknown as { webkit: unknown }).webkit = {
+            messageHandlers: {
+                logger: { postMessage: jest.fn() },
+                errorFeedback: { postMessage: feedbackPost },
+            },
+        };
         await window.renderMarkdown('![rel](missing.png)\n\n![remote](https://example.invalid/x.png)', {
             context: 'app',
             baseUrl: '/docs',
@@ -362,10 +369,34 @@ describe('Round 7 Codex Web Renderer Regressions (W7-01..W7-22)', () => {
 
         expect(imgs[0].getAttribute('data-missing-label')).toContain('Couldn’t load image');
         expect(imgs[0].dataset.chooseImageFolder).toBe('true');
-        expect(imgs[0].closest('.error-feedback-region')?.querySelector('[data-feedback-action="recover"]')).not.toBeNull();
+        const localRecover = imgs[0].closest('.error-feedback-region')?.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]');
+        expect(localRecover).not.toBeNull();
+        expect(localRecover?.dataset.recoveryMode).toBe('native');
+        expect(localRecover?.textContent).toContain('Choose Image Folder');
 
+        // Remote failure offers user-initiated retry without folder picker and preserves incident until load succeeds.
         expect(imgs[1].dataset.chooseImageFolder).toBeUndefined();
-        expect(imgs[1].closest('.error-feedback-region')?.querySelector('[data-feedback-action="recover"]')).toBeNull();
+        expect(imgs[1].dataset.imageProvenance).toBe('remote');
+        const remoteRecover = imgs[1].closest('.error-feedback-region')?.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]');
+        expect(remoteRecover).not.toBeNull();
+        expect(remoteRecover?.dataset.recoveryMode).toBe('retry-remote');
+        expect(remoteRecover?.textContent).toBe('Try Again');
+
+        const setAttrSpy = jest.spyOn(imgs[1], 'setAttribute');
+        feedbackPost.mockClear();
+        remoteRecover!.click();
+        expect(setAttrSpy).toHaveBeenCalledWith('src', 'https://example.invalid/x.png');
+        // Must NOT invoke native Choose Image Folder recovery!
+        expect(feedbackPost.mock.calls.some(c => c[0]?.action === 'recover')).toBe(false);
+        // Existing incident remains active until the image actually loads.
+        expect(imgs[1].classList.contains('image-load-failed')).toBe(true);
+
+        // Once connectivity returns and load fires, failure state and controls clean up automatically.
+        imgs[1].dispatchEvent(new Event('load'));
+        await new Promise(r => setTimeout(r, 20));
+        expect(imgs[1].classList.contains('image-load-failed')).toBe(false);
+        expect(imgs[1].closest('.error-feedback-region')).toBeNull();
+        setAttrSpy.mockRestore();
     });
 
     test('W7-14: Monokai and Atom One Dark set data-code-theme, scope pre.hljs background, and survive HTML export', () => {

@@ -185,19 +185,31 @@ export function detectUnresolvedPrefixContext(text: string, restartLine: number 
         }
         if (inFence) continue;
 
+        const stripComment = (lineText: string): string => {
+            for (let idx = 0; idx < lineText.length; idx++) {
+                if (lineText[idx] === '%') {
+                    let slashes = 0;
+                    let p = idx;
+                    while (p > 0 && lineText[--p] === '\\') slashes++;
+                    if (slashes % 2 === 0) return lineText.slice(0, idx);
+                }
+            }
+            return lineText;
+        };
+        const activeTrimmed = stripComment(trimmed).trim();
         if (openDisplayMath) {
-            if (trimmed === openDisplayMath || (trimmed.length > openDisplayMath.length && trimmed.endsWith(openDisplayMath))) {
+            if (activeTrimmed === openDisplayMath || (activeTrimmed.length > openDisplayMath.length && activeTrimmed.endsWith(openDisplayMath) && trimmed.endsWith(openDisplayMath))) {
                 openDisplayMath = null;
             }
             continue;
         }
-        if (trimmed.startsWith('$$') && !(trimmed.length >= 4 && trimmed.endsWith('$$'))) {
+        if (activeTrimmed.startsWith('$$') && !(activeTrimmed.length >= 4 && activeTrimmed.endsWith('$$') && trimmed.endsWith('$$'))) {
             openDisplayMath = '$$';
-        } else if (trimmed.startsWith('\\[') && !(trimmed.length >= 4 && trimmed.endsWith('\\]'))) {
+        } else if (activeTrimmed.startsWith('\\[') && !(activeTrimmed.length >= 4 && activeTrimmed.endsWith('\\]') && trimmed.endsWith('\\]'))) {
             openDisplayMath = '\\]';
         } else {
-            const env = /^\\begin\{((?:equation|align|gather)\*?)\}/.exec(trimmed);
-            if (env && !trimmed.endsWith(`\\end{${env[1]}}`)) openDisplayMath = `\\end{${env[1]}}`;
+            const env = /^\\begin\{((?:equation|align|gather)\*?)\}/.exec(activeTrimmed);
+            if (env && !(activeTrimmed.endsWith(`\\end{${env[1]}}`) && trimmed.endsWith(`\\end{${env[1]}}`))) openDisplayMath = `\\end{${env[1]}}`;
         }
         if (/\([abde-z]\)/i.test(rawLine)) {
             hasLetterSequence = true;

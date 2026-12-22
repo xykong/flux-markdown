@@ -190,9 +190,14 @@ export async function renderTypstViaTranspilation(
 /**
  * Render a Typst math block natively to SVG via WASM (lazy-loaded).
  */
-export async function renderTypstViaNative(typstCode: string): Promise<string> {
+export async function renderTypstViaNative(
+    typstCode: string,
+    isCurrent: () => boolean = () => true
+): Promise<string> {
+    if (!isCurrent()) return '';
     const { renderTypstViaNative: renderNative } = await import('./typst-native');
-    return renderNative(typstCode);
+    if (!isCurrent()) return '';
+    return renderNative(typstCode, isCurrent);
 }
 
 /**
@@ -209,10 +214,14 @@ export async function renderTypstBlock(
     host?: HTMLElement,
     isCurrent: () => boolean = () => true
 ): Promise<string> {
+    if (!isCurrent()) return '';
     if (context === 'app') {
         try {
-            return await renderTypstViaNative(typstCode);
+            const nativeHtml = await renderTypstViaNative(typstCode, isCurrent);
+            if (!isCurrent()) return '';
+            return nativeHtml;
         } catch (err) {
+            if (!isCurrent()) return '';
             if (err instanceof Error && err.name === 'TypstCompileError') {
                 return formatTypstError(typstCode, err);
             }
@@ -223,11 +232,13 @@ export async function renderTypstBlock(
             } catch { /* ignore */ }
         }
     }
+    if (!isCurrent()) return '';
     try {
         const html = await renderTypstViaTranspilation(typstCode, host, isCurrent);
         if (!isCurrent()) return '';
         return `<div class="typst-math-block typst-transpiled">${html}</div>`;
     } catch (err) {
+        if (!isCurrent()) return '';
         return formatTypstError(typstCode, err);
     }
 }
