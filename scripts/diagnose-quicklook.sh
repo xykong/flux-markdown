@@ -11,55 +11,20 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-# Bound every external system query so stuck LaunchServices/pluginkit/defaults daemons
-# never hang callers indefinitely, while revalidating (pid, ppid, lstart) before signaling
-# so recycled PIDs can never be terminated and temp files are always cleaned on exit (B9-38, B10-18).
+# Bound every external system query in an owned process group using CLOCK_MONOTONIC (B9-38, B10-18, B12-26, B13-30, B13-31):
+# - Defers HUP/INT/TERM across launch and handshake so cancellation NEVER runs before child ownership is recorded.
+# - Runs each command in its own process group (`setpgid(0,0)`) and retains group ownership until
+#   both leader reaping AND full group quiescence (`kill(0, -$pid) == ESRCH`), so a leader exiting
+#   on TERM can never strand a TERM-ignoring or detached-output worker/grandchild.
 CMD_TIMEOUT="${FLUX_DIAG_CMD_TIMEOUT:-8}"
 if ! [[ "$CMD_TIMEOUT" =~ ^[0-9]+$ ]] || [ "$CMD_TIMEOUT" -lt 1 ]; then
     CMD_TIMEOUT=8
 fi
 
-ACTIVE_CHILD_PID=""
-ACTIVE_CHILD_LSTART=""
-ACTIVE_CHILD_PPID=""
 ACTIVE_TMP_OUT=""
 ACTIVE_TMP_ERR=""
+ACTIVE_SUPERVISOR_PID=""
 
-pid_lstart() {
-    /bin/ps -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//' || true
-}
-pid_ppid() {
-    /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' ' || true
-}
-safe_stop_owned() {
-    local pid="$1" expected_lstart="${2:-}" expected_ppid="${3:-$$}" cur_lstart cur_ppid
-    [ -n "$pid" ] || return 0
-    if [ -n "$expected_lstart" ] && [ -n "$expected_ppid" ]; then
-        cur_lstart=$(pid_lstart "$pid")
-        cur_ppid=$(pid_ppid "$pid")
-        if [ "$cur_lstart" = "$expected_lstart" ] && [ "$cur_ppid" = "$expected_ppid" ]; then
-            /usr/bin/pkill -TERM -P "$pid" 2>/dev/null || true
-            kill -TERM "$pid" 2>/dev/null || true
-            sleep 0.1
-            if [ "$(pid_lstart "$pid")" = "$expected_lstart" ] && [ "$(pid_ppid "$pid")" = "$expected_ppid" ]; then
-                /usr/bin/pkill -KILL -P "$pid" 2>/dev/null || true
-                kill -KILL "$pid" 2>/dev/null || true
-            fi
-        fi
-    fi
-}
-wait_bounded_diag() {
-    local pid="$1" max_ticks="${2:-20}" ticks=0
-    while kill -0 "$pid" 2>/dev/null; do
-        if [ "$ticks" -ge "$max_ticks" ]; then
-            return 124
-        fi
-        sleep 0.05
-        ticks=$((ticks + 1))
-    done
-    wait "$pid" 2>/dev/null || true
-    return 0
-}
 SIGNAL_EXIT=0
 CLEANUP_DONE=0
 cleanup_diag() {
@@ -69,12 +34,14 @@ cleanup_diag() {
     trap - EXIT
     if [ "$CLEANUP_DONE" -eq 0 ]; then
         CLEANUP_DONE=1
-        if [ -n "$ACTIVE_CHILD_PID" ]; then
-            safe_stop_owned "$ACTIVE_CHILD_PID" "$ACTIVE_CHILD_LSTART" "${ACTIVE_CHILD_PPID:-$$}"
-            wait_bounded_diag "$ACTIVE_CHILD_PID" 20 || true
-            ACTIVE_CHILD_PID=""
-            ACTIVE_CHILD_LSTART=""
-            ACTIVE_CHILD_PPID=""
+        local sup_pid="$ACTIVE_SUPERVISOR_PID"
+        if [ -z "$sup_pid" ]; then
+            sup_pid=$(jobs -p 2>/dev/null | head -n 1 || true)
+        fi
+        if [ -n "$sup_pid" ]; then
+            kill -TERM "$sup_pid" 2>/dev/null || true
+            wait "$sup_pid" 2>/dev/null || true
+            ACTIVE_SUPERVISOR_PID=""
         fi
         [ -n "$ACTIVE_TMP_OUT" ] && rm -f "$ACTIVE_TMP_OUT"
         [ -n "$ACTIVE_TMP_ERR" ] && rm -f "$ACTIVE_TMP_ERR"
@@ -95,82 +62,145 @@ trap 'on_signal_diag 1' HUP
 trap 'on_signal_diag 2' INT
 trap 'on_signal_diag 15' TERM
 
-# Run a command directly in the current shell (no $(...) subshell) and store stdout into $1.
-# Sleeping via background sleep + `wait $!` ensures SIGTERM/SIGINT/SIGHUP traps fire immediately
-# rather than deferring until CMD_TIMEOUT expires (B12-26).
+PERL_DIAG_SUPERVISOR='
+use strict;
+use warnings;
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
+use POSIX qw(:sys_wait_h :errno_h);
+
+my ($timeout, $out_path, $err_path, @cmd) = @ARGV;
+$timeout = 8 unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout > 0;
+
+my $interrupted_sig = 0;
+my %sig_num = (HUP => 1, INT => 2, TERM => 15);
+for my $s (keys %sig_num) {
+    my $n = $sig_num{$s};
+    $SIG{$s} = sub { $interrupted_sig ||= $n; };
+}
+
+my $orig_ppid = getppid();
+my $pid = fork();
+die "fork failed: $!\n" unless defined $pid;
+if ($pid == 0) {
+    POSIX::setpgid(0, 0);
+    $SIG{HUP} = "DEFAULT";
+    $SIG{INT} = "DEFAULT";
+    $SIG{TERM} = "DEFAULT";
+    open(STDIN, "<", "/dev/null");
+    open(STDOUT, ">", $out_path) or exit 127;
+    open(STDERR, ">", $err_path) or exit 127;
+    exec { $cmd[0] } @cmd;
+    exit 127;
+}
+POSIX::setpgid($pid, $pid);
+
+my $now = sub { clock_gettime(CLOCK_MONOTONIC) };
+my $group_alive = sub {
+    $! = 0;
+    my $r = kill(0, -$pid);
+    return 1 if $r > 0 || $! == POSIX::EPERM;
+    return 0;
+};
+
+my $deadline = $now->() + $timeout;
+my $reaped = 0;
+my $status = 0;
+my $timed_out = 0;
+while (1) {
+    if ($interrupted_sig || getppid() != $orig_ppid) { last; }
+    my $w = waitpid($pid, WNOHANG);
+    if ($w == $pid) { $status = $?; $reaped = 1; last; }
+    if ($w < 0) { $reaped = 1; $status = 1 << 8; last; }
+    if ($now->() >= $deadline) { $timed_out = 1; last; }
+    sleep 0.05;
+}
+
+if (!$reaped || $group_alive->()) {
+    $SIG{HUP} = "IGNORE";
+    $SIG{INT} = "IGNORE";
+    $SIG{TERM} = "IGNORE";
+    if ($reaped && !$interrupted_sig && !$timed_out) {
+        # Leader exited normally while a same-group worker lingers: give brief grace then stop group.
+        my $g = $now->() + 0.2;
+        while ($now->() < $g && $group_alive->()) { sleep 0.02; }
+    }
+    if (!$reaped || $group_alive->()) {
+        kill "TERM", -$pid;
+        kill "TERM", $pid if !$reaped;
+        my $td = $now->() + 0.5;
+        while ($now->() < $td) {
+            if (!$reaped) {
+                my $w = waitpid($pid, WNOHANG);
+                if ($w == $pid) { $status = $?; $reaped = 1; }
+                elsif ($w < 0) { $reaped = 1; }
+            }
+            last if $reaped && !$group_alive->();
+            sleep 0.02;
+        }
+        if (!$reaped || $group_alive->()) {
+            kill "KILL", -$pid;
+            kill "KILL", $pid if !$reaped;
+            my $kd = $now->() + 2.0;
+            while ($now->() < $kd) {
+                if (!$reaped) {
+                    my $w = waitpid($pid, WNOHANG);
+                    if ($w == $pid) { $status = $?; $reaped = 1; }
+                    elsif ($w < 0) { $reaped = 1; }
+                }
+                last if $reaped && !$group_alive->();
+                sleep 0.02;
+            }
+        }
+    }
+    if ($interrupted_sig) { exit(128 + $interrupted_sig); }
+    if ($timed_out) { exit 124; }
+    if (!$reaped || $group_alive->()) { exit 125; }
+}
+exit(128 + $interrupted_sig) if $interrupted_sig;
+if (($status & 127) != 0) {
+    exit(128 + ($status & 127));
+}
+exit($status >> 8);
+'
+
 run_bounded_into() {
     local out_var="$1"
     shift
-    local out_file err_file pid lstart self_pid ticks=0 max_ticks=$((CMD_TIMEOUT * 10)) rc=0 sleep_pid=""
+    local out_file err_file rc=0
     printf -v "$out_var" '%s' ''
-    self_pid="$$"
     out_file=$(mktemp) || return 1
     err_file=$(mktemp) || { rm -f "$out_file"; return 1; }
     ACTIVE_TMP_OUT="$out_file"
     ACTIVE_TMP_ERR="$err_file"
-    "$@" </dev/null >"$out_file" 2>"$err_file" &
-    pid=$!
-    lstart=$(pid_lstart "$pid")
-    ACTIVE_CHILD_PID="$pid"
-    ACTIVE_CHILD_LSTART="$lstart"
-    ACTIVE_CHILD_PPID="$self_pid"
-    while kill -0 "$pid" 2>/dev/null; do
-        if [ "$ticks" -ge "$max_ticks" ]; then
-            safe_stop_owned "$pid" "$lstart" "$self_pid"
-            wait_bounded_diag "$pid" 20 || true
-            ACTIVE_CHILD_PID=""
-            ACTIVE_CHILD_LSTART=""
-            ACTIVE_CHILD_PPID=""
-            rm -f "$out_file" "$err_file"
-            ACTIVE_TMP_OUT=""
-            ACTIVE_TMP_ERR=""
-            return 124
-        fi
-        sleep 0.1 &
-        sleep_pid=$!
-        wait "$sleep_pid" 2>/dev/null || true
-        ticks=$((ticks + 1))
-    done
-    wait "$pid" 2>/dev/null || rc=$?
-    ACTIVE_CHILD_PID=""
-    ACTIVE_CHILD_LSTART=""
-    ACTIVE_CHILD_PPID=""
-    local captured=""
-    captured=$(/bin/cat "$out_file" 2>/dev/null || true)
-    printf -v "$out_var" '%s' "$captured"
+    /usr/bin/perl -e "$PERL_DIAG_SUPERVISOR" -- "$CMD_TIMEOUT" "$out_file" "$err_file" "$@" &
+    ACTIVE_SUPERVISOR_PID=$!
+    wait "$ACTIVE_SUPERVISOR_PID" || rc=$?
+    ACTIVE_SUPERVISOR_PID=""
+    if [ "$rc" -eq 0 ]; then
+        local captured=""
+        captured=$(/bin/cat "$out_file" 2>/dev/null || true)
+        printf -v "$out_var" '%s' "$captured"
+    fi
     rm -f "$out_file" "$err_file"
     ACTIVE_TMP_OUT=""
     ACTIVE_TMP_ERR=""
+    if [ "$rc" -eq 129 ] || [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ]; then
+        SIGNAL_EXIT="$rc"
+        exit "$rc"
+    fi
     return "$rc"
 }
 
 run_bounded_status() {
-    local pid lstart self_pid ticks=0 max_ticks=$((CMD_TIMEOUT * 10)) rc=0 sleep_pid=""
-    self_pid="$$"
-    "$@" </dev/null >/dev/null 2>&1 &
-    pid=$!
-    lstart=$(pid_lstart "$pid")
-    ACTIVE_CHILD_PID="$pid"
-    ACTIVE_CHILD_LSTART="$lstart"
-    ACTIVE_CHILD_PPID="$self_pid"
-    while kill -0 "$pid" 2>/dev/null; do
-        if [ "$ticks" -ge "$max_ticks" ]; then
-            safe_stop_owned "$pid" "$lstart" "$self_pid"
-            wait_bounded_diag "$pid" 20 || true
-            ACTIVE_CHILD_PID=""
-            ACTIVE_CHILD_LSTART=""
-            ACTIVE_CHILD_PPID=""
-            return 124
-        fi
-        sleep 0.1 &
-        sleep_pid=$!
-        wait "$sleep_pid" 2>/dev/null || true
-        ticks=$((ticks + 1))
-    done
-    wait "$pid" 2>/dev/null || rc=$?
-    ACTIVE_CHILD_PID=""
-    ACTIVE_CHILD_LSTART=""
-    ACTIVE_CHILD_PPID=""
+    local rc=0
+    /usr/bin/perl -e "$PERL_DIAG_SUPERVISOR" -- "$CMD_TIMEOUT" "/dev/null" "/dev/null" "$@" &
+    ACTIVE_SUPERVISOR_PID=$!
+    wait "$ACTIVE_SUPERVISOR_PID" || rc=$?
+    ACTIVE_SUPERVISOR_PID=""
+    if [ "$rc" -eq 129 ] || [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ]; then
+        SIGNAL_EXIT="$rc"
+        exit "$rc"
+    fi
     return "$rc"
 }
 

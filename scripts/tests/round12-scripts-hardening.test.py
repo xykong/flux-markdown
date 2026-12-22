@@ -27,6 +27,9 @@ ROOT = Path(__file__).resolve().parents[2]
 def clean_git_env(**extra: str) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     env['LC_ALL'] = 'C'
+    env['GIT_CONFIG_NOSYSTEM'] = '1'
+    env['GIT_CONFIG_GLOBAL'] = '/dev/null'
+    env['GIT_TERMINAL_PROMPT'] = '0'
     env.update(extra)
     return env
 
@@ -317,12 +320,21 @@ class Round12ScriptsHardeningTests(unittest.TestCase):
             noop.write_text('#!/bin/bash\nexit 0\n', encoding='utf-8')
             noop.chmod(0o755)
             worker_pid_file = tmp / 'worker.pid'
-            # Leader traps TERM -> exits 0 immediately while background worker in SAME process group ignores TERM!
+            leader_pid_file = tmp / 'leader.pid'
+            worker_ready = tmp / 'worker.ready'
+            # B13-36: Launch the TERM-ignoring worker as a real separate child process publishing
+            # its own os.getpid() (distinct from leader $$!) so competitor verifies SIGKILL escalation
+            # against the actual worker PID rather than the already-exited leader!
             pk_group_shim = tmp / 'pk-group'
             pk_group_shim.write_text(
                 f'#!/bin/bash\n'
                 f'if [ "$1" = "-a" ]; then\n'
-                f'  (trap "" TERM; echo $$ > "{worker_pid_file}.tmp" && mv "{worker_pid_file}.tmp" "{worker_pid_file}"; sleep 60) &\n'
+                f'  echo $$ > "{leader_pid_file}.tmp" && mv "{leader_pid_file}.tmp" "{leader_pid_file}"\n'
+                f'  /usr/bin/python3 -c \'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                f'open({json.dumps(str(worker_pid_file) + ".tmp")}, "w").write(str(os.getpid())); '
+                f'os.replace({json.dumps(str(worker_pid_file) + ".tmp")}, {json.dumps(str(worker_pid_file))}); '
+                f'open({json.dumps(str(worker_ready))}, "w").write("ready"); '
+                f'time.sleep(60)\' >/dev/null 2>&1 &\n'
                 f'  trap "exit 0" TERM\n'
                 f'  sleep 60 &\n'
                 f'  wait $!\n'
@@ -333,17 +345,20 @@ class Round12ScriptsHardeningTests(unittest.TestCase):
             pk_group_shim.chmod(0o755)
 
             lock_file = apps / '.flux-install.flock'
-            observed = {'checked': False, 'worker_alive': None, 'error': None}
+            observed = {'checked': False, 'worker_alive': None, 'wpid': None, 'leader_pid': None, 'error': None}
 
             def competitor():
                 try:
                     dl = time.monotonic() + 12.0
-                    while time.monotonic() < dl and not worker_pid_file.is_file():
+                    while time.monotonic() < dl and (not worker_ready.is_file() or not leader_pid_file.is_file()):
                         time.sleep(0.02)
-                    if not worker_pid_file.is_file():
-                        observed['error'] = 'worker pid file missing'
+                    if not worker_ready.is_file() or not worker_pid_file.is_file():
+                        observed['error'] = 'worker pid/ready file missing'
                         return
                     wpid = int(worker_pid_file.read_text(encoding='utf-8').strip())
+                    lpid = int(leader_pid_file.read_text(encoding='utf-8').strip())
+                    observed['wpid'] = wpid
+                    observed['leader_pid'] = lpid
                     with lock_file.open('a+b') as fh:
                         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
                         try:
@@ -360,20 +375,28 @@ class Round12ScriptsHardeningTests(unittest.TestCase):
 
             t = threading.Thread(target=competitor)
             t.start()
-            r = subprocess.run(
-                ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src), '--appdir', str(apps)],
-                env=clean_git_env(
-                    FLUX_DEFAULTS_BIN=str(defaults_shim),
-                    FLUX_LSREGISTER_BIN=str(noop),
-                    FLUX_PLUGINKIT_BIN=str(pk_group_shim),
-                    FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS='1',
-                ),
-                capture_output=True, text=True, timeout=20,
-            )
-            t.join(timeout=5)
+            try:
+                r = subprocess.run(
+                    ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src), '--appdir', str(apps)],
+                    env=clean_git_env(
+                        FLUX_DEFAULTS_BIN=str(defaults_shim),
+                        FLUX_LSREGISTER_BIN=str(noop),
+                        FLUX_PLUGINKIT_BIN=str(pk_group_shim),
+                        FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS='1',
+                    ),
+                    capture_output=True, text=True, timeout=20,
+                )
+            finally:
+                t.join(timeout=5)
+                if worker_pid_file.is_file():
+                    try:
+                        os.kill(int(worker_pid_file.read_text(encoding='utf-8').strip()), signal.SIGKILL)
+                    except (OSError, ValueError):
+                        pass
             self.assertEqual(r.returncode, 44, r.stderr)
             self.assertIsNone(observed['error'])
             self.assertTrue(observed['checked'])
+            self.assertNotEqual(observed['wpid'], observed['leader_pid'], 'Worker PID must be distinct from leader shell PID')
             self.assertIs(observed['worker_alive'], False, 'Same-group worker ignoring TERM must be dead before lock handoff')
 
     # MARK: - B12-05, B12-13, B12-14, B12-16, B12-18, B12-21, B12-35, B12-36: Release & packaging hardening
@@ -396,6 +419,14 @@ class Round12ScriptsHardeningTests(unittest.TestCase):
             tag_commit = git_run(repo, 'rev-parse', 'HEAD')
             git_run(repo, 'tag', 'v1.2.3', tag_commit)
 
+            # B13-37: Pass clean_git_env() to EVERY manifest subprocess, verify a positive control on
+            # tag_commit, and assert the exact diagnostic text on every negative failure!
+            r_ctrl = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/release-manifest.py'), 'verify-history', '--prep-only', tag_commit, tag_commit],
+                cwd=repo, env=clean_git_env(), capture_output=True, text=True,
+            )
+            self.assertEqual(r_ctrl.returncode, 0, f'Positive control verify-history failed: {r_ctrl.stderr}')
+
             # B12-05: A committed historical edit to appcast.xml after tag MUST fail verify-history --prep-only!
             (repo / 'appcast.xml').write_text('<rss><channel><!-- edited --></channel></rss>\n', encoding='utf-8')
             git_run(repo, 'add', 'appcast.xml')
@@ -403,9 +434,10 @@ class Round12ScriptsHardeningTests(unittest.TestCase):
             bad_head = git_run(repo, 'rev-parse', 'HEAD')
             r_prep = subprocess.run(
                 [sys.executable, str(ROOT / 'scripts/release-manifest.py'), 'verify-history', '--prep-only', tag_commit, bad_head],
-                cwd=repo, capture_output=True, text=True,
+                cwd=repo, env=clean_git_env(), capture_output=True, text=True,
             )
             self.assertNotEqual(r_prep.returncode, 0, 'verify-history --prep-only must reject committed appcast.xml edits')
+            self.assertIn('appcast.xml', r_prep.stderr + r_prep.stdout)
 
             # Reset to tag and verify B12-14: committed Portfile blob mismatch vs final tarball fails BEFORE push!
             git_run(repo, 'reset', '--hard', tag_commit)
@@ -415,9 +447,30 @@ class Round12ScriptsHardeningTests(unittest.TestCase):
             tarball.write_bytes(b'real-tarball-payload')
             r_pf_bad = subprocess.run(
                 [sys.executable, str(ROOT / 'scripts/release-manifest.py'), 'verify-portfile-blob', tag_commit, '1.2.3'],
-                cwd=repo, capture_output=True, text=True,
+                cwd=repo, env=clean_git_env(), capture_output=True, text=True,
             )
             self.assertNotEqual(r_pf_bad.returncode, 0, 'Mismatched committed Portfile blob must be rejected')
+            self.assertIn('mismatch', (r_pf_bad.stderr + r_pf_bad.stdout).lower())
+
+            # Positive control for verify-portfile-blob with exact matching checksums!
+            spec_rm = importlib.util.spec_from_file_location('release_manifest_r12', ROOT / 'scripts/release-manifest.py')
+            rm_mod = importlib.util.module_from_spec(spec_rm)
+            spec_rm.loader.exec_module(rm_mod)
+            tb_bytes = tarball.read_bytes()
+            tb_sha = hashlib.sha256(tb_bytes).hexdigest()
+            tb_rmd = rm_mod.compute_rmd160(tb_bytes)
+            (repo / 'macports/Portfile').write_text(
+                f'github.setup xykong flux-markdown 1.2.3 v\nchecksums rmd160 {tb_rmd} sha256 {tb_sha} size {len(tb_bytes)}\n',
+                encoding='utf-8',
+            )
+            git_run(repo, 'add', 'macports/Portfile')
+            git_run(repo, 'commit', '-m', 'chore(macports): matching portfile')
+            good_pf_commit = git_run(repo, 'rev-parse', 'HEAD')
+            r_pf_ok = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/release-manifest.py'), 'verify-portfile-blob', good_pf_commit, '1.2.3'],
+                cwd=repo, env=clean_git_env(), capture_output=True, text=True,
+            )
+            self.assertEqual(r_pf_ok.returncode, 0, f'Matching Portfile positive control failed: {r_pf_ok.stderr}')
 
     def test_b12_16_b12_18_b12_21_b12_35_b12_36_entitlements_appcast_notes_and_dmg_dir(self):
         # 1. B12-35: Directory --output rejected up front by create_dmg.sh
@@ -663,13 +716,39 @@ assert.ok(ext.notesMarkdown.includes('line1\n\n\nline2'), 'Interior blank lines 
             self.assertEqual(r_vt.returncode, 2)
             self.assertIn('FLUX_LOG_WAIT_TICKS', r_vt.stderr)
 
-            # 6. B12-42: Spaced build-record filename + uppercase commit normalize cleanly and pass build-review-packet validation!
+            # 6. B12-42 & B13-45: Execute the REAL producer provenance normalization block from
+            # scripts/test-issue64-product-export.sh on a raw uppercase commit & filename with spaces,
+            # then validate the produced evidence with build-review-packet.py (plus negative digest control)!
             spec_pkt = importlib.util.spec_from_file_location('build_review_packet_r12', ROOT / 'scripts/issue64/build-review-packet.py')
             pkt_mod = importlib.util.module_from_spec(spec_pkt)
             spec_pkt.loader.exec_module(pkt_mod)
+
+            prod_src = (ROOT / 'scripts/test-issue64-product-export.sh').read_text(encoding='utf-8')
+            m_prod = re.search(r"candidate_commit = None[\s\S]*?break\n", prod_src)
+            self.assertIsNotNone(m_prod, 'Producer provenance normalization block must exist in test-issue64-product-export.sh')
+            prov_file = tmp / 'my build record.provenance.json'
+            prov_file.write_text(json.dumps({
+                'executableSha256': 'B' * 64,
+                'candidateCommit': 'A' * 40,
+            }), encoding='utf-8')
+            ns_prod = {
+                'Path': Path, 'json': json, 'os': os, 're': re,
+                'app': tmp / 'Dummy.app',
+                'executable_sha': 'b' * 64,
+            }
+            old_env_prov = os.environ.get('FLUX_CANDIDATE_PROVENANCE_JSON')
+            os.environ['FLUX_CANDIDATE_PROVENANCE_JSON'] = str(prov_file)
+            try:
+                exec(m_prod.group(0), ns_prod)
+            finally:
+                if old_env_prov is None:
+                    os.environ.pop('FLUX_CANDIDATE_PROVENANCE_JSON', None)
+                else:
+                    os.environ['FLUX_CANDIDATE_PROVENANCE_JSON'] = old_env_prov
+
             ev = {
-                'candidateCommit': 'a' * 40,
-                'candidateProvenance': 'verified-build-record:my%20build%20record.provenance.json',
+                'candidateCommit': ns_prod['candidate_commit'],
+                'candidateProvenance': ns_prod['candidate_provenance'],
                 'executableSha256': 'b' * 64,
                 'candidatePDFSha256': 'c' * 64,
                 'invalidExport': {'exitCode': 1, 'outputCreated': False, 'reason': 'mathematics-blocker-prepare-export', 'stage': 'prepare-export'},
@@ -677,6 +756,16 @@ assert.ok(ext.notesMarkdown.includes('line1\n\n\nline2'), 'Interior blank lines 
             validated = pkt_mod.validate_export_evidence(ev, 'c' * 64)
             self.assertEqual(validated['candidateCommit'], 'a' * 40)
             self.assertEqual(validated['candidateProvenance'], 'verified-build-record:my%20build%20record.provenance.json')
+            # Negative control: mismatched digest must be rejected by producer (candidateCommit=None) & packet validator!
+            ns_bad = dict(ns_prod, executable_sha='d' * 64)
+            os.environ['FLUX_CANDIDATE_PROVENANCE_JSON'] = str(prov_file)
+            try:
+                exec(m_prod.group(0), ns_bad)
+            finally:
+                os.environ.pop('FLUX_CANDIDATE_PROVENANCE_JSON', None)
+            self.assertIsNone(ns_bad['candidate_commit'])
+            with self.assertRaises(ValueError):
+                pkt_mod.validate_export_evidence(ev, 'e' * 64)
 
             # 7. B12-48: verify-ed25519.py preflight rejects OpenSSL binary that fails with I/O/tool error on negative vector!
             spec_ed = importlib.util.spec_from_file_location('verify_ed25519_r12', ROOT / 'scripts/verify-ed25519.py')

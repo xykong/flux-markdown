@@ -116,6 +116,8 @@ final class UsageTelemetrySession {
         sessionEpoch &+= 1
         view = nil
     }
+    /// Test hook notified on main right after each async snapshot completion is handled (B13-39).
+    var onSnapshotCallbackFinishedForTesting: (() -> Void)?
     /// Test hook allowing deterministic tick advancement without waiting for a 1s RunLoop timer.
     func simulateTickForTesting(seconds: Int = 1, now: Date = Date()) { sample(seconds: seconds, now: now) }
     deinit {
@@ -149,6 +151,7 @@ final class UsageTelemetrySession {
         let expectedEpoch = sessionEpoch
         telemetry.readSnapshotAsync { [weak self, weak expectedView] state in
             guard let self else { return }
+            defer { self.onSnapshotCallbackFinishedForTesting?() }
             self.snapshotReadInFlight = false
             guard self.sessionEpoch == expectedEpoch,
                   self.document == expectedDoc,

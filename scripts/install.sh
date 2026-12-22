@@ -7,10 +7,26 @@ DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 PROJECT_ROOT="$DIR/.."
 cd "$PROJECT_ROOT"
 
+if [ "$#" -gt 4 ]; then
+    echo "❌ Usage: $0 [Release|Debug] [true|false] [development|release] [APP_PATH]" >&2
+    exit 2
+fi
 CONFIGURATION=${1:-Release}
 SKIP_BUILD=${2:-false}
 INSTALL_MODE=${3:-development}
 EXPLICIT_APP_PATH=${4:-${APP_PATH:-}}
+case "$CONFIGURATION" in
+    Release|Debug) ;;
+    *) echo "❌ Invalid CONFIGURATION '$CONFIGURATION' (expected Release or Debug)." >&2; exit 2 ;;
+esac
+case "$SKIP_BUILD" in
+    true|false) ;;
+    *) echo "❌ Invalid SKIP_BUILD '$SKIP_BUILD' (expected true or false)." >&2; exit 2 ;;
+esac
+case "$INSTALL_MODE" in
+    development|release) ;;
+    *) echo "❌ Invalid INSTALL_MODE '$INSTALL_MODE' (expected development or release)." >&2; exit 2 ;;
+esac
 
 APP_DIR="${FLUX_INSTALL_APPDIR:-/Applications}"
 DEFAULTS_BIN="${FLUX_DEFAULTS_BIN:-/usr/bin/defaults}"

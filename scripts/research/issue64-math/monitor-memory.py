@@ -270,6 +270,11 @@ try:
                     identity_failure_reason = str(exc)
             raise
         finally:
+            # B13-34: Ignore any second INT/TERM during cleanup so probe escalation, reaping,
+            # samples.json persistence, and outer lock release always complete atomically,
+            # while retaining the first recorded `terminated_by_signal` reason!
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
             if p is not None:
                 if p.poll() is None:
                     p.terminate()

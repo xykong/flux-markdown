@@ -7,6 +7,7 @@ process is inspected, with its start time checked before each diagnostic. Raw di
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -68,12 +69,17 @@ monitor = None
 terminated_signum: int | None = None
 with (out / 'monitor.log').open('w') as log:
     workload = sys.argv[4] if len(sys.argv) > 4 else str(here / 'memory-footprint.js')
+    raw_settle = os.environ.get('FLUX_FOOTPRINT_SETTLE_SECONDS', '10')
     try:
-        settle_seconds = float(os.environ.get('FLUX_FOOTPRINT_SETTLE_SECONDS', '10'))
-        if settle_seconds < 0:
-            settle_seconds = 10.0
+        settle_seconds = float(raw_settle)
     except ValueError:
-        settle_seconds = 10.0
+        settle_seconds = float('nan')
+    # B13-46: Validate finite settle interval in [0, 3600] BEFORE starting the monitor so NaN/Inf
+    # can never silently skip footprint stabilization or hang forever!
+    if not math.isfinite(settle_seconds) or settle_seconds < 0.0 or settle_seconds > 3600.0:
+        raise SystemExit(
+            f'Invalid FLUX_FOOTPRINT_SETTLE_SECONDS={raw_settle!r}: expected finite number in [0, 3600]'
+        )
     try:
         if _TERMINATION_SIGNAL is not None:
             raise _DriverTerminationSignal(_TERMINATION_SIGNAL)

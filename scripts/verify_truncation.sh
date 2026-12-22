@@ -40,8 +40,9 @@ LOG_LSTART=""
 QL_PID=""
 QL_LSTART=""
 
+PS_BIN="${FLUX_PS_BIN:-/bin/ps}"
 pid_lstart() {
-    /bin/ps -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//' || true
+    "$PS_BIN" -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//' || true
 }
 pid_lstart_retry() {
     local pid=$1 val i=0
@@ -54,40 +55,76 @@ pid_lstart_retry() {
     done
 }
 pid_ppid() {
-    /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' ' || true
+    "$PS_BIN" -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' ' || true
 }
 mono_now_ms() {
     /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC) * 1000)'
 }
 WAIT_TIMED_OUT=0
 WAIT_EXIT_CODE=0
+# B12-41 & B13-32: Enforce ONE absolute CLOCK_MONOTONIC deadline where BOTH ps status queries AND
+# sleeps are bounded by the remaining budget so a slow or blocked ps can never overrun wait_bounded.
 wait_bounded() {
-    local pid=$1 max_ticks=$2 stat=""
+    local pid=$1 max_ticks=$2
     WAIT_TIMED_OUT=0
     WAIT_EXIT_CODE=0
     [ -n "$pid" ] || return 0
     if ! [[ "$max_ticks" =~ ^[0-9]+$ ]]; then
         max_ticks=25
     fi
-    # B12-41: Enforce an absolute CLOCK_MONOTONIC deadline (200ms per tick) self-contained inside wait_bounded.
-    local start_ms deadline_ms now_ms
-    start_ms=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC) * 1000)')
-    deadline_ms=$((start_ms + max_ticks * 200))
-    while kill -0 "$pid" 2>/dev/null; do
-        # Only break early when ps explicitly confirms zombie state; treat empty/unavailable
-        # ps output as unknown and keep enforcing the bounded deadline (B8-13).
-        stat=$(/bin/ps -p "$pid" -o stat= 2>/dev/null | /usr/bin/tr -d ' ')
-        if [ -n "$stat" ] && [ "${stat#Z}" != "$stat" ]; then
-            break
-        fi
-        now_ms=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC) * 1000)')
-        if [ "$now_ms" -ge "$deadline_ms" ]; then
-            WAIT_TIMED_OUT=1
-            WAIT_EXIT_CODE=124
-            return 124
-        fi
-        sleep 0.2
-    done
+    local budget_ms=$(( max_ticks * 200 ))
+    local poll_rc=0
+    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+        my ($pid, $budget_ms, $ps_bin) = @ARGV;
+        my $deadline = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
+        while (kill(0, $pid)) {
+            my $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
+            exit 124 if $rem <= 0;
+            my $ps_budget = $rem < 0.4 ? $rem : 0.4;
+            my $stat = "";
+            if (pipe(my $r, my $w)) {
+                my $ps_pid = fork();
+                if (defined $ps_pid && $ps_pid == 0) {
+                    close($r);
+                    open(STDOUT, ">&", $w) or exit 127;
+                    open(STDERR, ">", "/dev/null");
+                    exec { $ps_bin } ($ps_bin, "-p", $pid, "-o", "stat=");
+                    exit 127;
+                }
+                close($w);
+                if (defined $ps_pid) {
+                    my $ps_dl = clock_gettime(CLOCK_MONOTONIC) + $ps_budget;
+                    my $reaped = 0;
+                    while (1) {
+                        my $wp = waitpid($ps_pid, WNOHANG);
+                        if ($wp == $ps_pid || $wp < 0) { $reaped = 1; last; }
+                        last if clock_gettime(CLOCK_MONOTONIC) >= $ps_dl;
+                        sleep 0.02;
+                    }
+                    if (!$reaped) {
+                        kill("KILL", $ps_pid);
+                        waitpid($ps_pid, 0);
+                    } else {
+                        local $/;
+                        $stat = <$r> // "";
+                        $stat =~ s/\s+//g;
+                    }
+                }
+                close($r);
+            }
+            exit 0 if length($stat) && substr($stat, 0, 1) eq "Z";
+            $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
+            exit 124 if $rem <= 0;
+            my $sl = $rem < 0.2 ? $rem : 0.2;
+            sleep($sl) if $sl > 0;
+        }
+        exit 0;
+    ' -- "$pid" "$budget_ms" "$PS_BIN" || poll_rc=$?
+    if [ "$poll_rc" -eq 124 ]; then
+        WAIT_TIMED_OUT=1
+        WAIT_EXIT_CODE=124
+        return 124
+    fi
     local rc=0
     wait "$pid" 2>/dev/null || rc=$?
     WAIT_EXIT_CODE=$rc
@@ -117,18 +154,40 @@ safe_stop_owned() {
 
 cleanup() {
     set +e
+    # B13-33: Revalidate any still-live owned handle on exit; clear ownership ONLY on confirmed
+    # exit and warn explicitly without signaling a mismatched PID if ownership remains unverified!
     if [ -n "$QL_PID" ]; then
         if safe_stop_owned "$QL_PID" "$QL_LSTART"; then
             wait_bounded "$QL_PID" 15 || true
+            if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
+                QL_PID=""; QL_LSTART=""
+            else
+                echo "⚠️  qlmanage (pid=$QL_PID) did not exit after trap cleanup." >&2
+            fi
         else
             wait_bounded "$QL_PID" 5 || true
+            if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
+                QL_PID=""; QL_LSTART=""
+            else
+                echo "⚠️  qlmanage (pid=$QL_PID) remains alive with unverified identity; not signaling mismatched PID." >&2
+            fi
         fi
     fi
     if [ -n "$LOG_PID" ]; then
         if safe_stop_owned "$LOG_PID" "$LOG_LSTART"; then
             wait_bounded "$LOG_PID" 15 || true
+            if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
+                LOG_PID=""; LOG_LSTART=""
+            else
+                echo "⚠️  log stream (pid=$LOG_PID) did not exit after trap cleanup." >&2
+            fi
         else
             wait_bounded "$LOG_PID" 5 || true
+            if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
+                LOG_PID=""; LOG_LSTART=""
+            else
+                echo "⚠️  log stream (pid=$LOG_PID) remains alive with unverified identity; not signaling mismatched PID." >&2
+            fi
         fi
     fi
     [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ] && rm -rf "$WORK_DIR"
@@ -176,9 +235,8 @@ if kill -0 "$QL_PID" 2>/dev/null; then
     fi
     wait_bounded "$QL_PID" 25 || true
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+        # B13-33: Keep QL_PID/QL_LSTART intact so EXIT trap can revalidate once more if ps recovers!
         echo "❌ qlmanage did not terminate within cleanup deadline; aborting without blocking." >&2
-        QL_PID=""
-        QL_LSTART=""
         exit 1
     fi
     # Always propagate reaped status; allow ONLY expected signal exit statuses caused by our own stop signal (B10-20).
@@ -204,8 +262,11 @@ wait_bounded "$LOG_PID" "$LOG_WAIT_TICKS" || true
 if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
     safe_stop_owned "$LOG_PID" "$LOG_LSTART" || true
     wait_bounded "$LOG_PID" 15 || true
-    LOG_PID=""
-    LOG_LSTART=""
+    if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
+        LOG_PID=""
+        LOG_LSTART=""
+    fi
+    # B13-33: Retain LOG_PID/LOG_LSTART when still alive so EXIT trap can revalidate once more!
     echo "❌ Log stream did not exit within bounded deadline: $(cat "$LOG_ERR" 2>/dev/null || true)" >&2
     exit 1
 fi

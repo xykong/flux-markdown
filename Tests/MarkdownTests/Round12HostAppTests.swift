@@ -75,11 +75,17 @@ final class Round12HostAppTests: XCTestCase {
         FeedbackMaterialWindow.spillDirectoryForTesting = nil
         FeedbackMaterialWindow.confirmOversizedCloseAlertForTesting = nil
         FeedbackMaterialWindow.clearPreservedStatesForTesting()
+        for suite in isolatedDefaultSuites {
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+        isolatedDefaultSuites.removeAll()
         LocalizationManager.resetForTesting()
         isolation.tearDown()
         isolation = nil
         super.tearDown()
     }
+
+    private var isolatedDefaultSuites: [String] = []
 
     private func makeMockSession() -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
@@ -89,6 +95,7 @@ final class Round12HostAppTests: XCTestCase {
 
     private func makeIsolatedDefaults(label: String) -> UserDefaults {
         let suite = "com.xykong.Markdown.r12.\(label).\(UUID().uuidString)"
+        isolatedDefaultSuites.append(suite)
         let d = UserDefaults(suiteName: suite)!
         d.removePersistentDomain(forName: suite)
         return d
@@ -615,51 +622,19 @@ final class Round12HostAppTests: XCTestCase {
 
     @MainActor
     func testH12_11_NewerAcceptedNotificationRetiresObsoleteFailureInBothOrders() async throws {
-        let file = isolation.rootDirectory.appendingPathComponent("follow-h12-11.json")
-        let id = UUID()
         let t0 = Date(timeIntervalSince1970: 1_700_300_000)
-
-        var state = FeedbackFollowUpState()
-        state.register(incident: id, date: t0)
-        try state.associate(incident: id, candidates: [FeedbackIssue(number: 55, title: "Notif", body: "", author: "me", createdAt: t0)], manual: true)
-        state.merge(number: 55, replies: [FeedbackReply(id: 1, author: "dev", body: "A", createdAt: t0.addingTimeInterval(10))])
-        try state.save(to: file)
-
-        let defaults = makeIsolatedDefaults(label: "h12-11")
-        let ctrl = FeedbackFollowUpController(file: file, session: makeMockSession(), defaults: defaults, attachmentJobsProvider: { [] })
-
-        // Order 1: Reply A rejected -> failure banner mounted; then Reply B arrives & succeeds -> clears banner!
-        var pendingCallbacks: [String: (Error?) -> Void] = [:]
-        ctrl.notificationAdder = { req, cb in
-            let rid = req.content.userInfo["reply"] as? String ?? ""
-            pendingCallbacks[rid] = cb
-        }
-        ctrl.notifyNewReplies()
-        pendingCallbacks["55:1"]?(NSError(domain: "TestNotif", code: 1))
-        let failed55 = await waitUntilAsync(timeout: 2.0) { ctrl.scopedFailures[.notificationDelivery] != nil }
-        XCTAssertTrue(failed55)
-
-        // Add newer Reply B on disk and reload via another controller / refresh.
-        var updated = try FeedbackFollowUpState.load(from: file)
-        updated.merge(number: 55, replies: [FeedbackReply(id: 2, author: "dev", body: "B", createdAt: t0.addingTimeInterval(20))])
-        try updated.save(to: file)
-
-        let ctrl2 = FeedbackFollowUpController(file: file, session: makeMockSession(), defaults: makeIsolatedDefaults(label: "h12-11-b"), attachmentJobsProvider: { [] })
-        var cbs2: [String: (Error?) -> Void] = [:]
-        ctrl2.notificationAdder = { req, cb in
-            let rid = req.content.userInfo["reply"] as? String ?? ""
-            cbs2[rid] = cb
-        }
-        // Order 2: Reply 1 fails LATE AFTER Reply 2 already succeeded!
-        // Start with only Reply 1, hold callback, then accept Reply 2, then deliver Reply 1's late error.
-        let file2 = isolation.rootDirectory.appendingPathComponent("follow-h12-11-order2.json")
-        var s2 = FeedbackFollowUpState()
-        s2.register(incident: id, date: t0)
-        try s2.associate(incident: id, candidates: [FeedbackIssue(number: 56, title: "Notif2", body: "", author: "me", createdAt: t0)], manual: true)
-        s2.merge(number: 56, replies: [FeedbackReply(id: 1, author: "dev", body: "A", createdAt: t0.addingTimeInterval(10))])
-        try s2.save(to: file2)
-
         let iso = ISO8601DateFormatter()
+
+        // Order 1 (independent controller on Issue 55):
+        // Fail older Reply A first -> failure banner mounted; then Reply B arrives & succeeds -> retires failure!
+        let file1 = isolation.rootDirectory.appendingPathComponent("follow-h12-11-order1.json")
+        let id1 = UUID()
+        var s1 = FeedbackFollowUpState()
+        s1.register(incident: id1, date: t0)
+        try s1.associate(incident: id1, candidates: [FeedbackIssue(number: 55, title: "Notif1", body: "", author: "me", createdAt: t0)], manual: true)
+        s1.merge(number: 55, replies: [FeedbackReply(id: 1, author: "dev", body: "A", createdAt: t0.addingTimeInterval(10))])
+        try s1.save(to: file1)
+
         R12GitHubURLProtocol.handler = { _ in
             let rows: [[String: Any]] = [[
                 "id": 2,
@@ -669,32 +644,67 @@ final class Round12HostAppTests: XCTestCase {
             ]]
             return (200, [:], try! JSONSerialization.data(withJSONObject: rows))
         }
-        let session = makeMockSession()
-        defer { session.invalidateAndCancel() }
-        let ctrlOrder2 = FeedbackFollowUpController(file: file2, session: session, defaults: makeIsolatedDefaults(label: "h12-11-o2"), attachmentJobsProvider: { [] })
-        var order2Cbs: [String: (Error?) -> Void] = [:]
-        ctrlOrder2.notificationAdder = { req, cb in
+        let session1 = makeMockSession()
+        defer { session1.invalidateAndCancel() }
+        let ctrl1 = FeedbackFollowUpController(file: file1, session: session1, defaults: makeIsolatedDefaults(label: "h12-11-o1"), attachmentJobsProvider: { [] })
+        var cbs1: [String: (Error?) -> Void] = [:]
+        ctrl1.notificationAdder = { req, cb in
             let rid = req.content.userInfo["reply"] as? String ?? ""
-            order2Cbs[rid] = cb
+            cbs1[rid] = cb
         }
-        ctrlOrder2.notifyNewReplies()
-        XCTAssertNotNil(order2Cbs["56:1"])
-        // Order 1 verification on ctrlOrder2: fail 56:1 first, then refresh brings 56:2 which succeeds -> retires failure!
-        order2Cbs["56:1"]?(NSError(domain: "TestNotif", code: 1))
-        let failed56 = await waitUntilAsync(timeout: 2.0) { ctrlOrder2.scopedFailures[.notificationDelivery] != nil }
-        XCTAssertTrue(failed56)
+        ctrl1.notifyNewReplies()
+        XCTAssertNotNil(cbs1["55:1"])
+        cbs1["55:1"]?(NSError(domain: "TestNotif", code: 1))
+        let failed55 = await waitUntilAsync(timeout: 2.0) { ctrl1.scopedFailures[.notificationDelivery] != nil }
+        XCTAssertTrue(failed55)
 
-        ctrlOrder2.refresh(force: true)
-        let got56_2 = await waitUntilAsync(timeout: 3.0) { order2Cbs["56:2"] != nil }
+        ctrl1.refresh(force: true)
+        let got55_2 = await waitUntilAsync(timeout: 3.0) { cbs1["55:2"] != nil }
+        XCTAssertTrue(got55_2)
+        cbs1["55:2"]?(nil)
+        let cleared55 = await waitUntilAsync(timeout: 2.0) { ctrl1.scopedFailures[.notificationDelivery] == nil }
+        XCTAssertTrue(cleared55, "Accepting newer Reply B must retire obsolete failure for Reply A")
+
+        // B13-41: Order 2 (completely independent controller on Issue 56):
+        // Hold older Reply A's callback UNINVOKED across Reply B's refresh + confirmed acceptance,
+        // THEN deliver Reply A's late failure ONCE and verify MainActor ignores it!
+        let file2 = isolation.rootDirectory.appendingPathComponent("follow-h12-11-order2.json")
+        let id2 = UUID()
+        var s2 = FeedbackFollowUpState()
+        s2.register(incident: id2, date: t0)
+        try s2.associate(incident: id2, candidates: [FeedbackIssue(number: 56, title: "Notif2", body: "", author: "me", createdAt: t0)], manual: true)
+        s2.merge(number: 56, replies: [FeedbackReply(id: 1, author: "dev", body: "A", createdAt: t0.addingTimeInterval(10))])
+        try s2.save(to: file2)
+
+        let defaults2 = makeIsolatedDefaults(label: "h12-11-o2")
+        let session2 = makeMockSession()
+        defer { session2.invalidateAndCancel() }
+        let ctrl2 = FeedbackFollowUpController(file: file2, session: session2, defaults: defaults2, attachmentJobsProvider: { [] })
+        var cbs2: [String: (Error?) -> Void] = [:]
+        ctrl2.notificationAdder = { req, cb in
+            let rid = req.content.userInfo["reply"] as? String ?? ""
+            cbs2[rid] = cb
+        }
+        ctrl2.notifyNewReplies()
+        let heldOlderA = try XCTUnwrap(cbs2["56:1"])
+
+        // Keep 56:1 pending (UNINVOKED!) while refreshing and accepting newer Reply B ("56:2")!
+        ctrl2.refresh(force: true)
+        let got56_2 = await waitUntilAsync(timeout: 3.0) { cbs2["56:2"] != nil }
         XCTAssertTrue(got56_2)
-        order2Cbs["56:2"]?(nil)
-        let cleared56 = await waitUntilAsync(timeout: 2.0) { ctrlOrder2.scopedFailures[.notificationDelivery] == nil }
-        XCTAssertTrue(cleared56, "Accepting newer Reply B must retire obsolete failure for Reply A")
+        cbs2["56:2"]?(nil)
+        let accepted56_2 = await waitUntilAsync(timeout: 2.0) {
+            (defaults2.stringArray(forKey: "feedback.notifiedReplies") ?? []).contains("56:2")
+        }
+        XCTAssertTrue(accepted56_2, "Newer Reply B acceptance must be confirmed before failing held older Reply A")
 
-        // Now deliver a late failure on 56:1 AFTER 56:2 succeeded -> must be ignored!
-        order2Cbs["56:1"]?(NSError(domain: "TestNotif", code: 2))
-        _ = await waitUntilAsync(timeout: 0.15) { false }
-        XCTAssertNil(ctrlOrder2.scopedFailures[.notificationDelivery], "Late error for older Reply A after Reply B succeeded must be ignored")
+        // Now deliver the single late failure for held older Reply A and wait for MainActor processing!
+        heldOlderA(NSError(domain: "TestNotif", code: 2))
+        var barrier = false
+        DispatchQueue.main.async { barrier = true }
+        let drained = await waitUntilAsync(timeout: 2.0) { barrier }
+        XCTAssertTrue(drained)
+        XCTAssertNil(ctrl2.scopedFailures[.notificationDelivery], "Late error for held older Reply A after Reply B succeeded must be ignored")
     }
 
     // MARK: - H12-12: Termination freeze prevents mid-quit refresh merges and keeps frozen until thaw

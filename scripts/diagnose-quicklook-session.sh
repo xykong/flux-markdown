@@ -241,33 +241,81 @@ read_pid_ppid(){
  PID_PPID="${raw//[[:space:]]/}"
 }
 pid_lstart(){ read_pid_lstart "$1"; printf '%s' "$PID_LSTART"; }
+PS_BIN="${FLUX_PS_BIN:-/bin/ps}"
 WAIT_TIMED_OUT=0
 WAIT_EXIT_CODE=0
+active_wait_pid=
+# B13-32: Absolute CLOCK_MONOTONIC deadline bounding BOTH ps queries AND sleeps by remaining budget,
+# while preserving immediate SIGINT (130) and SIGTERM (143) responsiveness.
 wait_bounded(){
- local pid=$1 max_ticks=$2 ticks=0 stat="" stat_rc=0
+ local pid=$1 max_ticks=$2
  WAIT_TIMED_OUT=0
  WAIT_EXIT_CODE=0
  [ -n "$pid" ] || return 0
- while kill -0 "$pid" 2>/dev/null; do
-  # Only break early when ps explicitly confirms zombie state (Z*).
-  # Treat empty/unavailable ps output as unknown and keep ticking until exit or max_ticks (B8-13).
-  stat_rc=0
-  stat=$(/bin/ps -p "$pid" -o stat= 2>/dev/null) || stat_rc=$?
-  if [ "$stat_rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
-  stat="${stat//[[:space:]]/}"
-  if [ -n "$stat" ] && [ "${stat#Z}" != "$stat" ]; then
-   break
-  fi
-  if [ "$ticks" -ge "$max_ticks" ]; then
-   WAIT_TIMED_OUT=1
-   WAIT_EXIT_CODE=124
-   return 124
-  fi
-  local sleep_rc=0
-  sleep 0.2 || sleep_rc=$?
-  if [ "$sleep_rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
-  ticks=$((ticks+1))
- done
+ local budget_ms=$(( max_ticks * 200 ))
+ local poll_rc=0
+ /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+  my ($pid, $budget_ms, $ps_bin) = @ARGV;
+  my $int_hit = 0;
+  my $ps_pid;
+  $SIG{INT}  = sub { $int_hit = 130; kill("KILL", $ps_pid) if defined $ps_pid; };
+  $SIG{TERM} = sub { $int_hit = 143; kill("KILL", $ps_pid) if defined $ps_pid; };
+  my $deadline = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
+  while (kill(0, $pid)) {
+   exit $int_hit if $int_hit;
+   my $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
+   exit 124 if $rem <= 0;
+   my $ps_budget = $rem < 0.4 ? $rem : 0.4;
+   my $stat = "";
+   if (pipe(my $r, my $w)) {
+    $ps_pid = fork();
+    if (defined $ps_pid && $ps_pid == 0) {
+     close($r);
+     open(STDOUT, ">&", $w) or exit 127;
+     open(STDERR, ">", "/dev/null");
+     exec { $ps_bin } ($ps_bin, "-p", $pid, "-o", "stat=");
+     exit 127;
+    }
+    close($w);
+    if (defined $ps_pid) {
+     my $ps_dl = clock_gettime(CLOCK_MONOTONIC) + $ps_budget;
+     my $reaped = 0;
+     while (1) {
+      my $wp = waitpid($ps_pid, WNOHANG);
+      if ($wp == $ps_pid || $wp < 0) { $reaped = 1; last; }
+      if ($int_hit || clock_gettime(CLOCK_MONOTONIC) >= $ps_dl) { last; }
+      sleep 0.02;
+     }
+     if (!$reaped) {
+      kill("KILL", $ps_pid);
+      waitpid($ps_pid, 0);
+     } else {
+      local $/;
+      $stat = <$r> // "";
+      $stat =~ s/\s+//g;
+     }
+    }
+    $ps_pid = undef;
+    close($r);
+   }
+   exit $int_hit if $int_hit;
+   exit 0 if length($stat) && substr($stat, 0, 1) eq "Z";
+   $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
+   exit 124 if $rem <= 0;
+   my $sl = $rem < 0.2 ? $rem : 0.2;
+   sleep($sl) if $sl > 0;
+  }
+  exit 0;
+ ' -- "$pid" "$budget_ms" "$PS_BIN" &
+ active_wait_pid=$!
+ wait "$active_wait_pid" || poll_rc=$?
+ active_wait_pid=
+ if [ "$poll_rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
+ if [ "$poll_rc" -eq 124 ]; then
+  WAIT_TIMED_OUT=1
+  WAIT_EXIT_CODE=124
+  return 124
+ fi
  local rc=0
  wait "$pid" 2>/dev/null || rc=$?
  if [ "$rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
@@ -381,6 +429,7 @@ verify_shareable_zip(){
 finish(){
  [ "$finished" = 0 ] || return;finished=1
  trap '' INT TERM
+ if [ -n "$active_wait_pid" ];then kill -TERM "$active_wait_pid" 2>/dev/null || :; wait "$active_wait_pid" 2>/dev/null || :; active_wait_pid=; fi
  if [ -n "$capture_pid" ];then stop_tree "$capture_pid" "$capture_lstart" "$$";wait_bounded "$capture_pid" 15 || :;[ "$WAIT_TIMED_OUT" -eq 0 ] || printf 'capture-cleanup-timeout=yes\n' >> "$safe/collection-health.txt";capture_pid=;capture_lstart=;fi
  if [ -n "$watchdog_pid" ];then stop_tree "$watchdog_pid" "$watchdog_lstart" "$$";wait_bounded "$watchdog_pid" 15 || :;[ "$WAIT_TIMED_OUT" -eq 0 ] || printf 'watchdog-cleanup-timeout=yes\n' >> "$safe/collection-health.txt";watchdog_pid=;watchdog_lstart=;fi
  if [ -n "$samples_pid" ];then

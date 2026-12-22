@@ -289,10 +289,14 @@ final class Round12SharedAndQuickLookTests: XCTestCase {
         vc.fileReadTimeoutIntervalForTesting = 0.08
         let readLock = NSLock()
         var readEnteredFlag = false
+        var readWorkerReturned = false
         let releaseRead = DispatchSemaphore(value: 0)
         vc.prepareFileReaderForTesting = { url, _, _ in
             readLock.lock(); readEnteredFlag = true; readLock.unlock()
             _ = releaseRead.wait(timeout: .now() + 5)
+            defer {
+                readLock.lock(); readWorkerReturned = true; readLock.unlock()
+            }
             return try PreviewFileReader.read(url)
         }
 
@@ -304,9 +308,14 @@ final class Round12SharedAndQuickLookTests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 2.0) { prepareCallbackCount == 1 })
         XCTAssertTrue(vc.view.subviews.compactMap { $0 as? IncidentNotice }.contains { $0.failureKind == .fileRead })
 
-        // Release late read -> must NOT double-fire prepare completion or clear recovery!
+        // B13-40: Release late worker, observe worker return AND main-queue drain before asserting!
         releaseRead.signal()
-        _ = waitUntil(timeout: 0.2) { false }
+        XCTAssertTrue(waitUntil(timeout: 3.0) {
+            readLock.lock(); defer { readLock.unlock() }; return readWorkerReturned
+        })
+        var readBarrierDone = false
+        DispatchQueue.main.async { readBarrierDone = true }
+        XCTAssertTrue(waitUntil(timeout: 2.0) { readBarrierDone })
         XCTAssertEqual(prepareCallbackCount, 1)
         XCTAssertTrue(vc.view.subviews.compactMap { $0 as? IncidentNotice }.contains { $0.failureKind == .fileRead })
 
@@ -318,23 +327,31 @@ final class Round12SharedAndQuickLookTests: XCTestCase {
         vc2.imageAnalysisTimeoutIntervalForTesting = 0.08
         let analysisLock = NSLock()
         var analysisEnteredFlag = false
+        var analysisWorkerReturned = false
         let releaseAnalysis = DispatchSemaphore(value: 0)
         vc2.beforeImageAnalysisCompleteForTesting = {
             analysisLock.lock(); analysisEnteredFlag = true; analysisLock.unlock()
             _ = releaseAnalysis.wait(timeout: .now() + 5)
+            analysisLock.lock(); analysisWorkerReturned = true; analysisLock.unlock()
         }
         vc2.currentURL = mdURL
         vc2.pendingMarkdown = "# With Image\n![a](a.png)\n"
-        var renderOutcome: QuickLookReloadOutcome?
-        vc2.renderCurrentModeForTesting { outcome in renderOutcome = outcome }
+        var renderOutcomes: [QuickLookReloadOutcome] = []
+        vc2.renderCurrentModeForTesting { outcome in renderOutcomes.append(outcome) }
         XCTAssertTrue(waitUntil(timeout: 3.0) {
             analysisLock.lock(); defer { analysisLock.unlock() }; return analysisEnteredFlag
         })
-        XCTAssertTrue(waitUntil(timeout: 2.0) { renderOutcome == .failed })
+        XCTAssertTrue(waitUntil(timeout: 2.0) { renderOutcomes == [.failed] })
         XCTAssertTrue(vc2.view.subviews.compactMap { $0 as? IncidentNotice }.contains { $0.failureKind == .renderer })
         releaseAnalysis.signal()
-        _ = waitUntil(timeout: 0.2) { false }
-        XCTAssertEqual(renderOutcome, .failed)
+        XCTAssertTrue(waitUntil(timeout: 3.0) {
+            analysisLock.lock(); defer { analysisLock.unlock() }; return analysisWorkerReturned
+        })
+        var analysisBarrierDone = false
+        DispatchQueue.main.async { analysisBarrierDone = true }
+        XCTAssertTrue(waitUntil(timeout: 2.0) { analysisBarrierDone })
+        XCTAssertEqual(renderOutcomes, [.failed], "Late image analysis must deliver strictly one terminal callback")
+        XCTAssertTrue(vc2.view.subviews.compactMap { $0 as? IncidentNotice }.contains { $0.failureKind == .renderer })
     }
 
     // MARK: - Q12-05: Follow status query retires on Stop and paused waiting-lines probe allows only 1 in flight
@@ -688,20 +705,42 @@ final class Round12SharedAndQuickLookTests: XCTestCase {
 
     @MainActor
     func testQ12_13_UsageTelemetryCoalescesOffMainSnapshotReadsAndIgnoresStaleSwitch() throws {
+        // B13-39: First run a same-document positive control confirming an undisclosed enabled snapshot
+        // actually mounts a disclosure banner in this exact configuration!
+        let ctrlDir = isolation.rootDirectory.appendingPathComponent("telemetry-q12-13-ctrl")
+        let cfgCtrl = URLSessionConfiguration.ephemeral
+        cfgCtrl.protocolClasses = [R12UsageURLProtocol.self]
+        let telemetryCtrl = UsageTelemetry(directory: ctrlDir, configuration: cfgCtrl)
+        let ctrlView = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 300))
+        let ctrlSession = UsageTelemetrySession(source: "quicklook", telemetry: telemetryCtrl)
+        defer { ctrlSession.stop() }
+        var ctrlCallbackDone = false
+        ctrlSession.onSnapshotCallbackFinishedForTesting = { ctrlCallbackDone = true }
+        ctrlSession.attach(ctrlView, document: isolation.rootDirectory.appendingPathComponent("ctrl.md"))
+        ctrlSession.setHostVisible(true)
+        ctrlSession.rendered()
+        XCTAssertTrue(waitUntil(timeout: 3.0) { ctrlCallbackDone })
+        XCTAssertTrue(ctrlView.subviews.contains { $0 is NSStackView }, "Positive control: same-document snapshot must mount disclosure")
+
+        // Now verify coalescing AND stale doc A rejection EVEN WHEN doc B is ready!
         let dir = isolation.rootDirectory.appendingPathComponent("telemetry-q12-13")
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [R12UsageURLProtocol.self]
         let telemetry = UsageTelemetry(directory: dir, configuration: cfg)
 
-        let readEntered = DispatchSemaphore(value: 0)
+        let readLock = NSLock()
+        var readEnteredFlag = false
         let releaseRead = DispatchSemaphore(value: 0)
         var readCount = 0
         var readWasOnMain = true
         telemetry.beforeSnapshotReadForTesting = {
+            readLock.lock()
             readCount += 1
+            let isFirst = (readCount == 1)
             readWasOnMain = Thread.isMainThread
-            if readCount == 1 {
-                readEntered.signal()
+            if isFirst { readEnteredFlag = true }
+            readLock.unlock()
+            if isFirst {
                 _ = releaseRead.wait(timeout: .now() + 5)
             }
         }
@@ -712,11 +751,15 @@ final class Round12SharedAndQuickLookTests: XCTestCase {
         let session = UsageTelemetrySession(source: "quicklook", telemetry: telemetry)
         defer { session.stop() }
 
+        var callbackCount = 0
+        session.onSnapshotCallbackFinishedForTesting = { callbackCount += 1 }
         session.attach(view, document: docA)
         session.setHostVisible(true)
         session.rendered()
 
-        XCTAssertEqual(readEntered.wait(timeout: .now() + 3), .success)
+        XCTAssertTrue(waitUntil(timeout: 3.0) {
+            readLock.lock(); defer { readLock.unlock() }; return readEnteredFlag
+        })
         XCTAssertFalse(readWasOnMain, "Snapshot read must never run synchronously on main thread")
 
         // Multiple ticks while the initial read is held must coalesce to strictly 1 outstanding read!
@@ -729,11 +772,14 @@ final class Round12SharedAndQuickLookTests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 1.0) { mainSentinel })
         XCTAssertEqual(readCount, 1)
 
-        // Switch document while A's read is still held -> A's reply must NOT disclose on B!
+        // B13-39: Switch to doc B AND mark B ready while A's read is STILL in flight (so snapshotReadInFlight
+        // blocks a second read for B, isolating the epoch/document guard from `ready == false`)!
         session.attach(view, document: docB)
+        session.rendered()
+        XCTAssertEqual(readCount, 1, "In-flight read A must prevent a separate read B from confounding stale-switch assertion")
         releaseRead.signal()
-        _ = waitUntil(timeout: 0.2) { false }
-        XCTAssertFalse(view.subviews.contains { $0 is NSStackView }, "Stale doc A snapshot must not mount disclosure after switching to doc B")
+        XCTAssertTrue(waitUntil(timeout: 3.0) { callbackCount == 1 }, "A's snapshot callback must be observed to finish")
+        XCTAssertFalse(view.subviews.contains { $0 is NSStackView }, "Stale doc A snapshot must not mount disclosure on ready doc B")
     }
 
     // MARK: - Q12-14: Late search failure does not override a newer successful retry

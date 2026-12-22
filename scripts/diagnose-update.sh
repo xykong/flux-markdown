@@ -66,7 +66,10 @@ HELP
   esac
 done
 case "$duration" in ''|*[!0-9]*) exit 2;; esac
-[ "${#duration}" -le 3 ] && [ "$duration" -ge 1 ] && [ "$duration" -le 900 ] || exit 2
+[ "${#duration}" -le 3 ] || exit 2
+# B13-43: Parse validated decimal digits strictly in base 10 so leading zeros (e.g. 08, 010) never trigger octal parsing!
+duration=$((10#$duration))
+[ "$duration" -ge 1 ] && [ "$duration" -le 900 ] || exit 2
 [ -f "$app/Contents/Info.plist" ] && [ -d "$parent" ] || { echo 'App or output directory missing.' >&2; exit 2; }
 # Reject a different application rather than inspecting arbitrary bundles.
 app=$(cd "$app" && pwd -P) || exit 2
@@ -85,11 +88,17 @@ stream_lstart=
 stream_dead=0
 baseline_pid=
 baseline_lstart=
+active_capture_pid=
+active_capture_lstart=
+active_guard_pid=
+active_guard_lstart=
+active_wait_pid=
 finished=0
 packaging_failed=0
+PS_BIN="${FLUX_PS_BIN:-/bin/ps}"
 
 pid_lstart() {
-  /bin/ps -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//'
+  "$PS_BIN" -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//'
 }
 pid_lstart_retry() {
   local pid=$1 val i=0
@@ -102,7 +111,7 @@ pid_lstart_retry() {
   done
 }
 pid_ppid() {
-  /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' '
+  "$PS_BIN" -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' '
 }
 pid_ppid_retry() {
   local pid=$1 val i=0
@@ -119,41 +128,89 @@ mono_now_ms() {
 }
 WAIT_TIMED_OUT=0
 WAIT_EXIT_CODE=0
+# B13-32: Enforce ONE absolute CLOCK_MONOTONIC deadline where BOTH ps status queries AND sleeps
+# are bounded by the remaining budget so slow or blocked ps reads can never overrun cleanup waits.
 wait_bounded() {
-  local pid=$1 max_ticks=$2 ticks=0 stat=""
+  local pid=$1 max_ticks=$2
   WAIT_TIMED_OUT=0
   WAIT_EXIT_CODE=0
   [ -n "$pid" ] || return 0
-  while kill -0 "$pid" 2>/dev/null; do
-    # Only break early when ps explicitly confirms zombie state (Z*).
-    # Treat empty/unavailable ps output as unknown and keep ticking until exit or max_ticks (B8-13).
-    stat=$(/bin/ps -p "$pid" -o stat= 2>/dev/null | /usr/bin/tr -d ' ')
-    if [ -n "$stat" ] && [ "${stat#Z}" != "$stat" ]; then
-      break
-    fi
-    if [ "$ticks" -ge "$max_ticks" ]; then
-      WAIT_TIMED_OUT=1
-      WAIT_EXIT_CODE=124
-      return 124
-    fi
-    sleep 0.2
-    ticks=$((ticks+1))
-  done
+  local budget_ms=$(( max_ticks * 200 ))
+  local poll_rc=0
+  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+    my ($pid, $budget_ms, $ps_bin) = @ARGV;
+    my $ps_pid;
+    $SIG{TERM} = sub { kill("KILL", $ps_pid) if defined $ps_pid; exit 143; };
+    $SIG{INT}  = sub { kill("KILL", $ps_pid) if defined $ps_pid; exit 130; };
+    my $deadline = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
+    while (kill(0, $pid)) {
+      my $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
+      exit 124 if $rem <= 0;
+      my $ps_budget = $rem < 0.4 ? $rem : 0.4;
+      my $stat = "";
+      if (pipe(my $r, my $w)) {
+        $ps_pid = fork();
+        if (defined $ps_pid && $ps_pid == 0) {
+          close($r);
+          open(STDOUT, ">&", $w) or exit 127;
+          open(STDERR, ">", "/dev/null");
+          exec { $ps_bin } ($ps_bin, "-p", $pid, "-o", "stat=");
+          exit 127;
+        }
+        close($w);
+        if (defined $ps_pid) {
+          my $ps_dl = clock_gettime(CLOCK_MONOTONIC) + $ps_budget;
+          my $reaped = 0;
+          while (1) {
+            my $wp = waitpid($ps_pid, WNOHANG);
+            if ($wp == $ps_pid || $wp < 0) { $reaped = 1; last; }
+            last if clock_gettime(CLOCK_MONOTONIC) >= $ps_dl;
+            sleep 0.02;
+          }
+          if (!$reaped) {
+            kill("KILL", $ps_pid);
+            waitpid($ps_pid, 0);
+          } else {
+            local $/;
+            $stat = <$r> // "";
+            $stat =~ s/\s+//g;
+          }
+        }
+        $ps_pid = undef;
+        close($r);
+      }
+      exit 0 if length($stat) && substr($stat, 0, 1) eq "Z";
+      $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
+      exit 124 if $rem <= 0;
+      my $sl = $rem < 0.2 ? $rem : 0.2;
+      sleep($sl) if $sl > 0;
+    }
+    exit 0;
+  ' -- "$pid" "$budget_ms" "$PS_BIN" &
+  active_wait_pid=$!
+  wait "$active_wait_pid" || poll_rc=$?
+  active_wait_pid=
+  if [ "$poll_rc" -eq 124 ]; then
+    WAIT_TIMED_OUT=1
+    WAIT_EXIT_CODE=124
+    return 124
+  fi
   local rc=0
   wait "$pid" 2>/dev/null || rc=$?
   WAIT_EXIT_CODE=$rc
   return 0
 }
-# Recursively stop only live descendants whose (pid, ppid, lstart) identity still matches.
-# Prevents signaling a recycled PID while guaranteeing NO subprocess is ever left suspended
-# under SIGSTOP if a post-stop identity lookup fails transiently (B10-19).
-stop_tree() {
-  local pid=$1 expected_lstart=${2:-} expected_ppid=${3:-} cur_lstart cur_ppid child child_lstart stopped=0
-  [ -n "$pid" ] && [ -n "$expected_lstart" ] || return 0
-  cur_lstart=$(pid_lstart "$pid")
+# B13-28: Terminate owned subtrees TOP-DOWN using a pre-signal verified (pid, lstart) snapshot
+# WITHOUT ever suspending children via SIGSTOP, so a transient ps outage can never leave a process
+# stranded in stopped (T) state AND a live parent can never fork new commands after its children die!
+_collect_tree_snapshot() {
+  local node=$1 expected_lstart=$2 expected_ppid=${3:-}
+  local cur_lstart cur_ppid child child_lstart
+  [ -n "$node" ] && [ -n "$expected_lstart" ] || return 0
+  cur_lstart=$(pid_lstart "$node")
   [ "$cur_lstart" = "$expected_lstart" ] || return 0
   if [ -n "$expected_ppid" ]; then
-    cur_ppid=$(pid_ppid "$pid")
+    cur_ppid=$(pid_ppid "$node")
     if [ -z "$cur_ppid" ]; then
       return 0
     fi
@@ -162,36 +219,80 @@ stop_tree() {
       return 0
     fi
   fi
-  # Freeze parent with SIGSTOP before walking children so a looping subshell (e.g. baseline)
-  # cannot spawn a replacement child between child-kill and parent-kill.
-  if kill -STOP "$pid" 2>/dev/null; then
-    stopped=1
-  fi
-  for child in $(/usr/bin/pgrep -P "$pid" 2>/dev/null); do
+  _TREE_NODES+=("${node}|${expected_lstart}|${expected_ppid}")
+  for child in $(/usr/bin/pgrep -P "$node" 2>/dev/null); do
     child_lstart=$(pid_lstart "$child")
-    [ -n "$child_lstart" ] && stop_tree "$child" "$child_lstart" "$pid"
+    [ -n "$child_lstart" ] && _collect_tree_snapshot "$child" "$child_lstart" "$node"
   done
-  # B12-25: Separate confirmed identity mismatch from temporarily unavailable metadata.
-  # NEVER send SIGKILL or SIGCONT to a confirmed replacement process or unconfirmed PPID!
-  cur_lstart=$(pid_lstart_retry "$pid")
-  if [ -n "$cur_lstart" ] && [ "$cur_lstart" != "$expected_lstart" ]; then
+}
+_signal_verified_node() {
+  local sig=$1 node=$2 expected_lstart=$3 expected_ppid=${4:-} cur_lstart cur_ppid
+  cur_lstart=$(pid_lstart_retry "$node")
+  if [ -z "$cur_lstart" ]; then
+    return 0
+  fi
+  if [ "$cur_lstart" != "$expected_lstart" ]; then
     [ -n "${safe:-}" ] && [ -d "${safe:-}" ] && echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
     return 0
   fi
-  if [ -z "$cur_lstart" ]; then
-    if [ "$stopped" -eq 1 ] && kill -0 "$pid" 2>/dev/null; then
-      [ -n "${safe:-}" ] && [ -d "${safe:-}" ] && echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
-    fi
-    return 0
-  fi
   if [ -n "$expected_ppid" ]; then
-    cur_ppid=$(pid_ppid_retry "$pid")
+    cur_ppid=$(pid_ppid_retry "$node")
     if [ -z "$cur_ppid" ] || [ "$cur_ppid" != "$expected_ppid" ]; then
       [ -n "${safe:-}" ] && [ -d "${safe:-}" ] && echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
       return 0
     fi
   fi
-  kill -KILL "$pid" 2>/dev/null || :
+  kill "-$sig" "$node" 2>/dev/null || :
+}
+stop_tree() {
+  local pid=$1 expected_lstart=${2:-} expected_ppid=${3:-}
+  [ -n "$pid" ] && [ -n "$expected_lstart" ] || return 0
+  local -a _TREE_NODES=()
+  _collect_tree_snapshot "$pid" "$expected_lstart" "$expected_ppid"
+  [ "${#_TREE_NODES[@]}" -gt 0 ] || return 0
+  local entry node nlstart nppid idx=0 any_alive=0 child child_lstart
+  # Pass 1: SIGTERM top-down (root first, requiring ppid match on root; snapshotted descendants by lstart).
+  for entry in "${_TREE_NODES[@]}"; do
+    node="${entry%%|*}"
+    local rest="${entry#*|}"
+    nlstart="${rest%%|*}"
+    nppid="${rest#*|}"
+    if [ "$idx" -eq 0 ]; then
+      _signal_verified_node TERM "$node" "$nlstart" "$nppid"
+    else
+      _signal_verified_node TERM "$node" "$nlstart" ""
+    fi
+    idx=$((idx + 1))
+  done
+  sleep 0.1
+  # Sweep any child spawned between snapshot and root SIGTERM.
+  for entry in "${_TREE_NODES[@]}"; do
+    node="${entry%%|*}"
+    if kill -0 "$node" 2>/dev/null; then
+      any_alive=1
+      for child in $(/usr/bin/pgrep -P "$node" 2>/dev/null); do
+        child_lstart=$(pid_lstart "$child")
+        [ -n "$child_lstart" ] && _signal_verified_node KILL "$child" "$child_lstart" ""
+      done
+    fi
+  done
+  if [ "$any_alive" -eq 1 ]; then
+    idx=0
+    for entry in "${_TREE_NODES[@]}"; do
+      node="${entry%%|*}"
+      local rest="${entry#*|}"
+      nlstart="${rest%%|*}"
+      nppid="${rest#*|}"
+      if kill -0 "$node" 2>/dev/null; then
+        if [ "$idx" -eq 0 ]; then
+          _signal_verified_node KILL "$node" "$nlstart" "$nppid"
+        else
+          _signal_verified_node KILL "$node" "$nlstart" ""
+        fi
+      fi
+      idx=$((idx + 1))
+    done
+  fi
 }
 # Each capture has a bounded watchdog (default 5s, capped by remaining observation budget via
 # CAPTURE_BUDGET_SEC — B12-27) and 32 KiB output cap.
@@ -199,6 +300,9 @@ process_snapshot() {
   /bin/ps -axo pid=,ppid=,etime=,comm= | /usr/bin/awk -v app="$app/Contents/" -v cache="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/" 'index($0,app) || index($0,cache)'
 }
 capture() {
+  if [ "${IN_BASELINE:-0}" = 1 ] && [ -f "$raw/baseline.stop" ]; then
+    exit 143
+  fi
   local label=$1 pid pid_start guard guard_start self_pid status=0 began=$SECONDS
   local budget_sec="${CAPTURE_BUDGET_SEC:-5}"
   shift
@@ -209,16 +313,22 @@ capture() {
   unverified_ticks=$(/usr/bin/perl -e 'my $b = shift; $b = 5 unless defined $b && $b =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $b > 0; $b = 5 if $b > 5; my $t = int($b / 0.2) + 1; print($t < 2 ? 2 : $t);' "$budget_sec")
   printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
   (ulimit -f 32; "$@") <&0 > "$raw/$label.txt" 2>&1 & pid=$!
+  active_capture_pid="$pid"
   pid_start=$(pid_lstart_retry "$pid")
+  active_capture_lstart="$pid_start"
   if [ -n "$pid_start" ]; then
     (trap - INT TERM; /usr/bin/perl -MTime::HiRes=sleep -e 'my $b = shift; $b = 5 unless defined $b && $b =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $b > 0; $b = 5 if $b > 5; sleep($b);' "$budget_sec"; if [ "$(pid_lstart "$pid")" = "$pid_start" ] && [ "$(pid_ppid "$pid")" = "$self_pid" ]; then
        : > "$raw/$label.timeout"
        stop_tree "$pid" "$pid_start" "$self_pid"
      fi) </dev/null >/dev/null 2>&1 & guard=$!
+    active_guard_pid="$guard"
     guard_start=$(pid_lstart_retry "$guard")
+    active_guard_lstart="$guard_start"
     wait_bounded "$pid" "$wait_ticks" || :
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then status=124; else status="$WAIT_EXIT_CODE"; fi
+    active_capture_pid=; active_capture_lstart=
     stop_tree "$guard" "$guard_start" "$self_pid"; wait_bounded "$guard" 10 || :
+    active_guard_pid=; active_guard_lstart=
   else
     # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29).
     wait_bounded "$pid" "$unverified_ticks" || :
@@ -229,6 +339,7 @@ capture() {
     else
       status="$WAIT_EXIT_CODE"
     fi
+    active_capture_pid=; active_capture_lstart=
   fi
   [ ! -f "$raw/$label.timeout" ] || status=124
   printf '%s exit=%s elapsed=%s bytes=%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" >> "$raw/checks.txt"
@@ -240,21 +351,30 @@ capture() {
   return "$status"
 }
 capture_stdout_only() {
+  if [ "${IN_BASELINE:-0}" = 1 ] && [ -f "$raw/baseline.stop" ]; then
+    exit 143
+  fi
   local label=$1 pid pid_start guard guard_start self_pid status=0 began=$SECONDS
   shift
   self_pid=$(exec /bin/sh -c 'echo $PPID')
   printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
   (ulimit -f 32; "$@") <&0 > "$raw/$label.txt" 2> "$raw/$label.stderr" & pid=$!
+  active_capture_pid="$pid"
   pid_start=$(pid_lstart_retry "$pid")
+  active_capture_lstart="$pid_start"
   if [ -n "$pid_start" ]; then
     (trap - INT TERM; sleep 5; if [ "$(pid_lstart "$pid")" = "$pid_start" ] && [ "$(pid_ppid "$pid")" = "$self_pid" ]; then
        : > "$raw/$label.timeout"
        stop_tree "$pid" "$pid_start" "$self_pid"
      fi) </dev/null >/dev/null 2>&1 & guard=$!
+    active_guard_pid="$guard"
     guard_start=$(pid_lstart_retry "$guard")
+    active_guard_lstart="$guard_start"
     wait_bounded "$pid" 35 || :
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then status=124; else status="$WAIT_EXIT_CODE"; fi
+    active_capture_pid=; active_capture_lstart=
     stop_tree "$guard" "$guard_start" "$self_pid"; wait_bounded "$guard" 10 || :
+    active_guard_pid=; active_guard_lstart=
   else
     # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29).
     wait_bounded "$pid" 25 || :
@@ -265,6 +385,7 @@ capture_stdout_only() {
     else
       status="$WAIT_EXIT_CODE"
     fi
+    active_capture_pid=; active_capture_lstart=
   fi
   [ ! -f "$raw/$label.timeout" ] || status=124
   printf '%s exit=%s elapsed=%s bytes=%s stderrBytes=%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" "$(/usr/bin/stat -f %z "$raw/$label.stderr")" >> "$raw/checks.txt"
@@ -284,6 +405,8 @@ metadata() {
   done
 }
 baseline() {
+  trap - INT TERM EXIT
+  IN_BASELINE=1
   local framework="$app/Contents/Frameworks/Sparkle.framework" component i=0
   capture system /usr/bin/sw_vers
   /usr/bin/awk '$1 ~ /^(ProductVersion:|BuildVersion:)$/ && $2 ~ /^[0-9A-Za-z.]+$/ { print $1 " " $2 }' "$raw/system.txt" >> "$safe/environment.txt"
@@ -364,6 +487,28 @@ finalize() {
   if [ -n "${observe_start_ms:-}" ] && [ -z "${observe_end_ms:-}" ]; then
     observe_end_ms=$(mono_now_ms)
   fi
+  # B13-29: Quiesce and reap any in-flight wait helper + foreground capture + watchdog pair BEFORE final evidence collection!
+  if [ -n "$active_wait_pid" ]; then
+    kill -TERM "$active_wait_pid" 2>/dev/null || :
+    wait "$active_wait_pid" 2>/dev/null || :
+  fi
+  active_wait_pid=
+  if [ -n "$active_capture_pid" ]; then
+    stop_tree "$active_capture_pid" "$active_capture_lstart" "$$"
+    wait_bounded "$active_capture_pid" 15 || :
+    if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+      echo 'captureCleanupTimeout=true' >> "$safe/session.txt"
+    fi
+  fi
+  active_capture_pid=; active_capture_lstart=
+  if [ -n "$active_guard_pid" ]; then
+    stop_tree "$active_guard_pid" "$active_guard_lstart" "$$"
+    wait_bounded "$active_guard_pid" 15 || :
+    if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+      echo 'guardCleanupTimeout=true' >> "$safe/session.txt"
+    fi
+  fi
+  active_guard_pid=; active_guard_lstart=
   if [ -n "$stream_pid" ] && [ "$stream_dead" = 0 ]; then
     stop_tree "$stream_pid" "$stream_lstart" "$$"
     wait_bounded "$stream_pid" 15 || :
@@ -374,6 +519,7 @@ finalize() {
   fi
   stream_pid=; stream_lstart=
   if [ -n "$baseline_pid" ]; then
+    : > "$raw/baseline.stop"
     stop_tree "$baseline_pid" "$baseline_lstart" "$$"
     wait_bounded "$baseline_pid" 15 || :
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then

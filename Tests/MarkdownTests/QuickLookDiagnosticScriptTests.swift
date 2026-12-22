@@ -88,6 +88,21 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: info), bytes)
     }
 
+    private func readPSField(_ pid: Int32, field: String) -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-p", String(pid), "-o", "\(field)="]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return "" }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(decoding: data, as: UTF8.self)
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+    }
+
     func testCollectorExitsWithSignalStatusAndDoesNotResumeOnSIGTERM() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ql-sigterm-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -98,9 +113,12 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         try PropertyListSerialization.data(fromPropertyList: metadata, format: .xml, options: 0).write(to: info)
 
         let startedMarker = directory.appendingPathComponent("pluginkit-started")
+        let helperPIDFile = directory.appendingPathComponent("helper.pid")
         let hungPK = directory.appendingPathComponent("hung-pk")
+        // B13-30 & B13-38: Record the helper's own PID so we verify the helper itself is terminated!
         try """
         #!/bin/bash
+        echo "$$" > "\(helperPIDFile.path).tmp" && mv "\(helperPIDFile.path).tmp" "\(helperPIDFile.path)"
         touch "\(startedMarker.path)"
         sleep 30
         """.write(to: hungPK, atomically: true, encoding: .utf8)
@@ -120,6 +138,9 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         process.standardOutput = pipe
         process.standardError = pipe
         try process.run()
+        let childPID = process.processIdentifier
+        let expectedPPID = String(getpid())
+        let expectedLstart = readPSField(childPID, field: "lstart")
 
         let dataLock = NSLock()
         var captured = Data()
@@ -134,24 +155,52 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
             process.waitUntilExit()
             exited.signal()
         }
+        defer {
+            // B13-38: Revalidate (pid, ppid, lstart) before any teardown signal and require confirmed exit.
+            if process.isRunning && !expectedLstart.isEmpty
+                && readPSField(childPID, field: "lstart") == expectedLstart
+                && readPSField(childPID, field: "ppid") == expectedPPID {
+                kill(childPID, SIGKILL)
+                _ = exited.wait(timeout: .now() + 3.0)
+            }
+            try? pipe.fileHandleForReading.close()
+        }
 
-        // Wait until the slow pluginkit step starts, then send SIGTERM!
-        let deadline = Date().addingTimeInterval(10.0)
-        while Date() < deadline && !FileManager.default.fileExists(atPath: startedMarker.path) {
+        // B13-38: Monotonic startup deadline; fail & return immediately if marker is missing or process already exited!
+        let startupDeadline = ProcessInfo.processInfo.systemUptime + 10.0
+        while ProcessInfo.processInfo.systemUptime < startupDeadline
+                && process.isRunning
+                && !FileManager.default.fileExists(atPath: startedMarker.path) {
             Thread.sleep(forTimeInterval: 0.05)
         }
-        XCTAssertTrue(FileManager.default.fileExists(atPath: startedMarker.path), "Slow pluginkit step should have started")
-        kill(process.processIdentifier, SIGTERM)
+        guard FileManager.default.fileExists(atPath: startedMarker.path), process.isRunning else {
+            XCTFail("Slow pluginkit step failed to start or collector exited early (isRunning=\(process.isRunning))")
+            return
+        }
+        let helperPIDText = (try? String(contentsOf: helperPIDFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let helperPID = Int32(helperPIDText)
+        let helperLstart = helperPID.map { readPSField($0, field: "lstart") } ?? ""
+
+        // Revalidate (pid, ppid, lstart) before sending SIGTERM!
+        guard !expectedLstart.isEmpty,
+              readPSField(childPID, field: "lstart") == expectedLstart,
+              readPSField(childPID, field: "ppid") == expectedPPID else {
+            XCTFail("Collector process identity changed before SIGTERM")
+            return
+        }
+        kill(childPID, SIGTERM)
 
         if exited.wait(timeout: .now() + 6.0) == .timedOut {
-            kill(process.processIdentifier, SIGKILL)
-            _ = exited.wait(timeout: .now() + 2.0)
-            try? pipe.fileHandleForReading.close()
+            if process.isRunning
+                && readPSField(childPID, field: "lstart") == expectedLstart
+                && readPSField(childPID, field: "ppid") == expectedPPID {
+                kill(childPID, SIGKILL)
+                XCTAssertEqual(exited.wait(timeout: .now() + 3.0), .success, "Collector did not terminate after SIGKILL")
+            }
             XCTFail("diagnose-quicklook.sh resumed collection instead of terminating promptly on SIGTERM")
             return
         }
         guard readDone.wait(timeout: .now() + 3.0) == .success else {
-            try? pipe.fileHandleForReading.close()
             XCTFail("diagnose-quicklook.sh output pipe did not close after SIGTERM")
             return
         }
@@ -163,5 +212,11 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
             "Expected SIGTERM termination status (143 or signal 15), got status=\(process.terminationStatus) reason=\(process.terminationReason.rawValue)"
         )
         XCTAssertFalse(output.contains("selected_preview_provider="), "SIGTERM must terminate without resuming later diagnostic checks")
+
+        // Confirm the slow pluginkit helper itself disappeared after collector SIGTERM (B13-30)!
+        if let helperPID, !helperLstart.isEmpty {
+            let helperDead = readPSField(helperPID, field: "lstart") != helperLstart
+            XCTAssertTrue(helperDead, "Slow pluginkit helper (pid=\(helperPID)) must not survive collector SIGTERM")
+        }
     }
 }
