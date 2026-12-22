@@ -12,15 +12,15 @@ let latestRequestGeneration = '';
 const completed = new Map<string, string>();
 const expiredCopyIds = new Set<string>();
 const pending = new Map<string, { host: Element; action: string; generation: string; timer?: ReturnType<typeof setTimeout> }>();
-const hostFailureNotices = new WeakMap<Element, { element: HTMLElement; dispose: () => void }>();
+const activeFailureNotices = new Map<Element, { element: HTMLElement; generation: string; dispose: () => void }>();
 let copyConfirmationTimeoutMs = 5000;
 
 function clearHostDiagramActionFailure(host: Element): void {
-    const existing = hostFailureNotices.get(host);
+    const existing = activeFailureNotices.get(host);
     if (existing) {
         existing.dispose();
         existing.element.remove();
-        hostFailureNotices.delete(host);
+        activeFailureNotices.delete(host);
     }
 }
 
@@ -95,7 +95,7 @@ function showHostDiagramActionFailure(host: Element, action: string): void {
 
     notice.append(msg, retryBtn, feedback.controls, dismissBtn);
     host.appendChild(notice);
-    hostFailureNotices.set(host, { element: notice, dispose: feedback.dispose });
+    activeFailureNotices.set(host, { element: notice, generation: feedbackGeneration(), dispose: feedback.dispose });
 }
 
 /**
@@ -289,6 +289,15 @@ export function pruneDiagramActions(activeGeneration?: string): void {
             if (entry.timer !== undefined) clearTimeout(entry.timer);
             pending.delete(id);
             clearHostDiagramActionFailure(entry.host);
+        }
+    }
+    // Dispose standalone failure notices whose host or notice is no longer connected or belongs
+    // to a superseded generation so module-level language scanners never retain detached trees (W15-15).
+    for (const [host, noticeEntry] of Array.from(activeFailureNotices.entries())) {
+        if (!host.isConnected || !noticeEntry.element.isConnected || (activeGeneration !== undefined && noticeEntry.generation !== activeGeneration)) {
+            noticeEntry.dispose();
+            noticeEntry.element.remove();
+            activeFailureNotices.delete(host);
         }
     }
     if (activeGeneration !== undefined && activeGeneration !== latestRequestGeneration) {

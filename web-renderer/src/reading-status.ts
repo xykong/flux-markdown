@@ -135,7 +135,8 @@ export class ReadingStatus {
         if (this.timer) clearTimeout(this.timer);
         this.updated.hidden = true; delete this.updated.dataset.waiting;
         const preview = shellElementById('markdown-preview');
-        this.headings = preview
+        const isSourceMode = !!preview?.classList.contains('source-mode');
+        this.headings = (!isSourceMode && preview)
             ? Array.from(preview.querySelectorAll<HTMLElement>('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]'))
             : [];
         this.currentHeadingId = '';

@@ -369,9 +369,28 @@ function allocateIncidentID(kind: ErrorKind, reason: string, allowDistinct: bool
     return { id, isFirstAllocationForID, shareIncident };
 }
 
+function validateFeedbackSourceRange(lineStart?: number, lineEnd?: number): { lineStart?: number; lineEnd?: number } {
+    if (document.documentElement.getAttribute('data-line-numbers-relative') === 'true') {
+        return {};
+    }
+    if (
+        typeof lineStart === 'number' &&
+        typeof lineEnd === 'number' &&
+        Number.isInteger(lineStart) &&
+        Number.isInteger(lineEnd) &&
+        lineStart > 0 &&
+        lineEnd >= lineStart &&
+        lineEnd - lineStart < 100 &&
+        lineEnd <= 100_000_000
+    ) {
+        return { lineStart, lineEnd };
+    }
+    return {};
+}
+
 /**
  * Captures a standalone renderer incident immediately at failure time through the shared numeric ID
- * allocator and builds disclosure + optional Review… + accessible fallback controls (W11-02, W14-10).
+ * allocator and builds disclosure + optional Review… + accessible fallback controls (W11-02, W14-10, W15-14).
  */
 export function createStandaloneIncidentFeedbackControls(options: {
     kind: ErrorKind;
@@ -388,14 +407,16 @@ export function createStandaloneIncidentFeedbackControls(options: {
     const eventGeneration = generation;
     const kind = options.kind;
     const reason = options.reason ?? 'operationFailed';
-    const lineStart = options.lineStart;
-    const lineEnd = options.lineEnd;
+    const sourceRange = validateFeedbackSourceRange(options.lineStart, options.lineEnd);
     let id = '';
     let isFirstAllocationForID = false;
+    let effectiveRange: { lineStart?: number; lineEnd?: number } = {};
     if (eventGeneration && !renderCommitPending) {
-        const allocated = allocateIncidentID(kind, reason, false);
+        const allocated = allocateIncidentID(kind, reason, sourceRange.lineStart !== undefined);
         id = allocated.id;
         isFirstAllocationForID = allocated.isFirstAllocationForID;
+        // Shared or overflow incidents never attach a single block's line range (W15-14).
+        effectiveRange = allocated.shareIncident ? {} : sourceRange;
     }
 
     const controls = document.createElement('span');
@@ -421,7 +442,7 @@ export function createStandaloneIncidentFeedbackControls(options: {
         generation: eventGeneration,
         id,
         reason,
-        ...(lineStart !== undefined && lineEnd !== undefined ? { lineStart, lineEnd } : {}),
+        ...effectiveRange,
     });
 
     const post = (action: 'record' | 'report' | 'inspect'): void => {
@@ -459,7 +480,7 @@ export function createStandaloneIncidentFeedbackControls(options: {
     const fallback = createFeedbackBridgeFallback(
         controls,
         reportButton,
-        () => ({ id, kind, reason, lineStart, lineEnd }),
+        () => ({ id, kind, reason, ...effectiveRange }),
         action => post(action === 'inspect' ? 'inspect' : 'report')
     );
 
@@ -835,13 +856,10 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         claimedErrorElements.add(element);
         const eventGeneration = generation;
 
-        const relativeLineNumbers = document.documentElement.getAttribute('data-line-numbers-relative') === 'true';
         const sourceBlock = element.closest('[data-source-line]');
         const first = Number(element.getAttribute('data-math-first') ?? sourceBlock?.getAttribute('data-source-line'));
         const last = Number(element.getAttribute('data-math-last') ?? sourceBlock?.getAttribute('data-source-line-end'));
-        const sourceRange = !relativeLineNumbers && Number.isInteger(first) && Number.isInteger(last) && first > 0 && last >= first && last - first < 100 && last <= 100000000
-            ? { lineStart: first, lineEnd: last }
-            : {};
+        const sourceRange = validateFeedbackSourceRange(first, last);
 
         // Bound distinct incidents within native registry limits using a category overflow bucket
         // so the 101st failure remains actionable instead of silently becoming a dead button.

@@ -10,7 +10,12 @@
   html[data-line-numbers="true"] #markdown-preview:not(.source-mode) > [data-source-line]::before {
     display: none !important;
   }
-  .error-feedback-controls { display: none !important; }
+  .error-feedback-controls,
+  .diagram-action-error,
+  .diagram-tools,
+  .mermaid-tools,
+  .block-copy-tools,
+  .selection-copy-tools { display: none !important; }
   @page {
     margin: 15mm 15mm 15mm 15mm;
     size: A4 portrait;

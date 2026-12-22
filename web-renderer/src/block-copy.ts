@@ -1,18 +1,18 @@
 /** Plain-text copying. Document contents stay in memory, never in diagnostic messages. */
 import { originalMathSource } from './math-source-store';
 import { originalDiagramSource } from './diagram-source-store';
-import { markRendererOwned } from './renderer-owned';
+import { isRendererOwned, markRendererOwned } from './renderer-owned';
 import { currentRendererLanguage } from './renderer-strings';
 export interface CopyRequest { id: string; generation: string; text: string }
 export interface CopyController {
     copy(block: HTMLElement): Promise<void>;
-    /** Adds controls inside `roots` and forgets blocks no longer in the document. */
-    extend(roots: readonly Element[]): void;
+    /** Adds controls inside `roots`, updates the committed generation if provided, and forgets blocks no longer in the document. */
+    extend(roots: readonly Element[], generation?: string): void;
     dispose(): void;
 }
 const snapshots = new WeakMap<Element, string>();
 
-const ignored = '.diagram-tools, .mermaid-tools, .block-copy-tools, .error-feedback-controls, .blockquote-placeholder, svg, script, style';
+const ignored = '.diagram-tools, .mermaid-tools, .block-copy-tools, .error-feedback-controls, .diagram-action-error, .blockquote-placeholder, svg, script, style';
 
 /** Returns the sole meaningful `<code>` child of a `<pre>` (e.g. generated fenced blocks), or null for mixed HTML `<pre>`. */
 export function soleCodeChild(pre: Element): HTMLElement | null {
@@ -38,7 +38,7 @@ export function soleCodeChild(pre: Element): HTMLElement | null {
 
 function readPreNode(node: Node): string {
     if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
-    if (!(node instanceof Element) || node.matches(ignored)) return '';
+    if (!(node instanceof Element) || node.matches(ignored) || isRendererOwned(node, 'ui-control')) return '';
     if (node.tagName === 'BR') return '\n';
     let text = '';
     for (const child of Array.from(node.childNodes)) {
@@ -85,7 +85,7 @@ const labels: Record<string, [string, string, string, string, string]> = {
 export function blockPlainText(element: Element): string {
     function read(node: Node): string {
         if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
-        if (!(node instanceof Element) || node.matches(ignored)) return '';
+        if (!(node instanceof Element) || node.matches(ignored) || isRendererOwned(node, 'ui-control')) return '';
         const math = originalMathSource(node);
         if (math !== undefined) return math;
         // Serialize renderer-owned diagrams (Mermaid, Graphviz, Vega, Typst) from stored source
@@ -176,6 +176,7 @@ export function nativeCopy(request: CopyRequest, channel: 'blockCopy' | 'selecti
 }
 
 export function installBlockCopy(root: HTMLElement, generation: string, send = nativeCopy): CopyController {
+    let currentGeneration = generation;
     const strings = labels[currentRendererLanguage()] || labels.en;
     const entries = new Map<HTMLElement, { tools: HTMLElement; button: HTMLButtonElement; status: HTMLElement; wrapper?: HTMLElement; busy: boolean; timer?: ReturnType<typeof setTimeout> }>();
     const requestIDs = new Set<string>();
@@ -190,6 +191,9 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
             if (entry.timer) { clearTimeout(entry.timer); timers.delete(entry.timer); }
             entry.tools.dataset.copyState = 'pending';
             entry.busy = true; entry.button.disabled = true; entry.status.textContent = strings[4];
+            // Capture the committed generation per request so staged Follow updates use the new
+            // generation while keeping any late receipt isolated to its originating request (W15-07).
+            const requestGeneration = currentGeneration;
             const id = nextCopyID(); requestIDs.add(id);
             const text = blockPlainText(block);
             let success = false;
@@ -197,7 +201,7 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
             // with nothing useful — W14-08), while preserving intentional whitespace in code blocks (`text.length > 0`).
             // The same 4 MiB UTF-8 bound is enforced natively; never truncate silently.
             if (text.length > 0 && new TextEncoder().encode(text).length <= 4 * 1024 * 1024) {
-                try { success = await send({ id, generation, text }); } catch { success = false; }
+                try { success = await send({ id, generation: requestGeneration, text }); } catch { success = false; }
             }
             requestIDs.delete(id);
             if (disposed || !root.contains(block)) return;
@@ -240,7 +244,10 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
             }
             entries.clear();
         },
-        extend(roots) {
+        extend(roots, nextGeneration) {
+            if (nextGeneration !== undefined) {
+                currentGeneration = nextGeneration;
+            }
             for (const [block, entry] of entries) {
                 if (root.contains(block)) continue;
                 if (entry.timer) { clearTimeout(entry.timer); timers.delete(entry.timer); }

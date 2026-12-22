@@ -58,63 +58,239 @@ interface ParsedRGBA {
 }
 
 const NAMED_CSS_RGB: Record<string, [number, number, number]> = {
-    black: [0, 0, 0],
-    white: [255, 255, 255],
-    gray: [128, 128, 128],
-    grey: [128, 128, 128],
-    dimgray: [105, 105, 105],
-    dimgrey: [105, 105, 105],
-    darkgray: [169, 169, 169],
-    darkgrey: [169, 169, 169],
-    lightgray: [211, 211, 211],
-    lightgrey: [211, 211, 211],
-    silver: [192, 192, 192],
-    gainsboro: [220, 220, 220],
-    whitesmoke: [245, 245, 245],
-    snow: [255, 250, 250],
-    ivory: [255, 255, 240],
-    beige: [245, 245, 220],
-    navy: [0, 0, 128],
-    midnightblue: [25, 25, 112],
-    darkblue: [0, 0, 139],
-    darkslategray: [47, 79, 79],
-    darkslategrey: [47, 79, 79],
-    slategray: [112, 128, 144],
-    slategrey: [112, 128, 144],
-    charcoal: [54, 69, 79],
-    maroon: [128, 0, 0],
-    darkred: [139, 0, 0],
-    darkgreen: [0, 100, 0],
-    indigo: [75, 0, 130],
-    purple: [128, 0, 128],
-    red: [255, 0, 0],
-    green: [0, 128, 0],
-    blue: [0, 0, 255],
-    yellow: [255, 255, 0],
-    cyan: [0, 255, 255],
-    magenta: [255, 0, 255],
-    orange: [255, 165, 0],
-    teal: [0, 128, 128],
+    aliceblue: [240, 248, 255], antiquewhite: [250, 235, 215], aqua: [0, 255, 255],
+    aquamarine: [127, 255, 212], azure: [240, 255, 255], beige: [245, 245, 220],
+    bisque: [255, 228, 196], black: [0, 0, 0], blanchedalmond: [255, 235, 205],
+    blue: [0, 0, 255], blueviolet: [138, 43, 226], brown: [165, 42, 42],
+    burlywood: [222, 184, 135], cadetblue: [95, 158, 160], chartreuse: [127, 255, 0],
+    chocolate: [210, 105, 30], coral: [255, 127, 80], cornflowerblue: [100, 149, 237],
+    cornsilk: [255, 248, 220], crimson: [220, 20, 60], cyan: [0, 255, 255],
+    darkblue: [0, 0, 139], darkcyan: [0, 139, 139], darkgoldenrod: [184, 134, 11],
+    darkgray: [169, 169, 169], darkgreen: [0, 100, 0], darkgrey: [169, 169, 169],
+    darkkhaki: [189, 183, 107], darkmagenta: [139, 0, 139], darkolivegreen: [85, 107, 47],
+    darkorange: [255, 140, 0], darkorchid: [153, 50, 204], darkred: [139, 0, 0],
+    darksalmon: [233, 150, 122], darkseagreen: [143, 188, 143], darkslateblue: [72, 61, 139],
+    darkslategray: [47, 79, 79], darkslategrey: [47, 79, 79], darkturquoise: [0, 206, 209],
+    darkviolet: [148, 0, 211], deeppink: [255, 20, 147], deepskyblue: [0, 191, 255],
+    dimgray: [105, 105, 105], dimgrey: [105, 105, 105], dodgerblue: [30, 144, 255],
+    firebrick: [178, 34, 34], floralwhite: [255, 250, 240], forestgreen: [34, 139, 34],
+    fuchsia: [255, 0, 255], gainsboro: [220, 220, 220], ghostwhite: [248, 248, 255],
+    gold: [255, 215, 0], goldenrod: [218, 165, 32], gray: [128, 128, 128],
+    green: [0, 128, 0], greenyellow: [173, 255, 47], grey: [128, 128, 128],
+    honeydew: [240, 255, 240], hotpink: [255, 105, 180], indianred: [205, 92, 92],
+    indigo: [75, 0, 130], ivory: [255, 255, 240], khaki: [240, 230, 140],
+    lavender: [230, 230, 250], lavenderblush: [255, 240, 245], lawngreen: [124, 252, 0],
+    lemonchiffon: [255, 250, 205], lightblue: [173, 216, 230], lightcoral: [240, 128, 128],
+    lightcyan: [224, 255, 255], lightgoldenrodyellow: [250, 250, 210], lightgray: [211, 211, 211],
+    lightgreen: [144, 238, 144], lightgrey: [211, 211, 211], lightpink: [255, 182, 193],
+    lightsalmon: [255, 160, 122], lightseagreen: [32, 178, 170], lightskyblue: [135, 206, 250],
+    lightslategray: [119, 136, 153], lightslategrey: [119, 136, 153], lightsteelblue: [176, 196, 222],
+    lightyellow: [255, 255, 224], lime: [0, 255, 0], limegreen: [50, 205, 50],
+    linen: [250, 240, 230], magenta: [255, 0, 255], maroon: [128, 0, 0],
+    mediumaquamarine: [102, 205, 170], mediumblue: [0, 0, 205], mediumorchid: [186, 85, 211],
+    mediumpurple: [147, 112, 219], mediumseagreen: [60, 179, 113], mediumslateblue: [123, 104, 238],
+    mediumspringgreen: [0, 250, 154], mediumturquoise: [72, 209, 204], mediumvioletred: [199, 21, 133],
+    midnightblue: [25, 25, 112], mintcream: [245, 255, 250], mistyrose: [255, 228, 225],
+    moccasin: [255, 228, 181], navajowhite: [255, 222, 173], navy: [0, 0, 128],
+    oldlace: [253, 245, 230], olive: [128, 128, 0], olivedrab: [107, 142, 35],
+    orange: [255, 165, 0], orangered: [255, 69, 0], orchid: [218, 112, 214],
+    palegoldenrod: [238, 232, 170], palegreen: [152, 251, 152], paleturquoise: [175, 238, 238],
+    palevioletred: [219, 112, 147], papayawhip: [255, 239, 213], peachpuff: [255, 218, 185],
+    peru: [205, 133, 63], pink: [255, 192, 203], plum: [221, 160, 221],
+    powderblue: [176, 224, 230], purple: [128, 0, 128], rebeccapurple: [102, 51, 153],
+    red: [255, 0, 0], rosybrown: [188, 143, 143], royalblue: [65, 105, 225],
+    saddlebrown: [139, 69, 19], salmon: [250, 128, 114], sandybrown: [244, 164, 96],
+    seagreen: [46, 139, 87], seashell: [255, 245, 238], sienna: [160, 82, 45],
+    silver: [192, 192, 192], skyblue: [135, 206, 235], slateblue: [106, 90, 205],
+    slategray: [112, 128, 144], slategrey: [112, 128, 144], snow: [255, 250, 250],
+    springgreen: [0, 255, 127], steelblue: [70, 130, 180], tan: [210, 180, 140],
+    teal: [0, 128, 128], thistle: [216, 191, 216], tomato: [255, 99, 71],
+    turquoise: [64, 224, 208], violet: [238, 130, 238], wheat: [245, 222, 179],
+    white: [255, 255, 255], whitesmoke: [245, 245, 245], yellow: [255, 255, 0],
+    yellowgreen: [154, 205, 50],
 };
 
-function parseCSSAlpha(raw: string): number | null {
-    const trimmed = raw.trim();
+function parseCSSNumber(raw: string, pctBase: number, allowNone = false): number | null {
+    const trimmed = raw.trim().toLowerCase();
+    if (allowNone && trimmed === 'none') return 0;
     if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?%?$/i.test(trimmed)) return null;
     const isPct = trimmed.endsWith('%');
     const numeric = Number(isPct ? trimmed.slice(0, -1) : trimmed);
     if (!Number.isFinite(numeric)) return null;
-    const val = isPct ? numeric / 100 : numeric;
+    return isPct ? (numeric / 100) * pctBase : numeric;
+}
+
+function parseCSSAngleDeg(raw: string, allowNone = false): number | null {
+    const trimmed = raw.trim().toLowerCase();
+    if (allowNone && trimmed === 'none') return 0;
+    const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|grad|turn)?$/i.exec(trimmed);
+    if (!m) return null;
+    const num = Number(m[1]);
+    if (!Number.isFinite(num)) return null;
+    const unit = (m[2] || 'deg').toLowerCase();
+    if (unit === 'rad') return (num * 180) / Math.PI;
+    if (unit === 'grad') return num * 0.9;
+    if (unit === 'turn') return num * 360;
+    return num;
+}
+
+function parseCSSAlpha(raw: string): number | null {
+    const val = parseCSSNumber(raw, 1, true);
+    if (val === null) return null;
     return Math.max(0, Math.min(1, val));
 }
 
 function parseCSSChannel(raw: string, maxVal: number): number | null {
-    const trimmed = raw.trim();
-    if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?%?$/i.test(trimmed)) return null;
-    const isPct = trimmed.endsWith('%');
-    const numeric = Number(isPct ? trimmed.slice(0, -1) : trimmed);
-    if (!Number.isFinite(numeric)) return null;
-    const scaled = isPct ? (numeric / 100) * maxVal : numeric;
+    const scaled = parseCSSNumber(raw, maxVal, true);
+    if (scaled === null) return null;
     return Math.max(0, Math.min(maxVal, scaled));
+}
+
+function linearToSRGBByte(c: number): number {
+    const clamped = Math.max(0, Math.min(1, c));
+    const srgb = clamped <= 0.0031308
+        ? 12.92 * clamped
+        : 1.055 * Math.pow(clamped, 1 / 2.4) - 0.055;
+    return Math.round(Math.max(0, Math.min(1, srgb)) * 255);
+}
+
+function srgbToLinear(c: number): number {
+    const sign = c < 0 ? -1 : 1;
+    const abs = Math.abs(c);
+    return abs <= 0.04045 ? c / 12.92 : sign * Math.pow((abs + 0.055) / 1.055, 2.4);
+}
+
+function xyzD65ToLinearSRGB(x: number, y: number, z: number): [number, number, number] {
+    return [
+        3.2409699419045213 * x - 1.5373831775700935 * y - 0.4986107602930033 * z,
+        -0.9692436362808798 * x + 1.8759675015077206 * y + 0.04155505740717561 * z,
+        0.05563007969699361 * x - 0.20397695888897657 * y + 1.0569715142428786 * z,
+    ];
+}
+
+function xyzD50ToD65(x: number, y: number, z: number): [number, number, number] {
+    return [
+        0.9554734527042182 * x - 0.023098536874261423 * y + 0.0632593086610217 * z,
+        -0.028369706963208136 * x + 1.0099954580058226 * y + 0.021041398966943008 * z,
+        0.012314001688319899 * x - 0.020507696433477912 * y + 1.3303659366080753 * z,
+    ];
+}
+
+function labToSRGB(L: number, a: number, b: number): [number, number, number] {
+    const kappa = 24389 / 27;
+    const epsilon = 216 / 24389;
+    const f1 = (L + 16) / 116;
+    const f0 = a / 500 + f1;
+    const f2 = f1 - b / 200;
+    const x = Math.pow(f0, 3) > epsilon ? Math.pow(f0, 3) : (116 * f0 - 16) / kappa;
+    const y = L > kappa * epsilon ? Math.pow((L + 16) / 116, 3) : L / kappa;
+    const z = Math.pow(f2, 3) > epsilon ? Math.pow(f2, 3) : (116 * f2 - 16) / kappa;
+    // D50 reference white: [0.3457/0.3585, 1.0, (1 - 0.3457 - 0.3585)/0.3585]
+    const [xd, yd, zd] = xyzD50ToD65(x * 0.9642956764295677, y, z * 0.8251046025104602);
+    const [lr, lg, lb] = xyzD65ToLinearSRGB(xd, yd, zd);
+    return [linearToSRGBByte(lr), linearToSRGBByte(lg), linearToSRGBByte(lb)];
+}
+
+function oklabToSRGB(L: number, a: number, b: number): [number, number, number] {
+    const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+    const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+    const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+    const l = l_ * l_ * l_;
+    const m = m_ * m_ * m_;
+    const s = s_ * s_ * s_;
+    const lr = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+    const lg = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+    const lb = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+    return [linearToSRGBByte(lr), linearToSRGBByte(lg), linearToSRGBByte(lb)];
+}
+
+function hwbToRgb(hDeg: number, wPct: number, bPct: number): [number, number, number] {
+    const w = Math.max(0, Math.min(100, wPct)) / 100;
+    const b = Math.max(0, Math.min(100, bPct)) / 100;
+    if (w + b >= 1) {
+        const gray = Math.round((w / (w + b)) * 255);
+        return [gray, gray, gray];
+    }
+    const [r0, g0, b0] = hslToRgb(hDeg, 100, 50);
+    const factor = 1 - w - b;
+    return [
+        Math.round((r0 / 255 * factor + w) * 255),
+        Math.round((g0 / 255 * factor + w) * 255),
+        Math.round((b0 / 255 * factor + w) * 255),
+    ];
+}
+
+function parseColorFunctionSpace(space: string, c1: number, c2: number, c3: number): [number, number, number] | null {
+    switch (space) {
+        case 'srgb':
+            return [
+                Math.round(Math.max(0, Math.min(1, c1)) * 255),
+                Math.round(Math.max(0, Math.min(1, c2)) * 255),
+                Math.round(Math.max(0, Math.min(1, c3)) * 255),
+            ];
+        case 'srgb-linear':
+            return [linearToSRGBByte(c1), linearToSRGBByte(c2), linearToSRGBByte(c3)];
+        case 'display-p3': {
+            const lr = srgbToLinear(c1);
+            const lg = srgbToLinear(c2);
+            const lb = srgbToLinear(c3);
+            const x = 0.4865709486482162 * lr + 0.26566769316909306 * lg + 0.1982172852343625 * lb;
+            const y = 0.2289745640697488 * lr + 0.6917385218365064 * lg + 0.079286914093745 * lb;
+            const z = 0.0 * lr + 0.04511338185890264 * lg + 1.043944368900976 * lb;
+            const [sr, sg, sb] = xyzD65ToLinearSRGB(x, y, z);
+            return [linearToSRGBByte(sr), linearToSRGBByte(sg), linearToSRGBByte(sb)];
+        }
+        case 'a98-rgb': {
+            const lin = (c: number) => (c < 0 ? -1 : 1) * Math.pow(Math.abs(c), 563 / 256);
+            const lr = lin(c1), lg = lin(c2), lb = lin(c3);
+            const x = 0.5766690429101305 * lr + 0.1855582379065463 * lg + 0.1882286462349947 * lb;
+            const y = 0.29734497525053605 * lr + 0.6273635662554661 * lg + 0.07529145849399788 * lb;
+            const z = 0.02703136138641234 * lr + 0.07068885253582723 * lg + 0.9913375368376388 * lb;
+            const [sr, sg, sb] = xyzD65ToLinearSRGB(x, y, z);
+            return [linearToSRGBByte(sr), linearToSRGBByte(sg), linearToSRGBByte(sb)];
+        }
+        case 'prophoto-rgb': {
+            const lin = (c: number) => {
+                const s = c < 0 ? -1 : 1;
+                const a = Math.abs(c);
+                return a <= 16 / 512 ? c / 16 : s * Math.pow(a, 1.8);
+            };
+            const lr = lin(c1), lg = lin(c2), lb = lin(c3);
+            const x50 = 0.7977604896723027 * lr + 0.13518583717574031 * lg + 0.0313493495815248 * lb;
+            const y50 = 0.2880711282292934 * lr + 0.7118432178101014 * lg + 0.00008565396060525902 * lb;
+            const z50 = 0.0 * lr + 0.0 * lg + 0.8251046025104601 * lb;
+            const [xd, yd, zd] = xyzD50ToD65(x50, y50, z50);
+            const [sr, sg, sb] = xyzD65ToLinearSRGB(xd, yd, zd);
+            return [linearToSRGBByte(sr), linearToSRGBByte(sg), linearToSRGBByte(sb)];
+        }
+        case 'rec2020': {
+            const alpha = 1.09929682680944;
+            const beta = 0.018053968510807;
+            const lin = (c: number) => {
+                const s = c < 0 ? -1 : 1;
+                const a = Math.abs(c);
+                return a < beta * 4.5 ? c / 4.5 : s * Math.pow((a + alpha - 1) / alpha, 1 / 0.45);
+            };
+            const lr = lin(c1), lg = lin(c2), lb = lin(c3);
+            const x = 0.6369580483012914 * lr + 0.14461690358620832 * lg + 0.1688809751641721 * lb;
+            const y = 0.2627002120112671 * lr + 0.6779980715188708 * lg + 0.05930171646986196 * lb;
+            const z = 0.0 * lr + 0.028072693049087428 * lg + 1.060985057710791 * lb;
+            const [sr, sg, sb] = xyzD65ToLinearSRGB(x, y, z);
+            return [linearToSRGBByte(sr), linearToSRGBByte(sg), linearToSRGBByte(sb)];
+        }
+        case 'xyz':
+        case 'xyz-d65': {
+            const [sr, sg, sb] = xyzD65ToLinearSRGB(c1, c2, c3);
+            return [linearToSRGBByte(sr), linearToSRGBByte(sg), linearToSRGBByte(sb)];
+        }
+        case 'xyz-d50': {
+            const [xd, yd, zd] = xyzD50ToD65(c1, c2, c3);
+            const [sr, sg, sb] = xyzD65ToLinearSRGB(xd, yd, zd);
+            return [linearToSRGBByte(sr), linearToSRGBByte(sg), linearToSRGBByte(sb)];
+        }
+        default:
+            return null;
+    }
 }
 
 function hslToRgb(hDeg: number, sPct: number, lPct: number): [number, number, number] {
@@ -199,14 +375,8 @@ function parseCSSColor(value: unknown): ParsedRGBA | null {
     if (fn === 'hsl' || fn === 'hsla') {
         const parts = colorPart.includes(',') ? colorPart.split(',') : colorPart.split(/\s+/);
         if (parts.length !== 3 && !(slashIdx < 0 && parts.length === 4)) return null;
-        const hRaw = parts[0].trim();
-        const hMatch = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)?$/i.exec(hRaw);
-        if (!hMatch) return null;
-        let hDeg = Number(hMatch[1]);
-        const unit = (hMatch[2] || 'deg').toLowerCase();
-        if (unit === 'rad') hDeg = (hDeg * 180) / Math.PI;
-        else if (unit === 'grad') hDeg = hDeg * 0.9;
-        else if (unit === 'turn') hDeg = hDeg * 360;
+        const hDeg = parseCSSAngleDeg(parts[0], true);
+        if (hDeg === null) return null;
         const s = parseCSSChannel(parts[1], 100);
         const l = parseCSSChannel(parts[2], 100);
         if (s === null || l === null) return null;
@@ -218,7 +388,65 @@ function parseCSSColor(value: unknown): ParsedRGBA | null {
         const [r, g, b] = hslToRgb(hDeg, s, l);
         return { r, g, b, a: alpha };
     }
-    // For modern color spaces (oklch/lab/hwb/color) with zero alpha, treat as transparent.
+    if (fn === 'hwb') {
+        const parts = colorPart.split(/\s+/);
+        if (parts.length !== 3) return null;
+        const hDeg = parseCSSAngleDeg(parts[0], true);
+        const w = parseCSSChannel(parts[1], 100);
+        const b = parseCSSChannel(parts[2], 100);
+        if (hDeg === null || w === null || b === null) return null;
+        const [r, g, bl] = hwbToRgb(hDeg, w, b);
+        return { r, g, b: bl, a: alpha };
+    }
+    if (fn === 'color') {
+        const parts = colorPart.split(/\s+/);
+        if (parts.length !== 4) return null;
+        const space = parts[0].toLowerCase();
+        const c1 = parseCSSNumber(parts[1], 1, true);
+        const c2 = parseCSSNumber(parts[2], 1, true);
+        const c3 = parseCSSNumber(parts[3], 1, true);
+        if (c1 === null || c2 === null || c3 === null) return null;
+        const rgb = parseColorFunctionSpace(space, c1, c2, c3);
+        if (rgb) return { r: rgb[0], g: rgb[1], b: rgb[2], a: alpha };
+    }
+    if (fn === 'lab' || fn === 'lch') {
+        const parts = colorPart.split(/\s+/);
+        if (parts.length !== 3) return null;
+        const L = parseCSSNumber(parts[0], 100, true);
+        if (L === null) return null;
+        if (fn === 'lab') {
+            const a = parseCSSNumber(parts[1], 125, true);
+            const b = parseCSSNumber(parts[2], 125, true);
+            if (a === null || b === null) return null;
+            const [r, g, bl] = labToSRGB(Math.max(0, Math.min(100, L)), a, b);
+            return { r, g, b: bl, a: alpha };
+        }
+        const C = parseCSSNumber(parts[1], 150, true);
+        const H = parseCSSAngleDeg(parts[2], true);
+        if (C === null || H === null) return null;
+        const rad = (H * Math.PI) / 180;
+        const [r, g, bl] = labToSRGB(Math.max(0, Math.min(100, L)), Math.max(0, C) * Math.cos(rad), Math.max(0, C) * Math.sin(rad));
+        return { r, g, b: bl, a: alpha };
+    }
+    if (fn === 'oklab' || fn === 'oklch') {
+        const parts = colorPart.split(/\s+/);
+        if (parts.length !== 3) return null;
+        const L = parseCSSNumber(parts[0], 1, true);
+        if (L === null) return null;
+        if (fn === 'oklab') {
+            const a = parseCSSNumber(parts[1], 0.4, true);
+            const b = parseCSSNumber(parts[2], 0.4, true);
+            if (a === null || b === null) return null;
+            const [r, g, bl] = oklabToSRGB(Math.max(0, Math.min(1, L)), a, b);
+            return { r, g, b: bl, a: alpha };
+        }
+        const C = parseCSSNumber(parts[1], 0.4, true);
+        const H = parseCSSAngleDeg(parts[2], true);
+        if (C === null || H === null) return null;
+        const rad = (H * Math.PI) / 180;
+        const [r, g, bl] = oklabToSRGB(Math.max(0, Math.min(1, L)), Math.max(0, C) * Math.cos(rad), Math.max(0, C) * Math.sin(rad));
+        return { r, g, b: bl, a: alpha };
+    }
     if (alpha <= 0) return { r: 0, g: 0, b: 0, a: 0 };
     return null;
 }
@@ -265,7 +493,12 @@ function analyzeVegaAuthorBackground(rawSpec: unknown, isDark: boolean): VegaBac
     const compG = parsed.a * parsed.g + (1 - parsed.a) * baseG;
     const compB = parsed.a * parsed.b + (1 - parsed.a) * baseB;
     const lum = relativeLuminance(compR, compG, compB);
-    return { specified: true, needsDarkForegroundDefaults: lum < 0.25 };
+    // Choose light foreground (#e6edf3) over default black (#000) strictly when light text
+    // provides higher WCAG contrast against the composited backdrop (W14-15, W15-05).
+    const lightFgLum = relativeLuminance(0xe6, 0xed, 0xf3);
+    const contrastWithLight = (Math.max(lightFgLum, lum) + 0.05) / (Math.min(lightFgLum, lum) + 0.05);
+    const contrastWithBlack = (lum + 0.05) / 0.05;
+    return { specified: true, needsDarkForegroundDefaults: contrastWithLight > contrastWithBlack };
 }
 
 /**
@@ -399,15 +632,26 @@ export function copySourceRange(from: Element, to: Element): void {
  * without falsely flagging user-authored diagrams that intentionally contain that text (W14-01).
  */
 function isMermaidTextLimitFallbackSVG(root: ParentNode, processedCode: string): boolean {
-    if (processedCode.includes(MERMAID_TEXT_LIMIT_SENTINEL)) return false;
+    // Strip Mermaid comment lines (`%% ...`) so a large comment containing the warning phrase
+    // cannot defeat fallback detection, while preserving intentional diagram text (W15-01).
+    const uncommentedCode = processedCode
+        .split(/\r\n|\r|\n/)
+        .filter(line => !/^\s*%%/.test(line))
+        .join('\n');
+    if (uncommentedCode.includes(MERMAID_TEXT_LIMIT_SENTINEL)) return false;
     const svg = root.querySelector('svg');
     if (!svg) return false;
     const nodes = svg.querySelectorAll('.node');
     if (nodes.length !== 1) return false;
     if (svg.querySelector('.edgePath, .flowchart-link')) return false;
     const soleNode = nodes[0];
-    const nodeId = soleNode.getAttribute('id') || '';
-    if (!/^flowchart-a-\d+$/.test(nodeId)) return false;
+    const rawNodeId = soleNode.getAttribute('id') || '';
+    const svgId = svg.getAttribute('id') || '';
+    // Mermaid 11 prefixes fallback node IDs with `<svgId>-` (e.g. `mermaid-1-0-svg-flowchart-a-0`) (W15-01).
+    const normalizedNodeId = (svgId && rawNodeId.startsWith(`${svgId}-`))
+        ? rawNodeId.slice(svgId.length + 1)
+        : rawNodeId;
+    if (!/^flowchart-a-\d+$/.test(normalizedNodeId)) return false;
     const nodeText = (soleNode.textContent || '').replace(/\s+/g, ' ').trim();
     if (nodeText !== MERMAID_TEXT_LIMIT_SENTINEL) return false;
     const html = svg.innerHTML.toLowerCase();
@@ -1128,18 +1372,47 @@ export async function renderTypstDiagrams(
     isCurrent: () => boolean,
     logToSwift: (msg: string) => void,
     onDiagramMounted?: (el: Element) => void,
-    options?: { signal?: AbortSignal }
+    options?: { signal?: AbortSignal; typstSources?: ReadonlyMap<string, string> }
 ): Promise<void> {
     const typstPlaceholders = queryRoots(roots, '.typst-placeholder');
     if (typstPlaceholders.length === 0) return;
+
+    const resolvePlaceholderSource = (placeholder: Element): { found: boolean; source: string } => {
+        const tokenId = placeholder.getAttribute('data-typst-id');
+        if (tokenId !== null) {
+            if (options?.typstSources?.has(tokenId)) {
+                return { found: true, source: options.typstSources.get(tokenId)! };
+            }
+            return { found: false, source: '' };
+        }
+        if (placeholder.hasAttribute('data-typst-source')) {
+            return { found: true, source: placeholder.getAttribute('data-typst-source') || '' };
+        }
+        return { found: false, source: '' };
+    };
 
     try {
         const { renderTypstBlock } = await import('./typst-renderer');
         if (!isCurrent()) return;
         for (const placeholder of typstPlaceholders) {
             if (!isCurrent()) return;
-            const source = placeholder.getAttribute('data-typst-source') || '';
+            const resolved = resolvePlaceholderSource(placeholder);
             const lang = placeholder.getAttribute('data-typst-lang') || 'typst';
+            if (!resolved.found) {
+                if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+                if (!isCurrent() || !placeholder.isConnected) return;
+                logToSwift('JS Typst source entry missing');
+                const errWrap = document.createElement('div');
+                errWrap.className = 'typst-math-block typst-error';
+                errWrap.innerHTML = `<div class="typst-error-title">${rendererLabels().typstRenderError}</div>`;
+                const fence = placeholder.closest('pre');
+                copySourceRange(fence ?? placeholder, errWrap);
+                markRendererOwned(errWrap, 'error-node');
+                if (fence && fence.isConnected) fence.replaceWith(errWrap);
+                else placeholder.replaceWith(errWrap);
+                continue;
+            }
+            const source = resolved.source;
             try {
                 const rendered = await renderTypstBlock(source, context, outputDiv, isCurrent, options?.signal);
                 if (!isCurrent()) return;
@@ -1183,7 +1456,8 @@ export async function renderTypstDiagrams(
             ]);
             remaining.forEach(block => {
                 if (!block.isConnected) return;
-                const source = block.getAttribute('data-typst-source') || '';
+                const resolved = resolvePlaceholderSource(block);
+                const source = resolved.source;
                 const errWrap = document.createElement('div');
                 errWrap.className = 'typst-math-block typst-error module-load-error';
                 errWrap.innerHTML = `<div class="typst-error-title">${escapeHtml(labels.typstModuleUnavailable)}</div>` +

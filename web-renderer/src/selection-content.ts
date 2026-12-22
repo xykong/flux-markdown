@@ -8,7 +8,7 @@ import { isRendererOwned } from './renderer-owned';
 
 export type CopyFormat = 'plain' | 'markdown';
 export type DefaultCopyFormat = 'rich-text' | 'markdown' | 'plain-text';
-const ignored = '.block-copy-tools,.selection-copy-tools,.diagram-tools,.mermaid-tools,.error-feedback-controls,.blockquote-placeholder,.source-diff-gutter,script,style,[hidden],[aria-hidden="true"]';
+const ignored = '.block-copy-tools,.selection-copy-tools,.diagram-tools,.mermaid-tools,.error-feedback-controls,.diagram-action-error,.blockquote-placeholder,.source-diff-gutter,script,style,[hidden],[aria-hidden="true"]';
 const editableInput = 'input,textarea,select,[contenteditable="true"]';
 const converter = new TurndownService({ codeBlockStyle: 'fenced', emDelimiter: '*', bulletListMarker: '-' });
 converter.use(gfm);
@@ -30,7 +30,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
     // Match markdown-it line normalization (CRLF, bare CR, and LF) so CR-only files map per line.
     const lines = rendered?.text.split(/\r\n|\r|\n/);
     const isIgnoredElement = (el: Element): boolean =>
-        el.matches(ignored) || isRendererOwned(el, 'diff-marker') || (source && el.classList.contains('diff-char-removed'));
+        el.matches(ignored) || isRendererOwned(el, 'ui-control') || isRendererOwned(el, 'diff-marker') || (source && el.classList.contains('diff-char-removed'));
     const hasIgnoredAncestor = (el: Element | null): boolean => {
         let cur: Element | null = el;
         while (cur && cur !== root) {

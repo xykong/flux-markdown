@@ -1,5 +1,5 @@
 import { readingRect } from './reading-geometry';
-import { cancelPendingReadingZoom, setReadingZoom } from './reading-zoom';
+import { cancelPendingReadingZoom, getCurrentReadingZoom, setReadingZoom } from './reading-zoom';
 import { feedbackGeneration } from './error-feedback';
 import { workflowButton, workflowLabels } from './reading-workflow-ui';
 import { isCommandOnly } from './keyboard-shortcuts';
@@ -120,7 +120,7 @@ export function captureReadingState(): ReadingState {
     const lineNode=target?.hasAttribute('data-source-line') ? target : target?.querySelector<HTMLElement>(':scope > [data-source-line]');
     const parsedLine=Number(lineNode?.getAttribute('data-source-line') || '');
     const sourceLine=Number.isInteger(parsedLine) && parsedLine>0 ? parsedLine : undefined;
-    const state: ReadingState={id:target?.id || '',hash:target?fingerprint(target):'',index:Math.max(0,list.indexOf(target)),top:(target && readingRect(target).top) || 0,scrollY:window.scrollY,zoom:parseFloat(root?.style.getPropertyValue('zoom') || '') || 1,mode:isSource?'source':'preview'};
+    const state: ReadingState={id:target?.id || '',hash:target?fingerprint(target):'',index:Math.max(0,list.indexOf(target)),top:(target && readingRect(target).top) || 0,scrollY:window.scrollY,zoom:parseFloat(root?.style.getPropertyValue('zoom') || '') || getCurrentReadingZoom(),mode:isSource?'source':'preview'};
     if(sourceLine!==undefined)state.sourceLine=sourceLine;
     return state;
 }
@@ -206,10 +206,20 @@ export function restoreReadingState(state: ReadingState): boolean {
 
         const findBestFingerprintMatch = (): HTMLElement | undefined => {
             if (!state.hash) return undefined;
-            const matches = list.filter(el => fingerprint(el) === state.hash);
-            if (!matches.length) return undefined;
-            matches.sort((a, b) => Math.abs(list.indexOf(a) - state.index) - Math.abs(list.indexOf(b) - state.index));
-            return matches[0];
+            // Single O(N) indexed pass preserving the earlier candidate on distance ties (W15-19).
+            let best: HTMLElement | undefined;
+            let bestDistance = Number.POSITIVE_INFINITY;
+            for (let i = 0; i < list.length; i++) {
+                const el = list[i];
+                if (fingerprint(el) !== state.hash) continue;
+                const distance = Math.abs(i - state.index);
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    best = el;
+                    if (distance === 0) break;
+                }
+            }
+            return best;
         };
 
         if (sameView) {
@@ -234,16 +244,22 @@ export function restoreReadingState(state: ReadingState): boolean {
         // Reveal renderer-collapsed blockquotes and closed <details> before measuring target geometry (W07).
         revealCollapsedAncestors(target, { focus: false });
         if (!isElementVisibleInLayout(target, root)) {
-            // Target remains author-hidden (`hidden` or author `display:none`): pick nearest visible block fallback.
+            // Target remains author-hidden (`hidden` or author `display:none`): pick nearest visible block fallback in O(N) (W15-19).
             const targetIdx = list.indexOf(target);
             const fallbackBase = targetIdx >= 0 ? targetIdx : Math.max(0, Math.min(list.length - 1, state.index));
-            const visibleCandidates = list.filter(el => isElementVisibleInLayout(el, root));
-            if (visibleCandidates.length > 0) {
-                visibleCandidates.sort((a, b) => Math.abs(list.indexOf(a) - fallbackBase) - Math.abs(list.indexOf(b) - fallbackBase));
-                target = visibleCandidates[0];
-            } else {
-                target = undefined;
+            let bestVisible: HTMLElement | undefined;
+            let bestDistance = Number.POSITIVE_INFINITY;
+            for (let i = 0; i < list.length; i++) {
+                const el = list[i];
+                if (!isElementVisibleInLayout(el, root)) continue;
+                const distance = Math.abs(i - fallbackBase);
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    bestVisible = el;
+                    if (distance === 0) break;
+                }
             }
+            target = bestVisible;
         }
     }
 
@@ -368,9 +384,9 @@ export function finishReadingRender(saved?: ReadingState, preserved?: ReadingSta
     if(nextState) {
         restoreReadingState(nextState);
     } else if (typeof initialZoom === 'number' && Number.isFinite(initialZoom)) {
-        // Apply host's initial global zoom preference when no per-document snapshot exists so
-        // cancelling earlier queued zoom frames in `beginReadingRender` never resets to 100% (H14-11).
-        setReadingZoom(initialZoom, undefined, { silent: true });
+        // Apply host's initial global zoom preference on first open WITHOUT interactive center-screen
+        // anchor scrolling so fresh documents always open at the top (H14-11, W15-18).
+        setReadingZoom(initialZoom, undefined, { silent: true, skipScrollAnchor: true });
     }
     installNavigation();saveReadingState();
 }

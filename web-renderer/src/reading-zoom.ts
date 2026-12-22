@@ -52,18 +52,24 @@ function captureAnchor(root: HTMLElement, point?: ZoomPoint): ReadingAnchor {
     };
 }
 
-export function setReadingZoom(level: number, point?: ZoomPoint, options?: { silent?: boolean }): number {
+export function setReadingZoom(level: number, point?: ZoomPoint, options?: { silent?: boolean; skipScrollAnchor?: boolean }): number {
     if (!Number.isFinite(level)) return getCurrentReadingZoom();
     pending = undefined;
     const zoom = Math.max(0.5, Math.min(3, level));
     appliedZoomLevel = zoom;
     const root = document.getElementById('markdown-preview');
     if (!root) return zoom;
-    const targetConnected = gestureAnchor?.target instanceof Range
-        ? gestureAnchor.target.startContainer.isConnected : gestureAnchor?.target.isConnected;
-    const anchor = point?.gesture !== undefined && gestureAnchor?.gesture === point.gesture
-        && gestureAnchor.root === root && targetConnected ? gestureAnchor : captureAnchor(root, point);
-    gestureAnchor = point?.gesture !== undefined && !point.finished ? anchor : undefined;
+    const skipAnchor = options?.skipScrollAnchor === true;
+    let anchor: ReadingAnchor | undefined;
+    if (skipAnchor) {
+        gestureAnchor = undefined;
+    } else {
+        const targetConnected = gestureAnchor?.target instanceof Range
+            ? gestureAnchor.target.startContainer.isConnected : gestureAnchor?.target.isConnected;
+        anchor = point?.gesture !== undefined && gestureAnchor?.gesture === point.gesture
+            && gestureAnchor.root === root && targetConnected ? gestureAnchor : captureAnchor(root, point);
+        gestureAnchor = point?.gesture !== undefined && !point.finished ? anchor : undefined;
+    }
     root.style.transform = '';
     root.style.transformOrigin = '';
     root.style.setProperty('zoom', String(zoom));
@@ -75,8 +81,10 @@ export function setReadingZoom(level: number, point?: ZoomPoint, options?: { sil
     else document.documentElement.style.setProperty('--zoom-scale', String(zoom));
     if (!options?.silent) showZoomFeedback(zoom, 'document');
     window.dispatchEvent(new CustomEvent('readingZoomChanged', { detail: zoom }));
-    const after = readingRect(anchor.target);
-    window.scrollBy({ top: after.top + after.height * anchor.fraction - anchor.viewportY, left: 0, behavior: 'instant' as ScrollBehavior });
+    if (anchor) {
+        const after = readingRect(anchor.target);
+        window.scrollBy({ top: after.top + after.height * anchor.fraction - anchor.viewportY, left: 0, behavior: 'instant' as ScrollBehavior });
+    }
     return zoom;
 }
 

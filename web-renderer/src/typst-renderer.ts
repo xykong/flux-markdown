@@ -19,11 +19,58 @@ let typstTranspileCounter = 0;
  * - Rejects dangling binary fraction operators (`/`) missing a right-hand operand outside
  *   strings, comments, and escaped `\/`.
  */
-function prepareTypstMathForTranspile(typstCode: string): string {
+function makeUniquePlaceholderPrefix(source: string): string {
+    let prefix = 'FLUXTYPSTSTR';
+    while (source.includes(prefix)) {
+        prefix += 'X';
+    }
+    return prefix;
+}
+
+function escapeLatexTextLiteral(raw: string): string {
+    let out = '';
+    for (let i = 0; i < raw.length; i++) {
+        const ch = raw[i];
+        switch (ch) {
+            case '\\': out += '\\textbackslash{}'; break;
+            case '{': out += '\\{'; break;
+            case '}': out += '\\}'; break;
+            case '%': out += '\\%'; break;
+            case '_': out += '\\_'; break;
+            case '&': out += '\\&'; break;
+            case '#': out += '\\#'; break;
+            case '$': out += '\\$'; break;
+            case '^': out += '\\textasciicircum{}'; break;
+            case '~': out += '\\textasciitilde{}'; break;
+            default: out += ch; break;
+        }
+    }
+    return out;
+}
+
+/**
+ * Single lexical pass over Typst math input before `tex2typst` transpilation (W6-03, W7-02, W15-03, W15-04):
+ * - Strips nested block comments and line comments into whitespace while preserving line breaks.
+ * - Rejects unclosed string literals and unclosed block comments.
+ * - Tokenizes quoted string literals (and escaped `\/`) into collision-free alphanumeric placeholders
+ *   so `%`, `_`, `&`, `#`, `$`, `{`, `}`, `^`, `~`, `\` and escaped quotes survive `typst2tex` -> MathJax
+ *   as escaped `\text{...}` literals without dropping characters or throwing TeX syntax errors (W15-04).
+ * - Maps bare Typst similarity relation `~` (outside strings, comments, escapes, and `~>`/`<~` arrows)
+ *   to `∼` (U+223C) so MathJax renders the similarity operator rather than a TeX NBSP (W15-03).
+ * - Rejects dangling binary fraction operators (`/`) missing a right-hand operand.
+ */
+function prepareTypstMathForTranspile(typstCode: string): { cleaned: string; literals: Map<string, string> } {
     const len = typstCode.length;
     const out: string[] = [];
+    const literals = new Map<string, string>();
+    const prefix = makeUniquePlaceholderPrefix(typstCode);
+    const emitLiteralToken = (decoded: string): void => {
+        const token = `${prefix}${literals.size}Z`;
+        literals.set(token, decoded);
+        out.push(`"${token}"`);
+    };
+
     let i = 0;
-    let inString = false;
     let blockCommentDepth = 0;
 
     while (i < len) {
@@ -49,20 +96,6 @@ function prepareTypstMathForTranspile(typstCode: string): string {
             i++;
             continue;
         }
-        if (inString) {
-            if (ch === '\\') {
-                if (i + 1 >= len) {
-                    throw new Error('Typst syntax error: unclosed string literal');
-                }
-                out.push(ch, typstCode[i + 1]);
-                i += 2;
-                continue;
-            }
-            out.push(ch);
-            if (ch === '"') inString = false;
-            i++;
-            continue;
-        }
         if (ch === '/' && typstCode[i + 1] === '/') {
             out.push(' ');
             i += 2;
@@ -76,17 +109,57 @@ function prepareTypstMathForTranspile(typstCode: string): string {
             continue;
         }
         if (ch === '"') {
-            inString = true;
-            out.push(ch);
             i++;
+            let decoded = '';
+            let closed = false;
+            while (i < len) {
+                const sc = typstCode[i];
+                if (sc === '\\') {
+                    if (i + 1 >= len) {
+                        throw new Error('Typst syntax error: unclosed string literal');
+                    }
+                    const next = typstCode[i + 1];
+                    if (next === '"') { decoded += '"'; i += 2; }
+                    else if (next === '\\') { decoded += '\\'; i += 2; }
+                    else if (next === 'n' || next === 'r' || next === 't') { decoded += ' '; i += 2; }
+                    else if (next === 'u' && typstCode[i + 2] === '{') {
+                        const closeBrace = typstCode.indexOf('}', i + 3);
+                        if (closeBrace > i + 3) {
+                            const hex = typstCode.slice(i + 3, closeBrace);
+                            const cp = /^[0-9a-fA-F]{1,6}$/.test(hex) ? parseInt(hex, 16) : NaN;
+                            if (Number.isInteger(cp) && cp >= 0 && cp <= 0x10FFFF) {
+                                decoded += String.fromCodePoint(cp);
+                                i = closeBrace + 1;
+                                continue;
+                            }
+                        }
+                        decoded += next;
+                        i += 2;
+                    } else {
+                        decoded += next;
+                        i += 2;
+                    }
+                    continue;
+                }
+                if (sc === '"') {
+                    closed = true;
+                    i++;
+                    break;
+                }
+                decoded += sc;
+                i++;
+            }
+            if (!closed) {
+                throw new Error('Typst syntax error: unclosed string literal');
+            }
+            emitLiteralToken(decoded);
             continue;
         }
         if (ch === '\\') {
             // In Typst math, `\/` is an escaped literal slash (not a fraction operator), while `\\` is escaped backslash.
-            // Translate `\/` to a Typst string literal `"/"` so `typst2tex` emits `\text{/}` matching native Typst (W14-03).
             if (i + 1 < len) {
                 if (typstCode[i + 1] === '/') {
-                    out.push('"/"');
+                    emitLiteralToken('/');
                 } else {
                     out.push(ch, typstCode[i + 1]);
                 }
@@ -97,13 +170,21 @@ function prepareTypstMathForTranspile(typstCode: string): string {
             }
             continue;
         }
+        if (ch === '~') {
+            // Preserve squiggly arrow shorthands (`~>`, `<~`), while translating bare Typst
+            // similarity relation `~` to U+223C (`∼`) so LaTeX does not emit a nonbreaking space (W15-03).
+            const prevCh = i > 0 ? typstCode[i - 1] : '';
+            const nextCh = i + 1 < len ? typstCode[i + 1] : '';
+            if (prevCh !== '<' && nextCh !== '>') {
+                out.push('∼');
+                i++;
+                continue;
+            }
+        }
         out.push(ch);
         i++;
     }
 
-    if (inString) {
-        throw new Error('Typst syntax error: unclosed string literal');
-    }
     if (blockCommentDepth > 0) {
         throw new Error('Typst syntax error: unclosed block comment');
     }
@@ -136,12 +217,19 @@ function prepareTypstMathForTranspile(typstCode: string): string {
         }
         k++;
     }
-    return cleaned;
+    return { cleaned, literals };
 }
 
 export function transpileTypstToLatex(typstCode: string): string {
-    const cleaned = prepareTypstMathForTranspile(typstCode);
-    return typst2tex(cleaned, { blockMathMode: true });
+    const { cleaned, literals } = prepareTypstMathForTranspile(typstCode);
+    let tex = typst2tex(cleaned, { blockMathMode: true });
+    if (literals.size > 0) {
+        for (const [token, decoded] of literals) {
+            const escaped = escapeLatexTextLiteral(decoded);
+            tex = tex.split(token).join(escaped);
+        }
+    }
+    return tex;
 }
 
 function formatTypstError(typstCode: string, err: unknown): string {

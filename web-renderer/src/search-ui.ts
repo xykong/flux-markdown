@@ -40,6 +40,7 @@ export class SearchUI {
 	private prevButton!: HTMLButtonElement;
 	private nextButton!: HTMLButtonElement;
 	private closeButton!: HTMLButtonElement;
+	private readonly globalKeydownHandler = (e: KeyboardEvent) => this.handleGlobalKeydown(e);
 
 	constructor(containerId: string, searchEngine: SearchEngine) {
 		const element = shellElementById(containerId);
@@ -204,7 +205,7 @@ export class SearchUI {
 		this.nextButton.addEventListener("click", () => this.navigateNext());
 		this.closeButton.addEventListener("click", () => this.hide());
 
-		document.addEventListener("keydown", (e) => this.handleGlobalKeydown(e));
+		document.addEventListener("keydown", this.globalKeydownHandler);
 	}
 
 	private isIMEComposing(event: KeyboardEvent): boolean {
@@ -393,5 +394,16 @@ export class SearchUI {
 
 	public isMounted(): boolean {
 		return this.container.isConnected && this.container === shellElementById('search-container');
+	}
+
+	/** Removes document-level listeners and clears active highlights before remounting (W15-22). */
+	public dispose(): void {
+		document.removeEventListener("keydown", this.globalKeydownHandler);
+		this.isVisible = false;
+		this.isComposing = false;
+		this.hasValidQuery = false;
+		this.searchEngine.clear();
+		this.toolbarEl?.remove();
+		this.errorMessage?.remove();
 	}
 }

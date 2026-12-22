@@ -3,6 +3,7 @@ import { workflowButton, workflowLabels } from './reading-workflow-ui';
 import { captureReadingState, restoreReadingState, saveReadingState } from './reading-state';
 import { isPlainTab } from './keyboard-shortcuts';
 let closeCurrent: ((restoreState?: boolean) => void) | undefined;
+let suspendCurrentForPrint: (() => (() => void) | undefined) | undefined;
 let focusRevision = 0;
 const FOCUS_DIALOG_SELECTOR = 'body > section#diagram-focus[role="dialog"]';
 
@@ -22,6 +23,13 @@ export function closeDiagramFocus(options?: { restoreState?: boolean }): boolean
     if (!closeCurrent) return false;
     closeCurrent(options?.restoreState !== false);
     return true;
+}
+/**
+ * Temporarily reinserts a focused diagram host back into the printable preview DOM during
+ * `beforeprint` and returns a revision-guarded restore callback for `afterprint` (W15-11).
+ */
+export function suspendDiagramFocusForPrint(): (() => void) | undefined {
+    return suspendCurrentForPrint?.();
 }
 export function openDiagramFocus(host: HTMLElement): boolean {
     closeCurrent?.();
@@ -104,10 +112,51 @@ export function openDiagramFocus(host: HTMLElement): boolean {
         }
     };
     document.addEventListener('keydown',key,true);
+    const sessionRevision = focusRevision;
+    let printSuspended = false;
+    suspendCurrentForPrint = () => {
+        if (printSuspended || focusRevision !== sessionRevision || !dialog.isConnected || !placeholder.isConnected) {
+            return undefined;
+        }
+        printSuspended = true;
+        const focusFactor = entry.controls.factor;
+        const stageScrollLeft = stage.scrollLeft;
+        const stageScrollTop = stage.scrollTop;
+        const activeFocus = document.activeElement as HTMLElement | null;
+        placeholder.before(host);
+        entry.controls.setFactor(factor);
+        dialog.hidden = true;
+        document.body.style.overflow = overflow;
+        hidden.forEach(({ el, value }) => {
+            if (value === null) el.removeAttribute('aria-hidden');
+            else el.setAttribute('aria-hidden', value);
+        });
+        return () => {
+            if (!printSuspended) return;
+            printSuspended = false;
+            if (focusRevision !== sessionRevision || !dialog.isConnected) return;
+            dialog.hidden = false;
+            stage.append(host);
+            entry.controls.setFactor(focusFactor);
+            stage.scrollLeft = stageScrollLeft;
+            stage.scrollTop = stageScrollTop;
+            hidden.forEach(({ el }) => el.setAttribute('aria-hidden', 'true'));
+            document.body.style.overflow = 'hidden';
+            if (activeFocus && dialog.contains(activeFocus)) {
+                activeFocus.focus({ preventScroll: true });
+            } else {
+                close.focus({ preventScroll: true });
+            }
+        };
+    };
     closeCurrent=(shouldRestoreState = true)=>{
-        closeCurrent=undefined;++focusRevision;document.removeEventListener('keydown',key,true);
+        closeCurrent=undefined;suspendCurrentForPrint=undefined;printSuspended=false;
+        ++focusRevision;document.removeEventListener('keydown',key,true);
         focusExportButtons.forEach(btn=>entry.controls.unregisterExportButton(btn));
-        if(placeholder.isConnected)placeholder.replaceWith(host);
+        if(placeholder.isConnected){
+            if(host.parentNode===stage) placeholder.replaceWith(host);
+            else placeholder.remove();
+        }
         entry.controls.setFactor(factor);dialog.remove();document.body.style.overflow=overflow;
         hidden.forEach(({el,value})=>{if(value===null)el.removeAttribute('aria-hidden');else el.setAttribute('aria-hidden',value);});
         if (shouldRestoreState) {

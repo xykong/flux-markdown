@@ -18,11 +18,11 @@ export function escapeHtml(text: string): string {
 
 /**
  * Extracts YAML frontmatter delimited by exact standalone `---` lines (with optional trailing
- * horizontal whitespace and `\r?\n`). Never splits thematic breaks (`----`), trailing text
- * (`---foo`), or indented markers.
+ * horizontal whitespace and `\r\n`, `\r`, or `\n`). Never splits thematic breaks (`----`),
+ * trailing text (`---foo`), or indented markers (W15-24).
  */
 export function extractFrontMatter(text: string): { yaml: string | null; body: string; closingLine?: number } {
-    const openMatch = /^---[ \t]*\r?\n/.exec(text);
+    const openMatch = /^---[ \t]*(?:\r\n|\r|\n)/.exec(text);
     if (!openMatch) {
         return { yaml: null, body: text };
     }
@@ -31,15 +31,19 @@ export function extractFrontMatter(text: string): { yaml: string | null; body: s
     let lineNumber = 1; // Line 1 is the opening `---`.
     while (pos < len) {
         lineNumber++;
-        let lineEnd = text.indexOf('\n', pos);
-        const hasNewline = lineEnd >= 0;
-        const nextPos = hasNewline ? lineEnd + 1 : len;
-        if (!hasNewline) lineEnd = len;
-        const rawLine = text.slice(pos, lineEnd).replace(/\r$/, '');
+        let lineEnd = pos;
+        while (lineEnd < len && text[lineEnd] !== '\n' && text[lineEnd] !== '\r') {
+            lineEnd++;
+        }
+        let nextPos = lineEnd;
+        if (lineEnd < len) {
+            nextPos = (text[lineEnd] === '\r' && text[lineEnd + 1] === '\n') ? lineEnd + 2 : lineEnd + 1;
+        }
+        const rawLine = text.slice(pos, lineEnd);
         if (/^---[ \t]*$/.test(rawLine)) {
-            const rawYaml = text.slice(openMatch[0].length, pos).replace(/\r?\n$/, '');
+            const rawYaml = text.slice(openMatch[0].length, pos).replace(/(?:\r\n|\r|\n)$/, '');
             const yaml = /\S/.test(rawYaml) ? rawYaml : '';
-            const body = text.slice(nextPos).replace(/^(?:[ \t]*\r?\n)+/, '');
+            const body = text.slice(nextPos).replace(/^(?:[ \t]*(?:\r\n|\r|\n))+/, '');
             return { yaml, body, closingLine: lineNumber };
         }
         pos = nextPos;
@@ -119,9 +123,12 @@ function boundedYamlFallback(yamlStr: string): string {
 
 export function renderFrontMatterHtml(yamlStr: string): string {
     try {
+        // Normalize CR-only and CRLF line breaks to LF for js-yaml parsing while keeping original
+        // body slices untouched for source offsets (W15-24).
+        const normalizedYaml = yamlStr.replace(/\r\n|\r/g, '\n');
         // Use JSON_SCHEMA so ISO timestamps keep their exact calendar day and timezone offset
         // instead of being coerced to UTC Date objects and losing local date offsets.
-        const parsed = jsyaml.load(yamlStr, { schema: jsyaml.JSON_SCHEMA });
+        const parsed = jsyaml.load(normalizedYaml, { schema: jsyaml.JSON_SCHEMA });
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
             return boundedYamlFallback(yamlStr);
         }

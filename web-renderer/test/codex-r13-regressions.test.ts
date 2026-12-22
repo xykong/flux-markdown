@@ -417,32 +417,48 @@ describe('Round 13 Web Renderer Regressions (W13-01..W13-19, Q13-17)', () => {
         expect(window.getSelection()?.toString()).toBe('ottl');
     });
 
-    test('W13-18: Help and Diagram Focus block background history and zoom shortcuts', async () => {
+    test('W13-18 / W15-25: Help and Diagram Focus block background history and zoom shortcuts', async () => {
         const root = setupShell();
         const svgData = 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120"><rect width="200" height="120"/></svg>');
-        await window.renderMarkdown(`# Start\n\n![Chart](${svgData})\n\n## End`, { context: 'app' });
-        setReadingZoom(1.0);
-        const navPosts: unknown[] = [];
+        const journeyPosts: Array<{ action?: string; direction?: number; documentId?: string }> = [];
         (window as { webkit?: unknown }).webkit = {
-            messageHandlers: { readingHistory: { postMessage: (m: unknown) => navPosts.push(m) } },
+            messageHandlers: { readingJourney: { postMessage: (m: { action?: string; direction?: number; documentId?: string }) => journeyPosts.push(m) } },
         };
+        await window.renderMarkdown(`# Start\n\n![Chart](${svgData})\n\n## End`, {
+            context: 'app',
+            documentId: 'doc-w15-25-overlay',
+        });
+        setReadingZoom(1.0);
+
+        const navCount = () => journeyPosts.filter(m => m.action === 'navigate').length;
+        // Positive control: with no overlay open, Cmd+] posts navigate to readingJourney.
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: ']', metaKey: true, bubbles: true, cancelable: true }));
+        expect(navCount()).toBe(1);
+
+        // Help blocks background history and zoom shortcuts.
         window.showHelp();
         document.dispatchEvent(new KeyboardEvent('keydown', { key: ']', metaKey: true, bubbles: true, cancelable: true }));
         document.dispatchEvent(new KeyboardEvent('keydown', { key: '+', metaKey: true, bubbles: true, cancelable: true }));
-        expect(navPosts.filter(m => (m as { action?: string }).action === 'navigate')).toHaveLength(0);
+        expect(navCount()).toBe(1);
         expect(getCurrentReadingZoom()).toBe(1.0);
         window.hideHelp();
 
-        // Diagram Focus routes Cmd++ to the diagram without zooming the hidden document.
+        // Diagram Focus blocks background history and routes Cmd++ to the diagram without zooming the hidden document.
         const host = root.querySelector<HTMLElement>('.svg-image-diagram')!;
         expect(host).not.toBeNull();
         const beforeRev = diagramFocusRevision();
         openDiagramFocus(host);
         expect(isDiagramFocusOpen()).toBe(true);
         expect(diagramFocusRevision()).toBeGreaterThan(beforeRev);
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: ']', metaKey: true, bubbles: true, cancelable: true }));
         document.dispatchEvent(new KeyboardEvent('keydown', { key: '+', metaKey: true, bubbles: true, cancelable: true }));
+        expect(navCount()).toBe(1);
         expect(getCurrentReadingZoom()).toBe(1.0);
         window.closeDiagramFocus();
+
+        // Closing overlays restores background navigation shortcut.
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: '[', metaKey: true, bubbles: true, cancelable: true }));
+        expect(navCount()).toBe(2);
     });
 
     test('W13-19: Find uses non-animated scrollIntoView when prefers-reduced-motion matches', async () => {

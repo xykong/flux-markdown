@@ -37,6 +37,7 @@ const SKIP_ANCESTOR_SELECTOR = [
     '.mermaid-tools',
     '.block-copy-tools',
     '.selection-copy-tools',
+    '.diagram-action-error',
     '.flux-math-source',
     'mjx-assistive-mml',
     '.error-feedback-controls',
@@ -49,10 +50,27 @@ function hasSkippedDiffMarkerAncestor(element: Element, root: HTMLElement): bool
     const isSourceMode = root.classList.contains('source-mode');
     let cur: Element | null = element;
     while (cur && cur !== root) {
-        if (isRendererOwned(cur, 'diff-marker')) return true;
+        if (isRendererOwned(cur, 'diff-marker') || isRendererOwned(cur, 'ui-control')) return true;
         if (isSourceMode && (cur.classList.contains('diff-char-removed') || cur.matches('.source-diff-line.diff-exiting'))) {
             return true;
         }
+        cur = cur.parentElement;
+    }
+    return false;
+}
+
+function isPreformattedElement(el: Element | null, root: HTMLElement): boolean {
+    let cur: Element | null = el;
+    while (cur && cur !== root) {
+        if (cur.tagName === 'PRE') return true;
+        const inlineWS = (cur as HTMLElement).style?.whiteSpace?.trim().toLowerCase() || '';
+        const computedWS = inlineWS || (typeof getComputedStyle === 'function'
+            ? (getComputedStyle(cur).whiteSpace?.trim().toLowerCase() || '')
+            : '');
+        if (computedWS === 'pre' || computedWS === 'pre-wrap' || computedWS === 'pre-line' || computedWS === 'break-spaces') {
+            return true;
+        }
+        if (computedWS === 'normal' || computedWS === 'nowrap') return false;
         cur = cur.parentElement;
     }
     return false;
@@ -499,7 +517,10 @@ export class SearchEngine {
     private findMatches(root: HTMLElement, query: string, options: SearchOptions): SearchMatch[] {
         const matches: SearchMatch[] = [];
         const regex = this.buildRegex(query, options);
-        const enforceWholeWord = !options.useRegex && options.wholeWord;
+        // Honor whole-word boundary checks on nonempty regex matches as well as literal searches (W15-21).
+        const enforceWholeWord = options.wholeWord;
+        const isSourceMode = root.classList.contains('source-mode');
+        const normalizeProseWhitespace = !options.useRegex && !isSourceMode;
         const visibilityCache = new Map<Element, boolean>();
 
         const walker = document.createTreeWalker(
@@ -550,23 +571,63 @@ export class SearchEngine {
                 runText = '';
                 return;
             }
+            let searchText = runText;
+            let normRawStart: number[] | null = null;
+            let normRawEnd: number[] | null = null;
+            if (normalizeProseWhitespace) {
+                // For literal prose searches, collapse ASCII whitespace runs outside preformatted
+                // containers into single spaces while keeping an exact map back to raw text offsets (W15-20).
+                const normChars: string[] = [];
+                const rawStarts: number[] = [];
+                const rawEnds: number[] = [];
+                let prevCollapsedWS = false;
+                for (const seg of runSegments) {
+                    const segPre = isPreformattedElement(seg.textNode.parentElement, root);
+                    const segText = runText.slice(seg.start, seg.end);
+                    for (let i = 0; i < segText.length; i++) {
+                        const rawIdx = seg.start + i;
+                        const ch = segText[i];
+                        if (!segPre && (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f')) {
+                            if (prevCollapsedWS) {
+                                rawEnds[rawEnds.length - 1] = rawIdx + 1;
+                            } else {
+                                normChars.push(' ');
+                                rawStarts.push(rawIdx);
+                                rawEnds.push(rawIdx + 1);
+                                prevCollapsedWS = true;
+                            }
+                        } else {
+                            normChars.push(ch);
+                            rawStarts.push(rawIdx);
+                            rawEnds.push(rawIdx + 1);
+                            prevCollapsedWS = false;
+                        }
+                    }
+                }
+                searchText = normChars.join('');
+                normRawStart = rawStarts;
+                normRawEnd = rawEnds;
+            }
+
             let cjkCache: CJKBoundaryCache | null | undefined;
             const getCache = () => {
-                if (cjkCache === undefined) cjkCache = buildCJKBoundaryCache(runText);
+                if (cjkCache === undefined) cjkCache = buildCJKBoundaryCache(searchText);
                 return cjkCache;
             };
 
             regex.lastIndex = 0;
             const matchedRanges: MatchRange[] = [];
-            let match: RegExpExecArray | null = regex.exec(runText);
+            let match: RegExpExecArray | null = regex.exec(searchText);
             while (match) {
                 const startOffset = match.index;
                 const endOffset = match.index + match[0].length;
-                if (endOffset > startOffset && (!enforceWholeWord || matchesWholeWordBoundary(runText, startOffset, endOffset, getCache))) {
-                    matchedRanges.push({ startOffset, endOffset });
+                if (endOffset > startOffset && (!enforceWholeWord || matchesWholeWordBoundary(searchText, startOffset, endOffset, getCache))) {
+                    const mappedStart = normRawStart ? normRawStart[startOffset] : startOffset;
+                    const mappedEnd = normRawEnd ? normRawEnd[endOffset - 1] : endOffset;
+                    matchedRanges.push({ startOffset: mappedStart, endOffset: mappedEnd });
                 }
-                if (match.index === regex.lastIndex) advanceZeroLengthRegexIndex(regex, runText);
-                match = regex.exec(runText);
+                if (match.index === regex.lastIndex) advanceZeroLengthRegexIndex(regex, searchText);
+                match = regex.exec(searchText);
             }
             for (const spans of mapMatchesToSegments(runSegments, matchedRanges)) {
                 matches.push({
@@ -824,7 +885,7 @@ function hasLineBreakBetween(a: Node, b: Node, stopAt: Element): boolean {
                 cur = walker.nextNode();
                 continue;
             }
-            if (cur.tagName === 'BR' || cur.tagName === 'HR' || cur.matches(SKIP_ANCESTOR_SELECTOR) || !INLINE_ELEMENTS.has(cur.tagName)) {
+            if (cur.tagName === 'BR' || cur.tagName === 'HR' || cur.matches(SKIP_ANCESTOR_SELECTOR) || isRendererOwned(cur, 'ui-control') || !INLINE_ELEMENTS.has(cur.tagName)) {
                 return true;
             }
         }

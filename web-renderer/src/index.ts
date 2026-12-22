@@ -41,7 +41,7 @@ import {
     saveReadingState,
     resetReadingHistory,
 } from './reading-state';
-import { closeDiagramFocus, diagramFocusRevision, isDiagramFocusOpen, stepFocusedDiagram, scrollReadingSurface } from './diagram-focus';
+import { closeDiagramFocus, diagramFocusRevision, isDiagramFocusOpen, stepFocusedDiagram, scrollReadingSurface, suspendDiagramFocusForPrint } from './diagram-focus';
 import {
     cancelPendingReadingZoom,
     getCurrentReadingZoom,
@@ -166,6 +166,7 @@ let restoreSourcePrint: (() => void) | undefined;
 let restoreSearchPrint: (() => void) | undefined;
 let restoreDiffPrint: (() => void) | undefined;
 let restoreSelectionPrint: (() => void) | undefined;
+let restoreFocusPrint: (() => void) | undefined;
 let isPrintingActive = false;
 let pendingClearDiffDuringPrint = false;
 let activePrintGen = 0;
@@ -191,6 +192,51 @@ function isOwnedRemovedDiffNode(node: Node, row: HTMLElement): boolean {
 
 function survivingSourceRows(root: HTMLElement): HTMLElement[] {
     return Array.from(root.querySelectorAll<HTMLElement>('.source-diff-line:not(.diff-exiting)'));
+}
+
+function survivingRowTextLength(row: HTMLElement): number {
+    let total = 0;
+    const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+    for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
+        if (!isOwnedRemovedDiffNode(text, row)) total += text.data.length;
+    }
+    return total;
+}
+
+function compareDomPoints(aNode: Node, aOffset: number, bNode: Node, bOffset: number): number {
+    try {
+        const ra = document.createRange();
+        ra.setStart(aNode, aOffset);
+        ra.collapse(true);
+        const rb = document.createRange();
+        rb.setStart(bNode, bOffset);
+        rb.collapse(true);
+        return ra.compareBoundaryPoints(Range.START_TO_START, rb);
+    } catch {
+        return 0;
+    }
+}
+
+function applyRestoredSelection(
+    liveSel: Selection,
+    startPt: { node: Node; offset: number },
+    endPt: { node: Node; offset: number }
+): void {
+    try {
+        if (typeof liveSel.setBaseAndExtent === 'function') {
+            liveSel.setBaseAndExtent(startPt.node, startPt.offset, endPt.node, endPt.offset);
+        } else if (typeof liveSel.collapse === 'function' && typeof liveSel.extend === 'function') {
+            liveSel.collapse(startPt.node, startPt.offset);
+            liveSel.extend(endPt.node, endPt.offset);
+        } else {
+            const backward = compareDomPoints(startPt.node, startPt.offset, endPt.node, endPt.offset) > 0;
+            const r = document.createRange();
+            r.setStart(backward ? endPt.node : startPt.node, backward ? endPt.offset : startPt.offset);
+            r.setEnd(backward ? startPt.node : endPt.node, backward ? startPt.offset : endPt.offset);
+            liveSel.removeAllRanges();
+            liveSel.addRange(r);
+        }
+    } catch { /* ignore invalid restored range */ }
 }
 
 /**
@@ -238,6 +284,116 @@ function captureSourceSelectionPoint(root: HTMLElement, rows: HTMLElement[], nod
     }
 }
 
+/**
+ * Resolves container-boundary Source View selections (e.g. `.source-diff-content` or `#markdown-preview`
+ * endpoints) onto the first and last selected surviving rows while preserving selection direction (W15-12).
+ */
+function captureMarkdownSourceSelectionAnchors(
+    root: HTMLElement,
+    sel: Selection
+): { anchor: SourceSelectionAnchor; focus: SourceSelectionAnchor } | null {
+    if (!sel.anchorNode || !sel.focusNode) return null;
+    const rows = survivingSourceRows(root);
+    if (rows.length === 0) return null;
+    const isBackward = compareDomPoints(sel.anchorNode, sel.anchorOffset, sel.focusNode, sel.focusOffset) > 0;
+    const startNode = isBackward ? sel.focusNode : sel.anchorNode;
+    const startOffset = isBackward ? sel.focusOffset : sel.anchorOffset;
+    const endNode = isBackward ? sel.anchorNode : sel.focusNode;
+    const endOffset = isBackward ? sel.anchorOffset : sel.focusOffset;
+
+    let startAnchor = captureSourceSelectionPoint(root, rows, startNode, startOffset);
+    if (!startAnchor) {
+        for (let i = 0; i < rows.length; i++) {
+            const row = rows[i];
+            if (compareDomPoints(row, row.childNodes.length, startNode, startOffset) > 0) {
+                startAnchor = {
+                    sourceLine: row.getAttribute('data-source-line'),
+                    survivingRowIndex: i,
+                    charOffset: 0,
+                };
+                break;
+            }
+        }
+    }
+    let endAnchor = captureSourceSelectionPoint(root, rows, endNode, endOffset);
+    if (!endAnchor) {
+        for (let i = rows.length - 1; i >= 0; i--) {
+            const row = rows[i];
+            if (compareDomPoints(row, 0, endNode, endOffset) < 0) {
+                endAnchor = {
+                    sourceLine: row.getAttribute('data-source-line'),
+                    survivingRowIndex: i,
+                    charOffset: survivingRowTextLength(row),
+                };
+                break;
+            }
+        }
+    }
+    if (!startAnchor || !endAnchor) return null;
+    if (
+        startAnchor.survivingRowIndex > endAnchor.survivingRowIndex ||
+        (startAnchor.survivingRowIndex === endAnchor.survivingRowIndex && startAnchor.charOffset >= endAnchor.charOffset)
+    ) {
+        return null;
+    }
+    return isBackward
+        ? { anchor: endAnchor, focus: startAnchor }
+        : { anchor: startAnchor, focus: endAnchor };
+}
+
+function capturePreSelectionOffset(pre: HTMLElement, node: Node, offset: number): number | null {
+    if (compareDomPoints(node, offset, pre, 0) <= 0) return 0;
+    let totalLen = 0;
+    const walkerAll = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+    for (let t = walkerAll.nextNode() as Text | null; t; t = walkerAll.nextNode() as Text | null) {
+        totalLen += t.data.length;
+    }
+    if (compareDomPoints(node, offset, pre, pre.childNodes.length) >= 0) return totalLen;
+    try {
+        const prefixRange = document.createRange();
+        prefixRange.selectNodeContents(pre);
+        prefixRange.setEnd(node, offset);
+        let charOffset = 0;
+        const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+        for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
+            if (text === node) {
+                charOffset += Math.max(0, Math.min(offset, text.data.length));
+                break;
+            }
+            const nodeRange = document.createRange();
+            nodeRange.selectNodeContents(text);
+            if (prefixRange.compareBoundaryPoints(Range.START_TO_END, nodeRange) <= 0) break;
+            if (prefixRange.compareBoundaryPoints(Range.END_TO_END, nodeRange) >= 0) {
+                charOffset += text.data.length;
+            } else {
+                const partial = document.createRange();
+                partial.setStart(text, 0);
+                partial.setEnd(node, offset);
+                charOffset += partial.toString().length;
+                break;
+            }
+        }
+        return charOffset;
+    } catch {
+        return null;
+    }
+}
+
+function resolvePreSelectionOffset(pre: HTMLElement, targetOffset: number): { node: Node; offset: number } {
+    let remaining = Math.max(0, targetOffset);
+    const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+    let lastText: Text | null = null;
+    for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
+        lastText = text;
+        if (remaining <= text.data.length) {
+            return { node: text, offset: remaining };
+        }
+        remaining -= text.data.length;
+    }
+    if (lastText) return { node: lastText, offset: lastText.data.length };
+    return { node: pre, offset: 0 };
+}
+
 function resolveSourceSelectionPoint(root: HTMLElement, rows: HTMLElement[], anchor: SourceSelectionAnchor): { node: Node; offset: number } | null {
     let row: HTMLElement | undefined;
     if (anchor.sourceLine) {
@@ -266,6 +422,7 @@ function discardStalePrintRestores(): void {
     restoreSearchPrint = undefined;
     restoreDiffPrint = undefined;
     restoreSelectionPrint = undefined;
+    restoreFocusPrint = undefined;
     isPrintingActive = false;
     pendingClearDiffDuringPrint = false;
 }
@@ -275,6 +432,7 @@ window.addEventListener('beforeprint', () => {
     restoreSourcePrint?.();
     restoreDiffPrint?.();
     restoreSearchPrint?.();
+    restoreFocusPrint?.();
     restoreSelectionPrint?.();
     discardStalePrintRestores();
 
@@ -292,36 +450,56 @@ window.addEventListener('beforeprint', () => {
         root.isConnected &&
         shellElementById('markdown-preview') === root;
 
+    // Temporarily return any diagram currently parked in #diagram-focus back into #markdown-preview
+    // so direct print events include the chart exactly once, restoring focus on afterprint (W15-11).
+    const undoFocus = suspendDiagramFocusForPrint();
+    if (undoFocus) {
+        restoreFocusPrint = () => {
+            if (!isSamePrintDoc()) return;
+            undoFocus();
+        };
+    }
+
     // Capture Source View selection endpoints & direction BEFORE search cleanup / DOM swap so
-    // returning from print restores the user's selected text intact (W13-17).
+    // returning from print restores Markdown row, container-boundary, and TSV <pre> selections (W13-17, W15-12).
     const sourceSnap = getActiveSourceSnapshot();
     if (root.classList.contains('source-mode') && sourceSnap) {
         const sel = window.getSelection();
         if (sel && sel.rangeCount > 0 && !sel.isCollapsed && sel.anchorNode && sel.focusNode) {
-            const rows = survivingSourceRows(root);
-            const anchorPos = captureSourceSelectionPoint(root, rows, sel.anchorNode, sel.anchorOffset);
-            const focusPos = captureSourceSelectionPoint(root, rows, sel.focusNode, sel.focusOffset);
-            if (anchorPos && focusPos) {
-                restoreSelectionPrint = () => {
-                    if (!isSamePrintDoc()) return;
-                    const liveSel = window.getSelection();
-                    if (!liveSel || (!liveSel.isCollapsed && liveSel.rangeCount > 0)) return;
-                    const liveRows = survivingSourceRows(root);
-                    const startPt = resolveSourceSelectionPoint(root, liveRows, anchorPos);
-                    const endPt = resolveSourceSelectionPoint(root, liveRows, focusPos);
-                    if (!startPt || !endPt) return;
-                    try {
-                        if (typeof liveSel.setBaseAndExtent === 'function') {
-                            liveSel.setBaseAndExtent(startPt.node, startPt.offset, endPt.node, endPt.offset);
-                        } else {
-                            const r = document.createRange();
-                            r.setStart(startPt.node, startPt.offset);
-                            r.setEnd(endPt.node, endPt.offset);
-                            liveSel.removeAllRanges();
-                            liveSel.addRange(r);
-                        }
-                    } catch { /* ignore invalid restored range */ }
-                };
+            if (sourceSnap.format === 'tsv') {
+                const pre = root.querySelector<HTMLElement>('pre');
+                if (pre) {
+                    const anchorOff = capturePreSelectionOffset(pre, sel.anchorNode, sel.anchorOffset);
+                    const focusOff = capturePreSelectionOffset(pre, sel.focusNode, sel.focusOffset);
+                    if (anchorOff !== null && focusOff !== null && anchorOff !== focusOff) {
+                        restoreSelectionPrint = () => {
+                            if (!isSamePrintDoc()) return;
+                            const liveSel = window.getSelection();
+                            if (!liveSel || (!liveSel.isCollapsed && liveSel.rangeCount > 0)) return;
+                            const livePre = root.querySelector<HTMLElement>('pre');
+                            if (!livePre) return;
+                            applyRestoredSelection(
+                                liveSel,
+                                resolvePreSelectionOffset(livePre, anchorOff),
+                                resolvePreSelectionOffset(livePre, focusOff)
+                            );
+                        };
+                    }
+                }
+            } else {
+                const captured = captureMarkdownSourceSelectionAnchors(root, sel);
+                if (captured) {
+                    restoreSelectionPrint = () => {
+                        if (!isSamePrintDoc()) return;
+                        const liveSel = window.getSelection();
+                        if (!liveSel || (!liveSel.isCollapsed && liveSel.rangeCount > 0)) return;
+                        const liveRows = survivingSourceRows(root);
+                        const startPt = resolveSourceSelectionPoint(root, liveRows, captured.anchor);
+                        const endPt = resolveSourceSelectionPoint(root, liveRows, captured.focus);
+                        if (!startPt || !endPt) return;
+                        applyRestoredSelection(liveSel, startPt, endPt);
+                    };
+                }
             }
         }
     }
@@ -409,6 +587,7 @@ window.addEventListener('afterprint', () => {
         if (root) clearOwnedDiffMarks(root);
     }
     restoreSearchPrint?.(); restoreSearchPrint = undefined;
+    restoreFocusPrint?.(); restoreFocusPrint = undefined;
     restoreSelectionPrint?.(); restoreSelectionPrint = undefined;
 });
 
@@ -510,7 +689,7 @@ function installSourceRuleWrappers(instance: MarkdownIt): void {
     }
 }
 
-function buildMd(enableTypst = true): MarkdownIt {
+function buildMd(enableTypst = true, typstSources?: Map<string, string>): MarkdownIt {
     const instance = new MarkdownIt({
         html: true,
         breaks: false,
@@ -519,10 +698,18 @@ function buildMd(enableTypst = true): MarkdownIt {
         highlight: function (str: string, lang: string): string {
             const resolvedLang = resolveLanguage(lang);
 
-            // Typst math blocks — render as placeholder, post-processed async
+            // Typst math blocks — keep raw fence text in a render-local table keyed by an opaque
+            // placeholder ID so DOMPurify never strips arrows (`-->`) from HTML attributes (W15-02).
             if (enableTypst && (lang === 'typst' || lang === 'typst-math')) {
+                const rawFence = str.replace(/(?:\r\n|\r|\n)$/, '');
+                if (typstSources) {
+                    const tokenId = `t-${typstSources.size + 1}`;
+                    typstSources.set(tokenId, rawFence);
+                    return '<div class="typst-placeholder" data-typst-lang="' + escapeHtml(lang) + '" data-typst-id="' + tokenId +
+                        '"><div class="typst-loading">' + rendererLabels().typstLoading + '</div></div>';
+                }
                 return '<div class="typst-placeholder" data-typst-lang="' + escapeHtml(lang) + '" data-typst-source="' +
-                    escapeHtml(str).replace(/\n/g, '&#10;') +
+                    escapeHtml(rawFence).replace(/\n/g, '&#10;') +
                     '"><div class="typst-loading">' + rendererLabels().typstLoading + '</div></div>';
             }
 
@@ -1134,10 +1321,81 @@ function syncDocumentBaseUrl(baseUrl?: string): void {
     }
 }
 
-let pendingSearchRefreshAfterDiagramFocus = false;
-let savedSearchIndexBeforeFocusTheme = -1;
+interface DeferredSearchRefresh {
+    generation: number;
+    feedbackEpoch: number;
+    themeRevision: number;
+    protectSelection: boolean;
+    preserveIndex?: number;
+    searchRevision?: number;
+}
+let deferredSearchRefresh: DeferredSearchRefresh | null = null;
 let linkFailureNoticeEl: HTMLElement | null = null;
 let disposeLinkFailureFeedback: (() => void) | null = null;
+
+function scheduleFocusAwareSearchRefresh(
+    outputDiv: HTMLElement,
+    opts: {
+        generation: number;
+        feedbackEpoch: number;
+        themeRevision: number;
+        protectSelection: boolean;
+        preserveIndex?: number;
+        searchRevision?: number;
+    }
+): void {
+    const isStillValid = () =>
+        opts.generation === renderGeneration &&
+        opts.feedbackEpoch === feedbackEpoch &&
+        opts.themeRevision === themeRevision &&
+        outputDiv.isConnected;
+    if (!isStillValid() || !searchUI?.isSearchVisible()) return;
+    const resolvePreserve = (): number | undefined => {
+        if (!searchUI) return undefined;
+        if (opts.searchRevision !== undefined && searchUI.getStateRevision() !== opts.searchRevision) {
+            return undefined;
+        }
+        return opts.preserveIndex !== undefined && opts.preserveIndex >= 0 ? opts.preserveIndex : undefined;
+    };
+    if (isDiagramFocusOpen()) {
+        // Keep the earliest preserved index when multiple refreshes coalesce during focus (W15-10).
+        const preserveIndex = deferredSearchRefresh && deferredSearchRefresh.generation === opts.generation
+            ? deferredSearchRefresh.preserveIndex
+            : opts.preserveIndex;
+        const searchRevision = deferredSearchRefresh && deferredSearchRefresh.generation === opts.generation
+            ? deferredSearchRefresh.searchRevision
+            : opts.searchRevision;
+        deferredSearchRefresh = {
+            generation: opts.generation,
+            feedbackEpoch: opts.feedbackEpoch,
+            themeRevision: opts.themeRevision,
+            protectSelection: opts.protectSelection,
+            preserveIndex,
+            searchRevision,
+        };
+        return;
+    }
+    if (opts.protectSelection && (documentSelection(outputDiv) || copyPending(outputDiv))) {
+        void waitForSafeCommit(outputDiv, isStillValid).then(safe => {
+            if (!safe || !isStillValid() || !searchUI?.isSearchVisible()) return;
+            if (documentSelection(outputDiv) || copyPending(outputDiv)) return;
+            if (isDiagramFocusOpen()) {
+                deferredSearchRefresh = {
+                    generation: opts.generation,
+                    feedbackEpoch: opts.feedbackEpoch,
+                    themeRevision: opts.themeRevision,
+                    protectSelection: opts.protectSelection,
+                    preserveIndex: opts.preserveIndex,
+                    searchRevision: opts.searchRevision,
+                };
+                return;
+            }
+            searchUI.refresh({ scroll: false, preserveIndex: resolvePreserve() });
+        });
+        return;
+    }
+    searchUI.refresh({ scroll: false, preserveIndex: resolvePreserve() });
+}
 
 function hideLinkOpenFailureNotice(): void {
     disposeLinkFailureFeedback?.();
@@ -1226,22 +1484,22 @@ function showLinkOpenFailureNotice(href: string): void {
 }
 
 document.addEventListener('flux-overlay-changed', () => {
-    if (!isDiagramFocusOpen() && pendingSearchRefreshAfterDiagramFocus) {
-        pendingSearchRefreshAfterDiagramFocus = false;
-        const preserve = savedSearchIndexBeforeFocusTheme >= 0 ? savedSearchIndexBeforeFocusTheme : undefined;
-        savedSearchIndexBeforeFocusTheme = -1;
-        if (searchUI?.isSearchVisible()) {
-            searchUI.refresh({ scroll: false, preserveIndex: preserve });
+    if (!isDiagramFocusOpen() && deferredSearchRefresh) {
+        const pending = deferredSearchRefresh;
+        deferredSearchRefresh = null;
+        const outputDiv = shellElementById('markdown-preview');
+        if (outputDiv) {
+            scheduleFocusAwareSearchRefresh(outputDiv, pending);
         }
     }
 });
 
 function clearAuxiliaryUIOnFailure(outputDiv: HTMLElement): void {
-    pendingSearchRefreshAfterDiagramFocus = false;
-    savedSearchIndexBeforeFocusTheme = -1;
+    deferredSearchRefresh = null;
     hideLinkOpenFailureNotice();
     clearDiagramThemeRefreshCache();
     clearCachedSourceParserRetainedState();
+    pruneDiagramActions();
     disposeBlockCopy();
     disposeMathLayout?.(); disposeMathLayout = undefined;
     disposeMermaidLayout?.(); disposeMermaidLayout = undefined;
@@ -1263,8 +1521,7 @@ function clearAuxiliaryUIOnFailure(outputDiv: HTMLElement): void {
 }
 
 window.invalidateRender = () => {
-    pendingSearchRefreshAfterDiagramFocus = false;
-    savedSearchIndexBeforeFocusTheme = -1;
+    deferredSearchRefresh = null;
     hideLinkOpenFailureNotice();
     clearDiagramThemeRefreshCache();
     discardStalePrintRestores();
@@ -1288,8 +1545,7 @@ window.invalidateRender = () => {
     abortStaleExportWaits();
 };
 window.resetDocumentSurface = () => {
-    pendingSearchRefreshAfterDiagramFocus = false;
-    savedSearchIndexBeforeFocusTheme = -1;
+    deferredSearchRefresh = null;
     hideLinkOpenFailureNotice();
     clearDiagramThemeRefreshCache();
     clearCachedSourceParserRetainedState();
@@ -1822,6 +2078,9 @@ function initializeShell(options: RenderOptions, outputDiv: HTMLElement): boolea
         }
     }
     if (!searchEngine || !searchUI || !searchUI.isMounted()) {
+        searchUI?.dispose();
+        searchUI = null;
+        searchEngine?.clear();
         try {
             searchEngine = new SearchEngine();
             searchUI = new SearchUI('search-container', searchEngine);
@@ -1874,7 +2133,38 @@ window.verifyQuickLookProbe = (heading, boldText) => {
         visible(root) && visible(title) && visible(strong);
 };
 
-async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Promise<RenderResult> {
+function preflightFollowAppend(
+    text: string,
+    options: RenderOptions
+): { accepted: true; text: string; options: RenderOptions; preflightImageSig?: string } | { accepted: false } {
+    if (options.followAppendBase === undefined) {
+        return { accepted: true, text, options };
+    }
+    const followCapable = options.context === 'quicklook' && options.followFile === true && options.format !== 'tsv';
+    const documentIdentity = options.documentId || options.documentGeneration || `${options.context || ''}:${options.baseUrl || ''}/${options.filename || ''}`;
+    const sameDocument = renderedDocumentIdentity !== undefined && renderedDocumentIdentity === documentIdentity && renderedViewMode === 'preview';
+    const outputRoot = shellElementById('markdown-preview');
+    const base = followSnapshot;
+    if (!followCapable || !sameDocument || (outputRoot && followFile && !followFile.owns(outputRoot)) ||
+        followFile?.status().active !== true || !base ||
+        base.text.length !== options.followAppendBase || base.key !== followKey(options) ||
+        (base.hasSchemeImages && (base.renderVersion ?? undefined) !== (options.renderVersion ?? undefined)) ||
+        base.hasUnresolvedPrefixContext) {
+        return { accepted: false };
+    }
+    const preflightImageSig = computeImageSignature(options);
+    if ((base.imageSignature ?? '') !== preflightImageSig) {
+        return { accepted: false };
+    }
+    return {
+        accepted: true,
+        text: base.text + text,
+        options: { ...options, prevContent: base.text, followAppendBase: undefined },
+        preflightImageSig,
+    };
+}
+
+async function renderMarkdownImpl(text: string, options: RenderOptions = {}, preflightImageSig?: string): Promise<RenderResult> {
     const followCapable = options.context === 'quicklook' && options.followFile === true && options.format !== 'tsv';
     document.documentElement.dataset.followControl = String(followCapable);
     const documentIdentity = options.documentId || options.documentGeneration || `${options.context || ''}:${options.baseUrl || ''}/${options.filename || ''}`;
@@ -1885,25 +2175,8 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
     if (!followCapable || !sameDocument || (outputRoot && followFile && !followFile.owns(outputRoot))) {
         followFile?.dispose(); followFile = undefined; followSnapshot = undefined;
     }
-    let preflightImageSig: string | undefined;
-    if (options.followAppendBase !== undefined) {
-        const base = followSnapshot;
-        if (!followCapable || followFile?.status().active !== true || !base ||
-            base.text.length !== options.followAppendBase || base.key !== followKey(options) ||
-            (base.hasSchemeImages && (base.renderVersion ?? undefined) !== (options.renderVersion ?? undefined)) ||
-            base.hasUnresolvedPrefixContext) {
-            return { needsFullRender: true };
-        }
-        preflightImageSig = computeImageSignature(options);
-        if ((base.imageSignature ?? '') !== preflightImageSig) {
-            return { needsFullRender: true };
-        }
-        text = base.text + text;
-        options = { ...options, prevContent: base.text, followAppendBase: undefined };
-    }
     discardStalePrintRestores();
-    pendingSearchRefreshAfterDiagramFocus = false;
-    savedSearchIndexBeforeFocusTheme = -1;
+    deferredSearchRefresh = null;
     hideLinkOpenFailureNotice();
     const wasFollowing = followSnapshot !== undefined;
     closeDiagramFocus({ restoreState: false });
@@ -2032,12 +2305,13 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             pruneDisconnectedDiffMarks(outputDiv);
             hideLinkStatusBar();
             publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
+            pruneDiagramActions(feedbackGeneration());
             blockquoteCollapse?.setInitialState(false);
             searchUI?.refresh({ scroll: false, preserveIndex: savedSearchIndex >= 0 ? savedSearchIndex : undefined });
             readingStatus?.render(text, options.filename);
             updateReadingControlsLayout();
             toc?.render([]);
-            finishReadingRender(options.readingState, preservedReading);
+            finishReadingRender(options.readingState, preservedReading, sameDocument ? undefined : options.initialZoom);
             committedThemeRevision = themeRevision;
             completedRenderGeneration = callId;
             renderStatus = 'completed';
@@ -2056,7 +2330,8 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         const frontMatterEndLine = fm.closingLine ?? sourceLineOffset;
         const frontMatterHtml = yaml ? `<div data-source-line="1" data-source-line-end="${frontMatterEndLine}">${renderFrontMatterHtml(yaml)}</div>` : '';
 
-        const parser = buildMd(options.enableTypst !== false);
+        const typstSources = new Map<string, string>();
+        const parser = buildMd(options.enableTypst !== false, typstSources);
         const largePreview = options.context === 'quicklook' && body.length > LARGE_DOCUMENT_CHARS;
         if (options.enableEmoji !== false) parser.use(largePreview ? largePreviewEmoji : emoji);
         const enableTypst = options.enableTypst !== false;
@@ -2449,6 +2724,9 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
                 node.remove();
                 node = next;
             }
+            // Clear prior diff highlights and deletion markers on retained nodes before applying the
+            // new update so unchanged blocks never keep stale diff marks across Follow appends (W15-08).
+            clearOwnedDiffMarks(outputDiv);
             outputDiv.append(...added);
             roots = added.filter((node): node is Element => node instanceof Element);
         } else {
@@ -2514,12 +2792,14 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         prepareRenderedImages(roots, options);
         // Commit feedback generation ONLY now that the new DOM is published.
         publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
+        // Dispose any standalone diagram action error notices whose hosts were just replaced (W15-15).
+        pruneDiagramActions(feedbackGeneration());
         disposeSVGZoom = installSVGZoom(outputDiv);
         disposeSelectionCopy = installSelectionCopy(outputDiv, feedbackGeneration(), options);
         logToSwift(`[renderMarkdown:${callId}] DOM UPDATED successfully`);
 
         if (options.showCopyButtons === true && currentContext !== 'finder') {
-            if (previous && blockCopy) blockCopy.extend(roots);
+            if (previous && blockCopy) blockCopy.extend(roots, feedbackGeneration());
             else blockCopy = installBlockCopy(outputDiv, feedbackGeneration());
         }
 
@@ -2596,7 +2876,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         if (!isCurrent()) return;
 
         if (enableTypst) {
-            await renderTypstDiagrams(roots, outputDiv, options.context || 'quicklook', protectPostPublishSelection, isCurrent, logToSwift, handleDiagramMounted, { signal: renderSignal });
+            await renderTypstDiagrams(roots, outputDiv, options.context || 'quicklook', protectPostPublishSelection, isCurrent, logToSwift, handleDiagramMounted, { signal: renderSignal, typstSources });
             if (!isCurrent()) return;
         }
 
@@ -2634,28 +2914,29 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             }
         }
 
-        const resolvePreserveIdx = (): number | undefined => {
-            if (!searchUI || searchUI.getStateRevision() !== savedSearchRevision) return undefined;
-            return savedSearchIndex >= 0 ? savedSearchIndex : undefined;
-        };
-        // Defer final Quick Look highlight rebuild if the user started selecting text after domCommitted (W13-02).
-        if (protectPostPublishSelection && searchUI?.isSearchVisible() && (documentSelection(outputDiv) || copyPending(outputDiv))) {
-            void waitForSafeCommit(outputDiv, isCurrent).then(safe => {
-                if (!safe || !isCurrent()) return;
-                if (!searchUI?.isSearchVisible()) return;
-                if (documentSelection(outputDiv) || copyPending(outputDiv)) return;
-                searchUI.refresh({ scroll: false, preserveIndex: resolvePreserveIdx() });
-            });
-        } else {
-            searchUI?.refresh({ scroll: false, preserveIndex: resolvePreserveIdx() });
-        }
+        // Use focus- and selection-aware search refresh so completing a render while Diagram Focus
+        // is open defers indexing until the host returns instead of dropping it from Find (W15-10).
+        scheduleFocusAwareSearchRefresh(outputDiv, {
+            generation: callId,
+            feedbackEpoch: startFeedbackEpoch,
+            themeRevision,
+            protectSelection: protectPostPublishSelection,
+            preserveIndex: savedSearchIndex >= 0 ? savedSearchIndex : undefined,
+            searchRevision: savedSearchRevision,
+        });
         readingStatus?.render(text, options.filename, options.prevContent);
         followFile?.restoreAnchor();
         releaseFollowCommit?.();
         window.dispatchEvent(new Event('scroll'));
         // Force TOC -> ReadingStatus resync so reloading at the same section never leaves ReadingStatus on Section 1 (W10-12).
         toc?.syncActiveHeading();
-        finishReadingRender(followingAtStart ? undefined : options.readingState, preservedReading, options.initialZoom);
+        // Treat initialZoom strictly as a first-open fallback: never override manual zoom during
+        // active same-document Follow updates (running or paused) (W15-17).
+        finishReadingRender(
+            followingAtStart ? undefined : options.readingState,
+            preservedReading,
+            (sameDocument || followingAtStart) ? undefined : options.initialZoom
+        );
         followFile?.settle();
         if (pendingFollowSnapshot && isCurrent()) {
             pendingFollowSnapshot.hasSchemeImages = rootHasSchemeImages(outputDiv);
@@ -2687,9 +2968,16 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
     }
 }
 
-window.renderMarkdown = (text, options) => {
-    currentRender = renderMarkdownImpl(text, options);
-    return currentRender;
+window.renderMarkdown = (text, options = {}) => {
+    // Preflight followAppendBase synchronously BEFORE publishing a new currentRender promise so
+    // a rejected append never overwrites an accepted in-flight render (W15-06).
+    const preflight = preflightFollowAppend(text, options);
+    if (!preflight.accepted) {
+        return Promise.resolve({ needsFullRender: true });
+    }
+    const nextRender = renderMarkdownImpl(preflight.text, preflight.options, preflight.preflightImageSig);
+    currentRender = nextRender;
+    return nextRender;
 };
 
 window.renderSource = function (text: string, theme: string, prevContent?: string, options: RenderOptions = {}): void | Promise<void> {
@@ -2708,8 +2996,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
     const normalizedTheme = (theme === 'light') ? 'default' : theme;
 
     const commitSourceRender = (callId: number, effectiveTheme: string): void => {
-        pendingSearchRefreshAfterDiagramFocus = false;
-        savedSearchIndexBeforeFocusTheme = -1;
+        deferredSearchRefresh = null;
         hideLinkOpenFailureNotice();
         discardStalePrintRestores();
         followFile?.dispose(); followFile = undefined; followSnapshot = undefined;
@@ -2791,18 +3078,20 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             outputDiv.appendChild(pre);
             pruneDisconnectedDiffMarks(outputDiv);
             publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
+            pruneDiagramActions(feedbackGeneration());
             blockquoteCollapse?.reset();
             toc?.render([]);
             searchUI?.refresh({ scroll: false, preserveIndex: savedSearchIndex >= 0 ? savedSearchIndex : undefined });
             readingStatus?.render(text, options.filename);
-            finishReadingRender(options.readingState, preservedReading);
+            finishReadingRender(options.readingState, preservedReading, sameSourceDocument ? undefined : options.initialZoom);
             committedThemeRevision = themeRevision;
             completedRenderGeneration = callId;
             renderStatus = 'completed';
             return;
         }
         outputDiv.classList.add('source-mode');
-        readingStatus?.render(text);
+        // Clear retained preview headings immediately on entry to Markdown source view (W15-23).
+        readingStatus?.clear();
         toc?.render([]);
 
         try {
@@ -2815,6 +3104,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             outputDiv.innerHTML = diffAnimator.buildSourceHTML(diffs, effectiveTheme, unknownLineOffset);
             diffAnimator.attachSourceMarkListeners(outputDiv);
             publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
+            pruneDiagramActions(feedbackGeneration());
             blockquoteCollapse?.reset();
             updateReadingControlsLayout();
             const suppressFrontMatter = windowLine > 0 || options.windowStartsAfterByteZero === true || unknownLineOffset;
@@ -2851,7 +3141,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             }
             searchUI?.refresh({ scroll: false, preserveIndex: savedSearchIndex >= 0 ? savedSearchIndex : undefined });
             disposeSelectionCopy = installSelectionCopy(outputDiv, feedbackGeneration(), options);
-            finishReadingRender(options.readingState, preservedReading);
+            finishReadingRender(options.readingState, preservedReading, sameSourceDocument ? undefined : options.initialZoom);
             committedThemeRevision = themeRevision;
             completedRenderGeneration = callId;
             renderStatus = 'completed';
@@ -2952,6 +3242,11 @@ window.updateTheme = function (theme: string) {
                 return;
             }
             const refreshOptions = diagramThemeRefreshOptions;
+            const startEpoch = feedbackEpoch;
+            const savedThemeSearchIdx = searchUI?.isSearchVisible() && searchEngine
+                ? (searchEngine.getCurrentIndex() - 1)
+                : -1;
+            const savedThemeSearchRev = searchUI?.getStateRevision() ?? 0;
             currentThemeRefresh = refreshThemeDependentDiagrams(
                 outputDiv,
                 normalizedTheme,
@@ -2959,7 +3254,7 @@ window.updateTheme = function (theme: string) {
                 logToSwift,
                 el => prepareSVGImages([el], refreshOptions),
                 { protectSelection: currentContext === 'quicklook', signal: themeSignal }
-            ).then(async (outcome) => {
+            ).then((outcome) => {
                 if (outcome === 'committed' && isCurrent()) {
                     if (!disposeMermaidLayout && outputDiv.querySelector('.mermaid svg')) {
                         disposeMermaidLayout = installMermaidLayout(outputDiv);
@@ -2967,20 +3262,17 @@ window.updateTheme = function (theme: string) {
                     committedThemeRevision = myThemeRev;
                     if (followSnapshot) followSnapshot.renderedTheme = activeTheme;
                 }
-                if (isCurrent() && searchUI?.isSearchVisible()) {
-                    if (isDiagramFocusOpen()) {
-                        if (!pendingSearchRefreshAfterDiagramFocus && searchEngine) {
-                            savedSearchIndexBeforeFocusTheme = searchEngine.getCurrentIndex() - 1;
-                        }
-                        pendingSearchRefreshAfterDiagramFocus = true;
-                        return;
-                    }
-                    // Defer destructive Find reindexing while a user selection or copy is active (W12-02).
-                    if (documentSelection(outputDiv) || copyPending(outputDiv)) {
-                        const safe = await waitForSafeCommit(outputDiv, isCurrent);
-                        if (!safe || !isCurrent() || !searchUI?.isSearchVisible()) return;
-                    }
-                    searchUI.refresh({ scroll: false });
+                // Run selection-sensitive Find refresh independently AFTER resolving currentThemeRefresh
+                // so an unrelated text selection never blocks or times out export readiness (W15-09, W15-10).
+                if (isCurrent()) {
+                    scheduleFocusAwareSearchRefresh(outputDiv, {
+                        generation: gen,
+                        feedbackEpoch: startEpoch,
+                        themeRevision: myThemeRev,
+                        protectSelection: true,
+                        preserveIndex: savedThemeSearchIdx >= 0 ? savedThemeSearchIdx : undefined,
+                        searchRevision: savedThemeSearchRev,
+                    });
                 }
             });
         }
@@ -3184,6 +3476,9 @@ window.showSearch = function (): boolean {
     // so native callers know the search handoff was deferred rather than silently consumed (H7-08).
     if (window.isSearchBlockedByOverlay()) return false;
     if (!searchEngine || !searchUI || !searchUI.isMounted()) {
+        searchUI?.dispose();
+        searchUI = null;
+        searchEngine?.clear();
         searchEngine = new SearchEngine();
         searchUI = new SearchUI('search-container', searchEngine);
     }
