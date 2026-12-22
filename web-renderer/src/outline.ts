@@ -24,7 +24,12 @@ const SHELL_RESERVED_IDS = new Set([
     'help-cmd-hold-checkbox',
     'help-toast',
     'flux-math-styles',
+    'hljs-override-theme',
 ]);
+
+export function isShellReservedId(id: string): boolean {
+    return SHELL_RESERVED_IDS.has(id.toLowerCase());
+}
 
 let clobberingNamesCache: Set<string> | null = null;
 function getDOMClobberingNames(): Set<string> {

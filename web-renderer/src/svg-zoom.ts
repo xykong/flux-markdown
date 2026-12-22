@@ -10,7 +10,7 @@ export type SVGZoomHandle = (() => void) & {
 
 /** Image isolation and the original link remain intact while only its viewport scrolls. */
 export function installSVGZoom(root: HTMLElement): SVGZoomHandle {
-    const entries: { img: HTMLImageElement; content: Element; host: HTMLElement; viewport: HTMLElement; style: string; controls: ReturnType<typeof createDiagramZoomControls> }[] = [];
+    const entries: { img: HTMLImageElement; content: Element; host: HTMLElement; viewport: HTMLElement; style: string; hadExplicitMaxWidth: boolean; controls: ReturnType<typeof createDiagramZoomControls> }[] = [];
     const registeredImages = new WeakSet<HTMLImageElement>();
     const onlyChild = (parent: Element, child: Element) => Array.from(parent.childNodes).every(node =>
         node === child || node.nodeType === Node.COMMENT_NODE || (node.nodeType === Node.TEXT_NODE && !node.textContent?.trim()));
@@ -39,7 +39,7 @@ export function installSVGZoom(root: HTMLElement): SVGZoomHandle {
             markRendererOwned(controls.element, 'ui-control');
             registerDiagramZoom(host, controls);
             content.before(host); host.append(controls.element, viewport); viewport.append(content);
-            entries.push({ img, content, host, viewport, controls, style: img.style.cssText });
+            entries.push({ img, content, host, viewport, controls, style: img.style.cssText, hadExplicitMaxWidth: !!img.style.maxWidth });
             registeredImages.add(img);
             img.addEventListener('load', layout);
             img.addEventListener('error', layout);
@@ -49,11 +49,19 @@ export function installSVGZoom(root: HTMLElement): SVGZoomHandle {
         if (added) layout();
     }
 
+    function applyBaselineStyle(entry: typeof entries[number]): void {
+        entry.img.style.cssText = entry.style;
+        // Preserve the standalone SVG's intrinsic width cap across late load, resize, and zoom reset (W9-29).
+        if (!entry.hadExplicitMaxWidth && entry.img.naturalWidth > 0 && !entry.img.style.maxWidth) {
+            entry.img.style.maxWidth = `min(100%, ${entry.img.naturalWidth}px)`;
+        }
+    }
+
     function layout(): void {
         for (const entry of entries) {
             // Measure the same automatic baseline as before controls existed.
             // This also handles explicit icon widths and responsive font limits.
-            entry.img.style.cssText = entry.style;
+            applyBaselineStyle(entry);
             const focused = !!entry.host.closest('#diagram-focus');
             if (focused) { entry.img.style.maxWidth = 'none'; entry.img.style.width = entry.img.naturalWidth + 'px'; }
             const width = readingRect(entry.img).width / (focused ? 1 : (parseFloat(root.style.getPropertyValue('zoom')) || 1));
@@ -83,7 +91,7 @@ export function installSVGZoom(root: HTMLElement): SVGZoomHandle {
         }
         for (const entry of entries) {
             entry.img.removeEventListener('load', layout); entry.img.removeEventListener('error', layout);
-            entry.img.style.cssText = entry.style;
+            applyBaselineStyle(entry);
             entry.controls.dispose(); entry.host.replaceWith(entry.content);
         }
     }) as SVGZoomHandle;

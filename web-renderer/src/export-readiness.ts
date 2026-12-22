@@ -298,8 +298,10 @@ export async function waitForExportReady(
                                 throw new ImageExportError('Cannot export: an image failed to load');
                             }
                             const currentKey = imageCandidateKey(img);
-                            verifiedZeroWidthCandidate.set(img, currentKey);
-                            resolvedImgSrcInPass.set(img, currentKey);
+                            if (currentKey === candidateAtStart) {
+                                verifiedZeroWidthCandidate.set(img, candidateAtStart);
+                            }
+                            resolvedImgSrcInPass.set(img, candidateAtStart);
                         });
                     }
                     return new Promise<void>((resolve, reject) => {
@@ -308,17 +310,19 @@ export async function waitForExportReady(
                                 reject(new ImageExportError('Cannot export: an image failed to load'));
                                 return;
                             }
-                            const currentKey = imageCandidateKey(img);
+                            const candidateBeforeDecode = imageCandidateKey(img);
                             if (img.naturalWidth > 0 || img.naturalHeight > 0 || typeof img.decode !== 'function') {
-                                resolvedImgSrcInPass.set(img, currentKey);
+                                resolvedImgSrcInPass.set(img, candidateBeforeDecode);
                                 resolve();
                                 return;
                             }
                             verifyCompletedZeroWidthImage(img).then(ok => {
                                 if (ok && !img.classList.contains('image-load-failed')) {
                                     const settledKey = imageCandidateKey(img);
-                                    verifiedZeroWidthCandidate.set(img, settledKey);
-                                    resolvedImgSrcInPass.set(img, settledKey);
+                                    if (settledKey === candidateBeforeDecode) {
+                                        verifiedZeroWidthCandidate.set(img, candidateBeforeDecode);
+                                    }
+                                    resolvedImgSrcInPass.set(img, candidateBeforeDecode);
                                     resolve();
                                 } else {
                                     reject(new ImageExportError('Cannot export: an image failed to load'));

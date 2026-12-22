@@ -5,6 +5,7 @@ export interface RenderOptions {
     filename?: string;
     baseUrl?: string;
     canChooseImageFolder?: boolean;
+    canOpenInHostApp?: boolean;
     theme?: string;
     imageData?: Record<string, string>;
     imageAssets?: Record<string, string>;
@@ -30,6 +31,7 @@ export interface RenderOptions {
     followFile?: boolean;
     followAppendBase?: number;
     sourceLineStart?: number;
+    sourceLineStartUnknown?: boolean;
     windowStartsAfterByteZero?: boolean;
     progressive?: boolean;
     documentGeneration?: string;

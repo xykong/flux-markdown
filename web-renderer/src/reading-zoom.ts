@@ -12,10 +12,15 @@ interface ReadingAnchor {
 }
 let gestureAnchor: ReadingAnchor | undefined;
 let appliedZoomLevel = 1.0;
-let pendingZoomLevel: number | undefined;
+
+type QueuedZoomAction =
+    | { kind: 'document'; level: number; run: () => void }
+    | { kind: 'diagram'; run: () => void };
+
+let pending: QueuedZoomAction | undefined;
 
 export function getCurrentReadingZoom(): number {
-    return pendingZoomLevel ?? appliedZoomLevel;
+    return pending?.kind === 'document' ? pending.level : appliedZoomLevel;
 }
 
 function captureAnchor(root: HTMLElement, point?: ZoomPoint): ReadingAnchor {
@@ -50,7 +55,6 @@ function captureAnchor(root: HTMLElement, point?: ZoomPoint): ReadingAnchor {
 export function setReadingZoom(level: number, point?: ZoomPoint): number {
     if (!Number.isFinite(level)) return getCurrentReadingZoom();
     pending = undefined;
-    pendingZoomLevel = undefined;
     const zoom = Math.max(0.5, Math.min(3, level));
     appliedZoomLevel = zoom;
     const root = document.getElementById('markdown-preview');
@@ -76,7 +80,6 @@ export function setReadingZoom(level: number, point?: ZoomPoint): number {
     return zoom;
 }
 
-let pending: (() => void) | undefined;
 let scheduled = false;
 let zoomFrameId: number | null = null;
 let zoomEpoch = 0;
@@ -90,12 +93,11 @@ export function cancelPendingReadingZoom(): void {
     }
     scheduled = false;
     pending = undefined;
-    pendingZoomLevel = undefined;
     pinch = undefined;
     gestureAnchor = undefined;
 }
 
-function queueZoom(action: () => void): void {
+function queueZoom(action: QueuedZoomAction): void {
     pending = action;
     if (scheduled) return;
     scheduled = true;
@@ -106,14 +108,14 @@ function queueZoom(action: () => void): void {
         const next = pending;
         pending = undefined;
         if (zoomEpoch !== expectedEpoch) return;
-        next?.();
+        next?.run();
     });
 }
 /** Coalesce native gesture samples to one layout/anchor correction per frame. */
 export function requestReadingZoom(level: number, point?: ZoomPoint): void {
     if (!Number.isFinite(level)) return;
-    pendingZoomLevel = Math.max(0.5, Math.min(3, level));
-    queueZoom(() => setReadingZoom(level, point));
+    const clamped = Math.max(0.5, Math.min(3, level));
+    queueZoom({ kind: 'document', level: clamped, run: () => setReadingZoom(clamped, point) });
 }
 
 type DiagramTarget = NonNullable<ReturnType<typeof diagramZoomAt>>;
@@ -146,7 +148,6 @@ function preparePinch(base: number, delta: number, point: ZoomPoint): { level: n
     if (point.finished) pinch = undefined;
     const ratio = Math.max(0.01, 1 + delta);
     const level = session.diagram ? null : Math.max(0.5, Math.min(3, session.base * ratio));
-    if (level !== null) pendingZoomLevel = level;
     return {
         level, apply: () => {
             if (level !== null) { setReadingZoom(level, point); return; }
@@ -173,7 +174,9 @@ export function applyPinchZoom(base: number, delta: number, point: ZoomPoint): n
 
 export function requestPinchZoom(base: number, delta: number, point: ZoomPoint): number | null {
     const next = preparePinch(base, delta, point);
-    queueZoom(next.apply);
+    queueZoom(next.level !== null
+        ? { kind: 'document', level: next.level, run: next.apply }
+        : { kind: 'diagram', run: next.apply });
     return next.level;
 }
 
@@ -181,7 +184,6 @@ export function requestPinchZoom(base: number, delta: number, point: ZoomPoint):
 export function resetZoomAt(point: ZoomPoint): number | null {
     // Cancelling a queued body zoom also reverts pendingZoomLevel back to committed appliedZoomLevel (W5-18).
     pending = undefined;
-    pendingZoomLevel = undefined;
     pinch = undefined;
     gestureAnchor = undefined;
     const diagram = diagramZoomAt(point);

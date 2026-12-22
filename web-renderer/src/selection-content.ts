@@ -1,6 +1,6 @@
 import TurndownService from 'turndown';
 import { gfm } from 'turndown-plugin-gfm';
-import { blockPlainText, preOriginalSnapshot } from './block-copy';
+import { blockPlainText, directTableRows, preOriginalSnapshot } from './block-copy';
 import { originalMathSource } from './math-source-store';
 import { originalDiagramSource } from './diagram-source-store';
 import { relativeImageSource } from './image-source';
@@ -69,6 +69,14 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         return counts.get(key) ?? 0;
     }
 
+    function hasExternalReferenceDependency(node: Element, rawText: string): boolean {
+        if (!rendered?.hasReferences || !rawText.includes('[')) return false;
+        return Array.from(node.querySelectorAll('a[href], img')).some(el => {
+            if (el.tagName !== 'A') return true;
+            return !el.closest('sup.footnote-ref') && !el.classList.contains('footnote-backref');
+        });
+    }
+
     /** The source lines of a whole top-level block, which keep its exact Markdown. */
     function blockSource(node: Element): string | undefined {
         if (!lines || !rendered || node.matches('tr,thead,tbody,tfoot,th,td')) return undefined;
@@ -93,13 +101,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         // Reference links and images can depend on definitions outside this block.
         // Convert the rendered selection so its destinations survive a standalone paste,
         // ignoring generated footnote reference/backref anchors which do not use link definitions (W8-03).
-        if (rendered.hasReferences && text.includes('[')) {
-            const hasNonFootnoteLinkOrImage = Array.from(node.querySelectorAll('a[href], img')).some(el => {
-                if (el.tagName !== 'A') return true;
-                return !el.closest('sup.footnote-ref') && !el.classList.contains('footnote-backref');
-            });
-            if (hasNonFootnoteLinkOrImage) return undefined;
-        }
+        if (hasExternalReferenceDependency(node, text)) return undefined;
         return text && wholly(node) ? text : undefined;
     }
     const emittedInlineFootnoteIds = new Set<string>();
@@ -110,17 +112,93 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         }
         return null;
     };
-    const inlineFootnoteMarkdown = (item: Element): string | null => {
-        const cloneItem = item.cloneNode(true) as HTMLElement;
-        cloneItem.querySelectorAll('a.footnote-backref, .error-feedback-controls, .block-copy-tools, .selection-copy-tools').forEach(el => el.remove());
-        cloneItem.querySelectorAll('[data-original-image-source]').forEach(img => {
-            if (img.tagName === 'IMG') {
-                const rel = relativeImageSource(img.getAttribute('data-original-image-source'));
-                if (rel) img.setAttribute('src', rel);
+    /**
+     * Converts a footnote `<li>` item to Markdown while walking ORIGINAL DOM nodes so WeakMap-backed
+     * math and diagram raw sources survive before Turndown runs (W9-05, W9-06).
+     */
+    const convertFootnoteItemBody = (item: Element): string => {
+        const cloneItemNode = (node: Node): Node | null => {
+            if (node.nodeType === Node.TEXT_NODE) {
+                return document.createTextNode(node.textContent || '');
             }
-        });
-        const body = converter.turndown(cloneItem).trim();
+            if (!(node instanceof Element) || node.matches(ignored) || node.matches('a.footnote-backref')) {
+                return null;
+            }
+            if (getComputedStyle(node).display === 'none') return null;
+            if (isRendererOwned(node, 'ui-wrapper')) {
+                const frag = document.createDocumentFragment();
+                for (const child of Array.from(node.childNodes)) {
+                    const converted = cloneItemNode(child);
+                    if (converted) frag.append(converted);
+                }
+                return frag.childNodes.length ? frag : null;
+            }
+            const diagram = originalDiagramSource(node);
+            if (diagram) {
+                const pre = document.createElement('pre'), code = document.createElement('code');
+                code.className = `language-${diagram.language}`;
+                code.textContent = diagram.source;
+                pre.append(code);
+                return pre;
+            }
+            const math = originalMathSource(node);
+            if (math !== undefined) {
+                const span = document.createElement('span');
+                span.textContent = math;
+                span.dataset.selectionMath = math;
+                return span;
+            }
+            if (node.tagName === 'IMG') {
+                const src = node.getAttribute('src') || '';
+                const relative = relativeImageSource(node.getAttribute('data-original-image-source'));
+                const dataHeader = /^data:image\/[^,]*,/i.exec(src);
+                const isOversizedDataURI = !!dataHeader && (src.length - dataHeader[0].length > 200);
+                if (relative || /^local-md:/i.test(src) || isOversizedDataURI) {
+                    if (!relative) return null;
+                    const image = node.cloneNode(false) as Element;
+                    image.setAttribute('src', relative);
+                    return image;
+                }
+            }
+            if (node.matches('sup.footnote-ref')) {
+                const href = node.querySelector('a[href^="#"]')?.getAttribute('href') || '';
+                const targetItem = findFootnoteItemById(href.slice(1));
+                if (targetItem && targetItem !== item) {
+                    const refLabel = targetItem.getAttribute('data-footnote-label');
+                    if (refLabel) {
+                        const span = document.createElement('span');
+                        span.textContent = `[^${refLabel}]`;
+                        span.dataset.selectionRaw = `[^${refLabel}]`;
+                        return span;
+                    }
+                }
+            }
+            const copy = node.cloneNode(false) as Element;
+            for (const child of Array.from(node.childNodes)) {
+                const converted = cloneItemNode(child);
+                if (converted) copy.append(converted);
+            }
+            return copy;
+        };
+        const wrapper = document.createElement('div');
+        for (const child of Array.from(item.childNodes)) {
+            const converted = cloneItemNode(child);
+            if (converted) wrapper.append(converted);
+        }
+        return converter.turndown(wrapper).trim();
+    };
+    const inlineFootnoteMarkdown = (item: Element): string | null => {
+        const body = convertFootnoteItemBody(item);
         return body ? `^[${body}]` : null;
+    };
+    const namedFootnoteMarkdown = (item: Element): string | null => {
+        const label = item.getAttribute('data-footnote-label');
+        if (!label) return null;
+        const body = convertFootnoteItemBody(item);
+        if (!body) return null;
+        const bodyLines = body.split('\n');
+        const indented = bodyLines.map((ln, idx) => (idx === 0 || ln === '' ? ln : `    ${ln}`)).join('\n');
+        return `[^${label}]: ${indented}`;
     };
     function clone(node: Node, nested = false): Node | null {
         if (!range.intersectsNode(node)) return null;
@@ -200,7 +278,14 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                             if (!seenRanges.has(key)) {
                                 seenRanges.add(key);
                                 const rawFn = lines.slice(span.start - 1 - rendered.firstLine, span.end - rendered.firstLine).join('\n').replace(/\s+$/, '');
-                                if (rawFn) restoredBlocks.push({ start: span.start, end: span.end, text: rawFn });
+                                if (rawFn) {
+                                    // If a named footnote contains reference links/images whose definitions live outside
+                                    // the footnote slice, inline those destinations while keeping label & indentation (W9-05).
+                                    const resolvedFn = hasExternalReferenceDependency(item, rawFn)
+                                        ? (namedFootnoteMarkdown(item) ?? rawFn)
+                                        : rawFn;
+                                    restoredBlocks.push({ start: span.start, end: span.end, text: resolvedFn });
+                                }
                             }
                         } else {
                             allAccountedFor = false;
@@ -332,12 +417,8 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         }).join('\n');
     }
     if (format === 'plain') {
-        // The block extractor handles whole quotes; selection tables need row boundaries.
-        for (const table of Array.from(fragment.querySelectorAll('table'))) {
-            const pre = document.createElement('pre');
-            pre.textContent = Array.from(table.querySelectorAll('tr')).map(row => Array.from(row.children).map(cell => blockPlainText(cell)).join('\t')).join('\n');
-            table.replaceWith(pre);
-        }
+        // Reuse the single table-aware serializer (`blockPlainText`) so nested tables in
+        // YAML frontmatter never duplicate inner rows (W9-08).
         return blockPlainText(fragment);
     }
     if (lines && rendered) {
@@ -396,7 +477,7 @@ converter.addRule('selection-raw', {
 });
 converter.addRule('partial-selection-table', {
     filter: node => node.tagName === 'TABLE' && (!node.querySelector('tr > th') || !!node.querySelector('[data-selection-partial]')),
-    replacement: (_content, node) => '\n\n' + Array.from((node as Element).querySelectorAll('tr')).map(row =>
+    replacement: (_content, node) => '\n\n' + directTableRows(node as Element).map(row =>
         Array.from(row.children).map(cell => converter.escape(blockPlainText(cell))).join('\t')).join('  \n') + '\n\n',
 });
 
@@ -438,7 +519,15 @@ export function copySourceSelectionAsPlainText(event: ClipboardEvent, root: HTML
     const clamped = clampRangeToRoot(root, selection.getRangeAt(0));
     if (!clamped) return false;
     const text = selectedContent(root, clamped, 'plain');
-    if (!text) return false;
+    if (!text) {
+        // A valid selection inside the source surface that filtered to empty (e.g. only deleted diff
+        // text or gutter numbers) must be cancelled rather than falling through to WebKit native copy (W9-10).
+        if (clamped.toString().length > 0) {
+            event.preventDefault();
+            return true;
+        }
+        return false;
+    }
     event.preventDefault();
     event.clipboardData.setData('text/plain', text);
     return true;

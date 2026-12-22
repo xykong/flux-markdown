@@ -107,8 +107,9 @@ export class TableOfContents {
             }
             if (!target) target = findElementByAnchor(link.dataset.target);
             if (!target) return;
+            // Only close the narrow overlay and update aria-current when the jump succeeds (W9-15).
+            if (!jumpToReadingTarget(target)) return;
             if (!this.wide) this.closeOverlay(document.documentElement.dataset.context === 'app');
-            jumpToReadingTarget(target);
             this.setActiveItem(target.id);
         });
         for (const event of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {

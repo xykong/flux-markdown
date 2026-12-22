@@ -22,6 +22,7 @@ let readingEpoch = 0;
 let resyncFrameId: number | null = null;
 let restoreOuterFrameId: number | null = null;
 let restoreInnerFrameId: number | null = null;
+let expectedProgrammaticScroll: { epoch: number; docId: string; top: number; left: number; requestedTop: number; requestedLeft: number } | null = null;
 
 function clearScheduledScrollFrames(): void {
     if (resyncFrameId !== null) { cancelAnimationFrame(resyncFrameId); resyncFrameId = null; }
@@ -31,6 +32,7 @@ function clearScheduledScrollFrames(): void {
 
 export function cancelPendingReadingFrames(): void {
     ++readingEpoch;
+    expectedProgrammaticScroll = null;
     clearScheduledScrollFrames();
     if (saveTimer !== undefined) { clearTimeout(saveTimer); saveTimer = undefined; }
 }
@@ -43,11 +45,26 @@ function blocks(): HTMLElement[] {
     }
     return Array.from(root.children).filter((el): el is HTMLElement=>el instanceof HTMLElement);
 }
+const FINGERPRINT_BLOCK_SELECTOR = 'p,div,li,tr,td,th,h1,h2,h3,h4,h5,h6,blockquote,pre,dt,dd';
+
 function fingerprint(element: HTMLElement): string {
     let text='';
+    let lastBlockHost: Element | null = null;
     const walker=document.createTreeWalker(element,NodeFilter.SHOW_TEXT,{acceptNode:node=>node.parentElement?.closest('style,script,.diagram-tools,.block-copy-tools,.error-feedback-controls')?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_ACCEPT});
     let node:Node | null;
-    while(text.length<4096 && (node=walker.nextNode()))text+=' '+node.textContent;
+    while(text.length<4096 && (node=walker.nextNode())){
+        const chunk = node.textContent || '';
+        if (!chunk) continue;
+        // Avoid inserting synthetic spaces at renderer-created inline boundaries (e.g. Find
+        // highlighting splitting `alphabet` into `al` + `pha` + `bet`), separating only distinct
+        // block descendants when needed (W9-14).
+        const host = node.parentElement?.closest(FINGERPRINT_BLOCK_SELECTOR) ?? element;
+        if (text && lastBlockHost && host !== lastBlockHost && !/\s$/.test(text) && !/^\s/.test(chunk)) {
+            text += ' ';
+        }
+        text += chunk;
+        lastBlockHost = host;
+    }
     let value=2166136261;
     for(const c of text.replace(/\s+/g,' ').trim().slice(0,4096))value=Math.imul(value^c.charCodeAt(0),16777619);
     return (value>>>0).toString(16);
@@ -113,14 +130,31 @@ export function resyncScrollPosition(): void {
     const expectedEpoch = readingEpoch;
     const expectedDocId = documentId;
     const y=window.scrollY, x=window.scrollX;
+    const nudgeY = y > 0 ? y - 1 : y + 1;
     resyncing = true;
-    window.scrollTo({top:y>0?y-1:y+1,left:x,behavior:'instant' as ScrollBehavior});
+    window.scrollTo({top:nudgeY,left:x,behavior:'instant' as ScrollBehavior});
+    expectedProgrammaticScroll = {
+        epoch: expectedEpoch,
+        docId: expectedDocId,
+        top: window.scrollY,
+        left: window.scrollX,
+        requestedTop: nudgeY,
+        requestedLeft: x,
+    };
     resyncing = false;
     resyncFrameId = requestAnimationFrame(()=>{
         resyncFrameId = null;
         if (readingEpoch !== expectedEpoch || documentId !== expectedDocId) return;
         resyncing = true;
         window.scrollTo({top:y,left:x,behavior:'instant' as ScrollBehavior});
+        expectedProgrammaticScroll = {
+            epoch: expectedEpoch,
+            docId: expectedDocId,
+            top: window.scrollY,
+            left: window.scrollX,
+            requestedTop: y,
+            requestedLeft: x,
+        };
         resyncing = false;
     });
 }
@@ -203,10 +237,18 @@ export function restoreReadingState(state: ReadingState): boolean {
     }
 
     clearScheduledScrollFrames();
-    if(target)window.scrollBy({top:readingRect(target).top-state.top,left:0,behavior:'instant' as ScrollBehavior});
-    else window.scrollTo({top:state.scrollY || 0,left:0,behavior:'instant' as ScrollBehavior});
     const expectedEpoch = readingEpoch;
     const expectedDocId = documentId;
+    if(target)window.scrollBy({top:readingRect(target).top-state.top,left:0,behavior:'instant' as ScrollBehavior});
+    else window.scrollTo({top:state.scrollY || 0,left:0,behavior:'instant' as ScrollBehavior});
+    expectedProgrammaticScroll = {
+        epoch: expectedEpoch,
+        docId: expectedDocId,
+        top: window.scrollY,
+        left: window.scrollX,
+        requestedTop: window.scrollY,
+        requestedLeft: window.scrollX,
+    };
     restoreOuterFrameId = requestAnimationFrame(()=>{
         restoreOuterFrameId = null;
         if (readingEpoch !== expectedEpoch || documentId !== expectedDocId) return;
@@ -242,7 +284,18 @@ export function saveReadingState(): void {
 }
 window.addEventListener('scroll',()=>{
     if (!restoring && !resyncing) {
-        clearScheduledScrollFrames();
+        const expected = expectedProgrammaticScroll;
+        const matchesProgrammatic = expected !== null
+            && expected.epoch === readingEpoch
+            && expected.docId === documentId
+            && (
+                (Math.abs(window.scrollY - expected.top) <= 0.5 && Math.abs(window.scrollX - expected.left) <= 0.5)
+                || (Math.abs(window.scrollY - expected.requestedTop) <= 0.5 && Math.abs(window.scrollX - expected.requestedLeft) <= 0.5)
+            );
+        expectedProgrammaticScroll = null;
+        if (!matchesProgrammatic) {
+            clearScheduledScrollFrames();
+        }
     }
     clearTimeout(saveTimer);
     saveTimer=setTimeout(saveReadingState,200);

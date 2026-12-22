@@ -1,7 +1,15 @@
 /* Compact inline error actions: executable recovery, direct safe report, and optional review dialog. */
 .error-feedback-region { position: relative; box-sizing: border-box; min-width: 0; max-width: 100%; min-height: 26px; padding-top: 28px; }
 .error-feedback-region-inline { display: inline-block; max-width: 100%; vertical-align: baseline; }
+.error-feedback-region-multi { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; padding-top: 0; }
+.error-feedback-region-inline.error-feedback-region-multi { display: inline-flex; }
+.error-feedback-region-multi > .error-feedback-controls { position: static; width: 100%; }
 .error-feedback-controls { position: absolute; top: 0; right: 0; z-index: 20; max-width: 100%; font: 13px/1.5 system-ui; text-align: start; display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px; }
+.error-feedback-hint {
+    display: inline-block; padding: 2px 6px; border-radius: 4px;
+    background: rgba(189, 36, 36, 0.08); color: #bd2424; font: 500 12px/18px system-ui;
+    white-space: normal; max-width: 100%;
+}
 .error-feedback-controls > button {
     -webkit-appearance: none; appearance: none;
     display: inline-flex; align-items: center; justify-content: center; gap: 3px;
@@ -29,9 +37,12 @@
 }
 @media (prefers-color-scheme: dark) {
     :root:not([data-theme="default"]) .error-feedback-controls > button,
+    :root:not([data-theme="default"]) .error-feedback-hint,
     :root:not([data-theme="default"]) .error-feedback-fallback { color: #ff7777; }
 }
 [data-theme="dark"] .error-feedback-controls > button,
+[data-theme="dark"] .error-feedback-hint,
 [data-theme="dark"] .error-feedback-fallback { color: #ff7777; }
 [data-theme="default"] .error-feedback-controls > button,
+[data-theme="default"] .error-feedback-hint,
 [data-theme="default"] .error-feedback-fallback { color: #bd2424; }

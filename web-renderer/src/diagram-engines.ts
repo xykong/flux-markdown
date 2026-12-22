@@ -19,15 +19,34 @@ interface VegaBackgroundPolicy {
     isOpaque: boolean;
 }
 
+function isZeroCSSAlpha(raw: string): boolean {
+    const trimmed = raw.trim();
+    if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?%?$/i.test(trimmed)) return false;
+    const numeric = Number(trimmed.endsWith('%') ? trimmed.slice(0, -1) : trimmed);
+    return Number.isFinite(numeric) && numeric <= 0;
+}
+
 function isTransparentBackgroundValue(value: unknown): boolean {
     if (value === null) return true;
     if (typeof value !== 'string') return false;
     const v = value.trim().toLowerCase();
     if (!v || v === 'transparent' || v === 'none') return true;
-    if (/^rgba\(\s*[^,]+,\s*[^,]+,\s*[^,]+,\s*0(?:\.0+)?\s*\)$/.test(v)) return true;
-    if (/^hsla\(\s*[^,]+,\s*[^,]+,\s*[^,]+,\s*0(?:\.0+)?\s*\)$/.test(v)) return true;
     if (/^#(?:[0-9a-f]{3}0|[0-9a-f]{6}00)$/.test(v)) return true;
-    if (/^(?:rgb|hsl)\(\s*[^/]+\/\s*0(?:\.0+)?%?\s*\)$/.test(v)) return true;
+    const fnMatch = /^(rgba?|hsla?|hwb|ok?(?:lab|lch)|color)\(([^()]+)\)$/.exec(v);
+    if (!fnMatch) return false;
+    const fn = fnMatch[1];
+    const args = fnMatch[2].trim();
+    const slashIdx = args.indexOf('/');
+    if (slashIdx >= 0) {
+        if (args.indexOf('/', slashIdx + 1) >= 0) return false;
+        return isZeroCSSAlpha(args.slice(slashIdx + 1));
+    }
+    if ((fn === 'rgb' || fn === 'rgba' || fn === 'hsl' || fn === 'hsla') && args.includes(',')) {
+        const parts = args.split(',');
+        if (parts.length === 4) {
+            return isZeroCSSAlpha(parts[3]);
+        }
+    }
     return false;
 }
 
@@ -609,7 +628,9 @@ export async function renderGraphvizDiagrams(
         if (!isCurrent()) return;
         const pre = block.parentElement;
         if (!pre || !pre.isConnected) continue;
-        const src = (block.textContent || '').trim();
+        const rawSrc = block.textContent || '';
+        const src = rawSrc.trim();
+        const lang = block.classList.contains('language-graphviz') ? 'graphviz' : 'dot';
         if (!src) {
             if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, isCurrent)) return;
             if (!isCurrent() || !pre.isConnected) continue;
@@ -629,6 +650,7 @@ export async function renderGraphvizDiagrams(
             if (!pre.isConnected) continue;
             const wrapper = document.createElement('div');
             wrapper.className = 'graphviz-diagram';
+            rememberDiagramSource(wrapper, lang, rawSrc);
             wrapper.innerHTML = sanitizeDiagramHTML(svgStr);
             if (!wrapper.querySelector('svg')) {
                 const errDiv = document.createElement('div');
@@ -676,6 +698,7 @@ export async function renderTypstDiagrams(
         for (const placeholder of typstPlaceholders) {
             if (!isCurrent()) return;
             const source = placeholder.getAttribute('data-typst-source') || '';
+            const lang = placeholder.getAttribute('data-typst-lang') || 'typst';
             try {
                 const rendered = await renderTypstBlock(source, context, outputDiv, isCurrent);
                 if (!isCurrent()) return;
@@ -684,6 +707,7 @@ export async function renderTypstDiagrams(
                 if (!isCurrent()) return;
                 block.innerHTML = rendered;
                 block.querySelectorAll('.typst-error').forEach(el => markRendererOwned(el, 'error-node'));
+                rememberDiagramSource(block, lang, source);
                 const fence = placeholder.closest('pre');
                 if (fence) {
                     copySourceRange(fence, block);

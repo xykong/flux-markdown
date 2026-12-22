@@ -319,6 +319,22 @@ export function mapMatchesToSegments(
     return mapped;
 }
 
+function advanceZeroLengthRegexIndex(regex: RegExp, text: string): void {
+    const index = regex.lastIndex;
+    if (index >= text.length) {
+        regex.lastIndex = text.length + 1;
+        return;
+    }
+    if (regex.unicode) {
+        const cp = text.codePointAt(index);
+        if (cp !== undefined && cp > 0xffff) {
+            regex.lastIndex = index + 2;
+            return;
+        }
+    }
+    regex.lastIndex = index + 1;
+}
+
 export class SearchEngine {
     private matches: SearchMatch[] = [];
     private currentIndex: number = -1;
@@ -497,7 +513,7 @@ export class SearchEngine {
                 if (endOffset > startOffset && (!enforceWholeWord || matchesWholeWordBoundary(runText, startOffset, endOffset, getCache))) {
                     matchedRanges.push({ startOffset, endOffset });
                 }
-                if (match.index === regex.lastIndex) regex.lastIndex++;
+                if (match.index === regex.lastIndex) advanceZeroLengthRegexIndex(regex, runText);
                 match = regex.exec(runText);
             }
             for (const spans of mapMatchesToSegments(runSegments, matchedRanges)) {
@@ -548,7 +564,7 @@ export class SearchEngine {
                                 index: matchIndex++,
                             });
                         }
-                        if (match.index === regex.lastIndex) regex.lastIndex++;
+                        if (match.index === regex.lastIndex) advanceZeroLengthRegexIndex(regex, text);
                         match = regex.exec(text);
                     }
                 }
@@ -591,7 +607,7 @@ export class SearchEngine {
                     matched = true;
                     break;
                 }
-                if (m.index === regex.lastIndex) regex.lastIndex++;
+                if (m.index === regex.lastIndex) advanceZeroLengthRegexIndex(regex, source);
             }
             if (!matched) return;
             matches.push({

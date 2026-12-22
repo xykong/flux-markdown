@@ -51,6 +51,14 @@ html[data-line-numbers="true"] #markdown-preview:not(.source-mode) > .math-copy-
   content: attr(data-gutter-line);
 }
 
+/* Bounded tail windows without a verified absolute line count label lines as window-relative (+N) (Q9-09). */
+html[data-line-numbers="true"][data-line-numbers-relative="true"] #markdown-preview:not(.source-mode) > [data-source-line]::before {
+  content: "+" attr(data-source-line);
+}
+html[data-line-numbers="true"][data-line-numbers-relative="true"] #markdown-preview:not(.source-mode) > .math-copy-host[data-gutter-line]::before {
+  content: "+" attr(data-gutter-line);
+}
+
 @media print {
   html[data-line-numbers="true"] #markdown-preview:not(.source-mode) > .math-copy-host[data-gutter-line]::before {
     display: none;

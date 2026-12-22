@@ -125,17 +125,18 @@ function freezeBackgroundOnAnimationEnd(el: HTMLElement, color: string, animatio
 }
 
 /** Builds clean static source HTML for exports/printing with zero diff history or deleted rows. */
-export function buildCleanStaticSourceHTML(text: string, theme: string, lineOffset = 0): string {
+export function buildCleanStaticSourceHTML(text: string, theme: string, lineOffset = 0, relativeLines = false): string {
   const themeClass = theme === 'dark' ? 'source-view-dark' : 'source-view-light';
   // Match computeLineDiff(..., { sourceView: true }) line-ending normalization for CRLF/CR parity.
   const normalized = text.replace(/\r\n?/g, '\n');
   const lines = normalized.split('\n');
   let gutterHtml = '';
   let contentHtml = '';
+  const linePrefix = relativeLines ? '+' : '';
   for (let i = 0; i < lines.length; i++) {
     const lineNum = lineOffset + i + 1;
     const escaped = escapeHtml(lines[i]);
-    gutterHtml += `<span class="source-diff-line-num">${lineNum}</span>`;
+    gutterHtml += `<span class="source-diff-line-num">${linePrefix}${lineNum}</span>`;
     contentHtml += `<div class="source-diff-line" data-source-line="${lineNum}" data-source-line-end="${lineNum}">${escaped || '\n'}</div>`;
   }
   return `<div class="source-diff-wrap ${themeClass}">` +
@@ -148,15 +149,16 @@ export function buildCleanStaticSourceHTML(text: string, theme: string, lineOffs
  * Builds a wrapping row-aligned Source View print layout so long lines wrap cleanly across
  * printed PDF pages without clipping AND each line number stays aligned to its variable-height row.
  */
-export function buildPrintableSourceHTML(text: string, theme: string, showGutter = true, lineOffset = 0): string {
+export function buildPrintableSourceHTML(text: string, theme: string, showGutter = true, lineOffset = 0, relativeLines = false): string {
   const themeClass = theme === 'dark' ? 'source-view-dark' : 'source-view-light';
   const normalized = text.replace(/\r\n?/g, '\n');
   const lines = normalized.split('\n');
   let rowsHtml = '';
+  const linePrefix = relativeLines ? '+' : '';
   for (let i = 0; i < lines.length; i++) {
     const lineNum = lineOffset + i + 1;
     const escaped = escapeHtml(lines[i]);
-    const gutterCell = showGutter ? `<span class="source-print-num">${lineNum}</span>` : '';
+    const gutterCell = showGutter ? `<span class="source-print-num">${linePrefix}${lineNum}</span>` : '';
     rowsHtml += `<div class="source-print-row" data-source-line="${lineNum}" data-source-line-end="${lineNum}">` +
       `${gutterCell}<span class="source-print-code">${escaped || '\u00a0'}</span></div>`;
   }
@@ -164,14 +166,16 @@ export function buildPrintableSourceHTML(text: string, theme: string, showGutter
 }
 
 export class DiffAnimator {
-  buildSourceHTML(diffs: LineDiff[], theme: string): string {
+  buildSourceHTML(diffs: LineDiff[], theme: string, relativeLines = false): string {
     const themeClass = theme === 'dark' ? 'source-view-dark' : 'source-view-light';
     let gutterHtml = '';
     let contentHtml = '';
     let staggerIdx = 0;
+    const linePrefix = relativeLines ? '+' : '';
 
     for (const diff of diffs) {
-      const lineNum = diff.newLineNumber ?? diff.oldLineNumber ?? '';
+      const rawLineNum = diff.newLineNumber ?? diff.oldLineNumber;
+      const lineNum = rawLineNum != null ? `${linePrefix}${rawLineNum}` : '';
       let gutterClass = 'source-diff-line-num';
       let contentClass = 'source-diff-line';
       let badge = '';
@@ -334,10 +338,15 @@ export class DiffAnimator {
 
     // Place at most one valid block-level marker per deleted-above line at its most specific
     // valid structural boundary (never duplicating across ancestors or inserting divs inside tables/lists).
+    // When a removal precedes an unmapped blank line, attach to the next mapped block or fall back
+    // to a trailing deletion marker when no mapped block follows (W9-23).
     const placedBeforeAnchors = new Set<HTMLElement>();
     for (const targetNewLn of newLinesWithDeletedAbove) {
       let bestEl: HTMLElement | null = null;
       let bestSpan = Number.POSITIVE_INFINITY;
+      let nextEl: HTMLElement | null = null;
+      let nextStartLine = Number.POSITIVE_INFINITY;
+      let nextSpan = Number.POSITIVE_INFINITY;
       for (const el of elements) {
         const startAttr = el.getAttribute('data-source-line');
         if (!startAttr) continue;
@@ -345,16 +354,29 @@ export class DiffAnimator {
         if (isNaN(startLine)) continue;
         const endAttr = el.getAttribute('data-source-line-end');
         const endLine = endAttr ? parseInt(endAttr, 10) : startLine;
+        const span = Math.max(startLine, endLine) - startLine;
         if (startLine <= targetNewLn && targetNewLn <= Math.max(startLine, endLine)) {
-          const span = Math.max(startLine, endLine) - startLine;
           if (span < bestSpan || (span === bestSpan && bestEl && bestEl.contains(el))) {
             bestEl = el;
             bestSpan = span;
           }
+        } else if (startLine > targetNewLn) {
+          if (
+            startLine < nextStartLine ||
+            (startLine === nextStartLine && (span < nextSpan || (span === nextSpan && nextEl && nextEl.contains(el))))
+          ) {
+            nextEl = el;
+            nextStartLine = startLine;
+            nextSpan = span;
+          }
         }
       }
-      if (!bestEl) continue;
-      const anchor = validMarkerAnchor(bestEl);
+      const chosen = bestEl ?? nextEl;
+      if (!chosen) {
+        hasTrailingDeletion = true;
+        continue;
+      }
+      const anchor = validMarkerAnchor(chosen);
       if (!anchor || placedBeforeAnchors.has(anchor)) continue;
       placedBeforeAnchors.add(anchor);
       const marker = document.createElement('div');

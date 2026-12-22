@@ -59,6 +59,10 @@ function applySVGViewFragment(svg: SVGSVGElement, rawFragment: string): boolean 
                 svg.setAttribute('viewBox', nums.join(' '));
                 svg.setAttribute('width', String(nums[2]));
                 svg.setAttribute('height', String(nums[3]));
+                svg.style.removeProperty('width');
+                svg.style.removeProperty('height');
+                svg.style.setProperty('width', `${nums[2]}px`);
+                svg.style.setProperty('height', `${nums[3]}px`);
                 applied = true;
                 continue;
             }
@@ -84,6 +88,10 @@ function applySVGViewFragment(svg: SVGSVGElement, rawFragment: string): boolean 
     svg.setAttribute('viewBox', nums.join(' '));
     svg.setAttribute('width', String(nums[2]));
     svg.setAttribute('height', String(nums[3]));
+    svg.style.removeProperty('width');
+    svg.style.removeProperty('height');
+    svg.style.setProperty('width', `${nums[2]}px`);
+    svg.style.setProperty('height', `${nums[3]}px`);
     const par = matchingView.getAttribute('preserveAspectRatio');
     if (par) svg.setAttribute('preserveAspectRatio', par);
     return true;

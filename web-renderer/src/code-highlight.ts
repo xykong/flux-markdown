@@ -124,7 +124,15 @@ const GITHUB_DARK_OVERRIDE = `html[data-theme="dark"][data-code-theme="github"] 
 
 export function applyCodeTheme(theme: string): void {
     const styleId = 'hljs-override-theme';
-    let styleEl = document.getElementById(styleId) as HTMLStyleElement | null;
+    // Resolve only a renderer-managed <style> inside document.head so a document heading
+    // with a colliding ID can never hijack or discard the theme stylesheet (W9-24).
+    let styleEl: HTMLStyleElement | null = null;
+    for (const child of Array.from(document.head.children)) {
+        if (child instanceof HTMLStyleElement && child.id === styleId) {
+            styleEl = child;
+            break;
+        }
+    }
     const css = HLJS_THEMES.get(theme);
     if (css) {
         document.documentElement.setAttribute('data-code-theme', theme);

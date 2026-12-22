@@ -97,6 +97,7 @@ describe('error surface coverage', () => {
         document.body.innerHTML='<span class="math-error math-resource-unsupported">SENSITIVE-MATH</span>';
         const stop=installErrorFeedback(document.body);
         const controls=document.querySelector('.error-feedback-controls')!;
+        expect(controls.querySelector('.error-feedback-hint')?.textContent).toContain(hint);
         expect(controls.querySelector('[data-feedback-action="recover"]')?.textContent).toBe(recovery);
         expect(controls.querySelector('[data-feedback-action="report"]')).not.toBeNull();
         expect(controls.querySelector('[data-feedback-action="inspect"]')).not.toBeNull();

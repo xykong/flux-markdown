@@ -1,7 +1,7 @@
 import { workflowLabels } from './reading-workflow-ui';
 import { currentRendererLanguage, type SupportedLanguage } from './renderer-strings';
 import { isPlainTab } from './keyboard-shortcuts';
-import { closeDiagramFocus } from './diagram-focus';
+import { closeDiagramFocus, isDiagramFocusOpen } from './diagram-focus';
 import { escapeHtml } from './frontmatter';
 const FIRST_RUN_KEY = 'fluxmd-help-shown-v1';
 const CMD_HOLD_DELAY_MS = 2000;
@@ -332,6 +332,7 @@ export class HelpOverlay {
     private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
     private keyupHandler: ((e: KeyboardEvent) => void) | null = null;
     private blurHandler: (() => void) | null = null;
+    private overlayChangeHandler: (() => void) | null = null;
     private previousFocus: HTMLElement | null = null;
     private shieldedSiblings: Array<{ el: Element; prevAriaHidden: string | null }> = [];
     private renderedLang: Lang | null = null;
@@ -533,10 +534,19 @@ export class HelpOverlay {
         };
 
         this.blurHandler = () => this.cancelCmdHold();
+        this.overlayChangeHandler = () => {
+            if (isDiagramFocusOpen()) this.dismissToast();
+        };
 
         document.addEventListener('keydown', this.keydownHandler, true);
         document.addEventListener('keyup', this.keyupHandler);
         window.addEventListener('blur', this.blurHandler);
+        document.addEventListener('flux-overlay-changed', this.overlayChangeHandler);
+    }
+
+    private clearToastTimers(): void {
+        for (const timer of this.toastTimers) clearTimeout(timer);
+        this.toastTimers = [];
     }
 
     private showFirstRunToast(): void {
@@ -550,6 +560,8 @@ export class HelpOverlay {
     }
 
     private mountToast(): void {
+        // Do not mount the first-run tip while Help or Diagram Focus owns modal focus (W9-26).
+        if (this.isVisible || isDiagramFocusOpen() || !this.overlayEl) return;
         const lang = detectLang();
         const s = STRINGS[lang];
         const toast = document.createElement('div');
@@ -572,11 +584,14 @@ export class HelpOverlay {
     }
 
     private dismissToast(): void {
+        // Always cancel any pending first-run mount timer even before the toast exists (W9-26).
+        this.clearToastTimers();
         if (!this.toastEl) return;
-        this.toastEl.classList.remove('help-toast-visible');
+        const toast = this.toastEl;
+        toast.classList.remove('help-toast-visible');
         this.toastTimers.push(setTimeout(() => {
-            this.toastEl?.remove();
-            this.toastEl = null;
+            toast.remove();
+            if (this.toastEl === toast) this.toastEl = null;
         }, 400));
     }
 
@@ -639,14 +654,15 @@ export class HelpOverlay {
     public dispose(): void {
         this.unshieldBackground();
         this.cancelCmdHold();
-        for (const timer of this.toastTimers) clearTimeout(timer);
-        this.toastTimers = [];
+        this.clearToastTimers();
         if (this.keydownHandler) document.removeEventListener('keydown', this.keydownHandler, true);
         if (this.keyupHandler) document.removeEventListener('keyup', this.keyupHandler);
         if (this.blurHandler) window.removeEventListener('blur', this.blurHandler);
+        if (this.overlayChangeHandler) document.removeEventListener('flux-overlay-changed', this.overlayChangeHandler);
         this.keydownHandler = null;
         this.keyupHandler = null;
         this.blurHandler = null;
+        this.overlayChangeHandler = null;
         this.overlayEl?.remove();
         this.overlayEl = null;
         this.toastEl?.remove();

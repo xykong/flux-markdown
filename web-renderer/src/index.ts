@@ -114,7 +114,7 @@ import abbreviations from 'markdown-it-abbr';
 import insertions from 'markdown-it-ins';
 
 import { findSourceLineTarget, type DocumentPosition } from './position-navigation';
-import { extractHeadings, buildHeadingTree, headingSlug, safeHeadingDomId, type HeadingNode } from './outline';
+import { extractHeadings, buildHeadingTree, headingSlug, isShellReservedId, safeHeadingDomId, type HeadingNode } from './outline';
 import { TableOfContents } from './table-of-contents';
 import { ReadingStatus } from './reading-status';
 import {
@@ -233,7 +233,13 @@ window.addEventListener('beforeprint', () => {
         if (tsvFragment) {
             root.appendChild(tsvFragment);
         } else {
-            root.innerHTML = buildPrintableSourceHTML(sourceSnap.text, sourceSnap.theme, lastShowLineNumbers, sourceSnap.sourceLineStart ?? 0);
+            root.innerHTML = buildPrintableSourceHTML(
+                sourceSnap.text,
+                sourceSnap.theme,
+                lastShowLineNumbers,
+                sourceSnap.sourceLineStart ?? 0,
+                sourceSnap.sourceLineStartUnknown === true
+            );
         }
         restoreSourcePrint = () => {
             if (!isSamePrintDoc()) return;
@@ -364,7 +370,7 @@ function buildMd(enableTypst = true): MarkdownIt {
 
             // Typst math blocks — render as placeholder, post-processed async
             if (enableTypst && (lang === 'typst' || lang === 'typst-math')) {
-                return '<div class="typst-placeholder" data-typst-source="' +
+                return '<div class="typst-placeholder" data-typst-lang="' + escapeHtml(lang) + '" data-typst-source="' +
                     escapeHtml(str).replace(/\n/g, '&#10;') +
                     '"><div class="typst-loading">' + rendererLabels().typstLoading + '</div></div>';
             }
@@ -679,17 +685,20 @@ function hashStringComplete(value: string): string {
 }
 
 function computeImageSignature(options: RenderOptions): string {
+    // Include BOTH imageAliases/imageAssets AND imageData so mixed-map callers invalidate Follow
+    // reuse whenever fallback imageData bytes change (W9-02).
     const parts: string[] = [];
     if (options.imageAssets && options.imageAliases) {
         for (const key of Object.keys(options.imageAliases).sort()) {
             const id = options.imageAliases[key];
             const val = id ? options.imageAssets[id] || '' : '';
-            parts.push(`${key}=${hashStringComplete(val)}`);
+            parts.push(`a:${key}=${hashStringComplete(val)}`);
         }
-    } else if (options.imageData) {
+    }
+    if (options.imageData) {
         for (const key of Object.keys(options.imageData).sort()) {
             const val = options.imageData[key] || '';
-            parts.push(`${key}=${hashStringComplete(val)}`);
+            parts.push(`d:${key}=${hashStringComplete(val)}`);
         }
     }
     return parts.join('|');
@@ -736,9 +745,10 @@ function reusableSnapshot(
     if (!snapshot || !restart || snapshot.key !== key || snapshot.hasDefinitions || snapshot.hasUnresolvedPrefixContext || snapshot.prefix !== prefix || !text.startsWith(snapshot.text)) return undefined;
     // Reject incremental reuse if kept diagrams were rendered under a different theme (W5-02).
     if (snapshot.renderedTheme !== undefined && snapshot.renderedTheme !== currentTheme) return undefined;
-    // If image assets/bytes changed OR scheme-backed images need a fresh renderVersion cache-bust, fall back to a full render.
+    // If image assets/bytes changed OR scheme-backed images changed renderVersion (in either direction:
+    // defined->absent or absent->defined), fall back to a full render (W9-22).
     if ((snapshot.imageSignature ?? '') !== imageSig) return undefined;
-    if (snapshot.hasSchemeImages && renderVersion !== undefined && snapshot.renderVersion !== renderVersion) return undefined;
+    if (snapshot.hasSchemeImages && (snapshot.renderVersion ?? undefined) !== (renderVersion ?? undefined)) return undefined;
     if (snapshot.firstMathLine !== undefined && snapshot.firstMathLine <= restart.line) return undefined;
     return blockElement(root, restart.line + 1, true) ? { ...snapshot, restart } : undefined;
 }
@@ -810,7 +820,7 @@ window.lastRenderStatus = (): RenderStatusSnapshot => ({
     tsvTruncated: lastTsvTruncated,
 });
 
-window.waitForExportReady = async (timeoutMs = 15000) => {
+async function waitForExportReadyInternal(timeoutMs = 15000, requireCompletedRender = false): Promise<void> {
     const generation = renderGeneration;
     const expectedThemeRev = themeRevision;
     const signal = activeExportAbort.signal;
@@ -857,6 +867,9 @@ window.waitForExportReady = async (timeoutMs = 15000) => {
         if (renderStatus === 'pending') {
             throw new Error('Cannot export: document rendering did not complete');
         }
+        if (requireCompletedRender && (renderStatus !== 'completed' || completedRenderGeneration !== generation || completedRenderGeneration <= 0)) {
+            throw new Error('Cannot export: document rendering did not complete');
+        }
         const requireOwned = renderStatus === 'completed';
         await waitForExportReady(Math.max(1, timeoutMs - (Date.now() - started)), checkCurrent, requireOwned, signal);
         checkCurrent();
@@ -867,8 +880,9 @@ window.waitForExportReady = async (timeoutMs = 15000) => {
         if (timer !== undefined) clearTimeout(timer);
         if (onAbort) signal.removeEventListener('abort', onAbort);
     }
-};
-window.prepareExport = () => { closeDiagramFocus(); return prepareExport(() => window.waitForExportReady()); };
+}
+window.waitForExportReady = (timeoutMs = 15000) => waitForExportReadyInternal(timeoutMs, false);
+window.prepareExport = () => { closeDiagramFocus(); return prepareExport(() => waitForExportReadyInternal(15000, true)); };
 window.waitForRenderComplete = async () => {
     const generation = renderGeneration;
     await currentRender;
@@ -1343,6 +1357,7 @@ function initializeShell(options: RenderOptions, outputDiv: HTMLElement): boolea
     currentContext = options.context ?? currentContext ?? 'app';
     window.__fluxContext = currentContext;
     document.documentElement.setAttribute('data-context', currentContext);
+    document.documentElement.setAttribute('data-can-open-in-host-app', options.canOpenInHostApp === false ? 'false' : 'true');
 
     if (options.contentsSide !== undefined) window.setContentsSide(options.contentsSide);
 
@@ -1437,7 +1452,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         if (!followCapable || followFile?.status().active !== true || !base ||
             base.text.length !== options.followAppendBase || base.key !== followKey(options) ||
             (base.imageSignature ?? '') !== imgSig ||
-            (base.hasSchemeImages && options.renderVersion !== undefined && base.renderVersion !== options.renderVersion) ||
+            (base.hasSchemeImages && (base.renderVersion ?? undefined) !== (options.renderVersion ?? undefined)) ||
             base.hasUnresolvedPrefixContext) {
             return { needsFullRender: true };
         }
@@ -1564,7 +1579,9 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             return;
         }
         const windowLine = options.sourceLineStart ?? 0;
-        const suppressFrontMatter = windowLine > 0 || options.windowStartsAfterByteZero === true;
+        const unknownLineOffset = options.sourceLineStartUnknown === true;
+        document.documentElement.setAttribute('data-line-numbers-relative', unknownLineOffset ? 'true' : 'false');
+        const suppressFrontMatter = windowLine > 0 || options.windowStartsAfterByteZero === true || unknownLineOffset;
         const fm = suppressFrontMatter ? { yaml: null, body: text, closingLine: undefined } : extractFrontMatter(text);
         const { yaml, body } = fm;
         const sourceLineOffset = windowLine + (body.length === 0 && fm.closingLine !== undefined
@@ -1652,6 +1669,69 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         }
         const documentFragment = batches.length ? renderBatch(0) :
             sanitizeDocumentFragment((previous ? '' : frontMatterHtml) + parser.renderer.render(tokens, parser.options, environment));
+
+        // Allocate collision-free footnote item/ref IDs whenever a heading or authored element
+        // already uses `fn1` / `fnref1`, updating both link directions atomically (W9-13).
+        const footnoteSection = documentFragment.querySelector('section.footnotes');
+        if (footnoteSection) {
+            const fnItems = Array.from(footnoteSection.querySelectorAll<HTMLElement>('li.footnote-item[id]'));
+            const fnRefAnchors = Array.from(documentFragment.querySelectorAll<HTMLAnchorElement>('sup.footnote-ref > a[id]'));
+            const fnOwnedSet = new Set<Element>([...fnItems, ...fnRefAnchors]);
+            const usedIds = new Set<string>();
+            documentFragment.querySelectorAll<HTMLElement>('[id], [data-heading-slug]').forEach(el => {
+                if (fnOwnedSet.has(el)) return;
+                const id = el.getAttribute('id');
+                if (id) usedIds.add(id);
+                const slug = el.getAttribute('data-heading-slug');
+                if (slug) usedIds.add(slug);
+            });
+            const assignedFnIds = new Set<string>();
+            const allocateUniqueFootnoteId = (base: string): string => {
+                if (!usedIds.has(base) && !assignedFnIds.has(base) && !isShellReservedId(base)) {
+                    assignedFnIds.add(base);
+                    return base;
+                }
+                let candidate = `${base}-footnote`;
+                let suffix = 2;
+                while (usedIds.has(candidate) || assignedFnIds.has(candidate) || isShellReservedId(candidate)) {
+                    candidate = `${base}-footnote-${suffix++}`;
+                }
+                assignedFnIds.add(candidate);
+                return candidate;
+            };
+            const fnItemRemap = new Map<string, string>();
+            for (const item of fnItems) {
+                const oldId = item.id;
+                const newId = allocateUniqueFootnoteId(oldId);
+                if (newId !== oldId) {
+                    item.id = newId;
+                    fnItemRemap.set(oldId, newId);
+                }
+            }
+            if (fnItemRemap.size > 0) {
+                for (const refLink of Array.from(documentFragment.querySelectorAll<HTMLAnchorElement>('sup.footnote-ref > a[href^="#"]'))) {
+                    const dest = (refLink.getAttribute('href') || '').slice(1);
+                    const mapped = fnItemRemap.get(dest);
+                    if (mapped) refLink.setAttribute('href', `#${mapped}`);
+                }
+            }
+            const fnRefRemap = new Map<string, string>();
+            for (const refAnchor of fnRefAnchors) {
+                const oldId = refAnchor.id;
+                const newId = allocateUniqueFootnoteId(oldId);
+                if (newId !== oldId) {
+                    refAnchor.id = newId;
+                    fnRefRemap.set(oldId, newId);
+                }
+            }
+            if (fnRefRemap.size > 0) {
+                for (const backref of Array.from(footnoteSection.querySelectorAll<HTMLAnchorElement>('a.footnote-backref[href^="#"]'))) {
+                    const dest = (backref.getAttribute('href') || '').slice(1);
+                    const mapped = fnRefRemap.get(dest);
+                    if (mapped) backref.setAttribute('href', `#${mapped}`);
+                }
+            }
+        }
 
         if (options.enableKatex !== false) {
             documentFragment.querySelectorAll('math').forEach(math => {
@@ -2158,6 +2238,8 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
 
     const docFormat = options.format === 'tsv' ? 'tsv' : 'markdown';
     const windowLine = options.sourceLineStart ?? 0;
+    const unknownLineOffset = options.sourceLineStartUnknown === true;
+    document.documentElement.setAttribute('data-line-numbers-relative', unknownLineOffset ? 'true' : 'false');
     document.documentElement.dataset.documentFormat = docFormat;
     setViewModeAttribute('source');
     setActiveSourceSnapshot({
@@ -2166,6 +2248,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         format: docFormat,
         isTruncated: options.isTruncated === true,
         sourceLineStart: windowLine,
+        sourceLineStartUnknown: unknownLineOffset,
     });
 
     lastTsvLimited = false;
@@ -2205,12 +2288,12 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             oldLineNumber: diff.oldLineNumber === null ? null : diff.oldLineNumber + windowLine,
             newLineNumber: diff.newLineNumber === null ? null : diff.newLineNumber + windowLine,
         });
-        outputDiv.innerHTML = diffAnimator.buildSourceHTML(diffs, theme);
+        outputDiv.innerHTML = diffAnimator.buildSourceHTML(diffs, theme, unknownLineOffset);
         diffAnimator.attachSourceMarkListeners(outputDiv);
         publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
         blockquoteCollapse?.reset();
         updateReadingControlsLayout();
-        const suppressFrontMatter = windowLine > 0 || options.windowStartsAfterByteZero === true;
+        const suppressFrontMatter = windowLine > 0 || options.windowStartsAfterByteZero === true || unknownLineOffset;
         const prefix = suppressFrontMatter ? { yaml: null, body: text, closingLine: undefined } : extractFrontMatter(text);
         const sourceTokens = getSourceParser(options.enableEmoji !== false).parse(prefix.body, {});
         const offset = windowLine + (prefix.body.length === 0 && prefix.closingLine !== undefined
@@ -2328,6 +2411,10 @@ function classifyClickScheme(href: string): string {
     return 'relative';
 }
 
+function isMathReferenceAnchor(anchorEl: Element): boolean {
+    return anchorEl.classList.contains('math-reference-link') || !!anchorEl.closest('.math-reference-links');
+}
+
 function handleAnchorClick(e: Event): void {
     const target = e.target as HTMLElement | null;
     // Never intercept renderer-owned feedback, copy, or diagram controls inside or adjacent to links.
@@ -2351,7 +2438,9 @@ function handleAnchorClick(e: Event): void {
         }
         const targetElement = findElementByAnchor(targetId);
         if (targetElement) {
-            const scrollTarget = anchorEl.classList.contains('math-reference-link')
+            // Promote BOTH standalone (.math-reference-link) and compound (.math-reference-links a)
+            // equation references to their complete enclosing formula (W9-25).
+            const scrollTarget = isMathReferenceAnchor(anchorEl)
                 ? targetElement.closest<HTMLElement>('.flux-math-source') || targetElement
                 : targetElement;
             jumpToReadingTarget(scrollTarget);
@@ -2455,6 +2544,7 @@ window.waitForSearchAvailable = function (timeoutMs = 60_000): Promise<boolean> 
     const boundedMs = Math.max(0, Math.min(timeoutMs, 120_000));
     return new Promise<boolean>(resolve => {
         let settled = false;
+        let microtaskPending = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
         const finish = (available: boolean) => {
             if (settled) return;
@@ -2464,7 +2554,16 @@ window.waitForSearchAvailable = function (timeoutMs = 60_000): Promise<boolean> 
             resolve(available);
         };
         const onOverlayChange = () => {
-            if (!window.isSearchBlockedByOverlay()) finish(true);
+            // Recheck in a microtask so synchronous modal-to-modal handoffs (e.g. Diagram Focus -> Help)
+            // do not wake Find during the transient gap between closing the old modal and opening the new one (W9-17).
+            if (settled || microtaskPending || window.isSearchBlockedByOverlay()) return;
+            microtaskPending = true;
+            Promise.resolve().then(() => {
+                microtaskPending = false;
+                if (!settled && !window.isSearchBlockedByOverlay()) {
+                    finish(true);
+                }
+            });
         };
         document.addEventListener('flux-overlay-changed', onOverlayChange);
         timer = setTimeout(() => finish(!window.isSearchBlockedByOverlay()), boundedMs);

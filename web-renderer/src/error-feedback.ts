@@ -1,6 +1,6 @@
 import './styles/error-feedback.css';
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
-import { currentRendererLanguage } from './renderer-strings';
+import { currentRendererLanguage, rendererLabels } from './renderer-strings';
 
 type ErrorKind = 'renderer' | 'source' | 'mermaid' | 'typst' | 'graphviz' | 'vega' | 'math' | 'search' | 'images' | 'copy';
 
@@ -169,6 +169,54 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
     }
     const externalControls = new Map<Element, ControlEntry>();
 
+    function syncRegionLayout(region: HTMLElement): void {
+        const groups = Array.from(region.children).filter(
+            (child): child is HTMLElement => child instanceof HTMLElement && child.classList.contains('error-feedback-controls')
+        );
+        const multi = groups.length > 1;
+        region.classList.toggle('error-feedback-region-multi', multi);
+        groups.forEach((group, idx) => {
+            if (multi) {
+                let owner: Element | undefined;
+                for (const [el, entry] of externalControls.entries()) {
+                    if (entry.controls === group) {
+                        owner = el;
+                        break;
+                    }
+                }
+                const alt = owner?.tagName === 'IMG' ? (owner.getAttribute('alt') || '').trim() : '';
+                group.setAttribute('role', 'group');
+                group.setAttribute('aria-label', alt || String(idx + 1));
+            } else {
+                group.removeAttribute('role');
+                group.removeAttribute('aria-label');
+            }
+        });
+    }
+
+    function quickLookRecoveryTitle(language: string): string {
+        if (document.documentElement.getAttribute('data-can-open-in-host-app') === 'false') {
+            const revealTitles: Record<string, string> = {
+                en: 'Reveal in Finder',
+                zh: '在 Finder 中显示',
+                de: 'Im Finder zeigen',
+                fr: 'Afficher dans le Finder',
+                es: 'Mostrar en el Finder',
+                ar: 'إظهار في فايندر',
+            };
+            return revealTitles[language] || revealTitles.en;
+        }
+        const openAppTitles: Record<string, string> = {
+            en: 'Open in FluxMarkdown',
+            zh: '在 FluxMarkdown 中打开',
+            de: 'In FluxMarkdown öffnen',
+            fr: 'Ouvrir dans FluxMarkdown',
+            es: 'Abrir en FluxMarkdown',
+            ar: 'فتح في FluxMarkdown',
+        };
+        return openAppTitles[language] || openAppTitles.en;
+    }
+
     function recoveryTitleFor(element: Element, kind: ErrorKind, reason: string, language: string): string | null {
         if (kind === 'images') {
             if (element.getAttribute('data-choose-image-folder') === 'true') {
@@ -185,15 +233,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             if (element.getAttribute('data-image-provenance') === 'local') {
                 const ctx = document.documentElement.getAttribute('data-context');
                 if (ctx === 'quicklook' || ctx === 'finder') {
-                    const openAppTitles: Record<string, string> = {
-                        en: 'Open in FluxMarkdown',
-                        zh: '在 FluxMarkdown 中打开',
-                        de: 'In FluxMarkdown öffnen',
-                        fr: 'Ouvrir dans FluxMarkdown',
-                        es: 'Abrir en FluxMarkdown',
-                        ar: 'فتح في FluxMarkdown',
-                    };
-                    return openAppTitles[language] || openAppTitles.en;
+                    return quickLookRecoveryTitle(language);
                 }
                 const openEditorTitles: Record<string, string> = {
                     en: 'Open in Editor',
@@ -221,15 +261,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         if (kind === 'mermaid' || kind === 'typst' || kind === 'graphviz' || kind === 'vega' || kind === 'math') {
             const ctx = document.documentElement.getAttribute('data-context');
             if (ctx === 'quicklook' || ctx === 'finder') {
-                const openAppTitles: Record<string, string> = {
-                    en: 'Open in FluxMarkdown',
-                    zh: '在 FluxMarkdown 中打开',
-                    de: 'In FluxMarkdown öffnen',
-                    fr: 'Ouvrir dans FluxMarkdown',
-                    es: 'Abrir en FluxMarkdown',
-                    ar: 'فتح في FluxMarkdown',
-                };
-                return openAppTitles[language] || openAppTitles.en;
+                return quickLookRecoveryTitle(language);
             }
             const openEditorTitles: Record<string, string> = {
                 en: 'Open in Editor',
@@ -242,6 +274,25 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             return openEditorTitles[language] || openEditorTitles.en;
         }
         return null;
+    }
+
+    function syncUnsupportedHint(element: Element, entry: ControlEntry): void {
+        const needsHint = entry.kind === 'math' && element.classList.contains('math-resource-unsupported');
+        const existingHint = entry.controls.querySelector<HTMLElement>('.error-feedback-hint');
+        if (needsHint) {
+            const hintText = rendererLabels().mathUnsupportedResource;
+            if (existingHint) {
+                existingHint.textContent = hintText;
+            } else {
+                const hintEl = document.createElement('span');
+                hintEl.className = 'error-feedback-hint';
+                hintEl.setAttribute('role', 'note');
+                hintEl.textContent = hintText;
+                entry.controls.insertBefore(hintEl, entry.controls.firstChild);
+            }
+        } else if (existingHint) {
+            existingHint.remove();
+        }
     }
 
     function syncRecoverButton(element: Element, entry: ControlEntry): void {
@@ -282,6 +333,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             entry.trigger.title = disclosureText;
             entry.trigger.setAttribute('aria-description', disclosureText);
         }
+        syncUnsupportedHint(element, entry);
         syncRecoverButton(element, entry);
     }
 
@@ -293,8 +345,12 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         externalControls.delete(element);
         attached.delete(element);
         claimedErrorElements.delete(element);
-        if (region.isConnected && region.classList.contains('error-feedback-region') && !region.querySelector('.error-feedback-controls')) {
-            region.replaceWith(...Array.from(region.childNodes));
+        if (region.isConnected && region.classList.contains('error-feedback-region')) {
+            if (!region.querySelector('.error-feedback-controls')) {
+                region.replaceWith(...Array.from(region.childNodes));
+            } else {
+                syncRegionLayout(region);
+            }
         }
     }
 
@@ -339,10 +395,11 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                     : mathReason || 'operationFailed';
 
         const group = kind + ':' + reason;
+        const relativeLineNumbers = document.documentElement.getAttribute('data-line-numbers-relative') === 'true';
         const sourceBlock = element.closest('[data-source-line]');
         const first = Number(element.getAttribute('data-math-first') ?? sourceBlock?.getAttribute('data-source-line'));
         const last = Number(element.getAttribute('data-math-last') ?? sourceBlock?.getAttribute('data-source-line-end'));
-        const sourceRange = Number.isInteger(first) && Number.isInteger(last) && first > 0 && last >= first && last - first < 100 && last <= 100000000
+        const sourceRange = !relativeLineNumbers && Number.isInteger(first) && Number.isInteger(last) && first > 0 && last >= first && last - first < 100 && last <= 100000000
             ? { lineStart: first, lineEnd: last }
             : {};
 
@@ -477,8 +534,10 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             post,
         };
         entryRef = entry;
+        syncUnsupportedHint(element, entry);
         syncRecoverButton(element, entry);
         externalControls.set(element, entry);
+        syncRegionLayout(region);
         if (isFirstAllocationForID || !deliveredRecordIDsInGeneration.has(id)) {
             post('record');
         }

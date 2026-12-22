@@ -15,6 +15,7 @@ export interface ActiveSourceSnapshot {
     format: 'markdown' | 'tsv';
     isTruncated: boolean;
     sourceLineStart?: number;
+    sourceLineStartUnknown?: boolean;
 }
 
 export interface ExportRevisionState {
@@ -232,7 +233,12 @@ function buildCleanPreviewClone(
             return { innerHTML: container.innerHTML, slots };
         }
         return {
-            innerHTML: buildCleanStaticSourceHTML(activeSourceSnapshot.text, activeSourceSnapshot.theme, activeSourceSnapshot.sourceLineStart ?? 0),
+            innerHTML: buildCleanStaticSourceHTML(
+                activeSourceSnapshot.text,
+                activeSourceSnapshot.theme,
+                activeSourceSnapshot.sourceLineStart ?? 0,
+                activeSourceSnapshot.sourceLineStartUnknown === true
+            ),
             slots,
         };
     }
@@ -358,12 +364,13 @@ function buildCleanPreviewClone(
 
     // Strip internal preview metadata and any raw diagram source attributes so machine paths
     // or unpublished Vega data / Mermaid comments never leak into exported HTML.
-    clone.querySelectorAll('[data-original-image-source], [data-choose-image-folder], [data-vega-source], [data-mermaid-source], [data-typst-source], [data-flux-collapsed], [data-footnote-label], [data-footnote-inline]').forEach(el => {
+    clone.querySelectorAll('[data-original-image-source], [data-choose-image-folder], [data-vega-source], [data-mermaid-source], [data-typst-source], [data-typst-lang], [data-flux-collapsed], [data-footnote-label], [data-footnote-inline]').forEach(el => {
         el.removeAttribute('data-original-image-source');
         el.removeAttribute('data-choose-image-folder');
         el.removeAttribute('data-vega-source');
         el.removeAttribute('data-mermaid-source');
         el.removeAttribute('data-typst-source');
+        el.removeAttribute('data-typst-lang');
         el.removeAttribute('data-flux-collapsed');
         el.removeAttribute('data-footnote-label');
         el.removeAttribute('data-footnote-inline');

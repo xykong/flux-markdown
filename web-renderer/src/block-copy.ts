@@ -11,16 +11,55 @@ export interface CopyController {
 }
 const snapshots = new WeakMap<Element, string>();
 
+const ignored = '.diagram-tools, .mermaid-tools, .block-copy-tools, .error-feedback-controls, .blockquote-placeholder, svg, script, style';
+
+/** Returns the sole meaningful `<code>` child of a `<pre>` (e.g. generated fenced blocks), or null for mixed HTML `<pre>`. */
+export function soleCodeChild(pre: Element): HTMLElement | null {
+    let codeEl: HTMLElement | null = null;
+    for (const child of Array.from(pre.childNodes)) {
+        if (child.nodeType === Node.COMMENT_NODE) continue;
+        if (child.nodeType === Node.TEXT_NODE) {
+            if (/\S/.test(child.textContent || '')) return null;
+            continue;
+        }
+        if (child instanceof HTMLElement) {
+            if (child.matches(ignored)) continue;
+            if (child.tagName === 'CODE' && !codeEl) {
+                codeEl = child;
+                continue;
+            }
+            return null;
+        }
+        return null;
+    }
+    return codeEl;
+}
+
+function readPreText(pre: Element): string {
+    const sole = soleCodeChild(pre);
+    if (sole) return sole.textContent ?? '';
+    let text = '';
+    for (const child of Array.from(pre.childNodes)) {
+        if (child instanceof Element && child.matches(ignored)) continue;
+        text += child.textContent ?? '';
+    }
+    return text;
+}
+
+/** Direct rows owned by `table`, excluding rows belonging to nested descendant tables (W9-08). */
+export function directTableRows(table: Element): HTMLTableRowElement[] {
+    return Array.from(table.querySelectorAll('tr')).filter(row => row.closest('table') === table);
+}
+
 export function recordPreSnapshot(pre: Element): void {
     if (!snapshots.has(pre)) {
-        snapshots.set(pre, pre.querySelector('code')?.textContent ?? pre.textContent ?? '');
+        snapshots.set(pre, readPreText(pre));
     }
 }
 
 export function preOriginalSnapshot(pre: Element): string | undefined {
     return snapshots.get(pre);
 }
-const ignored = '.diagram-tools, .mermaid-tools, .block-copy-tools, .error-feedback-controls, .blockquote-placeholder, svg, script, style';
 const blocks = new Set(['P', 'DIV', 'BLOCKQUOTE', 'PRE', 'UL', 'OL', 'TABLE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
 const labels: Record<string, [string, string, string, string, string]> = {
     en: ['Copy', 'Copied', 'Copy failed. Select the text to copy it manually, or retry.', 'Select Text', 'Copying…'],
@@ -37,12 +76,12 @@ export function blockPlainText(element: Element): string {
         if (!(node instanceof Element) || node.matches(ignored)) return '';
         const math = originalMathSource(node);
         if (math !== undefined) return math;
-        if (node.tagName === 'PRE') return snapshots.get(node) ?? node.querySelector('code')?.textContent ?? node.textContent ?? '';
+        if (node.tagName === 'PRE') return snapshots.get(node) ?? readPreText(node);
         if (node.tagName === 'IMG') return node.getAttribute('alt') || '';
         if (node.tagName === 'BR') return '\n';
         if (node.tagName === 'UL' || node.tagName === 'OL') return Array.from(node.children).map(read).join('\n');
         if (node.tagName === 'TABLE') {
-            return Array.from(node.querySelectorAll('tr')).map(row =>
+            return directTableRows(node).map(row =>
                 Array.from(row.children).map(cell => read(cell)).join('\t')
             ).join('\n');
         }
@@ -159,7 +198,7 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
                     event.preventDefault(); event.stopPropagation();
                     const source = failure.querySelector<HTMLTextAreaElement>('.math-copy-source');
                     if (source) { source.focus(); source.select(); return; }
-                    const range = document.createRange(); range.selectNodeContents(block.tagName === 'PRE' ? block.querySelector('code') || block : block);
+                    const range = document.createRange(); range.selectNodeContents(block.tagName === 'PRE' ? soleCodeChild(block) || block : block);
                     if (block.firstChild === entry.tools && entry.tools.nextSibling) range.setStartBefore(entry.tools.nextSibling);
                     const selection = window.getSelection(); selection?.removeAllRanges(); selection?.addRange(range);
                 });
@@ -194,7 +233,7 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
     };
     const attach = (roots: readonly Element[]) => {
     // Snapshot before line-number decoration. Quotes use these same snapshots for nested code.
-    within(roots, 'pre').forEach(pre => snapshots.set(pre, pre.querySelector('code')?.textContent ?? pre.textContent ?? ''));
+    within(roots, 'pre').forEach(pre => snapshots.set(pre, readPreText(pre)));
     within(roots, 'pre, blockquote, .markdown-alert, .flux-math-source').forEach(block => {
         const math = originalMathSource(block);
         if (block.classList.contains('flux-math-source') && math === undefined) return;

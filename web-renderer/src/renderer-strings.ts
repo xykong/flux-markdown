@@ -27,6 +27,7 @@ export type RendererLabels = {
     tsvEmpty: string;
     tsvPreviewLimited: string;
     imageNotFound: string;
+    mathUnsupportedResource: string;
     diffDeleted: string;
 };
 
@@ -51,6 +52,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvEmpty: 'Empty TSV file',
         tsvPreviewLimited: 'Preview limited to the readable TSV range.',
         imageNotFound: '⚠️ Couldn’t load image',
+        mathUnsupportedResource: 'This formula references an unsupported image resource.',
         diffDeleted: 'deleted',
     },
     zh: {
@@ -73,6 +75,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvEmpty: 'TSV 文件为空',
         tsvPreviewLimited: '预览仅显示可读取的 TSV 范围。',
         imageNotFound: '⚠️ 无法加载图片',
+        mathUnsupportedResource: '此公式包含不受支持的图片资源。',
         diffDeleted: '已删除',
     },
     de: {
@@ -95,6 +98,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvEmpty: 'Leere TSV-Datei',
         tsvPreviewLimited: 'Vorschau auf den lesbaren TSV-Bereich begrenzt.',
         imageNotFound: '⚠️ Bild konnte nicht geladen werden',
+        mathUnsupportedResource: 'Diese Formel enthält eine nicht unterstützte Bildressource.',
         diffDeleted: 'gelöscht',
     },
     fr: {
@@ -117,6 +121,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvEmpty: 'Fichier TSV vide',
         tsvPreviewLimited: 'Aperçu limité à la plage TSV lisible.',
         imageNotFound: '⚠️ Impossible de charger l’image',
+        mathUnsupportedResource: 'Cette formule contient une image non prise en charge.',
         diffDeleted: 'supprimé',
     },
     es: {
@@ -139,6 +144,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvEmpty: 'Archivo TSV vacío',
         tsvPreviewLimited: 'La vista previa está limitada al rango TSV legible.',
         imageNotFound: '⚠️ No se pudo cargar la imagen',
+        mathUnsupportedResource: 'Esta fórmula incluye una imagen que no es compatible.',
         diffDeleted: 'eliminado',
     },
     ar: {
@@ -161,6 +167,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvEmpty: 'ملف TSV فارغ',
         tsvPreviewLimited: 'المعاينة محدودة بنطاق TSV القابل للقراءة.',
         imageNotFound: '⚠️ تعذر تحميل الصورة',
+        mathUnsupportedResource: 'تحتوي هذه الصيغة على صورة غير مدعومة.',
         diffDeleted: 'محذوف',
     },
 };

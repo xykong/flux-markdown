@@ -9,12 +9,49 @@ export interface TSVPreviewResult {
 export const TSV_MAX_ROWS = 1000;
 export const TSV_MAX_COLUMNS = 100;
 export const TSV_MAX_CELLS = 20000;
+export const TSV_MAX_BYTES = 500 * 1024;
+
+/**
+ * Slices `input` to the longest valid prefix whose UTF-8 byte length does not exceed `maxBytes`
+ * without splitting surrogate pairs (W9-31).
+ */
+function sliceToUtf8ByteLimit(input: string, maxBytes: number): { text: string; truncated: boolean } {
+    let bytes = 0;
+    let i = 0;
+    while (i < input.length) {
+        const code = input.charCodeAt(i);
+        let units = 1;
+        let charBytes: number;
+        if (code < 0x80) {
+            charBytes = 1;
+        } else if (code < 0x800) {
+            charBytes = 2;
+        } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < input.length) {
+            const next = input.charCodeAt(i + 1);
+            if (next >= 0xdc00 && next <= 0xdfff) {
+                units = 2;
+                charBytes = 4;
+            } else {
+                charBytes = 3;
+            }
+        } else {
+            charBytes = 3;
+        }
+        if (bytes + charBytes > maxBytes) {
+            return { text: input.slice(0, i), truncated: true };
+        }
+        bytes += charBytes;
+        i += units;
+    }
+    return { text: input, truncated: false };
+}
 
 /** Parse the deliberately literal TSV dialect used by the QuickLook preview. */
 export function parseTSV(input: string, byteTruncated = false): TSVPreviewResult {
-    // Bound work even for direct bridge callers; native readers apply the byte limit too.
-    let text = input.slice(0, 500 * 1024).replace(/^\uFEFF/, '');
-    byteTruncated ||= input.length > 500 * 1024;
+    // Bound work by UTF-8 bytes even for direct bridge callers; native readers apply the same 500 KiB limit (W9-31).
+    const bounded = sliceToUtf8ByteLimit(input, TSV_MAX_BYTES);
+    let text = bounded.text.replace(/^\uFEFF/, '');
+    byteTruncated ||= bounded.truncated;
     const rows: string[][] = [];
     let columns = 0;
     let limited = false;

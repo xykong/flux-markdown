@@ -24,10 +24,81 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
     const sources: MathSource[] = [];
     let originalLines: string[] = [];
 
-    // Incremental O(1)-amortized protected-tag & newline state per inline parse state so dense
-    // emphasis/inline-token/formula paragraphs never rescale quadratically.
+    // Incremental O(1)-amortized protected-tag, newline, and link-bracket-depth state per inline
+    // parse state so dense emphasis/inline-token/formula paragraphs never rescale quadratically (W9-20).
     const protectedStateByInline = new WeakMap<object, { scannedCount: number; stack: string[] }>();
     const newlineCursorByInline = new WeakMap<object, { pos: number; lines: number }>();
+    const linkDepthTrackerByInline = new WeakMap<object, {
+        src: string;
+        limit: number;
+        pos: number;
+        depth: number;
+        depths: number[];
+        unmatchedBacktickLengths: Set<number>;
+    }>();
+    function getLinkBracketDepth(state: { src: string; posMax: number }, target: number): number {
+        let tracker = linkDepthTrackerByInline.get(state);
+        if (!tracker || tracker.src !== state.src || tracker.limit !== state.posMax) {
+            tracker = {
+                src: state.src,
+                limit: state.posMax,
+                pos: 0,
+                depth: 0,
+                depths: [0],
+                unmatchedBacktickLengths: new Set<number>(),
+            };
+            linkDepthTrackerByInline.set(state, tracker);
+        }
+        const boundedTarget = Math.max(0, Math.min(target, tracker.limit));
+        if (boundedTarget < tracker.depths.length) {
+            return tracker.depths[boundedTarget];
+        }
+        const src = tracker.src;
+        const limit = tracker.limit;
+        let p = tracker.pos;
+        let depth = tracker.depth;
+        while (p < boundedTarget) {
+            const c = src[p];
+            if (c === '\\') {
+                tracker.depths[p] = depth;
+                if (p + 1 <= limit) tracker.depths[p + 1] = depth;
+                p += 2;
+                continue;
+            }
+            if (c === '`') {
+                let runEnd = p + 1;
+                while (runEnd < limit && src[runEnd] === '`') runEnd++;
+                const runLen = runEnd - p;
+                let matchedCodeEnd = -1;
+                if (!tracker.unmatchedBacktickLengths.has(runLen)) {
+                    let q = runEnd;
+                    while (q < limit) {
+                        if (src[q] === '`') {
+                            let cEnd = q + 1;
+                            while (cEnd < limit && src[cEnd] === '`') cEnd++;
+                            if (cEnd - q === runLen) { matchedCodeEnd = cEnd; break; }
+                            q = cEnd;
+                        } else {
+                            q++;
+                        }
+                    }
+                    if (matchedCodeEnd < 0) tracker.unmatchedBacktickLengths.add(runLen);
+                }
+                const spanEnd = matchedCodeEnd >= 0 ? matchedCodeEnd : runEnd;
+                for (let k = p; k < spanEnd; k++) tracker.depths[k] = depth;
+                p = spanEnd;
+                continue;
+            }
+            tracker.depths[p] = depth;
+            if (c === '[') depth++;
+            else if (c === ']' && depth > 0) depth--;
+            p++;
+        }
+        tracker.depths[p] = depth;
+        tracker.pos = p;
+        tracker.depth = depth;
+        return tracker.depths[boundedTarget];
+    }
     function countNewlinesIncremental(state: { src: string }, endExclusive: number): number {
         let cursor = newlineCursorByInline.get(state);
         if (!cursor || endExclusive < cursor.pos) {
@@ -106,38 +177,26 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         const close = open === '$' ? '$' : '\\)';
         const limit = state.posMax;
         let end = -1;
+        const openLinkBracketDepth = getLinkBracketDepth(state, start);
+        const skipMatchedCodeSpan = (from: number): number => {
+            let runEnd = from + 1;
+            while (runEnd < limit && state.src[runEnd] === '`') runEnd++;
+            const runLen = runEnd - from;
+            let q = runEnd;
+            while (q < limit) {
+                if (state.src[q] === '`') {
+                    let cEnd = q + 1;
+                    while (cEnd < limit && state.src[cEnd] === '`') cEnd++;
+                    if (cEnd - q === runLen) return cEnd;
+                    q = cEnd;
+                } else {
+                    q++;
+                }
+            }
+            return runEnd;
+        };
 
         if (open === '$') {
-            // Determine whether `$` starts inside an unclosed Markdown link/image label `[...` so a
-            // currency amount like `[cost $5](note.md)` cannot swallow across the closing `]` (W8-05).
-            let openLinkBracketDepth = 0;
-            for (let p = 0; p < start; p++) {
-                const c = state.src[p];
-                if (c === '\\') { p++; continue; }
-                if (c === '`') {
-                    let runEnd = p + 1;
-                    while (runEnd < start && state.src[runEnd] === '`') runEnd++;
-                    const runLen = runEnd - p;
-                    let q = runEnd;
-                    let matchedCodeEnd = -1;
-                    while (q < start) {
-                        if (state.src[q] === '`') {
-                            let cEnd = q + 1;
-                            while (cEnd < start && state.src[cEnd] === '`') cEnd++;
-                            if (cEnd - q === runLen) { matchedCodeEnd = cEnd; break; }
-                            q = cEnd;
-                        } else {
-                            q++;
-                        }
-                    }
-                    if (matchedCodeEnd >= 0) { p = matchedCodeEnd - 1; continue; }
-                    p = runEnd - 1;
-                    continue;
-                }
-                if (c === '[') openLinkBracketDepth++;
-                else if (c === ']' && openLinkBracketDepth > 0) openLinkBracketDepth--;
-            }
-
             let innerBracketDepth = 0;
             let cursor = start + 1;
             while (cursor < limit) {
@@ -145,23 +204,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 if (c === '\\') { cursor += 2; continue; }
                 // Skip matched CommonMark code spans so `$` inside `` `$z$` `` never closes currency `$5` (W8-05).
                 if (c === '`') {
-                    let runEnd = cursor + 1;
-                    while (runEnd < limit && state.src[runEnd] === '`') runEnd++;
-                    const runLen = runEnd - cursor;
-                    let q = runEnd;
-                    let matchedCodeEnd = -1;
-                    while (q < limit) {
-                        if (state.src[q] === '`') {
-                            let cEnd = q + 1;
-                            while (cEnd < limit && state.src[cEnd] === '`') cEnd++;
-                            if (cEnd - q === runLen) { matchedCodeEnd = cEnd; break; }
-                            q = cEnd;
-                        } else {
-                            q++;
-                        }
-                    }
-                    if (matchedCodeEnd >= 0) { cursor = matchedCodeEnd; continue; }
-                    cursor = runEnd;
+                    cursor = skipMatchedCodeSpan(cursor);
                     continue;
                 }
                 if (c === '[') {
@@ -197,13 +240,48 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 cursor++;
             }
         } else {
-            let searchFrom = start + open.length;
-            while ((searchFrom = state.src.indexOf(close, searchFrom)) >= 0 && searchFrom + close.length <= limit) {
-                if (!escaped(state.src, searchFrom)) {
-                    end = searchFrom;
-                    break;
+            // Bound inline `\(...\)` to the current inline context: respect CommonMark code spans,
+            // stop at an enclosing Markdown link/image label boundary `]`, and reject nested `\(` (W9-04).
+            let innerBracketDepth = 0;
+            let cursor = start + open.length;
+            while (cursor < limit) {
+                const c = state.src[cursor];
+                if (c === '\\') {
+                    if (cursor + 1 < limit) {
+                        const next = state.src[cursor + 1];
+                        if (next === ')') {
+                            end = cursor;
+                            break;
+                        }
+                        if (next === '(') {
+                            return false;
+                        }
+                    }
+                    cursor += 2;
+                    continue;
                 }
-                searchFrom += close.length;
+                if (c === '`') {
+                    cursor = skipMatchedCodeSpan(cursor);
+                    continue;
+                }
+                if (c === '[') {
+                    innerBracketDepth++;
+                    cursor++;
+                    continue;
+                }
+                if (c === ']') {
+                    if (innerBracketDepth > 0) {
+                        innerBracketDepth--;
+                        cursor++;
+                        continue;
+                    }
+                    if (openLinkBracketDepth > 0) {
+                        return false;
+                    }
+                    cursor++;
+                    continue;
+                }
+                cursor++;
             }
         }
 
@@ -229,33 +307,42 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         const open = environment ? environment[0] : line.startsWith('$$') ? '$$' : line.startsWith('\\[') ? '\\[' : '';
         if (!open) return false;
         const close = environment ? `\\end{${environment[1]}}` : open === '$$' ? '$$' : '\\]';
-        const hasUnescapedCloser = (text: string): boolean => {
+        const firstUnescapedCloserIndex = (text: string): number => {
             let idx = 0;
             while ((idx = text.indexOf(close, idx)) >= 0) {
-                if (!escaped(text, idx)) return true;
+                if (!escaped(text, idx)) return idx;
                 idx += close.length;
             }
-            return false;
+            return -1;
+        };
+        const startsNewIndependentOpener = (candidate: string): boolean => {
+            if (open === '$$') {
+                // Keep an isolated `$$` terminator valid, but reject a new `$$...` opener line (e.g. `$$x$$`).
+                return candidate.startsWith('$$') && candidate !== '$$';
+            }
+            return candidate.startsWith(open);
         };
         let last = start;
         let payload: string;
         const afterOpenOnFirstLine = line.slice(open.length);
-        if (afterOpenOnFirstLine.length > 0 && line.endsWith(close) && !escaped(line, line.length - close.length) && line.length >= open.length + close.length) {
-            payload = line.slice(open.length, -close.length);
+        const firstLineCloseIdx = firstUnescapedCloserIndex(afterOpenOnFirstLine);
+        if (afterOpenOnFirstLine.length > 0 && firstLineCloseIdx >= 0) {
+            // Reject lines containing earlier internal closers (e.g. `$$a$$ plus $$b$$` or `$$a$$ + prose`) (W9-03).
+            if (firstLineCloseIdx !== afterOpenOnFirstLine.length - close.length) return false;
+            payload = afterOpenOnFirstLine.slice(0, firstLineCloseIdx);
         } else {
-            // Reject lines that already close the delimiter mid-line (e.g. `$$a$$ + prose`) so
-            // they do not swallow subsequent paragraphs as a multiline display block.
-            if (hasUnescapedCloser(afterOpenOnFirstLine)) return false;
             for (last = start + 1; last < end; last++) {
                 if (state.sCount[last] < state.blkIndent && state.src.slice(state.bMarks[last], state.eMarks[last]).trim()) return false;
                 const candidate = state.src.slice(state.bMarks[last] + state.tShift[last], state.eMarks[last]).trim();
-                const closesOnThisLine = candidate === close
-                    || (candidate.length > close.length && candidate.endsWith(close) && !escaped(candidate, candidate.length - close.length));
-                if (closesOnThisLine) break;
-                // A new explicit display opener cannot nest in this display
-                // environment. Leave the unmatched source readable so the later
-                // independent block can be parsed normally.
-                if (open !== close && candidate.startsWith(open)) return false;
+                // Check for a new independent display opener BEFORE accepting a trailing closer so
+                // an unclosed `\[unclosed` / `$$unclosed` cannot swallow headings and a later `\[x\]` / `$$x$$` (W9-03).
+                if (startsNewIndependentOpener(candidate)) return false;
+                const closerIdx = firstUnescapedCloserIndex(candidate);
+                if (closerIdx >= 0) {
+                    // Reject lines with an earlier internal closer before the end of the line.
+                    if (closerIdx !== candidate.length - close.length) return false;
+                    break;
+                }
             }
             if (last === end) return false;
             if (environment) {
