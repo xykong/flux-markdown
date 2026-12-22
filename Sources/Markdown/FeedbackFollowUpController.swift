@@ -256,6 +256,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var pendingNotificationClickIDs: [String] = []
     /// Dedicated serial persistence worker so cross-process `flock` waits and large reads never freeze the main actor (H7-12, H8-20).
     private let persistenceQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackFollowUp.Persistence", qos: .utility)
+    /// Dedicated off-main decoding queue so pure-CPU JSON parsing never head-of-line blocks behind disk `flock` persistence writes.
+    private let decodingQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackFollowUp.Decoding", qos: .utility, attributes: .concurrent)
     private var persistRevision: UInt64 = 0
     private var inFlightPersistCount = 0
     private var inFlightWriteCount = 0
@@ -1387,7 +1389,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 allowAssociateOnComplete: Bool
             ) async -> (matchesByIncident: [UUID: [FeedbackIssue]], ambiguous: Set<UUID>, hasMalformed: Bool, newlyLinked: [(UUID, Int)]) {
                 let classified: (matches: [UUID: [FeedbackIssue]], ambiguous: Set<UUID>, hasMalformed: Bool) = await withCheckedContinuation { cont in
-                    self.persistenceQueue.async {
+                    self.decodingQueue.async {
                         let result = Self.classifyDiscoveryRows(rows, pendingIncidents: targetIncidents)
                         cont.resume(returning: result)
                     }
@@ -1669,9 +1671,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         guard self.state.reports.first(where: { $0.incident == incidentID })?.issue?.number == targetIssueNumber else {
                             continue
                         }
-                        // Decode comment rows off `@MainActor` (H9-54) while keeping strict atomic validation (H7-13).
+                        // Decode comment rows off `@MainActor` (H9-54) without head-of-line blocking behind `persistenceQueue`, while keeping strict atomic validation (H7-13).
                         let decodedBatch: (replies: [FeedbackReply], hasMalformed: Bool) = await withCheckedContinuation { cont in
-                            self.persistenceQueue.async {
+                            self.decodingQueue.async {
                                 var parsed: [FeedbackReply] = []
                                 parsed.reserveCapacity(pageResult.items.count)
                                 for row in pageResult.items {

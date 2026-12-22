@@ -313,7 +313,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             // Preserve the materials window's own explicit choice when parent snapshot is no newer (H9-35).
             shouldAdoptDiagnostics = false
         } else {
-            shouldAdoptDiagnostics = incoming.explicitDiagnosticsChoice || (incoming.customDiagnostics != draft.customDiagnostics)
+            shouldAdoptDiagnostics = incoming.explicitDiagnosticsChoice
+                || (incoming.includeDiagnostics != draft.includeDiagnostics)
+                || (incoming.customDiagnostics != draft.customDiagnostics)
         }
         if shouldAdoptDiagnostics {
             if draft.includeDiagnostics != incoming.includeDiagnostics ||
