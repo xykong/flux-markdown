@@ -457,3 +457,9 @@
 /* Round 6 Document Handoff & Truncated Report Feedback */
 "Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually." = "تعذر فتح هذا المستند في FluxMarkdown. اعرضه في Finder لفتحه يدويًا.";
 "GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text." = "تم اختصار التعبئة المسبقة في GitHub بسبب حدود طول الرابط. استخدم نسخ التقرير أو حفظ التقرير لتضمين النص الكامل.";
+"Retry Save" = "إعادة محاولة الحفظ";
+"Feedback reminders saved." = "تم حفظ تذكيرات الملاحظات.";
+"Attachment changed since review. Review the updated attachment before deleting." = "تغيّر المرفق منذ آخر مراجعة. راجع المرفق المحدّث قبل الحذف.";
+"Keep #%d" = "الاحتفاظ بـ #%d";
+"Switch to #%d" = "التبديل إلى #%d";
+"Conflict: saved history points to #%d, while this session linked #%d." = "تعارض: يشير السجل المحفوظ إلى #%1$d بينما ربطت هذه الجلسة #%2$d.";

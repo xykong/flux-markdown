@@ -159,6 +159,30 @@ struct FeedbackFollowUpState: Codable {
         reports[index].conflictingIssue = nil
         compactForStorage()
     }
+
+    /// Merges an instance's local session mutations into the freshly locked on-disk state (`self`)
+    /// without clobbering concurrent writes or resurrecting reports untracked by another instance (H6-09).
+    mutating func mergeAtomicDelta(
+        from local: FeedbackFollowUpState,
+        loadedFromDisk: Set<UUID>,
+        untracked: Set<UUID>,
+        conflictResolutions: [UUID: Bool]
+    ) {
+        let onDiskIDs = Set(reports.map(\.incident))
+        var filteredLocal = local
+        filteredLocal.reports.removeAll { report in
+            loadedFromDisk.contains(report.incident) && !onDiskIDs.contains(report.incident)
+        }
+        filteredLocal.mergeRecoveredDiskHistory(self)
+        for removedID in untracked {
+            filteredLocal.untrack(incident: removedID)
+        }
+        for (conflictID, adoptConflicting) in conflictResolutions {
+            try? filteredLocal.resolveIssueConflict(incident: conflictID, adoptConflicting: adoptConflicting)
+        }
+        self = filteredLocal
+        compactForStorage()
+    }
     mutating func associate(incident: UUID, candidates: [FeedbackIssue], manual: Bool = false) throws {
         let matches = candidates.filter { issue in
             guard issue.number > 0 else { return false }

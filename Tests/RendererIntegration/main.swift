@@ -990,10 +990,12 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         await new Promise(resolve=>setTimeout(resolve,20));
         const region=document.querySelector('.error-feedback-region');
         const trigger=region?.querySelector('.error-feedback-trigger');
-        if(!region || !trigger || trigger.textContent!=='! 反馈' || region.querySelectorAll('button').length!==1 || document.querySelector('.error-feedback-panel'))return false;
-        const box=region.getBoundingClientRect(), badge=trigger.getBoundingClientRect();
-        if(Math.abs(box.right-badge.right)>12 || badge.top<box.top || badge.top>box.top+12)return false;
-        if(trigger.getAttribute('aria-haspopup')!=='dialog')return false;
+        const inspectBtn=region?.querySelector('[data-feedback-action="inspect"]');
+        const recoverBtn=region?.querySelector('[data-feedback-action="recover"]');
+        if(!region || !trigger || trigger.textContent!=='! 反馈' || trigger.dataset.feedbackAction!=='report' || !inspectBtn || !recoverBtn || document.querySelector('.error-feedback-panel'))return false;
+        const box=region.getBoundingClientRect(), controls=region.querySelector('.error-feedback-controls').getBoundingClientRect();
+        if(Math.abs(box.right-controls.right)>12 || controls.top<box.top || controls.top>box.top+12)return false;
+        if(inspectBtn.getAttribute('aria-haspopup')!=='dialog')return false;
         const exported=window.exportHTML();
         return !new DOMParser().parseFromString(exported,'text/html').querySelector('.error-feedback-region, [data-feedback-action]');
         """),

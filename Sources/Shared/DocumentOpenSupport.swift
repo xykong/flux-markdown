@@ -119,6 +119,46 @@ enum DocumentOpenSupport {
         let ino: ino_t
     }
 
+    /// Joins a raw CLI path string with `currentDirectory` WITHOUT Foundation's lexical `..` collapse,
+    /// preserving intermediate `symlink/..` segments for kernel POSIX `realpath` resolution (H6-01).
+    static func rawAbsolutePath(
+        _ rawPath: String,
+        relativeTo currentDirectory: String = FileManager.default.currentDirectoryPath
+    ) -> String {
+        if rawPath.hasPrefix("/") {
+            return rawPath
+        }
+        if currentDirectory.hasSuffix("/") {
+            return currentDirectory + rawPath
+        }
+        return currentDirectory + "/" + rawPath
+    }
+
+    /// Resolves a raw filesystem path string using POSIX kernel `realpath` semantics FIRST (so
+    /// `one/link/../source.md` traverses `one/link` before stepping up `..`), then delegates to
+    /// `resolveForOpening` so macOS Finder aliases and cycle checks also apply (H6-01).
+    static func resolveRawPathForOpening(
+        _ rawPath: String,
+        relativeTo currentDirectory: String = FileManager.default.currentDirectoryPath
+    ) -> Result<URL, Error> {
+        guard !rawPath.isEmpty else {
+            return .failure(cocoaError(forPOSIX: EINVAL))
+        }
+        let rawAbs = rawAbsolutePath(rawPath, relativeTo: currentDirectory)
+        var err: Int32 = 0
+        let resolvedPtr: UnsafeMutablePointer<CChar>? = rawAbs.withCString { cstr in
+            let ptr = Darwin.realpath(cstr, nil)
+            if ptr == nil { err = errno }
+            return ptr
+        }
+        guard let ptr = resolvedPtr else {
+            return .failure(cocoaError(forPOSIX: err))
+        }
+        defer { free(ptr) }
+        let resolvedURL = URL(fileURLWithPath: String(cString: ptr), isDirectory: false)
+        return resolveForOpening(resolvedURL)
+    }
+
     /// Resolves POSIX symlinks using kernel `realpath` semantics FIRST (preserving
     /// directory-symlink + `..` traversal) and then resolves macOS Finder aliases in a
     /// bounded cycle-checked loop. Prevents AppKit from rejecting symlinks/aliases as

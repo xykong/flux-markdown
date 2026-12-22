@@ -132,16 +132,16 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         region: HTMLElement;
         trigger: HTMLButtonElement;
         kind: ErrorKind;
+        reason: string;
         eventGeneration: string;
         language: string;
-        post: (action: 'record' | 'inspect' | 'recover') => void;
+        post: (action: 'record' | 'report' | 'inspect' | 'recover') => void;
     }
     const externalControls = new Map<Element, ControlEntry>();
 
-    function syncRecoverButton(element: Element, entry: ControlEntry): void {
-        const wantsRecover = entry.kind === 'images' && element.getAttribute('data-choose-image-folder') === 'true';
-        const existingRecover = entry.controls.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]');
-        if (wantsRecover && !existingRecover) {
+    function recoveryTitleFor(element: Element, kind: ErrorKind, reason: string, language: string): string | null {
+        if (kind === 'images') {
+            if (element.getAttribute('data-choose-image-folder') !== 'true') return null;
             const titles: Record<string, string> = {
                 en: 'Choose Image Folder…',
                 zh: '选择图片文件夹…',
@@ -150,17 +150,63 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                 es: 'Elegir carpeta de imágenes…',
                 ar: 'اختيار مجلد الصور…',
             };
-            const choose = document.createElement('button');
-            choose.type = 'button';
-            choose.dataset.feedbackAction = 'recover';
-            choose.textContent = titles[entry.language] || titles.en;
-            choose.addEventListener('click', event => {
+            return titles[language] || titles.en;
+        }
+        if (reason === 'moduleUnavailable' || kind === 'renderer' || kind === 'source') {
+            const retryTitles: Record<string, string> = {
+                en: 'Try Again',
+                zh: '重试',
+                de: 'Erneut versuchen',
+                fr: 'Réessayer',
+                es: 'Reintentar',
+                ar: 'إعادة المحاولة',
+            };
+            return retryTitles[language] || retryTitles.en;
+        }
+        if (kind === 'mermaid' || kind === 'typst' || kind === 'graphviz' || kind === 'vega' || kind === 'math') {
+            const ctx = document.documentElement.getAttribute('data-context');
+            if (ctx === 'quicklook' || ctx === 'finder') {
+                const openAppTitles: Record<string, string> = {
+                    en: 'Open in FluxMarkdown',
+                    zh: '在 FluxMarkdown 中打开',
+                    de: 'In FluxMarkdown öffnen',
+                    fr: 'Ouvrir dans FluxMarkdown',
+                    es: 'Abrir en FluxMarkdown',
+                    ar: 'فتح في FluxMarkdown',
+                };
+                return openAppTitles[language] || openAppTitles.en;
+            }
+            const openEditorTitles: Record<string, string> = {
+                en: 'Open in Editor',
+                zh: '在编辑器中打开',
+                de: 'Im Editor öffnen',
+                fr: 'Ouvrir dans l’éditeur',
+                es: 'Abrir en el editor',
+                ar: 'فتح في المحرر',
+            };
+            return openEditorTitles[language] || openEditorTitles.en;
+        }
+        return null;
+    }
+
+    function syncRecoverButton(element: Element, entry: ControlEntry): void {
+        const title = recoveryTitleFor(element, entry.kind, entry.reason, entry.language);
+        const existingRecover = entry.controls.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]');
+        if (title && !existingRecover) {
+            const recover = document.createElement('button');
+            recover.type = 'button';
+            recover.className = 'error-feedback-recover';
+            recover.dataset.feedbackAction = 'recover';
+            recover.textContent = title;
+            recover.addEventListener('click', event => {
                 event.preventDefault();
                 event.stopPropagation();
                 entry.post('recover');
             });
-            entry.controls.insertBefore(choose, entry.trigger);
-        } else if (!wantsRecover && existingRecover) {
+            entry.controls.insertBefore(recover, entry.trigger);
+        } else if (title && existingRecover) {
+            existingRecover.textContent = title;
+        } else if (!title && existingRecover) {
             existingRecover.remove();
         }
     }
@@ -241,7 +287,16 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         // Shared incidents never attach a single block's line range so they cannot misattribute source.
         const effectiveRange = shareIncident ? {} : sourceRange;
         const language = currentRendererLanguage();
-        const labels: Record<string, string> = { en: 'Feedback', zh: '反馈', de: 'Feedback', fr: 'Signaler', es: 'Informar', ar: 'ملاحظات' };
+        const reportLabels: Record<string, string> = { en: 'Report', zh: '反馈', de: 'Melden', fr: 'Signaler', es: 'Informar', ar: 'ملاحظات' };
+        const reportDisclosures: Record<string, string> = {
+            en: 'Opens GitHub Issues with safe technical diagnostics only (no document content or paths).',
+            zh: '打开 GitHub Issues 并仅附带安全技术诊断信息（不含文档内容或路径）。',
+            de: 'Öffnet GitHub Issues nur mit sicheren technischen Diagnosedaten (ohne Dokumentinhalt oder Pfade).',
+            fr: 'Ouvre GitHub Issues avec uniquement des diagnostics techniques sûrs (sans contenu ni chemins).',
+            es: 'Abre GitHub Issues solo con diagnósticos técnicos seguros (sin contenido ni rutas del documento).',
+            ar: 'يفتح GitHub Issues ببيانات تشخيصية تقنية آمنة فقط (دون محتوى المستند أو المسارات).',
+        };
+        const reviewLabels: Record<string, string> = { en: 'Review…', zh: '检查…', de: 'Prüfen…', fr: 'Vérifier…', es: 'Revisar…', ar: 'مراجعة…' };
         const fallbackGuidance: Record<string, string> = {
             en: 'Open FluxMarkdown → Help → Report an Issue.',
             zh: '请打开 FluxMarkdown → 帮助 → 报告问题。',
@@ -255,17 +310,29 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         controls.className = 'error-feedback-controls';
         markRendererOwned(controls, 'ui-control');
 
+        // Direct one-click feedback action enters GitHub Issues with safe diagnostics only without
+        // requiring a compulsory local report editor (AGENTS.md / H6-18).
         const trigger = document.createElement('button');
         trigger.type = 'button';
         trigger.className = 'error-feedback-trigger';
-        trigger.dataset.feedbackAction = 'inspect';
-        trigger.setAttribute('aria-haspopup', 'dialog');
+        trigger.dataset.feedbackAction = 'report';
+        const disclosureText = reportDisclosures[language] || reportDisclosures.en;
+        trigger.title = disclosureText;
+        trigger.setAttribute('aria-description', disclosureText);
         const icon = document.createElement('span');
         icon.textContent = '!';
         icon.setAttribute('aria-hidden', 'true');
         const label = document.createElement('span');
-        label.textContent = labels[language] || labels.en;
+        label.textContent = reportLabels[language] || reportLabels.en;
         trigger.append(icon, document.createTextNode(' '), label);
+
+        // Optional native review dialog lets users inspect/exclude diagnostics or attach reproduction files.
+        const inspectBtn = document.createElement('button');
+        inspectBtn.type = 'button';
+        inspectBtn.className = 'error-feedback-inspect';
+        inspectBtn.dataset.feedbackAction = 'inspect';
+        inspectBtn.setAttribute('aria-haspopup', 'dialog');
+        inspectBtn.textContent = reviewLabels[language] || reviewLabels.en;
 
         const showAccessibleFallback = (): void => {
             const text = fallbackGuidance[language] || fallbackGuidance.en;
@@ -282,7 +349,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             status.textContent = text;
         };
 
-        const post = (action: 'record' | 'inspect' | 'recover'): void => {
+        const post = (action: 'record' | 'report' | 'inspect' | 'recover'): void => {
             if (generation !== eventGeneration || renderCommitPending || !root.contains(element)) return;
             const bridge = window.webkit?.messageHandlers.errorFeedback;
             if (!bridge) {
@@ -312,10 +379,15 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         trigger.addEventListener('click', event => {
             event.preventDefault();
             event.stopPropagation();
+            post('report');
+        });
+        inspectBtn.addEventListener('click', event => {
+            event.preventDefault();
+            event.stopPropagation();
             post('inspect');
         });
 
-        controls.append(trigger);
+        controls.append(trigger, inspectBtn);
 
         const anchorTarget = safeAnchorTarget(element, root);
         const tagUpper = anchorTarget.tagName.toUpperCase();
@@ -332,7 +404,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             region.append(anchorTarget, controls);
         }
 
-        const entry: ControlEntry = { controls, region, trigger, kind, eventGeneration, language, post };
+        const entry: ControlEntry = { controls, region, trigger, kind, reason, eventGeneration, language, post };
         syncRecoverButton(element, entry);
         externalControls.set(element, entry);
         if (isFirstAllocationForID || !deliveredRecordIDsInGeneration.has(id)) {

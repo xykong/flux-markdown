@@ -4,10 +4,29 @@ import os.log
 
 struct WindowAccessor: NSViewRepresentable {
     var fileURL: URL? = nil
+    private final class DeferredPlacementBinding: NSObject {
+        let url: URL
+        let id: UUID
+        weak var store: DocumentWindowPlacementStore?
+        init(url: URL, id: UUID, store: DocumentWindowPlacementStore) {
+            self.url = url
+            self.id = id
+            self.store = store
+        }
+    }
+
     private static let frameVersions = NSMapTable<NSWindow, NSUUID>(keyOptions: .weakMemory, valueOptions: .strongMemory)
     private static let initializedWindows = NSHashTable<NSWindow>.weakObjects()
     private static let preAttachSearchFrames = NSMapTable<NSWindow, NSValue>(keyOptions: .weakMemory, valueOptions: .strongMemory)
     private static let programmaticFrameWindows = NSHashTable<NSWindow>.weakObjects()
+    private static let deferredSearchPlacements = NSMapTable<NSWindow, DeferredPlacementBinding>(keyOptions: .weakMemory, valueOptions: .strongMemory)
+
+    /// Discards any unconsumed deferred search placement owned by `window` when it closes (H6-22).
+    static func clearDeferredSearchPlacement(for window: NSWindow) {
+        guard let binding = deferredSearchPlacements.object(forKey: window) else { return }
+        deferredSearchPlacements.removeObject(forKey: window)
+        binding.store?.discard(for: binding.url, id: binding.id)
+    }
 
     static func invalidatePendingFrameApplications(for window: NSWindow) {
         frameVersions.setObject(NSUUID(), forKey: window)
@@ -182,14 +201,27 @@ struct WindowAccessor: NSViewRepresentable {
         let isFullScreen = fullScreenContextProvider ?? isInFullScreenContext
         let isMultiTab = multiTabContextProvider ?? isInMultiTabGroup
         // Do NOT consume or report `.restoring` when the target window cannot be moved
-        // (full-screen or part of an existing multi-tab group, H5-17).
-        guard !isFullScreen(window), !isMultiTab(window) else { return nil }
+        // (full-screen or part of an existing multi-tab group, H5-17), but bind the pending
+        // request ID to this window's lifecycle so closing it discards the stale placement (H6-22).
+        guard !isFullScreen(window), !isMultiTab(window) else {
+            if let pendingID = store.peekID(for: url) {
+                deferredSearchPlacements.setObject(
+                    DeferredPlacementBinding(url: url, id: pendingID, store: store),
+                    forKey: window
+                )
+            }
+            return nil
+        }
         let screens = screensProvider?() ?? NSScreen.screens.compactMap { screen -> SearchWindowPlacement.Screen? in
             guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
             return .init(id: id.uint32Value, visibleFrame: screen.visibleFrame)
         }
         guard let placement = store.consume(for: url),
-              let frame = placement.fittedFrame(screens: screens) else { return nil }
+              let frame = placement.fittedFrame(screens: screens) else {
+            deferredSearchPlacements.removeObject(forKey: window)
+            return nil
+        }
+        deferredSearchPlacements.removeObject(forKey: window)
         if !initializedWindows.contains(window) { preAttachSearchFrames.setObject(NSValue(rect: frame), forKey: window) }
         applyFrameApplications(
             to: window,
@@ -352,6 +384,9 @@ struct WindowAccessor: NSViewRepresentable {
         func stopMonitoring() {
             observers.forEach { NotificationCenter.default.removeObserver($0) }
             observers.removeAll()
+            if let window {
+                WindowAccessor.clearDeferredSearchPlacement(for: window)
+            }
             window = nil
         }
         

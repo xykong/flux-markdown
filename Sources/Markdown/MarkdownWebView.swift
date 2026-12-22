@@ -101,6 +101,12 @@ struct MarkdownWebView: NSViewRepresentable {
             else if incident.kind == .images { coordinator.chooseImageFolder() }
             else { coordinator.handleOpenInExternalEditor() }
         }
+        // Surface a non-recursive Copy/Save fallback notice in the document view if direct inline
+        // reporting cannot launch the browser (H6-18).
+        coordinator.errorRegistry.onFailure = { [weak coordinator] draft in
+            guard let view = coordinator?.currentWebView else { return }
+            IncidentNotice.fallback(in: view, draft: draft)
+        }
         
         if coordinator.rendererBundleSchemeHandler != nil {
             coordinator.armRendererTimeout()
@@ -936,7 +942,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 isPreviewMode: viewMode == .preview,
                 wasPreviewMode: lastViewMode == .preview,
                 renderingPositionContent: renderingPositionContent,
-                contentUnchanged: content == lastRenderedContent,
+                contentUnchanged: lastRenderedContent.utf8.elementsEqual(content.utf8),
                 fileURLUnchanged: fileURL == lastRenderedFileURL,
                 truncatedUnchanged: lastRenderedTruncated == (diskIsTruncated ?? modelIsTruncated),
                 featuresUnchanged: lastRenderedFeatures == features,
@@ -1710,11 +1716,14 @@ struct MarkdownWebView: NSViewRepresentable {
                 let result = Result { () -> (String, BoundedFileReader.FileRevisionSnapshot?, Bool, Bool) in
                     if url.pathExtension.lowercased() == "tsv" {
                         let preRev = BoundedFileReader.revision(at: url)
-                        capturedReadRevision = preRev
                         let preview = try PreviewFileReader.read(url)
                         let postRev = BoundedFileReader.revision(at: url)
+                        let resolvedRev = preRev ?? postRev
+                        // Bind revision ONLY after open+read succeeds so pre-open EACCES stays unpinned
+                        // and auto-recovers when permissions are restored (H6-11).
+                        capturedReadRevision = resolvedRev
                         let changed = preRev != nil && postRev != nil && preRev != postRev
-                        return (preview.content, preRev ?? postRev, preview.isTruncated, changed)
+                        return (preview.content, resolvedRev, preview.isTruncated, changed)
                     }
                     do {
                         let readResult = try BoundedFileReader.readWithRevision(url, maxBytes: BoundedFileReader.documentLimit)
@@ -1775,10 +1784,12 @@ struct MarkdownWebView: NSViewRepresentable {
                             self.lastKnownFileModificationDate = rev.modificationDate
                             self.hostFileMonitor.updateKnownRevision(rev)
                         }
-                        // If a startup reconciliation read confirms disk bytes already match the displayed/pending content,
-                        // record the verified revision without forcing a redundant full re-render (H13).
-                        let alreadyDisplayedOrQueued = (newContent == self.lastRenderedContent && self.pendingRenderRequest == nil)
-                            || (self.pendingRenderRequest?.content == newContent)
+                        // If a startup reconciliation read confirms disk bytes already match the displayed/pending content
+                        // byte-for-byte (preserving NFC vs NFD distinctions, H6-25), record the verified revision without
+                        // forcing a redundant full re-render (H13).
+                        let matchesLastRendered = self.lastRenderedContent.utf8.elementsEqual(newContent.utf8)
+                        let matchesPending = self.pendingRenderRequest.map { $0.content.utf8.elementsEqual(newContent.utf8) } ?? false
+                        let alreadyDisplayedOrQueued = (matchesLastRendered && self.pendingRenderRequest == nil) || matchesPending
                         if isReconciliation && !recoveredFromAccessFailure && alreadyDisplayedOrQueued && (self.diskIsTruncated ?? self.modelIsTruncated) == truncated {
                             completion?(true)
                             return

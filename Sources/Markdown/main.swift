@@ -30,6 +30,9 @@ case .repairQuickLook(let editorStateJSON):
     let result = QuickLookRegistration.repairCurrentApp(editors: editors)
     for error in result.errors { FileHandle.standardError.write(Data((error + "\n").utf8)) }
     for warning in result.warnings { FileHandle.standardError.write(Data((warning + "\n").utf8)) }
+    if !result.succeeded {
+        FileHandle.standardError.write(Data(CLIErrorGuidance.formatQuickLookRepairFailure(result: result).utf8))
+    }
     exit(result.succeeded ? 0 : 1)
 
 case .quickLookDiagnostics:
@@ -37,25 +40,29 @@ case .quickLookDiagnostics:
     exit(0)
 
 case .quickLookSelfTest(let probeToken):
-    LocalizationManager.bootstrap(initialPreference: AppearancePreference.shared.uiLanguage)
+    LocalizationManager.bootstrapInProcess(initialPreference: AppearancePreference.shared.uiLanguage)
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
     DispatchQueue.main.async {
         QuickLookSelfTest.shared.start(probeToken: probeToken) { passed in
             print("quicklook_preview=\(passed ? "rendered" : "unconfirmed")")
+            if !passed {
+                FileHandle.standardError.write(Data(CLIErrorGuidance.formatQuickLookSelfTestUnconfirmed().utf8))
+            }
             exit(passed ? 0 : 1)
         }
     }
     app.run()
 
 case .exportPDF(let inputPath, let outputPath):
-    LocalizationManager.bootstrap(initialPreference: AppearancePreference.shared.uiLanguage)
-    // Construct file URLs with explicit `isDirectory: false` to avoid blocking stat I/O on slow volumes,
-    // and arm the wall-clock deadline before AppKit startup and async path resolution.
-    let rawInputURL = URL(fileURLWithPath: inputPath, isDirectory: false)
-    let outputURL = outputPath.map { URL(fileURLWithPath: $0, isDirectory: false).standardizedFileURL }
-        ?? rawInputURL.standardizedFileURL.deletingPathExtension().appendingPathExtension("pdf")
-    let exporter = CLIExporter(rawInputURL: rawInputURL, outputURL: outputURL)
+    LocalizationManager.bootstrapInProcess(initialPreference: AppearancePreference.shared.uiLanguage)
+    // Preserve raw CLI path strings without Foundation's lexical `symlink/..` collapse (H6-01),
+    // and arm the wall-clock deadline before AppKit startup and async POSIX path resolution.
+    let exporter = CLIExporter(
+        rawInputPath: inputPath,
+        rawOutputPath: outputPath,
+        currentDirectory: FileManager.default.currentDirectoryPath
+    )
     exporter.armWallClockDeadline()
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
@@ -68,7 +75,7 @@ case .exportPDF(let inputPath, let outputPath):
 
 case .registerOnly:
     AppDelegate.isRegisterOnlyLaunch = true
-    LocalizationManager.bootstrap(initialPreference: AppearancePreference.shared.uiLanguage)
+    LocalizationManager.bootstrapInProcess(initialPreference: AppearancePreference.shared.uiLanguage)
     _ = LaunchRestorationApplication.shared
     MarkdownApp.main()
 

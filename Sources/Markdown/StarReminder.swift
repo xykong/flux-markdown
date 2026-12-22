@@ -51,6 +51,7 @@ final class StarReminderStore: ObservableObject {
 /// One opportunity per opened document; long-running reading never triggers a late invitation.
 final class StarReminderSession: ObservableObject {
     let id = UUID()
+    private let store: StarReminderStore
     private weak var webView: WKWebView?
     private var timer: Timer?
     private var lastTick = ProcessInfo.processInfo.systemUptime
@@ -62,26 +63,38 @@ final class StarReminderSession: ObservableObject {
     private var ready = false
     var preview = true
 
+    init(store: StarReminderStore = .shared) {
+        self.store = store
+    }
+
     func attach(_ webView: WKWebView, url: URL?, preview: Bool) {
         self.webView = webView
         self.preview = preview
         if url != documentURL {
             documentURL = url; generation += 1; ready = false; attempted = false; stableSeconds = 0
-            StarReminderStore.shared.dismiss(id)
+            store.dismiss(id)
         }
-        if !preview { attempted = true }
+        if !preview {
+            attempted = true
+            // Release visible card ownership immediately when leaving Preview for Source mode (H6-23).
+            store.dismiss(id)
+        }
         if timer == nil {
             lastTick = ProcessInfo.processInfo.systemUptime
             timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
         }
     }
     func rendering() { ready = false; stableSeconds = 0; probing = false; generation += 1 }
-    func pauseForRendererLoss() { ready = false; stableSeconds = 0; probing = false; generation += 1 }
+    func pauseForRendererLoss() {
+        ready = false; stableSeconds = 0; probing = false; generation += 1
+        // Release visible card ownership on renderer failure/termination while preserving display counts (H6-23).
+        store.dismiss(id)
+    }
     func rendered() { ready = true }
     var isReadyForTesting: Bool { ready }
     var stableSecondsForTesting: TimeInterval { stableSeconds }
     func cancelOpportunity() { attempted = true; generation += 1 }
-    func invalidate() { generation += 1; timer?.invalidate(); timer = nil; StarReminderStore.shared.dismiss(id) }
+    func invalidate() { generation += 1; timer?.invalidate(); timer = nil; store.dismiss(id) }
     deinit { timer?.invalidate() }
 
     private func foreground() -> Bool {
@@ -95,7 +108,7 @@ final class StarReminderSession: ObservableObject {
         guard ready, preview, documentURL != nil, foreground(), delta > 0, delta < 2.5 else {
             stableSeconds = 0; return
         }
-        StarReminderStore.shared.recordReading(seconds: delta, now: Date())
+        store.recordReading(seconds: delta, now: Date())
         guard !attempted, !probing else { return }
         stableSeconds += delta
         guard stableSeconds >= 30, let webView else { return }
@@ -115,7 +128,7 @@ final class StarReminderSession: ObservableObject {
             self.probing = false
             guard version == self.generation, error == nil, result as? Bool == true,
                   self.ready, self.preview, self.foreground() else { return }
-            _ = StarReminderStore.shared.claim(self.id, now: Date())
+            _ = self.store.claim(self.id, now: Date())
         }
     }
 }

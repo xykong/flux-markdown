@@ -51,7 +51,18 @@ enum CLIArgumentRouter {
                 continue
             }
             if valueTakingLaunchFlags.contains(arg) {
-                i += (i + 1 < rawArgs.count) ? 2 : 1
+                guard i + 1 < rawArgs.count else {
+                    return .invalid(message: "Missing value for launch option \(arg)")
+                }
+                let next = rawArgs[i + 1]
+                if next == "--"
+                    || knownModes.contains(next)
+                    || valueTakingLaunchFlags.contains(next)
+                    || next.hasPrefix("--")
+                    || next.hasPrefix("-psn_") {
+                    return .invalid(message: "Missing value for launch option \(arg)")
+                }
+                i += 2
                 continue
             }
             break
@@ -182,6 +193,12 @@ struct QuickLookRepairResult {
     }
 
     var failureStage: String? {
+        if errors.contains(where: { Self.parsedError($0).step == "preview-order-rollback" }) {
+            return "preview-order-rollback"
+        }
+        if errors.contains("preview-order-readback-failed") {
+            return "preview-order-readback"
+        }
         guard let first = errors.first else { return nil }
         let parsed = Self.parsedError(first)
         switch parsed.step {
@@ -198,6 +215,10 @@ struct QuickLookRepairResult {
             return "launchservices"
         case "preview-order":
             return "preview-order"
+        case "preview-order-rollback":
+            return "preview-order-rollback"
+        case "preview-order-readback-failed":
+            return "preview-order-readback"
         case "editor-restore":
             return "editor-restore"
         case "editor-restore-unconfirmed":
@@ -217,6 +238,9 @@ struct QuickLookRepairResult {
         guard let first = errors.first else { return nil }
         if first == "invalid-app-or-editor-state" {
             return CocoaError(.fileReadNoSuchFile)
+        }
+        if first == "preview-order-readback-failed" {
+            return CocoaError(.fileReadCorruptFile)
         }
         let parsed = Self.parsedError(first)
         if parsed.step == "signature" {
@@ -441,6 +465,17 @@ enum QuickLookRegistration {
         case unreadable
     }
 
+    enum SavedBoolState: Equatable {
+        case absent
+        case valid(Bool)
+        case unreadable
+    }
+
+    struct OrderPreferencesSnapshot: Equatable {
+        var displayOrder: SavedOrderState
+        var userHasOrdered: SavedBoolState
+    }
+
     private static func isBenignSpotlightScanWarning(_ command: RegistrationCommandResult) -> Bool {
         // Never downgrade a timeout (-15) or launch failure (-1) to a warning (H5-14).
         guard command.status > 0 else { return false }
@@ -458,7 +493,7 @@ enum QuickLookRegistration {
     }
 
     /// A host/installer operation, never run by the sandboxed extension.
-    /// Editor restoration is attempted even when registration fails.
+    /// Legacy convenience wrapper preserving compatibility with callers supplying explicit editors and order.
     static func repair(appURL: URL, editors: [String: String], order: [String],
                        runner: Runner = run,
                        restore: ([String: String]) -> [String] = { restoreEditors($0) }) -> QuickLookRepairResult {
@@ -468,62 +503,220 @@ enum QuickLookRegistration {
     static func repair(appURL: URL, editors: [String: String], orderState: SavedOrderState,
                        runner: Runner = run,
                        restore: ([String: String]) -> [String] = { restoreEditors($0) }) -> QuickLookRepairResult {
+        // Track simulated preference writes in memory for callers that pass a static `orderState` + mock `runner`.
+        var simulated = OrderPreferencesSnapshot(displayOrder: orderState, userHasOrdered: .absent)
+        let wrappedRunner: Runner = { executable, args in
+            let res = runner(executable, args)
+            if executable == "/usr/bin/defaults", res.status == 0, args.count >= 3,
+               args[1] == "com.apple.preferences.extensions.QuickLook" {
+                if args[0] == "write" && args[2] == "displayOrder" && args.count >= 4 && args[3] == "-array" {
+                    simulated.displayOrder = .valid(Array(args.dropFirst(4)))
+                } else if args[0] == "delete" && args[2] == "displayOrder" {
+                    simulated.displayOrder = .absent
+                } else if args[0] == "write" && args[2] == "userHasOrdered" && args.count >= 5 && args[3] == "-bool" {
+                    simulated.userHasOrdered = .valid(args[4] == "true")
+                } else if args[0] == "delete" && args[2] == "userHasOrdered" {
+                    simulated.userHasOrdered = .absent
+                }
+            }
+            return res
+        }
+        return repair(
+            appURL: appURL,
+            explicitEditors: editors,
+            captureEditors: { editors },
+            currentEditorProvider: { editors[$0] },
+            orderSnapshotProvider: { simulated },
+            runner: wrappedRunner,
+            restore: restore
+        )
+    }
+
+    /// Full Quick Look registration repair with live pre-write preference reads, conditional
+    /// editor preservation (never overwriting concurrent user changes or running on pre-registration
+    /// signature failures), and readback-verified conditional rollback of both `displayOrder` and
+    /// `userHasOrdered` (H6-02, H6-03).
+    static func repair(
+        appURL: URL,
+        explicitEditors: [String: String]? = nil,
+        captureEditors: () -> [String: String] = { editorState() },
+        currentEditorProvider: (String) -> String? = currentEditor,
+        orderSnapshotProvider: () -> OrderPreferencesSnapshot = { currentOrderPreferencesSnapshot() },
+        runner: Runner = run,
+        restore: ([String: String]) -> [String] = { restoreEditors($0) }
+    ) -> QuickLookRepairResult {
         var result = QuickLookRepairResult()
         let extensionURL = appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
-        guard appURL.isFileURL, appURL.pathExtension == "app", validEditorState(editors),
+        if let explicitEditors, !validEditorState(explicitEditors) {
+            result.errors.append("invalid-app-or-editor-state"); return result
+        }
+        guard appURL.isFileURL, appURL.pathExtension == "app",
               FileManager.default.fileExists(atPath: extensionURL.path) else {
             result.errors.append("invalid-app-or-editor-state"); return result
         }
-        let commands: [(String, String, [String])] = [
-            ("signature", "/usr/bin/codesign", ["--verify", "--deep", "--strict", appURL.path]),
-            ("launchservices", "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", ["-f", appURL.path]),
-            ("extension-add", "/usr/bin/pluginkit", ["-a", extensionURL.path]),
-            ("extension-enable", "/usr/bin/pluginkit", ["-e", "use", "-i", identifier])
-        ]
-        for (step, executable, args) in commands {
-            let command = runner(executable, args)
-            if command.status != 0 {
-                if step == "launchservices", isBenignSpotlightScanWarning(command) {
-                    result.warnings.append("launchservices-spotlight-scan")
-                } else {
-                    result.errors.append("\(step):\(command.status)"); break
+
+        // Step 1: Verify bundle signature BEFORE any LaunchServices/pluginkit mutation.
+        // In GUI auto-preserve mode (`explicitEditors == nil`), do NOT touch default editors if
+        // signature verification fails before registration ever runs (H6-02).
+        let sigCmd = runner("/usr/bin/codesign", ["--verify", "--deep", "--strict", appURL.path])
+        if sigCmd.status != 0 {
+            result.errors.append("signature:\(sigCmd.status)")
+            if let explicitEditors {
+                result.errors += restore(explicitEditors)
+            }
+            return result
+        }
+
+        // Capture live editors right BEFORE `lsregister` when preserving automatically (H6-02).
+        let autoBaselineEditors: [String: String]? = explicitEditors == nil ? captureEditors() : nil
+        let appIdentifier = "com.xykong.Markdown"
+
+        let lsCmd = runner(
+            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+            ["-f", appURL.path]
+        )
+        if lsCmd.status != 0 {
+            if isBenignSpotlightScanWarning(lsCmd) {
+                result.warnings.append("launchservices-spotlight-scan")
+            } else {
+                result.errors.append("launchservices:\(lsCmd.status)")
+            }
+        }
+
+        // In GUI auto-preserve mode, restore ONLY UTIs that `lsregister` actually hijacked to
+        // FluxMarkdown, right after `lsregister` so concurrent user switches to another editor E2
+        // during `lsregister` or later `pluginkit` steps are NEVER overwritten (H6-02).
+        if let baseline = autoBaselineEditors {
+            var hijackedToRestore: [String: String] = [:]
+            for (type, priorEditor) in baseline {
+                guard priorEditor.caseInsensitiveCompare(appIdentifier) != .orderedSame else { continue }
+                if currentEditorProvider(type)?.caseInsensitiveCompare(appIdentifier) == .orderedSame {
+                    hijackedToRestore[type] = priorEditor
+                }
+            }
+            if !hijackedToRestore.isEmpty {
+                result.errors += restore(hijackedToRestore)
+            }
+        }
+
+        if result.errors.isEmpty {
+            let pluginCommands: [(String, String, [String])] = [
+                ("extension-add", "/usr/bin/pluginkit", ["-a", extensionURL.path]),
+                ("extension-enable", "/usr/bin/pluginkit", ["-e", "use", "-i", identifier])
+            ]
+            for (step, executable, args) in pluginCommands {
+                let command = runner(executable, args)
+                if command.status != 0 {
+                    result.errors.append("\(step):\(command.status)")
+                    break
                 }
             }
         }
+
         if result.errors.isEmpty {
-            // Prioritize this preview provider without changing the default editor or dropping existing entries (H5-15).
+            // Re-read LIVE Quick Look preferences right before writing so concurrent user edits
+            // made during codesign/lsregister/pluginkit are preserved (H6-02, H6-03).
             let preferences = "com.apple.preferences.extensions.QuickLook"
-            switch orderState {
-            case .unreadable:
+            let before = orderSnapshotProvider()
+            switch (before.displayOrder, before.userHasOrdered) {
+            case (.unreadable, _), (_, .unreadable):
                 result.errors.append("preview-order:unreadable")
-            case .absent, .valid:
-                let previousEntries: [String]? = {
-                    if case .valid(let items) = orderState { return items }
+            default:
+                let priorOrder: [String]? = {
+                    if case .valid(let items) = before.displayOrder { return items }
+                    return nil
+                }()
+                let priorFlag: Bool? = {
+                    if case .valid(let flag) = before.userHasOrdered { return flag }
                     return nil
                 }()
                 // Move only our target identifier to index 0; preserve every other existing entry verbatim.
-                let preservedOthers = (previousEntries ?? []).filter { $0 != identifier }
-                let writeOrder = runner("/usr/bin/defaults", ["write", preferences, "displayOrder", "-array", identifier] + preservedOthers)
+                let targetOrder = [identifier] + (priorOrder ?? []).filter { $0 != identifier }
+
+                func rollbackDisplayOrderIfStillWritten() -> String? {
+                    let live = orderSnapshotProvider().displayOrder
+                    switch live {
+                    case .unreadable:
+                        return "preview-order-readback-failed"
+                    case .valid(let current) where current == targetOrder:
+                        let rb: RegistrationCommandResult
+                        if let prior = priorOrder {
+                            rb = runner("/usr/bin/defaults", ["write", preferences, "displayOrder", "-array"] + prior)
+                        } else {
+                            rb = runner("/usr/bin/defaults", ["delete", preferences, "displayOrder"])
+                        }
+                        guard rb.status == 0 else {
+                            return "preview-order-rollback:\(rb.status)"
+                        }
+                        let verified = orderSnapshotProvider().displayOrder
+                        let expected: SavedOrderState = priorOrder.map { .valid($0) } ?? .absent
+                        return verified == expected ? nil : "preview-order-readback-failed"
+                    default:
+                        // Either our write never landed or a user concurrently modified displayOrder; do not overwrite.
+                        return nil
+                    }
+                }
+
+                func rollbackUserHasOrderedIfStillWritten() -> String? {
+                    let live = orderSnapshotProvider().userHasOrdered
+                    switch live {
+                    case .unreadable:
+                        return "preview-order-readback-failed"
+                    case .valid(true):
+                        // If the key was already `true` before we ran, nothing to roll back.
+                        if priorFlag == true { return nil }
+                        let rb: RegistrationCommandResult
+                        if let prior = priorFlag {
+                            rb = runner("/usr/bin/defaults", ["write", preferences, "userHasOrdered", "-bool", prior ? "true" : "false"])
+                        } else {
+                            rb = runner("/usr/bin/defaults", ["delete", preferences, "userHasOrdered"])
+                        }
+                        guard rb.status == 0 else {
+                            return "preview-order-rollback:\(rb.status)"
+                        }
+                        let verified = orderSnapshotProvider().userHasOrdered
+                        let expected: SavedBoolState = priorFlag.map { .valid($0) } ?? .absent
+                        return verified == expected ? nil : "preview-order-readback-failed"
+                    default:
+                        return nil
+                    }
+                }
+
+                let writeOrder = runner("/usr/bin/defaults", ["write", preferences, "displayOrder", "-array"] + targetOrder)
                 if writeOrder.status != 0 {
                     result.errors.append("preview-order:\(writeOrder.status)")
+                    // Even when `defaults` timed out (-15) or errored, the plist write may have already landed.
+                    if let rbError = rollbackDisplayOrderIfStillWritten() {
+                        result.errors.append(rbError)
+                    }
                 } else {
                     let writeFlag = runner("/usr/bin/defaults", ["write", preferences, "userHasOrdered", "-bool", "true"])
                     if writeFlag.status != 0 {
-                        // Roll back displayOrder when userHasOrdered write fails so both keys remain consistent (H5-15).
-                        if let prior = previousEntries {
-                            _ = runner("/usr/bin/defaults", ["write", preferences, "displayOrder", "-array"] + prior)
-                        } else {
-                            _ = runner("/usr/bin/defaults", ["delete", preferences, "displayOrder"])
-                        }
                         result.errors.append("preview-order:\(writeFlag.status)")
+                        // Roll back BOTH keys conditionally if their live values still reflect our writes (H6-03).
+                        if let flagRbError = rollbackUserHasOrderedIfStillWritten() {
+                            result.errors.append(flagRbError)
+                        }
+                        if let orderRbError = rollbackDisplayOrderIfStillWritten() {
+                            result.errors.append(orderRbError)
+                        }
                     } else {
-                        let reset = runner("/usr/bin/qlmanage", ["-r"])
-                        if reset.status != 0 { result.warnings.append("cache-reset:\(reset.status)") }
+                        let verifiedAfter = orderSnapshotProvider()
+                        if verifiedAfter.displayOrder == .unreadable || verifiedAfter.userHasOrdered == .unreadable {
+                            result.errors.append("preview-order-readback-failed")
+                        } else {
+                            let reset = runner("/usr/bin/qlmanage", ["-r"])
+                            if reset.status != 0 { result.warnings.append("cache-reset:\(reset.status)") }
+                        }
                     }
                 }
             }
         }
-        result.errors += restore(editors)
+
+        // Explicit caller snapshot (e.g. installer `--editor-state`) is always restored & readback-verified.
+        if let explicitEditors {
+            result.errors += restore(explicitEditors)
+        }
         return result
     }
 
@@ -587,15 +780,40 @@ enum QuickLookRegistration {
         }.joined(separator: "\n")
     }
 
+    static func currentOrderPreferencesSnapshot(
+        domainProvider: () -> [String: Any]? = { UserDefaults.standard.persistentDomain(forName: "com.apple.preferences.extensions.QuickLook") }
+    ) -> OrderPreferencesSnapshot {
+        guard let domain = domainProvider() else {
+            return OrderPreferencesSnapshot(displayOrder: .absent, userHasOrdered: .absent)
+        }
+        let orderState: SavedOrderState
+        if let rawOrder = domain["displayOrder"] {
+            if let list = rawOrder as? [String] {
+                orderState = .valid(list)
+            } else {
+                orderState = .unreadable
+            }
+        } else {
+            orderState = .absent
+        }
+
+        let flagState: SavedBoolState
+        if let rawFlag = domain["userHasOrdered"] {
+            if let num = rawFlag as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+                flagState = .valid(num.boolValue)
+            } else if let boolVal = rawFlag as? Bool {
+                flagState = .valid(boolVal)
+            } else {
+                flagState = .unreadable
+            }
+        } else {
+            flagState = .absent
+        }
+        return OrderPreferencesSnapshot(displayOrder: orderState, userHasOrdered: flagState)
+    }
+
     static func currentOrderState() -> SavedOrderState {
-        guard let domain = UserDefaults.standard.persistentDomain(forName: "com.apple.preferences.extensions.QuickLook"),
-              let raw = domain["displayOrder"] else {
-            return .absent
-        }
-        guard let list = raw as? [String] else {
-            return .unreadable
-        }
-        return .valid(list)
+        currentOrderPreferencesSnapshot().displayOrder
     }
 
     static func currentOrder() -> [String] {
@@ -604,7 +822,7 @@ enum QuickLookRegistration {
     }
 
     static func repairCurrentApp(editors: [String: String]? = nil) -> QuickLookRepairResult {
-        repair(appURL: Bundle.main.bundleURL, editors: editors ?? editorState(), orderState: currentOrderState())
+        repair(appURL: Bundle.main.bundleURL, explicitEditors: editors)
     }
 }
 

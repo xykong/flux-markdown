@@ -462,3 +462,9 @@
 /* Round 6 Document Handoff & Truncated Report Feedback */
 "Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually." = "Dieses Dokument konnte nicht in FluxMarkdown geöffnet werden. Zeige es im Finder an, um es manuell zu öffnen.";
 "GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text." = "Das GitHub-Vorausfüllen wurde wegen URL-Grenzen gekürzt. Verwende „Bericht kopieren“ oder „Bericht sichern“, um den vollständigen Text einzufügen.";
+"Retry Save" = "Erneut speichern";
+"Feedback reminders saved." = "Feedback-Erinnerungen wurden gespeichert.";
+"Attachment changed since review. Review the updated attachment before deleting." = "Der Anhang hat sich seit der Prüfung geändert. Prüfe den aktualisierten Anhang vor dem Löschen.";
+"Keep #%d" = "#%d behalten";
+"Switch to #%d" = "Zu #%d wechseln";
+"Conflict: saved history points to #%d, while this session linked #%d." = "Konflikt: Der gespeicherte Verlauf verweist auf #%1$d, diese Sitzung auf #%2$d.";

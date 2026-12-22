@@ -266,17 +266,27 @@ describe('Round 5 Codex Web Renderer Regressions (W5-01..W5-24, S5-12)', () => {
             const triggers = Array.from(root.querySelectorAll<HTMLButtonElement>('.error-feedback-trigger'));
             expect(triggers.length).toBe(2);
 
-            // Clicking first trigger retries its failed initial 'record' before sending 'inspect'!
+            // Clicking first trigger retries its failed initial 'record' before sending direct 'report' (H6-18)!
             triggers[0].click();
             triggers[1].click();
 
             const records = messages.filter(m => m.action === 'record');
-            const inspects = messages.filter(m => m.action === 'inspect');
+            const reports = messages.filter(m => m.action === 'report');
             expect(records.length).toBe(2);
+            expect(reports.length).toBe(2);
+            expect(reports[0].id).not.toBe(reports[1].id);
+            expect(reports[0].lineStart).toBe(1);
+            expect(reports[1].lineStart).toBe(7);
+
+            // Optional review buttons also carry distinct positioned incident IDs.
+            const inspectButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-feedback-action="inspect"]'));
+            expect(inspectButtons.length).toBe(2);
+            inspectButtons[0].click();
+            inspectButtons[1].click();
+            const inspects = messages.filter(m => m.action === 'inspect');
             expect(inspects.length).toBe(2);
-            expect(inspects[0].id).not.toBe(inspects[1].id);
-            expect(inspects[0].lineStart).toBe(1);
-            expect(inspects[1].lineStart).toBe(7);
+            expect(inspects[0].id).toBe(reports[0].id);
+            expect(inspects[1].id).toBe(reports[1].id);
         } finally {
             dispose();
         }

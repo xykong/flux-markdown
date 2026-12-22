@@ -30,11 +30,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private let mode = NSPopUpButton()
     private let include = NSButton(checkboxWithTitle: ErrorFeedback.text("Include diagnostics"), target: nil, action: nil)
     private let saveButton = NSButton(title: ErrorFeedback.text("Save Reproduction ZIP…"), target: nil, action: nil)
+    private let showZIPButton = NSButton(title: ErrorFeedback.text("Show ZIP in Finder"), target: nil, action: nil)
     private let openPageButton = NSButton(title: ErrorFeedback.text("Open Feedback Page"), target: nil, action: nil)
     private let restoreDocumentButton = NSButton(title: ErrorFeedback.text("Restore Previous Document"), target: nil, action: nil)
     private let status = NSTextField(wrappingLabelWithString: "")
     private let files = NSTextField(wrappingLabelWithString: "")
     private(set) var packageURL: URL?
+    private var packageSelectionRevision: UInt64 = 0
     private var sampleSlot: MaterialSlot
     private var documentSlot: MaterialSlot?
     private var previousDocumentSlot: MaterialSlot?
@@ -43,7 +45,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private var zipOperationRevision: UInt64 = 0
     private var resourceSelectionRevision: UInt64 = 0
     private var handoffRevision: UInt64 = 0
+    private var isChoosingDocument = false
+    private var activeDocumentChooseToken: UInt64 = 0
     private var isClosed = false
+    /// Test hook to simulate slow async document reads in `chooseDocument` (H6-05).
+    var documentReaderForTesting: ((URL) throws -> FeedbackReproduction.Snapshot)?
 
     private var activeSlot: MaterialSlot? {
         if activeModeIndex == 1 { return documentSlot }
@@ -54,7 +60,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     var sampleTextForTesting: String { sampleSlot.text }
     var statusTextForTesting: String { status.stringValue }
     var isSaveEnabledForTesting: Bool { saveButton.isEnabled }
+    var isShowZIPEnabledForTesting: Bool { showZIPButton.isEnabled }
     var isOpenPageEnabledForTesting: Bool { openPageButton.isEnabled }
+    var isChoosingDocumentForTesting: Bool { isChoosingDocument }
     var canRestorePreviousDocumentForTesting: Bool { !restoreDocumentButton.isHidden && previousDocumentSlot != nil }
 
     static func show(_ draft: IncidentDraft) {
@@ -129,13 +137,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let resourceActions = NSStackView(views: [NSButton(title: ErrorFeedback.text("Choose Referenced Resources…"), target: self, action: #selector(chooseResources)), NSButton(title: ErrorFeedback.text("Remove Resources"), target: self, action: #selector(removeResources))]); stack.addArrangedSubview(resourceActions)
         files.isSelectable = true; stack.addArrangedSubview(files); status.isSelectable = true; stack.addArrangedSubview(status)
         saveButton.target = self; saveButton.action = #selector(saveZIP)
+        showZIPButton.target = self; showZIPButton.action = #selector(showZIP)
         openPageButton.target = self; openPageButton.action = #selector(openPage)
-        let actions = NSStackView(views: [saveButton, NSButton(title: ErrorFeedback.text("Show ZIP in Finder"), target: self, action: #selector(showZIP)), openPageButton]); actions.orientation = .vertical; actions.alignment = .leading; stack.addArrangedSubview(actions)
+        let actions = NSStackView(views: [saveButton, showZIPButton, openPageButton]); actions.orientation = .vertical; actions.alignment = .leading; stack.addArrangedSubview(actions)
         let instructions = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Click Open Feedback Page to review your document in the feedback dialog, then upload it to FluxMarkdown’s attachment service before continuing to GitHub."))
         stack.addArrangedSubview(instructions); instructions.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         window.contentView!.addSubview(stack)
         NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: window.contentView!.leadingAnchor, constant: 20), stack.trailingAnchor.constraint(equalTo: window.contentView!.trailingAnchor, constant: -20), stack.topAnchor.constraint(equalTo: window.contentView!.topAnchor, constant: 20), stack.bottomAnchor.constraint(equalTo: window.contentView!.bottomAnchor, constant: -20)])
-        updateFiles(); window.center()
+        updateActionAvailability(); updateFiles(); window.center()
     }
     required init?(coder: NSCoder) { nil }
 
@@ -145,6 +154,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         zipCancelFlag?.cancel()
         zipCancelFlag = nil
         packageURL = nil
+        packageSelectionRevision = 0
         updateActionAvailability()
         if clearStatusMessage && hadActiveOrPreparedZIP {
             status.stringValue = ErrorFeedback.text("Selection changed. Save a new ZIP before attaching it on GitHub.")
@@ -152,12 +162,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     private func updateActionAvailability() {
-        let hasSelection = activeSlot != nil
+        let hasSelection = activeSlot != nil && !isChoosingDocument
         saveButton.isEnabled = hasSelection && zipCancelFlag == nil
         openPageButton.isEnabled = hasSelection
+        showZIPButton.isEnabled = !isChoosingDocument && packageURL != nil && packageSelectionRevision == resourceSelectionRevision
         // Keep Restore Previous Document available whenever a prior edited document is saved,
         // including across mode switches and cancelled pickers (H09).
-        restoreDocumentButton.isHidden = (previousDocumentSlot == nil)
+        restoreDocumentButton.isHidden = (previousDocumentSlot == nil) || isChoosingDocument
     }
 
     func textDidChange(_ notification: Notification) {
@@ -305,23 +316,46 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         commitChosenDocumentResult(Result { try FeedbackReproduction.document(url) }, url: url)
     }
 
+    /// Exposed internally for deterministic testing of async document replacement races (H6-05).
+    func beginChooseDocumentForTesting(_ url: URL) {
+        beginChooseDocument(url)
+    }
+
+    private func beginChooseDocument(_ url: URL) {
+        // Read user-chosen replacement document off the main thread so slow volumes cannot freeze
+        // the window (H5-12), while disabling Save/Open/ShowZIP and binding every in-flight ZIP to
+        // the exact selection revision so old content can never be handed off or kept as current ZIP (H6-05).
+        commitCurrentEditorText()
+        isChoosingDocument = true
+        activeDocumentChooseToken &+= 1
+        let chooseToken = activeDocumentChooseToken
+        resourceSelectionRevision &+= 1
+        let capturedRev = resourceSelectionRevision
+        invalidatePendingZIP(clearStatusMessage: false)
+        updateActionAvailability()
+        status.stringValue = ErrorFeedback.text("Preparing current document…")
+        let reader = documentReaderForTesting ?? { try FeedbackReproduction.document($0) }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try reader(url) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard self.activeDocumentChooseToken == chooseToken else { return }
+                self.isChoosingDocument = false
+                guard !self.isClosed, self.resourceSelectionRevision == capturedRev else {
+                    self.updateActionAvailability()
+                    return
+                }
+                self.invalidatePendingZIP(clearStatusMessage: false)
+                self.commitChosenDocumentResult(result, url: url)
+            }
+        }
+    }
+
     @objc private func chooseDocument() {
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         panel.allowedFileTypes = ["md", "markdown", "mdown", "mdx", "txt", "tsv"]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        // Read user-chosen replacement document off the main thread so slow volumes cannot freeze the window (H5-12).
-        commitCurrentEditorText()
-        resourceSelectionRevision &+= 1
-        let capturedRev = resourceSelectionRevision
-        invalidatePendingZIP(clearStatusMessage: false)
-        status.stringValue = ErrorFeedback.text("Preparing current document…")
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result { try FeedbackReproduction.document(url) }
-            DispatchQueue.main.async {
-                guard let self, self.resourceSelectionRevision == capturedRev else { return }
-                self.commitChosenDocumentResult(result, url: url)
-            }
-        }
+        beginChooseDocument(url)
     }
 
     /// Exposed internally for deterministic testing of overlapping resource validations and removals.
@@ -399,15 +433,26 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         files.stringValue = ErrorFeedback.text("Selected resources:") + " " + (currentResources.isEmpty ? "0" : currentResources.map(\.lastPathComponent).joined(separator: ", "))
     }
 
-    /// Runs frozen package preparation and ZIP compression off the main thread, guarded by revision and closure.
-    func writePackageAsync(to url: URL, package: FeedbackReproduction.Package, completion: ((Result<URL, Error>) -> Void)? = nil) {
+    /// Runs frozen package preparation and ZIP compression off the main thread, guarded by revision,
+    /// selection revision, and closure so an expired package can never become current `packageURL` (H6-05).
+    func writePackageAsync(
+        to url: URL,
+        package: FeedbackReproduction.Package,
+        expectedSelectionRevision: UInt64? = nil,
+        completion: ((Result<URL, Error>) -> Void)? = nil
+    ) {
+        let targetSelectionRev = expectedSelectionRevision ?? resourceSelectionRevision
+        guard !isChoosingDocument, resourceSelectionRevision == targetSelectionRev else {
+            completion?(.failure(CancellationError()))
+            return
+        }
         zipOperationRevision &+= 1
         let capturedOpRev = zipOperationRevision
         zipCancelFlag?.cancel()
         let flag = AtomicCancelFlag()
         zipCancelFlag = flag
         let compressor = compressorURL
-        saveButton.isEnabled = false
+        updateActionAvailability()
         status.stringValue = ErrorFeedback.text("Preparing ZIP…")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result {
@@ -417,26 +462,32 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             DispatchQueue.main.async {
                 guard let self else { return }
                 if self.zipCancelFlag === flag { self.zipCancelFlag = nil }
-                guard !self.isClosed, self.zipOperationRevision == capturedOpRev else {
+                guard !self.isClosed,
+                      !self.isChoosingDocument,
+                      self.zipOperationRevision == capturedOpRev,
+                      self.resourceSelectionRevision == targetSelectionRev else {
+                    self.updateActionAvailability()
                     completion?(.failure(CancellationError()))
                     return
                 }
-                self.saveButton.isEnabled = true
                 switch result {
                 case .success(let savedURL):
                     self.packageURL = savedURL
+                    self.packageSelectionRevision = targetSelectionRev
                     self.status.stringValue = ErrorFeedback.text("ZIP prepared locally. Attach it on GitHub; it has not been uploaded.")
                 case .failure(is CancellationError):
                     break
                 case .failure:
                     self.status.stringValue = ErrorFeedback.text("Could not prepare the ZIP. Remove resources, use a smaller sample, or choose another save location. Your report is preserved.")
                 }
+                self.updateActionAvailability()
                 completion?(result)
             }
         }
     }
 
     @objc private func saveZIP() {
+        guard !isChoosingDocument else { return }
         commitCurrentEditorText()
         guard let slot = activeSlot else {
             status.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
@@ -447,12 +498,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         draft.includeDiagnostics = includeDiag
         let diagReport = includeDiag ? draft.report : ""
         let incidentID = draft.incident.id
+        let capturedSelectionRev = resourceSelectionRevision
         zipOperationRevision &+= 1
         let capturedOpRev = zipOperationRevision
         zipCancelFlag?.cancel()
         let flag = AtomicCancelFlag()
         zipCancelFlag = flag
-        saveButton.isEnabled = false
+        updateActionAvailability()
         status.stringValue = ErrorFeedback.text("Preparing ZIP…")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let prepared = Result {
@@ -470,8 +522,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             DispatchQueue.main.async {
                 guard let self else { return }
                 if self.zipCancelFlag === flag { self.zipCancelFlag = nil }
-                guard !self.isClosed, self.zipOperationRevision == capturedOpRev else { return }
-                self.saveButton.isEnabled = true
+                guard !self.isClosed,
+                      !self.isChoosingDocument,
+                      self.zipOperationRevision == capturedOpRev,
+                      self.resourceSelectionRevision == capturedSelectionRev else {
+                    self.updateActionAvailability()
+                    return
+                }
+                self.updateActionAvailability()
                 switch prepared {
                 case .failure(is CancellationError):
                     break
@@ -484,7 +542,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     alert.addButton(withTitle: ErrorFeedback.text("Save Reproduction ZIP…")); alert.addButton(withTitle: ErrorFeedback.text("Cancel"))
                     guard alert.runModal() == .alertFirstButtonReturn,
                           !self.isClosed,
-                          self.zipOperationRevision == capturedOpRev else {
+                          !self.isChoosingDocument,
+                          self.zipOperationRevision == capturedOpRev,
+                          self.resourceSelectionRevision == capturedSelectionRev else {
                         self.status.stringValue = ""
                         return
                     }
@@ -492,18 +552,23 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     guard panel.runModal() == .OK,
                           let url = panel.url,
                           !self.isClosed,
-                          self.zipOperationRevision == capturedOpRev else {
+                          !self.isChoosingDocument,
+                          self.zipOperationRevision == capturedOpRev,
+                          self.resourceSelectionRevision == capturedSelectionRev else {
                         self.status.stringValue = ""
                         return
                     }
-                    self.writePackageAsync(to: url, package: package)
+                    self.writePackageAsync(to: url, package: package, expectedSelectionRevision: capturedSelectionRev)
                 }
             }
         }
     }
 
     @objc private func showZIP() {
-        guard let url = packageURL, FileManager.default.fileExists(atPath: url.path) else {
+        guard !isChoosingDocument,
+              let url = packageURL,
+              packageSelectionRevision == resourceSelectionRevision,
+              FileManager.default.fileExists(atPath: url.path) else {
             status.stringValue = ErrorFeedback.text("Save a ZIP first, then attach it from Finder.")
             return
         }
@@ -511,6 +576,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     @objc func openPage() {
+        guard !isChoosingDocument else { return }
         commitCurrentEditorText()
         guard let slot = activeSlot else {
             status.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
@@ -547,6 +613,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     func windowWillClose(_ notification: Notification) {
         isClosed = true
+        isChoosingDocument = false
+        activeDocumentChooseToken &+= 1
         resourceSelectionRevision &+= 1
         invalidatePendingZIP()
     }

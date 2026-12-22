@@ -287,3 +287,9 @@
 /* Round 6 Document Handoff & Truncated Report Feedback */
 "Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually." = "无法在 FluxMarkdown 中打开此文档。请在访达中显示后手动打开。";
 "GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text." = "受 URL 长度限制，GitHub 预填内容已截短。请使用“复制报告”或“保存报告”包含完整文本。";
+"Retry Save" = "重试保存";
+"Feedback reminders saved." = "反馈提醒已保存。";
+"Attachment changed since review. Review the updated attachment before deleting." = "附件内容自上次审阅后已变更。请先审阅更新后的附件再删除。";
+"Keep #%d" = "保留 #%d";
+"Switch to #%d" = "切换到 #%d";
+"Conflict: saved history points to #%d, while this session linked #%d." = "关联冲突：磁盘历史指向 #%1$d，本次会话关联了 #%2$d。";

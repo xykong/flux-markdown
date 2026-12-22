@@ -7,6 +7,7 @@ enum CLIPathValidationError: Error, Equatable {
     case emptyPath
     case outputEqualsInput
     case outputIsDirectory
+    case invalidOutputParent(Int32)
 }
 
 enum CLIExportStage: String {
@@ -37,13 +38,17 @@ final class CLIAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
-        guard let parsed = CLIExporter.parseArguments(args) else {
+        guard case .exportPDF(let inputPath, let outputPath) = CLIArgumentRouter.parse(args) else {
             fputs("Usage: FluxMarkdown --export-pdf <input.md> [output.pdf]\n", stderr)
             CLIErrorGuidance.printReport(kind: .exportPDF, stage: .validateArguments)
             exit(1)
         }
 
-        exporter = CLIExporter(rawInputURL: parsed.rawInputURL, outputURL: parsed.outputURL)
+        exporter = CLIExporter(
+            rawInputPath: inputPath,
+            rawOutputPath: outputPath,
+            currentDirectory: FileManager.default.currentDirectoryPath
+        )
         exporter?.run()
     }
 }
@@ -55,10 +60,79 @@ final class CLIExporter: NSObject {
         guard case .exportPDF(let inputPath, let outputPath) = CLIArgumentRouter.parse(args) else {
             return nil
         }
-        let rawInputURL = URL(fileURLWithPath: inputPath, isDirectory: false)
-        let outputURL = outputPath.map { URL(fileURLWithPath: $0, isDirectory: false).standardizedFileURL }
-            ?? rawInputURL.standardizedFileURL.deletingPathExtension().appendingPathExtension("pdf")
-        return (rawInputURL, outputURL)
+        let cwd = FileManager.default.currentDirectoryPath
+        let rawInputAbs = DocumentOpenSupport.rawAbsolutePath(inputPath, relativeTo: cwd)
+        let rawInputURL = URL(fileURLWithPath: rawInputAbs, isDirectory: false)
+        let resolvedInput = (try? DocumentOpenSupport.resolveRawPathForOpening(inputPath, relativeTo: cwd).get()) ?? rawInputURL
+        let resolvedOutput: URL
+        if let explicit = try? resolveOutputDestination(
+            rawOutputPath: outputPath,
+            resolvedInputURL: resolvedInput,
+            currentDirectory: cwd
+        ).get() {
+            resolvedOutput = explicit
+        } else {
+            resolvedOutput = outputPath.map {
+                URL(fileURLWithPath: DocumentOpenSupport.rawAbsolutePath($0, relativeTo: cwd), isDirectory: false)
+            } ?? resolvedInput.deletingPathExtension().appendingPathExtension("pdf")
+        }
+        return (rawInputURL, resolvedOutput)
+    }
+
+    /// Resolves an explicit or default CLI PDF output path using POSIX kernel `realpath` on the
+    /// raw parent directory BEFORE Foundation URL normalization collapses `symlink/..` segments (H6-01).
+    static func resolveOutputDestination(
+        rawOutputPath: String?,
+        resolvedInputURL: URL,
+        currentDirectory: String = FileManager.default.currentDirectoryPath
+    ) -> Result<URL, CLIPathValidationError> {
+        guard let rawOutput = rawOutputPath else {
+            let defaultURL = resolvedInputURL.deletingPathExtension().appendingPathExtension("pdf")
+            return .success(defaultURL)
+        }
+        guard !rawOutput.isEmpty else {
+            return .failure(.emptyPath)
+        }
+        let rawAbs = DocumentOpenSupport.rawAbsolutePath(rawOutput, relativeTo: currentDirectory)
+        if rawAbs == "/" || rawAbs.hasSuffix("/") {
+            return .failure(.outputIsDirectory)
+        }
+        guard let lastSlash = rawAbs.lastIndex(of: "/") else {
+            return .failure(.emptyPath)
+        }
+        let rawParent = lastSlash == rawAbs.startIndex ? "/" : String(rawAbs[..<lastSlash])
+        let leaf = String(rawAbs[rawAbs.index(after: lastSlash)...])
+        if leaf.isEmpty || leaf == "." || leaf == ".." {
+            return .failure(.outputIsDirectory)
+        }
+        var err: Int32 = 0
+        let resolvedParentPtr: UnsafeMutablePointer<CChar>? = rawParent.withCString { cstr in
+            let ptr = Darwin.realpath(cstr, nil)
+            if ptr == nil { err = errno }
+            return ptr
+        }
+        guard let parentPtr = resolvedParentPtr else {
+            return .failure(.invalidOutputParent(err))
+        }
+        defer { free(parentPtr) }
+        let resolvedParentPath = String(cString: parentPtr)
+        var parentStat = stat()
+        guard resolvedParentPath.withCString({ stat($0, &parentStat) }) == 0 else {
+            return .failure(.invalidOutputParent(errno))
+        }
+        guard (parentStat.st_mode & S_IFMT) == S_IFDIR else {
+            return .failure(.invalidOutputParent(ENOTDIR))
+        }
+        let outputURL = URL(fileURLWithPath: resolvedParentPath, isDirectory: true)
+            .appendingPathComponent(leaf, isDirectory: false)
+        var outStat = stat()
+        if outputURL.withUnsafeFileSystemRepresentation({ p -> Int32 in
+            guard let p else { return -1 }
+            return stat(p, &outStat)
+        }) == 0 && (outStat.st_mode & S_IFMT) == S_IFDIR {
+            return .failure(.outputIsDirectory)
+        }
+        return .success(outputURL)
     }
 
     /// Rejects directory destinations and any destination that aliases the raw or resolved input file.
@@ -98,8 +172,11 @@ final class CLIExporter: NSObject {
         return nil
     }
 
+    private let rawInputPath: String
+    private let rawOutputPath: String?
+    private let currentDirectory: String
     private let rawInputURL: URL
-    private let outputURL: URL
+    private var outputURL: URL
     private let timeoutSeconds: TimeInterval
     private let exitHandler: (Int32) -> Void
     private let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "CLIExporter")
@@ -127,14 +204,39 @@ final class CLIExporter: NSObject {
         self.init(rawInputURL: input, outputURL: output)
     }
 
-    init(
+    convenience init(
         rawInputURL: URL,
         outputURL: URL,
         timeoutSeconds: TimeInterval = CLIExporter.defaultTimeoutSeconds,
         exitHandler: @escaping (Int32) -> Void = { exit($0) }
     ) {
-        self.rawInputURL = rawInputURL
-        self.outputURL = outputURL
+        self.init(
+            rawInputPath: rawInputURL.path,
+            rawOutputPath: outputURL.path,
+            currentDirectory: FileManager.default.currentDirectoryPath,
+            timeoutSeconds: timeoutSeconds,
+            exitHandler: exitHandler
+        )
+    }
+
+    init(
+        rawInputPath: String,
+        rawOutputPath: String?,
+        currentDirectory: String = FileManager.default.currentDirectoryPath,
+        timeoutSeconds: TimeInterval = CLIExporter.defaultTimeoutSeconds,
+        exitHandler: @escaping (Int32) -> Void = { exit($0) }
+    ) {
+        self.rawInputPath = rawInputPath
+        self.rawOutputPath = rawOutputPath
+        self.currentDirectory = currentDirectory
+        let rawInputAbs = DocumentOpenSupport.rawAbsolutePath(rawInputPath, relativeTo: currentDirectory)
+        self.rawInputURL = URL(fileURLWithPath: rawInputAbs, isDirectory: false)
+        if let rawOutputPath {
+            let rawOutputAbs = DocumentOpenSupport.rawAbsolutePath(rawOutputPath, relativeTo: currentDirectory)
+            self.outputURL = URL(fileURLWithPath: rawOutputAbs, isDirectory: false)
+        } else {
+            self.outputURL = self.rawInputURL.deletingPathExtension().appendingPathExtension("pdf")
+        }
         self.timeoutSeconds = timeoutSeconds
         self.exitHandler = exitHandler
     }
@@ -224,24 +326,30 @@ final class CLIExporter: NSObject {
         // Ensure wall-clock timeout is armed on an independent queue BEFORE any path/filesystem I/O.
         armWallClockDeadline()
 
+        let inputPath = rawInputPath
+        let outputPath = rawOutputPath
+        let cwd = currentDirectory
         let rawInput = rawInputURL
-        let output = outputURL
         let pathHook = beforePathResolutionHook
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             pathHook?()
             guard let self, !self.isFinished() else { return }
 
-            if let validationError = Self.validateOutputDestination(
-                rawInputURL: rawInput,
-                resolvedInputURL: nil,
-                outputURL: output
-            ) {
-                self.handleValidationFailure(validationError)
+            if let outputPath, outputPath.isEmpty {
+                self.handleValidationFailure(.emptyPath)
                 return
+            }
+            if let outputPath {
+                let rawInAbs = DocumentOpenSupport.rawAbsolutePath(inputPath, relativeTo: cwd)
+                let rawOutAbs = DocumentOpenSupport.rawAbsolutePath(outputPath, relativeTo: cwd)
+                if rawInAbs == rawOutAbs {
+                    self.handleValidationFailure(.outputEqualsInput)
+                    return
+                }
             }
 
             let resolved: URL
-            switch DocumentOpenSupport.resolveForOpening(rawInput) {
+            switch DocumentOpenSupport.resolveRawPathForOpening(inputPath, relativeTo: cwd) {
             case .success(let url):
                 resolved = url
             case .failure(let error):
@@ -258,10 +366,23 @@ final class CLIExporter: NSObject {
                 return
             }
 
+            let resolvedOutput: URL
+            switch Self.resolveOutputDestination(
+                rawOutputPath: outputPath,
+                resolvedInputURL: resolved,
+                currentDirectory: cwd
+            ) {
+            case .success(let url):
+                resolvedOutput = url
+            case .failure(let validationError):
+                self.handleValidationFailure(validationError)
+                return
+            }
+
             if let validationError = Self.validateOutputDestination(
                 rawInputURL: rawInput,
                 resolvedInputURL: resolved,
-                outputURL: output
+                outputURL: resolvedOutput
             ) {
                 self.handleValidationFailure(validationError)
                 return
@@ -319,6 +440,7 @@ final class CLIExporter: NSObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.isFinished() else { return }
                 self.resolvedInputURL = resolved
+                self.outputURL = resolvedOutput
                 self.inputIdentity = identity
                 self.loadedContent = content
                 self.loadedTruncated = truncated
@@ -351,6 +473,14 @@ final class CLIExporter: NSObject {
                 message: "Error: output path is empty\n",
                 reportKind: .exportPDF,
                 stage: .validateArguments
+            )
+        case .invalidOutputParent(let posixErr):
+            finishOnce(
+                exitCode: 1,
+                message: "Error: output parent directory is missing or inaccessible\n",
+                reportKind: .exportPDF,
+                stage: .printPDF,
+                error: NSError(domain: NSPOSIXErrorDomain, code: Int(posixErr))
             )
         }
     }
@@ -743,5 +873,57 @@ enum CLIErrorGuidance {
             lines.append(summary(kind: .exportPDF, stage: .validateArguments, reason: .invalidInput))
         }
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Formats actionable next steps and a prefilled contextual feedback URL for CLI Quick Look repair failures (H6-14).
+    static func formatQuickLookRepairFailure(result: QuickLookRepairResult) -> String {
+        let stage = result.failureStage ?? "repair-failed"
+        var incident = ErrorIncident(
+            kind: .quickLook,
+            source: .cli,
+            error: result.primaryErrorCode,
+            environment: DiagnosticEnvironment.current(),
+            stage: stage
+        )
+        incident.reason = result.failureReason
+        let nextStep: String
+        if result.isBundleInvalid {
+            nextStep = "Reinstall FluxMarkdown from https://github.com/xykong/flux-markdown/releases/latest so the app bundle and Quick Look extension signature are intact."
+        } else if result.isSignatureInconclusive {
+            nextStep = "Signature verification did not finish cleanly (codesign timed out or could not launch). Retry `FluxMarkdown --repair-quicklook` once system load settles."
+        } else if stage == "preview-order-rollback" || stage == "preview-order-readback" {
+            nextStep = "Quick Look preview-order preferences could not be verified or fully rolled back. Check System Settings > Login Items & Extensions > Quick Look and retry `FluxMarkdown --repair-quicklook`."
+        } else {
+            nextStep = "Retry `FluxMarkdown --repair-quicklook` or run `FluxMarkdown --quicklook-diagnostics` to see which registration step failed."
+        }
+        return """
+        Stage: \(stage)
+        Next step: \(nextStep)
+        Report this problem (review before publishing): \(incident.feedbackURL().absoluteString)
+        Safe diagnostic summary (no document content or paths):
+        \(incident.report)
+
+        """
+    }
+
+    /// Formats actionable next steps and a prefilled contextual feedback URL when CLI Quick Look self-test
+    /// returns `quicklook_preview=unconfirmed` without misclassifying it as bundle corruption (H6-14).
+    static func formatQuickLookSelfTestUnconfirmed() -> String {
+        var incident = ErrorIncident(
+            kind: .quickLook,
+            source: .cli,
+            environment: DiagnosticEnvironment.current(),
+            stage: "self-test-unconfirmed"
+        )
+        incident.reason = .operationFailed
+        let nextStep = "Quick Look did not confirm rendering the probe fixture (another preview extension may have handled it, or Finder's Quick Look cache needs refresh). Run `FluxMarkdown --quicklook-diagnostics` or `FluxMarkdown --repair-quicklook`, then select a Markdown file in Finder and press Space."
+        return """
+        Stage: self-test-unconfirmed
+        Next step: \(nextStep)
+        Report this problem (review before publishing): \(incident.feedbackURL().absoluteString)
+        Safe diagnostic summary (no document content or paths):
+        \(incident.report)
+
+        """
     }
 }

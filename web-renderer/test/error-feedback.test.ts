@@ -8,13 +8,15 @@ describe('contextual error feedback', () => {
         window.__fluxLang = 'en'; postMessage.mockClear();
         setFeedbackGeneration('generation-a');
     });
-    it('records only fixed metadata and reports in one click without source text', async () => {
+    it('records only fixed metadata and reports in one click without source text or compulsory editor', async () => {
         const stop = installErrorFeedback(document.body);
         document.body.innerHTML = '<div class="mermaid-error">secret /Users/private diagram</div>';
         await new Promise(resolve => setTimeout(resolve, 0));
-        const button = document.querySelector<HTMLButtonElement>('button[data-feedback-action="inspect"]')!;
-        expect(button).not.toBeNull(); button.click();
-        expect(postMessage.mock.calls.map(call => call[0].action)).toEqual(['record', 'inspect']);
+        const reportBtn = document.querySelector<HTMLButtonElement>('button[data-feedback-action="report"]')!;
+        expect(reportBtn).not.toBeNull();
+        expect(reportBtn.getAttribute('aria-description')).toContain('GitHub Issues');
+        reportBtn.click();
+        expect(postMessage.mock.calls.map(call => call[0].action)).toEqual(['record', 'report']);
         expect(JSON.stringify(postMessage.mock.calls)).not.toContain('secret');
         expect(postMessage.mock.calls[1][0].generation).toBe('generation-a');
         stop();
@@ -44,7 +46,9 @@ describe('contextual error feedback', () => {
         const stop = installErrorFeedback(document.body);
         document.body.innerHTML = '<div class="mermaid-error">خطأ</div>';
         await new Promise(resolve => setTimeout(resolve, 0));
-        expect(document.querySelector<HTMLButtonElement>('[data-feedback-action="inspect"]')?.textContent).toBe('! ملاحظات');
+        expect(document.querySelector<HTMLButtonElement>('[data-feedback-action="report"]')?.textContent).toBe('! ملاحظات');
+        expect(document.querySelector<HTMLButtonElement>('[data-feedback-action="inspect"]')?.textContent).toBe('مراجعة…');
+        expect(document.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]')?.textContent).toBe('فتح في المحرر');
         stop();
     });
 });
@@ -93,8 +97,9 @@ describe('error surface coverage', () => {
         document.body.innerHTML='<span class="math-error math-resource-unsupported">SENSITIVE-MATH</span>';
         const stop=installErrorFeedback(document.body);
         const controls=document.querySelector('.error-feedback-controls')!;
-        expect(controls.querySelectorAll('button')).toHaveLength(1);
-        expect(controls.querySelector('[data-feedback-action="recover"]')).toBeNull();
+        expect(controls.querySelector('[data-feedback-action="recover"]')?.textContent).toBe(recovery);
+        expect(controls.querySelector('[data-feedback-action="report"]')).not.toBeNull();
+        expect(controls.querySelector('[data-feedback-action="inspect"]')).not.toBeNull();
         expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({kind:'math',reason:'resourceUnavailable',action:'record'}));
         expect(JSON.stringify(postMessage.mock.calls)).not.toContain('SENSITIVE-MATH');
         stop();
@@ -151,19 +156,25 @@ test('diagram failures retain independent source ranges without sending diagram 
     stop();
 });
 
-describe('compact native feedback dialog entry', () => {
-    it('opens only the native dialog, with no inline menu or direct submission', () => {
+describe('compact inline recovery, direct report, and optional native review entry', () => {
+    it('offers executable recovery, one-click direct report, and optional native review without inline panel', () => {
         const postMessage = jest.fn();
         window.webkit = {messageHandlers:{logger:{postMessage:jest.fn()},linkClicked:{postMessage:jest.fn()},errorFeedback:{postMessage}}};
         window.__fluxLang='zh'; setFeedbackGeneration('compact-dialog');
+        document.documentElement.setAttribute('data-context','app');
         document.body.innerHTML='<div class="math-error">bad formula</div>';
         const stop=installErrorFeedback(document.body);
-        const buttons=document.querySelectorAll<HTMLButtonElement>('.error-feedback-controls button');
-        expect(buttons).toHaveLength(1);
-        expect(buttons[0].textContent).toBe('! 反馈');
+        const recoverBtn=document.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]')!;
+        const reportBtn=document.querySelector<HTMLButtonElement>('[data-feedback-action="report"]')!;
+        const inspectBtn=document.querySelector<HTMLButtonElement>('[data-feedback-action="inspect"]')!;
+        expect(recoverBtn.textContent).toBe('在编辑器中打开');
+        expect(reportBtn.textContent).toBe('! 反馈');
+        expect(inspectBtn.textContent).toBe('检查…');
         expect(document.querySelector('.error-feedback-panel')).toBeNull();
-        buttons[0].click();
-        expect(postMessage.mock.calls.map(call=>call[0].action)).toEqual(['record','inspect']);
+        reportBtn.click();
+        inspectBtn.click();
+        recoverBtn.click();
+        expect(postMessage.mock.calls.map(call=>call[0].action)).toEqual(['record','report','inspect','recover']);
         stop();
     });
     it('unwraps recovered images and deduplicates nested mathematics', async () => {

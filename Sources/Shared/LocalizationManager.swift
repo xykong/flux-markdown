@@ -48,6 +48,18 @@ public enum LocalizationManager {
         apply(languageCode: initialPreference)
     }
 
+    /// Install the runtime localization swizzle for the current process ONLY without
+    /// modifying `AppleLanguages` in `UserDefaults.standard` (H6-13).
+    /// Used by non-interactive CLI/headless modes (`--export-pdf`, `--quicklook-self-test`, `--register-only`).
+    public static func bootstrapInProcess(initialPreference: String) {
+        if !didBootstrap {
+            didBootstrap = true
+            launchPreference = initialPreference
+        }
+        object_setClass(Bundle.main, LocalizationBundle.self)
+        apply(languageCode: initialPreference)
+    }
+
     /// Pin AppleLanguages for this app's domain so AppKit / SwiftUI / Sparkle
     /// honor the picker on next launch. Pass `"system"` to clear the override
     /// and fall back to the OS-level setting.

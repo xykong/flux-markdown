@@ -164,6 +164,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var linkingIncidents = Set<UUID>()
     @Published private(set) var historyUnavailable = false
     @Published private(set) var hasUnsavedSessionChanges = false
+    private var loadedFromDiskIncidents = Set<UUID>()
+    private var pendingUntrackedIncidents = Set<UUID>()
+    private var pendingConflictResolutions: [UUID: Bool] = [:]
     private var window: NSWindow?
     private var jobsObserver: NSObjectProtocol?
     private var inFlightNotificationIDs = Set<String>()
@@ -215,12 +218,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         super.init()
         defaults.register(defaults: ["feedback.followReplies": true])
         followRepliesEnabled = defaults.bool(forKey: "feedback.followReplies")
-        if FileManager.default.fileExists(atPath: file.path) {
-            do { state = try FeedbackFollowUpState.load(from: file) }
-            catch {
-                historyUnavailable = true
-                status = ErrorFeedback.text("Feedback history could not be loaded. Your reports have not been overwritten.")
+        do {
+            if let loaded = try FeedbackFollowUpState.loadIfPresent(from: file) {
+                state = loaded
+                loadedFromDiskIncidents = Set(loaded.reports.map(\.incident))
             }
+        } catch {
+            historyUnavailable = true
+            status = ErrorFeedback.text("Feedback history could not be loaded. Your reports have not been overwritten.")
         }
         reloadAttachmentJobs()
         jobsObserver = NotificationCenter.default.addObserver(
@@ -256,14 +261,29 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
 
     func register(_ incident: ErrorIncident) {
         guard effectiveEnabled else { return }
+        pendingUntrackedIncidents.remove(incident.id)
+        loadedFromDiskIncidents.remove(incident.id)
         state.register(incident: incident.id, date: incident.date)
         persist()
         refresh(force: true)
     }
 
     func untrack(_ incident: UUID) {
+        pendingUntrackedIncidents.insert(incident)
         state.untrack(incident: incident)
         persist()
+    }
+
+    func resolveIssueConflict(incident: UUID, adoptConflicting: Bool) {
+        do {
+            try state.resolveIssueConflict(incident: incident, adoptConflicting: adoptConflicting)
+            pendingConflictResolutions[incident] = adoptConflicting
+            if persist() && adoptConflicting {
+                refresh(force: true)
+            }
+        } catch {
+            status = ErrorFeedback.text("Could not verify this Issue. Check the link and try again.")
+        }
     }
 
     func enable(_ value: Bool) {
@@ -310,14 +330,16 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     }
 
     /// Retries loading on-disk history after an initial read failure, merging any in-memory reports
-    /// and associations gathered during the outage before atomically saving (H5-18).
+    /// and associations gathered during the outage before atomically saving (H5-18, H6-08).
     @discardableResult
     func retryLoadHistoryAndMerge() -> Bool {
         guard historyUnavailable else { return true }
         do {
-            if FileManager.default.fileExists(atPath: file.path) {
-                let recovered = try FeedbackFollowUpState.load(from: file)
+            if let recovered = try FeedbackFollowUpState.loadIfPresent(from: file) {
                 state.mergeRecoveredDiskHistory(recovered)
+                loadedFromDiskIncidents = Set(recovered.reports.map(\.incident))
+            } else {
+                loadedFromDiskIncidents = []
             }
             historyUnavailable = false
             if persist() {
@@ -333,6 +355,20 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
     }
 
+    /// Retries persisting pending local changes (including untracking the final report or while
+    /// automatic reply checking is turned off) without requiring a network refresh (H6-19).
+    @discardableResult
+    func retrySave() -> Bool {
+        if historyUnavailable {
+            return retryLoadHistoryAndMerge()
+        }
+        if persist() {
+            status = ErrorFeedback.text("Feedback reminders saved.")
+            return true
+        }
+        return false
+    }
+
     @discardableResult private func persist() -> Bool {
         // Never replace an unreadable history with an empty state (H5-18).
         if historyUnavailable {
@@ -341,8 +377,24 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             return false
         }
         state.compactForStorage()
-        do { try state.save(to: file) }
-        catch {
+        let localSnapshot = state
+        let loadedIDs = loadedFromDiskIncidents
+        let untrackedIDs = pendingUntrackedIncidents
+        let resolutions = pendingConflictResolutions
+        do {
+            let merged = try FeedbackFollowUpState.updateAtomically(at: file) { disk in
+                disk.mergeAtomicDelta(
+                    from: localSnapshot,
+                    loadedFromDisk: loadedIDs,
+                    untracked: untrackedIDs,
+                    conflictResolutions: resolutions
+                )
+            }
+            state = merged
+            loadedFromDiskIncidents = Set(merged.reports.map(\.incident))
+            pendingUntrackedIncidents.removeAll()
+            pendingConflictResolutions.removeAll()
+        } catch {
             hasUnsavedSessionChanges = true
             status = ErrorFeedback.text("Could not save feedback reminders. Keep this window open and try again.")
             return false
@@ -358,7 +410,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             dismissFailedCopyLink(forItemID: item.id)
             persist()
             // Only this activated comment is acknowledged. Dismissing a banner never calls this path.
-            if systemNotificationsAvailable {
+            // Keep the delivered notification when newer unread replies remain for this Issue (H6-20).
+            if systemNotificationsAvailable,
+               !state.unread.contains(where: { $0.issue.number == item.issue.number }) {
                 UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["issue-\(item.issue.number)"])
             }
             notifyNewReplies()
@@ -412,8 +466,16 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 )
                 self.reloadAttachmentJobs()
                 switch outcome {
-                case .localDiscarded, .notFound:
+                case .localDiscarded:
                     self.status = ErrorFeedback.text("Local attachment draft discarded.")
+                case .notFound:
+                    // Distinguish a genuine already-gone draft from a replacement job with a different key (H6-24).
+                    if let current = try? FeedbackAttachmentJob.loadMetadataIfPresent(job.incident.id),
+                       current.key != expectedKey {
+                        self.status = ErrorFeedback.text("Attachment changed since review. Review the updated attachment before deleting.")
+                    } else {
+                        self.status = ErrorFeedback.text("Local attachment draft discarded.")
+                    }
                 case .serverRevoked:
                     self.status = ErrorFeedback.text("Uploaded attachment deleted.")
                 case .pendingConfirmation:
@@ -563,23 +625,25 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         let grouped = Dictionary(grouping: state.unread, by: { $0.issue.number })
         let sentSet = Set(notifiedLog)
         for items in grouped.values {
-            guard let item = items.first, let latest = items.last,
-                  !sentSet.contains(latest.id),
-                  !inFlightNotificationIDs.contains(latest.id) else { continue }
-            inFlightNotificationIDs.insert(latest.id)
+            // Use the SAME newest unread reply for notification click target, in-flight guard, and dedup log (H6-20).
+            guard let target = items.last,
+                  !sentSet.contains(target.id),
+                  !inFlightNotificationIDs.contains(target.id) else { continue }
+            inFlightNotificationIDs.insert(target.id)
             let content = UNMutableNotificationContent()
-            content.title = "FluxMarkdown · #\(item.issue.number)"
+            content.title = "FluxMarkdown · #\(target.issue.number)"
             content.body = ErrorFeedback.text("Your Issue has a new reply. Click to open it.")
-            content.userInfo = ["reply": item.id]
-            content.threadIdentifier = "issue-\(item.issue.number)"
-            let request = UNNotificationRequest(identifier: "issue-\(item.issue.number)", content: content, trigger: nil)
+            content.userInfo = ["reply": target.id]
+            content.threadIdentifier = "issue-\(target.issue.number)"
+            let request = UNNotificationRequest(identifier: "issue-\(target.issue.number)", content: content, trigger: nil)
+            let targetID = target.id
             let completion: @Sendable (Error?) -> Void = { [weak self] error in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.inFlightNotificationIDs.remove(latest.id)
+                    self.inFlightNotificationIDs.remove(targetID)
                     // Record dedup ID only after the notification system confirms acceptance.
                     if error == nil {
-                        self.notifiedLog = Self.appendNotifiedID(latest.id, to: self.notifiedLog, limit: 1000)
+                        self.notifiedLog = Self.appendNotifiedID(targetID, to: self.notifiedLog, limit: 1000)
                     }
                 }
             }
@@ -636,6 +700,10 @@ private struct FeedbackFollowUpView: View {
                     Button(ErrorFeedback.text("Reload Feedback History")) {
                         _ = controller.retryLoadHistoryAndMerge()
                     }
+                } else if controller.hasUnsavedSessionChanges {
+                    Button(ErrorFeedback.text("Retry Save")) {
+                        _ = controller.retrySave()
+                    }
                 }
                 Button(ErrorFeedback.text("Enable System Notifications…")) { controller.askNotifications() }
                 if controller.notificationsDenied {
@@ -672,6 +740,21 @@ private struct FeedbackFollowUpView: View {
                         if let issue = report.issue {
                             // General Issue links never acknowledge reply reminders.
                             Link("#\(issue.number) · \(issue.title)", destination: issue.url)
+                            if let conflicting = report.conflictingIssue {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(String(format: ErrorFeedback.text("Conflict: saved history points to #%d, while this session linked #%d."), issue.number, conflicting.number))
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                    HStack {
+                                        Button(String(format: ErrorFeedback.text("Keep #%d"), issue.number)) {
+                                            controller.resolveIssueConflict(incident: report.incident, adoptConflicting: false)
+                                        }
+                                        Button(String(format: ErrorFeedback.text("Switch to #%d"), conflicting.number)) {
+                                            controller.resolveIssueConflict(incident: report.incident, adoptConflicting: true)
+                                        }
+                                    }
+                                }
+                            }
                         } else {
                             Text(ErrorFeedback.text("Waiting to find the submitted Issue"))
                             Text(report.incident.uuidString).font(.caption)

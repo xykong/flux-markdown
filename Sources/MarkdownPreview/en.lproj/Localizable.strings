@@ -287,3 +287,9 @@
 /* Round 6 Document Handoff & Truncated Report Feedback */
 "Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually." = "Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually.";
 "GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text." = "GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text.";
+"Retry Save" = "Retry Save";
+"Feedback reminders saved." = "Feedback reminders saved.";
+"Attachment changed since review. Review the updated attachment before deleting." = "Attachment changed since review. Review the updated attachment before deleting.";
+"Keep #%d" = "Keep #%d";
+"Switch to #%d" = "Switch to #%d";
+"Conflict: saved history points to #%d, while this session linked #%d." = "Conflict: saved history points to #%d, while this session linked #%d.";

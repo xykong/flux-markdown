@@ -58,6 +58,10 @@ final class DocumentWindowPlacementStore {
         while order.count > 100 { items.removeValue(forKey: order.removeFirst()) }
         return id
     }
+    func peekID(for url: URL) -> UUID? {
+        lock.lock(); defer { lock.unlock() }
+        return items[key(url)]?.0
+    }
     func consume(for url: URL) -> SearchWindowPlacement? {
         lock.lock(); defer { lock.unlock() }
         let path = key(url); order.removeAll { $0 == path }
