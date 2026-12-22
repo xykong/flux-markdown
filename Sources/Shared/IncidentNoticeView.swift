@@ -69,6 +69,8 @@ final class IncidentFeedbackControls: NSStackView {
 
 /// Native, persistent fallback for failed WebViews as well as lightweight notices.
 final class IncidentNotice: NSView {
+    static let didChangeVisibilityNotification = Notification.Name("FluxMarkdownIncidentNoticeVisibilityChanged")
+    private static var bottomInsets: [ObjectIdentifier: CGFloat] = [:]
     var failureKind: FailureKind { draft.incident.kind }
     var incidentScope: UUID { draft.incident.scope }
     var hasRenderingBlocker: Bool { draft.incident.renderingBlocker != nil }
@@ -76,9 +78,29 @@ final class IncidentNotice: NSView {
     private let recovery: (() -> Void)?
     private let onDismiss: (() -> Void)?
     private let dismissesOnRecovery: Bool
+    private let isFallbackOverlay: Bool
+    private var bottomConstraint: NSLayoutConstraint?
     private var buttonStack: NSStackView?
     /// Test hook for verifying fallback copy failures without mutating system pasteboard behavior.
     static var copyReportWriter: ((String) -> Bool)?
+
+    static func setBottomInset(_ inset: CGFloat, for view: NSView) {
+        let clamped = max(0, inset)
+        let key = ObjectIdentifier(view)
+        if clamped == 0 {
+            bottomInsets.removeValue(forKey: key)
+        } else {
+            bottomInsets[key] = clamped
+        }
+        for notice in view.subviews.compactMap({ $0 as? IncidentNotice }) {
+            notice.bottomConstraint?.constant = -(12 + clamped)
+        }
+    }
+
+    static func hasVisibleNotice(in view: NSView) -> Bool {
+        view.subviews.compactMap { $0 as? IncidentNotice }.contains { !$0.isHidden }
+    }
+
     override var wantsUpdateLayer: Bool { true }
     /// A CGColor is fixed when it is made; resolve it in this view's appearance, again whenever that changes.
     override func updateLayer() {
@@ -90,12 +112,14 @@ final class IncidentNotice: NSView {
         recoveryTitle: String? = nil,
         recovery: (() -> Void)? = nil,
         dismissesOnRecovery: Bool = true,
-        onDismiss: (() -> Void)? = nil
+        onDismiss: (() -> Void)? = nil,
+        isFallbackOverlay: Bool = false
     ) {
         self.draft = draft
         self.recovery = recovery
         self.dismissesOnRecovery = dismissesOnRecovery
         self.onDismiss = onDismiss
+        self.isFallbackOverlay = isFallbackOverlay
         super.init(frame: .zero)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
@@ -221,22 +245,23 @@ final class IncidentNotice: NSView {
                     }
                 }
             }
-        }, dismissesOnRecovery: false)
+        }, dismissesOnRecovery: false, isFallbackOverlay: true)
         mountedNotice = notice
 
         if let stack = notice.subviews.first as? NSStackView { stack.insertArrangedSubview(status, at: 0) }
-        // Route feedback fallback through the unified hiding-stack mount so unrelated unresolved
-        // notices (e.g. reload/file errors) stay preserved and reappear when fallback closes (H6-17).
+        // Keep the original unresolved notice hidden underneath the temporary feedback fallback
+        // so copying, saving, or dismissing fallback restores the original recovery action and incident ID (Q8-07).
         mount(notice, in: view, preserveOtherKinds: true)
     }
 
     override func removeFromSuperview() {
         let parent = superview
         super.removeFromSuperview()
-        // When a transient notice (e.g. link error) closes or is removed, restore the most recent
-        // unresolved hidden notice so ongoing reload/file errors remain actionable (H5-06).
+        // When a transient notice (e.g. link error or feedback fallback) closes or is removed,
+        // restore the most recent unresolved hidden notice so ongoing errors remain actionable (H5-06, Q8-07).
         if let parent {
             Self.revealTopNotice(in: parent)
+            NotificationCenter.default.post(name: Self.didChangeVisibilityNotification, object: parent)
         }
     }
 
@@ -255,8 +280,15 @@ final class IncidentNotice: NSView {
 
     private static func mount(_ notice: IncidentNotice, in view: NSView, preserveOtherKinds: Bool) {
         let existing = view.subviews.compactMap { $0 as? IncidentNotice }
-        if preserveOtherKinds {
-            for old in existing where isSameNoticeGroup(old.failureKind, notice.failureKind) {
+        if notice.isFallbackOverlay {
+            for old in existing where old.isFallbackOverlay {
+                old.removeFromSuperview()
+            }
+            for prior in view.subviews.compactMap({ $0 as? IncidentNotice }) {
+                prior.isHidden = true
+            }
+        } else if preserveOtherKinds {
+            for old in existing where !old.isFallbackOverlay && isSameNoticeGroup(old.failureKind, notice.failureKind) {
                 old.removeFromSuperview()
             }
             var remaining = view.subviews.compactMap { $0 as? IncidentNotice }
@@ -273,11 +305,15 @@ final class IncidentNotice: NSView {
         notice.isHidden = false
         notice.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(notice)
+        let extraInset = bottomInsets[ObjectIdentifier(view)] ?? 0
+        let bottom = notice.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -(12 + extraInset))
+        notice.bottomConstraint = bottom
         NSLayoutConstraint.activate([
             notice.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
             notice.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
-            notice.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
+            bottom,
         ])
+        NotificationCenter.default.post(name: Self.didChangeVisibilityNotification, object: view)
     }
 
     @objc private func close() { onDismiss?(); removeFromSuperview() }

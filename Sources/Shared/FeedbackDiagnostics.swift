@@ -119,24 +119,34 @@ final class SettingsHistoryStore {
     private let appVersion: String
     private var pending: [String: SettingChange] = [:]
     private var scheduled: DispatchWorkItem?
+    /// Tracks when an existing settings-history file failed to read/decode on init so routine
+    /// startup/setting writes never silently overwrite a temporarily unreadable or future-schema file (H8-23).
+    private var unreadableExistingFile = false
     private static let byteLimit = 256 * 1024
+
+    private static func decodeValidatedHistory(from fileURL: URL) throws -> SettingsHistorySnapshot {
+        let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        guard (attributes[.size] as? NSNumber)?.intValue ?? 0 <= Self.byteLimit else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        var decoded = try JSONDecoder().decode(SettingsHistorySnapshot.self, from: Data(contentsOf: fileURL))
+        guard decoded.schemaVersion == 1 else { throw CocoaError(.fileReadCorruptFile) }
+        decoded.events = Array(decoded.events.filter { DiagnosticSettings.defaults[$0.key] != nil }.suffix(200))
+        decoded.startups = Array(decoded.startups.suffix(20))
+        return decoded
+    }
 
     init(fileURL: URL, appVersion: String = "unknown") {
         self.fileURL = fileURL
         self.appVersion = DiagnosticEnvironment.version(appVersion)
         if FileManager.default.fileExists(atPath: fileURL.path) {
             do {
-                let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
-                guard (attributes[.size] as? NSNumber)?.intValue ?? 0 <= Self.byteLimit else {
-                    throw CocoaError(.fileReadCorruptFile)
-                }
-                state = try JSONDecoder().decode(SettingsHistorySnapshot.self, from: Data(contentsOf: fileURL))
-                guard state.schemaVersion == 1 else { throw CocoaError(.fileReadCorruptFile) }
-                state.events = Array(state.events.filter { DiagnosticSettings.defaults[$0.key] != nil }.suffix(200))
-                state.startups = Array(state.startups.suffix(20))
+                state = try Self.decodeValidatedHistory(from: fileURL)
+                unreadableExistingFile = false
             } catch {
                 state = SettingsHistorySnapshot()
                 state.warning = "history-unavailable-or-incomplete"
+                unreadableExistingFile = true
             }
         }
     }
@@ -248,14 +258,38 @@ final class SettingsHistoryStore {
             scheduled?.cancel()
             scheduled = nil
             pending = [:]
+            unreadableExistingFile = false
             state = SettingsHistorySnapshot()
             state.knownSettings = DiagnosticSettings.sanitize(settings)
-            return writeUnsafe()
+            return writeUnsafe(forceReset: true)
         }
     }
 
     @discardableResult
-    private func writeUnsafe() -> Bool {
+    private func writeUnsafe(forceReset: Bool = false) -> Bool {
+        // Never overwrite an existing unreadable or newer-schema history file during automatic
+        // startup/change persistence. Try reloading and merging first (recovering transient I/O errors);
+        // if still unreadable, keep new events in memory until the user explicitly clears history (H8-23).
+        if unreadableExistingFile && !forceReset {
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                do {
+                    var recovered = try Self.decodeValidatedHistory(from: fileURL)
+                    recovered.events.append(contentsOf: state.events)
+                    recovered.startups.append(contentsOf: state.startups)
+                    for (k, v) in state.knownSettings {
+                        recovered.knownSettings[k] = v
+                    }
+                    recovered.warning = nil
+                    state = recovered
+                    unreadableExistingFile = false
+                } catch {
+                    state.warning = "history-unavailable-or-incomplete"
+                    return false
+                }
+            } else {
+                unreadableExistingFile = false
+            }
+        }
         state.events.append(contentsOf: pending.values.filter { $0.oldValue != $0.newValue })
         pending = [:]
         state.events.sort { $0.date < $1.date }
@@ -348,6 +382,26 @@ enum DiagnosticEnvironment {
     /// `languagePreference`. Uses a non-migrating read-only snapshot by default so CLI/diagnostic
     /// paths never create Application Support directories or mutate preferences (B5-35, B7-33).
     static var defaultLanguageProvider: () -> String = { AppearancePreference.readOnlyUILanguage() }
+
+    /// Pure in-memory environment snapshot with ZERO disk preference reads so CLI timeout
+    /// reporting can never stall on a blocked shared-preferences file (H8-09).
+    static func fastInMemorySnapshot(languagePreference: String = "unknown", bundle: Bundle = .main) -> [String: String] {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        #if arch(arm64)
+        let architecture = "arm64"
+        #else
+        let architecture = "x86_64"
+        #endif
+        return sanitize([
+            "appVersion": DisplayVersion.text(in: bundle) ?? "unknown",
+            "appBuild": (bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "unknown",
+            "macOS": "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
+            "macOSBuild": "unknown",
+            "architecture": architecture,
+            "languagePreference": languagePreference,
+            "activeLanguage": LocalizationManager.activeLanguage ?? "unknown",
+        ])
+    }
 
     static func current(defaults: UserDefaults = .standard, bundle: Bundle = .main, languagePreference: String? = nil) -> [String: String] {
         func list(_ strings: [String]?) -> String { strings?.prefix(20).joined(separator: ",") ?? "none" }

@@ -512,9 +512,16 @@ public class AppearancePreference: ObservableObject {
 
     private static let allowedUILanguages: Set<String> = ["system", "en", "zh", "zh-Hans", "de", "fr", "es", "ar"]
 
-    private static func validatedUILanguage(_ raw: String?) -> String {
+    static func validatedUILanguage(_ raw: String?) -> String {
         guard let raw, allowedUILanguages.contains(raw) else { return "system" }
         return raw
+    }
+
+    /// Maps equivalent Simplified Chinese spellings (`zh-Hans` / `zh`) to the single canonical
+    /// Settings picker identifier (`zh`) while keeping bundle lookup on `zh-Hans` (H8-28).
+    public static func canonicalPickerLanguage(_ raw: String?) -> String {
+        let validated = validatedUILanguage(raw)
+        return validated == "zh-Hans" ? "zh" : validated
     }
 
     func observePreferenceChanges() {

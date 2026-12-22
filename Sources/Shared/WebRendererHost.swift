@@ -101,6 +101,69 @@ enum WebRendererHost {
             self.contentsSide = preference.contentsSide.rawValue
             self.uiLanguage = preference.uiLanguage
         }
+
+        /// Builds an immutable rendering preference snapshot purely from a non-migrating read-only
+        /// disk read WITHOUT initializing `AppearancePreference.shared`, creating directories, or
+        /// running App Group migration (H8-08). Safe for CLI PDF export and noninteractive modes.
+        static func readOnly(from fileURL: URL? = nil, fontSizeOverride: Double? = nil) -> RenderingPreferences {
+            let dict = SharedPreferenceStore.readOnlySnapshot(from: fileURL)
+            let rawBaseFont = (dict["baseFontSize"] as? NSNumber)?.doubleValue ?? 16.0
+            let clampedBaseFont = min(max(rawBaseFont, AppearancePreference.baseFontSizeRange.lowerBound), AppearancePreference.baseFontSizeRange.upperBound)
+            let effectiveFont = fontSizeOverride ?? (rawBaseFont.isFinite ? clampedBaseFont : 16.0)
+            let highlight = (dict["codeHighlightTheme"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "github"
+            let enableMermaid = (dict["enableMermaid"] as? Bool) ?? true
+            let enableKatex = (dict["enableKatex"] as? Bool) ?? true
+            let enableEmoji = (dict["enableEmoji"] as? Bool) ?? true
+            let enableTypst = (dict["enableTypst"] as? Bool) ?? true
+            let collapseBlockquotes = (dict["collapseBlockquotesByDefault"] as? Bool) ?? false
+            let showLineNumbers = (dict["showLineNumbers"] as? Bool) ?? false
+            let showCopyButtons = (dict["showCopyButtons"] as? Bool) ?? true
+            let defaultCopyFormat = DefaultCopyFormat(rawValue: (dict["defaultCopyFormat"] as? String) ?? "")?.rawValue ?? DefaultCopyFormat.richText.rawValue
+            let contentsSide = ContentsSidebarSide(rawValue: (dict["contentsSide"] as? String) ?? "")?.rawValue ?? ContentsSidebarSide.right.rawValue
+            let uiLanguage = AppearancePreference.validatedUILanguage(dict["uiLanguage"] as? String)
+            return RenderingPreferences(
+                fontSize: effectiveFont,
+                codeHighlightTheme: highlight,
+                enableMermaid: enableMermaid,
+                enableKatex: enableKatex,
+                enableEmoji: enableEmoji,
+                enableTypst: enableTypst,
+                collapseBlockquotesByDefault: collapseBlockquotes,
+                showLineNumbers: showLineNumbers,
+                showCopyButtons: showCopyButtons,
+                defaultCopyFormat: defaultCopyFormat,
+                contentsSide: contentsSide,
+                uiLanguage: uiLanguage
+            )
+        }
+
+        init(
+            fontSize: Double,
+            codeHighlightTheme: String,
+            enableMermaid: Bool,
+            enableKatex: Bool,
+            enableEmoji: Bool,
+            enableTypst: Bool,
+            collapseBlockquotesByDefault: Bool,
+            showLineNumbers: Bool,
+            showCopyButtons: Bool,
+            defaultCopyFormat: String,
+            contentsSide: String,
+            uiLanguage: String
+        ) {
+            self.fontSize = fontSize
+            self.codeHighlightTheme = codeHighlightTheme
+            self.enableMermaid = enableMermaid
+            self.enableKatex = enableKatex
+            self.enableEmoji = enableEmoji
+            self.enableTypst = enableTypst
+            self.collapseBlockquotesByDefault = collapseBlockquotesByDefault
+            self.showLineNumbers = showLineNumbers
+            self.showCopyButtons = showCopyButtons
+            self.defaultCopyFormat = defaultCopyFormat
+            self.contentsSide = contentsSide
+            self.uiLanguage = uiLanguage
+        }
     }
 
     /// Applies user rendering preferences consistently across Host App, QuickLook, and CLI.

@@ -309,6 +309,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
     }
 
+    private var committedShowsTailWindow: Bool { lastCommittedWindowStartByte > 0 }
+
     private func cancelRenderTimeout() {
         activeRenderOwner?.retire()
         activeRenderOwner = nil
@@ -399,7 +401,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         os_log("%{public}@", log: logger, type: .default, marker)
     }
 
-    private func showFailure(_ kind: FailureKind, error: Error? = nil) {
+    private func showFailure(
+        _ kind: FailureKind,
+        error: Error? = nil,
+        forGeneration generation: String? = nil,
+        settingsOverrides: [String: Any]? = nil
+    ) {
         if kind == .images {
             if hasHigherPriorityNotice(than: .images) { return }
             if dismissedImageFailureGeneration == activeImageResourceGeneration && activeImageResourceGeneration > 0 { return }
@@ -408,7 +415,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }
         }
         if kind == .renderer || kind == .rendererResources { logDiagnosticStage(.rendererFailed, error: error) }
-        let incident = errorRegistry.nativeFailure(kind, error: error)
+        let incident = errorRegistry.nativeFailure(
+            kind,
+            error: error,
+            forGeneration: generation,
+            settingsOverrides: settingsOverrides
+        )
         let capturedResourceGen = activeImageResourceGeneration
         let onDismiss: (() -> Void)? = kind == .images ? { [weak self] in
             guard let self else { return }
@@ -416,8 +428,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 self.dismissedImageFailureGeneration = capturedResourceGen
             }
         } : nil
-        // The app cannot open a file over its own limit; Follow can still show the end.
-        switch PreviewLimitNotice.recovery(for: kind, followAvailable: followEligible) {
+        // Apply the known host size limit across ALL incident kinds (not only limit notices) so
+        // relative-link or renderer errors on >32 MiB files offer Reveal in Finder instead of Open in FluxMarkdown (Q8-06).
+        let isBeyondAppLimit = hasLoadedPreviewFileSize && previewFileSize > UInt64(BoundedFileReader.documentLimit)
+        switch PreviewLimitNotice.recovery(for: kind, followAvailable: followEligible, isBeyondAppLimit: isBeyondAppLimit) {
         case .follow:
             weak var mountedNotice: IncidentNotice?
             mountedNotice = IncidentNotice.attach(to: view, incident: incident, recoveryTitle: "Follow Changes", recovery: { [weak self] in
@@ -427,7 +441,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }, dismissesOnRecovery: false, onDismiss: onDismiss)
         case .revealInFinder:
             weak var mountedNotice: IncidentNotice?
-            mountedNotice = IncidentNotice.attach(to: view, incident: incident, guidance: PreviewLimitNotice.revealGuidance, recoveryTitle: PreviewLimitNotice.revealTitle, recovery: { [weak self] in
+            let revealGuidance = (kind == .previewLimit || kind == .previewLimitBeyondApp)
+                ? PreviewLimitNotice.revealGuidance
+                : nil
+            mountedNotice = IncidentNotice.attach(to: view, incident: incident, guidance: revealGuidance, recoveryTitle: PreviewLimitNotice.revealTitle, recovery: { [weak self] in
                 guard let url = self?.currentURL else { return }
                 mountedNotice?.removeFromSuperview()
                 NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -444,14 +461,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                       self.documentGeneration == capturedDocGen,
                       url == capturedURL else { return }
                 // Bind same-document "Open in FluxMarkdown" recovery to documentGeneration + URL
-                // and re-verify the current size limit category at activation time (S5-05, Q7-13).
+                // and re-verify the current size limit category at activation time for ALL incident kinds (S5-05, Q7-13, Q8-06).
                 if isLimitNotice {
                     guard self.previewIsTruncated else { return }
-                    if self.hasLoadedPreviewFileSize && self.previewFileSize > UInt64(BoundedFileReader.documentLimit) {
-                        let oversizedIncident = self.errorRegistry.nativeFailure(.previewLimitBeyondApp)
-                        IncidentNotice.attachDocumentHandoffFailure(to: self.view, incident: oversizedIncident, fileURL: url, isOversized: true)
-                        return
-                    }
+                }
+                if self.hasLoadedPreviewFileSize && self.previewFileSize > UInt64(BoundedFileReader.documentLimit) {
+                    let oversizedIncident = isLimitNotice ? self.errorRegistry.nativeFailure(.previewLimitBeyondApp) : incident
+                    IncidentNotice.attachDocumentHandoffFailure(to: self.view, incident: oversizedIncident, fileURL: url, isOversized: true)
+                    return
                 }
                 self.readingDocumentOpener(url) { [weak self] success in
                     guard let self,
@@ -497,8 +514,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                byteCount(min(UInt64(previewReadLimit), previewFileSize)), byteCount(previewFileSize))
     }
     private var tailNotice: String {
-        String(format: NSLocalizedString(PreviewLimitNotice.tailStatus, comment: "QuickLook tail window status"),
-               byteCount(previewFileSize - windowStartByte), byteCount(previewFileSize))
+        let shownBytes = previewFileSize >= windowStartByte ? (previewFileSize - windowStartByte) : 0
+        return String(format: NSLocalizedString(PreviewLimitNotice.tailStatus, comment: "QuickLook tail window status"),
+               byteCount(shownBytes), byteCount(previewFileSize))
     }
 
     /// Records where a read came from, for the notices, the renderer's line numbers and Follow.
@@ -549,6 +567,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private func layoutTruncationNotice() {
         guard let webView else { return }
         let height: CGFloat = currentURL?.pathExtension.lowercased() != "tsv" && (previewIsTruncated || showsImageWarning || showsTailWindow) ? 52 : 0
+        // Reserve bottom space for truncation label so neither IncidentNotice nor telemetry disclosure overlaps it (Q8-14).
+        IncidentNotice.setBottomInset(height, for: view)
+        usage.setBottomInset(height)
         // Native chrome stays visible even when truncated Markdown ends in a code fence or image URI.
         webView.frame = NSRect(x: 0, y: height, width: view.bounds.width, height: max(0, view.bounds.height - height))
         truncationNotice?.frame = NSRect(x: 16, y: 8, width: max(0, view.bounds.width - 32), height: 36)
@@ -1147,7 +1168,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
 
         // An offset in a tail window means nothing for the beginning shown next time.
-        if let url = currentURL, !showsTailWindow {
+        // Check BOTH committed and requested window offsets so leaving Follow before the head DOM commits
+        // never saves the old tail scroll position as the normal document position (Q8-03).
+        if let url = currentURL, !showsTailWindow, !committedShowsTailWindow, !followState.enabled {
             let log = self.logger
             let preferences = self.appearancePreferences
             webView?.evaluateJavaScript("window.scrollY || document.documentElement.scrollTop") { result, error in
@@ -1711,9 +1734,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             "documentGeneration": feedbackGeneration,
             "selectionCopy": SelectionCopyBridge.enabled(expanded: capturedPreviewMode != .compact, visible: true, fileExtension: currentURL?.pathExtension),
         ]
-        // Pass active tail window line offset so Source view never labels a followed tail as line 1 (Q7-10).
+        // Pass active tail window line offset and byte-offset flag so Source view never labels a followed
+        // tail as line 1 or treats middle-of-file `---` as YAML front matter (Q7-10, Q8-04).
         if capturedLineOffset > 0 {
             sourceOptionsObject["sourceLineStart"] = capturedLineOffset
+        }
+        if windowStartByte > 0 {
+            sourceOptionsObject["windowStartsAfterByteZero"] = true
         }
         // Apply full rendering preference snapshot (fontSize, showLineNumbers, uiLanguage, contentsSide,
         // showCopyButtons, defaultCopyFormat) so Source mode matches Preview on reuse and rebuild (S2-21).
@@ -2321,18 +2348,6 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let capturedWindowStart = windowStartByte
         let capturedWindowLine = windowStartLine
         let suppressTailReadingSave = showsTailWindow || followState.enabled
-        // Compute revision change using byte-exact UTF-8 equality so NFC/NFD ref edits rotate scope (S5-08).
-        // For same-document reloads while the previous DOM is still interactive, stage the next scope and
-        // promote feedback/copy/reading-journey atomically on `domCommitted` (S2-05).
-        let isSameDocumentReload = effectiveAppended == nil && lastCommittedPreviewContent != nil
-        let capturedDocumentGeneration: String
-        if effectiveAppended == nil,
-           let previousCommitted = lastCommittedPreviewContent,
-           (!Self.contentBytesEqual(previousCommitted, rawContent) || lastCommittedWindowStartByte != capturedWindowStart) {
-            capturedDocumentGeneration = errorRegistry.stageDocument()
-        } else {
-            capturedDocumentGeneration = errorRegistry.scope.uuidString
-        }
         // Snapshot ReadingJourney options and RenderVersionCounter on MainActor before detaching
         // so background preparation never reads mutable ReadingJourneyStore state concurrently.
         let capturedReadingOptions: [String: Any]? = (!suppressTailReadingSave) ? capturedURL.map { ReadingJourneyBridge.options(for: $0) } : nil
@@ -2351,10 +2366,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             // Keep stable preview document identity separate from rotating feedback generation so
             // same-file reloads preserve Quick Look text selection protection (S2-09).
             options["documentId"] = capturedURL.map { ReadingJourneyStore.documentID($0) } ?? "quicklook-doc-\(capturedDocGen)"
-            options["documentGeneration"] = capturedDocumentGeneration
             options["followFile"] = capturedFollowCapability
             if effectiveAppended != nil { options["followAppendBase"] = baseLength }
-            if capturedWindowStart > 0 { options["sourceLineStart"] = capturedWindowLine }
+            if capturedWindowStart > 0 {
+                options["sourceLineStart"] = capturedWindowLine
+                // Explicitly indicate a non-zero byte slice even when bounded prefix scan left startLine == 0 (Q8-04).
+                options["windowStartsAfterByteZero"] = true
+            }
             options["selectionCopy"] = SelectionCopyBridge.enabled(expanded: capturedPreviewMode != .compact, visible: true, fileExtension: capturedURL?.pathExtension)
             if capturedURL?.pathExtension.lowercased() == "tsv" {
                 options["format"] = "tsv"
@@ -2416,16 +2434,32 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     completion?(.cancelled)
                     return
                 }
+                // Reconcile the proposed feedback scope against the CURRENT committed DOM right before
+                // submitting JS so an intervening `domCommitted` during async image analysis (e.g. A -> B -> A)
+                // allocates a fresh staged scope for the returning revision instead of reusing stale A (Q8-01).
+                let isSameDocumentReload = effectiveAppended == nil && self.lastCommittedPreviewContent != nil
+                let feedbackGeneration: String
+                if effectiveAppended == nil,
+                   let previousCommitted = self.lastCommittedPreviewContent,
+                   (!Self.contentBytesEqual(previousCommitted, rawContent)
+                    || self.lastCommittedWindowStartByte != capturedWindowStart
+                    || self.errorRegistry.hasStagedScope) {
+                    feedbackGeneration = self.errorRegistry.stageDocument()
+                } else {
+                    feedbackGeneration = self.errorRegistry.scope.uuidString
+                }
                 // Resolve current effective theme on MainActor right before submitting JS so a user
                 // theme toggle or macOS appearance change during async image analysis is never reverted (S5-06).
                 var finalOptions = preparedOptions
                 finalOptions["theme"] = self.currentThemeString()
+                finalOptions["documentGeneration"] = feedbackGeneration
                 guard let optionsData = try? JSONSerialization.data(withJSONObject: finalOptions, options: []),
                       let optionsJson = String(data: optionsData, encoding: .utf8) else {
                     self.clearRenderBusy(token: capturedRenderVersion)
                     self.stopFollowing()
                     os_log("🔴 Failed to encode options to JSON", log: self.logger, type: .error)
-                    self.showFailure(.renderer)
+                    self.showFailure(.renderer, forGeneration: feedbackGeneration)
+                    self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
                     completion?(.failed)
                     return
                 }
@@ -2447,7 +2481,6 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     }
                     self.dismissedImageFailureGeneration = nil
                 }
-                let feedbackGeneration = capturedDocumentGeneration
                 // Derive diagnostic overrides strictly from the exact preference snapshot encoded into
                 // this render submission (plus resolved final appearance) so later external preference
                 // edits cannot misdescribe what this render actually used (Q7-17).
@@ -2523,15 +2556,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     switch result {
                     case .failure(let error):
                         let nsError = error as NSError
-                        self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
-                        if self.stagedCommittedSnapshot?.generation == feedbackGeneration {
-                            self.stagedCommittedSnapshot = nil
-                        }
                         self.stopFollowing()
                         self.usageReady = false
                         self.isSearchReady = false
                         os_log("🔴 JS Execution Error (renderMarkdown domain=%{public}@ code=%ld)", log: self.logger, type: .error, nsError.domain, nsError.code)
-                        self.showFailure(.renderer, error: error)
+                        // Capture failure against THIS attempt's staged scope & frozen settings BEFORE discarding staging (Q8-05).
+                        self.showFailure(.renderer, error: error, forGeneration: feedbackGeneration, settingsOverrides: frozenOverrides)
+                        self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
+                        if self.stagedCommittedSnapshot?.generation == feedbackGeneration {
+                            self.stagedCommittedSnapshot = nil
+                        }
                         renderOwner.settle(.failed)
                     case .success(let value):
                         let envelope = value as? [String: Any]
@@ -2549,15 +2583,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             return
                         }
                         if statusName == "failed" {
-                            self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
-                            if self.stagedCommittedSnapshot?.generation == feedbackGeneration {
-                                self.stagedCommittedSnapshot = nil
-                            }
                             self.stopFollowing()
                             self.usageReady = false
                             self.isSearchReady = false
                             os_log("🔴 renderMarkdown reported failed status", log: self.logger, type: .error)
-                            self.showFailure(.renderer)
+                            self.showFailure(.renderer, forGeneration: feedbackGeneration, settingsOverrides: frozenOverrides)
+                            self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
+                            if self.stagedCommittedSnapshot?.generation == feedbackGeneration {
+                                self.stagedCommittedSnapshot = nil
+                            }
                             renderOwner.settle(.failed)
                             return
                         }
@@ -2570,8 +2604,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         }
                         currentWebView.isHidden = false
                         self.commitDOMGeneration(feedbackGeneration)
-                        self.lastCommittedPreviewContent = rawContent
-                        self.lastCommittedWindowStartByte = capturedWindowStart
+                        if self.errorRegistry.scope.uuidString == feedbackGeneration {
+                            self.lastCommittedPreviewContent = rawContent
+                            self.lastCommittedWindowStartByte = capturedWindowStart
+                        }
                         if self.stagedCommittedSnapshot?.generation == feedbackGeneration {
                             self.stagedCommittedSnapshot = nil
                         }
@@ -2685,10 +2721,6 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                       self.renderVersion.isCurrent(capturedRenderVersion),
                       self.currentURL == capturedURL else { return }
                 self.activeRenderOwner = nil
-                self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
-                if self.stagedCommittedSnapshot?.generation == feedbackGeneration {
-                    self.stagedCommittedSnapshot = nil
-                }
                 _ = self.renderVersion.next()
                 self.clearRenderBusy(token: capturedRenderVersion)
                 self.stopFollowing()
@@ -2696,7 +2728,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 self.isSearchReady = false
                 currentWebView?.evaluateJavaScript("window.invalidateRender && window.invalidateRender();", completionHandler: nil)
                 os_log("🔴 Post-handshake render timed out (%{public}.1fs)! Showing recovery and resuming polling.", log: self.logger, type: .error, renderDeadlineSeconds)
-                self.showFailure(.renderer)
+                // Capture timeout incident against this attempt's staged scope & settings BEFORE discarding staging (Q8-05).
+                self.showFailure(.renderer, forGeneration: feedbackGeneration)
+                self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
+                if self.stagedCommittedSnapshot?.generation == feedbackGeneration {
+                    self.stagedCommittedSnapshot = nil
+                }
                 owner.settle(.failed)
             }
             let shouldProbeSelection = !currentWebView.isHidden && (self.asyncScriptRunnerForTesting == nil || self.evalScriptRunnerForTesting != nil)
@@ -2786,6 +2823,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         isSearchReady = false
         finishPendingManualReloads(outcome: .failed)
         showFailure(.renderer, error: error)
+        // Settle any in-flight Quick Look preparation with handled-error `nil` after mounting native
+        // recovery so the cancelled first read does not return `.userCancelled` to Quick Look (Q8-02).
+        finishPendingPrepare(nil)
         cancelHandshakeTimeout()
     }
     
@@ -2803,6 +2843,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         isSearchReady = false
         finishPendingManualReloads(outcome: .failed)
         showFailure(.renderer, error: error)
+        finishPendingPrepare(nil)
         cancelHandshakeTimeout()
     }
     
@@ -2880,6 +2921,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         clearRenderBusy()
         finishPendingManualReloads(outcome: .failed)
         showFailure(.renderer)
+        finishPendingPrepare(nil)
     }
     
     public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -2907,7 +2949,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 url: currentURL,
                 generation: errorRegistry.scope.uuidString,
                 allowNavigation: false,
-                allowSave: !showsTailWindow && !followState.enabled
+                allowSave: !committedShowsTailWindow && !showsTailWindow && !followState.enabled
             )
             return
         }
@@ -3038,6 +3080,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             self.diagramExportBridge.cancelAll()
             self.finishPendingManualReloads(outcome: .failed)
             self.showFailure(.renderer)
+            self.finishPendingPrepare(nil)
         }
         
         self.handshakeWorkItem = item
@@ -3058,6 +3101,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         isResizeTrackingEnabled = false
         didUserResizeSinceOpen = false
         sawLiveResizeStartForWindow = nil
+        // Reset cached size from any preceding preview on controller reuse so an early live resize
+        // never saves the previous document's dimensions (Q8-13).
+        currentSize = nil
 
         let item = DispatchWorkItem { [weak self] in
             self?.isResizeTrackingEnabled = true
@@ -3169,7 +3215,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
 
         didUserResizeSinceOpen = true
-        if let size = self.currentSize, Self.isSizeValidForPersistence(size) {
+        // Prefer the current validated view bounds when an early live resize completes before the
+        // initial 2s tracking guard finishes, avoiding both lost gestures and stale cached sizes (Q8-13).
+        let liveBoundsSize = self.view.bounds.size
+        let measuredSize: NSSize?
+        if Self.isSizeValidForPersistence(liveBoundsSize) {
+            self.currentSize = liveBoundsSize
+            measuredSize = liveBoundsSize
+        } else if let cached = self.currentSize, Self.isSizeValidForPersistence(cached) {
+            measuredSize = cached
+        } else {
+            measuredSize = nil
+        }
+        if let size = measuredSize {
             os_log("📊 [windowDidEndLiveResize] Saving size: %.0fx%.0f", log: logger, type: .default, size.width, size.height)
             appearancePreferences.quickLookSize = size
         } else {

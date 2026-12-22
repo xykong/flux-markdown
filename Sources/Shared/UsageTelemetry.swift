@@ -209,7 +209,11 @@ final class UsageTelemetry {
     }
 
     @discardableResult
-    func transaction<T>(wait: Bool = true, _ action: (inout UsageTelemetryState) -> T) -> T? {
+    func transaction<T>(
+        wait: Bool = true,
+        recoverMalformedAsDisabled: Bool = false,
+        _ action: (inout UsageTelemetryState) -> T
+    ) -> T? {
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700])
@@ -220,16 +224,27 @@ final class UsageTelemetry {
             defer { flock(descriptor, LOCK_UN) }
             let file = directory.appendingPathComponent("counters.json")
             var state: UsageTelemetryState
+            var recoveredCorrupt = false
             let existed = FileManager.default.fileExists(atPath: file.path)
             if existed {
                 let data = try BoundedFileReader.read(file, maxBytes: 1024 * 1024)
-                state = try JSONDecoder().decode(UsageTelemetryState.self, from: data)
+                do {
+                    state = try JSONDecoder().decode(UsageTelemetryState.self, from: data)
+                } catch where recoverMalformedAsDisabled {
+                    // Explicit Turn Off recovers from malformed counters.json under the lock by
+                    // atomically initializing a fresh disabled state (H8-22). Lock contention and
+                    // unwritable directories still fail cleanly above/below.
+                    state = UsageTelemetryState()
+                    state.setEnabled(false)
+                    state.disclosed = true
+                    recoveredCorrupt = true
+                }
             } else { state = UsageTelemetryState() }
             let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
             let before = try encoder.encode(state)
             let result = action(&state)
             let after = try encoder.encode(state)
-            if before != after || !existed {
+            if before != after || !existed || recoveredCorrupt {
                 try PrivateFileWriter.writeAtomic(after, to: file)
             }
             updateCache(from: state, file: file)
@@ -259,9 +274,13 @@ final class UsageTelemetry {
 
     var enabled: Bool { readSnapshot()?.enabled ?? false }
     @discardableResult
-    func setEnabled(_ enabled: Bool) -> Bool {
+    func setEnabled(_ enabled: Bool, wait: Bool = true) -> Bool {
         // Synchronous persisted opt-out prevents the other process from creating further snapshots.
-        let saved = transaction { $0.setEnabled(enabled); return true } == true
+        // Turning off also recovers from malformed/corrupt counters.json so the user can persist opt-out (H8-22).
+        let saved = transaction(wait: wait, recoverMalformedAsDisabled: !enabled) {
+            $0.setEnabled(enabled)
+            return true
+        } == true
         if !enabled {
             taskLock.lock()
             let active = task

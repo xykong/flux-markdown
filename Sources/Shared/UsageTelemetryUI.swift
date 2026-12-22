@@ -54,9 +54,24 @@ final class UsageTelemetrySession {
     private var pendingDate = Date()
     private var generation = ""
     private weak var disclosureBanner: NSView?
+    private var disclosureBottomConstraint: NSLayoutConstraint?
+    private var bottomOverlayInset: CGFloat = 0
+    private var pendingDeferredDisclosure = false
+    private var noticeObserver: NSObjectProtocol?
     private let source: String
     private let telemetry: UsageTelemetry
-    init(source: String, telemetry: UsageTelemetry = .shared) { self.source = source; self.telemetry = telemetry }
+    init(source: String, telemetry: UsageTelemetry = .shared) {
+        self.source = source
+        self.telemetry = telemetry
+        self.noticeObserver = NotificationCenter.default.addObserver(
+            forName: IncidentNotice.didChangeVisibilityNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self, let observedView = note.object as? NSView else { return }
+            self.handleNoticeVisibilityChanged(in: observedView)
+        }
+    }
     func attach(_ view: NSView, document: URL?) {
         self.view = view
         if self.document != document { flush(); self.document = document; counted = false; ready = false }
@@ -81,7 +96,11 @@ final class UsageTelemetrySession {
     func stop() { flush(); timer?.invalidate(); timer = nil; ready = false; counted = false; document = nil; hostVisible = false }
     /// Test hook allowing deterministic tick advancement without waiting for a 1s RunLoop timer.
     func simulateTickForTesting(seconds: Int = 1, now: Date = Date()) { sample(seconds: seconds, now: now) }
-    deinit { flush(); timer?.invalidate() }
+    deinit {
+        if let noticeObserver { NotificationCenter.default.removeObserver(noticeObserver) }
+        flush()
+        timer?.invalidate()
+    }
     private func flush() {
         if pendingSeconds > 0 {
             telemetry.record(
@@ -117,13 +136,21 @@ final class UsageTelemetrySession {
         guard state.enabled else {
             pendingSeconds = 0
             pendingSpans.removeAll(keepingCapacity: true)
+            pendingDeferredDisclosure = false
             disclosureBanner?.removeFromSuperview()
             disclosureBanner = nil
+            disclosureBottomConstraint = nil
             return
         }
         if !state.disclosed {
-            telemetry.markDisclosed(for: state.installationID)
-            disclose(in: view)
+            if IncidentNotice.hasVisibleNotice(in: view) {
+                // Defer first-use disclosure while a recovery notice owns the bottom edge (Q8-14).
+                pendingDeferredDisclosure = true
+            } else {
+                pendingDeferredDisclosure = false
+                telemetry.markDisclosed(for: state.installationID)
+                disclose(in: view)
+            }
         }
         if UsageTelemetryState.day(now) != UsageTelemetryState.day(pendingDate) { flush() }
         pendingDate = now
@@ -141,6 +168,31 @@ final class UsageTelemetrySession {
         if !counted { telemetry.record(source: source, seconds: 0, views: 1, installationID: generation, now: now); counted = true }
         if pendingSeconds >= 15 { flush() }
     }
+    func setBottomInset(_ inset: CGFloat) {
+        let clamped = max(0, inset)
+        bottomOverlayInset = clamped
+        disclosureBottomConstraint?.constant = -(8 + clamped)
+    }
+    func handleNoticeVisibilityChanged(in observedView: NSView) {
+        guard let view, view === observedView else { return }
+        let hasNotice = IncidentNotice.hasVisibleNotice(in: view)
+        if hasNotice {
+            disclosureBanner?.isHidden = true
+            return
+        }
+        if let banner = disclosureBanner, banner.superview === view {
+            banner.isHidden = false
+            return
+        }
+        guard pendingDeferredDisclosure else { return }
+        guard let state = telemetry.readSnapshot(), state.enabled, !state.disclosed else {
+            pendingDeferredDisclosure = false
+            return
+        }
+        pendingDeferredDisclosure = false
+        telemetry.markDisclosed(for: state.installationID)
+        disclose(in: view)
+    }
     private func disclose(in view: NSView) {
         let banner = NSStackView(); banner.orientation = .vertical; banner.alignment = .leading
         banner.wantsLayer = true; banner.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
@@ -155,21 +207,30 @@ final class UsageTelemetrySession {
                 if disable, !telemetry.setEnabled(false) {
                     UsageTelemetry.showPreferenceFailure(requestedEnabled: false, telemetry: telemetry) { [weak self, weak banner] _ in
                         banner?.removeFromSuperview()
-                        if self?.disclosureBanner === banner { self?.disclosureBanner = nil }
+                        if self?.disclosureBanner === banner {
+                            self?.disclosureBanner = nil
+                            self?.disclosureBottomConstraint = nil
+                        }
                     }
                     return
                 }
                 banner?.removeFromSuperview()
-                if self?.disclosureBanner === banner { self?.disclosureBanner = nil }
+                if self?.disclosureBanner === banner {
+                    self?.disclosureBanner = nil
+                    self?.disclosureBottomConstraint = nil
+                }
             }
             actions.addArrangedSubview(button)
         }
         banner.addArrangedSubview(actions); banner.translatesAutoresizingMaskIntoConstraints = false
         disclosureBanner?.removeFromSuperview()
         disclosureBanner = banner
+        banner.isHidden = IncidentNotice.hasVisibleNotice(in: view)
         view.addSubview(banner)
+        let bottom = banner.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -(8 + bottomOverlayInset))
+        disclosureBottomConstraint = bottom
         NSLayoutConstraint.activate([banner.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
             banner.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
-            banner.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -8)])
+            bottom])
     }
 }

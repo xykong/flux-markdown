@@ -500,9 +500,16 @@ extension PreviewLimitNotice {
     static let revealTitle = "Reveal in Finder"
     static let revealGuidance = "The file is too large to open in FluxMarkdown. Reveal it in Finder to open it with another editor."
 
-    static func recovery(for kind: FailureKind, followAvailable: Bool) -> Recovery {
-        guard kind == .previewLimitBeyondApp else { return .openInApp }
-        return followAvailable ? .follow : .revealInFinder
+    static func recovery(for kind: FailureKind, followAvailable: Bool, isBeyondAppLimit: Bool = false) -> Recovery {
+        if kind == .previewLimitBeyondApp || (kind == .previewLimit && isBeyondAppLimit) {
+            return followAvailable ? .follow : .revealInFinder
+        }
+        // Any Quick Look recovery (e.g. relative link failure, renderer error, image failure) on a file
+        // above the host app's 32 MiB limit must offer Reveal in Finder instead of Open in FluxMarkdown (Q8-06).
+        if isBeyondAppLimit {
+            return .revealInFinder
+        }
+        return .openInApp
     }
 
     /// The incomplete-preview incident; above the app's limit it offers Follow, not the app.

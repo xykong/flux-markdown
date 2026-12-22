@@ -166,7 +166,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     @Published private(set) var hasUnsavedSessionChanges = false
     private var loadedFromDiskIncidents = Set<UUID>()
     private var pendingUntrackedIncidents = Set<UUID>()
-    private var pendingConflictResolutions: [UUID: Bool] = [:]
+    private var pendingConflictResolutions: [UUID: FeedbackConflictResolution] = [:]
+    private var pendingClearedUnlinkedConflicts: [UUID: Int] = [:]
     /// Dedicated serial persistence worker so cross-process `flock` waits never freeze the main actor (H7-12).
     private let persistenceQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackFollowUp.Persistence", qos: .utility)
     private var persistRevision: UInt64 = 0
@@ -283,19 +284,22 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
 
     func resolveIssueConflict(incident: UUID, adoptConflicting: Bool) {
         do {
-            try state.resolveIssueConflict(incident: incident, adoptConflicting: adoptConflicting)
-            pendingConflictResolutions[incident] = adoptConflicting
+            guard let resolution = try state.resolveIssueConflict(incident: incident, adoptConflicting: adoptConflicting) else { return }
+            pendingConflictResolutions[incident] = resolution
             persistRevision &+= 1
             persistAsync { [weak self] saved in
-                guard let self, saved, adoptConflicting else { return }
-                // Re-associate any uploaded attachment with the post-merge linked Issue number (H7-14, Q7-25).
-                if let newIssue = self.state.reports.first(where: { $0.incident == incident })?.issue?.number {
+                guard let self, saved, let chosenNumber = resolution.chosenIssueNumber else { return }
+                // Re-associate any uploaded attachment with the post-merge linked Issue number (H7-14, Q7-25, Q8-10).
+                if let newIssue = self.state.reports.first(where: { $0.incident == incident })?.issue?.number,
+                   newIssue == chosenNumber {
                     let client = self.attachmentClientProvider()
                     Task {
                         await FeedbackAttachmentCoordinator.shared.associate(incident: incident, issue: newIssue, client: client)
                     }
                 }
-                self.refresh(force: true)
+                if adoptConflicting {
+                    self.refresh(force: true)
+                }
             }
         } catch {
             status = ErrorFeedback.text("Could not verify this Issue. Check the link and try again.")
@@ -462,17 +466,19 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         let loadedIDs = loadedFromDiskIncidents
         let untrackedIDs = pendingUntrackedIncidents
         let resolutions = pendingConflictResolutions
+        let clearedConflicts = pendingClearedUnlinkedConflicts
         let capturedRevision = persistRevision
         let targetFile = file
         inFlightPersistCount += 1
         persistenceQueue.async { [weak self] in
             let writeResult = Result {
                 try FeedbackFollowUpState.updateAtomically(at: targetFile) { disk in
-                    disk.mergeAtomicDelta(
+                    try disk.mergeAtomicDelta(
                         from: localSnapshot,
                         loadedFromDisk: loadedIDs,
                         untracked: untrackedIDs,
-                        conflictResolutions: resolutions
+                        conflictResolutions: resolutions,
+                        clearedUnlinkedConflicts: clearedConflicts
                     )
                 }
             }
@@ -483,9 +489,19 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 }
                 defer { self.finishPersistWaiterTick() }
                 switch writeResult {
-                case .failure:
+                case .failure(let error):
                     self.hasUnsavedSessionChanges = true
-                    self.status = ErrorFeedback.text("Could not save feedback reminders. Keep this window open and try again.")
+                    if case FeedbackStateError.conflictChanged = error {
+                        // Another session modified the conflicting Issue pair before our save acquired the lock (Q8-10, H8-16).
+                        self.pendingConflictResolutions.removeAll()
+                        if let fresh = try? FeedbackFollowUpState.load(from: targetFile) {
+                            self.state = fresh
+                            self.loadedFromDiskIncidents = Set(fresh.reports.map(\.incident))
+                        }
+                        self.status = ErrorFeedback.text("Another window updated this Issue conflict. Review the latest link and choose again.")
+                    } else {
+                        self.status = ErrorFeedback.text("Could not save feedback reminders. Keep this window open and try again.")
+                    }
                     completion?(false)
                 case .success(let merged):
                     if self.persistRevision == capturedRevision {
@@ -493,11 +509,16 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         self.loadedFromDiskIncidents = Set(merged.reports.map(\.incident))
                         self.pendingUntrackedIncidents.removeAll()
                         self.pendingConflictResolutions.removeAll()
+                        self.pendingClearedUnlinkedConflicts.removeAll()
                         self.hasUnsavedSessionChanges = false
                         if let onSuccessStatus { self.status = onSuccessStatus }
                     } else {
                         // Newer session edits arrived while disk I/O was in flight: preserve them and follow up.
-                        self.state.mergeRecoveredDiskHistory(merged, untrackedIncidents: self.pendingUntrackedIncidents)
+                        self.state.mergeRecoveredDiskHistory(
+                            merged,
+                            untrackedIncidents: self.pendingUntrackedIncidents,
+                            clearedUnlinkedConflicts: self.pendingClearedUnlinkedConflicts
+                        )
                         self.loadedFromDiskIncidents = Set(merged.reports.map(\.incident))
                         self.hasUnsavedSessionChanges = true
                         self.persistAsync(onSuccessStatus: onSuccessStatus)
@@ -521,14 +542,16 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         let loadedIDs = loadedFromDiskIncidents
         let untrackedIDs = pendingUntrackedIncidents
         let resolutions = pendingConflictResolutions
+        let clearedConflicts = pendingClearedUnlinkedConflicts
         do {
             let merged = try persistenceQueue.sync {
                 try FeedbackFollowUpState.updateAtomically(at: file) { disk in
-                    disk.mergeAtomicDelta(
+                    try disk.mergeAtomicDelta(
                         from: localSnapshot,
                         loadedFromDisk: loadedIDs,
                         untracked: untrackedIDs,
-                        conflictResolutions: resolutions
+                        conflictResolutions: resolutions,
+                        clearedUnlinkedConflicts: clearedConflicts
                     )
                 }
             }
@@ -536,6 +559,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             loadedFromDiskIncidents = Set(merged.reports.map(\.incident))
             pendingUntrackedIncidents.removeAll()
             pendingConflictResolutions.removeAll()
+            pendingClearedUnlinkedConflicts.removeAll()
         } catch {
             hasUnsavedSessionChanges = true
             status = ErrorFeedback.text("Could not save feedback reminders. Keep this window open and try again.")
@@ -580,7 +604,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 guard let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                       raw["pull_request"] == nil,
                       let issue = Self.issue(raw) else { throw FeedbackStateError.association }
+                let priorUnlinkedConflict = self.state.reports.first(where: { $0.incident == incident && $0.issue == nil })?.conflictingIssue?.number
                 try self.state.associate(incident: incident, candidates: [issue], manual: true)
+                if let priorUnlinkedConflict {
+                    self.pendingClearedUnlinkedConflicts[incident] = priorUnlinkedConflict
+                }
                 self.persistRevision &+= 1
                 self.persistAsync()
                 self.refresh(force: true)
@@ -795,7 +823,13 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
               let created = date(raw["created_at"]) else { return nil }
         let rawLogin = ((raw["user"] as? [String: Any])?["login"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let author = (rawLogin?.isEmpty == false) ? rawLogin! : ErrorFeedback.text("Unknown author")
-        return FeedbackReply(id: id, author: author, body: String((raw["body"] as? String ?? "").prefix(4000)), createdAt: created)
+        return FeedbackReply(
+            id: id,
+            author: author,
+            body: String((raw["body"] as? String ?? "").prefix(4000)),
+            createdAt: created,
+            updatedAt: date(raw["updated_at"])
+        )
     }
 
     func notifyNewReplies() {

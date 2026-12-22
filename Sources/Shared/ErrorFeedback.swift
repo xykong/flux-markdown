@@ -36,6 +36,9 @@ final class IncidentDraft {
     var attachmentResources: [URL] = []
     var attachmentFingerprint: String?
     var attachmentZipSHA256: String?
+    /// True ONLY after the referenced attachment ZIP has been freshly built or byte-verified via
+    /// `readVerifiedZIP()` in this session; prevents corrupt restored ZIPs from appearing ready (Q8-08).
+    var attachmentZipVerified = false
     var lastPreparedResourceDigests: [String: String] = [:]
     var preparedAttachmentJobKey: String?
     var restoredUpload = false
@@ -61,6 +64,79 @@ final class IncidentDraft {
     /// Test-only isolation hook so feedback tests never touch or prune the live temp attachment directory (P2-16).
     static var attachmentDirectoryOverride: URL?
     static var attachmentDirectory: URL { attachmentDirectoryOverride ?? FileManager.default.temporaryDirectory.appendingPathComponent("FluxMarkdown-FeedbackAttachments", isDirectory: true) }
+    static let maxTemporaryAttachmentBytes: UInt64 = 128 * 1024 * 1024
+
+    /// Removes a superseded temporary preparation directory ONLY if it resides strictly inside
+    /// `attachmentDirectory` (never touching persisted journal directories under Application Support) (Q8-09).
+    static func retireTemporaryAttachment(at zipURL: URL?, in root: URL = IncidentDraft.attachmentDirectory) {
+        guard let zipURL else { return }
+        let prepDir = zipURL.deletingLastPathComponent().standardizedFileURL
+        let rootStd = root.standardizedFileURL.path
+        let rootPrefix = rootStd.hasSuffix("/") ? rootStd : rootStd + "/"
+        guard prepDir.path.hasPrefix(rootPrefix), prepDir.path != rootStd else { return }
+        try? FileManager.default.removeItem(at: prepDir)
+        let incidentDir = prepDir.deletingLastPathComponent().standardizedFileURL
+        if incidentDir.path.hasPrefix(rootPrefix),
+           let remaining = try? FileManager.default.contentsOfDirectory(atPath: incidentDir.path),
+           remaining.isEmpty {
+            try? FileManager.default.removeItem(at: incidentDir)
+        }
+    }
+
+    /// Sweeps expired (>24h) and over-budget leaf preparation folders under `attachmentDirectory`,
+    /// checking each leaf prep folder's modification time so repeated preparations under one
+    /// incident cannot indefinitely refresh the parent folder's mtime (Q8-09).
+    static func sweepTemporaryAttachments(
+        in root: URL = IncidentDraft.attachmentDirectory,
+        excluding keptDirs: Set<URL> = [],
+        maxAge: TimeInterval = 86400,
+        maxTotalBytes: UInt64 = IncidentDraft.maxTemporaryAttachmentBytes
+    ) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: root.path) else { return }
+        guard (try? root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else { return }
+        let keptPaths = Set(keptDirs.map { $0.standardizedFileURL.path })
+        let cutoff = Date().addingTimeInterval(-maxAge)
+        var survivors: [(url: URL, date: Date, bytes: UInt64)] = []
+        guard let incidentFolders = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey]) else { return }
+        for incidentDir in incidentFolders where UUID(uuidString: incidentDir.lastPathComponent) != nil {
+            guard let children = try? fm.contentsOfDirectory(at: incidentDir, includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey]) else { continue }
+            var hadValidPrepChild = false
+            for child in children where UUID(uuidString: child.lastPathComponent) != nil {
+                hadValidPrepChild = true
+                let stdPath = child.standardizedFileURL.path
+                let mtime = (try? child.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if !keptPaths.contains(stdPath) && mtime < cutoff {
+                    try? fm.removeItem(at: child)
+                    continue
+                }
+                let zip = child.appendingPathComponent("FluxMarkdown-reproduction.zip")
+                let size = UInt64((try? fm.attributesOfItem(atPath: zip.path)[.size] as? NSNumber)?.int64Value ?? 0)
+                if !keptPaths.contains(stdPath) {
+                    survivors.append((child, mtime, size))
+                }
+            }
+            if !hadValidPrepChild {
+                let mtime = (try? incidentDir.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if mtime < cutoff { try? fm.removeItem(at: incidentDir) }
+            } else if let remaining = try? fm.contentsOfDirectory(atPath: incidentDir.path), remaining.isEmpty {
+                try? fm.removeItem(at: incidentDir)
+            }
+        }
+        var total = survivors.reduce(UInt64(0)) { $0 &+ $1.bytes }
+        if total > maxTotalBytes {
+            for item in survivors.sorted(by: { $0.date < $1.date }) {
+                guard total > maxTotalBytes else { break }
+                try? fm.removeItem(at: item.url)
+                total = total >= item.bytes ? total - item.bytes : 0
+                let parent = item.url.deletingLastPathComponent()
+                if let remaining = try? fm.contentsOfDirectory(atPath: parent.path), remaining.isEmpty {
+                    try? fm.removeItem(at: parent)
+                }
+            }
+        }
+    }
+
     func prepareDocumentAttachment(
         in root: URL = IncidentDraft.attachmentDirectory,
         shouldCancel: (() -> Bool)? = nil
@@ -70,9 +146,7 @@ final class IncidentDraft {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard try root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { throw CocoaError(.fileWriteNoPermission) }
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
-        for child in try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) where UUID(uuidString: child.lastPathComponent) != nil {
-            if let date = try child.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, date < Date().addingTimeInterval(-86400) { try FileManager.default.removeItem(at: child) }
-        }
+        Self.sweepTemporaryAttachments(in: root)
         let incidentFolder = root.appendingPathComponent(incident.id.uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: incidentFolder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: incidentFolder.path)
@@ -106,6 +180,7 @@ final class IncidentDraft {
         if shouldCancel?() == true { throw CancellationError() }
         attachmentURL = url
         attachmentZipSHA256 = FeedbackAttachmentClient.digest(zipBytes)
+        attachmentZipVerified = true
         attachmentFingerprint = Self.packageFingerprint(package)
         lastPreparedResourceDigests = Self.resourceDigests(package)
         succeeded = true
@@ -274,8 +349,9 @@ enum ErrorFeedback {
         restoreIOQueue.async {
             IncidentDocumentTransfer.sweepExpired()
             FeedbackAttachmentJob.pruneExpired()
+            IncidentDraft.sweepTemporaryAttachments()
             let pending = FeedbackAttachmentJob.allMetadata().filter { !$0.opened }.prefix(3)
-            let hydrated: [(draft: IncidentDraft, zipSHA256: String?)] = pending.map { meta in
+            let hydrated: [(draft: IncidentDraft, zipSHA256: String?, isLocalStaged: Bool)] = pending.map { meta in
                 let draft = meta.draft()
                 var verifiedSHA: String? = nil
                 if let jobSHA = meta.zipSHA256,
@@ -283,12 +359,22 @@ enum ErrorFeedback {
                    (try? meta.readVerifiedZIP()) != nil {
                     verifiedSHA = jobSHA
                 }
-                return (draft, verifiedSHA)
+                return (draft, verifiedSHA, meta.displayUploadState == .staged)
             }
             DispatchQueue.main.async {
                 for item in hydrated {
                     if let sha = item.zipSHA256 {
                         item.draft.attachmentZipSHA256 = sha
+                        item.draft.attachmentZipVerified = true
+                    } else {
+                        // Never present an unverified/corrupt ZIP as ready locally (Q8-08).
+                        item.draft.attachmentZipVerified = false
+                        item.draft.attachmentURL = nil
+                        item.draft.attachmentZipSHA256 = nil
+                        if item.isLocalStaged {
+                            item.draft.restoredUpload = false
+                            item.draft.attachmentFingerprint = nil
+                        }
                     }
                     showDraft(item.draft)
                 }
@@ -296,10 +382,21 @@ enum ErrorFeedback {
             }
         }
     }
+    static let historyDidChangeNotification = Notification.Name("FluxMarkdownErrorHistoryDidChange")
+    static var hasReviewableIncident: Bool {
+        store.incidents.contains(where: { $0.phase == .failed || $0.phase == .timeout })
+    }
+    private static func notifyHistoryChanged() {
+        let post = {
+            NotificationCenter.default.post(name: historyDidChangeNotification, object: nil)
+        }
+        if Thread.isMainThread { post() } else { DispatchQueue.main.async(execute: post) }
+    }
     static func clearHistory() {
         store.clear()
         drafts = drafts.filter { windows[$0.key] != nil }
         draftOrder = draftOrder.filter { drafts[$0] != nil }
+        notifyHistoryChanged()
     }
     static func text(_ key: String) -> String { NSLocalizedString(key, comment: "Error guidance and contextual feedback") }
     static var isQuickLookProcess: Bool { Bundle.main.bundleIdentifier == "com.xykong.Markdown.QuickLook" }
@@ -357,6 +454,7 @@ enum ErrorFeedback {
         }
         store.record(incident)
         if store.unavailable { incident.historyUnavailable = true }
+        notifyHistoryChanged()
         os_log("Incident %{public}@ %{public}@ %{public}@", log: OSLog(subsystem: "com.markdownquicklook.app", category: "ErrorFeedback"),
                type: phase == .failed ? .error : .info, incident.id.uuidString, kind.rawValue, phase.rawValue)
         return incident
@@ -559,9 +657,16 @@ enum ErrorFeedback {
         SearchLaunchClient.reportError(data) { success in if !success { showDraft(IncidentDraft(incident), failed: true) } }
     }
 
+    /// Test hook allowing non-blocking verification of modal error presentations.
+    static var alertPresenterForTesting: ((ErrorIncident, String?, String?, (() -> Void)?) -> Void)?
+
     static func present(_ incident: ErrorIncident, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { present(incident, guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery) }; return
+        }
+        if let hook = alertPresenterForTesting {
+            hook(incident, guidance, recoveryTitle, recovery)
+            return
         }
         let draft = cachedDraft(for: incident.id) ?? IncidentDraft(incident), alert = NSAlert()
         alert.messageText = text(incident.displayTitle)
@@ -693,6 +798,8 @@ final class RendererErrorRegistry {
         }
     }
 
+    var hasStagedScope: Bool { stagedScope != nil }
+
     func scopeUUID(forGeneration generation: String) -> UUID {
         if stagedScope?.uuidString == generation, let staged = stagedScope { return staged }
         return scope
@@ -730,20 +837,52 @@ final class RendererErrorRegistry {
         stagedCaptureSettingsOverrides = nil
         return true
     }
-    func nativeFailure(_ kind: FailureKind, error: Error? = nil, reason: IncidentReason? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil) -> ErrorIncident {
-        let key = "native:" + kind.rawValue + ":" + (reason?.rawValue ?? "none") + ":" + (renderingBlocker?.rawValue ?? "none") + ":" + (stage ?? "none")
+    func nativeFailure(
+        _ kind: FailureKind,
+        error: Error? = nil,
+        reason: IncidentReason? = nil,
+        renderingBlocker: FailureKind? = nil,
+        stage: String? = nil,
+        forGeneration generation: String? = nil,
+        settingsOverrides explicitOverrides: [String: Any]? = nil
+    ) -> ErrorIncident {
+        let targetScope: UUID
+        let resolvedOverrides: [String: Any]
+        if let generation {
+            if stagedScope?.uuidString == generation, let staged = stagedScope {
+                targetScope = staged
+                resolvedOverrides = explicitOverrides ?? stagedCaptureSettingsOverrides?() ?? [:]
+            } else if scope.uuidString == generation {
+                targetScope = scope
+                resolvedOverrides = explicitOverrides ?? captureSettingsOverrides?() ?? [:]
+            } else if let parsed = UUID(uuidString: generation) {
+                targetScope = parsed
+                resolvedOverrides = explicitOverrides ?? [:]
+            } else {
+                targetScope = scope
+                resolvedOverrides = explicitOverrides ?? captureSettingsOverrides?() ?? [:]
+            }
+        } else {
+            targetScope = scope
+            resolvedOverrides = explicitOverrides ?? captureSettingsOverrides?() ?? [:]
+        }
+        let key = "native:\(targetScope.uuidString):" + kind.rawValue + ":" + (reason?.rawValue ?? "none") + ":" + (renderingBlocker?.rawValue ?? "none") + ":" + (stage ?? "none")
         let codes = ErrorIncident(kind: kind, source: .app, error: error).codes
         if let existing = incidents[key], existing.codes == codes { return existing }
         let incident = ErrorFeedback.capture(
             kind,
             error: error,
-            scope: scope,
+            scope: targetScope,
             reason: reason,
             renderingBlocker: renderingBlocker,
             stage: stage,
-            settingsOverrides: captureSettingsOverrides?() ?? [:]
+            settingsOverrides: resolvedOverrides
         )
-        incidents[key] = incident
+        // Cache only incidents bound to the currently committed scope; staged/pre-commit failures
+        // preserve distinct identities across failed revisions (Q8-05).
+        if targetScope == scope {
+            incidents[key] = incident
+        }
         return incident
     }
     private func recordRendererIncident(id: String, kind: FailureKind, reason: IncidentReason?, lineStart: Int?, lineEnd: Int?) -> ErrorIncident {

@@ -21,6 +21,20 @@ struct FeedbackReply: Codable, Equatable {
     let author: String
     var body: String
     let createdAt: Date
+    var updatedAt: Date? = nil
+
+    var effectiveRevisionDate: Date {
+        if let updatedAt, updatedAt > createdAt { return updatedAt }
+        return createdAt
+    }
+}
+
+/// Conditional conflict resolution identifying exact expected Issues and explicit chosen Issue number (Q8-10, H8-16).
+struct FeedbackConflictResolution: Equatable {
+    let expectedPrimaryIssueNumber: Int?
+    let expectedConflictingIssueNumber: Int
+    /// Explicit Issue number chosen by the user, or `nil` when dismissing a duplicate conflict on an unlinked report.
+    let chosenIssueNumber: Int?
 }
 struct FeedbackTrackedReport: Codable, Identifiable {
     var id: UUID { incident }
@@ -57,7 +71,7 @@ struct FeedbackUnreadReply: Identifiable {
     var id: String { "\(issue.number):\(reply.id)" }
     var url: URL { URL(string: "https://github.com/xykong/flux-markdown/issues/\(issue.number)#issuecomment-\(reply.id)")! }
 }
-enum FeedbackStateError: Error { case association, invalidData }
+enum FeedbackStateError: Error { case association, invalidData, conflictChanged }
 struct FeedbackFollowUpState: Codable {
     static let maxEncodedBytes = 8 * 1024 * 1024
     static let compactTargetBytes = 7 * 1024 * 1024
@@ -73,7 +87,12 @@ struct FeedbackFollowUpState: Codable {
     }
     /// Merges recovered on-disk history with in-memory reports/associations collected during a temporary outage (H5-18, S2-09, H6-10).
     /// Only merges replies, read marks, watermarks, and reply cursors when BOTH incident ID AND Issue number match!
-    mutating func mergeRecoveredDiskHistory(_ disk: FeedbackFollowUpState, untrackedIncidents: Set<UUID> = []) {
+    /// `clearedUnlinkedConflicts` carries obsolete conflicts superseded by manually linking a fresh Issue (Q8-11).
+    mutating func mergeRecoveredDiskHistory(
+        _ disk: FeedbackFollowUpState,
+        untrackedIncidents: Set<UUID> = [],
+        clearedUnlinkedConflicts: [UUID: Int] = [:]
+    ) {
         var merged = disk
         for removedID in untrackedIncidents {
             merged.untrack(incident: removedID)
@@ -85,6 +104,11 @@ struct FeedbackFollowUpState: Codable {
                 if diskIssue == nil, let sessionIssue {
                     if !merged.reports.contains(where: { $0.incident != sessionReport.incident && $0.issue?.number == sessionIssue.number }) {
                         merged.reports[existingIdx].issue = sessionIssue
+                        // Clear obsolete unlinked conflict superseded by linking a new Issue while preserving any newer conflict (Q8-11).
+                        if let superseded = clearedUnlinkedConflicts[sessionReport.incident],
+                           merged.reports[existingIdx].conflictingIssue?.number == superseded {
+                            merged.reports[existingIdx].conflictingIssue = nil
+                        }
                         merged.reports[existingIdx].acknowledged.formUnion(sessionReport.acknowledged)
                         if let sw = sessionReport.acknowledgedThroughID {
                             merged.reports[existingIdx].acknowledgedThroughID = max(merged.reports[existingIdx].acknowledgedThroughID ?? sw, sw)
@@ -96,7 +120,7 @@ struct FeedbackFollowUpState: Codable {
                                 merged.reports[existingIdx].lastReplyDate = sd
                             }
                         }
-                        merged.merge(number: sessionIssue.number, replies: sessionReport.replies)
+                        merged.merge(number: sessionIssue.number, replies: sessionReport.replies, preferIncomingOnTie: false)
                     } else {
                         merged.reports[existingIdx].conflictingIssue = sessionIssue
                     }
@@ -119,7 +143,7 @@ struct FeedbackFollowUpState: Codable {
                            sessionConflict.number != diskIssue.number {
                             merged.reports[existingIdx].conflictingIssue = sessionConflict
                         }
-                        merged.merge(number: diskIssue.number, replies: sessionReport.replies)
+                        merged.merge(number: diskIssue.number, replies: sessionReport.replies, preferIncomingOnTie: false)
                     } else {
                         // Conflicting Issue numbers for the same incident: keep diskIssue intact and record
                         // the conflict without mixing replies, read marks, or lastReplyDate cursors (S2-09, H6-10).
@@ -151,45 +175,104 @@ struct FeedbackFollowUpState: Codable {
         self = merged
     }
 
-    /// Resolves a recorded issue-association conflict on an incident by keeping the current link or adopting the conflicting one.
-    mutating func resolveIssueConflict(incident: UUID, adoptConflicting: Bool) throws {
+    /// Resolves a recorded issue-association conflict using explicit expected/chosen Issue numbers so
+    /// concurrent saves that swap primary and conflicting slots never select the opposite Issue (Q8-10, H8-16).
+    mutating func resolveIssueConflict(incident: UUID, resolution: FeedbackConflictResolution) throws {
         guard let index = reports.firstIndex(where: { $0.incident == incident }) else { return }
-        guard let conflicting = reports[index].conflictingIssue else { return }
-        if adoptConflicting {
-            guard !reports.contains(where: { $0.incident != incident && $0.issue?.number == conflicting.number }) else {
-                throw FeedbackStateError.association
+        let currentPrimary = reports[index].issue
+        let currentConflict = reports[index].conflictingIssue
+
+        guard let chosenNumber = resolution.chosenIssueNumber else {
+            // Dismissing a duplicate conflict on an unlinked report.
+            if currentConflict == nil { return }
+            guard currentPrimary == nil, currentConflict?.number == resolution.expectedConflictingIssueNumber else {
+                throw FeedbackStateError.conflictChanged
             }
-            var stored = conflicting
-            stored.body = ""
-            reports[index].issue = stored
-            reports[index].replies = []
-            reports[index].acknowledged = []
-            reports[index].acknowledgedThroughID = nil
-            reports[index].lastReplyDate = nil
+            reports[index].conflictingIssue = nil
+            compactForStorage()
+            return
         }
+
+        // Idempotent success when another writer already applied the exact same chosen Issue.
+        if currentPrimary?.number == chosenNumber && currentConflict == nil {
+            return
+        }
+
+        // Verify the live pair still consists of the exact expected pair (in either order if swapped concurrently).
+        guard let currentPrimary, let currentConflict else {
+            throw FeedbackStateError.conflictChanged
+        }
+        let expectedSet = Set([resolution.expectedPrimaryIssueNumber, resolution.expectedConflictingIssueNumber].compactMap { $0 })
+        let liveSet = Set([currentPrimary.number, currentConflict.number])
+        guard expectedSet.count == 2, liveSet == expectedSet else {
+            throw FeedbackStateError.conflictChanged
+        }
+
+        if currentPrimary.number == chosenNumber {
+            reports[index].conflictingIssue = nil
+            compactForStorage()
+            return
+        }
+        guard currentConflict.number == chosenNumber else {
+            throw FeedbackStateError.conflictChanged
+        }
+        guard !reports.contains(where: { $0.incident != incident && $0.issue?.number == currentConflict.number }) else {
+            throw FeedbackStateError.association
+        }
+        var stored = currentConflict
+        stored.body = ""
+        reports[index].issue = stored
+        reports[index].replies = []
+        reports[index].acknowledged = []
+        reports[index].acknowledgedThroughID = nil
+        reports[index].lastReplyDate = nil
         reports[index].conflictingIssue = nil
         compactForStorage()
     }
 
+    /// Convenience wrapper that captures the exact expected pair & chosen Issue number from the current
+    /// record and returns the conditional `FeedbackConflictResolution` for atomic cross-instance persistence.
+    @discardableResult
+    mutating func resolveIssueConflict(incident: UUID, adoptConflicting: Bool) throws -> FeedbackConflictResolution? {
+        guard let index = reports.firstIndex(where: { $0.incident == incident }),
+              let conflicting = reports[index].conflictingIssue else { return nil }
+        let primaryNumber = reports[index].issue?.number
+        let chosen: Int?
+        if adoptConflicting {
+            chosen = conflicting.number
+        } else {
+            chosen = primaryNumber
+        }
+        let resolution = FeedbackConflictResolution(
+            expectedPrimaryIssueNumber: primaryNumber,
+            expectedConflictingIssueNumber: conflicting.number,
+            chosenIssueNumber: chosen
+        )
+        try resolveIssueConflict(incident: incident, resolution: resolution)
+        return resolution
+    }
+
     /// Merges an instance's local session mutations into the freshly locked on-disk state (`self`)
     /// without clobbering concurrent writes or resurrecting reports untracked by another instance (H6-09).
+    /// Throws if a conditional conflict resolution encounters an incompatible concurrent change (Q8-10, H8-16).
     mutating func mergeAtomicDelta(
         from local: FeedbackFollowUpState,
         loadedFromDisk: Set<UUID>,
         untracked: Set<UUID>,
-        conflictResolutions: [UUID: Bool]
-    ) {
+        conflictResolutions: [UUID: FeedbackConflictResolution] = [:],
+        clearedUnlinkedConflicts: [UUID: Int] = [:]
+    ) throws {
         let onDiskIDs = Set(reports.map(\.incident))
         var filteredLocal = local
         filteredLocal.reports.removeAll { report in
             loadedFromDisk.contains(report.incident) && !onDiskIDs.contains(report.incident)
         }
-        filteredLocal.mergeRecoveredDiskHistory(self)
+        filteredLocal.mergeRecoveredDiskHistory(self, clearedUnlinkedConflicts: clearedUnlinkedConflicts)
         for removedID in untracked {
             filteredLocal.untrack(incident: removedID)
         }
-        for (conflictID, adoptConflicting) in conflictResolutions {
-            try? filteredLocal.resolveIssueConflict(incident: conflictID, adoptConflicting: adoptConflicting)
+        for (conflictID, resolution) in conflictResolutions {
+            try filteredLocal.resolveIssueConflict(incident: conflictID, resolution: resolution)
         }
         self = filteredLocal
         compactForStorage()
@@ -210,7 +293,7 @@ struct FeedbackFollowUpState: Codable {
         reports[index].conflictingIssue = nil
         compactForStorage()
     }
-    mutating func merge(number: Int, replies: [FeedbackReply]) {
+    mutating func merge(number: Int, replies: [FeedbackReply], preferIncomingOnTie: Bool = true) {
         guard let index = reports.firstIndex(where: { $0.issue?.number == number }), let issue = reports[index].issue else { return }
         var known = Dictionary(uniqueKeysWithValues: reports[index].replies.map { ($0.id, $0) })
         var latestDate = reports[index].lastReplyDate
@@ -218,8 +301,21 @@ struct FeedbackFollowUpState: Codable {
             if let existing = latestDate { latestDate = max(existing, reply.createdAt) } else { latestDate = reply.createdAt }
             // Already-compacted acknowledged replies never resurface as unread.
             if reports[index].isAcknowledged(reply.id) { continue }
-            // Existing comment edits do not create another reminder.
-            if known[reply.id] == nil { known[reply.id] = reply }
+            if var existing = known[reply.id] {
+                // Separate notification deduplication from reply text updates: preserve createdAt and
+                // unread identity while displaying newer edited bodies (Q8-12).
+                let incomingRev = reply.effectiveRevisionDate
+                let existingRev = existing.effectiveRevisionDate
+                if incomingRev > existingRev || (incomingRev == existingRev && preferIncomingOnTie && reply.body != existing.body) {
+                    existing.body = reply.body
+                    if let updated = reply.updatedAt {
+                        existing.updatedAt = max(existing.updatedAt ?? updated, updated)
+                    }
+                    known[reply.id] = existing
+                }
+            } else {
+                known[reply.id] = reply
+            }
         }
         reports[index].lastReplyDate = latestDate
         reports[index].replies = known.values.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }

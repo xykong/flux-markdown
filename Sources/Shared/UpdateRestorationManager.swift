@@ -159,24 +159,30 @@ public class UpdateRestorationManager {
                     case .failure(let error):
                         os_log("Could not resolve the previous document after the update", log: Self.logger, type: .error)
                         self.clearLastOpenedFile(ifMatchingPath: path)
-                        DocumentOpenSupport.captureOpenFailureAsync(error, for: fileURL) { incident in
-                            let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: fileURL) {
-                                controller.openDocument(nil)
-                            }
-                            ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                        DocumentOpenSupport.captureOpenFailureAsync(error, for: fileURL) { [weak self] incident in
+                            self?.presentRestorationFailureIfCurrent(
+                                incident: incident,
+                                targetURL: fileURL,
+                                generation: generation,
+                                controller: controller
+                            )
                         }
                     case .success(let resolvedURL):
                         controller.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
-                            DispatchQueue.main.async {
-                                guard self.isGenerationCurrent(generation) else { return }
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self,
+                                      self.isGenerationCurrent(generation),
+                                      LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
                                 if let error {
                                     os_log("Could not reopen the previous document after the update", log: Self.logger, type: .error)
                                     self.clearLastOpenedFile(ifMatchingPath: path)
-                                    DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { incident in
-                                        let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: resolvedURL) {
-                                            controller.openDocument(nil)
-                                        }
-                                        ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                                    DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { [weak self] incident in
+                                        self?.presentRestorationFailureIfCurrent(
+                                            incident: incident,
+                                            targetURL: resolvedURL,
+                                            generation: generation,
+                                            controller: controller
+                                        )
                                     }
                                 } else {
                                     os_log("Reopened the previous document after the update", log: Self.logger, type: .info)
@@ -187,6 +193,22 @@ public class UpdateRestorationManager {
                 }
             }
         }
+    }
+
+    /// Re-verifies generation ownership and restoration preference AFTER async error classification
+    /// so an obsolete post-update open error can never appear over a newly opened document (Q8-15, H8-31).
+    private func presentRestorationFailureIfCurrent(
+        incident: ErrorIncident,
+        targetURL: URL,
+        generation: UInt64,
+        controller: DocumentOpening
+    ) {
+        guard isGenerationCurrent(generation),
+              LaunchDocumentRestoration.isEnabled(in: store) else { return }
+        let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: targetURL) {
+            controller.openDocument(nil)
+        }
+        ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
     }
 
     private func presentUnavailableRecoveryAlert(
