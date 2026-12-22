@@ -924,7 +924,7 @@ final class Round10HostAppTests: XCTestCase {
         let stableFinished = await waitUntil(timeout: 3.0) { !ctrl2.isRefreshingForTesting }
         XCTAssertTrue(stableFinished)
         await ctrl2.waitForPersistenceForTesting()
-        XCTAssertEqual(stablePages, ["1", "2"], "Unchanged boundary must probe page 1 and then fetch page 2")
+        XCTAssertEqual(stablePages, ["1", "2", "1"], "Unchanged boundary must pre-check page 1, fetch page 2, and post-check page 1")
         XCTAssertEqual(ctrl2.state.reports.first?.issue?.number, 205)
     }
 
@@ -1036,10 +1036,10 @@ final class Round10HostAppTests: XCTestCase {
         do {
             _ = try await client.fetch("issues?page=1")
             XCTFail("Expected unknown-length >4 MiB stream to abort mid-stream")
-        } catch FeedbackGitHubError.http(let status) {
-            XCTAssertEqual(status, 200)
+        } catch FeedbackGitHubError.responseTooLarge {
+            // Expected dedicated typed overflow error (H12-20).
         } catch {
-            XCTFail("Expected FeedbackGitHubError.http(200) overflow error, got \(error)")
+            XCTFail("Expected FeedbackGitHubError.responseTooLarge overflow error, got \(error)")
         }
         R10StreamingURLProtocol.lock.lock()
         let delivered = R10StreamingURLProtocol.deliveredChunkCount

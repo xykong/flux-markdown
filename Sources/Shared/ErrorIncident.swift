@@ -157,7 +157,7 @@ struct ErrorIncident: Codable {
         "handoff-expired",
         "follow-up-load", "follow-up-save", "follow-up-sync",
         "follow-up-conflict-resolve", "follow-up-notifications-auth", "follow-up-notifications-settings", "follow-up-notifications-delivery",
-        "follow-up-open-reply", "follow-up-manual-link-url", "follow-up-manual-link",
+        "follow-up-open-reply", "follow-up-open-issue", "follow-up-manual-link-url", "follow-up-manual-link",
         "attachment-delete", "attachment-review", "attachment-scan",
         "material-read", "material-validate", "material-package",
         "validate-input", "read-input", "load-renderer", "render-markdown",

@@ -592,3 +592,19 @@
 "The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it." = "El archivo ZIP guardado cambió o ya no está disponible. Guarde un nuevo ZIP antes de mostrarlo.";
 "This Issue has too many comments to sync automatically. Open it on GitHub to check for newer replies." = "Este Issue tiene demasiados comentarios para sincronizarse automáticamente. Ábralo en GitHub para comprobar si hay respuestas nuevas.";
 "Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead." = "No se puede guardar directamente desde esta vista previa de gran tamaño. Puedes copiar este diagrama como PNG en su lugar.";
+
+/* Round 12 host app and CLI guidance */
+"Your preferences were saved, but diagnostic history persistence could not be confirmed. You can restart now or report this problem." = "Se guardaron tus preferencias, pero no se pudo confirmar el guardado del historial de diagnóstico. Puedes reiniciar ahora o informar de este problema.";
+"Check the command syntax and retry `FluxMarkdown --quicklook-diagnostics` with no extra arguments." = "Comprueba la sintaxis del comando y vuelve a intentar `FluxMarkdown --quicklook-diagnostics` sin argumentos adicionales.";
+"Check the command syntax and retry `FluxMarkdown --default-md-state` with no extra arguments." = "Comprueba la sintaxis del comando y vuelve a intentar `FluxMarkdown --default-md-state` sin argumentos adicionales.";
+"Could not open Extension Settings. Try opening Extension Settings again, or open System Settings > Login Items & Extensions manually." = "No se pudo abrir la configuración de extensiones. Intenta abrirla de nuevo o abre manualmente Ajustes del Sistema > Ítems de inicio de sesión y extensiones.";
+"Copy Settings Link" = "Copiar enlace de ajustes";
+"Another save replaced that destination. Click Save Reproduction ZIP… to save to another location." = "Otro guardado reemplazó ese destino. Haz clic en «Guardar ZIP de reproducción…» para guardar en otra ubicación.";
+"Reproduction materials are too large to archive automatically" = "Los materiales de reproducción son demasiado grandes para archivarlos automáticamente";
+"Save a Reproduction ZIP first, keep this window open, or close and discard these oversized edits." = "Guarda primero un ZIP de reproducción, mantén esta ventana abierta o cierra y descarta estos cambios demasiado grandes.";
+"Keep Open" = "Mantener abierta";
+"Discard Edits" = "Descartar cambios";
+"Could not open the Issue on GitHub. Copy the link to open it manually." = "No se pudo abrir el Issue en GitHub. Copia el enlace para abrirlo manualmente.";
+"This Issue has comments too large to sync automatically. Open it on GitHub to check for newer replies." = "Este Issue tiene comentarios demasiado grandes para sincronizarse automáticamente. Ábrelo en GitHub para comprobar si hay nuevas respuestas.";
+"Skipped Issues that exceed the automatic comment limit. Open them on GitHub to check for newer replies." = "Se omitieron los Issues que superan el límite automático de comentarios. Ábrelos en GitHub para ver si hay nuevas respuestas.";
+"Checked remaining Issues; some Issues exceed the automatic comment limit and were skipped." = "Se comprobaron los demás Issues; algunos superan el límite automático de comentarios y se omitieron.";

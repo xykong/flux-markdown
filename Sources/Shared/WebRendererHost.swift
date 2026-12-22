@@ -262,6 +262,7 @@ enum WebRendererHost {
                           destinationTicket: DestinationPublicationQueue.Ticket? = nil,
                           beginCommit: (() -> Bool)? = nil,
                           onRunnerCreated: ((@escaping () -> Void) -> Void)? = nil,
+                          onCommitSettledOffMain: ((Bool) -> Void)? = nil,
                           completion: @escaping (Bool) -> Void) -> () -> Void {
         dispatchPrecondition(condition: .onQueue(.main))
         let parentDir = destinationURL.deletingLastPathComponent()
@@ -277,6 +278,7 @@ enum WebRendererHost {
             arbiter: arbiter,
             destinationTicket: destinationTicket,
             beginCommit: beginCommit,
+            onCommitSettledOffMain: onCommitSettledOffMain,
             completion: completion
         )
         let cancel: () -> Void = { runner.cancelAndCleanup() }
@@ -440,6 +442,41 @@ final class PDFPublicationArbiter {
         }
     }
 
+    /// Resolution for an external timeout, signal, or teardown competing with PDF commit (H12-06).
+    enum ExternalInterruptResolution: Equatable {
+        case cancelledBeforeCommit
+        case commitInProgress
+        case alreadyCompleted(Bool)
+        case alreadyCancelled
+    }
+
+    /// Atomically arbitrates an external timeout/signal against the commit state machine, exposing
+    /// an already-completed commit outcome even when the main thread is blocked while preserving
+    /// mutual exclusion during an active `.committing` file rename (H12-06).
+    func resolveExternalInterrupt() -> ExternalInterruptResolution {
+        lock.lock()
+        defer { lock.unlock() }
+        switch state {
+        case .running, .cancelledByRunner:
+            state = .cancelled
+            return .cancelledBeforeCommit
+        case .committing:
+            return .commitInProgress
+        case .completed(let succeeded):
+            return .alreadyCompleted(succeeded)
+        case .cancelled:
+            return .alreadyCancelled
+        }
+    }
+
+    /// Exposes a settled commit outcome under the arbiter lock without mutating state (H12-06).
+    var completedOutcome: Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        if case .completed(let succeeded) = state { return succeeded }
+        return nil
+    }
+
     var isExternallyCancelled: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -460,6 +497,7 @@ final class PDFPrintOperationRunner: NSObject {
     private let destinationTicket: DestinationPublicationQueue.Ticket?
     private var ticketConsumedOrCancelled = false
     private let beginCommit: (() -> Bool)?
+    private let onCommitSettledOffMain: ((Bool) -> Void)?
     private let completion: (Bool) -> Void
 
     init(
@@ -471,6 +509,7 @@ final class PDFPrintOperationRunner: NSObject {
         arbiter: PDFPublicationArbiter,
         destinationTicket: DestinationPublicationQueue.Ticket? = nil,
         beginCommit: (() -> Bool)?,
+        onCommitSettledOffMain: ((Bool) -> Void)? = nil,
         completion: @escaping (Bool) -> Void
     ) {
         self.stagingURL = stagingURL
@@ -481,6 +520,7 @@ final class PDFPrintOperationRunner: NSObject {
         self.arbiter = arbiter
         self.destinationTicket = destinationTicket
         self.beginCommit = beginCommit
+        self.onCommitSettledOffMain = onCommitSettledOffMain
         self.completion = completion
     }
 
@@ -600,6 +640,7 @@ final class PDFPrintOperationRunner: NSObject {
                 if isSuperseded() || (beginCommit != nil && beginCommit?() == false) {
                     _ = self.arbiter.finishCommit(succeeded: false)
                     try? fm.removeItem(at: staging)
+                    self.onCommitSettledOffMain?(false)
                     // Always deliver a single terminal callback when commit is rejected (H11-03).
                     DispatchQueue.main.async { callback(false) }
                     return
@@ -622,6 +663,7 @@ final class PDFPrintOperationRunner: NSObject {
                     try? fm.removeItem(at: staging)
                 }
                 _ = self.arbiter.finishCommit(succeeded: committed)
+                self.onCommitSettledOffMain?(committed)
                 DispatchQueue.main.async { callback(committed) }
             }
 

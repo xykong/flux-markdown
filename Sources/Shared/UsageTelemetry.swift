@@ -367,11 +367,14 @@ final class UsageTelemetry {
     private var currentPreferenceWriteBatchID: UInt64 = 0
     private var pendingPreferenceWriteAllSucceeded = true
     private var unconsumedFailedBatch = false
+    private var unacknowledgedFailedBatchID: UInt64? = nil
     private var completedBatchOutcomes: [UInt64: Bool] = [:]
     private var completedBatchOrder: [UInt64] = []
     private var pendingPreferenceWriteWaiters: [(id: UUID, batchID: UInt64?, timer: DispatchSourceTimer?, completion: (Bool) -> Void)] = []
     /// Test hook executed on `interactivePreferenceQueue` before `setEnabled` runs (for deterministic quit-flush testing, H10-03).
     var beforeInteractivePreferenceWriteHook: (() -> Void)?
+    /// Test hook executed right after background write completion updates state and before main-queue completion runs (H12-01).
+    var onBackgroundPreferenceWriteStateUpdatedForTesting: (() -> Void)?
 
     /// True while any asynchronous enable/disable preference write is still queued or running (H10-03).
     var hasPendingPreferenceWrites: Bool {
@@ -380,17 +383,31 @@ final class UsageTelemetry {
         return pendingPreferenceWriteCount > 0
     }
 
-    /// Atomically captures the active preference-write batch identifier if any write is in flight,
-    /// so quit flushing stays bound to that exact batch even if it fails before waiter registration (Q11-09, H11-06).
+    /// Atomically captures the active preference-write batch identifier OR any failed batch whose
+    /// main-thread UI callback has not yet acknowledged the failure, so quit never returns
+    /// `.terminateNow` in the gap between background state update and main-queue notification (Q11-09, H11-06, H12-01).
     func capturePendingPreferenceWriteBatchID() -> UInt64? {
         preferenceWriteStateLock.lock()
         defer { preferenceWriteStateLock.unlock() }
-        return pendingPreferenceWriteCount > 0 ? currentPreferenceWriteBatchID : nil
+        if pendingPreferenceWriteCount > 0 {
+            return currentPreferenceWriteBatchID
+        }
+        return unacknowledgedFailedBatchID
+    }
+
+    /// Marks a failed preference-write batch as acknowledged once the UI failure handler has received it (H12-01).
+    func acknowledgeFailedPreferenceWriteBatch(_ batchID: UInt64) {
+        preferenceWriteStateLock.lock()
+        if unacknowledgedFailedBatchID == batchID {
+            unacknowledgedFailedBatchID = nil
+            unconsumedFailedBatch = false
+        }
+        preferenceWriteStateLock.unlock()
     }
 
     /// Waits up to `timeout` seconds for all queued telemetry preference writes (including opt-out)
     /// to finish persisting so immediate quit never silently drops an explicit disable or misses
-    /// a failure that finished between the pending check and waiter registration (H10-03, Q11-09, H11-06).
+    /// a failure that finished between the pending check and waiter registration (H10-03, Q11-09, H11-06, H12-01).
     func flushPendingPreferenceWritesAsync(
         forBatchID targetBatchID: UInt64? = nil,
         timeout: TimeInterval = 2.5,
@@ -399,7 +416,12 @@ final class UsageTelemetry {
         let waiterID = UUID()
         preferenceWriteStateLock.lock()
         if let targetBatchID, let knownOutcome = completedBatchOutcomes[targetBatchID] {
-            if !knownOutcome { unconsumedFailedBatch = false }
+            if !knownOutcome {
+                unconsumedFailedBatch = false
+                if unacknowledgedFailedBatchID == targetBatchID {
+                    unacknowledgedFailedBatchID = nil
+                }
+            }
             preferenceWriteStateLock.unlock()
             DispatchQueue.main.async { completion(knownOutcome) }
             return
@@ -412,6 +434,9 @@ final class UsageTelemetry {
                 ok = !unconsumedFailedBatch
             }
             unconsumedFailedBatch = false
+            if targetBatchID == nil || unacknowledgedFailedBatchID == targetBatchID {
+                unacknowledgedFailedBatchID = nil
+            }
             preferenceWriteStateLock.unlock()
             DispatchQueue.main.async { completion(ok) }
             return
@@ -471,21 +496,29 @@ final class UsageTelemetry {
                 }
                 waitersToNotify = self.pendingPreferenceWriteWaiters
                 self.pendingPreferenceWriteWaiters.removeAll()
-                // Preserve an unobserved batch failure until consumed by a flush waiter or cleared by
-                // a later successful batch (Q11-09, H11-06).
+                // Preserve an unobserved batch failure until consumed by a flush waiter OR acknowledged
+                // by the main-thread UI callback, or cleared by a later successful batch (Q11-09, H11-06, H12-01).
                 if waitersToNotify.isEmpty {
                     self.unconsumedFailedBatch = !batchSucceeded
+                    self.unacknowledgedFailedBatchID = batchSucceeded ? nil : batchID
                 } else {
                     self.unconsumedFailedBatch = false
+                    self.unacknowledgedFailedBatchID = nil
                 }
             }
             self.preferenceWriteStateLock.unlock()
+            self.onBackgroundPreferenceWriteStateUpdatedForTesting?()
             for waiter in waitersToNotify {
                 waiter.timer?.cancel()
                 let outcome = waiter.batchID.flatMap { self.completedBatchOutcomes[$0] } ?? batchSucceeded
                 DispatchQueue.main.async { waiter.completion(outcome) }
             }
-            DispatchQueue.main.async { completion(saved) }
+            DispatchQueue.main.async {
+                completion(saved)
+                if !saved {
+                    self.acknowledgeFailedPreferenceWriteBatch(batchID)
+                }
+            }
         }
     }
 

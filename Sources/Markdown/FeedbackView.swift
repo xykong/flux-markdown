@@ -57,10 +57,18 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
     }
     @Published var status = ""
+    @Published private(set) var statusKey: String? = nil
+    @Published private(set) var settingsHistoryClearFailure: IncidentDraft? = nil
+    @Published var includeClearFailureDiagnostics = true {
+        didSet {
+            settingsHistoryClearFailure?.includeDiagnostics = includeClearFailureDiagnostics
+        }
+    }
     @Published private(set) var hasInitializedDiagnostics = false
     @Published private(set) var previousDrafts: [ArchivedDraft] = []
     private var userEditedDiagnostics = false
     private var isApplyingGeneratedDiagnostics = false
+    private var languageCancellable: AnyCancellable?
     var notesEditRevision: UInt64 = 0
     var diagnosticsEditRevision: UInt64 = 0
     var diagnosticsContentRevision: UInt64 = 0
@@ -81,6 +89,37 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             phase: .started,
             environment: DiagnosticEnvironment.current(languagePreference: languagePreferenceProvider())
         )
+        self.languageCancellable = AppearancePreference.shared.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshLocalizedStatus()
+            }
+    }
+
+    func setManagedStatusKey(_ key: String?) {
+        statusKey = key
+        status = key.map(feedbackText) ?? ""
+    }
+
+    /// Re-resolves stored status localization keys immediately when UI language changes live (H12-25).
+    func refreshLocalizedStatus() {
+        if let key = statusKey {
+            status = feedbackText(key)
+        }
+    }
+
+    var localizedStatus: String {
+        if let key = statusKey {
+            return feedbackText(key)
+        }
+        return status
+    }
+
+    func dismissSettingsHistoryClearFailure() {
+        settingsHistoryClearFailure = nil
+        if statusKey == "Could not clear settings history on disk. Try again or check disk permissions." {
+            setManagedStatusKey(nil)
+        }
     }
 
     var hasUserEditedDiagnostics: Bool {
@@ -132,17 +171,24 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     /// Applies the outcome of Clear Settings History without overwriting user-edited diagnostic notes (H7-15).
+    /// On failure, freezes a separate `history-clear` incident so the user can report the clear error
+    /// independently without touching their editable general draft (H12-27).
     func applyClearSettingsHistoryResult(cleared: Bool, expectingIncidentID: UUID? = nil, regenerate: () -> Void) {
         if let expectingIncidentID, trackingIncident.id != expectingIncidentID { return }
         if !cleared {
-            status = feedbackText("Could not clear settings history on disk. Try again or check disk permissions.")
+            let incident = ErrorFeedback.capture(.general, reason: .operationFailed, stage: "history-clear")
+            let failureDraft = IncidentDraft(incident)
+            failureDraft.includeDiagnostics = includeClearFailureDiagnostics
+            settingsHistoryClearFailure = failureDraft
+            setManagedStatusKey("Could not clear settings history on disk. Try again or check disk permissions.")
             return
         }
+        settingsHistoryClearFailure = nil
         if hasUserEditedDiagnostics {
-            status = feedbackText("Settings history cleared. Your edited diagnostic text was preserved.")
+            setManagedStatusKey("Settings history cleared. Your edited diagnostic text was preserved.")
         } else {
             regenerate()
-            status = feedbackText("Settings history cleared.")
+            setManagedStatusKey("Settings history cleared.")
         }
     }
 
@@ -194,10 +240,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         return NSPasteboard.general.setString(text, forType: .string)
     }) -> Bool {
         if writer(fullReport) {
-            status = feedbackText("Report copied.")
+            setManagedStatusKey("Report copied.")
             return true
         } else {
-            status = feedbackText("Could not copy the report. Select the text or save it instead.")
+            setManagedStatusKey("Could not copy the report. Select the text or save it instead.")
             return false
         }
     }
@@ -259,13 +305,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     )
                     if self.latestSaveRequestID == saveReqID {
                         if ok {
-                            self.status = feedbackText(
+                            self.setManagedStatusKey(
                                 draftUnchanged
                                     ? "Report saved."
                                     : "Saved an earlier snapshot of your report. Save again to include your latest edits."
                             )
                         } else {
-                            self.status = feedbackText("Could not save the report. You can copy it instead.")
+                            self.setManagedStatusKey("Could not save the report. You can copy it instead.")
                         }
                     }
                 }
@@ -288,7 +334,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         notes = ""
         diagnostics = ""
         lastGeneratedDiagnostics = ""
-        status = ""
+        setManagedStatusKey(nil)
+        settingsHistoryClearFailure = nil
         hasInitializedDiagnostics = false
         userEditedDiagnostics = false
         notesEditRevision = 0
@@ -359,7 +406,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         userEditedDiagnostics = target.userEditedDiagnostics
         hasInitializedDiagnostics = !target.diagnostics.isEmpty || target.userEditedDiagnostics
         lastGeneratedDiagnostics = target.userEditedDiagnostics ? "" : target.diagnostics
-        status = feedbackText("Previous draft restored.")
+        setManagedStatusKey("Previous draft restored.")
         isApplyingGeneratedDiagnostics = false
         isRestoringOrResetting = false
         return true
@@ -372,8 +419,9 @@ final class FeedbackWindowController {
     private var window: NSWindow?
     private var languageCancellable: AnyCancellable?
 
-    /// Refreshes retained window title and layout direction when UI language changes (H10-54).
+    /// Refreshes retained window title, localized draft status, and layout direction when UI language changes (H10-54, H12-25).
     func applyLocalizationToWindow() {
+        GeneralFeedbackDraftStore.shared.refreshLocalizedStatus()
         guard let window else { return }
         window.title = feedbackText("Report an Issue")
         let lang = AppearancePreference.shared.uiLanguage
@@ -528,9 +576,42 @@ struct FeedbackView: View {
                         .opacity(draft.includeDiagnostics ? 1 : 0.5)
                         .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color(NSColor.separatorColor)))
                         .accessibilityLabel(feedbackText("Diagnostic report"))
-                    if !draft.status.isEmpty {
-                        Text(draft.status).font(.caption).foregroundColor(.secondary)
+                    if !draft.localizedStatus.isEmpty {
+                        Text(draft.localizedStatus).font(.caption).foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let clearFailure = draft.settingsHistoryClearFailure {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(feedbackText("Could not clear settings history on disk. Try again or check disk permissions."))
+                                .font(.caption)
+                                .foregroundColor(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text(ErrorFeedback.disclosure)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Toggle(ErrorFeedback.text("Include diagnostics"), isOn: $draft.includeClearFailureDiagnostics)
+                                .font(.caption)
+                            HStack(spacing: 8) {
+                                Button(feedbackText("Try Again")) {
+                                    performClearSettingsHistory()
+                                }
+                                Button(ErrorFeedback.text("Report This Problem")) {
+                                    clearFailure.includeDiagnostics = draft.includeClearFailureDiagnostics
+                                    ErrorFeedback.report(clearFailure, failure: { ErrorFeedback.showDraft($0, failed: true) })
+                                }
+                                Button(ErrorFeedback.text("Review Feedback…")) {
+                                    clearFailure.includeDiagnostics = draft.includeClearFailureDiagnostics
+                                    ErrorFeedback.report(clearFailure, review: true, failure: { ErrorFeedback.showDraft($0, failed: true) })
+                                }
+                                Button(feedbackText("Dismiss")) {
+                                    draft.dismissSettingsHistoryClearFailure()
+                                }
+                            }
+                        }
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color(NSColor.controlBackgroundColor)))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
                     }
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
@@ -575,20 +656,24 @@ struct FeedbackView: View {
             Alert(title: Text(feedbackText("Clear Settings History?")),
                   message: Text(feedbackText("This removes recorded changes and startup snapshots. Your current settings stay unchanged.")),
                   primaryButton: .destructive(Text(feedbackText("Clear"))) {
-                      let preference = AppearancePreference.shared
-                      let capturedID = draft.trackingIncident.id
-                      if let history = preference.history {
-                          history.clearAsync(settings: preference.diagnosticSettings) { cleared in
-                              Task { @MainActor in
-                                  draft.applyClearSettingsHistoryResult(cleared: cleared, expectingIncidentID: capturedID, regenerate: refresh)
-                              }
-                          }
-                      } else {
-                          draft.applyClearSettingsHistoryResult(cleared: false, expectingIncidentID: capturedID, regenerate: refresh)
-                      }
+                      performClearSettingsHistory()
                   }, secondaryButton: .cancel(Text(feedbackText("Cancel"))))
         }
         .interfaceLayoutDirection(for: preference.uiLanguage)
+    }
+
+    private func performClearSettingsHistory() {
+        let preference = AppearancePreference.shared
+        let capturedID = draft.trackingIncident.id
+        if let history = preference.history {
+            history.clearAsync(settings: preference.diagnosticSettings) { cleared in
+                Task { @MainActor in
+                    draft.applyClearSettingsHistoryResult(cleared: cleared, expectingIncidentID: capturedID, regenerate: refresh)
+                }
+            }
+        } else {
+            draft.applyClearSettingsHistoryResult(cleared: false, expectingIncidentID: capturedID, regenerate: refresh)
+        }
     }
 
     private func confirmAndStartNewReport() {
@@ -673,11 +758,11 @@ struct FeedbackView: View {
                                          description: "Incident: \(draft.trackingIncident.id.uuidString)\n" + draft.notes)
         if NSWorkspace.shared.open(link.url) {
             followUp.register(draft.trackingIncident)
-            draft.status = feedbackText(link.omitted
+            draft.setManagedStatusKey(link.omitted
                 ? "GitHub opened with a shortened summary. Copy or save the full report if needed."
                 : "GitHub opened. Review the form and submit when ready.")
         } else {
-            draft.status = feedbackText("Could not open the browser. Copy the report or save it and try again.")
+            draft.setManagedStatusKey("Could not open the browser. Copy the report or save it and try again.")
         }
     }
 }

@@ -592,3 +592,19 @@
 "The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it." = "The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it.";
 "This Issue has too many comments to sync automatically. Open it on GitHub to check for newer replies." = "This Issue has too many comments to sync automatically. Open it on GitHub to check for newer replies.";
 "Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead." = "Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead.";
+
+/* Round 12 host app and CLI guidance */
+"Your preferences were saved, but diagnostic history persistence could not be confirmed. You can restart now or report this problem." = "Your preferences were saved, but diagnostic history persistence could not be confirmed. You can restart now or report this problem.";
+"Check the command syntax and retry `FluxMarkdown --quicklook-diagnostics` with no extra arguments." = "Check the command syntax and retry `FluxMarkdown --quicklook-diagnostics` with no extra arguments.";
+"Check the command syntax and retry `FluxMarkdown --default-md-state` with no extra arguments." = "Check the command syntax and retry `FluxMarkdown --default-md-state` with no extra arguments.";
+"Could not open Extension Settings. Try opening Extension Settings again, or open System Settings > Login Items & Extensions manually." = "Could not open Extension Settings. Try opening Extension Settings again, or open System Settings > Login Items & Extensions manually.";
+"Copy Settings Link" = "Copy Settings Link";
+"Another save replaced that destination. Click Save Reproduction ZIP… to save to another location." = "Another save replaced that destination. Click Save Reproduction ZIP… to save to another location.";
+"Reproduction materials are too large to archive automatically" = "Reproduction materials are too large to archive automatically";
+"Save a Reproduction ZIP first, keep this window open, or close and discard these oversized edits." = "Save a Reproduction ZIP first, keep this window open, or close and discard these oversized edits.";
+"Keep Open" = "Keep Open";
+"Discard Edits" = "Discard Edits";
+"Could not open the Issue on GitHub. Copy the link to open it manually." = "Could not open the Issue on GitHub. Copy the link to open it manually.";
+"This Issue has comments too large to sync automatically. Open it on GitHub to check for newer replies." = "This Issue has comments too large to sync automatically. Open it on GitHub to check for newer replies.";
+"Skipped Issues that exceed the automatic comment limit. Open them on GitHub to check for newer replies." = "Skipped Issues that exceed the automatic comment limit. Open them on GitHub to check for newer replies.";
+"Checked remaining Issues; some Issues exceed the automatic comment limit and were skipped." = "Checked remaining Issues; some Issues exceed the automatic comment limit and were skipped.";

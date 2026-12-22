@@ -279,13 +279,47 @@ final class CLIExporter: NSObject {
             stateLock.unlock()
             return
         }
-        // Arbitrate EVERY competing failure (timeout AND late WebKit/navigation errors) through
-        // the shared PDFPublicationArbiter so a claimed or completed PDF commit is never overwritten
-        // by a late WebContent crash or navigation failure (H14, H9-19).
+        var effectiveExitCode = exitCode
+        var effectiveMessage = message
+        var effectiveToStdout = toStdout
+        var effectiveReportKind = reportKind
+        var effectiveStage = stage
+        var effectiveError = error
+        var effectiveReason = reason
+        var effectiveRenderingBlocker = renderingBlocker
+        var shouldRunCancelCleanup = (exitCode != 0)
+        // Arbitrate EVERY competing failure (timeout, signals, AND late WebKit/navigation errors) through
+        // the shared PDFPublicationArbiter so a live `.committing` file rename is never interrupted,
+        // while an ALREADY `.completed(Bool)` outcome settles cleanly off-main even if main is blocked (H14, H9-19, H12-06).
         if !fromPrintCompletion, let arbiter = activePrintArbiter {
-            guard arbiter.tryCancelBeforeCommit() else {
+            switch arbiter.resolveExternalInterrupt() {
+            case .cancelledBeforeCommit:
+                break
+            case .commitInProgress, .alreadyCancelled:
                 stateLock.unlock()
                 return
+            case .alreadyCompleted(let succeeded):
+                shouldRunCancelCleanup = false
+                let outPath = outputURL.path
+                if succeeded {
+                    effectiveExitCode = 0
+                    effectiveMessage = "✅ PDF exported to: \(outPath)\n"
+                    effectiveToStdout = true
+                    effectiveReportKind = nil
+                    effectiveStage = nil
+                    effectiveError = nil
+                    effectiveReason = nil
+                    effectiveRenderingBlocker = nil
+                } else {
+                    effectiveExitCode = 1
+                    effectiveMessage = "Error: PDF file not created at \(outPath)\n"
+                    effectiveToStdout = false
+                    effectiveReportKind = .exportPDF
+                    effectiveStage = .printPDF
+                    effectiveError = nil
+                    effectiveReason = nil
+                    effectiveRenderingBlocker = nil
+                }
             }
         }
         finished = true
@@ -302,7 +336,7 @@ final class CLIExporter: NSObject {
 
         timer?.cancel()
         for src in signals { src.cancel() }
-        if exitCode != 0, let cancelPrint {
+        if shouldRunCancelCleanup, let cancelPrint {
             // Bound pre-commit cleanup on EVERY failure path (timeout, signal, WebContent crash,
             // navigation error) so a blocked destination volume can never stall error output or exit (H9-18, H11-15).
             let done = DispatchSemaphore(value: 0)
@@ -312,21 +346,21 @@ final class CLIExporter: NSObject {
             }
             _ = done.wait(timeout: .now() + graceSeconds)
         }
-        if let message {
-            fputs(message, toStdout ? stdout : stderr)
+        if let effectiveMessage {
+            fputs(effectiveMessage, effectiveToStdout ? stdout : stderr)
         }
-        if exitCode != 0, let reportKind, let stage {
+        if effectiveExitCode != 0, let effectiveReportKind, let effectiveStage {
             CLIErrorGuidance.printReport(
-                kind: reportKind,
-                stage: stage,
-                error: error,
-                reason: reason,
-                renderingBlocker: renderingBlocker,
+                kind: effectiveReportKind,
+                stage: effectiveStage,
+                error: effectiveError,
+                reason: effectiveReason,
+                renderingBlocker: effectiveRenderingBlocker,
                 languagePreference: cachedLanguage,
                 fastInMemory: fromTimeout
             )
         }
-        exitHandler(exitCode)
+        exitHandler(effectiveExitCode)
     }
 
     private var signalSources: [DispatchSourceSignal] = []
@@ -820,6 +854,25 @@ final class CLIExporter: NSObject {
         let protectedURLs = [rawInputURL] + (resolvedInputURL.map { [$0] } ?? [])
         let capturedOutputURL = outputURL
         let sharedArbiter = PDFPublicationArbiter()
+        let settlePrintOutcome: (Bool) -> Void = { [weak self] success in
+            guard let self else { return }
+            if success {
+                self.finishOnce(
+                    exitCode: 0,
+                    message: "✅ PDF exported to: \(capturedOutputURL.path)\n",
+                    toStdout: true,
+                    fromPrintCompletion: true
+                )
+            } else {
+                self.finishOnce(
+                    exitCode: 1,
+                    message: "Error: PDF file not created at \(capturedOutputURL.path)\n",
+                    reportKind: .exportPDF,
+                    stage: .printPDF,
+                    fromPrintCompletion: true
+                )
+            }
+        }
         _ = WebRendererHost.exportPDF(
             from: webView,
             in: offscreenWindow,
@@ -843,26 +896,10 @@ final class CLIExporter: NSObject {
                 if alreadyFinished {
                     cancelPrint()
                 }
-            }
-        ) { [weak self] success in
-            guard let self else { return }
-            if success {
-                self.finishOnce(
-                    exitCode: 0,
-                    message: "✅ PDF exported to: \(capturedOutputURL.path)\n",
-                    toStdout: true,
-                    fromPrintCompletion: true
-                )
-            } else {
-                self.finishOnce(
-                    exitCode: 1,
-                    message: "Error: PDF file not created at \(capturedOutputURL.path)\n",
-                    reportKind: .exportPDF,
-                    stage: .printPDF,
-                    fromPrintCompletion: true
-                )
-            }
-        }
+            },
+            onCommitSettledOffMain: settlePrintOutcome,
+            completion: settlePrintOutcome
+        )
     }
 
     /// Exposed internally for testing unified timeout/commit arbitration with a custom staging cleanup hook (H14, H9-18, H9-19).
@@ -1066,7 +1103,10 @@ enum CLIErrorGuidance {
         var lines = ["Error: \(message)"]
         if mode == "--export-pdf" {
             lines.append(summary(kind: .exportPDF, stage: .validateArguments, reason: .invalidInput, languagePreference: languagePreference))
-        } else if mode == "--repair-quicklook" || mode == "--quicklook-self-test" {
+        } else if mode == "--repair-quicklook"
+                    || mode == "--quicklook-self-test"
+                    || mode == "--quicklook-diagnostics"
+                    || mode == "--default-md-state" {
             var incident = ErrorIncident(
                 kind: .quickLook,
                 source: .cli,
@@ -1074,8 +1114,17 @@ enum CLIErrorGuidance {
                 stage: "repair-validate-arguments"
             )
             incident.reason = .invalidInput
+            let nextStepKey: String
+            switch mode {
+            case "--quicklook-diagnostics":
+                nextStepKey = "Check the command syntax and retry `FluxMarkdown --quicklook-diagnostics` with no extra arguments."
+            case "--default-md-state":
+                nextStepKey = "Check the command syntax and retry `FluxMarkdown --default-md-state` with no extra arguments."
+            default:
+                nextStepKey = "Check the command syntax and retry `FluxMarkdown --repair-quicklook` or `FluxMarkdown --quicklook-self-test`."
+            }
             let nextStep = localized(
-                "Check the command syntax and retry `FluxMarkdown --repair-quicklook` or `FluxMarkdown --quicklook-self-test`.",
+                nextStepKey,
                 languagePreference: languagePreference
             )
             let nextLabel = localized("Next step:", languagePreference: languagePreference)

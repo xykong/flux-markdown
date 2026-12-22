@@ -587,3 +587,19 @@
 "The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it." = "تغيّر ملف ZIP المحفوظ أو لم يعد متاحًا. احفظ ملف ZIP جديدًا قبل إظهاره.";
 "This Issue has too many comments to sync automatically. Open it on GitHub to check for newer replies." = "يحتوي هذا الـ Issue على عدد كبير جدًا من التعليقات لمزامنتها تلقائيًا. افتحه على GitHub للتحقق من الردود الأحدث.";
 "Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead." = "الحفظ المباشر غير متاح لهذه المعاينة الكبيرة جدًا. يمكنك نسخ هذا المخطط بصيغة PNG بدلاً من ذلك.";
+
+/* Round 12 host app and CLI guidance */
+"Your preferences were saved, but diagnostic history persistence could not be confirmed. You can restart now or report this problem." = "تم حفظ تفضيلاتك، ولكن تعذر تأكيد حفظ سجل التشخيص. يمكنك إعادة التشغيل الآن أو الإبلاغ عن هذه المشكلة.";
+"Check the command syntax and retry `FluxMarkdown --quicklook-diagnostics` with no extra arguments." = "تحقق من صيغة الأمر وأعد محاولة `FluxMarkdown --quicklook-diagnostics` من دون وسائط إضافية.";
+"Check the command syntax and retry `FluxMarkdown --default-md-state` with no extra arguments." = "تحقق من صيغة الأمر وأعد محاولة `FluxMarkdown --default-md-state` من دون وسائط إضافية.";
+"Could not open Extension Settings. Try opening Extension Settings again, or open System Settings > Login Items & Extensions manually." = "تعذر فتح إعدادات الملحقات. حاول فتحها مرة أخرى أو افتح إعدادات النظام > عناصر تسجيل الدخول والملحقات يدويًا.";
+"Copy Settings Link" = "نسخ رابط الإعدادات";
+"Another save replaced that destination. Click Save Reproduction ZIP… to save to another location." = "حلّت عملية حفظ أخرى محل تلك الوجهة. انقر فوق «حفظ ملف ZIP للاستنساخ…» للحفظ في موقع آخر.";
+"Reproduction materials are too large to archive automatically" = "مواد الاستنساخ كبيرة جدًا بحيث يتعذر أرشفتها تلقائيًا";
+"Save a Reproduction ZIP first, keep this window open, or close and discard these oversized edits." = "احفظ ملف ZIP للاستنساخ أولًا، أو أبقِ هذه النافذة مفتوحة، أو أغلقها وتجاهل هذه التعديلات كبيرة الحجم.";
+"Keep Open" = "إبقاء مفتوحة";
+"Discard Edits" = "تجاهل التعديلات";
+"Could not open the Issue on GitHub. Copy the link to open it manually." = "تعذر فتح المشكلة على GitHub. انسخ الرابط لفتحها يدويًا.";
+"This Issue has comments too large to sync automatically. Open it on GitHub to check for newer replies." = "تحتوي هذه المشكلة على تعليقات كبيرة جدًا يتعذر مزامنتها تلقائيًا. افتحها على GitHub للتحقق من الردود الأحدث.";
+"Skipped Issues that exceed the automatic comment limit. Open them on GitHub to check for newer replies." = "تم تخطي المشكلات التي تتجاوز حد مزامنة التعليقات التلقائية. افتحها على GitHub للتحقق من الردود الأحدث.";
+"Checked remaining Issues; some Issues exceed the automatic comment limit and were skipped." = "تم فحص المشكلات المتبقية؛ بعض المشكلات تتجاوز حد مزامنة التعليقات التلقائية وتم تخطيها.";

@@ -215,21 +215,40 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if Self.isRegisterOnlyLaunch { return .terminateNow }
         let needsPrefFlush = Self.terminationNeedsFlushOverrideForTesting?.prefs ?? AppearancePreference.shared.hasPendingSharedPreferenceWrites
-        let needsFollowUpFlush = Self.terminationNeedsFlushOverrideForTesting?.followUp ?? MainActor.assumeIsolated {
-            FeedbackFollowUpController.shared.hasPendingTerminationPersistence
-        }
-        // Capture the active telemetry write batch ID atomically so a failing write finishing
-        // before waiter registration still reports false to termination (Q11-09, H11-06).
+        // Capture the active OR unacknowledged failed telemetry write batch atomically so a
+        // failing opt-out write finishing before its UI callback never slips through `.terminateNow` (Q11-09, H11-06, H12-01).
         let capturedTelemetryBatchID = UsageTelemetry.shared.capturePendingPreferenceWriteBatchID()
         let needsTelemetryFlush = Self.terminationNeedsFlushOverrideForTesting?.telemetry ?? (capturedTelemetryBatchID != nil)
         let hasPendingRelaunch = MainActor.assumeIsolated {
             AppRelaunchCoordinator.shared.hasPendingConfirmedRelaunch
         }
-        guard needsPrefFlush || needsFollowUpFlush || needsTelemetryFlush || hasPendingRelaunch else {
+        let initialFollowUpNeedsFlush = Self.terminationNeedsFlushOverrideForTesting?.followUp ?? MainActor.assumeIsolated {
+            FeedbackFollowUpController.shared.hasPendingTerminationPersistence
+        }
+        let followUpIsRefreshing = MainActor.assumeIsolated {
+            FeedbackFollowUpController.shared.isRefreshingForTesting
+        }
+        let willDeferTermination = needsPrefFlush || initialFollowUpNeedsFlush || needsTelemetryFlush || hasPendingRelaunch
+        guard willDeferTermination else {
             return .terminateNow
+        }
+        // Freeze new follow-up work BEFORE sampling pending follow-up writes on EVERY deferred quit
+        // so an in-flight refresh cannot accept/merge new replies while other subsystems flush (H12-12).
+        let frozeFollowUp: Bool
+        if Self.terminationNeedsFlushOverrideForTesting == nil || followUpIsRefreshing || initialFollowUpNeedsFlush {
+            MainActor.assumeIsolated {
+                FeedbackFollowUpController.shared.freezeForTermination()
+            }
+            frozeFollowUp = true
+        } else {
+            frozeFollowUp = false
+        }
+        let needsFollowUpFlush = Self.terminationNeedsFlushOverrideForTesting?.followUp ?? MainActor.assumeIsolated {
+            FeedbackFollowUpController.shared.hasPendingTerminationPersistence
         }
 
         let timeout = Self.terminationFlushTimeoutForTesting ?? 2.5
+        let deadlineMonotonic = ProcessInfo.processInfo.systemUptime + max(0.05, timeout)
         let settleLock = NSLock()
         var settled = false
         var prefResult = AppearancePreference.SharedPreferenceFlushResult(
@@ -247,7 +266,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             guard !settled else { settleLock.unlock(); return }
             settled = true
             let pResult = prefResult
-            let fSaved = followUpSaved
+            var fSaved = followUpSaved
             let tSaved = telemetrySaved
             let timer = outerTimer
             outerTimer = nil
@@ -260,6 +279,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         MainActor.assumeIsolated {
                             if AppRelaunchCoordinator.shared.hasPendingConfirmedRelaunch {
                                 AppRelaunchCoordinator.shared.launchPendingReplacementAfterConfirmedTermination { launched in
+                                    if !launched && frozeFollowUp {
+                                        MainActor.assumeIsolated {
+                                            FeedbackFollowUpController.shared.thawAfterCancelledTermination()
+                                        }
+                                    }
                                     sender.reply(toApplicationShouldTerminate: launched)
                                 }
                             } else {
@@ -269,86 +293,115 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     } else {
                         MainActor.assumeIsolated {
                             AppRelaunchCoordinator.shared.cancelPendingRelaunch()
+                            if frozeFollowUp {
+                                FeedbackFollowUpController.shared.thawAfterCancelledTermination()
+                            }
                         }
                         sender.reply(toApplicationShouldTerminate: false)
                     }
                 }
 
-                let pSaved = pResult.preferencesSaved
-                let hSaved = pResult.historySaved
-                if pSaved && hSaved && fSaved && tSaved {
-                    finishReply(true)
-                    return
-                }
-                if let fullDecider = Self.terminationFailureDeciderFullForTesting {
-                    finishReply(fullDecider(pResult, fSaved, tSaved))
-                    return
-                }
-                if let detailedDecider = Self.terminationFailureDeciderDetailedForTesting {
-                    finishReply(detailedDecider(pSaved && hSaved, fSaved, tSaved))
-                    return
-                }
-                if let decider = Self.terminationFailureDeciderForTesting {
-                    finishReply(decider(pSaved && hSaved, fSaved && tSaved))
-                    return
+                func evaluateAndReply(finalFollowUpSaved: Bool) {
+                    let pSaved = pResult.preferencesSaved
+                    let hSaved = pResult.historySaved
+                    if pSaved && hSaved && finalFollowUpSaved && tSaved {
+                        finishReply(true)
+                        return
+                    }
+                    if let fullDecider = Self.terminationFailureDeciderFullForTesting {
+                        finishReply(fullDecider(pResult, finalFollowUpSaved, tSaved))
+                        return
+                    }
+                    if let detailedDecider = Self.terminationFailureDeciderDetailedForTesting {
+                        finishReply(detailedDecider(pSaved && hSaved, finalFollowUpSaved, tSaved))
+                        return
+                    }
+                    if let decider = Self.terminationFailureDeciderForTesting {
+                        finishReply(decider(pSaved && hSaved, finalFollowUpSaved && tSaved))
+                        return
+                    }
+
+                    // Name the specific failing subsystem(s) cleanly (separating preferences from
+                    // diagnostic history so unreadable future-schema history never blames preferences, Q11-07),
+                    // capture ONE frozen draft before presenting, and attach shared disclosure + opt-out controls (H10-23, H11-33).
+                    var failedNames: [String] = []
+                    var failedTags: [String] = []
+                    if !pSaved {
+                        failedNames.append(NSLocalizedString("preferences", comment: "Failed quit subsystem: preferences"))
+                        failedTags.append("preferences")
+                    }
+                    if !hSaved {
+                        failedNames.append(NSLocalizedString("diagnostic history", comment: "Failed quit subsystem: diagnostic history"))
+                        failedTags.append("history")
+                    }
+                    if !finalFollowUpSaved {
+                        failedNames.append(NSLocalizedString("feedback tracking", comment: "Failed quit subsystem: feedback tracking"))
+                        failedTags.append("followup")
+                    }
+                    if !tSaved {
+                        failedNames.append(NSLocalizedString("usage statistics preference", comment: "Failed quit subsystem: usage statistics"))
+                        failedTags.append("telemetry")
+                    }
+                    let failingSummary = failedNames.joined(separator: ", ")
+                    let quitStage: String
+                    if failedTags.count > 1 {
+                        quitStage = "quit-save-multiple"
+                    } else if let only = failedTags.first {
+                        quitStage = "quit-save-\(only)"
+                    } else {
+                        quitStage = "quit-save"
+                    }
+                    let frozenIncident = ErrorFeedback.capture(.general, reason: .operationFailed, stage: quitStage)
+                    let frozenDraft = IncidentDraft(frozenIncident)
+
+                    let alert = NSAlert()
+                    if pSaved && finalFollowUpSaved && tSaved && !hSaved && pResult.historyUnreadableOnDisk {
+                        alert.messageText = NSLocalizedString("Preferences saved, but diagnostic history could not be updated", comment: "Termination warning when only unreadable history failed")
+                        alert.informativeText = NSLocalizedString("Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem.", comment: "Termination detail when unreadable history preserved")
+                    } else {
+                        alert.messageText = NSLocalizedString("Some changes could not be saved before quitting", comment: "Termination flush warning title")
+                        alert.informativeText = String(
+                            format: NSLocalizedString("Still waiting to save: %@. Cancel quitting to keep trying, report this problem, or quit now without waiting.", comment: "Termination flush warning body with subsystem details"),
+                            failingSummary
+                        )
+                    }
+                    alert.accessoryView = IncidentFeedbackControls(draft: frozenDraft)
+                    alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel"))
+                    alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
+                    alert.addButton(withTitle: NSLocalizedString("Quit Anyway", comment: "Quit anyway button"))
+                    let response = alert.runModal()
+                    if response == .alertSecondButtonReturn {
+                        // Cancel termination first so unsaved preference/opt-out/follow-up edits stay alive (H10-23, H11-33).
+                        finishReply(false)
+                        ErrorFeedback.report(frozenDraft, failure: { ErrorFeedback.showDraft($0, failed: true) })
+                    } else {
+                        finishReply(response == .alertThirdButtonReturn)
+                    }
                 }
 
-                // Name the specific failing subsystem(s) cleanly (separating preferences from
-                // diagnostic history so unreadable future-schema history never blames preferences, Q11-07),
-                // capture ONE frozen draft before presenting, and attach shared disclosure + opt-out controls (H10-23, H11-33).
-                var failedNames: [String] = []
-                var failedTags: [String] = []
-                if !pSaved {
-                    failedNames.append(NSLocalizedString("preferences", comment: "Failed quit subsystem: preferences"))
-                    failedTags.append("preferences")
+                // Recheck last accepted vs persisted follow-up revision before approving exit so any
+                // edit accepted during another subsystem's flush persists within the same deadline (H12-12).
+                let hasUnflushedFollowUp = (Self.terminationFollowUpFlusherForTesting == nil && Self.terminationNeedsFlushOverrideForTesting == nil)
+                    ? MainActor.assumeIsolated { FeedbackFollowUpController.shared.hasPendingTerminationPersistence }
+                    : false
+                if fSaved && hasUnflushedFollowUp {
+                    let remaining = deadlineMonotonic - ProcessInfo.processInfo.systemUptime
+                    if remaining <= 0.02 {
+                        fSaved = false
+                        evaluateAndReply(finalFollowUpSaved: false)
+                    } else {
+                        MainActor.assumeIsolated {
+                            FeedbackFollowUpController.shared.flushPendingPersistenceForTermination(
+                                timeout: remaining,
+                                thawOnFinish: false
+                            ) { lateOK in
+                                evaluateAndReply(finalFollowUpSaved: lateOK)
+                            }
+                        }
+                    }
+                    return
                 }
-                if !hSaved {
-                    failedNames.append(NSLocalizedString("diagnostic history", comment: "Failed quit subsystem: diagnostic history"))
-                    failedTags.append("history")
-                }
-                if !fSaved {
-                    failedNames.append(NSLocalizedString("feedback tracking", comment: "Failed quit subsystem: feedback tracking"))
-                    failedTags.append("followup")
-                }
-                if !tSaved {
-                    failedNames.append(NSLocalizedString("usage statistics preference", comment: "Failed quit subsystem: usage statistics"))
-                    failedTags.append("telemetry")
-                }
-                let failingSummary = failedNames.joined(separator: ", ")
-                let quitStage: String
-                if failedTags.count > 1 {
-                    quitStage = "quit-save-multiple"
-                } else if let only = failedTags.first {
-                    quitStage = "quit-save-\(only)"
-                } else {
-                    quitStage = "quit-save"
-                }
-                let frozenIncident = ErrorFeedback.capture(.general, reason: .operationFailed, stage: quitStage)
-                let frozenDraft = IncidentDraft(frozenIncident)
-
-                let alert = NSAlert()
-                if pSaved && fSaved && tSaved && !hSaved && pResult.historyUnreadableOnDisk {
-                    alert.messageText = NSLocalizedString("Preferences saved, but diagnostic history could not be updated", comment: "Termination warning when only unreadable history failed")
-                    alert.informativeText = NSLocalizedString("Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem.", comment: "Termination detail when unreadable history preserved")
-                } else {
-                    alert.messageText = NSLocalizedString("Some changes could not be saved before quitting", comment: "Termination flush warning title")
-                    alert.informativeText = String(
-                        format: NSLocalizedString("Still waiting to save: %@. Cancel quitting to keep trying, report this problem, or quit now without waiting.", comment: "Termination flush warning body with subsystem details"),
-                        failingSummary
-                    )
-                }
-                alert.accessoryView = IncidentFeedbackControls(draft: frozenDraft)
-                alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel"))
-                alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
-                alert.addButton(withTitle: NSLocalizedString("Quit Anyway", comment: "Quit anyway button"))
-                let response = alert.runModal()
-                if response == .alertSecondButtonReturn {
-                    // Cancel termination first so unsaved preference/opt-out/follow-up edits stay alive (H10-23, H11-33).
-                    finishReply(false)
-                    ErrorFeedback.report(frozenDraft, failure: { ErrorFeedback.showDraft($0, failed: true) })
-                } else {
-                    finishReply(response == .alertThirdButtonReturn)
-                }
+                evaluateAndReply(finalFollowUpSaved: fSaved)
             }
         }
 
@@ -400,7 +453,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if needsFollowUpFlush {
             let flush = Self.terminationFollowUpFlusherForTesting ?? { t, cb in
                 MainActor.assumeIsolated {
-                    FeedbackFollowUpController.shared.flushPendingPersistenceForTermination(timeout: t, completion: cb)
+                    FeedbackFollowUpController.shared.flushPendingPersistenceForTermination(timeout: t, thawOnFinish: false, completion: cb)
                 }
             }
             flush(timeout) { ok in

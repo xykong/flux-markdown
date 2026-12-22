@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -13,12 +14,13 @@ enum FeedbackReproduction {
     struct Package {
         let entries: [Entry]
         let missing: [String]
+        @discardableResult
         func writeZIP(
             to url: URL,
             shouldCancel: (() -> Bool)? = nil,
             beforeCommit: (() -> Bool)? = nil,
             compressorURL: URL = URL(fileURLWithPath: "/usr/bin/ditto")
-        ) throws {
+        ) throws -> String {
             if shouldCancel?() == true { throw CancellationError() }
             // Use the system ZIP implementation rather than maintain a custom archive format.
             let work = FileManager.default.temporaryDirectory.appendingPathComponent("FluxMarkdown-reproduction-" + UUID().uuidString)
@@ -96,9 +98,11 @@ enum FeedbackReproduction {
             if shouldCancel?() == true { throw CancellationError() }
             guard process.terminationStatus == 0 else { throw CocoaError(.fileWriteUnknown) }
             let archive = try BoundedFileReader.read(output, maxBytes: 25 * 1024 * 1024 - 1, rejectSymlink: true)
+            let stagedDigest = SHA256.hash(data: archive).map { String(format: "%02x", $0) }.joined()
             if shouldCancel?() == true { throw CancellationError() }
             if let beforeCommit, !beforeCommit() { throw CancellationError() }
             try PrivateFileWriter.writeAtomic(archive, to: url)
+            return stagedDigest
         }
     }
 

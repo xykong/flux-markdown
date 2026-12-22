@@ -3,7 +3,7 @@ import Combine
 
 /// Optional content-sharing UI. Nothing is uploaded by package preparation.
 final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSTextViewDelegate {
-    struct MaterialSlot: Equatable {
+    struct MaterialSlot: Equatable, Codable {
         var text: String
         var originalURL: URL?
         var provenance: String
@@ -47,7 +47,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
     }
 
-    private struct PreservedMaterialState {
+    private struct DestinationSupersededError: Error {}
+
+    private struct PreservedMaterialState: Codable {
         var sampleSlot: MaterialSlot
         var documentSlot: MaterialSlot?
         var previousDocumentSlot: MaterialSlot?
@@ -77,9 +79,90 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     private static let maxPreservedEntryCount = 64
     private static let maxPreservedByteBudget = 24 * 1024 * 1024
+    private static let maxSpillEntryBytes = 48 * 1024 * 1024
+    private static let maxSpillTotalBytes = 64 * 1024 * 1024
     private static var retained: [UUID: FeedbackMaterialWindow] = [:]
     private static var preservedStates: [UUID: PreservedMaterialState] = [:]
     private static var preservedOrder: [UUID] = []
+    /// Optional test override for private spill directory and close-confirmation alert (H12-13).
+    static var spillDirectoryForTesting: URL?
+    static var confirmOversizedCloseAlertForTesting: ((FeedbackMaterialWindow) -> OversizedCloseChoice)?
+    enum OversizedCloseChoice { case keepOpen, saveZIP, discardAndClose }
+
+    private static var spillDirectory: URL {
+        spillDirectoryForTesting
+            ?? SharedPreferenceStore.applicationSupportDirectory().appendingPathComponent("FeedbackMaterialSpill", isDirectory: true)
+    }
+
+    private static func spillFileURL(for id: UUID) -> URL {
+        spillDirectory.appendingPathComponent("\(id.uuidString).json")
+    }
+
+    private static func writeSpillState(_ state: PreservedMaterialState, for id: UUID) -> Bool {
+        guard state.approximateByteSize <= maxSpillEntryBytes else { return false }
+        let dir = spillDirectory
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let data = try JSONEncoder().encode(state)
+            guard data.count <= maxSpillTotalBytes else { return false }
+            let target = spillFileURL(for: id)
+            try PrivateFileWriter.writeAtomic(data, to: target)
+            sweepSpillDirectory(keeping: id)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static func loadAndRemoveSpillState(for id: UUID) -> PreservedMaterialState? {
+        let file = spillFileURL(for: id)
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard let data = try? BoundedFileReader.read(file, maxBytes: maxSpillTotalBytes, rejectSymlink: true),
+              let state = try? JSONDecoder().decode(PreservedMaterialState.self, from: data) else {
+            return nil
+        }
+        return state
+    }
+
+    private static func sweepSpillDirectory(keeping protectedID: UUID) {
+        let dir = spillDirectory
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]
+        ) else { return }
+        var entries: [(url: URL, mtime: Date, size: Int)] = []
+        var totalBytes = 0
+        for file in files where file.pathExtension == "json" {
+            guard let vals = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
+                  vals.isRegularFile == true, vals.isSymbolicLink != true else { continue }
+            let sz = vals.fileSize ?? 0
+            totalBytes += sz
+            entries.append((file, vals.contentModificationDate ?? .distantPast, sz))
+        }
+        guard totalBytes > maxSpillTotalBytes else { return }
+        let protectedName = "\(protectedID.uuidString).json"
+        for entry in entries.sorted(by: { $0.mtime < $1.mtime }) {
+            guard totalBytes > maxSpillTotalBytes else { break }
+            if entry.url.lastPathComponent == protectedName { continue }
+            if (try? FileManager.default.removeItem(at: entry.url)) != nil {
+                totalBytes -= entry.size
+            }
+        }
+    }
+
+    static var totalPreservedInMemoryBytesForTesting: Int {
+        preservedStates.values.reduce(0) { $0 + $1.approximateByteSize }
+    }
+
+    static var preservedInMemoryIncidentIDsForTesting: [UUID] {
+        preservedOrder
+    }
+
+    static func clearPreservedStatesForTesting() {
+        preservedStates.removeAll()
+        preservedOrder.removeAll()
+    }
+
     let draft: IncidentDraft
     /// Explicit material handoff stays on the review panel (`review: true`).
     var reportHandler: (IncidentDraft) -> Void = { ErrorFeedback.report($0, review: true) }
@@ -90,6 +173,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     var liveParentDraftProvider: ((UUID) -> IncidentDraft?)?
     /// Injectable ZIP writer hook for deterministic H11-02 destination-commit ordering tests.
     var zipWriterForTesting: ((FeedbackReproduction.Package, URL, @escaping () -> Bool, @escaping () -> Bool) throws -> Void)?
+    /// Injectable ZIP writer hook returning the exact staged archive digest (H12-14).
+    var zipWriterWithDigestForTesting: ((FeedbackReproduction.Package, URL, @escaping () -> Bool, @escaping () -> Bool) throws -> String)?
     /// Injectable Finder revealer hook for deterministic H11-02 Show ZIP verification tests.
     var fileRevealerForTesting: ((URL) -> Void)?
 
@@ -248,10 +333,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         retained[snapshot.incident.id]?.sync(from: snapshot)
     }
 
-    private func preserveSlotsForIncident() {
+    private func currentPreservedStateSnapshot() -> PreservedMaterialState {
         commitCurrentEditorText()
-        let id = draft.incident.id
-        let state = PreservedMaterialState(
+        return PreservedMaterialState(
             sampleSlot: sampleSlot,
             documentSlot: documentSlot,
             previousDocumentSlot: previousDocumentSlot,
@@ -264,21 +348,37 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             notes: draft.notes,
             textEditRevision: draft.textEditRevision
         )
-        Self.preservedStates[id] = state
-        Self.preservedOrder.removeAll { $0 == id }
-        Self.preservedOrder.append(id)
-        // Enforce both entry cap AND byte budget on archived slots so closed 20 MB documents never accumulate unboundedly (H11-20).
-        while Self.preservedOrder.count > Self.maxPreservedEntryCount {
-            let evicted = Self.preservedOrder.removeFirst()
-            Self.preservedStates.removeValue(forKey: evicted)
+    }
+
+    /// Enforces the 24 MiB in-memory archive ceiling BEFORE inserting so a single oversized closed
+    /// window (>24 MiB) never exceeds the byte budget OR evicts earlier recoverable drafts (H12-13).
+    /// Oversized states spill to bounded private 0600 disk storage and restore transparently on reopen.
+    @discardableResult
+    private func preserveSlotsForIncident() -> Bool {
+        let id = draft.incident.id
+        let state = currentPreservedStateSnapshot()
+        let incomingBytes = state.approximateByteSize
+        if incomingBytes > Self.maxPreservedByteBudget {
+            // Never insert an oversized state into static RAM or evict earlier drafts.
+            Self.preservedStates.removeValue(forKey: id)
+            Self.preservedOrder.removeAll { $0 == id }
+            return Self.writeSpillState(state, for: id)
         }
-        var totalBytes = Self.preservedStates.values.reduce(0) { $0 + $1.approximateByteSize }
-        while totalBytes > Self.maxPreservedByteBudget && Self.preservedOrder.count > 1 {
+        // Remove any stale spill file now that this incident fits in memory.
+        try? FileManager.default.removeItem(at: Self.spillFileURL(for: id))
+        // Evict oldest entries BEFORE inserting so aggregate in-memory bytes strictly stay <= 24 MiB.
+        Self.preservedStates.removeValue(forKey: id)
+        Self.preservedOrder.removeAll { $0 == id }
+        var existingBytes = Self.preservedStates.values.reduce(0) { $0 + $1.approximateByteSize }
+        while !Self.preservedOrder.isEmpty && (Self.preservedOrder.count >= Self.maxPreservedEntryCount || existingBytes + incomingBytes > Self.maxPreservedByteBudget) {
             let evicted = Self.preservedOrder.removeFirst()
             if let removed = Self.preservedStates.removeValue(forKey: evicted) {
-                totalBytes -= removed.approximateByteSize
+                existingBytes -= removed.approximateByteSize
             }
         }
+        Self.preservedStates[id] = state
+        Self.preservedOrder.append(id)
+        return true
     }
 
     static func show(_ draft: IncidentDraft) {
@@ -309,7 +409,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     init(_ draft: IncidentDraft) {
         self.draft = draft
         self.handoffRevision = draft.materialRevision
-        if let preserved = Self.preservedStates[draft.incident.id] {
+        if let preserved = Self.preservedStates[draft.incident.id] ?? Self.loadAndRemoveSpillState(for: draft.incident.id) {
             self.sampleSlot = preserved.sampleSlot
             self.documentSlot = preserved.documentSlot
             self.previousDocumentSlot = preserved.previousDocumentSlot
@@ -961,22 +1061,34 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let arbiter = ZIPCommitArbiter()
         zipCommitArbiter = arbiter
         let compressor = compressorURL
+        let customWriterWithDigest = zipWriterWithDigestForTesting
         let customWriter = zipWriterForTesting
         updateActionAvailability()
         setStatus(.key("Preparing ZIP…"))
         DestinationPublicationQueue.shared.enqueueConfirmedWrite(to: url) { [weak self] isSuperseded, releaseQueue in
             defer { releaseQueue() }
             let result: Result<(url: URL, digest: String), Error> = Result {
-                if isSuperseded() || arbiter.isCancelled {
+                if arbiter.isCancelled {
                     throw CancellationError()
+                }
+                if isSuperseded() {
+                    throw DestinationSupersededError()
                 }
                 let beforeCommit: () -> Bool = {
                     !isSuperseded() && arbiter.tryBeginCommit()
                 }
-                if let customWriter {
+                // Bind Show ZIP verification strictly to the exact staged archive digest returned by
+                // `writeZIP` BEFORE/AT atomic publication — never trust a post-publish destination readback
+                // that another process could have replaced in between (H12-14).
+                let stagedDigest: String
+                if let customWriterWithDigest {
+                    stagedDigest = try customWriterWithDigest(package, url, { arbiter.isCancelled || isSuperseded() }, beforeCommit)
+                } else if let customWriter {
                     try customWriter(package, url, { arbiter.isCancelled || isSuperseded() }, beforeCommit)
+                    let writtenBytes = try BoundedFileReader.read(url, maxBytes: FeedbackAttachmentJob.maxArchiveBytes, rejectSymlink: true)
+                    stagedDigest = FeedbackAttachmentClient.digest(writtenBytes)
                 } else {
-                    try package.writeZIP(
+                    stagedDigest = try package.writeZIP(
                         to: url,
                         shouldCancel: { arbiter.isCancelled || isSuperseded() },
                         beforeCommit: beforeCommit,
@@ -984,8 +1096,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     )
                 }
                 arbiter.markCommitted()
-                let writtenBytes = try BoundedFileReader.read(url, maxBytes: FeedbackAttachmentJob.maxArchiveBytes, rejectSymlink: true)
-                return (url, FeedbackAttachmentClient.digest(writtenBytes))
+                return (url, stagedDigest)
             }
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -1018,7 +1129,16 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.setStatus(.key("ZIP prepared locally. Attach it on GitHub; it has not been uploaded."))
                     self.updateActionAvailability()
                     completion?(.success(saved.url))
+                case .failure(is DestinationSupersededError):
+                    // Another window took ownership of the destination while this window's operation stayed
+                    // current: clear the Preparing status with an explicit terminal superseded message (H12-24).
+                    self.setStatus(.key("Another save replaced that destination. Click Save Reproduction ZIP… to save to another location."))
+                    self.updateActionAvailability()
+                    completion?(.failure(CancellationError()))
                 case .failure(let error as CancellationError):
+                    if self.currentStatusKind == .key("Preparing ZIP…") {
+                        self.setStatus(.key("Another save replaced that destination. Click Save Reproduction ZIP… to save to another location."))
+                    }
                     self.updateActionAvailability()
                     completion?(.failure(error))
                 case .failure(let error):
@@ -1198,8 +1318,46 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         reportHandler(handoff)
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        let state = currentPreservedStateSnapshot()
+        guard state.approximateByteSize > Self.maxPreservedByteBudget else {
+            return true
+        }
+        // Try spilling to private bounded disk storage first so normal oversized closes succeed
+        // without exceeding RAM or losing edits; if spill fails, keep editor open with a recovery choice (H12-13).
+        if Self.writeSpillState(state, for: draft.incident.id) {
+            return true
+        }
+        let choice: OversizedCloseChoice
+        if let hook = Self.confirmOversizedCloseAlertForTesting {
+            choice = hook(self)
+        } else {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = ErrorFeedback.text("Reproduction materials are too large to archive automatically")
+            alert.informativeText = ErrorFeedback.text("Save a Reproduction ZIP first, keep this window open, or close and discard these oversized edits.")
+            alert.addButton(withTitle: ErrorFeedback.text("Keep Open"))
+            alert.addButton(withTitle: ErrorFeedback.text("Save Reproduction ZIP…"))
+            alert.addButton(withTitle: ErrorFeedback.text("Discard Edits"))
+            switch alert.runModal() {
+            case .alertSecondButtonReturn: choice = .saveZIP
+            case .alertThirdButtonReturn: choice = .discardAndClose
+            default: choice = .keepOpen
+            }
+        }
+        switch choice {
+        case .keepOpen:
+            return false
+        case .saveZIP:
+            DispatchQueue.main.async { [weak self] in self?.saveZIP() }
+            return false
+        case .discardAndClose:
+            return true
+        }
+    }
+
     func windowWillClose(_ notification: Notification) {
-        preserveSlotsForIncident()
+        _ = preserveSlotsForIncident()
         isClosed = true
         isChoosingDocument = false
         clearBusyDocumentStatus()

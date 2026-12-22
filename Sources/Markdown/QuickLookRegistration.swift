@@ -986,16 +986,39 @@ enum QuickLookRegistration {
         var ledgerOrderWritten = false
         var ledgerFlagWritten = false
 
+        func matchesExpectedPluginIdentifier(_ line: Substring) -> Bool {
+            guard let range = line.range(of: identifier) else { return false }
+            let after = range.upperBound
+            if after == line.endIndex { return true }
+            let ch = line[after]
+            return ch == "(" || ch == "\t" || ch == " "
+        }
+
         func parsePluginElection(_ output: String) -> String {
-            let matching = output.components(separatedBy: .newlines).filter { $0.contains(identifier) }
-            guard !matching.isEmpty else { return "absent" }
-            let exact = matching.filter { $0.contains(extensionURL.path) }
-            let targetLines = exact.isEmpty ? matching : exact
-            let hasDisabled = targetLines.contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("-") }
-            let hasEnabled = targetLines.contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("+") }
-            if hasDisabled && !hasEnabled { return "disabled" }
-            if hasEnabled && !hasDisabled { return "enabled" }
+            let expectedStd = extensionURL.standardizedFileURL.path
+            let expectedCanonical = extensionURL.resolvingSymlinksInPath().standardizedFileURL.path
+            let entries = output.split(separator: "\n").filter { matchesExpectedPluginIdentifier($0) }
+            guard !entries.isEmpty else { return "absent" }
+            // Match ONLY exact canonical path (same rule as `registrationSummary`) so backup copies on
+            // other volumes whose path contains our path as a suffix never pollute election state (H12-15).
+            let exact = entries.filter { line in
+                guard let rawPath = Self.extractedPluginKitPath(from: line) else { return false }
+                let candidateURL = URL(fileURLWithPath: rawPath)
+                let candidateStd = candidateURL.standardizedFileURL.path
+                let candidateCanonical = candidateURL.resolvingSymlinksInPath().standardizedFileURL.path
+                return candidateStd == expectedStd || candidateCanonical == expectedCanonical
+            }
+            guard !exact.isEmpty else { return "unmatched" }
+            let hasDisabled = exact.contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("-") }
+            let hasEnabled = exact.contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("+") }
+            let hasDefault = exact.contains {
+                let trimmed = $0.trimmingCharacters(in: .whitespaces)
+                return !trimmed.hasPrefix("+") && !trimmed.hasPrefix("-")
+            }
+            let distinctStates = (hasDisabled ? 1 : 0) + (hasEnabled ? 1 : 0) + (hasDefault ? 1 : 0)
+            if distinctStates > 1 { return "ambiguous" }
             if hasDisabled { return "disabled" }
+            if hasEnabled { return "enabled" }
             return "default"
         }
 
@@ -1034,24 +1057,30 @@ enum QuickLookRegistration {
                     result.errors.append("extension-election-read:\(priorCmd.status)")
                 } else {
                     priorPluginElection = parsePluginElection(priorCmd.output)
-                    var intentOK = true
-                    if priorPluginElection == "disabled" {
-                        ledgerPluginElectionWritten = true
-                        pluginElectionRollbackState = "pending"
-                        if !writeUnifiedChangeLedger() {
-                            ledgerPluginElectionWritten = false
-                            pluginElectionRollbackState = "unknown"
-                            result.errors.append("extension-election-ledger-failed")
-                            intentOK = false
-                        }
+                    if priorPluginElection == "unmatched" || priorPluginElection == "ambiguous" {
+                        // Refuse to mutate election when pluginkit returned unrelated or conflicting records (H12-15).
+                        pluginElectionRollbackState = "unknown"
+                        result.errors.append("extension-election-read:\(priorPluginElection)")
                     } else {
-                        pluginElectionRollbackState = "not-needed"
-                        _ = writeUnifiedChangeLedger()
-                    }
-                    if intentOK {
-                        let enableCmd = runner("/usr/bin/pluginkit", ["-e", "use", "-i", identifier])
-                        if enableCmd.status != 0 {
-                            result.errors.append("extension-enable:\(enableCmd.status)")
+                        var intentOK = true
+                        if priorPluginElection == "disabled" {
+                            ledgerPluginElectionWritten = true
+                            pluginElectionRollbackState = "pending"
+                            if !writeUnifiedChangeLedger() {
+                                ledgerPluginElectionWritten = false
+                                pluginElectionRollbackState = "unknown"
+                                result.errors.append("extension-election-ledger-failed")
+                                intentOK = false
+                            }
+                        } else {
+                            pluginElectionRollbackState = "not-needed"
+                            _ = writeUnifiedChangeLedger()
+                        }
+                        if intentOK {
+                            let enableCmd = runner("/usr/bin/pluginkit", ["-e", "use", "-i", identifier])
+                            if enableCmd.status != 0 {
+                                result.errors.append("extension-enable:\(enableCmd.status)")
+                            }
                         }
                     }
                 }
@@ -1221,12 +1250,28 @@ enum QuickLookRegistration {
                             }
                         } else if verifiedAfter.displayOrder != .valid(targetOrder) || verifiedAfter.userHasOrdered != .valid(true) {
                             result.errors.append("preview-order-unconfirmed")
-                            if verifiedAfter.userHasOrdered == .valid(true) {
+                            // Immediately retire ownership of any field that already diverged externally on
+                            // readable verification and persist the corrected ledger so a later edit back to
+                            // targetOrder / true can never trigger an unintended installer rollback (H12-17).
+                            var retiredDivergedOwnership = false
+                            if verifiedAfter.userHasOrdered != .valid(true), ledgerFlagWritten {
+                                ledgerFlagWritten = false
+                                retiredDivergedOwnership = true
+                            }
+                            if verifiedAfter.displayOrder != .valid(targetOrder), ledgerOrderWritten {
+                                ledgerOrderWritten = false
+                                retiredDivergedOwnership = true
+                            }
+                            if retiredDivergedOwnership && !writeChangeLedger() {
+                                result.errors.append("preview-order-ledger-failed")
+                            }
+                            // Re-read and roll back ONLY fields still owned by this repair attempt.
+                            if ledgerFlagWritten {
                                 if let flagRbError = rollbackUserHasOrderedIfStillWritten() {
                                     result.errors.append(flagRbError)
                                 }
                             }
-                            if verifiedAfter.displayOrder == .valid(targetOrder) {
+                            if ledgerOrderWritten {
                                 if let orderRbError = rollbackDisplayOrderIfStillWritten() {
                                     result.errors.append(orderRbError)
                                 }
@@ -1266,6 +1311,11 @@ enum QuickLookRegistration {
                         _ = writeUnifiedChangeLedger()
                         result.errors.append("extension-election-rollback-failed")
                     }
+                } else if liveState == "unmatched" || liveState == "ambiguous" {
+                    // Unrelated or conflicting records must never retire a pending election rollback (H12-15).
+                    pluginElectionRollbackState = "pending"
+                    _ = writeUnifiedChangeLedger()
+                    result.errors.append("extension-election-rollback-failed")
                 } else {
                     ledgerPluginElectionWritten = false
                     pluginElectionRollbackState = "retired"
@@ -1274,12 +1324,39 @@ enum QuickLookRegistration {
             }
         }
 
-        // Verify post-registration editor preservation honestly per role against the ACTUAL
-        // effective per-role targets used for restoration (H8-12, H9-02, H10-24, H10-27).
+        // Verify post-registration editor preservation honestly across EVERY known expected role
+        // INCLUDING explicit/split self roles so a changed self viewer or absent self handler never
+        // reports `.preserved` or `.noPriorEditor` (H8-12, H9-02, H10-24, H10-27, H12-16).
         if result.succeeded {
-            var checkedPriorNonSelf = 0
+            var checkedPriorRoles = 0
             var unconfirmed = false
             var thirdPartyChanged = false
+
+            func verifyHandler(expected: String?, actual: String?, forType type: String) {
+                guard let expected else { return }
+                checkedPriorRoles += 1
+                if isSelfApp(expected) {
+                    if actual == nil {
+                        unconfirmed = true
+                    } else if !isSelfApp(actual) {
+                        thirdPartyChanged = true
+                    }
+                } else {
+                    if actual == nil || isSelfApp(actual) {
+                        unconfirmed = true
+                    } else if !sameApp(actual, expected) {
+                        // If a distinct role changed to an identifier WE wrote for another role (e.g. B -> A),
+                        // treat that as unconfirmed/clobbered rather than preserved (H9-02).
+                        if let afterLower = actual?.lowercased(),
+                           wroteHandlersByType[type]?.contains(afterLower) == true {
+                            unconfirmed = true
+                        } else {
+                            thirdPartyChanged = true
+                        }
+                    }
+                }
+            }
+
             for type in types {
                 let effective = effectiveVerificationRoles[type]
                 let priorAll = effective?.all ?? preRegisterBaseline[type] ?? explicitEditors?[type]
@@ -1291,37 +1368,14 @@ enum QuickLookRegistration {
                         (expectedRole.editor, postRole.editor),
                     ]
                     let hasDistinctPrior = (expectedRole.viewer != nil && expectedRole.editor != nil && !sameApp(expectedRole.viewer, expectedRole.editor))
-                    if !hasDistinctPrior, let priorAll, !isSelfApp(priorAll) {
-                        checkedPriorNonSelf += 1
-                        if postAll == nil || isSelfApp(postAll) {
-                            unconfirmed = true
-                        } else if !sameApp(postAll, priorAll) {
-                            thirdPartyChanged = true
-                        }
+                    if !hasDistinctPrior {
+                        verifyHandler(expected: priorAll, actual: postAll, forType: type)
                     }
                     for (beforeHandler, afterHandler) in roleChecks {
-                        guard let beforeHandler, !isSelfApp(beforeHandler) else { continue }
-                        checkedPriorNonSelf += 1
-                        if afterHandler == nil || isSelfApp(afterHandler) {
-                            unconfirmed = true
-                        } else if !sameApp(afterHandler, beforeHandler) {
-                            // If a distinct role changed to an identifier WE wrote for another role (e.g. B -> A),
-                            // treat that as unconfirmed/clobbered rather than preserved (H9-02).
-                            if let afterLower = afterHandler?.lowercased(),
-                               wroteHandlersByType[type]?.contains(afterLower) == true {
-                                unconfirmed = true
-                            } else {
-                                thirdPartyChanged = true
-                            }
-                        }
+                        verifyHandler(expected: beforeHandler, actual: afterHandler, forType: type)
                     }
-                } else if let priorAll, !isSelfApp(priorAll) {
-                    checkedPriorNonSelf += 1
-                    if postAll == nil || isSelfApp(postAll) {
-                        unconfirmed = true
-                    } else if !sameApp(postAll, priorAll) {
-                        thirdPartyChanged = true
-                    }
+                } else {
+                    verifyHandler(expected: priorAll, actual: postAll, forType: type)
                 }
             }
             if unconfirmed {
@@ -1331,7 +1385,7 @@ enum QuickLookRegistration {
                 }
             } else if thirdPartyChanged {
                 result.editorVerificationStatus = .thirdPartyChanged
-            } else if checkedPriorNonSelf > 0 {
+            } else if checkedPriorRoles > 0 {
                 result.editorVerificationStatus = .preserved
             } else {
                 result.editorVerificationStatus = .noPriorEditor
@@ -1485,20 +1539,35 @@ final class QuickLookRepairController {
             stage: result.failureStage
         )
         if result.failureStage == "extension-election-rollback" {
+            // Bind Extension Settings launch-failure recovery strictly to retrying Settings launch
+            // (bounded to 1 retry before offering Copy Settings Link), NEVER re-running full repair (H12-18).
+            func openSettings(allowRetry: Bool) {
+                if !openExtensionSettings(extensionSettingsURL) {
+                    let settingsFailure = ErrorFeedback.capture(.quickLook, reason: .operationFailed, stage: "extension-election-rollback")
+                    if allowRetry {
+                        ErrorFeedback.present(
+                            settingsFailure,
+                            guidance: "Could not open Extension Settings. Try opening Extension Settings again, or open System Settings > Login Items & Extensions manually.",
+                            recoveryTitle: "Open Extension Settings…",
+                            recovery: { openSettings(allowRetry: false) }
+                        )
+                    } else {
+                        ErrorFeedback.present(
+                            settingsFailure,
+                            guidance: "Could not open Extension Settings. Open System Settings > Login Items & Extensions manually.",
+                            recoveryTitle: "Copy Settings Link",
+                            recovery: {
+                                SafePasteboard.copyLinkWithAlertFallback(extensionSettingsURL.absoluteString)
+                            }
+                        )
+                    }
+                }
+            }
             return FailurePresentation(
                 incident: incident,
                 guidance: "Quick Look repair failed and could not restore your previous disabled Quick Look extension setting. Open Extension Settings to check or disable it.",
                 recoveryTitle: "Open Extension Settings…",
-                recovery: {
-                    if !openExtensionSettings(extensionSettingsURL) {
-                        ErrorFeedback.present(
-                            ErrorFeedback.capture(.quickLook, reason: .operationFailed, stage: "extension-election-rollback"),
-                            guidance: "Could not open Extension Settings. Open System Settings > Login Items & Extensions manually.",
-                            recoveryTitle: "Try Again",
-                            recovery: retry
-                        )
-                    }
-                }
+                recovery: { openSettings(allowRetry: true) }
             )
         }
         if result.isBundleInvalid {

@@ -936,15 +936,18 @@ final class AppRelaunchCoordinator: ObservableObject {
         flushPreferences: ((@escaping (Bool) -> Void) -> Void)? = nil,
         flushPreferencesDetailed: ((@escaping (AppearancePreference.SharedPreferenceFlushResult) -> Void) -> Void)? = nil,
         launchReplacement: @escaping (URL, @escaping (Bool, Error?) -> Void) -> Void = AppRelaunchCoordinator.defaultLaunchReplacement,
-        terminateApp: @escaping () -> Void = { NSApp.terminate(nil) },
+        terminateApp: @escaping () -> Void = { MainActor.assumeIsolated { NSApp.terminate(nil) } },
         presentFailure: @escaping (ErrorIncident, String, @escaping () -> Void) -> Void = { incident, title, recovery in
             ErrorFeedback.present(incident, recoveryTitle: title, recovery: recovery)
         },
-        presentHistoryWarning: @escaping (ErrorIncident, Bool, @escaping () -> Void) -> Void = { incident, _, proceed in
+        presentHistoryWarning: @escaping (ErrorIncident, Bool, @escaping () -> Void) -> Void = { incident, historyUnreadableOnDisk, proceed in
+            let guidance = historyUnreadableOnDisk
+                ? "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem."
+                : "Your preferences were saved, but diagnostic history persistence could not be confirmed. You can restart now or report this problem."
             ErrorFeedback.present(
                 incident,
                 title: "Preferences saved, but diagnostic history could not be updated",
-                guidance: "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem.",
+                guidance: guidance,
                 recoveryTitle: "Restart Now",
                 recovery: proceed
             )
@@ -1059,7 +1062,9 @@ final class AppRelaunchCoordinator: ObservableObject {
 
     /// Launches the replacement instance ONLY after termination persistence checks and user confirmation
     /// succeed. Invokes `completion(true)` to let the old instance finish terminating, or `completion(false)`
-    /// (presenting failure recovery) if spawning the replacement failed (H10-21).
+    /// (presenting failure recovery) if spawning the replacement failed. If the user selects Quit FluxMarkdown
+    /// inside a synchronous failure alert, maps that choice directly to `completion(true)` without issuing a
+    /// nested `terminateApp()` before the pending termination reply resolves (H10-21, H12-22).
     func launchPendingReplacementAfterConfirmedTermination(completion: @escaping (Bool) -> Void) {
         guard let bundleURL = pendingConfirmedBundleURL else {
             completion(true)
@@ -1075,13 +1080,23 @@ final class AppRelaunchCoordinator: ObservableObject {
                 if succeeded {
                     completion(true)
                 } else {
+                    self.activeRequestID = nil
                     self.isRelaunching = false
                     let incident = ErrorFeedback.capture(.relaunch, error: error, stage: "relaunch")
+                    var completionDelivered = false
+                    var userChoseQuitSynchronously = false
                     self.presentFailure(incident, "Quit FluxMarkdown") { [weak self] in
                         self?.pendingConfirmedBundleURL = nil
-                        self?.terminateApp()
+                        if !completionDelivered {
+                            userChoseQuitSynchronously = true
+                        } else {
+                            DispatchQueue.main.async { [weak self] in
+                                self?.terminateApp()
+                            }
+                        }
                     }
-                    completion(false)
+                    completionDelivered = true
+                    completion(userChoseQuitSynchronously)
                 }
             }
         }
@@ -1092,13 +1107,16 @@ final class AppRelaunchCoordinator: ObservableObject {
         task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         task.arguments = ["-n", "-a", bundleURL.path]
 
-        let lock = NSLock()
-        var completed = false
+        final class OnceBox: @unchecked Sendable {
+            let lock = NSLock()
+            var completed = false
+        }
+        let once = OnceBox()
         @Sendable func finish(succeeded: Bool, error: Error?) {
-            lock.lock()
-            guard !completed else { lock.unlock(); return }
-            completed = true
-            lock.unlock()
+            once.lock.lock()
+            guard !once.completed else { once.lock.unlock(); return }
+            once.completed = true
+            once.lock.unlock()
             completion(succeeded, error)
         }
 

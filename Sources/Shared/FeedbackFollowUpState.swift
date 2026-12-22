@@ -70,8 +70,9 @@ struct FeedbackConflictResolution: Equatable {
 }
 /// Bounded cross-batch Auto-Discovery progress persisted per unlinked report so one stale report
 /// with >2,000 issues in its interval never blocks newer reports and can resume across refreshes (H9-23).
-/// Stores leading page-1 boundary identity and monotonic scan generation so page drift on `sort=updated`
-/// restarts safely without disk merge restoring an obsolete higher page (H10-36, H11-22).
+/// Stores leading page-1 head AND last scanned page boundary identity plus monotonic scan generation
+/// and effective page size so page drift on `sort=updated` restarts safely without missing shifted
+/// duplicates or losing updates (H10-36, H11-22, H12-03, H12-20).
 struct FeedbackDiscoveryProgress: Codable, Equatable {
     var sinceISO: String
     var nextPage: Int
@@ -80,16 +81,24 @@ struct FeedbackDiscoveryProgress: Codable, Equatable {
     var overLimit: Bool = false
     var firstIssueNumber: Int? = nil
     var firstIssueUpdatedAt: String? = nil
+    var lastPageLastIssueNumber: Int? = nil
+    var lastPageLastIssueUpdatedAt: String? = nil
     var scanGeneration: Int? = nil
+    var perPage: Int? = nil
 
     var effectiveScanGeneration: Int { scanGeneration ?? 1 }
+    var effectivePerPage: Int {
+        guard let perPage, (1...100).contains(perPage) else { return 100 }
+        return perPage
+    }
 }
 
 /// Separate pagination progress for comment syncing so >2,000 author-only or same-timestamp
 /// comments advance page-by-page instead of repeating page 1 forever (H9-24, H10-34).
-/// Stores the last validated comment ID on the previous page plus monotonic scan generation and
-/// page-limit exhaustion state so earlier deletions trigger safe rescanning and hitting page 10,000
-/// never writes an unreadable cursor (H11-23, H11-30).
+/// Stores the last validated comment ID on the previous page, effective page size, monotonic scan
+/// generation, and page-limit exhaustion state so deletions trigger safe rescanning, oversized
+/// pages step down to smaller `per_page` values without reusing page numbers, and hitting page
+/// 10,000 never writes an unreadable cursor (H11-23, H11-30, H12-02, H12-20).
 struct FeedbackCommentCursor: Codable, Equatable {
     var sinceISO: String
     var nextPage: Int
@@ -98,9 +107,14 @@ struct FeedbackCommentCursor: Codable, Equatable {
     var lastPageLastCommentID: Int64? = nil
     var scanGeneration: Int? = nil
     var overLimit: Bool? = nil
+    var perPage: Int? = nil
 
     var effectiveScanGeneration: Int { scanGeneration ?? 1 }
     var isOverLimit: Bool { overLimit ?? false }
+    var effectivePerPage: Int {
+        guard let perPage, (1...100).contains(perPage) else { return 100 }
+        return perPage
+    }
 }
 
 struct FeedbackTrackedReport: Codable, Identifiable {
@@ -785,7 +799,9 @@ struct FeedbackFollowUpState: Codable {
                             !dp.sinceISO.isEmpty,
                             iso.date(from: dp.sinceISO) != nil,
                             (dp.firstIssueNumber == nil || dp.firstIssueNumber! > 0),
+                            (dp.lastPageLastIssueNumber == nil || dp.lastPageLastIssueNumber! > 0),
                             (dp.scanGeneration == nil || dp.scanGeneration! >= 1),
+                            (dp.perPage == nil || (1...100).contains(dp.perPage!)),
                             dp.matchedIssues.allSatisfy({ $0.number > 0 }),
                             Set(dp.matchedIssues.map(\.number)).count == dp.matchedIssues.count else {
                           return false
@@ -797,7 +813,8 @@ struct FeedbackFollowUpState: Codable {
                             !cc.sinceISO.isEmpty,
                             iso.date(from: cc.sinceISO) != nil,
                             (cc.lastPageLastCommentID == nil || cc.lastPageLastCommentID! > 0),
-                            (cc.scanGeneration == nil || cc.scanGeneration! >= 1) else {
+                            (cc.scanGeneration == nil || cc.scanGeneration! >= 1),
+                            (cc.perPage == nil || (1...100).contains(cc.perPage!)) else {
                           return false
                       }
                   }

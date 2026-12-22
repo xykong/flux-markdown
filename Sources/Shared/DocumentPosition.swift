@@ -63,10 +63,22 @@ final class DocumentPositionStore {
     static let searchRequests = DocumentPositionStore()
     static let notification = Notification.Name("FluxMarkdown.documentPositionRequested")
     private var requests: [String: (UUID, DocumentPosition)] = [:]
+    private var standardizedToCanonical: [String: String] = [:]
     private var order: [String] = []
     private let lock = NSLock()
-    private func resolveKey(_ url: URL, canonicalPath: String?) -> String {
-        canonicalPath ?? url.standardizedFileURL.resolvingSymlinksInPath().path
+    /// Test hook invoked whenever synchronous filesystem `resolvingSymlinksInPath()` runs (H12-23).
+    var onBlockingSymlinkResolveForTesting: ((Bool) -> Void)?
+
+    private func resolveKey(_ url: URL, canonicalPath: String?, allowBlockingResolve: Bool = true) -> String? {
+        if let canonicalPath { return canonicalPath }
+        let std = url.standardizedFileURL.path
+        lock.lock()
+        let mapped = standardizedToCanonical[std] ?? (requests[std] != nil ? std : nil)
+        lock.unlock()
+        if let mapped { return mapped }
+        guard allowBlockingResolve else { return nil }
+        onBlockingSymlinkResolveForTesting?(Thread.isMainThread)
+        return url.standardizedFileURL.resolvingSymlinksInPath().path
     }
     var hasPendingRequests: Bool {
         lock.lock(); defer { lock.unlock() }
@@ -74,33 +86,50 @@ final class DocumentPositionStore {
     }
     @discardableResult func set(_ position: DocumentPosition, for url: URL, canonicalPath: String? = nil) -> UUID {
         // Resolve symlinks OUTSIDE the lock so a slow volume never stalls unrelated callers (H9-14).
-        let path = resolveKey(url, canonicalPath: canonicalPath)
+        let std = url.standardizedFileURL.path
+        let path: String
+        if let canonicalPath {
+            path = canonicalPath
+        } else {
+            onBlockingSymlinkResolveForTesting?(Thread.isMainThread)
+            path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        }
         lock.lock(); defer { lock.unlock() }
         let id = UUID()
         requests[path] = (id, position)
+        if std != path {
+            standardizedToCanonical[std] = path
+        }
         order.removeAll { $0 == path }; order.append(path)
-        while order.count > 100 { requests.removeValue(forKey: order.removeFirst()) }
+        while order.count > 100 {
+            let evicted = order.removeFirst()
+            requests.removeValue(forKey: evicted)
+            standardizedToCanonical = standardizedToCanonical.filter { $0.value != evicted }
+        }
         return id
     }
-    func peek(for url: URL, canonicalPath: String? = nil) -> (id: UUID, position: DocumentPosition)? {
+    func peek(for url: URL, canonicalPath: String? = nil, allowBlockingResolve: Bool = true) -> (id: UUID, position: DocumentPosition)? {
         guard hasPendingRequests else { return nil }
-        let path = resolveKey(url, canonicalPath: canonicalPath)
+        guard let path = resolveKey(url, canonicalPath: canonicalPath, allowBlockingResolve: allowBlockingResolve) else { return nil }
         lock.lock(); defer { lock.unlock() }
         guard let entry = requests[path] else { return nil }
         return (id: entry.0, position: entry.1)
     }
-    func consume(for url: URL, canonicalPath: String? = nil) -> DocumentPosition? {
+    func consume(for url: URL, canonicalPath: String? = nil, allowBlockingResolve: Bool = true) -> DocumentPosition? {
         guard hasPendingRequests else { return nil }
-        let path = resolveKey(url, canonicalPath: canonicalPath)
+        guard let path = resolveKey(url, canonicalPath: canonicalPath, allowBlockingResolve: allowBlockingResolve) else { return nil }
         lock.lock(); defer { lock.unlock() }
         order.removeAll { $0 == path }
+        standardizedToCanonical = standardizedToCanonical.filter { $0.value != path }
         return requests.removeValue(forKey: path)?.1
     }
-    func discard(for url: URL, id: UUID, canonicalPath: String? = nil) {
+    func discard(for url: URL, id: UUID, canonicalPath: String? = nil, allowBlockingResolve: Bool = true) {
         guard hasPendingRequests else { return }
-        let path = resolveKey(url, canonicalPath: canonicalPath)
+        guard let path = resolveKey(url, canonicalPath: canonicalPath, allowBlockingResolve: allowBlockingResolve) else { return }
         lock.lock(); defer { lock.unlock() }
         guard requests[path]?.0 == id else { return }
-        requests.removeValue(forKey: path); order.removeAll { $0 == path }
+        requests.removeValue(forKey: path)
+        order.removeAll { $0 == path }
+        standardizedToCanonical = standardizedToCanonical.filter { $0.value != path }
     }
 }

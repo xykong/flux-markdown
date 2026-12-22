@@ -148,6 +148,52 @@ struct WindowAccessor: NSViewRepresentable {
         }
     }
 
+    private static let canonicalPathResolutionQueue = DispatchQueue(label: "com.xykong.Markdown.WindowAccessor.CanonicalPath", qos: .userInitiated)
+    private static let cachedCanonicalPathByWindow = NSMapTable<NSWindow, CachedCanonicalPathBox>(keyOptions: .weakMemory, valueOptions: .strongMemory)
+    private static let pendingCanonicalResolveGenByWindow = NSMapTable<NSWindow, NSNumber>(keyOptions: .weakMemory, valueOptions: .strongMemory)
+    private final class CachedCanonicalPathBox: NSObject {
+        let standardizedPath: String
+        let canonicalPath: String
+        init(standardizedPath: String, canonicalPath: String) {
+            self.standardizedPath = standardizedPath
+            self.canonicalPath = canonicalPath
+        }
+    }
+
+    private static func cachedCanonicalPath(for window: NSWindow, url: URL) -> String? {
+        guard let box = cachedCanonicalPathByWindow.object(forKey: window),
+              box.standardizedPath == url.standardizedFileURL.path else { return nil }
+        return box.canonicalPath
+    }
+
+    private static func scheduleAsyncPlacementLookupIfNeeded(
+        for window: NSWindow,
+        url: URL,
+        coordinator: Coordinator,
+        store: DocumentWindowPlacementStore = .shared
+    ) {
+        guard store.hasPendingPlacements else { return }
+        guard cachedCanonicalPath(for: window, url: url) == nil else { return }
+        let nextGen = (pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value ?? 0) &+ 1
+        pendingCanonicalResolveGenByWindow.setObject(NSNumber(value: nextGen), forKey: window)
+        let stdPath = url.standardizedFileURL.path
+        canonicalPathResolutionQueue.async {
+            let resolved = url.standardizedFileURL.resolvingSymlinksInPath().path
+            DispatchQueue.main.async { [weak window, weak coordinator] in
+                guard let window, let coordinator,
+                      coordinator.currentFileURL == url,
+                      pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value == nextGen else { return }
+                cachedCanonicalPathByWindow.setObject(
+                    CachedCanonicalPathBox(standardizedPath: stdPath, canonicalPath: resolved),
+                    forKey: window
+                )
+                if Self.applyPendingSearchPlacement(to: window, for: url, canonicalPath: resolved, store: store) != nil {
+                    coordinator.adoptOwnedFrameVersion(Self.frameVersions.object(forKey: window))
+                }
+            }
+        }
+    }
+
     func makeNSView(context: Context) -> WindowObservingView {
         let view = WindowObservingView()
         view.onWindowAttach = { window in
@@ -156,7 +202,8 @@ struct WindowAccessor: NSViewRepresentable {
             let preAttachFrame = Self.takePreAttachSearchFrame(for: window)
 
             let startupPhase: Coordinator.StartupPhase
-            if let fileURL, let frame = Self.applyPendingSearchPlacement(to: window, for: fileURL) {
+            let cachedCanon = fileURL.flatMap { Self.cachedCanonicalPath(for: window, url: $0) }
+            if let fileURL, let frame = Self.applyPendingSearchPlacement(to: window, for: fileURL, canonicalPath: cachedCanon, allowBlockingSymlinkResolution: false) {
                 startupPhase = .restoring(targetFrame: frame)
             } else if let preAttachFrame, !Self.isInFullScreenContext(window) {
                 Self.applyFrameApplications(to: window, targetFrame: preAttachFrame, visibleFrames: Self.currentVisibleFrames())
@@ -187,6 +234,9 @@ struct WindowAccessor: NSViewRepresentable {
             // Start observing changes
             context.coordinator.currentFileURL = fileURL
             context.coordinator.monitor(window: window, startupPhase: startupPhase, ownedFrameVersion: attachedFrameVersion)
+            if let fileURL, cachedCanon == nil {
+                Self.scheduleAsyncPlacementLookupIfNeeded(for: window, url: fileURL, coordinator: context.coordinator)
+            }
         }
         return view
     }
@@ -200,9 +250,15 @@ struct WindowAccessor: NSViewRepresentable {
                binding.url != fileURL {
                 Self.clearDeferredSearchPlacement(for: window)
             }
+            if previousURL != fileURL {
+                Self.cachedCanonicalPathByWindow.removeObject(forKey: window)
+            }
             if let fileURL {
-                if Self.applyPendingSearchPlacement(to: window, for: fileURL) != nil {
+                let cachedCanon = Self.cachedCanonicalPath(for: window, url: fileURL)
+                if Self.applyPendingSearchPlacement(to: window, for: fileURL, canonicalPath: cachedCanon, allowBlockingSymlinkResolution: false) != nil {
                     context.coordinator.adoptOwnedFrameVersion(Self.frameVersions.object(forKey: window))
+                } else if cachedCanon == nil {
+                    Self.scheduleAsyncPlacementLookupIfNeeded(for: window, url: fileURL, coordinator: context.coordinator)
                 }
             }
         }
@@ -219,16 +275,24 @@ struct WindowAccessor: NSViewRepresentable {
         for url: URL,
         canonicalPath: String? = nil,
         store: DocumentWindowPlacementStore = .shared,
+        allowBlockingSymlinkResolution: Bool = false,
         fullScreenContextProvider: ((NSWindow) -> Bool)? = nil,
         multiTabContextProvider: ((NSWindow) -> Bool)? = nil,
         screensProvider: (() -> [SearchWindowPlacement.Screen])? = nil
     ) -> CGRect? {
+        if let canonicalPath {
+            cachedCanonicalPathByWindow.setObject(
+                CachedCanonicalPathBox(standardizedPath: url.standardizedFileURL.path, canonicalPath: canonicalPath),
+                forKey: window
+            )
+        }
+        let effectiveCanonical = canonicalPath ?? cachedCanonicalPath(for: window, url: url)
         // If this window previously held a deferred placement for a DIFFERENT document (e.g. rename A -> B),
         // discard A's (URL, ID) conditionally from the global store before dropping or replacing it (H9-06).
         if let existingBinding = deferredSearchPlacements.object(forKey: window) {
             let sameTarget: Bool
-            if let existingCanon = existingBinding.canonicalPath, let canonicalPath {
-                sameTarget = (existingCanon == canonicalPath)
+            if let existingCanon = existingBinding.canonicalPath, let effectiveCanonical {
+                sameTarget = (existingCanon == effectiveCanonical)
             } else {
                 sameTarget = (existingBinding.url.standardizedFileURL == url.standardizedFileURL)
             }
@@ -237,11 +301,12 @@ struct WindowAccessor: NSViewRepresentable {
                 existingBinding.store?.discard(
                     for: existingBinding.url,
                     id: existingBinding.id,
-                    canonicalPath: existingBinding.canonicalPath
+                    canonicalPath: existingBinding.canonicalPath,
+                    allowBlockingResolve: allowBlockingSymlinkResolution
                 )
             }
         }
-        // Fast O(1) path: avoid any filesystem symlink resolution on the UI thread when no placement is queued (H9-14).
+        // Fast O(1) path: avoid any filesystem symlink resolution on the UI thread when no placement is queued (H9-14, H12-23).
         guard store.hasPendingPlacements else {
             clearDeferredSearchPlacement(for: window)
             return nil
@@ -252,9 +317,9 @@ struct WindowAccessor: NSViewRepresentable {
         // (full-screen or part of an existing multi-tab group, H5-17), but bind the pending
         // request ID to this window's lifecycle so closing or switching documents discards it (H6-22, H9-06).
         guard !isFullScreen(window), !isMultiTab(window) else {
-            if let pendingID = store.peekID(for: url, canonicalPath: canonicalPath) {
+            if let pendingID = store.peekID(for: url, canonicalPath: effectiveCanonical, allowBlockingResolve: allowBlockingSymlinkResolution) {
                 deferredSearchPlacements.setObject(
-                    DeferredPlacementBinding(url: url, canonicalPath: canonicalPath, id: pendingID, store: store),
+                    DeferredPlacementBinding(url: url, canonicalPath: effectiveCanonical, id: pendingID, store: store),
                     forKey: window
                 )
             }
@@ -264,7 +329,7 @@ struct WindowAccessor: NSViewRepresentable {
             guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
             return .init(id: id.uint32Value, visibleFrame: screen.visibleFrame)
         }
-        guard let placement = store.consume(for: url, canonicalPath: canonicalPath),
+        guard let placement = store.consume(for: url, canonicalPath: effectiveCanonical, allowBlockingResolve: allowBlockingSymlinkResolution),
               let frame = placement.fittedFrame(screens: screens) else {
             clearDeferredSearchPlacement(for: window)
             return nil

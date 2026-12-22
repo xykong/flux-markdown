@@ -592,3 +592,19 @@
 "The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it." = "已保存的 ZIP 文件已变更或不再可用。请先保存新的 ZIP，再在访达中显示。";
 "This Issue has too many comments to sync automatically. Open it on GitHub to check for newer replies." = "此 Issue 评论过多，无法自动同步。请在 GitHub 上打开以查看最新回复。";
 "Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead." = "此超大文件预览不支持直接保存，您可以改为将此图表复制为 PNG。";
+
+/* Round 12 host app and CLI guidance */
+"Your preferences were saved, but diagnostic history persistence could not be confirmed. You can restart now or report this problem." = "您的偏好设置已保存，但无法确认诊断历史记录是否已写入磁盘。您可以立即重启，或报告此问题。";
+"Check the command syntax and retry `FluxMarkdown --quicklook-diagnostics` with no extra arguments." = "请检查命令语法，并重试不带额外参数的 `FluxMarkdown --quicklook-diagnostics`。";
+"Check the command syntax and retry `FluxMarkdown --default-md-state` with no extra arguments." = "请检查命令语法，并重试不带额外参数的 `FluxMarkdown --default-md-state`。";
+"Could not open Extension Settings. Try opening Extension Settings again, or open System Settings > Login Items & Extensions manually." = "无法打开扩展设置。请重试打开扩展设置，或手动前往“系统设置”>“登录项与扩展”。";
+"Copy Settings Link" = "复制设置链接";
+"Another save replaced that destination. Click Save Reproduction ZIP… to save to another location." = "另一项保存操作已占用该目标位置。请点击“保存复现 ZIP…”以保存到其他位置。";
+"Reproduction materials are too large to archive automatically" = "复现材料过大，无法自动暂存";
+"Save a Reproduction ZIP first, keep this window open, or close and discard these oversized edits." = "请先保存复现 ZIP、保持此窗口打开，或关闭并放弃这些超大编辑内容。";
+"Keep Open" = "保持打开";
+"Discard Edits" = "放弃编辑";
+"Could not open the Issue on GitHub. Copy the link to open it manually." = "无法在 GitHub 上打开该 Issue。请复制链接手动打开。";
+"This Issue has comments too large to sync automatically. Open it on GitHub to check for newer replies." = "此 Issue 包含过大的评论，无法自动同步。请在 GitHub 上打开查看最新回复。";
+"Skipped Issues that exceed the automatic comment limit. Open them on GitHub to check for newer replies." = "已跳过超出自动评论同步限制的 Issue。请在 GitHub 上打开它们以查看最新回复。";
+"Checked remaining Issues; some Issues exceed the automatic comment limit and were skipped." = "已检查其余 Issue；部分 Issue 超出自动评论同步限制并已跳过。";
