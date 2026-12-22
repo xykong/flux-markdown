@@ -138,6 +138,8 @@ interface Window {
     setDefaultCopyFormat: (format: string) => void;
     adjustFontSize: (delta: number) => void;
     showSearch: () => boolean;
+    isSearchBlockedByOverlay: () => boolean;
+    waitForSearchAvailable: (timeoutMs?: number) => Promise<boolean>;
     hideSearch: () => void;
     toggleSearch: () => void;
     showHelp: () => void;

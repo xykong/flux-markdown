@@ -83,7 +83,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
 
         if (ch === '\\' && (state.src.startsWith('\\ref{', start) || state.src.startsWith('\\eqref{', start))) {
             const closeBrace = state.src.indexOf('}', start + 5);
-            if (closeBrace > start) {
+            if (closeBrace > start && closeBrace < state.posMax) {
                 const candidate = state.src.slice(start, closeBrace + 1);
                 const reference = /^\\(?:eqref|ref)\{[^{}\n]+\}$/.exec(candidate);
                 if (reference) {
@@ -104,11 +104,109 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         const open = state.src.startsWith('\\(', start) ? '\\(' : ch === '$' ? '$' : '';
         if (!open || (open === '$' && (state.src[start - 1] === '$' || state.src[start + 1] === '$' || /\s/.test(state.src[start + 1] || ' ')))) return false;
         const close = open === '$' ? '$' : '\\)';
-        let end = start + open.length;
-        while ((end = state.src.indexOf(close, end)) >= 0) {
-            if (!escaped(state.src, end) && (open !== '$' || (!/\s/.test(state.src[end - 1]) && !/\d/.test(state.src[end + 1] || '')))) break;
-            end += close.length;
+        const limit = state.posMax;
+        let end = -1;
+
+        if (open === '$') {
+            // Determine whether `$` starts inside an unclosed Markdown link/image label `[...` so a
+            // currency amount like `[cost $5](note.md)` cannot swallow across the closing `]` (W8-05).
+            let openLinkBracketDepth = 0;
+            for (let p = 0; p < start; p++) {
+                const c = state.src[p];
+                if (c === '\\') { p++; continue; }
+                if (c === '`') {
+                    let runEnd = p + 1;
+                    while (runEnd < start && state.src[runEnd] === '`') runEnd++;
+                    const runLen = runEnd - p;
+                    let q = runEnd;
+                    let matchedCodeEnd = -1;
+                    while (q < start) {
+                        if (state.src[q] === '`') {
+                            let cEnd = q + 1;
+                            while (cEnd < start && state.src[cEnd] === '`') cEnd++;
+                            if (cEnd - q === runLen) { matchedCodeEnd = cEnd; break; }
+                            q = cEnd;
+                        } else {
+                            q++;
+                        }
+                    }
+                    if (matchedCodeEnd >= 0) { p = matchedCodeEnd - 1; continue; }
+                    p = runEnd - 1;
+                    continue;
+                }
+                if (c === '[') openLinkBracketDepth++;
+                else if (c === ']' && openLinkBracketDepth > 0) openLinkBracketDepth--;
+            }
+
+            let innerBracketDepth = 0;
+            let cursor = start + 1;
+            while (cursor < limit) {
+                const c = state.src[cursor];
+                if (c === '\\') { cursor += 2; continue; }
+                // Skip matched CommonMark code spans so `$` inside `` `$z$` `` never closes currency `$5` (W8-05).
+                if (c === '`') {
+                    let runEnd = cursor + 1;
+                    while (runEnd < limit && state.src[runEnd] === '`') runEnd++;
+                    const runLen = runEnd - cursor;
+                    let q = runEnd;
+                    let matchedCodeEnd = -1;
+                    while (q < limit) {
+                        if (state.src[q] === '`') {
+                            let cEnd = q + 1;
+                            while (cEnd < limit && state.src[cEnd] === '`') cEnd++;
+                            if (cEnd - q === runLen) { matchedCodeEnd = cEnd; break; }
+                            q = cEnd;
+                        } else {
+                            q++;
+                        }
+                    }
+                    if (matchedCodeEnd >= 0) { cursor = matchedCodeEnd; continue; }
+                    cursor = runEnd;
+                    continue;
+                }
+                if (c === '[') {
+                    innerBracketDepth++;
+                    cursor++;
+                    continue;
+                }
+                if (c === ']') {
+                    if (innerBracketDepth > 0) {
+                        innerBracketDepth--;
+                        cursor++;
+                        continue;
+                    }
+                    if (openLinkBracketDepth > 0) {
+                        // Crossed the enclosing link label boundary without closing `$`.
+                        return false;
+                    }
+                    cursor++;
+                    continue;
+                }
+                if (c === '$') {
+                    // An unescaped `$` cannot appear inside inline TeX math: the very first unescaped `$`
+                    // must either be a valid closer or this `$` is literal currency (not an opener) (W8-05).
+                    const validCloser = !/\s/.test(state.src[cursor - 1])
+                        && !/\d/.test(state.src[cursor + 1] || '')
+                        && state.src[cursor + 1] !== '$';
+                    if (validCloser) {
+                        end = cursor;
+                        break;
+                    }
+                    return false;
+                }
+                cursor++;
+            }
+        } else {
+            let searchFrom = start + open.length;
+            while ((searchFrom = state.src.indexOf(close, searchFrom)) >= 0 && searchFrom + close.length <= limit) {
+                if (!escaped(state.src, searchFrom)) {
+                    end = searchFrom;
+                    break;
+                }
+                searchFrom += close.length;
+            }
         }
+
         if (end < 0) return false;
         const payload = state.src.slice(start + open.length, end);
         if (!payload || /\n\s*\n/.test(payload)) return false;

@@ -1,29 +1,54 @@
 import { readingRect } from './reading-geometry';
 import { createDiagramZoomControls, registerDiagramZoom } from './diagram-zoom-controls';
 import { canExportDiagramHost } from './diagram-actions';
+import { closeDiagramFocus } from './diagram-focus';
 import { markRendererOwned } from './renderer-owned';
 
+export type SVGZoomHandle = (() => void) & {
+    extend: (roots: readonly Element[]) => void;
+};
+
 /** Image isolation and the original link remain intact while only its viewport scrolls. */
-export function installSVGZoom(root: HTMLElement): () => void {
+export function installSVGZoom(root: HTMLElement): SVGZoomHandle {
     const entries: { img: HTMLImageElement; content: Element; host: HTMLElement; viewport: HTMLElement; style: string; controls: ReturnType<typeof createDiagramZoomControls> }[] = [];
+    const registeredImages = new WeakSet<HTMLImageElement>();
     const onlyChild = (parent: Element, child: Element) => Array.from(parent.childNodes).every(node =>
         node === child || node.nodeType === Node.COMMENT_NODE || (node.nodeType === Node.TEXT_NODE && !node.textContent?.trim()));
-    root.querySelectorAll<HTMLImageElement>('img.svg-image').forEach(img => {
-        const parent = img.parentElement;
-        const content = parent?.tagName === 'A' && onlyChild(parent, img) ? parent : img;
-        const paragraph = content.parentElement;
-        if (paragraph?.tagName !== 'P' || !onlyChild(paragraph, content)) return;
-        const host = document.createElement('span'); host.className = 'svg-image-diagram';
-        const viewport = document.createElement('span'); viewport.className = 'svg-image-viewport';
-        viewport.tabIndex = 0; viewport.setAttribute('role', 'region'); viewport.setAttribute('aria-label', img.alt || 'SVG');
-        const controls = createDiagramZoomControls('svg-image-tools', layout);
-        markRendererOwned(controls.element, 'ui-control');
-        registerDiagramZoom(host, controls);
-        content.before(host); host.append(controls.element, viewport); viewport.append(content);
-        entries.push({ img, content, host, viewport, controls, style: img.style.cssText });
-        img.addEventListener('load', layout);
-        img.addEventListener('error', layout);
-    });
+
+    const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(layout);
+
+    function attachFromRoots(scopeRoots: readonly Element[]): void {
+        const imgs: HTMLImageElement[] = [];
+        for (const scope of scopeRoots) {
+            if (scope instanceof HTMLImageElement && scope.classList.contains('svg-image')) {
+                imgs.push(scope);
+            }
+            scope.querySelectorAll<HTMLImageElement>('img.svg-image').forEach(img => imgs.push(img));
+        }
+        let added = false;
+        for (const img of imgs) {
+            if (registeredImages.has(img) || img.closest('.svg-image-diagram')) continue;
+            const parent = img.parentElement;
+            const content = parent?.tagName === 'A' && onlyChild(parent, img) ? parent : img;
+            const paragraph = content.parentElement;
+            if (paragraph?.tagName !== 'P' || !onlyChild(paragraph, content)) continue;
+            const host = document.createElement('span'); host.className = 'svg-image-diagram';
+            const viewport = document.createElement('span'); viewport.className = 'svg-image-viewport';
+            viewport.tabIndex = 0; viewport.setAttribute('role', 'region'); viewport.setAttribute('aria-label', img.alt || 'SVG');
+            const controls = createDiagramZoomControls('svg-image-tools', layout);
+            markRendererOwned(controls.element, 'ui-control');
+            registerDiagramZoom(host, controls);
+            content.before(host); host.append(controls.element, viewport); viewport.append(content);
+            entries.push({ img, content, host, viewport, controls, style: img.style.cssText });
+            registeredImages.add(img);
+            img.addEventListener('load', layout);
+            img.addEventListener('error', layout);
+            resize?.observe(viewport);
+            added = true;
+        }
+        if (added) layout();
+    }
+
     function layout(): void {
         for (const entry of entries) {
             // Measure the same automatic baseline as before controls existed.
@@ -42,18 +67,26 @@ export function installSVGZoom(root: HTMLElement): () => void {
             entry.img.style.height = 'auto';
         }
     }
-    const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(layout);
-    entries.forEach(entry => resize?.observe(entry.viewport));
+
+    attachFromRoots([root]);
     const mutation = new MutationObserver(layout);
     mutation.observe(root, { attributes: true, attributeFilter: ['style', 'class'] });
     window.addEventListener('resize', layout);
     layout();
-    return () => {
+
+    const dispose = (() => {
         resize?.disconnect(); mutation.disconnect(); window.removeEventListener('resize', layout);
+        // Restore any SVG host currently moved into Diagram Focus BEFORE unwrapping so closing Focus
+        // cannot discard the sole image inside the removed modal dialog (W8-01).
+        if (entries.some(entry => !!entry.host.closest('#diagram-focus'))) {
+            closeDiagramFocus({ restoreState: false });
+        }
         for (const entry of entries) {
             entry.img.removeEventListener('load', layout); entry.img.removeEventListener('error', layout);
             entry.img.style.cssText = entry.style;
             entry.controls.dispose(); entry.host.replaceWith(entry.content);
         }
-    };
+    }) as SVGZoomHandle;
+    dispose.extend = attachFromRoots;
+    return dispose;
 }

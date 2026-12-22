@@ -21,14 +21,16 @@ export function escapeHtml(text: string): string {
  * horizontal whitespace and `\r?\n`). Never splits thematic breaks (`----`), trailing text
  * (`---foo`), or indented markers.
  */
-export function extractFrontMatter(text: string): { yaml: string | null; body: string } {
+export function extractFrontMatter(text: string): { yaml: string | null; body: string; closingLine?: number } {
     const openMatch = /^---[ \t]*\r?\n/.exec(text);
     if (!openMatch) {
         return { yaml: null, body: text };
     }
     let pos = openMatch[0].length;
     const len = text.length;
+    let lineNumber = 1; // Line 1 is the opening `---`.
     while (pos < len) {
+        lineNumber++;
         let lineEnd = text.indexOf('\n', pos);
         const hasNewline = lineEnd >= 0;
         const nextPos = hasNewline ? lineEnd + 1 : len;
@@ -38,7 +40,7 @@ export function extractFrontMatter(text: string): { yaml: string | null; body: s
             const rawYaml = text.slice(openMatch[0].length, pos).replace(/\r?\n$/, '');
             const yaml = /\S/.test(rawYaml) ? rawYaml : '';
             const body = text.slice(nextPos).replace(/^(?:[ \t]*\r?\n)+/, '');
-            return { yaml, body };
+            return { yaml, body, closingLine: lineNumber };
         }
         pos = nextPos;
     }

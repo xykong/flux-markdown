@@ -1,4 +1,7 @@
-jest.mock('mermaid', () => ({ initialize: jest.fn(), render: jest.fn() }));
+jest.mock('mermaid', () => ({
+    initialize: jest.fn(),
+    render: jest.fn(async () => ({ svg: '<svg viewBox="0 0 100 40"><text>A to B</text></svg>' })),
+}));
 import '../src/index';
 import { selectedContent } from '../src/selection-content';
 
@@ -31,8 +34,36 @@ test('literal embedded images without a source path are omitted from converted M
 test('a rendered Mermaid diagram keeps its source for Markdown copies', async () => {
     await window.renderMarkdown('before\n\n```mermaid\ngraph TD\n  A-->B\n```\n\nafter', {context:'quicklook'});
     const root = document.getElementById('markdown-preview')!;
+    // Verify the diagram actually rendered (no .mermaid-error) and passes export readiness (W8-19).
+    expect(root.querySelector('.mermaid svg')).not.toBeNull();
+    expect(root.querySelector('.mermaid-error')).toBeNull();
+    expect((await window.prepareExport()).status).toBe('ready');
+
     const range = document.createRange(); range.selectNodeContents(root);
     expect(selectedContent(root,range,'markdown')).toContain('```mermaid\ngraph TD\n  A-->B\n```');
+
+    // Also exercise partial-selection conversion path where whole-block source restoration cannot answer.
+    await window.renderMarkdown('> intro\n>\n> ```mermaid\n> graph LR\n>   X-->Y\n> ```\n>\n> outro', {context:'quicklook'});
+    expect(root.querySelector('.mermaid svg')).not.toBeNull();
+    const partial = document.createRange();
+    const mermaidNode = root.querySelector('.mermaid')!;
+    const quote = root.querySelector('blockquote')!;
+    partial.setStartBefore(mermaidNode);
+    partial.setEndAfter(mermaidNode);
+    const copied = selectedContent(root, partial, 'markdown');
+    expect(quote).not.toBeNull();
+    expect(copied).toContain('> ```mermaid\n> graph LR\n>   X-->Y\n> ```');
+});
+
+test('a failed Mermaid diagram preserves raw fenced source in whole-document Markdown copy', async () => {
+    const mermaidMod = jest.requireMock('mermaid') as { render: jest.Mock };
+    mermaidMod.render.mockRejectedValueOnce(new Error('syntax error'));
+    await window.renderMarkdown('before\n\n```mermaid\nbad syntax\n```\n\nafter', {context:'quicklook'});
+    const root = document.getElementById('markdown-preview')!;
+    expect(root.querySelector('.mermaid-error')).not.toBeNull();
+    expect((await window.prepareExport()).status).toBe('diagram');
+    const range = document.createRange(); range.selectNodeContents(root);
+    expect(selectedContent(root, range, 'markdown')).toContain('```mermaid\nbad syntax\n```');
 });
 
 test('selecting a whole rendered document copies its Markdown source', async () => {

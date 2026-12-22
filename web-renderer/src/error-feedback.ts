@@ -72,6 +72,33 @@ export function setFeedbackGeneration(value: string): void {
     for (const scan of activeScanners) scan();
 }
 
+/**
+ * Refreshes localized labels, disclosures, and recovery titles on all currently mounted
+ * error-feedback controls in place without changing incident IDs, focus, or record counts (W8-17).
+ */
+export function refreshErrorFeedbackLanguage(): void {
+    for (const scan of activeScanners) scan();
+}
+
+const REPORT_LABELS: Record<string, string> = { en: 'Report', zh: '反馈', de: 'Melden', fr: 'Signaler', es: 'Informar', ar: 'ملاحظات' };
+const REPORT_DISCLOSURES: Record<string, string> = {
+    en: 'Opens GitHub Issues with safe technical diagnostics only (no document content or paths).',
+    zh: '打开 GitHub Issues 并仅附带安全技术诊断信息（不含文档内容或路径）。',
+    de: 'Öffnet GitHub Issues nur mit sicheren technischen Diagnosedaten (ohne Dokumentinhalt oder Pfade).',
+    fr: 'Ouvre GitHub Issues avec uniquement des diagnostics techniques sûrs (sans contenu ni chemins).',
+    es: 'Abre GitHub Issues solo con diagnósticos técnicos seguros (sin contenido ni rutas del documento).',
+    ar: 'يفتح GitHub Issues ببيانات تشخيصية تقنية آمنة فقط (دون محتوى المستند أو المسارات).',
+};
+const REVIEW_LABELS: Record<string, string> = { en: 'Review…', zh: '检查…', de: 'Prüfen…', fr: 'Vérifier…', es: 'Revisar…', ar: 'مراجعة…' };
+const FALLBACK_GUIDANCE: Record<string, string> = {
+    en: 'Open FluxMarkdown → Help → Report an Issue.',
+    zh: '请打开 FluxMarkdown → 帮助 → 报告问题。',
+    de: 'Öffne FluxMarkdown → Hilfe → Problem melden.',
+    fr: 'Ouvrez FluxMarkdown → Aide → Signaler un problème.',
+    es: 'Abre FluxMarkdown → Ayuda → Informar de un problema.',
+    ar: 'افتح FluxMarkdown ← مساعدة ← الإبلاغ عن مشكلة.',
+};
+
 const selectors: Array<[string, ErrorKind]> = [
     ['.block-copy-error', 'copy'],
     ['.mermaid-error', 'mermaid'],
@@ -131,10 +158,13 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         controls: HTMLElement;
         region: HTMLElement;
         trigger: HTMLButtonElement;
+        triggerLabel: HTMLSpanElement;
+        inspectBtn: HTMLButtonElement;
         kind: ErrorKind;
         reason: string;
         eventGeneration: string;
         language: string;
+        fallbackShown: boolean;
         post: (action: 'record' | 'report' | 'inspect' | 'recover') => void;
     }
     const externalControls = new Map<Element, ControlEntry>();
@@ -236,6 +266,25 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         }
     }
 
+    function syncControlLanguage(element: Element, entry: ControlEntry): void {
+        const language = currentRendererLanguage();
+        entry.language = language;
+        entry.triggerLabel.textContent = REPORT_LABELS[language] || REPORT_LABELS.en;
+        entry.inspectBtn.textContent = REVIEW_LABELS[language] || REVIEW_LABELS.en;
+        if (entry.fallbackShown) {
+            const text = FALLBACK_GUIDANCE[language] || FALLBACK_GUIDANCE.en;
+            entry.trigger.title = text;
+            entry.trigger.setAttribute('aria-description', text);
+            const status = entry.controls.querySelector<HTMLElement>('.error-feedback-fallback');
+            if (status) status.textContent = text;
+        } else {
+            const disclosureText = REPORT_DISCLOSURES[language] || REPORT_DISCLOSURES.en;
+            entry.trigger.title = disclosureText;
+            entry.trigger.setAttribute('aria-description', disclosureText);
+        }
+        syncRecoverButton(element, entry);
+    }
+
     function removeEntry(element: Element): void {
         const entry = externalControls.get(element);
         if (!entry) return;
@@ -263,7 +312,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         if (element.parentElement?.closest(combinedSelector)) return;
         const existing = externalControls.get(element);
         if (attached.get(element) === generation && existing && existing.controls.isConnected) {
-            syncRecoverButton(element, existing);
+            syncControlLanguage(element, existing);
             return;
         }
         if (!existing && claimedErrorElements.has(element)) return;
@@ -312,24 +361,6 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         // Shared incidents never attach a single block's line range so they cannot misattribute source.
         const effectiveRange = shareIncident ? {} : sourceRange;
         const language = currentRendererLanguage();
-        const reportLabels: Record<string, string> = { en: 'Report', zh: '反馈', de: 'Melden', fr: 'Signaler', es: 'Informar', ar: 'ملاحظات' };
-        const reportDisclosures: Record<string, string> = {
-            en: 'Opens GitHub Issues with safe technical diagnostics only (no document content or paths).',
-            zh: '打开 GitHub Issues 并仅附带安全技术诊断信息（不含文档内容或路径）。',
-            de: 'Öffnet GitHub Issues nur mit sicheren technischen Diagnosedaten (ohne Dokumentinhalt oder Pfade).',
-            fr: 'Ouvre GitHub Issues avec uniquement des diagnostics techniques sûrs (sans contenu ni chemins).',
-            es: 'Abre GitHub Issues solo con diagnósticos técnicos seguros (sin contenido ni rutas del documento).',
-            ar: 'يفتح GitHub Issues ببيانات تشخيصية تقنية آمنة فقط (دون محتوى المستند أو المسارات).',
-        };
-        const reviewLabels: Record<string, string> = { en: 'Review…', zh: '检查…', de: 'Prüfen…', fr: 'Vérifier…', es: 'Revisar…', ar: 'مراجعة…' };
-        const fallbackGuidance: Record<string, string> = {
-            en: 'Open FluxMarkdown → Help → Report an Issue.',
-            zh: '请打开 FluxMarkdown → 帮助 → 报告问题。',
-            de: 'Öffne FluxMarkdown → Hilfe → Problem melden.',
-            fr: 'Ouvrez FluxMarkdown → Aide → Signaler un problème.',
-            es: 'Abre FluxMarkdown → Ayuda → Informar de un problema.',
-            ar: 'افتح FluxMarkdown ← مساعدة ← الإبلاغ عن مشكلة.',
-        };
 
         const controls = document.createElement('span');
         controls.className = 'error-feedback-controls';
@@ -341,14 +372,14 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         trigger.type = 'button';
         trigger.className = 'error-feedback-trigger';
         trigger.dataset.feedbackAction = 'report';
-        const disclosureText = reportDisclosures[language] || reportDisclosures.en;
+        const disclosureText = REPORT_DISCLOSURES[language] || REPORT_DISCLOSURES.en;
         trigger.title = disclosureText;
         trigger.setAttribute('aria-description', disclosureText);
         const icon = document.createElement('span');
         icon.textContent = '!';
         icon.setAttribute('aria-hidden', 'true');
         const label = document.createElement('span');
-        label.textContent = reportLabels[language] || reportLabels.en;
+        label.textContent = REPORT_LABELS[language] || REPORT_LABELS.en;
         trigger.append(icon, document.createTextNode(' '), label);
 
         // Optional native review dialog lets users inspect/exclude diagnostics or attach reproduction files.
@@ -357,10 +388,13 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         inspectBtn.className = 'error-feedback-inspect';
         inspectBtn.dataset.feedbackAction = 'inspect';
         inspectBtn.setAttribute('aria-haspopup', 'dialog');
-        inspectBtn.textContent = reviewLabels[language] || reviewLabels.en;
+        inspectBtn.textContent = REVIEW_LABELS[language] || REVIEW_LABELS.en;
 
+        let entryRef: ControlEntry | null = null;
         const showAccessibleFallback = (): void => {
-            const text = fallbackGuidance[language] || fallbackGuidance.en;
+            const activeLang = entryRef?.language || currentRendererLanguage();
+            const text = FALLBACK_GUIDANCE[activeLang] || FALLBACK_GUIDANCE.en;
+            if (entryRef) entryRef.fallbackShown = true;
             trigger.title = text;
             trigger.setAttribute('aria-description', text);
             let status = controls.querySelector<HTMLElement>('.error-feedback-fallback');
@@ -429,7 +463,20 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             region.append(anchorTarget, controls);
         }
 
-        const entry: ControlEntry = { controls, region, trigger, kind, reason, eventGeneration, language, post };
+        const entry: ControlEntry = {
+            controls,
+            region,
+            trigger,
+            triggerLabel: label,
+            inspectBtn,
+            kind,
+            reason,
+            eventGeneration,
+            language,
+            fallbackShown: false,
+            post,
+        };
+        entryRef = entry;
         syncRecoverButton(element, entry);
         externalControls.set(element, entry);
         if (isFirstAllocationForID || !deliveredRecordIDsInGeneration.has(id)) {

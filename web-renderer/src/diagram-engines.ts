@@ -12,25 +12,51 @@ let mermaidCurrentTheme: string | null = null;
 let mermaidRenderCounter = 0;
 let graphvizInstance: { dot: (src: string) => string } | null = null;
 
-function hasExplicitVegaBackground(rawSpec: unknown): boolean {
-    if (typeof rawSpec !== 'object' || rawSpec === null) return false;
+interface VegaBackgroundPolicy {
+    /** Whether the author explicitly declared `background` (preserve it, do not paint over it). */
+    specified: boolean;
+    /** Whether that declared background paints an opaque surface (suppress dark foreground defaults). */
+    isOpaque: boolean;
+}
+
+function isTransparentBackgroundValue(value: unknown): boolean {
+    if (value === null) return true;
+    if (typeof value !== 'string') return false;
+    const v = value.trim().toLowerCase();
+    if (!v || v === 'transparent' || v === 'none') return true;
+    if (/^rgba\(\s*[^,]+,\s*[^,]+,\s*[^,]+,\s*0(?:\.0+)?\s*\)$/.test(v)) return true;
+    if (/^hsla\(\s*[^,]+,\s*[^,]+,\s*[^,]+,\s*0(?:\.0+)?\s*\)$/.test(v)) return true;
+    if (/^#(?:[0-9a-f]{3}0|[0-9a-f]{6}00)$/.test(v)) return true;
+    if (/^(?:rgb|hsl)\(\s*[^/]+\/\s*0(?:\.0+)?%?\s*\)$/.test(v)) return true;
+    return false;
+}
+
+function analyzeVegaAuthorBackground(rawSpec: unknown): VegaBackgroundPolicy {
+    if (typeof rawSpec !== 'object' || rawSpec === null) return { specified: false, isOpaque: false };
     const obj = rawSpec as Record<string, unknown>;
-    if (obj.background !== undefined) return true;
+    if (obj.background !== undefined) {
+        return { specified: true, isOpaque: !isTransparentBackgroundValue(obj.background) };
+    }
     const cfg = obj.config;
-    return typeof cfg === 'object' && cfg !== null && (cfg as Record<string, unknown>).background !== undefined;
+    if (typeof cfg === 'object' && cfg !== null && (cfg as Record<string, unknown>).background !== undefined) {
+        const bg = (cfg as Record<string, unknown>).background;
+        return { specified: true, isOpaque: !isTransparentBackgroundValue(bg) };
+    }
+    return { specified: false, isOpaque: false };
 }
 
 /**
  * Prepares a Vega-Lite spec BEFORE compilation so Vega-Lite's compiler does not bake
- * default `"black"` into `marks[i].encode.update.fill.value` for text marks in dark mode (W5-01),
+ * default `"black"` into `marks[i].encode.update.fill.value` for text marks in dark mode (W5-01, W8-14),
  * while preserving explicit author `mark`, `encoding`, `config.text`, `config.style.text`, and `background`.
+ * Transparent backgrounds (`background: "transparent"` / `null`) still receive dark-mode readable text defaults.
  */
 function prepareVegaLiteSpecForTheme(
     rawSpec: unknown,
     isDark: boolean,
-    authorSpecifiedBackground: boolean
+    authorBg: VegaBackgroundPolicy
 ): unknown {
-    if (!isDark || authorSpecifiedBackground || typeof rawSpec !== 'object' || rawSpec === null) {
+    if (!isDark || authorBg.isOpaque || typeof rawSpec !== 'object' || rawSpec === null) {
         return rawSpec;
     }
     const spec = { ...(rawSpec as Record<string, unknown>) };
@@ -64,13 +90,13 @@ function prepareVegaLiteSpecForTheme(
 function applyVegaThemeConfig(
     vegaSpec: Record<string, unknown>,
     isDark: boolean,
-    authorSpecifiedBackground?: boolean
+    authorBg?: VegaBackgroundPolicy
 ): void {
     const config = (typeof vegaSpec.config === 'object' && vegaSpec.config !== null
         ? { ...(vegaSpec.config as Record<string, unknown>) }
         : {}) as Record<string, unknown>;
-    const hasAuthorBg = authorSpecifiedBackground ?? (vegaSpec.background !== undefined || config.background !== undefined);
-    if (!hasAuthorBg) {
+    const bgPolicy: VegaBackgroundPolicy = authorBg ?? analyzeVegaAuthorBackground(vegaSpec);
+    if (!bgPolicy.specified) {
         const bg = isDark ? '#0d1117' : '#ffffff';
         config.background = bg;
         // Replace compiler-generated top-level default background (e.g. Vega-Lite's `"white"`).
@@ -78,7 +104,7 @@ function applyVegaThemeConfig(
             vegaSpec.background = bg;
         }
     }
-    if (isDark && !hasAuthorBg) {
+    if (isDark && !bgPolicy.isOpaque) {
         const fg = '#e6edf3';
         const subtle = '#8b949e';
         const rule = '#30363d';
@@ -192,6 +218,9 @@ export async function renderMermaidDiagrams(
                 onDiagramMounted?.(div);
             } catch (renderErr: unknown) {
                 if (!isCurrent()) return;
+                // Preserve live Quick Look selection/copy even on Mermaid error replacement (W8-12).
+                if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+                if (!isCurrent() || !div.isConnected) return;
                 const errorMessage = renderErr instanceof Error ? renderErr.message : String(renderErr);
                 logToSwift('JS Mermaid render error');
                 div.innerHTML = `<div class="mermaid-error">
@@ -206,6 +235,8 @@ export async function renderMermaidDiagrams(
         }
     } catch {
         logToSwift('JS Error loading/running mermaid');
+        if (!isCurrent()) return;
+        if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
         if (isCurrent()) {
             outputDiv.querySelectorAll('.mermaid').forEach(block => {
                 block.classList.add('mermaid-error', 'module-load-error');
@@ -319,7 +350,7 @@ export async function renderVegaDiagrams(
         let view: InstanceType<(typeof import('vega'))['View']> | null = null;
         try {
             const rawSpec = JSON.parse(src);
-            const authorBg = hasExplicitVegaBackground(rawSpec);
+            const authorBg = analyzeVegaAuthorBackground(rawSpec);
             const isDark = theme === 'dark';
             const compiledInput = isVegaLite ? prepareVegaLiteSpecForTheme(rawSpec, isDark, authorBg) : rawSpec;
             const vegaSpec = isVegaLite ? vegaLiteModule!.compile(compiledInput as never).spec : rawSpec;
@@ -349,7 +380,8 @@ export async function renderVegaDiagrams(
             onDiagramMounted?.(wrapper);
         } catch (err: unknown) {
             if (!isCurrent()) return;
-            if (!pre.isConnected) continue;
+            if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+            if (!isCurrent() || !pre.isConnected) continue;
             const msg = err instanceof Error ? err.message : String(err);
             logToSwift('[Vega] Render error');
             const errDiv = document.createElement('div');
@@ -480,7 +512,7 @@ export async function refreshThemeDependentDiagrams(
                 let view: InstanceType<(typeof import('vega'))['View']> | null = null;
                 try {
                     const rawSpec = JSON.parse(src);
-                    const authorBg = hasExplicitVegaBackground(rawSpec);
+                    const authorBg = analyzeVegaAuthorBackground(rawSpec);
                     const compiledInput = isVL ? prepareVegaLiteSpecForTheme(rawSpec, isDark, authorBg) : rawSpec;
                     const vegaSpec = isVL && vegaLiteModule ? vegaLiteModule.compile(compiledInput as never).spec : rawSpec;
                     applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark, authorBg);
@@ -579,6 +611,8 @@ export async function renderGraphvizDiagrams(
         if (!pre || !pre.isConnected) continue;
         const src = (block.textContent || '').trim();
         if (!src) {
+            if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+            if (!isCurrent() || !pre.isConnected) continue;
             const errDiv = document.createElement('div');
             errDiv.className = 'graphviz-error';
             errDiv.textContent = `${rendererLabels().graphvizError}: ${rendererLabels().emptyGraphvizSource}`;
@@ -610,7 +644,8 @@ export async function renderGraphvizDiagrams(
             onDiagramMounted?.(wrapper);
         } catch (err: unknown) {
             if (!isCurrent()) return;
-            if (!pre.isConnected) continue;
+            if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+            if (!isCurrent() || !pre.isConnected) continue;
             const msg = err instanceof Error ? err.message : String(err);
             logToSwift('[Graphviz] Render error');
             const errDiv = document.createElement('div');
@@ -659,6 +694,8 @@ export async function renderTypstDiagrams(
                 onDiagramMounted?.(block);
             } catch {
                 if (!isCurrent()) return;
+                if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+                if (!isCurrent() || !placeholder.isConnected) return;
                 logToSwift('JS Typst render error');
                 placeholder.innerHTML = `<div class="typst-math-block typst-error">
                     <div class="typst-error-title">${rendererLabels().typstRenderError}</div>
@@ -670,6 +707,8 @@ export async function renderTypstDiagrams(
         }
     } catch {
         logToSwift('JS Error loading typst-renderer');
+        if (!isCurrent()) return;
+        if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
         if (isCurrent()) {
             const labels = rendererLabels();
             const remaining = new Set<Element>([

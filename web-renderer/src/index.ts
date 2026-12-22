@@ -52,7 +52,7 @@ import {
     type ZoomPoint,
 } from './reading-zoom';
 import './math-compat';
-import { installSVGZoom } from './svg-zoom';
+import { installSVGZoom, type SVGZoomHandle } from './svg-zoom';
 import { constrainSVGImage } from './svg-image-layout';
 import { installMermaidLayout } from './mermaid-layout';
 import './styles/mermaid-layout.css';
@@ -63,6 +63,7 @@ import {
     installErrorFeedback,
     beginPendingFeedbackGeneration,
     commitFeedbackGeneration,
+    refreshErrorFeedbackLanguage,
     stagePendingFeedbackGeneration,
     feedbackGeneration,
     pendingFeedbackGeneration,
@@ -159,20 +160,23 @@ export { preprocessMermaidGanttTaskColons, preprocessMermaidNewlines } from './m
 let restoreMathPrint: (() => void) | undefined;
 let restoreSourcePrint: (() => void) | undefined;
 let restoreSearchPrint: (() => void) | undefined;
+let restoreDiffPrint: (() => void) | undefined;
 let disposeMathLayout: (() => void) | undefined;
-let disposeSVGZoom: (() => void) | undefined;
+let disposeSVGZoom: SVGZoomHandle | undefined;
 let disposeMermaidLayout: (() => void) | undefined;
 
 function discardStalePrintRestores(): void {
     restoreMathPrint = undefined;
     restoreSourcePrint = undefined;
     restoreSearchPrint = undefined;
+    restoreDiffPrint = undefined;
 }
 
 window.addEventListener('beforeprint', () => {
     restoreMathPrint?.();
     restoreSourcePrint?.();
     restoreSearchPrint?.();
+    restoreDiffPrint?.();
     discardStalePrintRestores();
 
     const root = shellElementById('markdown-preview');
@@ -184,6 +188,26 @@ window.addEventListener('beforeprint', () => {
         feedbackEpoch === printEpoch &&
         root.isConnected &&
         shellElementById('markdown-preview') === root;
+
+    // Temporarily detach ONLY renderer-owned diff deleted markers during print so author-authored
+    // elements carrying `.render-diff-deleted-marker` remain visible in print (W8-09).
+    const detachedDiffMarkers: Array<{ marker: Element; placeholder: Comment }> = [];
+    root.querySelectorAll('.render-diff-deleted-marker').forEach(marker => {
+        if (isRendererOwned(marker, 'diff-marker') && marker.parentNode) {
+            const placeholder = document.createComment('flux-print-diff-marker');
+            marker.before(placeholder);
+            marker.remove();
+            detachedDiffMarkers.push({ marker, placeholder });
+        }
+    });
+    if (detachedDiffMarkers.length > 0) {
+        restoreDiffPrint = () => {
+            if (!isSamePrintDoc()) return;
+            for (const { marker, placeholder } of detachedDiffMarkers) {
+                if (placeholder.isConnected) placeholder.replaceWith(marker);
+            }
+        };
+    }
 
     // Temporarily strip renderer-owned search highlights during print and re-apply on afterprint
     // without resetting the active match index or scrolling away.
@@ -228,6 +252,7 @@ window.addEventListener('afterprint', () => {
     restoreMathPrint?.(); restoreMathPrint = undefined;
     restoreSourcePrint?.(); restoreSourcePrint = undefined;
     restoreSearchPrint?.(); restoreSearchPrint = undefined;
+    restoreDiffPrint?.(); restoreDiffPrint = undefined;
 });
 
 function logToSwift(message: string): void {
@@ -503,6 +528,24 @@ function buildMd(enableTypst = true): MarkdownIt {
             if (relativeImageSource(originalSrc)) token.attrSet('data-original-image-source', originalSrc);
             token.attrs[srcIndex][1] = resolveImageSource(originalSrc, renderEnv);
         }
+        // Convert inline math tokens inside image alt descriptions to plain text so markdown-it's
+        // `renderInlineAsText` preserves expressions like `![area $\pi r^2$ in cm](x.png)` (W8-07).
+        if (token.children && token.children.length > 0) {
+            const convertMathTokensToText = (children: typeof token.children): void => {
+                if (!children) return;
+                for (const child of children) {
+                    if (child.type === 'flux_math_inline' || child.type === 'flux_math_block') {
+                        const raw = (child.meta as { raw?: string } | undefined)?.raw ?? child.content ?? '';
+                        child.type = 'text';
+                        child.tag = '';
+                        child.content = raw;
+                    } else if (child.children && child.children.length > 0) {
+                        convertMathTokensToText(child.children);
+                    }
+                }
+            };
+            convertMathTokensToText(token.children);
+        }
         return defaultImageRender(tokens, idx, options, env, self);
     };
 
@@ -547,8 +590,15 @@ function buildMd(enableTypst = true): MarkdownIt {
             if (tok.meta && tok.meta.label === undefined) {
                 return html.replace(/^<li(?=[\s>])/, '<li data-footnote-inline="true"');
             }
+            const extraAttrs: string[] = [];
+            if (tok.meta && tok.meta.label !== undefined) {
+                extraAttrs.push(`data-footnote-label="${escapeHtml(String(tok.meta.label))}"`);
+            }
             if (tok.map && tok.map.length >= 2) {
-                return html.replace(/^<li(?=[\s>])/, `<li data-source-line="${tok.map[0] + 1}" data-source-line-end="${tok.map[1]}"`);
+                extraAttrs.push(`data-source-line="${tok.map[0] + 1}"`, `data-source-line-end="${tok.map[1]}"`);
+            }
+            if (extraAttrs.length > 0) {
+                return html.replace(/^<li(?=[\s>])/, `<li ${extraAttrs.join(' ')}`);
             }
             return html;
         };
@@ -1056,8 +1106,17 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
         }
 
         const presetAbsoluteLocal = img.dataset.chooseImageFolder === 'true';
+        const presetOriginalPath = img.getAttribute('data-original-image-source') || '';
         const presetLocalProvenance = img.dataset.imageProvenance === 'local'
-            || !!img.getAttribute('data-original-image-source');
+            || !!presetOriginalPath;
+        if (originalSrc && presetLocalProvenance) {
+            // Retain local provenance for Markdown images already inlined to data: URLs before DOM pass (W8-06).
+            registerCandidateOrigin(candidateOriginMap, presetOriginalPath || '/local', originalSrc);
+            const currentResolved = img.getAttribute('src') || '';
+            if (currentResolved && currentResolved !== originalSrc) {
+                registerCandidateOrigin(candidateOriginMap, presetOriginalPath || '/local', currentResolved);
+            }
+        }
         const imgOwnCandidates: string[] = [];
         if (originalSrc) imgOwnCandidates.push(originalSrc);
         if (originalSrcset) imgOwnCandidates.push(...parseSrcset(originalSrcset).map(c => c.url));
@@ -1078,9 +1137,9 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
                 // If currentSrc is explicitly remote, do not misattribute it to an unused local candidate.
                 if (isRemoteImageSource(failing)) return failing;
                 if (isAbsoluteLocalImageSource(failing)) return failing;
-                if (/^local-md:/i.test(failing)) return originalSrc || '/local';
+                if (/^local-md:/i.test(failing)) return presetOriginalPath || originalSrc || '/local';
             }
-            if (presetAbsoluteLocal) return originalSrc || '/local';
+            if (presetAbsoluteLocal || presetLocalProvenance) return presetOriginalPath || originalSrc || '/local';
             if (originalSrc) return originalSrc;
             if (originalSrcset) return imgOwnCandidates.find(c => isLocalOrigin(c)) ?? imgOwnCandidates[0];
             return undefined;
@@ -1088,7 +1147,8 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
 
         const syncFolderRecoveryAttr = () => {
             const failingOrig = resolveFailingOriginal();
-            const failingIsLocal = isLocalOrigin(failingOrig) || (presetAbsoluteLocal && failingOrig === originalSrc);
+            const failingIsLocal = isLocalOrigin(failingOrig)
+                || ((presetAbsoluteLocal || presetLocalProvenance) && failingOrig === originalSrc);
             if (failingIsLocal) {
                 img.dataset.imageProvenance = 'local';
             } else if (failingOrig && isRemoteImageSource(failingOrig)) {
@@ -1326,6 +1386,7 @@ function initializeShell(options: RenderOptions, outputDiv: HTMLElement): boolea
     } else {
         helpOverlay.refreshLanguage();
     }
+    refreshErrorFeedbackLanguage();
     const collapseSlot = shellElementById('collapse-btn-container');
     if (!blockquoteCollapse || !collapseSlot?.contains(collapseSlot.querySelector('.blockquote-collapse-toggle'))) {
         blockquoteCollapse = null;
@@ -1503,9 +1564,14 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             return;
         }
         const windowLine = options.sourceLineStart ?? 0;
-        const { yaml, body } = windowLine > 0 ? { yaml: null, body: text } : extractFrontMatter(text);
-        const sourceLineOffset = windowLine + text.slice(0, text.length - body.length).split(/\r\n|\r|\n/).length - 1;
-        const frontMatterHtml = yaml ? `<div data-source-line="1" data-source-line-end="${sourceLineOffset}">${renderFrontMatterHtml(yaml)}</div>` : '';
+        const suppressFrontMatter = windowLine > 0 || options.windowStartsAfterByteZero === true;
+        const fm = suppressFrontMatter ? { yaml: null, body: text, closingLine: undefined } : extractFrontMatter(text);
+        const { yaml, body } = fm;
+        const sourceLineOffset = windowLine + (body.length === 0 && fm.closingLine !== undefined
+            ? fm.closingLine
+            : text.slice(0, text.length - body.length).split(/\r\n|\r|\n/).length - 1);
+        const frontMatterEndLine = fm.closingLine ?? sourceLineOffset;
+        const frontMatterHtml = yaml ? `<div data-source-line="1" data-source-line-end="${frontMatterEndLine}">${renderFrontMatterHtml(yaml)}</div>` : '';
 
         const parser = buildMd(options.enableTypst !== false);
         const largePreview = options.context === 'quicklook' && body.length > LARGE_DOCUMENT_CHARS;
@@ -1898,6 +1964,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             if (following) outputDiv.prepend(...slice); else outputDiv.append(...slice);
             const sliceRoots = slice.filter((node): node is Element => node instanceof Element);
             prepareRenderedImages(sliceRoots, options);
+            disposeSVGZoom?.extend(sliceRoots);
             blockCopy?.extend(sliceRoots);
             if (showLineNumbers) addLineNumbersToCodeBlocks(sliceRoots);
         }
@@ -1907,7 +1974,10 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             if (toc) toc.render(buildHeadingTree(headings.map(({ level, text, id }): HeadingNode => ({ level, text, id, children: [] }))));
             await nextTask();
             if (!isCurrent()) return;
-            disposeSVGZoom?.(); disposeSVGZoom = installSVGZoom(outputDiv);
+            // Extend existing SVG zoom registration instead of tearing down active hosts (which would
+            // remove an SVG currently opened in Diagram Focus from the document and export) (W8-01).
+            if (disposeSVGZoom) disposeSVGZoom.extend([outputDiv]);
+            else disposeSVGZoom = installSVGZoom(outputDiv);
             disposeSelectionCopy?.(); disposeSelectionCopy = installSelectionCopy(outputDiv, feedbackGeneration(), options);
         }
 
@@ -2012,7 +2082,8 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         abortReadingRender();
         logToSwift(`[renderMarkdown:${callId}] ERROR`);
         clearAuxiliaryUIOnFailure(outputDiv);
-        outputDiv.innerHTML = `<div class="render-error"><h3>${rendererLabels().renderingError}</h3><pre>${escapeHtml(String(e))}</pre></div>`;
+        const labels = rendererLabels();
+        outputDiv.innerHTML = `<div class="render-error"><h3>${escapeHtml(labels.renderingError)}</h3><p class="render-error-guidance">${escapeHtml(labels.renderingErrorGuidance)}</p><details class="render-error-details"><summary>${escapeHtml(labels.technicalDetails)}</summary><pre>${escapeHtml(String(e))}</pre></details></div>`;
         const errNode = outputDiv.querySelector('.render-error');
         if (errNode) markRendererOwned(errNode, 'error-node');
         publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
@@ -2139,9 +2210,12 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
         blockquoteCollapse?.reset();
         updateReadingControlsLayout();
-        const prefix = windowLine > 0 ? { yaml: null, body: text } : extractFrontMatter(text);
+        const suppressFrontMatter = windowLine > 0 || options.windowStartsAfterByteZero === true;
+        const prefix = suppressFrontMatter ? { yaml: null, body: text, closingLine: undefined } : extractFrontMatter(text);
         const sourceTokens = getSourceParser(options.enableEmoji !== false).parse(prefix.body, {});
-        const offset = windowLine + text.slice(0, text.length - prefix.body.length).split(/\r\n|\r|\n/).length - 1;
+        const offset = windowLine + (prefix.body.length === 0 && prefix.closingLine !== undefined
+            ? prefix.closingLine
+            : text.slice(0, text.length - prefix.body.length).split(/\r\n|\r|\n/).length - 1);
         for (const token of sourceTokens) {
             if (token.type !== 'heading_open' || !token.map) continue;
             const id = token.attrGet('id');
@@ -2164,7 +2238,8 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         abortReadingRender();
         logToSwift('JS Error during source rendering');
         clearAuxiliaryUIOnFailure(outputDiv);
-        outputDiv.innerHTML = `<div class="source-render-error"><h3>${rendererLabels().sourceRenderingError}</h3><pre>${escapeHtml(String(e))}</pre></div>`;
+        const labels = rendererLabels();
+        outputDiv.innerHTML = `<div class="source-render-error"><h3>${escapeHtml(labels.sourceRenderingError)}</h3><p class="render-error-guidance">${escapeHtml(labels.sourceRenderingErrorGuidance)}</p><details class="render-error-details"><summary>${escapeHtml(labels.technicalDetails)}</summary><pre>${escapeHtml(String(e))}</pre></details></div>`;
         const errNode = outputDiv.querySelector('.source-render-error');
         if (errNode) markRendererOwned(errNode, 'error-node');
         publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
@@ -2371,10 +2446,35 @@ window.adjustFontSize = function (delta: number) {
     }
 };
 
+window.isSearchBlockedByOverlay = function (): boolean {
+    return !!(helpOverlay?.isOpen() || isDiagramFocusOpen());
+};
+
+window.waitForSearchAvailable = function (timeoutMs = 60_000): Promise<boolean> {
+    if (!window.isSearchBlockedByOverlay()) return Promise.resolve(true);
+    const boundedMs = Math.max(0, Math.min(timeoutMs, 120_000));
+    return new Promise<boolean>(resolve => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const finish = (available: boolean) => {
+            if (settled) return;
+            settled = true;
+            if (timer !== undefined) clearTimeout(timer);
+            document.removeEventListener('flux-overlay-changed', onOverlayChange);
+            resolve(available);
+        };
+        const onOverlayChange = () => {
+            if (!window.isSearchBlockedByOverlay()) finish(true);
+        };
+        document.addEventListener('flux-overlay-changed', onOverlayChange);
+        timer = setTimeout(() => finish(!window.isSearchBlockedByOverlay()), boundedMs);
+    });
+};
+
 window.showSearch = function (): boolean {
     // Do not move focus behind an open modal dialog (Help or Diagram Focus); return false
     // so native callers know the search handoff was deferred rather than silently consumed (H7-08).
-    if (helpOverlay?.isOpen() || isDiagramFocusOpen()) return false;
+    if (window.isSearchBlockedByOverlay()) return false;
     if (!searchEngine || !searchUI || !searchUI.isMounted()) {
         searchEngine = new SearchEngine();
         searchUI = new SearchUI('search-container', searchEngine);

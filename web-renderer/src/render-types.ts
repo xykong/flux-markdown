@@ -30,6 +30,7 @@ export interface RenderOptions {
     followFile?: boolean;
     followAppendBase?: number;
     sourceLineStart?: number;
+    windowStartsAfterByteZero?: boolean;
     progressive?: boolean;
     documentGeneration?: string;
     renderVersion?: number;

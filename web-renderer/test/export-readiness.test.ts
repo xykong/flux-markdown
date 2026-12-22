@@ -3,11 +3,16 @@ import '../src/index';
 test('export readiness waits for pending images', async () => {
  document.body.innerHTML = '<div id="markdown-preview"><img src="test.png"></div>';
  const img = document.querySelector('img')!;
- Object.defineProperty(img, 'complete', {value: false});
+ let isComplete = false;
+ let natWidth = 0;
+ Object.defineProperty(img, 'complete', {get: () => isComplete, configurable: true});
+ Object.defineProperty(img, 'naturalWidth', {get: () => natWidth, configurable: true});
  let done = false;
  const wait = (window as any).waitForExportReady(1000).then(() => {done = true;});
  await new Promise(resolve => setTimeout(resolve, 0));
  expect(done).toBe(false);
+ isComplete = true;
+ natWidth = 24;
  img.dispatchEvent(new Event('load'));
  await wait;
  expect(done).toBe(true);

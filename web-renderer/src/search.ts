@@ -747,6 +747,12 @@ function hasLineBreakBetween(a: Node, b: Node, stopAt: Element): boolean {
     let cur = walker.nextNode();
     while (cur && cur !== b) {
         if (cur instanceof Element) {
+            // Treat renderer-owned removed-char spans inside a source line as zero-length gaps
+            // so current-source text split by a deletion (e.g. `cat<del>X</del>alog`) still matches `catalog` (W8-11).
+            if (cur.classList.contains('diff-char-removed') && isRendererOwned(cur, 'diff-marker')) {
+                cur = walker.nextNode();
+                continue;
+            }
             if (cur.tagName === 'BR' || cur.tagName === 'HR' || cur.matches(SKIP_ANCESTOR_SELECTOR) || !INLINE_ELEMENTS.has(cur.tagName)) {
                 return true;
             }

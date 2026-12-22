@@ -38,30 +38,39 @@ export function lineStart(text: string, line: number): number {
 
 /**
  * First line of the last top-level block in a token stream.
- * If the last top-level block is a paragraph immediately following a definition list (`dl_open`),
- * back up to the preceding `dl_open` because appending `: description` can merge the trailing
- * paragraph as a new `<dt>/<dd>` into that single `<dl>` (W7-11).
+ * - If the last top-level block is a paragraph immediately following a definition list (`dl_open`),
+ *   back up to the preceding `dl_open` because appending `: description` can merge the trailing
+ *   paragraph as a new `<dt>/<dd>` into that single `<dl>` (W7-11).
+ * - If the last top-level block starts directly on the next line after a preceding `paragraph_open`
+ *   with no separating blank line (e.g. a bare `#` heading, `-` list, or `---` hr on a partial last line),
+ *   back up to that preceding `paragraph_open` so appending characters that turn the line back into
+ *   ordinary paragraph text (e.g. `#` -> `#tag$`) reparses the merged paragraph (W8-02).
  */
 export function lastBlockLine(tokens: Array<{ type?: string; level: number; nesting: number; map: [number, number] | null }>): number | undefined {
-    let lastIndex = -1;
-    for (let index = tokens.length - 1; index >= 0; index--) {
-        const token = tokens[index];
+    const topLevel: Array<{ type?: string; map: [number, number] }> = [];
+    for (const token of tokens) {
         if (token.level === 0 && token.nesting !== -1 && token.map) {
-            lastIndex = index;
-            break;
+            topLevel.push({ type: token.type, map: token.map });
         }
     }
-    if (lastIndex < 0) return undefined;
-    if (tokens[lastIndex].type === 'paragraph_open') {
-        for (let prev = lastIndex - 1; prev >= 0; prev--) {
-            const token = tokens[prev];
-            if (token.level === 0 && token.nesting !== -1 && token.map) {
-                if (token.type === 'dl_open') return token.map[0];
-                break;
-            }
-        }
+    if (topLevel.length === 0) return undefined;
+    let idx = topLevel.length - 1;
+    if (idx > 0 && topLevel[idx].type === 'paragraph_open' && topLevel[idx - 1].type === 'dl_open') {
+        return topLevel[idx - 1].map[0];
     }
-    return tokens[lastIndex].map![0];
+    // Walk back across directly adjacent single-line blocks into an immediately preceding paragraph
+    // that has no blank line separating it from the trailing block (W8-02).
+    while (idx > 0) {
+        const cur = topLevel[idx];
+        const prev = topLevel[idx - 1];
+        if (cur.map[1] - cur.map[0] <= 1 && prev.map[1] === cur.map[0]) {
+            idx--;
+            if (prev.type === 'paragraph_open') break;
+            continue;
+        }
+        break;
+    }
+    return topLevel[idx].map[0];
 }
 
 /** The direct child that starts at a 1-based source line, searched from the end. */

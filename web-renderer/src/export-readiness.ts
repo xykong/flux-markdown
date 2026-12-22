@@ -415,9 +415,7 @@ export async function waitForExportReady(
                     continue;
                 }
                 if (!img.complete) {
-                    if (resolvedKey !== currentKey) {
-                        needsAnotherPass = true;
-                    }
+                    needsAnotherPass = true;
                     continue;
                 }
                 if (img.naturalWidth === 0 && img.naturalHeight === 0 && verifiedZeroWidthCandidate.get(img) !== currentKey) {

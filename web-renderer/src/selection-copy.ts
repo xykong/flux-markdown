@@ -222,7 +222,17 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
     }
     listen(document, 'keydown', event => {
         const key = event as KeyboardEvent;
-        if (key.key === 'Escape') { dismissPopup(); (document.activeElement as HTMLElement | null)?.blur(); }
+        // Ignore IME composition keys and already-handled shortcuts so Quick Look Find never loses focus (W8-13).
+        if (key.defaultPrevented || key.isComposing || key.keyCode === 229) return;
+        if (key.key === 'Escape') {
+            const active = document.activeElement as HTMLElement | null;
+            if (!tools.contains(active) && (editable(active) || editable(key.target as Node | null))) return;
+            if (tools.hidden && pendingID === undefined) return;
+            const focusedInsideTools = !!active && tools.contains(active);
+            dismissPopup();
+            if (focusedInsideTools) active?.blur();
+            return;
+        }
         if (tools.contains(key.target as Node) && ['ArrowLeft','ArrowRight','Home','End'].includes(key.key)) {
             const buttons = Array.from(tools.querySelectorAll('button'));
             const current = buttons.indexOf(document.activeElement as HTMLButtonElement);

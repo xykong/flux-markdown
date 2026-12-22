@@ -103,11 +103,17 @@ span.math-inline-overflow {
     user-select: text;
 }
 @media print {
-    span.math-inline-overflow {
+    span.math-inline-overflow:not([data-math-print-scale]) {
         display: inline;
         max-width: none;
         overflow: visible;
         vertical-align: baseline;
+    }
+    span.flux-math-source[data-math-print-scale] {
+        display: inline-block;
+        max-width: 100%;
+        vertical-align: middle;
+        overflow: visible !important;
     }
     div.flux-math-source {
         break-inside: avoid;
@@ -118,7 +124,7 @@ span.math-inline-overflow {
     .flux-math mjx-container > svg {
         overflow: visible !important;
     }
-    div.flux-math-source mjx-container > svg {
+    .flux-math-source mjx-container > svg {
         max-width: 100%;
         height: auto;
     }

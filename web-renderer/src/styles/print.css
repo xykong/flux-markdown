@@ -171,11 +171,10 @@
   body > div#help-overlay[role="dialog"],
   body > .help-toast,
   body > #link-status-bar,
-  .source-diff-line.diff-exiting,
-  .source-diff-line-num.diff-exiting,
-  .source-diff-line .diff-char-removed,
-  .source-diff-line-num .diff-gutter-badge,
-  .render-diff-deleted-marker {
+  #markdown-preview.source-mode .source-diff-line.diff-exiting,
+  #markdown-preview.source-mode .source-diff-line-num.diff-exiting,
+  #markdown-preview.source-mode .source-diff-line .diff-char-removed,
+  #markdown-preview.source-mode .source-diff-line-num .diff-gutter-badge {
     display: none !important;
   }
 

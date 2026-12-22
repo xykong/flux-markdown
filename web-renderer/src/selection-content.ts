@@ -91,10 +91,37 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         }
         const text = lines.slice(start - 1 - rendered.firstLine, end - rendered.firstLine).join('\n').replace(/\s+$/, '');
         // Reference links and images can depend on definitions outside this block.
-        // Convert the rendered selection so its destinations survive a standalone paste.
-        if (rendered.hasReferences && text.includes('[') && node.querySelector('a[href], img')) return undefined;
+        // Convert the rendered selection so its destinations survive a standalone paste,
+        // ignoring generated footnote reference/backref anchors which do not use link definitions (W8-03).
+        if (rendered.hasReferences && text.includes('[')) {
+            const hasNonFootnoteLinkOrImage = Array.from(node.querySelectorAll('a[href], img')).some(el => {
+                if (el.tagName !== 'A') return true;
+                return !el.closest('sup.footnote-ref') && !el.classList.contains('footnote-backref');
+            });
+            if (hasNonFootnoteLinkOrImage) return undefined;
+        }
         return text && wholly(node) ? text : undefined;
     }
+    const emittedInlineFootnoteIds = new Set<string>();
+    const findFootnoteItemById = (id: string): Element | null => {
+        if (!id) return null;
+        for (const li of Array.from(root.querySelectorAll('section.footnotes li.footnote-item'))) {
+            if (li.id === id) return li;
+        }
+        return null;
+    };
+    const inlineFootnoteMarkdown = (item: Element): string | null => {
+        const cloneItem = item.cloneNode(true) as HTMLElement;
+        cloneItem.querySelectorAll('a.footnote-backref, .error-feedback-controls, .block-copy-tools, .selection-copy-tools').forEach(el => el.remove());
+        cloneItem.querySelectorAll('[data-original-image-source]').forEach(img => {
+            if (img.tagName === 'IMG') {
+                const rel = relativeImageSource(img.getAttribute('data-original-image-source'));
+                if (rel) img.setAttribute('src', rel);
+            }
+        });
+        const body = converter.turndown(cloneItem).trim();
+        return body ? `^[${body}]` : null;
+    };
     function clone(node: Node, nested = false): Node | null {
         if (!range.intersectsNode(node)) return null;
         if (node.nodeType === Node.TEXT_NODE) {
@@ -128,11 +155,14 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                     const isInlineAlreadyRestoredInBody = (item: Element): boolean => {
                         if (item.getAttribute('data-footnote-inline') !== 'true') return false;
                         if (!item.id) return false;
+                        if (emittedInlineFootnoteIds.has(item.id)) return true;
                         const refLinks = Array.from(root.querySelectorAll('a[href]'))
                             .filter(a => a.getAttribute('href') === `#${item.id}` && !node.contains(a));
                         return refLinks.some(link => {
                             const hostBlock = link.closest('[data-source-line]');
-                            return !!hostBlock && range.intersectsNode(hostBlock) && wholly(hostBlock);
+                            // Only treat the inline footnote as restored in body when the host block
+                            // actually took exact source restoration via `blockSource` (W8-03).
+                            return !!hostBlock && range.intersectsNode(hostBlock) && blockSource(hostBlock) !== undefined;
                         });
                     };
 
@@ -247,6 +277,34 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                 return image;
             }
         }
+        // When converting a block containing footnote references (e.g. mixed with a reference link),
+        // preserve inline footnotes as `^[...]` and named references as `[^label]` instead of `[\[1\]](#fn1)` (W8-03).
+        if (!source && format === 'markdown' && node.matches('sup.footnote-ref')) {
+            const href = node.querySelector('a[href^="#"]')?.getAttribute('href') || '';
+            const targetId = href.slice(1);
+            const item = findFootnoteItemById(targetId);
+            if (item) {
+                if (item.getAttribute('data-footnote-inline') === 'true') {
+                    const inlineMd = inlineFootnoteMarkdown(item);
+                    if (inlineMd) {
+                        emittedInlineFootnoteIds.add(item.id);
+                        const span = document.createElement('span');
+                        span.textContent = inlineMd;
+                        span.dataset.selectionRaw = inlineMd;
+                        return span;
+                    }
+                } else {
+                    const label = item.getAttribute('data-footnote-label');
+                    if (label) {
+                        const refMd = `[^${label}]`;
+                        const span = document.createElement('span');
+                        span.textContent = refMd;
+                        span.dataset.selectionRaw = refMd;
+                        return span;
+                    }
+                }
+            }
+        }
         const math = originalMathSource(node);
         if (math !== undefined) {
             if (wholly(node)) {
@@ -331,6 +389,10 @@ converter.addRule('selection-source', {
 converter.addRule('selection-math', {
     filter: node => node.hasAttribute('data-selection-math'),
     replacement: (_content, node) => (node as HTMLElement).dataset.selectionMath || '',
+});
+converter.addRule('selection-raw', {
+    filter: node => node.hasAttribute('data-selection-raw'),
+    replacement: (_content, node) => (node as HTMLElement).dataset.selectionRaw || '',
 });
 converter.addRule('partial-selection-table', {
     filter: node => node.tagName === 'TABLE' && (!node.querySelector('tr > th') || !!node.querySelector('[data-selection-partial]')),

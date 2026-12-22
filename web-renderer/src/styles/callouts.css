@@ -195,6 +195,25 @@
     color: #c53030;
     margin: 8px 0;
 }
+.render-error-guidance {
+    margin: 6px 0 10px 0;
+    line-height: 1.5;
+}
+.render-error-details summary {
+    cursor: pointer;
+    font-size: 12px;
+    color: #718096;
+}
+.render-error-details pre {
+    margin: 8px 0 0 0;
+    padding: 10px 12px;
+    border-radius: 4px;
+    overflow-x: auto;
+    font-size: 12px;
+    white-space: pre-wrap;
+    background-color: #fed7d7;
+    color: #742a2a;
+}
 .mermaid-error-title { color: #c53030; font-weight: 600; margin-bottom: 8px; }
 .markdown-body .mermaid-error-message,
 .mermaid-error pre.mermaid-error-message { background-color: #fed7d7; color: #742a2a; padding: 12px; border-radius: 4px; overflow-x: auto; font-size: 13px; margin: 0 0 12px 0; white-space: pre-wrap; }
@@ -211,6 +230,8 @@
     border-color: #742a2a;
     color: #feb2b2;
 }
+[data-theme="dark"] .render-error-details summary { color: #8b949e; }
+[data-theme="dark"] .render-error-details pre { background-color: #3b1a1a; color: #feb2b2; }
 [data-theme="dark"] .mermaid-error-title { color: #feb2b2; }
 [data-theme="dark"] .markdown-body .mermaid-error-message,
 [data-theme="dark"] .mermaid-error pre.mermaid-error-message { background-color: #3b1a1a; color: #feb2b2; }
@@ -227,6 +248,8 @@
         border-color: #742a2a;
         color: #feb2b2;
     }
+    :root:not([data-theme="default"]) .render-error-details summary { color: #8b949e; }
+    :root:not([data-theme="default"]) .render-error-details pre { background-color: #3b1a1a; color: #feb2b2; }
     :root:not([data-theme="default"]) .mermaid-error-title { color: #feb2b2; }
     :root:not([data-theme="default"]) .markdown-body .mermaid-error-message,
     :root:not([data-theme="default"]) .mermaid-error pre.mermaid-error-message { background-color: #3b1a1a; color: #feb2b2; }
@@ -235,12 +258,6 @@
 }
 
 @media print {
-    #search-container,
-    [class*="toggle-btn"],
-    [class*="control-btn"] {
-        display: none !important;
-    }
-
     #markdown-preview {
         width: 100% !important;
         margin: 0 !important;

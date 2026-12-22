@@ -92,7 +92,10 @@ export function openDiagramFocus(host: HTMLElement): boolean {
             if(previousFocus?.isConnected)previousFocus.focus({preventScroll:true});
             else host.querySelector<HTMLElement>('[data-diagram-action="focus"]')?.focus({preventScroll:true});
         }
+        document.dispatchEvent(new CustomEvent('flux-overlay-changed'));
     };
-    fit();close.focus({preventScroll:true});return true;
+    fit();close.focus({preventScroll:true});
+    document.dispatchEvent(new CustomEvent('flux-overlay-changed'));
+    return true;
 }
 window.addEventListener('focusDiagram',event=>openDiagramFocus((event as CustomEvent<{host:HTMLElement}>).detail.host));

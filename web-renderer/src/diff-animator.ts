@@ -68,19 +68,20 @@ export function pruneDisconnectedDiffMarks(container?: HTMLElement): void {
 }
 
 export function clearOwnedDiffMarks(container: HTMLElement): boolean {
-  let removedMarks = false;
+  let removedStructuralMarks = false;
   // Remove ONLY renderer-owned diff markers (deleted markers, exiting rows, removed chars, gutter badges).
   container.querySelectorAll<HTMLElement>(
     '.render-diff-deleted-marker, .source-diff-line.diff-exiting, .source-diff-line-num.diff-exiting, .diff-char-removed, .diff-gutter-badge'
   ).forEach(el => {
     if (isRendererOwned(el, 'diff-marker')) {
-      if (el.querySelector('.search-highlight, .search-highlight-active')) removedMarks = true;
+      removedStructuralMarks = true;
       el.remove();
     }
   });
   // Unwrap renderer-owned added character spans while preserving child nodes (including active search marks) (W5-16).
   container.querySelectorAll<HTMLElement>('.diff-char-added').forEach(el => {
     if (isRendererOwned(el, 'diff-styled')) {
+      removedStructuralMarks = true;
       el.replaceWith(...Array.from(el.childNodes));
     }
   });
@@ -93,7 +94,7 @@ export function clearOwnedDiffMarks(container: HTMLElement): boolean {
       unmarkRendererOwned(el, 'diff-styled');
     }
   }
-  return removedMarks;
+  return removedStructuralMarks;
 }
 
 function escapeHtml(s: string): string {

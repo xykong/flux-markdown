@@ -3,6 +3,7 @@ import { shellElementById } from './reading-controls';
 import { buildCleanStaticSourceHTML, restoreDiffStyledElement } from './diff-animator';
 import { originalDisplayForCollapsedQuote } from './blockquote-collapse';
 import { escapeHtml } from './frontmatter';
+import { findElementByAnchorInRoot } from './anchor-navigation';
 import { parseSrcset, preservedSVGFragment, relativeImageSource, splitLocalImageSuffix } from './image-source';
 import { cloneWithOriginMap, isRendererOwned } from './renderer-owned';
 import { renderTSVTable } from './tsv';
@@ -313,28 +314,39 @@ function buildCleanPreviewClone(
         }
     });
 
-    // Rewrite internal `#slug` fragment links to the heading's safe DOM `id` when DOMPurify/shell
-    // collision protection prefixed the heading `id` (e.g. `#title` -> `#heading-title`, W03).
+    // Rewrite internal `#fragment` links using the same root-scoped anchor resolver as live navigation:
+    // preserve exact surviving IDs, remap DOMPurify/shell-prefixed `data-heading-slug` targets (W03),
+    // and rewrite unambiguous fuzzy spelling variants (e.g. `#Quick-Start` / `#quick_start` -> `#quick-start`) (W8-16).
+    const survivingIds = new Set<string>();
     const slugToId = new Map<string, string>();
-    clone.querySelectorAll<HTMLElement>('[id][data-heading-slug]').forEach(el => {
-        const slug = el.getAttribute('data-heading-slug');
+    clone.querySelectorAll<HTMLElement>('[id]').forEach(el => {
         const id = el.getAttribute('id');
+        if (id) survivingIds.add(id);
+        const slug = el.getAttribute('data-heading-slug');
         if (slug && id && slug !== id && !slugToId.has(slug)) {
             slugToId.set(slug, id);
         }
     });
-    if (slugToId.size > 0) {
-        clone.querySelectorAll<HTMLAnchorElement>('a[href^="#"]').forEach(link => {
-            const rawHref = link.getAttribute('href') || '';
-            const rawFrag = rawHref.slice(1);
-            let decoded = rawFrag;
-            try { decoded = decodeURIComponent(rawFrag); } catch { /* keep raw */ }
-            const mapped = slugToId.get(decoded) ?? slugToId.get(rawFrag);
-            if (mapped) {
-                link.setAttribute('href', `#${mapped}`);
-            }
-        });
-    }
+    clone.querySelectorAll<HTMLAnchorElement>('a[href^="#"]').forEach(link => {
+        const rawHref = link.getAttribute('href') || '';
+        const rawFrag = rawHref.slice(1);
+        if (!rawFrag) return;
+        let decoded = rawFrag;
+        try { decoded = decodeURIComponent(rawFrag); } catch { /* keep raw */ }
+        const slugMapped = slugToId.get(decoded) ?? slugToId.get(rawFrag);
+        if (slugMapped) {
+            link.setAttribute('href', `#${slugMapped}`);
+            return;
+        }
+        if (survivingIds.has(decoded) || survivingIds.has(rawFrag)) {
+            return;
+        }
+        const resolved = findElementByAnchorInRoot(decoded, clone, { unambiguousOnly: true });
+        const canonicalId = resolved?.getAttribute('id');
+        if (canonicalId) {
+            link.setAttribute('href', `#${canonicalId}`);
+        }
+    });
 
     // Preserve safe relative originals before stripping internal preview metadata attributes.
     const relativeOriginals = new WeakMap<Element, string>();
@@ -346,13 +358,15 @@ function buildCleanPreviewClone(
 
     // Strip internal preview metadata and any raw diagram source attributes so machine paths
     // or unpublished Vega data / Mermaid comments never leak into exported HTML.
-    clone.querySelectorAll('[data-original-image-source], [data-choose-image-folder], [data-vega-source], [data-mermaid-source], [data-typst-source], [data-flux-collapsed]').forEach(el => {
+    clone.querySelectorAll('[data-original-image-source], [data-choose-image-folder], [data-vega-source], [data-mermaid-source], [data-typst-source], [data-flux-collapsed], [data-footnote-label], [data-footnote-inline]').forEach(el => {
         el.removeAttribute('data-original-image-source');
         el.removeAttribute('data-choose-image-folder');
         el.removeAttribute('data-vega-source');
         el.removeAttribute('data-mermaid-source');
         el.removeAttribute('data-typst-source');
         el.removeAttribute('data-flux-collapsed');
+        el.removeAttribute('data-footnote-label');
+        el.removeAttribute('data-footnote-inline');
     });
 
     if (tokenizeLocalImages) {

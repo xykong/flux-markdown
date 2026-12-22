@@ -18,7 +18,10 @@ export type RendererLabels = {
     vegaError: string;
     emptyGraphvizSource: string;
     renderingError: string;
+    renderingErrorGuidance: string;
     sourceRenderingError: string;
+    sourceRenderingErrorGuidance: string;
+    technicalDetails: string;
     tsvColumn: string;
     tsvRecordTooLarge: string;
     tsvEmpty: string;
@@ -41,7 +44,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         vegaError: 'Vega error',
         emptyGraphvizSource: 'empty diagram source',
         renderingError: 'Rendering Error',
+        renderingErrorGuidance: 'This preview could not be rendered. Try reloading the document or reporting the problem.',
         sourceRenderingError: 'Source Rendering Error',
+        sourceRenderingErrorGuidance: 'Source view could not be rendered. Try reloading the document or reporting the problem.',
+        technicalDetails: 'Technical Details',
         tsvEmpty: 'Empty TSV file',
         tsvPreviewLimited: 'Preview limited to the readable TSV range.',
         imageNotFound: '⚠️ Couldn’t load image',
@@ -60,7 +66,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         vegaError: 'Vega 错误',
         emptyGraphvizSource: '图表源为空',
         renderingError: '渲染错误',
+        renderingErrorGuidance: '此预览未能完成渲染。请尝试重新加载文档或报告此问题。',
         sourceRenderingError: '源码渲染错误',
+        sourceRenderingErrorGuidance: '源码视图未能完成渲染。请尝试重新加载文档或报告此问题。',
+        technicalDetails: '技术详情',
         tsvEmpty: 'TSV 文件为空',
         tsvPreviewLimited: '预览仅显示可读取的 TSV 范围。',
         imageNotFound: '⚠️ 无法加载图片',
@@ -79,7 +88,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         vegaError: 'Vega-Fehler',
         emptyGraphvizSource: 'leere Diagrammquelle',
         renderingError: 'Renderfehler',
+        renderingErrorGuidance: 'Diese Vorschau konnte nicht gerendert werden. Lade das Dokument neu oder melde das Problem.',
         sourceRenderingError: 'Quellcode-Renderfehler',
+        sourceRenderingErrorGuidance: 'Die Quellcode-Ansicht konnte nicht gerendert werden. Lade das Dokument neu oder melde das Problem.',
+        technicalDetails: 'Technische Details',
         tsvEmpty: 'Leere TSV-Datei',
         tsvPreviewLimited: 'Vorschau auf den lesbaren TSV-Bereich begrenzt.',
         imageNotFound: '⚠️ Bild konnte nicht geladen werden',
@@ -98,7 +110,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         vegaError: 'Erreur Vega',
         emptyGraphvizSource: 'source de diagramme vide',
         renderingError: 'Erreur de rendu',
+        renderingErrorGuidance: 'Impossible d’afficher cet aperçu. Essayez de recharger le document ou de signaler le problème.',
         sourceRenderingError: 'Erreur de rendu du code source',
+        sourceRenderingErrorGuidance: 'Impossible d’afficher la vue source. Essayez de recharger le document ou de signaler le problème.',
+        technicalDetails: 'Détails techniques',
         tsvEmpty: 'Fichier TSV vide',
         tsvPreviewLimited: 'Aperçu limité à la plage TSV lisible.',
         imageNotFound: '⚠️ Impossible de charger l’image',
@@ -117,7 +132,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         vegaError: 'Error de Vega',
         emptyGraphvizSource: 'fuente de diagrama vacía',
         renderingError: 'Error de renderizado',
+        renderingErrorGuidance: 'No se pudo renderizar esta vista previa. Intenta recargar el documento o informar del problema.',
         sourceRenderingError: 'Error de renderizado del código fuente',
+        sourceRenderingErrorGuidance: 'No se pudo renderizar la vista de código fuente. Intenta recargar el documento o informar del problema.',
+        technicalDetails: 'Detalles técnicos',
         tsvEmpty: 'Archivo TSV vacío',
         tsvPreviewLimited: 'La vista previa está limitada al rango TSV legible.',
         imageNotFound: '⚠️ No se pudo cargar la imagen',
@@ -136,7 +154,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         vegaError: 'خطأ Vega',
         emptyGraphvizSource: 'مصدر المخطط فارغ',
         renderingError: 'خطأ في العرض',
+        renderingErrorGuidance: 'تعذر عرض هذه المعاينة. جرّب إعادة تحميل المستند أو الإبلاغ عن المشكلة.',
         sourceRenderingError: 'خطأ في عرض الشيفرة المصدرية',
+        sourceRenderingErrorGuidance: 'تعذر عرض الشيفرة المصدرية. جرّب إعادة تحميل المستند أو الإبلاغ عن المشكلة.',
+        technicalDetails: 'التفاصيل التقنية',
         tsvEmpty: 'ملف TSV فارغ',
         tsvPreviewLimited: 'المعاينة محدودة بنطاق TSV القابل للقراءة.',
         imageNotFound: '⚠️ تعذر تحميل الصورة',

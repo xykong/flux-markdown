@@ -278,7 +278,18 @@ export function finishReadingRender(saved?: ReadingState, preserved?: ReadingSta
     if(nextState)restoreReadingState(nextState);
     installNavigation();saveReadingState();
 }
-function same(a: ReadingState,b: ReadingState): boolean {return a.id===b.id && a.hash===b.hash && a.zoom===b.zoom && Math.abs(a.top-b.top)<3;}
+function same(a: ReadingState, b: ReadingState): boolean {
+    if (a.mode !== b.mode || a.id !== b.id || a.hash !== b.hash || a.zoom !== b.zoom) return false;
+    if (Math.abs(a.top - b.top) >= 3 || Math.abs(a.scrollY - b.scrollY) >= 3) return false;
+    // Distinguish jumps between identical unlabelled blocks by source line or block index (W8-15).
+    if (!a.id && !b.id) {
+        if (a.sourceLine !== undefined && b.sourceLine !== undefined) {
+            return a.sourceLine === b.sourceLine;
+        }
+        return a.index === b.index;
+    }
+    return true;
+}
 export function recordReadingJump(before: ReadingState, after: ReadingState): void {
     if(same(before,after))return;
     if(post('jump',{before,after}))return;

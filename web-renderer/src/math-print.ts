@@ -17,7 +17,29 @@ function measureMathSVGWidthPx(svg: SVGSVGElement, rootFontSizePx: number): numb
 }
 
 /**
- * Temporary semantic grouping AND local print-fit policy for overwide display equations (W7-15).
+ * Computes the printable available width for a math node by taking the minimum of the
+ * overall printable root width and any narrower ancestor container (such as a table cell,
+ * list item, or blockquote) so inline equations in narrow columns also fit cleanly (W8-10).
+ */
+function printableContainerWidthPx(node: HTMLElement, root: HTMLElement, fallbackWidthPx: number): number {
+    let available = fallbackWidthPx;
+    let cur = node.parentElement;
+    while (cur && cur !== root) {
+        if (/^(TD|TH|LI|BLOCKQUOTE|P)$/i.test(cur.tagName) && cur.clientWidth > 0) {
+            const st = typeof getComputedStyle === 'function' ? getComputedStyle(cur) : null;
+            const pad = (parseFloat(st?.paddingLeft || '') || 0) + (parseFloat(st?.paddingRight || '') || 0);
+            const inner = cur.clientWidth - pad;
+            if (Number.isFinite(inner) && inner > 0) {
+                available = Math.min(available, Math.max(80, inner));
+            }
+        }
+        cur = cur.parentElement;
+    }
+    return available;
+}
+
+/**
+ * Temporary semantic grouping AND local print-fit policy for overwide display AND inline equations (W7-15, W8-10).
  * Original DOM nodes and inline dimensions are completely restored when the returned undo runs.
  */
 export function prepareMathPrint(root: HTMLElement, printableWidthPx?: number): () => void {
@@ -32,38 +54,50 @@ export function prepareMathPrint(root: HTMLElement, printableWidthPx?: number): 
         ? printableWidthPx
         : Math.min(measuredRootWidth, PRINT_DEFAULT_CONTENT_WIDTH_PX);
 
-    root.querySelectorAll<HTMLElement>('div.flux-math-source').forEach(block => {
-        const svg = block.querySelector<SVGSVGElement>('mjx-container > svg');
+    root.querySelectorAll<HTMLElement>('div.flux-math-source, span.flux-math-source').forEach(node => {
+        const svg = node.querySelector<SVGSVGElement>('mjx-container > svg');
         if (!svg) return;
+        const isInline = node.tagName === 'SPAN';
+        const availableWidthPx = isInline ? printableContainerWidthPx(node, root, targetWidthPx) : targetWidthPx;
         const measuredPx = measureMathSVGWidthPx(svg, rootFontSizePx);
-        if (!Number.isFinite(measuredPx) || measuredPx <= targetWidthPx) return;
+        if (!Number.isFinite(measuredPx) || measuredPx <= availableWidthPx) return;
 
         const prevMaxWidth = svg.style.maxWidth;
         const prevWidth = svg.style.width;
         const prevHeight = svg.style.height;
-        const prevScaleAttr = block.getAttribute('data-math-print-scale');
-        const prevOverflowAttr = block.getAttribute('data-math-print-overflow');
+        const prevNodeDisplay = node.style.display;
+        const prevNodeMaxWidth = node.style.maxWidth;
+        const prevScaleAttr = node.getAttribute('data-math-print-scale');
+        const prevOverflowAttr = node.getAttribute('data-math-print-overflow');
 
-        const idealScale = targetWidthPx / measuredPx;
+        const idealScale = availableWidthPx / measuredPx;
         const appliedScale = Math.max(MIN_PRINT_READABLE_SCALE, idealScale);
         const fittedPx = Math.round(measuredPx * appliedScale * 100) / 100;
 
+        if (isInline) {
+            node.style.display = 'inline-block';
+            node.style.maxWidth = '100%';
+        }
         svg.style.width = `${fittedPx}px`;
         svg.style.maxWidth = '100%';
         svg.style.height = 'auto';
-        block.setAttribute('data-math-print-scale', appliedScale.toFixed(3));
+        node.setAttribute('data-math-print-scale', appliedScale.toFixed(3));
         if (idealScale < MIN_PRINT_READABLE_SCALE) {
-            block.setAttribute('data-math-print-overflow', 'true');
+            node.setAttribute('data-math-print-overflow', 'true');
         }
 
         styleRestores.push(() => {
             svg.style.maxWidth = prevMaxWidth;
             svg.style.width = prevWidth;
             svg.style.height = prevHeight;
-            if (prevScaleAttr === null) block.removeAttribute('data-math-print-scale');
-            else block.setAttribute('data-math-print-scale', prevScaleAttr);
-            if (prevOverflowAttr === null) block.removeAttribute('data-math-print-overflow');
-            else block.setAttribute('data-math-print-overflow', prevOverflowAttr);
+            if (isInline) {
+                node.style.display = prevNodeDisplay;
+                node.style.maxWidth = prevNodeMaxWidth;
+            }
+            if (prevScaleAttr === null) node.removeAttribute('data-math-print-scale');
+            else node.setAttribute('data-math-print-scale', prevScaleAttr);
+            if (prevOverflowAttr === null) node.removeAttribute('data-math-print-overflow');
+            else node.setAttribute('data-math-print-overflow', prevOverflowAttr);
         });
     });
 

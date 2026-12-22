@@ -44,6 +44,74 @@ export function findElementByExactId(elementId: string): HTMLElement | null {
 }
 
 /**
+ * Root-scoped multi-level anchor matching shared by live navigation and standalone HTML export (W8-16).
+ * When `unambiguousOnly` is true, fuzzy levels (2–5) only return a match when every matching element
+ * at the winning level points to a single canonical surviving `id`.
+ */
+export function findElementByAnchorInRoot(
+    anchorId: string,
+    scope: ParentNode,
+    options?: { unambiguousOnly?: boolean }
+): HTMLElement | null {
+    if (!anchorId) return null;
+    const unambiguousOnly = options?.unambiguousOnly === true;
+    const allElementsWithAnchor = Array.from(scope.querySelectorAll<HTMLElement>('[id], [data-heading-slug]'));
+
+    // Level 1a: exact data-heading-slug match (preserves authored `#title` / `#heading-title` semantics).
+    const slugMatches = allElementsWithAnchor.filter(el => el.getAttribute('data-heading-slug') === anchorId);
+    if (slugMatches.length > 0) {
+        if (!unambiguousOnly) return slugMatches[0];
+        const ids = new Set(slugMatches.map(el => el.getAttribute('id')).filter((id): id is string => !!id));
+        return ids.size === 1 ? slugMatches[0] : null;
+    }
+
+    // Level 1b: exact id match inside scope.
+    if (scope === document || scope === shellElementById('markdown-preview')) {
+        const exactMatch = document.getElementById(anchorId);
+        if (exactMatch && (scope === document || (exactMatch !== scope && scope.contains(exactMatch)))) {
+            return exactMatch;
+        }
+    }
+    const idMatches = allElementsWithAnchor.filter(el => el.getAttribute('id') === anchorId);
+    if (idMatches.length > 0) {
+        return idMatches[0];
+    }
+
+    const resolveLevel = (predicate: (key: string) => boolean): HTMLElement | null | 'ambiguous' => {
+        const matches = allElementsWithAnchor.filter(el => elementAnchorKeys(el).some(predicate));
+        if (matches.length === 0) return null;
+        if (!unambiguousOnly) return matches[0];
+        const ids = new Set(matches.map(el => el.getAttribute('id')).filter((id): id is string => !!id));
+        if (ids.size === 1) return matches.find(el => !!el.getAttribute('id')) ?? null;
+        return 'ambiguous';
+    };
+
+    const level2Target = compressMultipleHyphens(anchorId);
+    const l2 = resolveLevel(key => compressMultipleHyphens(key) === level2Target);
+    if (l2 === 'ambiguous') return null;
+    if (l2) return l2;
+
+    const level3Target = unifyUnderscoreAndHyphen(compressMultipleHyphens(anchorId));
+    const l3 = resolveLevel(key => unifyUnderscoreAndHyphen(compressMultipleHyphens(key)) === level3Target);
+    if (l3 === 'ambiguous') return null;
+    if (l3) return l3;
+
+    // Level 4: strip all hyphens (handles anchors omitting hyphens at CJK/ASCII boundaries)
+    const level4Target = stripHyphens(anchorId);
+    const l4 = resolveLevel(key => stripHyphens(key) === level4Target);
+    if (l4 === 'ambiguous') return null;
+    if (l4) return l4;
+
+    // Level 5: strip all hyphens and underscores
+    const level5Target = stripHyphensAndUnderscores(anchorId);
+    const l5 = resolveLevel(key => stripHyphensAndUnderscores(key) === level5Target);
+    if (l5 === 'ambiguous') return null;
+    if (l5) return l5;
+
+    return null;
+}
+
+/**
  * Preview-scoped multi-level anchor matching.
  * Restricts lookups to `#markdown-preview` when present so ordinary document headings
  * (such as "Search Container" or "Reading Controls") never collide with application chrome IDs,
@@ -52,45 +120,5 @@ export function findElementByExactId(elementId: string): HTMLElement | null {
 export function findElementByAnchor(anchorId: string): HTMLElement | null {
     if (!anchorId) return null;
     const previewRoot = shellElementById('markdown-preview');
-    const scope: ParentNode = previewRoot ?? document;
-
-    const allElementsWithAnchor = Array.from(scope.querySelectorAll<HTMLElement>('[id], [data-heading-slug]'));
-
-    // Level 1a: exact data-heading-slug match (preserves authored `#title` / `#heading-title` semantics).
-    for (const element of allElementsWithAnchor) {
-        if (element.getAttribute('data-heading-slug') === anchorId) return element;
-    }
-
-    // Level 1b: exact id match inside preview scope.
-    const exactMatch = document.getElementById(anchorId);
-    if (exactMatch && (!previewRoot || (exactMatch !== previewRoot && previewRoot.contains(exactMatch)))) {
-        return exactMatch;
-    }
-    for (const element of allElementsWithAnchor) {
-        if (element.getAttribute('id') === anchorId) return element;
-    }
-
-    const level2Target = compressMultipleHyphens(anchorId);
-    for (const element of allElementsWithAnchor) {
-        if (elementAnchorKeys(element).some(key => compressMultipleHyphens(key) === level2Target)) return element;
-    }
-
-    const level3Target = unifyUnderscoreAndHyphen(compressMultipleHyphens(anchorId));
-    for (const element of allElementsWithAnchor) {
-        if (elementAnchorKeys(element).some(key => unifyUnderscoreAndHyphen(compressMultipleHyphens(key)) === level3Target)) return element;
-    }
-
-    // Level 4: strip all hyphens (handles anchors omitting hyphens at CJK/ASCII boundaries)
-    const level4Target = stripHyphens(anchorId);
-    for (const element of allElementsWithAnchor) {
-        if (elementAnchorKeys(element).some(key => stripHyphens(key) === level4Target)) return element;
-    }
-
-    // Level 5: strip all hyphens and underscores
-    const level5Target = stripHyphensAndUnderscores(anchorId);
-    for (const element of allElementsWithAnchor) {
-        if (elementAnchorKeys(element).some(key => stripHyphensAndUnderscores(key) === level5Target)) return element;
-    }
-
-    return null;
+    return findElementByAnchorInRoot(anchorId, previewRoot ?? document);
 }

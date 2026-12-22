@@ -652,7 +652,9 @@ export class HelpOverlay {
         this.toastEl?.remove();
         this.toastEl = null;
         this.previousFocus = null;
+        const wasVisible = this.isVisible;
         this.isVisible = false;
+        if (wasVisible) document.dispatchEvent(new CustomEvent('flux-overlay-changed'));
     }
 
     public show(): void {
@@ -681,6 +683,7 @@ export class HelpOverlay {
 
         const closeBtn = this.overlayEl.querySelector<HTMLElement>('#help-overlay-close');
         closeBtn?.focus();
+        document.dispatchEvent(new CustomEvent('flux-overlay-changed'));
     }
 
     public hide(): void {
@@ -693,6 +696,7 @@ export class HelpOverlay {
         if (toRestore && toRestore.isConnected && typeof toRestore.focus === 'function') {
             toRestore.focus();
         }
+        document.dispatchEvent(new CustomEvent('flux-overlay-changed'));
     }
 
     public toggle(): void {
