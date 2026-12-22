@@ -8,6 +8,9 @@ final class IncidentDraft {
     var customDiagnostics: String? = nil
     var textEditRevision: UInt64 = 0
     var diagnosticsEditRevision: UInt64 = 0
+    /// Separate revision tracking diagnostic *content* edits/resets/regenerations independently
+    /// from the `includeDiagnostics` opt-in/opt-out choice revision (H11-01).
+    var diagnosticsContentRevision: UInt64 = 0
     var explicitDiagnosticsChoice = false
     var requiresDiagnosticsReview = false
     var materialRevision: UInt64 = 0
@@ -291,9 +294,15 @@ enum ErrorFeedback {
                     }
                     if diagnosticsShouldApply {
                         existing.includeDiagnostics = incoming.includeDiagnostics
-                        existing.customDiagnostics = incoming.customDiagnostics
                         existing.diagnosticsEditRevision = max(existing.diagnosticsEditRevision, incoming.diagnosticsEditRevision)
                         existing.explicitDiagnosticsChoice = existing.explicitDiagnosticsChoice || incoming.explicitDiagnosticsChoice
+                    }
+                    // Apply diagnostic content independently from the inclusion choice so Reset Diagnostics
+                    // / Clear History updates propagate even when an explicit inclusion choice exists (H11-01).
+                    if incoming.diagnosticsContentRevision > existing.diagnosticsContentRevision
+                        || (incoming.diagnosticsContentRevision == existing.diagnosticsContentRevision && diagnosticsShouldApply) {
+                        existing.customDiagnostics = incoming.customDiagnostics
+                        existing.diagnosticsContentRevision = max(existing.diagnosticsContentRevision, incoming.diagnosticsContentRevision)
                     }
                     existing.materialRevision = max(existing.materialRevision &+ 1, incoming.materialRevision)
                     existing.explicitMaterialSelection = true
@@ -326,6 +335,7 @@ enum ErrorFeedback {
                     existing.includeDiagnostics = incoming.includeDiagnostics
                     existing.customDiagnostics = incoming.customDiagnostics
                     existing.diagnosticsEditRevision = incoming.diagnosticsEditRevision
+                    existing.diagnosticsContentRevision = incoming.diagnosticsContentRevision
                     existing.explicitDiagnosticsChoice = incoming.explicitDiagnosticsChoice
                     existing.requiresDiagnosticsReview = incoming.requiresDiagnosticsReview
                     existing.includeDocument = incoming.includeDocument
@@ -895,6 +905,11 @@ final class RendererErrorRegistry {
     /// `domCommitted` message can never promote a timed-out reload (Q7-04).
     func discardStagedDocument(generation: String) {
         guard stagedScope?.uuidString == generation else { return }
+        discardAllStagedDocuments()
+    }
+
+    /// Discards any uncommitted staged scope (e.g. on WebContent process termination, H11-08).
+    func discardAllStagedDocuments() {
         stagedScope = nil
         stagedSourceContext = nil
         stagedSourceLineOffset = nil

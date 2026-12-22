@@ -573,3 +573,16 @@
 "Retry Reading Attachments" = "إعادة محاولة قراءة المرفقات";
 "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem." = "تم حفظ تفضيلاتك والاحتفاظ بملف سجل التشخيص الحالي دون تغيير. يمكنك إعادة التشغيل الآن أو الإبلاغ عن هذه المشكلة.";
 "diagnostic history" = "سجل التشخيص";
+
+/* Round 11 Host App & CLI */
+"Checking usage statistics preference…" = "جارٍ التحقق من تفضيل إحصاءات الاستخدام…";
+"Could not deliver reply notification. Check notification settings or try again." = "تعذر تسليم إشعار الرد. تحقق من إعدادات الإشعارات أو أعد المحاولة.";
+"Could not jump to the requested position in this document. Try again." = "تعذر الانتقال إلى الموضع المطلوب في هذا المستند. أعد المحاولة.";
+"Could not open Extension Settings. Open System Settings > Login Items & Extensions manually." = "تعذر فتح إعدادات الملحقات. افتح «إعدادات النظام > عناصر تسجيل الدخول والملحقات» يدويًا.";
+"Open Extension Settings…" = "فتح إعدادات الملحقات…";
+"Open on GitHub" = "فتح على GitHub";
+"Quick Look repair failed and could not restore your previous disabled Quick Look extension setting. Open Extension Settings to check or disable it." = "فشل إصلاح Quick Look وتعذرت استعادة إعداد ملحق Quick Look المعطّل سابقًا. افتح إعدادات الملحقات للتحقق منه أو تعطيله.";
+"Saved an earlier snapshot of your report. Save again to include your latest edits." = "تم حفظ لقطة سابقة من تقريرك. احفظ مرة أخرى لتضمين أحدث تعديلاتك.";
+"The linked heading or line could not be found in this document." = "تعذر العثور على العنوان أو السطر المرتبط في هذا المستند.";
+"The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it." = "تغيّر ملف ZIP المحفوظ أو لم يعد متاحًا. احفظ ملف ZIP جديدًا قبل إظهاره.";
+"This Issue has too many comments to sync automatically. Open it on GitHub to check for newer replies." = "يحتوي هذا الـ Issue على عدد كبير جدًا من التعليقات لمزامنتها تلقائيًا. افتحه على GitHub للتحقق من الردود الأحدث.";

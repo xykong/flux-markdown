@@ -578,3 +578,16 @@
 "Retry Reading Attachments" = "Retry Reading Attachments";
 "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem." = "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem.";
 "diagnostic history" = "diagnostic history";
+
+/* Round 11 Host App & CLI */
+"Checking usage statistics preference…" = "Checking usage statistics preference…";
+"Could not deliver reply notification. Check notification settings or try again." = "Could not deliver reply notification. Check notification settings or try again.";
+"Could not jump to the requested position in this document. Try again." = "Could not jump to the requested position in this document. Try again.";
+"Could not open Extension Settings. Open System Settings > Login Items & Extensions manually." = "Could not open Extension Settings. Open System Settings > Login Items & Extensions manually.";
+"Open Extension Settings…" = "Open Extension Settings…";
+"Open on GitHub" = "Open on GitHub";
+"Quick Look repair failed and could not restore your previous disabled Quick Look extension setting. Open Extension Settings to check or disable it." = "Quick Look repair failed and could not restore your previous disabled Quick Look extension setting. Open Extension Settings to check or disable it.";
+"Saved an earlier snapshot of your report. Save again to include your latest edits." = "Saved an earlier snapshot of your report. Save again to include your latest edits.";
+"The linked heading or line could not be found in this document." = "The linked heading or line could not be found in this document.";
+"The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it." = "The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it.";
+"This Issue has too many comments to sync automatically. Open it on GitHub to check for newer replies." = "This Issue has too many comments to sync automatically. Open it on GitHub to check for newer replies.";

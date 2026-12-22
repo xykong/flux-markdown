@@ -31,7 +31,10 @@ struct WindowAccessor: NSViewRepresentable {
         binding.store?.discard(for: binding.url, id: binding.id, canonicalPath: binding.canonicalPath)
     }
 
-    static func invalidatePendingFrameApplications(for window: NSWindow) {
+    static func invalidatePendingFrameApplications(for window: NSWindow, matchingVersion expectedVersion: NSUUID? = nil) {
+        if let expectedVersion {
+            guard frameVersions.object(forKey: window) == expectedVersion else { return }
+        }
         frameVersions.setObject(NSUUID(), forKey: window)
     }
 
@@ -178,9 +181,12 @@ struct WindowAccessor: NSViewRepresentable {
                 startupPhase = .applyingDefault
                 Self.applyDefaultFrame(to: window)
             }
+            // Capture the active frame version owned by this attachment so close/dismantle cancels
+            // only this coordinator's delayed reapplications without breaking a newer owner (H11-34).
+            let attachedFrameVersion = Self.frameVersions.object(forKey: window)
             // Start observing changes
             context.coordinator.currentFileURL = fileURL
-            context.coordinator.monitor(window: window, startupPhase: startupPhase)
+            context.coordinator.monitor(window: window, startupPhase: startupPhase, ownedFrameVersion: attachedFrameVersion)
         }
         return view
     }
@@ -195,7 +201,9 @@ struct WindowAccessor: NSViewRepresentable {
                 Self.clearDeferredSearchPlacement(for: window)
             }
             if let fileURL {
-                Self.applyPendingSearchPlacement(to: window, for: fileURL)
+                if Self.applyPendingSearchPlacement(to: window, for: fileURL) != nil {
+                    context.coordinator.adoptOwnedFrameVersion(Self.frameVersions.object(forKey: window))
+                }
             }
         }
     }
@@ -411,6 +419,7 @@ struct WindowAccessor: NSViewRepresentable {
         weak var window: NSWindow?
         var currentFileURL: URL?
         var observers: [NSObjectProtocol] = []
+        private var ownedFrameVersion: NSUUID?
         private var startupPhase: StartupPhase = .settled
         private var isFullScreenTransitionInProgress = false
         private var lastScreenID: UInt32?
@@ -422,18 +431,29 @@ struct WindowAccessor: NSViewRepresentable {
             stopMonitoring()
         }
 
+        func adoptOwnedFrameVersion(_ version: NSUUID?) {
+            ownedFrameVersion = version
+        }
+
         func stopMonitoring() {
             observers.forEach { NotificationCenter.default.removeObserver($0) }
             observers.removeAll()
             if let window {
                 WindowAccessor.clearDeferredSearchPlacement(for: window)
+                // Cancel delayed frame reapplications owned by this coordinator on close/dismantle
+                // without invalidating a newer coordinator's placement on a reused window (H11-34).
+                if let version = ownedFrameVersion {
+                    WindowAccessor.invalidatePendingFrameApplications(for: window, matchingVersion: version)
+                }
             }
+            ownedFrameVersion = nil
             window = nil
         }
         
-        func monitor(window: NSWindow, startupPhase: StartupPhase) {
+        func monitor(window: NSWindow, startupPhase: StartupPhase, ownedFrameVersion: NSUUID? = nil) {
             stopMonitoring()
             self.window = window
+            self.ownedFrameVersion = ownedFrameVersion ?? WindowAccessor.frameVersions.object(forKey: window)
             self.startupPhase = startupPhase
             self.lastScreenID = WindowAccessor.screenIdentifier(for: window.screen)
             
@@ -498,6 +518,7 @@ struct WindowAccessor: NSViewRepresentable {
                        let targetURL = self?.currentFileURL ?? WindowAccessor.deferredSearchPlacements.object(forKey: window)?.url {
                         let applied = WindowAccessor.applyPendingSearchPlacement(to: window, for: targetURL)
                         if let applied {
+                            self?.adoptOwnedFrameVersion(WindowAccessor.frameVersions.object(forKey: window))
                             self?.startupPhase = .restoring(targetFrame: applied)
                         }
                     }
@@ -510,7 +531,9 @@ struct WindowAccessor: NSViewRepresentable {
                     guard let window,
                           let binding = WindowAccessor.deferredSearchPlacements.object(forKey: window) else { return }
                     let targetURL = self?.currentFileURL ?? binding.url
-                    _ = WindowAccessor.applyPendingSearchPlacement(to: window, for: targetURL)
+                    if WindowAccessor.applyPendingSearchPlacement(to: window, for: targetURL) != nil {
+                        self?.adoptOwnedFrameVersion(WindowAccessor.frameVersions.object(forKey: window))
+                    }
                 }
             })
 

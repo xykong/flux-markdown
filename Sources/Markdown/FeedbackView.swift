@@ -18,6 +18,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let includeDiagnostics: Bool
         let notesEditRevision: UInt64
         let diagnosticsEditRevision: UInt64
+        let diagnosticsContentRevision: UInt64
         let explicitDiagnosticsChoice: Bool
         let userEditedDiagnostics: Bool
     }
@@ -49,7 +50,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             if !isRestoringOrResetting && oldValue != diagnostics {
                 if !isApplyingGeneratedDiagnostics && hasInitializedDiagnostics {
                     userEditedDiagnostics = true
-                    diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
+                    diagnosticsContentRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
                     notifyOpenMaterialsWindow()
                 }
             }
@@ -62,7 +63,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     private var isApplyingGeneratedDiagnostics = false
     var notesEditRevision: UInt64 = 0
     var diagnosticsEditRevision: UInt64 = 0
+    var diagnosticsContentRevision: UInt64 = 0
     var explicitDiagnosticsChoice = false
+    private var latestSaveRequestID: UInt64 = 0
     private(set) var diagnosticRequestGeneration: UInt64 = 0
     /// Tracks the last auto-generated diagnostic snapshot so Clear Settings History and late async
     /// Quick Look checks never overwrite manual edits—including deleting all text to `""` (H7-15, H8-26).
@@ -90,6 +93,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
     @discardableResult
     func applyGeneratedDiagnostics(_ generated: String) -> (incidentID: UUID, generation: UInt64) {
+        let changed = (diagnostics != generated) || userEditedDiagnostics || !hasInitializedDiagnostics
         isApplyingGeneratedDiagnostics = true
         diagnosticRequestGeneration &+= 1
         lastGeneratedDiagnostics = generated
@@ -97,6 +101,12 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         hasInitializedDiagnostics = true
         userEditedDiagnostics = false
         isApplyingGeneratedDiagnostics = false
+        if changed {
+            // Version generated/reset diagnostic content separately from the inclusion toggle
+            // and push to any open materials window immediately (H11-01).
+            diagnosticsContentRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
+            notifyOpenMaterialsWindow()
+        }
         return (trackingIncident.id, diagnosticRequestGeneration)
     }
 
@@ -111,10 +121,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         if let incidentID, trackingIncident.id != incidentID { return }
         if let generation, diagnosticRequestGeneration != generation { return }
         guard !userEditedDiagnostics, hasInitializedDiagnostics, diagnostics == expectedBase else { return }
+        let updated = expectedBase + summary
+        guard updated != diagnostics else { return }
         isApplyingGeneratedDiagnostics = true
-        lastGeneratedDiagnostics = expectedBase + summary
-        diagnostics = expectedBase + summary
+        lastGeneratedDiagnostics = updated
+        diagnostics = updated
         isApplyingGeneratedDiagnostics = false
+        diagnosticsContentRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
+        notifyOpenMaterialsWindow()
     }
 
     /// Applies the outcome of Clear Settings History without overwriting user-edited diagnostic notes (H7-15).
@@ -156,6 +170,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             incidentDraft.includeDiagnostics = archived.includeDiagnostics
             incidentDraft.customDiagnostics = archived.diagnostics
             incidentDraft.diagnosticsEditRevision = archived.diagnosticsEditRevision
+            incidentDraft.diagnosticsContentRevision = archived.diagnosticsContentRevision
             incidentDraft.explicitDiagnosticsChoice = archived.explicitDiagnosticsChoice
             return incidentDraft
         }
@@ -169,6 +184,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         incidentDraft.includeDiagnostics = includeDiagnostics
         incidentDraft.customDiagnostics = diagnostics
         incidentDraft.diagnosticsEditRevision = diagnosticsEditRevision
+        incidentDraft.diagnosticsContentRevision = diagnosticsContentRevision
         incidentDraft.explicitDiagnosticsChoice = explicitDiagnosticsChoice
         return incidentDraft
     }
@@ -213,7 +229,19 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let capturedIncidentID = trackingIncident.id
         let capturedNotesRev = notesEditRevision
         let capturedDiagRev = diagnosticsEditRevision
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let capturedDiagContentRev = diagnosticsContentRevision
+        latestSaveRequestID &+= 1
+        let saveReqID = latestSaveRequestID
+        // Serialize report saves per destination in confirmation order so an earlier slow save A
+        // can never replace a newer confirmed save B or overwrite current success status (H11-16).
+        DestinationPublicationQueue.shared.enqueueConfirmedWrite(to: url) { [weak self] isSuperseded, releaseQueue in
+            defer { releaseQueue() }
+            if isSuperseded() {
+                Task { @MainActor in
+                    completion?(false, false)
+                }
+                return
+            }
             let ok: Bool
             do {
                 try writer(snapshot, url)
@@ -224,10 +252,22 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             Task { @MainActor [weak self] in
                 var draftUnchanged = false
                 if let self, self.trackingIncident.id == capturedIncidentID {
-                    draftUnchanged = (self.notesEditRevision == capturedNotesRev && self.diagnosticsEditRevision == capturedDiagRev)
-                    self.status = feedbackText(ok
-                        ? "Report saved."
-                        : "Could not save the report. You can copy it instead.")
+                    draftUnchanged = (
+                        self.notesEditRevision == capturedNotesRev &&
+                        self.diagnosticsEditRevision == capturedDiagRev &&
+                        self.diagnosticsContentRevision == capturedDiagContentRev
+                    )
+                    if self.latestSaveRequestID == saveReqID {
+                        if ok {
+                            self.status = feedbackText(
+                                draftUnchanged
+                                    ? "Report saved."
+                                    : "Saved an earlier snapshot of your report. Save again to include your latest edits."
+                            )
+                        } else {
+                            self.status = feedbackText("Could not save the report. You can copy it instead.")
+                        }
+                    }
                 }
                 completion?(ok, draftUnchanged)
             }
@@ -253,6 +293,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         userEditedDiagnostics = false
         notesEditRevision = 0
         diagnosticsEditRevision = 0
+        diagnosticsContentRevision = 0
         explicitDiagnosticsChoice = false
         isApplyingGeneratedDiagnostics = false
         isRestoringOrResetting = false
@@ -270,6 +311,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 includeDiagnostics: includeDiagnostics,
                 notesEditRevision: notesEditRevision,
                 diagnosticsEditRevision: diagnosticsEditRevision,
+                diagnosticsContentRevision: diagnosticsContentRevision,
                 explicitDiagnosticsChoice: explicitDiagnosticsChoice,
                 userEditedDiagnostics: userEditedDiagnostics
             )
@@ -295,6 +337,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 includeDiagnostics: includeDiagnostics,
                 notesEditRevision: notesEditRevision,
                 diagnosticsEditRevision: diagnosticsEditRevision,
+                diagnosticsContentRevision: diagnosticsContentRevision,
                 explicitDiagnosticsChoice: explicitDiagnosticsChoice,
                 userEditedDiagnostics: userEditedDiagnostics
             )
@@ -311,6 +354,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         includeDiagnostics = target.includeDiagnostics
         notesEditRevision = target.notesEditRevision
         diagnosticsEditRevision = target.diagnosticsEditRevision
+        diagnosticsContentRevision = target.diagnosticsContentRevision
         explicitDiagnosticsChoice = target.explicitDiagnosticsChoice
         userEditedDiagnostics = target.userEditedDiagnostics
         hasInitializedDiagnostics = !target.diagnostics.isEmpty || target.userEditedDiagnostics

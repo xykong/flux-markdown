@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 /// Optional content-sharing UI. Nothing is uploaded by package preparation.
 final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSTextViewDelegate {
@@ -53,33 +54,69 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         var activeModeIndex: Int
         var includeDiagnostics: Bool
         var diagnosticsEditRevision: UInt64
+        var diagnosticsContentRevision: UInt64
         var explicitDiagnosticsChoice: Bool
         var customDiagnostics: String?
         var notes: String
         var textEditRevision: UInt64
+
+        var approximateByteSize: Int {
+            sampleSlot.text.utf8.count
+                + (documentSlot?.text.utf8.count ?? 0)
+                + (previousDocumentSlot?.text.utf8.count ?? 0)
+                + (customDiagnostics?.utf8.count ?? 0)
+                + notes.utf8.count
+        }
     }
 
+    private enum StatusMessageKind: Equatable {
+        case none
+        case preparingDocument
+        case key(String)
+    }
+
+    private static let maxPreservedEntryCount = 64
+    private static let maxPreservedByteBudget = 24 * 1024 * 1024
     private static var retained: [UUID: FeedbackMaterialWindow] = [:]
     private static var preservedStates: [UUID: PreservedMaterialState] = [:]
     private static var preservedOrder: [UUID] = []
     let draft: IncidentDraft
+    /// Explicit material handoff stays on the review panel (`review: true`).
     var reportHandler: (IncidentDraft) -> Void = { ErrorFeedback.report($0, review: true) }
+    /// One-action contextual route for material-handling failures (`review: false`, with fallback editor on launch failure, H11-19).
+    var failureReportHandler: ((IncidentDraft, Bool) -> Void)?
     var compressorURL = URL(fileURLWithPath: "/usr/bin/ditto")
     /// Injectable provider for live parent general-draft synchronization (H10-02).
     var liveParentDraftProvider: ((UUID) -> IncidentDraft?)?
+    /// Injectable ZIP writer hook for deterministic H11-02 destination-commit ordering tests.
+    var zipWriterForTesting: ((FeedbackReproduction.Package, URL, @escaping () -> Bool, @escaping () -> Bool) throws -> Void)?
+    /// Injectable Finder revealer hook for deterministic H11-02 Show ZIP verification tests.
+    var fileRevealerForTesting: ((URL) -> Void)?
 
     private let source = NSTextView()
     private let mode = NSPopUpButton()
+    private let disclosureLabel = NSTextField(wrappingLabelWithString: "")
+    private let chooseDocumentButton = NSButton(title: "", target: nil, action: nil)
+    private let chooseResourcesButton = NSButton(title: "", target: nil, action: nil)
+    private let removeResourcesButton = NSButton(title: "", target: nil, action: nil)
+    private let instructionsLabel = NSTextField(wrappingLabelWithString: "")
     private let include = NSButton(checkboxWithTitle: ErrorFeedback.text("Include diagnostics"), target: nil, action: nil)
     private let saveButton = NSButton(title: ErrorFeedback.text("Save Reproduction ZIP…"), target: nil, action: nil)
     private let showZIPButton = NSButton(title: ErrorFeedback.text("Show ZIP in Finder"), target: nil, action: nil)
     private let openPageButton = NSButton(title: ErrorFeedback.text("Open Feedback Page"), target: nil, action: nil)
     private let restoreDocumentButton = NSButton(title: ErrorFeedback.text("Restore Previous Document"), target: nil, action: nil)
+    private let failureControlsStack = NSStackView()
+    private let failureDisclosureLabel = NSTextField(wrappingLabelWithString: "")
+    private let includeFailureDiagnosticsCheckbox = NSButton(checkboxWithTitle: ErrorFeedback.text("Include diagnostics"), target: nil, action: nil)
     private let reportFailureButton = NSButton(title: ErrorFeedback.text("Report This Problem"), target: nil, action: nil)
+    private let reviewFailureButton = NSButton(title: ErrorFeedback.text("Review Feedback…"), target: nil, action: nil)
     private let status = NSTextField(wrappingLabelWithString: "")
     private let files = NSTextField(wrappingLabelWithString: "")
+    private var currentStatusKind: StatusMessageKind = .none
     private var lastFailureIncident: ErrorIncident?
+    private var lastFailureDraft: IncidentDraft?
     private(set) var packageURL: URL?
+    private var packageDigestSHA256: String?
     private var packageSelectionRevision: UInt64 = 0
     private var sampleSlot: MaterialSlot
     private var documentSlot: MaterialSlot?
@@ -89,6 +126,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private var zipOperationRevision: UInt64 = 0
     private var resourceSelectionRevision: UInt64 = 0
     private var handoffRevision: UInt64 = 0
+    private var languageCancellable: AnyCancellable?
     private final class FlippedDocumentView: NSView {
         override var isFlipped: Bool { true }
     }
@@ -130,14 +168,78 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     var isOpenPageEnabledForTesting: Bool { openPageButton.isEnabled }
     var isChoosingDocumentForTesting: Bool { isChoosingDocument }
     var canRestorePreviousDocumentForTesting: Bool { !restoreDocumentButton.isHidden && previousDocumentSlot != nil }
-    var isReportFailureVisibleForTesting: Bool { !reportFailureButton.isHidden && lastFailureIncident != nil }
+    var isReportFailureVisibleForTesting: Bool { !failureControlsStack.isHidden && lastFailureIncident != nil }
     var lastFailureIncidentForTesting: ErrorIncident? { lastFailureIncident }
+    var lastFailureDraftForTesting: IncidentDraft? { lastFailureDraft }
+    var packageURLForTesting: URL? { packageURL }
+    var resourceSelectionRevisionForTesting: UInt64 { resourceSelectionRevision }
+    func setSourceTextForTesting(_ text: String) {
+        source.string = text
+        commitCurrentEditorText()
+    }
+    func recordOperationFailureForTesting(_ incident: ErrorIncident) {
+        recordOperationFailure(incident)
+    }
+    static func registerRetainedForTesting(_ controller: FeedbackMaterialWindow) {
+        retained[controller.draft.incident.id] = controller
+    }
     func clickReportFailureForTesting() { reportLastFailure() }
+    func clickReviewFailureForTesting() { reviewLastFailure() }
+    func clickShowZIPForTesting() { showZIP() }
+    func setFailureDiagnosticsIncludedForTesting(_ enabled: Bool) {
+        includeFailureDiagnosticsCheckbox.state = enabled ? .on : .off
+        toggleFailureDiagnostics()
+    }
     static var retainedCountForTesting: Int { retained.count }
+    static var preservedStateCountForTesting: Int { preservedStates.count }
+    static var preservedTotalBytesForTesting: Int {
+        preservedStates.values.reduce(0) { $0 + $1.approximateByteSize }
+    }
     static func resetRetainedAndPreservedForTesting() {
         retained.removeAll()
         preservedStates.removeAll()
         preservedOrder.removeAll()
+    }
+
+    private func setStatus(_ kind: StatusMessageKind) {
+        currentStatusKind = kind
+        switch kind {
+        case .none:
+            status.stringValue = ""
+        case .preparingDocument:
+            status.stringValue = ErrorFeedback.text("Preparing current document…")
+        case .key(let key):
+            status.stringValue = ErrorFeedback.text(key)
+        }
+    }
+
+    /// Re-applies localized titles, controls, accessibility labels, status text, and layout direction
+    /// when the app's UI language changes (H11-37).
+    func applyLocalization() {
+        window?.title = ErrorFeedback.text("Attach Reproduction Materials…")
+        let lang = ErrorFeedback.preferenceProvider().uiLanguage
+        window?.contentView?.userInterfaceLayoutDirection = InterfaceLayoutDirection.appKit(for: lang)
+        disclosureLabel.stringValue = ErrorFeedback.text("Choose a sample or the complete document. Contents and selected resources may be public on GitHub. Review them before attaching. Creating a ZIP does not upload it.")
+        let selectedMode = mode.indexOfSelectedItem
+        mode.removeAllItems()
+        mode.addItems(withTitles: [ErrorFeedback.text("Failed fragment"), ErrorFeedback.text("Complete document")])
+        mode.selectItem(at: max(0, min(selectedMode, 1)))
+        chooseDocumentButton.title = ErrorFeedback.text("Choose Document…")
+        restoreDocumentButton.title = ErrorFeedback.text("Restore Previous Document")
+        source.setAccessibilityLabel(ErrorFeedback.text("Reproduction content"))
+        include.title = ErrorFeedback.text("Include diagnostics")
+        chooseResourcesButton.title = ErrorFeedback.text("Choose Referenced Resources…")
+        removeResourcesButton.title = ErrorFeedback.text("Remove Resources")
+        failureDisclosureLabel.stringValue = ErrorFeedback.disclosure
+        includeFailureDiagnosticsCheckbox.title = ErrorFeedback.text("Include diagnostics")
+        reportFailureButton.title = ErrorFeedback.text("Report This Problem")
+        reviewFailureButton.title = ErrorFeedback.text("Review Feedback…")
+        saveButton.title = ErrorFeedback.text("Save Reproduction ZIP…")
+        showZIPButton.title = ErrorFeedback.text("Show ZIP in Finder")
+        openPageButton.title = ErrorFeedback.text("Open Feedback Page")
+        instructionsLabel.stringValue = ErrorFeedback.text("Click Open Feedback Page to review your document in the feedback dialog, then upload it to FluxMarkdown’s attachment service before continuing to GitHub.")
+        updateFiles()
+        setStatus(currentStatusKind)
     }
 
     /// Synchronizes an already-open materials window immediately when its parent general report edits
@@ -149,43 +251,53 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private func preserveSlotsForIncident() {
         commitCurrentEditorText()
         let id = draft.incident.id
-        Self.preservedStates[id] = PreservedMaterialState(
+        let state = PreservedMaterialState(
             sampleSlot: sampleSlot,
             documentSlot: documentSlot,
             previousDocumentSlot: previousDocumentSlot,
             activeModeIndex: activeModeIndex,
             includeDiagnostics: draft.includeDiagnostics,
             diagnosticsEditRevision: draft.diagnosticsEditRevision,
+            diagnosticsContentRevision: draft.diagnosticsContentRevision,
             explicitDiagnosticsChoice: draft.explicitDiagnosticsChoice,
             customDiagnostics: draft.customDiagnostics,
             notes: draft.notes,
             textEditRevision: draft.textEditRevision
         )
+        Self.preservedStates[id] = state
         Self.preservedOrder.removeAll { $0 == id }
         Self.preservedOrder.append(id)
-        if Self.preservedOrder.count > 64 {
+        // Enforce both entry cap AND byte budget on archived slots so closed 20 MB documents never accumulate unboundedly (H11-20).
+        while Self.preservedOrder.count > Self.maxPreservedEntryCount {
             let evicted = Self.preservedOrder.removeFirst()
             Self.preservedStates.removeValue(forKey: evicted)
+        }
+        var totalBytes = Self.preservedStates.values.reduce(0) { $0 + $1.approximateByteSize }
+        while totalBytes > Self.maxPreservedByteBudget && Self.preservedOrder.count > 1 {
+            let evicted = Self.preservedOrder.removeFirst()
+            if let removed = Self.preservedStates.removeValue(forKey: evicted) {
+                totalBytes -= removed.approximateByteSize
+            }
         }
     }
 
     static func show(_ draft: IncidentDraft) {
         if let existing = retained[draft.incident.id] {
             existing.isClosed = false
+            existing.applyLocalization()
             existing.sync(from: draft)
             existing.showWindow(nil)
             NSApp.activate(ignoringOtherApps: true)
             existing.window?.makeKeyAndOrderFront(nil)
             return
         }
-        // Only evict genuinely closed windows (never miniaturized or hidden live windows) and
-        // preserve their edited slots in an incident-scoped archive before eviction (H10-50).
-        if retained.count >= 20,
-           let victim = retained.first(where: {
-               $0.value.isClosed && $0.value.window?.isVisible != true && $0.value.window?.isMiniaturized != true
-           }) {
-            victim.value.preserveSlotsForIncident()
-            retained.removeValue(forKey: victim.key)
+        // Prune all already-closed controllers before inserting a new one (H11-20).
+        let closedKeys = retained.compactMap { (key, controller) -> UUID? in
+            (controller.isClosed && controller.window?.isVisible != true && controller.window?.isMiniaturized != true) ? key : nil
+        }
+        for key in closedKeys {
+            retained[key]?.preserveSlotsForIncident()
+            retained.removeValue(forKey: key)
         }
         let controller = FeedbackMaterialWindow(draft)
         retained[draft.incident.id] = controller
@@ -206,7 +318,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 draft.includeDiagnostics = preserved.includeDiagnostics
                 draft.diagnosticsEditRevision = preserved.diagnosticsEditRevision
                 draft.explicitDiagnosticsChoice = preserved.explicitDiagnosticsChoice
+            }
+            if preserved.diagnosticsContentRevision > draft.diagnosticsContentRevision {
                 draft.customDiagnostics = preserved.customDiagnostics
+                draft.diagnosticsContentRevision = preserved.diagnosticsContentRevision
             }
             if preserved.textEditRevision > draft.textEditRevision {
                 draft.notes = preserved.notes
@@ -261,16 +376,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         outerScroll.documentView = documentContainer
 
         let stack = NSStackView(); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 10; stack.translatesAutoresizingMaskIntoConstraints = false
-        let disclosure = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Choose a sample or the complete document. Contents and selected resources may be public on GitHub. Review them before attaching. Creating a ZIP does not upload it."))
-        stack.addArrangedSubview(disclosure)
-        disclosure.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        stack.addArrangedSubview(disclosureLabel)
+        disclosureLabel.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         mode.addItems(withTitles: [ErrorFeedback.text("Failed fragment"), ErrorFeedback.text("Complete document")]); mode.target = self; mode.action = #selector(changeMaterialMode)
         mode.selectItem(at: activeModeIndex)
         stack.addArrangedSubview(mode)
-        let chooseRow = NSStackView(views: [
-            NSButton(title: ErrorFeedback.text("Choose Document…"), target: self, action: #selector(chooseDocument)),
-            restoreDocumentButton
-        ])
+        chooseDocumentButton.target = self; chooseDocumentButton.action = #selector(chooseDocument)
+        let chooseRow = NSStackView(views: [chooseDocumentButton, restoreDocumentButton])
         restoreDocumentButton.target = self
         restoreDocumentButton.action = #selector(restorePreviousDocument)
         restoreDocumentButton.isHidden = true
@@ -279,7 +391,6 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         source.isRichText = false; source.isVerticallyResizable = true; source.autoresizingMask = [.width]; source.textContainer?.widthTracksTextView = true
         source.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         source.delegate = self
-        source.setAccessibilityLabel(ErrorFeedback.text("Reproduction content"))
         source.string = activeSlot?.text ?? ""
         stack.addArrangedSubview(scroll)
         let editorMinHeight = scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 140)
@@ -288,19 +399,38 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         NSLayoutConstraint.activate([editorMinHeight, editorPreferredHeight, scroll.widthAnchor.constraint(equalTo: stack.widthAnchor)])
         include.target = self; include.action = #selector(toggleIncludeDiagnostics)
         include.state = draft.includeDiagnostics ? .on : .off; stack.addArrangedSubview(include)
-        let resourceActions = NSStackView(views: [NSButton(title: ErrorFeedback.text("Choose Referenced Resources…"), target: self, action: #selector(chooseResources)), NSButton(title: ErrorFeedback.text("Remove Resources"), target: self, action: #selector(removeResources))]); stack.addArrangedSubview(resourceActions)
+        chooseResourcesButton.target = self; chooseResourcesButton.action = #selector(chooseResources)
+        removeResourcesButton.target = self; removeResourcesButton.action = #selector(removeResources)
+        let resourceActions = NSStackView(views: [chooseResourcesButton, removeResourcesButton]); stack.addArrangedSubview(resourceActions)
         files.isSelectable = true; stack.addArrangedSubview(files); files.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         status.isSelectable = true; stack.addArrangedSubview(status); status.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        failureControlsStack.orientation = .vertical
+        failureControlsStack.alignment = .leading
+        failureControlsStack.spacing = 6
+        failureDisclosureLabel.font = .systemFont(ofSize: 11)
+        failureDisclosureLabel.textColor = .secondaryLabelColor
+        includeFailureDiagnosticsCheckbox.target = self
+        includeFailureDiagnosticsCheckbox.action = #selector(toggleFailureDiagnostics)
+        includeFailureDiagnosticsCheckbox.state = .on
         reportFailureButton.target = self
         reportFailureButton.action = #selector(reportLastFailure)
-        reportFailureButton.isHidden = true
-        stack.addArrangedSubview(reportFailureButton)
+        reviewFailureButton.target = self
+        reviewFailureButton.action = #selector(reviewLastFailure)
+        let failureButtonsRow = NSStackView(views: [reportFailureButton, reviewFailureButton])
+        failureButtonsRow.spacing = 8
+        failureControlsStack.addArrangedSubview(failureDisclosureLabel)
+        failureControlsStack.addArrangedSubview(includeFailureDiagnosticsCheckbox)
+        failureControlsStack.addArrangedSubview(failureButtonsRow)
+        failureControlsStack.isHidden = true
+        stack.addArrangedSubview(failureControlsStack)
+        failureDisclosureLabel.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
         saveButton.target = self; saveButton.action = #selector(saveZIP)
         showZIPButton.target = self; showZIPButton.action = #selector(showZIP)
         openPageButton.target = self; openPageButton.action = #selector(openPage)
         let actions = NSStackView(views: [saveButton, showZIPButton, openPageButton]); actions.orientation = .vertical; actions.alignment = .leading; stack.addArrangedSubview(actions)
-        let instructions = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Click Open Feedback Page to review your document in the feedback dialog, then upload it to FluxMarkdown’s attachment service before continuing to GitHub."))
-        stack.addArrangedSubview(instructions); instructions.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        stack.addArrangedSubview(instructionsLabel); instructionsLabel.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
         documentContainer.addSubview(stack)
         window.contentView!.addSubview(outerScroll)
@@ -315,39 +445,78 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             stack.topAnchor.constraint(equalTo: documentContainer.topAnchor, constant: 20),
             stack.bottomAnchor.constraint(equalTo: documentContainer.bottomAnchor, constant: -20)
         ])
+        applyLocalization()
+        languageCancellable = AppearancePreference.shared.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.applyLocalization()
+            }
         updateActionAvailability(); updateFiles(); window.center()
     }
     required init?(coder: NSCoder) { nil }
 
     private func recordOperationFailure(_ incident: ErrorIncident) {
         lastFailureIncident = incident
-        reportFailureButton.isHidden = false
-    }
-
-    private func clearOperationFailure() {
-        lastFailureIncident = nil
-        reportFailureButton.isHidden = true
-    }
-
-    @objc private func reportLastFailure() {
-        guard let incident = lastFailureIncident else { return }
         let failureDraft = IncidentDraft(incident)
         // Never include the selected material automatically when reporting a material-handling error (H10-49).
         failureDraft.includeDocument = false
         failureDraft.materialContext = nil
-        reportHandler(failureDraft)
+        failureDraft.includeDiagnostics = (includeFailureDiagnosticsCheckbox.state == .on)
+        lastFailureDraft = failureDraft
+        failureControlsStack.isHidden = false
+    }
+
+    private func clearOperationFailure() {
+        lastFailureIncident = nil
+        lastFailureDraft = nil
+        failureControlsStack.isHidden = true
+    }
+
+    @objc private func toggleFailureDiagnostics() {
+        lastFailureDraft?.includeDiagnostics = (includeFailureDiagnosticsCheckbox.state == .on)
+    }
+
+    @objc private func reportLastFailure() {
+        guard let failureDraft = lastFailureDraft else { return }
+        failureDraft.includeDiagnostics = (includeFailureDiagnosticsCheckbox.state == .on)
+        if let handler = failureReportHandler {
+            handler(failureDraft, false)
+            return
+        }
+        // One-action contextual route without compulsory local editor, falling back on browser launch failure (H11-19).
+        ErrorFeedback.report(failureDraft, review: false, failure: { failedDraft in
+            ErrorFeedback.showDraft(failedDraft, failed: true)
+        })
+    }
+
+    @objc private func reviewLastFailure() {
+        guard let failureDraft = lastFailureDraft else { return }
+        failureDraft.includeDiagnostics = (includeFailureDiagnosticsCheckbox.state == .on)
+        if let handler = failureReportHandler {
+            handler(failureDraft, true)
+            return
+        }
+        ErrorFeedback.report(failureDraft, review: true, failure: { failedDraft in
+            ErrorFeedback.showDraft(failedDraft, failed: true)
+        })
     }
 
     private func invalidatePendingZIP(clearStatusMessage: Bool = true) {
         let hadActiveOrPreparedZIP = (zipCommitArbiter != nil) || (packageURL != nil)
         zipOperationRevision &+= 1
-        zipCommitArbiter?.tryCancelBeforeCommit()
-        zipCommitArbiter = nil
+        if let arbiter = zipCommitArbiter {
+            if arbiter.tryCancelBeforeCommit() {
+                zipCommitArbiter = nil
+            }
+            // If `arbiter` is already `.committing`, keep it owned until its rename finishes (H11-02);
+            // DestinationPublicationQueue orders any subsequent Save right behind it cleanly.
+        }
         packageURL = nil
+        packageDigestSHA256 = nil
         packageSelectionRevision = 0
         updateActionAvailability()
         if clearStatusMessage && hadActiveOrPreparedZIP {
-            status.stringValue = ErrorFeedback.text("Selection changed. Save a new ZIP before attaching it on GitHub.")
+            setStatus(.key("Selection changed. Save a new ZIP before attaching it on GitHub."))
         }
     }
 
@@ -356,7 +525,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let hasSelection = activeSlot != nil && !busy
         saveButton.isEnabled = hasSelection && zipCommitArbiter == nil
         openPageButton.isEnabled = hasSelection
-        showZIPButton.isEnabled = !busy && packageURL != nil && packageSelectionRevision == resourceSelectionRevision
+        showZIPButton.isEnabled = !busy && packageURL != nil && packageDigestSHA256 != nil && packageSelectionRevision == resourceSelectionRevision
         // Keep Restore Previous Document available whenever a prior edited document is saved,
         // including across mode switches and cancelled pickers (H09).
         restoreDocumentButton.isHidden = (previousDocumentSlot == nil) || isChoosingDocument
@@ -366,8 +535,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         guard let activeToken = busyDocumentStatusToken else { return }
         if let token, activeToken != token { return }
         busyDocumentStatusToken = nil
-        if status.stringValue == ErrorFeedback.text("Preparing current document…") {
-            status.stringValue = ""
+        if currentStatusKind == .preparingDocument {
+            setStatus(.none)
         }
     }
 
@@ -390,7 +559,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 sampleSlot.text = source.string
                 activeModeIndex = 0
                 mode.selectItem(at: 0)
-                status.stringValue = ""
+                setStatus(.none)
             } else {
                 documentSlot = MaterialSlot(
                     text: source.string,
@@ -399,7 +568,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     displayName: "sample.md",
                     resources: []
                 )
-                status.stringValue = ErrorFeedback.text("Kept your existing fragment separately. Switch to Failed fragment to view it, or Restore Previous Document.")
+                setStatus(.key("Kept your existing fragment separately. Switch to Failed fragment to view it, or Restore Previous Document."))
             }
             updateActionAvailability()
             updateFiles()
@@ -447,27 +616,44 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 changed = true
             }
         }
-        let shouldAdoptDiagnostics: Bool
+        let shouldAdoptDiagnosticsChoice: Bool
         if incoming.diagnosticsEditRevision > draft.diagnosticsEditRevision {
-            shouldAdoptDiagnostics = true
+            shouldAdoptDiagnosticsChoice = true
         } else if incoming.diagnosticsEditRevision < draft.diagnosticsEditRevision {
-            shouldAdoptDiagnostics = false
+            shouldAdoptDiagnosticsChoice = false
         } else if draft.explicitDiagnosticsChoice {
-            // Preserve the materials window's own explicit choice when parent snapshot is no newer (H9-35).
-            shouldAdoptDiagnostics = false
+            // Preserve the materials window's own explicit inclusion choice when parent snapshot is no newer (H9-35).
+            shouldAdoptDiagnosticsChoice = false
         } else {
-            shouldAdoptDiagnostics = incoming.explicitDiagnosticsChoice
+            shouldAdoptDiagnosticsChoice = incoming.explicitDiagnosticsChoice
                 || (incoming.includeDiagnostics != draft.includeDiagnostics)
-                || (incoming.customDiagnostics != draft.customDiagnostics)
         }
-        if shouldAdoptDiagnostics {
+        if shouldAdoptDiagnosticsChoice {
             if draft.includeDiagnostics != incoming.includeDiagnostics ||
-                draft.customDiagnostics != incoming.customDiagnostics ||
                 draft.diagnosticsEditRevision != incoming.diagnosticsEditRevision {
                 draft.includeDiagnostics = incoming.includeDiagnostics
-                draft.customDiagnostics = incoming.customDiagnostics
                 draft.diagnosticsEditRevision = max(draft.diagnosticsEditRevision, incoming.diagnosticsEditRevision)
                 draft.explicitDiagnosticsChoice = draft.explicitDiagnosticsChoice || incoming.explicitDiagnosticsChoice
+                changed = true
+            }
+        }
+        // Synchronize diagnostic *content* independently from inclusion choice so Reset Diagnostics
+        // and Clear Settings History always propagate to open children even when explicit inclusion is set (H11-01).
+        let shouldAdoptDiagnosticsContent: Bool
+        if incoming.diagnosticsContentRevision > draft.diagnosticsContentRevision {
+            shouldAdoptDiagnosticsContent = true
+        } else if incoming.diagnosticsContentRevision < draft.diagnosticsContentRevision {
+            shouldAdoptDiagnosticsContent = false
+        } else if shouldAdoptDiagnosticsChoice || !draft.explicitDiagnosticsChoice {
+            shouldAdoptDiagnosticsContent = (incoming.customDiagnostics != draft.customDiagnostics)
+        } else {
+            shouldAdoptDiagnosticsContent = false
+        }
+        if shouldAdoptDiagnosticsContent {
+            if draft.customDiagnostics != incoming.customDiagnostics ||
+                draft.diagnosticsContentRevision != incoming.diagnosticsContentRevision {
+                draft.customDiagnostics = incoming.customDiagnostics
+                draft.diagnosticsContentRevision = max(draft.diagnosticsContentRevision, incoming.diagnosticsContentRevision)
                 changed = true
             }
         }
@@ -548,7 +734,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         source.string = previous.text
         clearOperationFailure()
         invalidatePendingZIP(clearStatusMessage: false)
-        status.stringValue = ""
+        setStatus(.none)
         updateActionAvailability()
         updateFiles()
     }
@@ -568,7 +754,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             mode.selectItem(at: 1)
             source.string = snapshot.source
             clearOperationFailure()
-            status.stringValue = ErrorFeedback.text("This is the file selected now, not a verified snapshot from the failure.")
+            setStatus(.key("This is the file selected now, not a verified snapshot from the failure."))
             updateActionAvailability()
             updateFiles()
         case .failure(let error):
@@ -581,7 +767,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             activeModeIndex = 1
             mode.selectItem(at: 1)
             source.string = ""
-            status.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
+            setStatus(.key("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample."))
             // Capture safe material-read incident without attaching the failed document (H10-49).
             let incident = ErrorFeedback.capture(
                 DocumentOpenSupport.failureKind(for: error),
@@ -624,7 +810,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let capturedRev = resourceSelectionRevision
         invalidatePendingZIP(clearStatusMessage: false)
         updateActionAvailability()
-        status.stringValue = ErrorFeedback.text("Preparing current document…")
+        setStatus(.preparingDocument)
         let reader = documentReaderForTesting ?? { try FeedbackReproduction.document($0) }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result { try reader(url) }
@@ -668,7 +854,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     ) {
         commitCurrentEditorText()
         guard activeModeIndex == 1, let doc = documentSlot, let originalURL = doc.originalURL else {
-            status.stringValue = ErrorFeedback.text("Choose a document first to resolve its referenced resources.")
+            setStatus(.key("Choose a document first to resolve its referenced resources."))
             completion?(false)
             return
         }
@@ -712,7 +898,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.updateActionAvailability()
                     completion?(true)
                 } else {
-                    self.status.stringValue = ErrorFeedback.text("Select only files referenced by this document inside its folder, without symbolic links, within the 20 MB limit.")
+                    self.setStatus(.key("Select only files referenced by this document inside its folder, without symbolic links, within the 20 MB limit."))
                     self.recordOperationFailure(ErrorFeedback.capture(.fileRead, reason: .invalidInput, stage: "material-validate"))
                     self.updateActionAvailability()
                     completion?(false)
@@ -724,7 +910,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     @objc private func chooseResources() {
         commitCurrentEditorText()
         guard activeModeIndex == 1, let doc = documentSlot, let originalURL = doc.originalURL else {
-            status.stringValue = ErrorFeedback.text("Choose a document first to resolve its referenced resources.")
+            setStatus(.key("Choose a document first to resolve its referenced resources."))
             return
         }
         let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.canChooseDirectories = false; panel.directoryURL = originalURL.deletingLastPathComponent()
@@ -756,8 +942,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     /// Runs frozen package preparation and ZIP compression off the main thread, guarded by revision,
-    /// selection revision, closure, and atomic pre-commit arbitration so cancelled operations never
-    /// overwrite an existing file and committed writes report accurately (H6-05, H10-48).
+    /// selection revision, closure, destination-ordered publication, and atomic pre-commit arbitration
+    /// so obsolete or cancelled writes can never replace a newer confirmed selection (H6-05, H10-48, H11-02).
     func writePackageAsync(
         to url: URL,
         package: FeedbackReproduction.Package,
@@ -775,18 +961,31 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let arbiter = ZIPCommitArbiter()
         zipCommitArbiter = arbiter
         let compressor = compressorURL
+        let customWriter = zipWriterForTesting
         updateActionAvailability()
-        status.stringValue = ErrorFeedback.text("Preparing ZIP…")
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result {
-                try package.writeZIP(
-                    to: url,
-                    shouldCancel: { arbiter.isCancelled },
-                    beforeCommit: { arbiter.tryBeginCommit() },
-                    compressorURL: compressor
-                )
+        setStatus(.key("Preparing ZIP…"))
+        DestinationPublicationQueue.shared.enqueueConfirmedWrite(to: url) { [weak self] isSuperseded, releaseQueue in
+            defer { releaseQueue() }
+            let result: Result<(url: URL, digest: String), Error> = Result {
+                if isSuperseded() || arbiter.isCancelled {
+                    throw CancellationError()
+                }
+                let beforeCommit: () -> Bool = {
+                    !isSuperseded() && arbiter.tryBeginCommit()
+                }
+                if let customWriter {
+                    try customWriter(package, url, { arbiter.isCancelled || isSuperseded() }, beforeCommit)
+                } else {
+                    try package.writeZIP(
+                        to: url,
+                        shouldCancel: { arbiter.isCancelled || isSuperseded() },
+                        beforeCommit: beforeCommit,
+                        compressorURL: compressor
+                    )
+                }
                 arbiter.markCommitted()
-                return url
+                let writtenBytes = try BoundedFileReader.read(url, maxBytes: FeedbackAttachmentJob.maxArchiveBytes, rejectSymlink: true)
+                return (url, FeedbackAttachmentClient.digest(writtenBytes))
             }
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -797,13 +996,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     && self.resourceSelectionRevision == targetSelectionRev
                 if !stillCurrent {
                     // If the atomic replace already committed before cancellation arrived, report
-                    // the committed write accurately instead of pretending nothing was written (H10-48).
-                    if case .success(let savedURL) = result, arbiter.didCommit {
-                        if !self.isClosed {
-                            self.status.stringValue = ErrorFeedback.text("Previous ZIP write finished before cancellation. Save a new ZIP for your updated selection.")
+                    // the committed write accurately ONLY if no newer save superseded this view (H10-48, H11-02).
+                    if case .success(let saved) = result, arbiter.didCommit {
+                        if !self.isClosed && self.packageURL == nil {
+                            self.setStatus(.key("Previous ZIP write finished before cancellation. Save a new ZIP for your updated selection."))
                         }
                         self.updateActionAvailability()
-                        completion?(.success(savedURL))
+                        completion?(.success(saved.url))
                     } else {
                         self.updateActionAvailability()
                         completion?(.failure(CancellationError()))
@@ -811,19 +1010,23 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     return
                 }
                 switch result {
-                case .success(let savedURL):
-                    self.packageURL = savedURL
+                case .success(let saved):
+                    self.packageURL = saved.url
+                    self.packageDigestSHA256 = saved.digest
                     self.packageSelectionRevision = targetSelectionRev
                     self.clearOperationFailure()
-                    self.status.stringValue = ErrorFeedback.text("ZIP prepared locally. Attach it on GitHub; it has not been uploaded.")
-                case .failure(is CancellationError):
-                    break
+                    self.setStatus(.key("ZIP prepared locally. Attach it on GitHub; it has not been uploaded."))
+                    self.updateActionAvailability()
+                    completion?(.success(saved.url))
+                case .failure(let error as CancellationError):
+                    self.updateActionAvailability()
+                    completion?(.failure(error))
                 case .failure(let error):
-                    self.status.stringValue = ErrorFeedback.text("Could not prepare the ZIP. Remove resources, use a smaller sample, or choose another save location. Your report is preserved.")
+                    self.setStatus(.key("Could not prepare the ZIP. Remove resources, use a smaller sample, or choose another save location. Your report is preserved."))
                     self.recordOperationFailure(ErrorFeedback.capture(.general, error: error, stage: "material-package"))
+                    self.updateActionAvailability()
+                    completion?(.failure(error))
                 }
-                self.updateActionAvailability()
-                completion?(result)
             }
         }
     }
@@ -834,7 +1037,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         _ = syncFromLiveParent()
         commitCurrentEditorText()
         guard let slot = activeSlot else {
-            status.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
+            setStatus(.key("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample."))
             return
         }
         let modeName = (activeModeIndex == 1 && slot.provenance != "user-edited-fallback-sample") ? "document" : "sample"
@@ -849,7 +1052,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let arbiter = ZIPCommitArbiter()
         zipCommitArbiter = arbiter
         updateActionAvailability()
-        status.stringValue = ErrorFeedback.text("Preparing ZIP…")
+        setStatus(.key("Preparing ZIP…"))
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let prepared = Result {
                 try FeedbackReproduction.prepare(
@@ -878,12 +1081,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 case .failure(is CancellationError):
                     break
                 case .failure(let error):
-                    self.status.stringValue = ErrorFeedback.text("Could not prepare the ZIP. Remove resources, use a smaller sample, or choose another save location. Your report is preserved.")
+                    self.setStatus(.key("Could not prepare the ZIP. Remove resources, use a smaller sample, or choose another save location. Your report is preserved."))
                     self.recordOperationFailure(ErrorFeedback.capture(.general, error: error, stage: "material-package"))
                 case .success(let package):
                     // Re-sync live parent edits before review so diagnostics removed during prepare are never saved (H10-02).
                     if self.syncFromLiveParent() {
-                        self.status.stringValue = ErrorFeedback.text("Diagnostics updated in the report window. Review and click Save Reproduction ZIP… again.")
+                        self.setStatus(.key("Diagnostics updated in the report window. Review and click Save Reproduction ZIP… again."))
                         return
                     }
                     let summary = package.entries.map { "\($0.name) · \($0.data.count) bytes" }.joined(separator: "\n")
@@ -896,7 +1099,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                           self.zipOperationRevision == capturedOpRev,
                           self.resourceSelectionRevision == capturedSelectionRev,
                           !self.syncFromLiveParent() else {
-                        self.status.stringValue = ""
+                        self.setStatus(.none)
                         return
                     }
                     let panel = NSSavePanel(); panel.nameFieldStringValue = "FluxMarkdown-reproduction.zip"; panel.allowedFileTypes = ["zip"]
@@ -907,7 +1110,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                           self.zipOperationRevision == capturedOpRev,
                           self.resourceSelectionRevision == capturedSelectionRev,
                           !self.syncFromLiveParent() else {
-                        self.status.stringValue = ""
+                        self.setStatus(.none)
                         return
                     }
                     self.writePackageAsync(to: url, package: package, expectedSelectionRevision: capturedSelectionRev)
@@ -920,21 +1123,49 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         guard !isChoosingDocument,
               !isValidatingResources,
               let url = packageURL,
-              packageSelectionRevision == resourceSelectionRevision,
-              FileManager.default.fileExists(atPath: url.path) else {
-            status.stringValue = ErrorFeedback.text("Save a ZIP first, then attach it from Finder.")
+              let expectedDigest = packageDigestSHA256,
+              packageSelectionRevision == resourceSelectionRevision else {
+            setStatus(.key("Save a ZIP first, then attach it from Finder."))
             return
         }
-        NSWorkspace.shared.activateFileViewerSelecting([url])
+        let capturedSelectionRev = resourceSelectionRevision
+        let revealer = fileRevealerForTesting ?? { target in
+            NSWorkspace.shared.activateFileViewerSelecting([target])
+        }
+        // Verify on-disk ZIP digest off-main BEFORE revealing so Show ZIP can never expose altered
+        // or older bytes for manual attachment (H11-02).
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let matches: Bool = {
+                guard let data = try? BoundedFileReader.read(url, maxBytes: FeedbackAttachmentJob.maxArchiveBytes, rejectSymlink: true) else {
+                    return false
+                }
+                return FeedbackAttachmentClient.digest(data) == expectedDigest
+            }()
+            DispatchQueue.main.async {
+                guard let self, !self.isClosed,
+                      self.packageURL == url,
+                      self.packageDigestSHA256 == expectedDigest,
+                      self.resourceSelectionRevision == capturedSelectionRev else { return }
+                if matches {
+                    revealer(url)
+                } else {
+                    self.packageURL = nil
+                    self.packageDigestSHA256 = nil
+                    self.packageSelectionRevision = 0
+                    self.setStatus(.key("The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it."))
+                    self.updateActionAvailability()
+                }
+            }
+        }
     }
 
     @objc func openPage() {
         guard !isChoosingDocument, !isValidatingResources else { return }
-        // Merge any parent general-report redactions or diagnostics opt-out BEFORE handing off (H10-02).
+        // Merge any parent general-report redactions, resets, or diagnostics opt-out BEFORE handing off (H10-02, H11-01).
         _ = syncFromLiveParent()
         commitCurrentEditorText()
         guard let slot = activeSlot else {
-            status.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
+            setStatus(.key("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample."))
             return
         }
         let modeName = (activeModeIndex == 1 && slot.provenance != "user-edited-fallback-sample") ? "document" : "sample"
@@ -946,6 +1177,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         handoff.restoreNotes(draft.notes)
         handoff.textEditRevision = draft.textEditRevision
         handoff.diagnosticsEditRevision = draft.diagnosticsEditRevision
+        handoff.diagnosticsContentRevision = draft.diagnosticsContentRevision
         handoff.explicitDiagnosticsChoice = draft.explicitDiagnosticsChoice
         handoff.includeDiagnostics = includeDiag
         handoff.customDiagnostics = draft.customDiagnostics
@@ -975,5 +1207,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         activeDocumentChooseToken &+= 1
         resourceSelectionRevision &+= 1
         invalidatePendingZIP()
+        // Release closed window controller immediately after archiving slots so burst opens never leak memory (H11-20).
+        if Self.retained[draft.incident.id] === self {
+            Self.retained.removeValue(forKey: draft.incident.id)
+        }
     }
 }

@@ -578,3 +578,16 @@
 "Retry Reading Attachments" = "Reintentar lectura de adjuntos";
 "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem." = "Se guardaron sus preferencias y se conservó intacto el archivo existente del historial de diagnóstico. Puede reiniciar ahora o informar de este problema.";
 "diagnostic history" = "historial de diagnóstico";
+
+/* Round 11 Host App & CLI */
+"Checking usage statistics preference…" = "Comprobando la preferencia de estadísticas de uso…";
+"Could not deliver reply notification. Check notification settings or try again." = "No se pudo entregar la notificación de respuesta. Compruebe los ajustes de notificaciones o inténtelo de nuevo.";
+"Could not jump to the requested position in this document. Try again." = "No se pudo ir a la posición solicitada en este documento. Inténtelo de nuevo.";
+"Could not open Extension Settings. Open System Settings > Login Items & Extensions manually." = "No se pudieron abrir los ajustes de extensiones. Abra «Ajustes del Sistema > Ítems de inicio y extensiones» manualmente.";
+"Open Extension Settings…" = "Abrir ajustes de extensiones…";
+"Open on GitHub" = "Abrir en GitHub";
+"Quick Look repair failed and could not restore your previous disabled Quick Look extension setting. Open Extension Settings to check or disable it." = "La reparación de Quick Look falló y no se pudo restaurar la configuración desactivada anterior de la extensión. Abra los ajustes de extensiones para comprobarla o desactivarla.";
+"Saved an earlier snapshot of your report. Save again to include your latest edits." = "Se guardó una versión anterior de su informe. Guarde de nuevo para incluir sus últimos cambios.";
+"The linked heading or line could not be found in this document." = "No se pudo encontrar el encabezado o la línea enlazados en este documento.";
+"The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it." = "El archivo ZIP guardado cambió o ya no está disponible. Guarde un nuevo ZIP antes de mostrarlo.";
+"This Issue has too many comments to sync automatically. Open it on GitHub to check for newer replies." = "Este Issue tiene demasiados comentarios para sincronizarse automáticamente. Ábralo en GitHub para comprobar si hay respuestas nuevas.";

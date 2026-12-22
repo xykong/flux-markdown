@@ -294,14 +294,37 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
 
                 // Name the specific failing subsystem(s) cleanly (separating preferences from
-                // diagnostic history so unreadable future-schema history never blames preferences, Q11-07)
-                // and offer contextual Report This Problem after cancelling termination (H10-23).
+                // diagnostic history so unreadable future-schema history never blames preferences, Q11-07),
+                // capture ONE frozen draft before presenting, and attach shared disclosure + opt-out controls (H10-23, H11-33).
                 var failedNames: [String] = []
-                if !pSaved { failedNames.append(NSLocalizedString("preferences", comment: "Failed quit subsystem: preferences")) }
-                if !hSaved { failedNames.append(NSLocalizedString("diagnostic history", comment: "Failed quit subsystem: diagnostic history")) }
-                if !fSaved { failedNames.append(NSLocalizedString("feedback tracking", comment: "Failed quit subsystem: feedback tracking")) }
-                if !tSaved { failedNames.append(NSLocalizedString("usage statistics preference", comment: "Failed quit subsystem: usage statistics")) }
+                var failedTags: [String] = []
+                if !pSaved {
+                    failedNames.append(NSLocalizedString("preferences", comment: "Failed quit subsystem: preferences"))
+                    failedTags.append("preferences")
+                }
+                if !hSaved {
+                    failedNames.append(NSLocalizedString("diagnostic history", comment: "Failed quit subsystem: diagnostic history"))
+                    failedTags.append("history")
+                }
+                if !fSaved {
+                    failedNames.append(NSLocalizedString("feedback tracking", comment: "Failed quit subsystem: feedback tracking"))
+                    failedTags.append("followup")
+                }
+                if !tSaved {
+                    failedNames.append(NSLocalizedString("usage statistics preference", comment: "Failed quit subsystem: usage statistics"))
+                    failedTags.append("telemetry")
+                }
                 let failingSummary = failedNames.joined(separator: ", ")
+                let quitStage: String
+                if failedTags.count > 1 {
+                    quitStage = "quit-save-multiple"
+                } else if let only = failedTags.first {
+                    quitStage = "quit-save-\(only)"
+                } else {
+                    quitStage = "quit-save"
+                }
+                let frozenIncident = ErrorFeedback.capture(.general, reason: .operationFailed, stage: quitStage)
+                let frozenDraft = IncidentDraft(frozenIncident)
 
                 let alert = NSAlert()
                 if pSaved && fSaved && tSaved && !hSaved && pResult.historyUnreadableOnDisk {
@@ -314,15 +337,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         failingSummary
                     )
                 }
+                alert.accessoryView = IncidentFeedbackControls(draft: frozenDraft)
                 alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel"))
                 alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
                 alert.addButton(withTitle: NSLocalizedString("Quit Anyway", comment: "Quit anyway button"))
                 let response = alert.runModal()
                 if response == .alertSecondButtonReturn {
-                    // Cancel termination first so unsaved preference/opt-out/follow-up edits stay alive (H10-23).
+                    // Cancel termination first so unsaved preference/opt-out/follow-up edits stay alive (H10-23, H11-33).
                     finishReply(false)
-                    let incident = ErrorFeedback.capture(.general, reason: .operationFailed, stage: "quit-save")
-                    ErrorFeedback.report(IncidentDraft(incident))
+                    ErrorFeedback.report(frozenDraft, failure: { ErrorFeedback.showDraft($0, failed: true) })
                 } else {
                     finishReply(response == .alertThirdButtonReturn)
                 }
@@ -652,14 +675,17 @@ struct MarkdownApp: App {
             kind: .general,
             source: .app,
             phase: .failed,
-            environment: DiagnosticEnvironment.current(languagePreference: AppearancePreference.shared.uiLanguage),
-            settings: DiagnosticSettings.sanitize(AppearancePreference.shared.diagnosticSettings),
+            environment: DiagnosticEnvironment.current(languagePreference: ErrorFeedback.preferenceProvider().uiLanguage),
+            settings: DiagnosticSettings.sanitize(ErrorFeedback.preferenceProvider().diagnosticSettings),
             stage: "history-clear"
         )
+        let draft = IncidentDraft(incident)
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = NSLocalizedString("Could Not Clear Error History", comment: "Clear error history failure title")
         alert.informativeText = NSLocalizedString("Previous error records could not be removed from disk and were kept in place. Check disk permissions and try again.", comment: "Clear error history failure body")
+        // Bind shared disclosure, diagnostic opt-out, and Review Feedback controls to the same frozen draft (H11-33).
+        alert.accessoryView = IncidentFeedbackControls(draft: draft)
         alert.addButton(withTitle: NSLocalizedString("Try Again", comment: "Retry button"))
         alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
         alert.addButton(withTitle: NSLocalizedString("Close", comment: "Close button"))
@@ -667,11 +693,10 @@ struct MarkdownApp: App {
         if response == .alertFirstButtonReturn {
             clearErrorHistoryWithRecovery(clearAction: clearAction, presentAlert: presentAlert, reportIncident: reportIncident)
         } else if response == .alertSecondButtonReturn {
-            let draft = IncidentDraft(incident)
             if let reportIncident {
                 reportIncident(draft)
             } else {
-                ErrorFeedback.report(draft)
+                ErrorFeedback.report(draft, failure: { ErrorFeedback.showDraft($0, failed: true) })
             }
         }
     }

@@ -93,26 +93,26 @@ enum CLIArgumentRouter {
         let rest = Array(filtered.dropFirst())
         switch first {
         case "--default-md-state":
-            guard rest.isEmpty else { return .invalid(message: "Unexpected arguments for --default-md-state") }
+            guard rest.isEmpty else { return .invalid(message: "Unexpected arguments for --default-md-state", mode: first) }
             return .defaultMDState
         case "--quicklook-diagnostics":
-            guard rest.isEmpty else { return .invalid(message: "Unexpected arguments for --quicklook-diagnostics") }
+            guard rest.isEmpty else { return .invalid(message: "Unexpected arguments for --quicklook-diagnostics", mode: first) }
             return .quickLookDiagnostics
         case "--repair-quicklook":
             if rest.isEmpty { return .repairQuickLook(editorStateJSON: nil) }
             if rest.count == 2 && rest[0] == "--editor-state" {
                 return .repairQuickLook(editorStateJSON: rest[1])
             }
-            return .invalid(message: "Usage: FluxMarkdown --repair-quicklook [--editor-state <json>]")
+            return .invalid(message: "Usage: FluxMarkdown --repair-quicklook [--editor-state <json>]", mode: first)
         case "--quicklook-self-test":
             if rest.isEmpty { return .quickLookSelfTest(probeToken: UUID()) }
             if rest.count == 2 && rest[0] == "--probe-token" {
                 guard let token = UUID(uuidString: rest[1]) else {
-                    return .invalid(message: "Invalid --probe-token; use a UUID or omit the option.")
+                    return .invalid(message: "Invalid --probe-token; use a UUID or omit the option.", mode: first)
                 }
                 return .quickLookSelfTest(probeToken: token)
             }
-            return .invalid(message: "Usage: FluxMarkdown --quicklook-self-test [--probe-token <uuid>]")
+            return .invalid(message: "Usage: FluxMarkdown --quicklook-self-test [--probe-token <uuid>]", mode: first)
         case "--export-pdf":
             var positional = rest
             let hadTerminator = positional.first == "--"
@@ -171,6 +171,7 @@ struct QuickLookRepairResult {
     var errors: [String] = []
     var warnings: [String] = []
     var editorVerificationStatus: EditorVerificationStatus = .notChecked
+    var pluginElectionRollbackState: String = "unknown"
     var succeeded: Bool { errors.isEmpty }
 
     var allWarningStages: [String] {
@@ -239,6 +240,9 @@ struct QuickLookRepairResult {
     /// Single prioritized error entry shared by `failureStage` and `primaryErrorCode` so heading,
     /// incident stage, and error code always agree on the same structured failure (H7-04).
     private var primaryErrorEntry: String? {
+        if let electionRollback = errors.first(where: { $0 == "extension-election-rollback-failed" }) {
+            return electionRollback
+        }
         if let rollback = errors.first(where: { Self.parsedError($0).step == "preview-order-rollback" }) {
             return rollback
         }
@@ -299,6 +303,12 @@ struct QuickLookRepairResult {
             return "pluginkit-add"
         case "extension-enable":
             return "pluginkit-use"
+        case "extension-election-read":
+            return "extension-election-read"
+        case "extension-election-ledger-failed":
+            return "extension-election-ledger"
+        case "extension-election-rollback-failed":
+            return "extension-election-rollback"
         case "cache-reset":
             return "qlmanage-reset"
         default:
@@ -314,7 +324,8 @@ struct QuickLookRepairResult {
         if entry == "preview-order-readback-failed" {
             return CocoaError(.fileReadCorruptFile)
         }
-        if entry == "preview-order-unconfirmed" || entry == "preview-order-ledger-failed" {
+        if entry == "preview-order-unconfirmed" || entry == "preview-order-ledger-failed"
+            || entry == "extension-election-ledger-failed" || entry == "extension-election-rollback-failed" {
             return CocoaError(.fileWriteUnknown)
         }
         let parsed = Self.parsedError(entry)
@@ -760,17 +771,29 @@ enum QuickLookRegistration {
             }
             let pre = preRegisterRoles[type] ?? EditorRoleHandlers(all: targets[type], viewer: nil, editor: nil)
             let targetAll = targets[type] ?? pre.all
-            // If pre-registration viewer/editor was FluxMarkdown (or nil) while explicit target is a
-            // saved non-self editor A, target A for those roles too (H10-27).
+            // For ordinary GUI repairs (`explicitEditors == nil`), preserve EVERY pre-registration
+            // per-role handler verbatim—including a deliberate self viewer in a split triple (H11-27).
+            // Only substitute `targetAll` over a self role during an explicit upgrade snapshot without
+            // a distinct split role choice (H10-27).
+            let hasExplicitUpgradeSnapshot = (explicitEditors != nil)
+            let hasPreSplitChoice = (pre.viewer != nil && pre.editor != nil && !sameApp(pre.viewer, pre.editor))
             let targetViewer: String?
-            if let v = pre.viewer, !isSelfApp(v) {
-                targetViewer = v
+            if let v = pre.viewer {
+                if isSelfApp(v) && hasExplicitUpgradeSnapshot && !hasPreSplitChoice {
+                    targetViewer = targetAll
+                } else {
+                    targetViewer = v
+                }
             } else {
                 targetViewer = targetAll
             }
             let targetEditor: String?
-            if let e = pre.editor, !isSelfApp(e) {
-                targetEditor = e
+            if let e = pre.editor {
+                if isSelfApp(e) && hasExplicitUpgradeSnapshot && !hasPreSplitChoice {
+                    targetEditor = targetAll
+                } else {
+                    targetEditor = e
+                }
             } else {
                 targetEditor = targetAll
             }
@@ -954,6 +977,9 @@ enum QuickLookRegistration {
         let ledgerPath = ProcessInfo.processInfo.environment["FLUX_QL_CHANGE_LEDGER"]
         var priorPluginElection: String = "unknown"
         var ledgerPluginElectionWritten = false
+        /// Explicitly distinguishes `"unknown"` (unreadable / never verified), `"pending"` (enabled from disabled,
+        /// rollback still required on failure), `"retired"` (verified restored or never needed), and `"not-needed"` (H11-28).
+        var pluginElectionRollbackState: String = "unknown"
         var ledgerPriorOrder: [String]? = nil
         var ledgerPriorFlag: Bool? = nil
         var ledgerTargetOrder: [String] = []
@@ -982,6 +1008,7 @@ enum QuickLookRegistration {
                 "wroteUserHasOrdered": ledgerFlagWritten,
                 "priorPluginElection": priorPluginElection,
                 "wrotePluginElection": ledgerPluginElectionWritten,
+                "pluginElectionRollbackState": pluginElectionRollbackState,
             ]
             if let ledgerPriorOrder { payload["preDisplayOrder"] = ledgerPriorOrder }
             if let ledgerPriorFlag { payload["preUserHasOrdered"] = ledgerPriorFlag }
@@ -998,17 +1025,35 @@ enum QuickLookRegistration {
             if addCmd.status != 0 {
                 result.errors.append("extension-add:\(addCmd.status)")
             } else {
+                // Require a reliable pre-election read BEFORE changing election so a timed-out/unreadable
+                // query can never enable a disabled extension with rollback disabled (H11-28).
                 let priorCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
-                if priorCmd.status == 0 {
+                if priorCmd.status != 0 {
+                    priorPluginElection = "unknown"
+                    pluginElectionRollbackState = "unknown"
+                    result.errors.append("extension-election-read:\(priorCmd.status)")
+                } else {
                     priorPluginElection = parsePluginElection(priorCmd.output)
-                }
-                if priorPluginElection == "disabled" {
-                    ledgerPluginElectionWritten = true
-                    _ = writeUnifiedChangeLedger()
-                }
-                let enableCmd = runner("/usr/bin/pluginkit", ["-e", "use", "-i", identifier])
-                if enableCmd.status != 0 {
-                    result.errors.append("extension-enable:\(enableCmd.status)")
+                    var intentOK = true
+                    if priorPluginElection == "disabled" {
+                        ledgerPluginElectionWritten = true
+                        pluginElectionRollbackState = "pending"
+                        if !writeUnifiedChangeLedger() {
+                            ledgerPluginElectionWritten = false
+                            pluginElectionRollbackState = "unknown"
+                            result.errors.append("extension-election-ledger-failed")
+                            intentOK = false
+                        }
+                    } else {
+                        pluginElectionRollbackState = "not-needed"
+                        _ = writeUnifiedChangeLedger()
+                    }
+                    if intentOK {
+                        let enableCmd = runner("/usr/bin/pluginkit", ["-e", "use", "-i", identifier])
+                        if enableCmd.status != 0 {
+                            result.errors.append("extension-enable:\(enableCmd.status)")
+                        }
+                    }
                 }
             }
             // When `lsregister` exited non-zero with an ambiguous Spotlight warning, require positive
@@ -1200,23 +1245,30 @@ enum QuickLookRegistration {
         if !result.errors.isEmpty && ledgerPluginElectionWritten && priorPluginElection == "disabled" {
             let liveCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
             if liveCmd.status != 0 {
+                pluginElectionRollbackState = "pending"
+                _ = writeUnifiedChangeLedger()
                 result.errors.append("extension-election-rollback-failed")
             } else {
                 let liveState = parsePluginElection(liveCmd.output)
                 if liveState == "disabled" {
                     ledgerPluginElectionWritten = false
+                    pluginElectionRollbackState = "retired"
                     _ = writeUnifiedChangeLedger()
                 } else if liveState == "enabled" {
                     let ignoreCmd = runner("/usr/bin/pluginkit", ["-e", "ignore", "-i", identifier])
                     let verifyCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
                     if ignoreCmd.status == 0 && verifyCmd.status == 0 && parsePluginElection(verifyCmd.output) == "disabled" {
                         ledgerPluginElectionWritten = false
+                        pluginElectionRollbackState = "retired"
                         _ = writeUnifiedChangeLedger()
                     } else {
+                        pluginElectionRollbackState = "pending"
+                        _ = writeUnifiedChangeLedger()
                         result.errors.append("extension-election-rollback-failed")
                     }
                 } else {
                     ledgerPluginElectionWritten = false
+                    pluginElectionRollbackState = "retired"
                     _ = writeUnifiedChangeLedger()
                 }
             }
@@ -1285,6 +1337,7 @@ enum QuickLookRegistration {
                 result.editorVerificationStatus = .noPriorEditor
             }
         }
+        result.pluginElectionRollbackState = pluginElectionRollbackState
         return result
     }
 
@@ -1417,10 +1470,13 @@ final class QuickLookRepairController {
         let recovery: () -> Void
     }
 
+    static let extensionSettingsURL = URL(string: "x-apple.systempreferences:com.apple.ExtensionsPreferences")!
+
     static func failurePresentation(
         for result: QuickLookRepairResult,
         retry: @escaping () -> Void,
-        openDownload: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }
+        openDownload: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
+        openExtensionSettings: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }
     ) -> FailurePresentation {
         let incident = ErrorFeedback.capture(
             .quickLook,
@@ -1428,6 +1484,23 @@ final class QuickLookRepairController {
             reason: result.failureReason,
             stage: result.failureStage
         )
+        if result.failureStage == "extension-election-rollback" {
+            return FailurePresentation(
+                incident: incident,
+                guidance: "Quick Look repair failed and could not restore your previous disabled Quick Look extension setting. Open Extension Settings to check or disable it.",
+                recoveryTitle: "Open Extension Settings…",
+                recovery: {
+                    if !openExtensionSettings(extensionSettingsURL) {
+                        ErrorFeedback.present(
+                            ErrorFeedback.capture(.quickLook, reason: .operationFailed, stage: "extension-election-rollback"),
+                            guidance: "Could not open Extension Settings. Open System Settings > Login Items & Extensions manually.",
+                            recoveryTitle: "Try Again",
+                            recovery: retry
+                        )
+                    }
+                }
+            )
+        }
         if result.isBundleInvalid {
             return FailurePresentation(
                 incident: incident,

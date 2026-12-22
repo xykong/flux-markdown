@@ -255,6 +255,13 @@ final class CLIExporter: NSObject {
     /// Test hook overriding the bounded pre-commit cleanup wait on timeout (H9-18).
     var timeoutCleanupGraceSecondsForTesting: TimeInterval?
 
+    internal func installActivePrintForTesting(arbiter: PDFPublicationArbiter, cancelPrint: @escaping () -> Void) {
+        stateLock.lock()
+        activePrintArbiter = arbiter
+        cancelActivePrint = cancelPrint
+        stateLock.unlock()
+    }
+
     private func finishOnce(
         exitCode: Int32,
         message: String? = nil,
@@ -296,18 +303,14 @@ final class CLIExporter: NSObject {
         timer?.cancel()
         for src in signals { src.cancel() }
         if exitCode != 0, let cancelPrint {
-            if fromTimeout {
-                // Bound pre-commit cleanup outside the watchdog so a blocked destination volume
-                // cannot stall the timeout error message and exit indefinitely (H9-18).
-                let done = DispatchSemaphore(value: 0)
-                DispatchQueue.global(qos: .utility).async {
-                    cancelPrint()
-                    done.signal()
-                }
-                _ = done.wait(timeout: .now() + graceSeconds)
-            } else {
+            // Bound pre-commit cleanup on EVERY failure path (timeout, signal, WebContent crash,
+            // navigation error) so a blocked destination volume can never stall error output or exit (H9-18, H11-15).
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .utility).async {
                 cancelPrint()
+                done.signal()
             }
+            _ = done.wait(timeout: .now() + graceSeconds)
         }
         if let message {
             fputs(message, toStdout ? stdout : stderr)

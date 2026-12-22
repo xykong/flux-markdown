@@ -21,6 +21,11 @@ final class PromotionAttributionController {
     )
     /// Test hook allowing deterministic verification of promotion failure and retry handling (H10-52).
     var failurePresenterForTesting: ((PromotionClaimError, (() -> Void)?) -> Void)?
+    /// Test hooks for pre-confirmation availability retry lifetime verification (H11-31).
+    var availabilityLookupForTesting: ((@escaping (UsageTelemetry.AvailabilityState) -> Void) -> Void)?
+    var nowProviderForTesting: (() -> Date)?
+    var unavailableAvailabilityPresenterForTesting: ((PromotionClaimRequest, @escaping () -> Void) -> Void)?
+    var confirmationHookForTesting: ((PromotionClaimRequest, String) -> Void)?
     private init() {
         let handleSettingsChange: (Notification) -> Void = { [weak self] _ in
             guard let self else { return }
@@ -63,46 +68,74 @@ final class PromotionAttributionController {
 
     @discardableResult func receive(_ url: URL) -> Bool {
         guard PromotionClaimRequest.handles(url) else { return false }
-        let request = PromotionClaimRequest(url: url)
+        let now = (nowProviderForTesting ?? Date.init)()
+        let request = PromotionClaimRequest(url: url, receivedAt: now)
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             guard let request else { self.showFailure(.invalidLink, retry: nil); return }
             self.generation = UUID(); let generation = self.generation
             self.client.cancel()
-            // Perform telemetry state lookup off the main thread so cross-process lock contention
-            // never blocks UI interaction or dismissal (H8-21).
-            Self.availabilityForPromotionAsync { [weak self] availability in
-                guard let self, self.generation == generation else { return }
-                switch availability {
-                case .disabled:
-                    let alert=NSAlert();alert.messageText=ErrorFeedback.text("Usage Statistics Are Off")
-                    alert.informativeText=ErrorFeedback.text("No promotion source will be shared. You can keep using FluxMarkdown with statistics turned off.")
-                    alert.addButton(withTitle:ErrorFeedback.text("Close"));alert.runModal();return
-                case .unavailable:
-                    let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
-                    ErrorFeedback.present(
-                        incident,
-                        guidance: ErrorFeedback.text("Usage statistics status could not be read. Try again or turn statistics off explicitly."),
-                        recoveryTitle: "Try Again",
-                        recovery: { [weak self] in
-                            _ = self?.receive(url)
-                        }
-                    )
-                    return
-                case .enabled(let installation, _):
-                    let alert=NSAlert();self.confirmation=alert
-                    alert.messageText=ErrorFeedback.text("Share This Promotion Source?")
-                    alert.informativeText=ErrorFeedback.text("Link this promotion to your random installation identifier to help measure its effectiveness. No document information is sent. This is optional and does not count as reading activity.")
-                    alert.addButton(withTitle:ErrorFeedback.text("Share Source"))
-                    alert.addButton(withTitle:ErrorFeedback.text("Not Now"))
-                    NSApp.activate(ignoringOtherApps:true)
-                    let response=alert.runModal();self.confirmation=nil
-                    guard response == .alertFirstButtonReturn, self.generation == generation else {return}
-                    self.send(request,installation:installation,generation:generation)
-                }
-            }
+            self.checkAvailabilityAndConfirm(request, generation: generation)
         }
         return true
+    }
+
+    /// Evaluates telemetry availability for an already-parsed `PromotionClaimRequest` so pre-confirmation
+    /// retries keep the original `claimID` and 600-second receipt lifetime (H8-21, H11-31).
+    private func checkAvailabilityAndConfirm(_ request: PromotionClaimRequest, generation: UUID) {
+        let now = (nowProviderForTesting ?? Date.init)()
+        if now.timeIntervalSince(request.receivedAt) >= 600 {
+            showFailure(.expired, retry: nil)
+            return
+        }
+        let lookup: (@escaping (UsageTelemetry.AvailabilityState) -> Void) -> Void = availabilityLookupForTesting ?? { cb in
+            Self.availabilityForPromotionAsync(completion: cb)
+        }
+        lookup { [weak self] availability in
+            guard let self, self.generation == generation else { return }
+            switch availability {
+            case .disabled:
+                let alert = NSAlert(); alert.messageText = ErrorFeedback.text("Usage Statistics Are Off")
+                alert.informativeText = ErrorFeedback.text("No promotion source will be shared. You can keep using FluxMarkdown with statistics turned off.")
+                alert.addButton(withTitle: ErrorFeedback.text("Close")); alert.runModal(); return
+            case .unavailable:
+                let retry: () -> Void = { [weak self] in
+                    guard let self, self.generation == generation else { return }
+                    let retryNow = (self.nowProviderForTesting ?? Date.init)()
+                    if retryNow.timeIntervalSince(request.receivedAt) >= 600 {
+                        self.showFailure(.expired, retry: nil)
+                    } else {
+                        self.checkAvailabilityAndConfirm(request, generation: generation)
+                    }
+                }
+                if let hook = self.unavailableAvailabilityPresenterForTesting {
+                    hook(request, retry)
+                    return
+                }
+                let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
+                ErrorFeedback.present(
+                    incident,
+                    guidance: ErrorFeedback.text("Usage statistics status could not be read. Try again or turn statistics off explicitly."),
+                    recoveryTitle: "Try Again",
+                    recovery: retry
+                )
+                return
+            case .enabled(let installation, _):
+                if let hook = self.confirmationHookForTesting {
+                    hook(request, installation)
+                    return
+                }
+                let alert = NSAlert(); self.confirmation = alert
+                alert.messageText = ErrorFeedback.text("Share This Promotion Source?")
+                alert.informativeText = ErrorFeedback.text("Link this promotion to your random installation identifier to help measure its effectiveness. No document information is sent. This is optional and does not count as reading activity.")
+                alert.addButton(withTitle: ErrorFeedback.text("Share Source"))
+                alert.addButton(withTitle: ErrorFeedback.text("Not Now"))
+                NSApp.activate(ignoringOtherApps: true)
+                let response = alert.runModal(); self.confirmation = nil
+                guard response == .alertFirstButtonReturn, self.generation == generation else { return }
+                self.send(request, installation: installation, generation: generation)
+            }
+        }
     }
     private func send(_ request: PromotionClaimRequest, installation: String, generation: UUID) {
         guard self.generation==generation else{return}

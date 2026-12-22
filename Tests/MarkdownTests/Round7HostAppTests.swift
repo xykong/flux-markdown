@@ -500,7 +500,8 @@ final class Round7HostAppTests: XCTestCase {
         await waitAsync(until: { ctrl2.state.unread.count == 2 }, timeout: 3.0)
         await ctrl2.waitForPersistenceForTesting()
         XCTAssertEqual(ctrl2.state.unread.count, 2)
-        XCTAssertEqual(ctrl2.state.unread.first?.reply.author, ErrorFeedback.text("Unknown author"))
+        XCTAssertEqual(ctrl2.state.unread.first?.reply.author, "")
+        XCTAssertEqual(ctrl2.state.unread.first?.reply.displayAuthor, ErrorFeedback.text("Unknown author"))
         session.invalidateAndCancel()
     }
 

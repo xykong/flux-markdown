@@ -259,6 +259,7 @@ enum WebRendererHost {
                           protectedInputURLs: [URL] = [],
                           protectedInputIdentity: FileIdentity? = nil,
                           arbiter: PDFPublicationArbiter = PDFPublicationArbiter(),
+                          destinationTicket: DestinationPublicationQueue.Ticket? = nil,
                           beginCommit: (() -> Bool)? = nil,
                           onRunnerCreated: ((@escaping () -> Void) -> Void)? = nil,
                           completion: @escaping (Bool) -> Void) -> () -> Void {
@@ -274,6 +275,7 @@ enum WebRendererHost {
             protectedInputIdentity: protectedInputIdentity,
             ioQueue: pdfExportIOQueue,
             arbiter: arbiter,
+            destinationTicket: destinationTicket,
             beginCommit: beginCommit,
             completion: completion
         )
@@ -289,7 +291,10 @@ enum WebRendererHost {
         let preflightHook = beforePDFExportPreflightHook
         pdfExportIOQueue.async { [weak webView, weak window] in
             preflightHook?()
-            guard !arbiter.isCancelled else { return }
+            guard !arbiter.isCancelled else {
+                runner.releaseDestinationTicketIfUnused()
+                return
+            }
             let resolvedIdentity = protectedInputIdentity
                 ?? protectedInputURLs.compactMap { BoundedFileReader.revision(at: $0)?.identity }.first
             runner.updateProtectedInputIdentity(resolvedIdentity)
@@ -310,6 +315,7 @@ enum WebRendererHost {
                     return
                 }
                 guard parentWritable, let webView, let window, webView.window === window else {
+                    runner.releaseDestinationTicketIfUnused()
                     if arbiter.tryCancelBeforeCommit() {
                         completion(false)
                     }
@@ -451,6 +457,8 @@ final class PDFPrintOperationRunner: NSObject {
     private var protectedInputIdentity: FileIdentity?
     private var stagingStarted = false
     private let ioQueue: DispatchQueue
+    private let destinationTicket: DestinationPublicationQueue.Ticket?
+    private var ticketConsumedOrCancelled = false
     private let beginCommit: (() -> Bool)?
     private let completion: (Bool) -> Void
 
@@ -461,6 +469,7 @@ final class PDFPrintOperationRunner: NSObject {
         protectedInputIdentity: FileIdentity?,
         ioQueue: DispatchQueue,
         arbiter: PDFPublicationArbiter,
+        destinationTicket: DestinationPublicationQueue.Ticket? = nil,
         beginCommit: (() -> Bool)?,
         completion: @escaping (Bool) -> Void
     ) {
@@ -470,8 +479,23 @@ final class PDFPrintOperationRunner: NSObject {
         self.protectedInputIdentity = protectedInputIdentity
         self.ioQueue = ioQueue
         self.arbiter = arbiter
+        self.destinationTicket = destinationTicket
         self.beginCommit = beginCommit
         self.completion = completion
+    }
+
+    private func claimDestinationTicket() -> DestinationPublicationQueue.Ticket? {
+        identityLock.lock()
+        defer { identityLock.unlock() }
+        guard !ticketConsumedOrCancelled, let ticket = destinationTicket else { return nil }
+        ticketConsumedOrCancelled = true
+        return ticket
+    }
+
+    func releaseDestinationTicketIfUnused() {
+        if let ticket = claimDestinationTicket() {
+            DestinationPublicationQueue.shared.cancelTicket(ticket)
+        }
     }
 
     func updateProtectedInputIdentity(_ identity: FileIdentity?) {
@@ -503,6 +527,7 @@ final class PDFPrintOperationRunner: NSObject {
     func cancelAndCleanup() {
         // Synchronously remove staging ONLY if printing actually began staging on disk so a preflight
         // timeout before print starts never blocks on an unavailable destination volume (H14, H9-18).
+        releaseDestinationTicketIfUnused()
         guard arbiter.tryCancelBeforeCommit() || arbiter.isCancelled else { return }
         identityLock.lock()
         let hadStaging = stagingStarted
@@ -512,7 +537,7 @@ final class PDFPrintOperationRunner: NSObject {
         }
     }
 
-    @objc private func printOperationDidRun(_ printOperation: NSPrintOperation,
+    @objc internal func printOperationDidRun(_ printOperation: NSPrintOperation,
                                             success: Bool,
                                             contextInfo: UnsafeMutableRawPointer?) {
         let staging = stagingURL
@@ -524,9 +549,13 @@ final class PDFPrintOperationRunner: NSObject {
         let commitHook = WebRendererHost.beforePDFDestinationCommitHook
         DispatchQueue.main.async {
             Self.activeRunners.remove(self)
-            self.ioQueue.async {
+
+            let runCommitBody: (_ isSuperseded: @escaping () -> Bool, _ done: @escaping () -> Void) -> Void = { isSuperseded, done in
                 let fm = FileManager.default
-                defer { try? fm.removeItem(at: staging) }
+                defer {
+                    try? fm.removeItem(at: staging)
+                    done()
+                }
                 guard !self.arbiter.isCancelled else { return }
 
                 let attrs = try? fm.attributesOfItem(atPath: staging.path)
@@ -554,14 +583,25 @@ final class PDFPrintOperationRunner: NSObject {
                 }
 
                 commitHook?()
+                // Reject tickets superseded by a newer confirmed export to the same destination (H11-03).
+                if isSuperseded() {
+                    if self.arbiter.tryMarkRunnerPreCommitFailure() {
+                        try? fm.removeItem(at: staging)
+                        guard !self.arbiter.isExternallyCancelled else { return }
+                        DispatchQueue.main.async { callback(false) }
+                    }
+                    return
+                }
                 // Arbitrate destination commit atomically against external timeout/cancellation.
                 guard self.arbiter.tryBeginCommit() else {
                     try? fm.removeItem(at: staging)
                     return
                 }
-                if let beginCommit, !beginCommit() {
+                if isSuperseded() || (beginCommit != nil && beginCommit?() == false) {
                     _ = self.arbiter.finishCommit(succeeded: false)
                     try? fm.removeItem(at: staging)
+                    // Always deliver a single terminal callback when commit is rejected (H11-03).
+                    DispatchQueue.main.async { callback(false) }
                     return
                 }
 
@@ -583,6 +623,18 @@ final class PDFPrintOperationRunner: NSObject {
                 }
                 _ = self.arbiter.finishCommit(succeeded: committed)
                 DispatchQueue.main.async { callback(committed) }
+            }
+
+            if let ticket = self.claimDestinationTicket() {
+                DestinationPublicationQueue.shared.enqueueConfirmedWrite(ticket: ticket, to: destination) { isSuperseded, done in
+                    self.ioQueue.async {
+                        runCommitBody(isSuperseded, done)
+                    }
+                }
+            } else {
+                self.ioQueue.async {
+                    runCommitBody({ false }, {})
+                }
             }
         }
     }

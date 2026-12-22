@@ -138,7 +138,9 @@ struct ErrorIncident: Codable {
     var updateSession: UpdateSessionSnapshot?
 
     static let allowedStages: Set<String> = [
-        "preference-save", "diagnostic-history-save", "relaunch", "quit-save", "history-clear", "help-open", "promotion-claim",
+        "preference-save", "diagnostic-history-save", "relaunch",
+        "quit-save", "quit-save-preferences", "quit-save-history", "quit-save-followup", "quit-save-telemetry", "quit-save-multiple",
+        "history-clear", "help-open", "promotion-claim",
         "usage-enable", "usage-disable", "usage-read",
         "signature-launch", "signature-timeout", "signature-invalid",
         "launchservices", "launchservices-launch", "launchservices-timeout",
@@ -146,6 +148,7 @@ struct ErrorIncident: Codable {
         "preview-order-unconfirmed", "preview-order-ledger",
         "editor-restore", "editor-restore-unconfirmed", "editor-preservation-unconfirmed",
         "pluginkit-add", "pluginkit-use", "qlmanage-reset",
+        "extension-election-read", "extension-election-ledger", "extension-election-rollback",
         "launchservices-spotlight-scan", "repair-warning",
         "repair-warn-cache-editor", "repair-warn-cache-spotlight",
         "repair-warn-editor-spotlight", "repair-warn-cache-editor-spotlight",
@@ -153,7 +156,7 @@ struct ErrorIncident: Codable {
         "self-test-setup", "self-test-log-unavailable", "self-test-unconfirmed",
         "handoff-expired",
         "follow-up-load", "follow-up-save", "follow-up-sync",
-        "follow-up-conflict-resolve", "follow-up-notifications-auth", "follow-up-notifications-settings",
+        "follow-up-conflict-resolve", "follow-up-notifications-auth", "follow-up-notifications-settings", "follow-up-notifications-delivery",
         "follow-up-open-reply", "follow-up-manual-link-url", "follow-up-manual-link",
         "attachment-delete", "attachment-review", "attachment-scan",
         "material-read", "material-validate", "material-package",

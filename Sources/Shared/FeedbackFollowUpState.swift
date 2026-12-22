@@ -1,12 +1,41 @@
 import Darwin
 import Foundation
 
+enum FeedbackAuthorIdentity {
+    static let legacyUnknownLabels: Set<String> = [
+        "Unknown author",
+        "未知作者",
+        "Unbekannter Autor",
+        "Autor desconocido",
+        "Auteur inconnu",
+        "مؤلف غير معروف"
+    ]
+
+    static func isKnown(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && !legacyUnknownLabels.contains(trimmed)
+    }
+
+    static func displayName(for raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return isKnown(trimmed) ? trimmed : ErrorFeedback.text("Unknown author")
+    }
+
+    static func isSameKnownAuthor(_ lhs: String, _ rhs: String) -> Bool {
+        guard isKnown(lhs), isKnown(rhs) else { return false }
+        return lhs.trimmingCharacters(in: .whitespacesAndNewlines)
+            .caseInsensitiveCompare(rhs.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
+    }
+}
+
 struct FeedbackIssue: Codable, Equatable {
     let number: Int
     var title: String
     var body: String
     let author: String
     let createdAt: Date
+    var hasKnownAuthor: Bool { FeedbackAuthorIdentity.isKnown(author) }
+    var displayAuthor: String { FeedbackAuthorIdentity.displayName(for: author) }
     static func number(from url: URL) -> Int? {
         guard url.scheme == "https", url.host == "github.com", url.user == nil, url.password == nil, url.port == nil else { return nil }
         let parts = url.path.split(separator: "/")
@@ -23,6 +52,9 @@ struct FeedbackReply: Codable, Equatable {
     let createdAt: Date
     var updatedAt: Date? = nil
 
+    var hasKnownAuthor: Bool { FeedbackAuthorIdentity.isKnown(author) }
+    var displayAuthor: String { FeedbackAuthorIdentity.displayName(for: author) }
+
     var effectiveRevisionDate: Date {
         if let updatedAt, updatedAt > createdAt { return updatedAt }
         return createdAt
@@ -38,7 +70,8 @@ struct FeedbackConflictResolution: Equatable {
 }
 /// Bounded cross-batch Auto-Discovery progress persisted per unlinked report so one stale report
 /// with >2,000 issues in its interval never blocks newer reports and can resume across refreshes (H9-23).
-/// Stores leading page-1 boundary identity so page drift on `sort=updated` restarts safely (H10-36).
+/// Stores leading page-1 boundary identity and monotonic scan generation so page drift on `sort=updated`
+/// restarts safely without disk merge restoring an obsolete higher page (H10-36, H11-22).
 struct FeedbackDiscoveryProgress: Codable, Equatable {
     var sinceISO: String
     var nextPage: Int
@@ -47,15 +80,27 @@ struct FeedbackDiscoveryProgress: Codable, Equatable {
     var overLimit: Bool = false
     var firstIssueNumber: Int? = nil
     var firstIssueUpdatedAt: String? = nil
+    var scanGeneration: Int? = nil
+
+    var effectiveScanGeneration: Int { scanGeneration ?? 1 }
 }
 
 /// Separate pagination progress for comment syncing so >2,000 author-only or same-timestamp
 /// comments advance page-by-page instead of repeating page 1 forever (H9-24, H10-34).
+/// Stores the last validated comment ID on the previous page plus monotonic scan generation and
+/// page-limit exhaustion state so earlier deletions trigger safe rescanning and hitting page 10,000
+/// never writes an unreadable cursor (H11-23, H11-30).
 struct FeedbackCommentCursor: Codable, Equatable {
     var sinceISO: String
     var nextPage: Int
     var maxScannedDate: Date? = nil
     var maxScannedID: Int64? = nil
+    var lastPageLastCommentID: Int64? = nil
+    var scanGeneration: Int? = nil
+    var overLimit: Bool? = nil
+
+    var effectiveScanGeneration: Int { scanGeneration ?? 1 }
+    var isOverLimit: Bool { overLimit ?? false }
 }
 
 struct FeedbackTrackedReport: Codable, Identifiable {
@@ -204,9 +249,18 @@ struct FeedbackFollowUpState: Codable {
                     if diskIssue.number == sessionIssue.number {
                         merged.reports[existingIdx].discoveryProgress = nil
                         if let sc = sessionReport.commentCursor {
-                            if let dc = merged.reports[existingIdx].commentCursor, dc.sinceISO == sc.sinceISO {
-                                merged.reports[existingIdx].commentCursor = sc.nextPage >= dc.nextPage ? sc : dc
-                            } else if merged.reports[existingIdx].commentCursor == nil {
+                            if let dc = merged.reports[existingIdx].commentCursor {
+                                if sc.effectiveScanGeneration > dc.effectiveScanGeneration
+                                    || clearedCommentCursors[sessionReport.incident] == dc.sinceISO {
+                                    merged.reports[existingIdx].commentCursor = sc
+                                } else if sc.effectiveScanGeneration == dc.effectiveScanGeneration, dc.sinceISO == sc.sinceISO {
+                                    if sc.isOverLimit && !dc.isOverLimit {
+                                        merged.reports[existingIdx].commentCursor = sc
+                                    } else if sc.nextPage >= dc.nextPage {
+                                        merged.reports[existingIdx].commentCursor = sc
+                                    }
+                                }
+                            } else {
                                 merged.reports[existingIdx].commentCursor = sc
                             }
                         } else if let clearedSince = clearedCommentCursors[sessionReport.incident],
@@ -259,9 +313,18 @@ struct FeedbackFollowUpState: Codable {
                         merged.reports[existingIdx].conflictingIssue = sessionConflict
                     }
                     if let sp = sessionReport.discoveryProgress {
-                        if let dp = merged.reports[existingIdx].discoveryProgress, dp.sinceISO == sp.sinceISO {
-                            merged.reports[existingIdx].discoveryProgress = sp.nextPage >= dp.nextPage ? sp : dp
-                        } else if merged.reports[existingIdx].discoveryProgress == nil {
+                        if let dp = merged.reports[existingIdx].discoveryProgress {
+                            if sp.effectiveScanGeneration > dp.effectiveScanGeneration
+                                || clearedDiscoveryProgress[sessionReport.incident] == dp.sinceISO {
+                                // Restarted scan with a newer generation replaces obsolete disk page/boundary (H11-22).
+                                merged.reports[existingIdx].discoveryProgress = sp
+                            } else if sp.effectiveScanGeneration == dp.effectiveScanGeneration,
+                                      dp.sinceISO == sp.sinceISO,
+                                      dp.firstIssueNumber == sp.firstIssueNumber,
+                                      dp.firstIssueUpdatedAt == sp.firstIssueUpdatedAt {
+                                merged.reports[existingIdx].discoveryProgress = sp.nextPage >= dp.nextPage ? sp : dp
+                            }
+                        } else {
                             merged.reports[existingIdx].discoveryProgress = sp
                         }
                     } else if let clearedSince = clearedDiscoveryProgress[sessionReport.incident],
@@ -496,7 +559,7 @@ struct FeedbackFollowUpState: Codable {
         guard let index = reports.firstIndex(where: { $0.issue?.number == number }), let issue = reports[index].issue else { return }
         var known = Dictionary(uniqueKeysWithValues: reports[index].replies.map { ($0.id, $0) })
         var latestDate = reports[index].lastReplyDate
-        for reply in replies where reply.id > 0 && reply.author != issue.author && reply.createdAt >= issue.createdAt {
+        for reply in replies where reply.id > 0 && !FeedbackAuthorIdentity.isSameKnownAuthor(reply.author, issue.author) && reply.createdAt >= issue.createdAt {
             if let existing = latestDate { latestDate = max(existing, reply.createdAt) } else { latestDate = reply.createdAt }
             // Already-compacted acknowledged replies never resurface as unread.
             if reports[index].isAcknowledged(reply.id) { continue }
@@ -637,6 +700,7 @@ struct FeedbackFollowUpState: Codable {
 
     func save(to url: URL) throws {
         var copy = self
+        try copy.validateForStorage()
         let data = try copy.compactForStorageAndEncode()
         guard data.count <= Self.maxEncodedBytes else { throw CocoaError(.fileWriteOutOfSpace) }
         try PrivateFileWriter.writeAtomic(data, to: url)
@@ -682,6 +746,7 @@ struct FeedbackFollowUpState: Codable {
     }
 
     /// Cross-process locked read-modify-write transaction so concurrent app instances merge instead of overwriting (H6-09).
+    /// Validates every persisted invariant before atomic replacement so an invalid cursor can never corrupt disk state (H11-30).
     @discardableResult
     static func updateAtomically(
         at url: URL,
@@ -690,6 +755,7 @@ struct FeedbackFollowUpState: Codable {
         try withFileLock(for: url) {
             var current = try loadIfPresent(from: url) ?? FeedbackFollowUpState()
             try mutate(&current)
+            try current.validateForStorage()
             let data = try current.compactForStorageAndEncode()
             guard data.count <= Self.maxEncodedBytes else { throw CocoaError(.fileWriteOutOfSpace) }
             try PrivateFileWriter.writeAtomic(data, to: url)
@@ -699,23 +765,22 @@ struct FeedbackFollowUpState: Codable {
 
     static let maxPersistedPaginationPage = 10_000
 
-    static func load(from url: URL) throws -> Self {
-        let data = try BoundedFileReader.read(url, maxBytes: Self.maxEncodedBytes)
-        let state = try JSONDecoder().decode(Self.self, from: data)
+    func validateForStorage() throws {
         let iso = ISO8601DateFormatter()
-        guard Set(state.reports.map(\.incident)).count == state.reports.count,
-              state.reports.allSatisfy({ report in
+        guard Set(reports.map(\.incident)).count == reports.count,
+              reports.allSatisfy({ report in
                   guard (report.issue == nil || report.issue!.number > 0),
                         Set(report.replies.map(\.id)).count == report.replies.count,
                         report.replies.allSatisfy({ $0.id > 0 }) else { return false }
-                  // Reject malformed pagination cursors / duplicate matched Issues on load so automatic
-                  // refresh can never trap in Dictionary(uniqueKeysWithValues:) or Int overflow (H10-35).
+                  // Reject malformed pagination cursors / duplicate matched Issues so automatic
+                  // refresh can never trap in Dictionary(uniqueKeysWithValues:) or Int overflow (H10-35, H11-30).
                   if let dp = report.discoveryProgress {
                       guard dp.nextPage >= 1,
                             dp.nextPage <= Self.maxPersistedPaginationPage,
                             !dp.sinceISO.isEmpty,
                             iso.date(from: dp.sinceISO) != nil,
                             (dp.firstIssueNumber == nil || dp.firstIssueNumber! > 0),
+                            (dp.scanGeneration == nil || dp.scanGeneration! >= 1),
                             dp.matchedIssues.allSatisfy({ $0.number > 0 }),
                             Set(dp.matchedIssues.map(\.number)).count == dp.matchedIssues.count else {
                           return false
@@ -725,12 +790,20 @@ struct FeedbackFollowUpState: Codable {
                       guard cc.nextPage >= 1,
                             cc.nextPage <= Self.maxPersistedPaginationPage,
                             !cc.sinceISO.isEmpty,
-                            iso.date(from: cc.sinceISO) != nil else {
+                            iso.date(from: cc.sinceISO) != nil,
+                            (cc.lastPageLastCommentID == nil || cc.lastPageLastCommentID! > 0),
+                            (cc.scanGeneration == nil || cc.scanGeneration! >= 1) else {
                           return false
                       }
                   }
                   return true
               }) else { throw FeedbackStateError.invalidData }
+    }
+
+    static func load(from url: URL) throws -> Self {
+        let data = try BoundedFileReader.read(url, maxBytes: Self.maxEncodedBytes)
+        let state = try JSONDecoder().decode(Self.self, from: data)
+        try state.validateForStorage()
         return state
     }
 }

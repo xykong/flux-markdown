@@ -754,11 +754,23 @@ struct UsageTelemetrySetting: View {
     @State private var loadState: LoadState = .loading
     @State private var isUpdating = false
     @State private var showDetails = false
+    /// Frozen draft captured right when `.unavailable` is observed so disclosure, diagnostic opt-out,
+    /// and Review Feedback all bind to that exact failure snapshot (H11-33).
+    @State private var unavailableDraft: IncidentDraft?
+    @State private var includeUnavailableDiagnostics = true
 
     init(telemetry: UsageTelemetry = .shared, initialLoadState: LoadState = .loading) {
         self.telemetry = telemetry
         self._loadState = State(initialValue: initialLoadState)
+        if case .resolved(.unavailable) = initialLoadState {
+            let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
+            self._unavailableDraft = State(initialValue: IncidentDraft(incident))
+        }
     }
+
+    var currentLoadStateForTesting: LoadState { loadState }
+    var showsLoadingIndicatorForTesting: Bool { loadState == .loading }
+    var unavailableDraftForTesting: IncidentDraft? { unavailableDraft }
 
     private var isEnabled: Bool {
         if case .resolved(.enabled) = loadState { return true }
@@ -768,7 +780,29 @@ struct UsageTelemetrySetting: View {
     private func refreshAvailability() {
         telemetry.readAvailabilityStateAsync { state in
             loadState = .resolved(state)
+            if case .unavailable = state {
+                if unavailableDraft == nil {
+                    let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
+                    let draft = IncidentDraft(incident)
+                    draft.includeDiagnostics = includeUnavailableDiagnostics
+                    unavailableDraft = draft
+                }
+            } else {
+                unavailableDraft = nil
+            }
         }
+    }
+
+    private func ensureUnavailableDraft() -> IncidentDraft {
+        if let existing = unavailableDraft {
+            existing.includeDiagnostics = includeUnavailableDiagnostics
+            return existing
+        }
+        let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
+        let draft = IncidentDraft(incident)
+        draft.includeDiagnostics = includeUnavailableDiagnostics
+        unavailableDraft = draft
+        return draft
     }
 
     private func applyEnabled(_ newValue: Bool) {
@@ -790,17 +824,42 @@ struct UsageTelemetrySetting: View {
         VStack(alignment: .leading, spacing: 6) {
             switch loadState {
             case .loading:
-                Toggle(NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting"),
-                    isOn: .constant(false))
-                .disabled(true)
+                // Never display an "Off" switch before the preference has actually been read (H11-39).
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting"))
+                        .font(.system(size: 13, weight: .medium))
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(NSLocalizedString("Checking usage statistics preference…", comment: "Telemetry loading status"))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting"))
+                    .accessibilityValue(NSLocalizedString("Checking usage statistics preference…", comment: "Telemetry loading status"))
+                }
             case .resolved(.unavailable):
-                // Distinguish confirmed unreadable/contended telemetry state from initial load and explicit Off opt-out (H7-19, H10-55).
+                // Distinguish confirmed unreadable/contended telemetry state from initial load and explicit Off opt-out (H7-19, H10-55, H11-33).
                 Text(NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting"))
                     .font(.system(size: 13, weight: .medium))
                 Text(NSLocalizedString("Usage statistics status could not be read. Try again or turn statistics off explicitly.", comment: "Telemetry unavailable state"))
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                Text(ErrorFeedback.disclosure)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Toggle(ErrorFeedback.text("Include diagnostics"), isOn: Binding(
+                    get: { includeUnavailableDiagnostics },
+                    set: { newValue in
+                        includeUnavailableDiagnostics = newValue
+                        unavailableDraft?.includeDiagnostics = newValue
+                    }
+                ))
+                .font(.caption)
+                .disabled(isUpdating)
                 HStack(spacing: 8) {
                     Button(NSLocalizedString("Try Again", comment: "Retry reading telemetry preference")) {
                         refreshAvailability()
@@ -811,8 +870,13 @@ struct UsageTelemetrySetting: View {
                     }
                     .disabled(isUpdating)
                     Button(ErrorFeedback.text("Report This Problem")) {
-                        let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
-                        ErrorFeedback.report(IncidentDraft(incident))
+                        let draft = ensureUnavailableDraft()
+                        ErrorFeedback.report(draft, failure: { ErrorFeedback.showDraft($0, failed: true) })
+                    }
+                    .disabled(isUpdating)
+                    Button(ErrorFeedback.text("Review Feedback…")) {
+                        let draft = ensureUnavailableDraft()
+                        ErrorFeedback.report(draft, review: true, failure: { ErrorFeedback.showDraft($0, failed: true) })
                     }
                     .disabled(isUpdating)
                 }
@@ -856,6 +920,9 @@ final class AppRelaunchCoordinator: ObservableObject {
     static let shared = AppRelaunchCoordinator(deferLaunchUntilTerminationConfirmed: true)
     @Published private(set) var isRelaunching = false
     private(set) var pendingConfirmedBundleURL: URL?
+    /// Active relaunch request identifier invalidated on cancellation so late flush callbacks
+    /// from a cancelled Restart Now can never recreate `pendingConfirmedBundleURL` or terminate (H11-04).
+    private var activeRequestID: UUID?
     var hasPendingConfirmedRelaunch: Bool { pendingConfirmedBundleURL != nil }
 
     private let flushPreferencesDetailed: (@escaping (AppearancePreference.SharedPreferenceFlushResult) -> Void) -> Void
@@ -908,7 +975,8 @@ final class AppRelaunchCoordinator: ObservableObject {
         self.deferLaunchUntilTerminationConfirmed = deferLaunchUntilTerminationConfirmed
     }
 
-    private func continueRelaunchAfterPreferencesSaved() {
+    private func continueRelaunchAfterPreferencesSaved(requestID: UUID) {
+        guard activeRequestID == requestID else { return }
         isRelaunching = true
         UserDefaults.standard.synchronize()
         let bundleURL = Bundle.main.bundleURL
@@ -921,13 +989,15 @@ final class AppRelaunchCoordinator: ObservableObject {
         }
         launchReplacement(bundleURL) { [weak self] succeeded, error in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.activeRequestID == requestID else { return }
                 if succeeded {
                     self.terminateApp()
                     DispatchQueue.main.async { [weak self] in
-                        self?.isRelaunching = false
+                        guard let self, self.activeRequestID == requestID else { return }
+                        self.isRelaunching = false
                     }
                 } else {
+                    self.activeRequestID = nil
                     self.isRelaunching = false
                     let incident = ErrorFeedback.capture(.relaunch, error: error, stage: "relaunch")
                     self.presentFailure(incident, "Quit FluxMarkdown") { [weak self] in
@@ -941,10 +1011,13 @@ final class AppRelaunchCoordinator: ObservableObject {
     func requestRelaunch() {
         guard !isRelaunching else { return }
         isRelaunching = true
+        let requestID = UUID()
+        activeRequestID = requestID
         flushPreferencesDetailed { [weak self] result in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.activeRequestID == requestID else { return }
                 guard result.preferencesSaved else {
+                    self.activeRequestID = nil
                     self.isRelaunching = false
                     self.pendingConfirmedBundleURL = nil
                     let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "preference-save")
@@ -960,17 +1033,26 @@ final class AppRelaunchCoordinator: ObservableObject {
                     self.pendingConfirmedBundleURL = nil
                     let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "diagnostic-history-save")
                     self.presentHistoryWarning(incident, result.historyUnreadableOnDisk) { [weak self] in
-                        self?.continueRelaunchAfterPreferencesSaved()
+                        guard let self else { return }
+                        if self.activeRequestID == nil {
+                            let proceedID = UUID()
+                            self.activeRequestID = proceedID
+                            self.continueRelaunchAfterPreferencesSaved(requestID: proceedID)
+                        } else if self.activeRequestID == requestID {
+                            self.continueRelaunchAfterPreferencesSaved(requestID: requestID)
+                        }
                     }
                     return
                 }
-                self.continueRelaunchAfterPreferencesSaved()
+                self.continueRelaunchAfterPreferencesSaved(requestID: requestID)
             }
         }
     }
 
-    /// Cancels a deferred relaunch when the user cancels termination (e.g. from the quit-save alert) (H10-21).
+    /// Cancels a deferred relaunch and retires any in-flight preference flush so a late callback
+    /// cannot re-arm relaunch or trigger a second quit (H10-21, H11-04).
     func cancelPendingRelaunch() {
+        activeRequestID = nil
         pendingConfirmedBundleURL = nil
         isRelaunching = false
     }

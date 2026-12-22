@@ -578,3 +578,16 @@
 "Retry Reading Attachments" = "Anhänge erneut lesen";
 "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem." = "Ihre Einstellungen wurden gespeichert und die vorhandene Diagnoseverlaufsdatei unverändert beibehalten. Sie können jetzt neu starten oder dieses Problem melden.";
 "diagnostic history" = "Diagnoseverlauf";
+
+/* Round 11 Host App & CLI */
+"Checking usage statistics preference…" = "Einstellung für Nutzungsstatistiken wird geprüft…";
+"Could not deliver reply notification. Check notification settings or try again." = "Antwortbenachrichtigung konnte nicht zugestellt werden. Prüfen Sie die Benachrichtigungseinstellungen oder versuchen Sie es erneut.";
+"Could not jump to the requested position in this document. Try again." = "Zur angeforderten Position in diesem Dokument konnte nicht gesprungen werden. Versuchen Sie es erneut.";
+"Could not open Extension Settings. Open System Settings > Login Items & Extensions manually." = "Erweiterungseinstellungen konnten nicht geöffnet werden. Öffnen Sie „Systemeinstellungen > Anmeldeobjekte & Erweiterungen“ manuell.";
+"Open Extension Settings…" = "Erweiterungseinstellungen öffnen…";
+"Open on GitHub" = "Auf GitHub öffnen";
+"Quick Look repair failed and could not restore your previous disabled Quick Look extension setting. Open Extension Settings to check or disable it." = "Die Quick Look-Reparatur ist fehlgeschlagen und die zuvor deaktivierte Quick Look-Erweiterung konnte nicht wiederhergestellt werden. Öffnen Sie die Erweiterungseinstellungen, um sie zu prüfen oder zu deaktivieren.";
+"Saved an earlier snapshot of your report. Save again to include your latest edits." = "Es wurde ein früherer Stand Ihres Berichts gespeichert. Speichern Sie erneut, um Ihre letzten Änderungen einzubeziehen.";
+"The linked heading or line could not be found in this document." = "Die verknüpfte Überschrift oder Zeile wurde in diesem Dokument nicht gefunden.";
+"The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it." = "Die gespeicherte ZIP-Datei hat sich geändert oder ist nicht mehr verfügbar. Speichern Sie zuerst eine neue ZIP-Datei.";
+"This Issue has too many comments to sync automatically. Open it on GitHub to check for newer replies." = "Dieses Issue enthält zu viele Kommentare für eine automatische Synchronisierung. Öffnen Sie es auf GitHub, um neuere Antworten zu prüfen.";

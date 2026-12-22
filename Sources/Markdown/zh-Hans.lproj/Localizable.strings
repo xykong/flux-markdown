@@ -578,3 +578,16 @@
 "Retry Reading Attachments" = "重试读取附件";
 "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem." = "您的偏好设置已保存，现有的诊断历史文件已原样保留。您现在可以重启，或报告此问题。";
 "diagnostic history" = "诊断历史";
+
+/* Round 11 Host App & CLI */
+"Checking usage statistics preference…" = "正在检查使用统计偏好设置…";
+"Could not deliver reply notification. Check notification settings or try again." = "无法发送回复通知。请检查系统通知设置或重试。";
+"Could not jump to the requested position in this document. Try again." = "无法跳转到文档中的指定位置。请重试。";
+"Could not open Extension Settings. Open System Settings > Login Items & Extensions manually." = "无法打开扩展设置。请手动前往“系统设置 > 登录项与扩展”。";
+"Open Extension Settings…" = "打开扩展设置…";
+"Open on GitHub" = "在 GitHub 上打开";
+"Quick Look repair failed and could not restore your previous disabled Quick Look extension setting. Open Extension Settings to check or disable it." = "Quick Look 修复失败，且未能恢复此前已禁用的 Quick Look 扩展设置。请打开扩展设置检查或重新禁用。";
+"Saved an earlier snapshot of your report. Save again to include your latest edits." = "已保存较早版本的报告快照。如需包含最新修改，请再次保存。";
+"The linked heading or line could not be found in this document." = "在此文档中未找到链接指向的标题或行。";
+"The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it." = "已保存的 ZIP 文件已变更或不再可用。请先保存新的 ZIP，再在访达中显示。";
+"This Issue has too many comments to sync automatically. Open it on GitHub to check for newer replies." = "此 Issue 评论过多，无法自动同步。请在 GitHub 上打开以查看最新回复。";

@@ -445,11 +445,12 @@ final class Round10HostAppTests: XCTestCase {
         let urlHandlerRange = try XCTUnwrap(appSource.range(of: "NSAppleEventManager.shared().setEventHandler"))
         XCTAssertLessThan(installRange.lowerBound, urlHandlerRange.lowerBound, "Feedback presenters must be installed before URL event handler")
 
-        // H10-03 & H10-19 & H10-21 & H10-23: Unified termination flush checks telemetry + relaunch and offers Report This Problem after cancelling quit.
-        XCTAssertTrue(appSource.contains("UsageTelemetry.shared.hasPendingPreferenceWrites"))
+        // H10-03 & H10-19 & H10-21 & H10-23 & H11-06 & H11-33: Unified termination flush checks telemetry + relaunch and offers contextual Report This Problem after cancelling quit.
+        XCTAssertTrue(appSource.contains("UsageTelemetry.shared.capturePendingPreferenceWriteBatchID()"))
         XCTAssertTrue(appSource.contains("AppRelaunchCoordinator.shared.launchPendingReplacementAfterConfirmedTermination"))
         XCTAssertTrue(appSource.contains("AppRelaunchCoordinator.shared.cancelPendingRelaunch()"))
-        XCTAssertTrue(appSource.contains("stage: \"quit-save\""))
+        XCTAssertTrue(appSource.contains("\"quit-save-multiple\""))
+        XCTAssertTrue(appSource.contains("IncidentFeedbackControls(draft: frozenDraft)"))
 
         // H10-22: Clear Error History uses `clearErrorHistoryWithRecovery()` without writing a new incident into the history store.
         XCTAssertTrue(appSource.contains("Self.clearErrorHistoryWithRecovery()"))
@@ -946,7 +947,7 @@ final class Round10HostAppTests: XCTestCase {
         XCTAssertTrue(win.isReportFailureVisibleForTesting)
         XCTAssertEqual(win.lastFailureIncidentForTesting?.stage, "material-read")
         var reportedMaterialErr: IncidentDraft?
-        win.reportHandler = { reportedMaterialErr = $0 }
+        win.failureReportHandler = { draft, _ in reportedMaterialErr = draft }
         win.clickReportFailureForTesting()
         XCTAssertEqual(reportedMaterialErr?.includeDocument, false, "Material error report must exclude selected material by default")
 
