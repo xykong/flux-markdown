@@ -1,7 +1,8 @@
 import { escapeHtml } from './frontmatter';
+import { readAnchorHref } from './safe-html';
 
-function getLinkStatusText(anchor: HTMLAnchorElement): string | null {
-    const href = anchor.getAttribute('href');
+function getLinkStatusText(anchor: Element): string | null {
+    const href = readAnchorHref(anchor);
     if (!href || href === '#') return null;
 
     let decoded = href;

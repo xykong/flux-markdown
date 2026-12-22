@@ -10,6 +10,7 @@ import { findElementByAnchor, findElementByExactId } from './anchor-navigation';
 
 export interface ReadingState { id: string; hash: string; index: number; top: number; scrollY: number; zoom: number; sourceLine?: number; mode?: 'preview' | 'source' }
 let documentId='';
+let localDocumentIdentity='';
 let history: ReadingState[]=[];
 let cursor=-1;
 let restoring=false;
@@ -319,25 +320,44 @@ window.addEventListener('scroll',()=>{
 },{passive:true});
 window.addEventListener('pagehide',saveReadingState);
 window.addEventListener('readingZoomChanged',()=>{clearTimeout(saveTimer);saveTimer=setTimeout(saveReadingState,200);});
-export function beginReadingRender(nextId?: string, options?: { preserveScroll?: boolean }): ReadingState | undefined {
-    const sameDocument=!!nextId && nextId===documentId;
+export function beginReadingRender(
+    nextId?: string,
+    options?: { preserveScroll?: boolean; localIdentity?: string }
+): ReadingState | undefined {
+    const nextLocalId = nextId || options?.localIdentity || '';
+    const sameNativeDoc = !!nextId && nextId === documentId;
+    const sameLocalDoc = !!nextLocalId && nextLocalId === localDocumentIdentity;
     // A superseded render has only a partial tree. Carry the last completed
     // reading anchor through it instead of replacing durable state with its top.
-    if(!sameDocument) {
+    if (!sameNativeDoc) {
         cancelPendingReadingFrames();
         cancelPendingReadingZoom();
-        renderAnchor=undefined;
+        renderAnchor = undefined;
     }
-    else if(!rendering && !options?.preserveScroll && blocks().length)renderAnchor=captureReadingState();
-    if(nextId && !sameDocument){
-        history=[];cursor=-1;
-        if (!options?.preserveScroll) {
-            window.scrollTo({top:0,left:0,behavior:'instant' as ScrollBehavior});
+    else if (!rendering && !options?.preserveScroll && blocks().length) renderAnchor = captureReadingState();
+    if (!sameLocalDoc) {
+        history = []; cursor = -1;
+        if (nextId && !options?.preserveScroll) {
+            window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
         }
+        if (!nativeHistory) updateNavigation();
     }
-    documentId=nextId || '';
-    rendering=true;
+    documentId = nextId || '';
+    localDocumentIdentity = nextLocalId;
+    rendering = true;
     return options?.preserveScroll ? undefined : renderAnchor;
+}
+/** Clears local Back/Forward history, pending anchor, and navigation availability on surface reset (W13-12). */
+export function resetReadingHistory(): void {
+    cancelPendingReadingFrames();
+    cancelPendingReadingZoom();
+    documentId = '';
+    localDocumentIdentity = '';
+    history = [];
+    cursor = -1;
+    renderAnchor = undefined;
+    rendering = false;
+    if (!nativeHistory) updateNavigation();
 }
 export function abortReadingRender(): void {
     rendering=false;
@@ -477,6 +497,11 @@ function installNavigation(): void {
 }
 document.addEventListener('keydown',event=>{
     if(document.documentElement.dataset.context==='app' && isCommandOnly(event) && ['[',']'].includes(event.key)){
+        // Do not navigate the hidden background document while Help or Diagram Focus owns keyboard focus (W13-18).
+        if (window.isSearchBlockedByOverlay?.()) {
+            event.preventDefault();
+            return;
+        }
         event.preventDefault();navigateReadingHistory(event.key==='['?-1:1);
     }
 });

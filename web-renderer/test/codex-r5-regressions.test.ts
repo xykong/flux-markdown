@@ -513,18 +513,22 @@ describe('Round 5 Codex Web Renderer Regressions (W5-01..W5-24, S5-12)', () => {
 
     test('W5-04 & H5-22/S5-24: waitForExportReady aborts immediately on AbortSignal and attributes specific diagram engine', async () => {
         const root = setupShellDOM();
-        // 1. AbortSignal cancels pending image wait immediately without waiting for timeout!
+        // 1. W13-21: Use controlled fake timers so abort correctness never depends on a wall-clock budget!
         const img = document.createElement('img');
         img.src = 'https://example.com/slow.png';
         Object.defineProperty(img, 'complete', { value: false });
         root.appendChild(img);
 
-        const controller = new AbortController();
-        const start = Date.now();
-        const waitPromise = waitForExportReady(5000, () => {}, false, controller.signal);
-        controller.abort();
-        await expect(waitPromise).rejects.toThrow('Document changed during export');
-        expect(Date.now() - start).toBeLessThan(200);
+        jest.useFakeTimers();
+        try {
+            const controller = new AbortController();
+            const waitPromise = waitForExportReady(5000, () => {}, false, controller.signal);
+            controller.abort();
+            // Rejects immediately via microtasks WITHOUT advancing the 5,000 ms timeout.
+            await expect(waitPromise).rejects.toThrow('Document changed during export');
+        } finally {
+            jest.useRealTimers();
+        }
 
         // 2. Single Vega failure reports engine: 'vega' (not mermaid); mixed failures omit specific engine.
         root.innerHTML = '<div class="vega-error">Vega failed</div>';

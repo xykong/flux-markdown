@@ -39,6 +39,7 @@ import {
     jumpToReadingTarget,
     jumpToReadingTop,
     saveReadingState,
+    resetReadingHistory,
 } from './reading-state';
 import { closeDiagramFocus, diagramFocusRevision, isDiagramFocusOpen, stepFocusedDiagram, scrollReadingSurface } from './diagram-focus';
 import {
@@ -72,7 +73,7 @@ import {
     pendingFeedbackGeneration,
 } from './error-feedback';
 import { ExportTimeoutError, waitForExportReady, prepareExport, trackSVGImageLoad, verifyCompletedZeroWidthImage } from './export-readiness';
-import { sanitizeDocumentFragment } from './safe-html';
+import { readAnchorHref, sanitizeDocumentFragment } from './safe-html';
 import { renderTSVTable } from './tsv';
 import { installMathSyntax } from './math-syntax';
 import { rememberMathSource, uniqueMathTargets } from './math-source-store';
@@ -164,33 +165,118 @@ let restoreMathPrint: (() => void) | undefined;
 let restoreSourcePrint: (() => void) | undefined;
 let restoreSearchPrint: (() => void) | undefined;
 let restoreDiffPrint: (() => void) | undefined;
+let restoreSelectionPrint: (() => void) | undefined;
+let isPrintingActive = false;
+let pendingClearDiffDuringPrint = false;
+let activePrintGen = 0;
+let activePrintEpoch = 0;
 let disposeMathLayout: (() => void) | undefined;
 let disposeSVGZoom: SVGZoomHandle | undefined;
 let disposeMermaidLayout: (() => void) | undefined;
+
+interface SourceSelectionAnchor {
+    rowIndex: number;
+    charOffset: number;
+}
+
+function captureSourceSelectionPoint(root: HTMLElement, rows: HTMLElement[], node: Node, offset: number): SourceSelectionAnchor | null {
+    const el = node instanceof Element ? node : node.parentElement;
+    const row = el?.closest<HTMLElement>('.source-diff-line');
+    if (!row || !root.contains(row)) return null;
+    const rowIndex = rows.indexOf(row);
+    if (rowIndex < 0) return null;
+    try {
+        const prefixRange = document.createRange();
+        prefixRange.selectNodeContents(row);
+        prefixRange.setEnd(node, offset);
+        return { rowIndex, charOffset: prefixRange.toString().length };
+    } catch {
+        return null;
+    }
+}
+
+function resolveSourceSelectionPoint(rows: HTMLElement[], anchor: SourceSelectionAnchor): { node: Node; offset: number } | null {
+    const row = rows[anchor.rowIndex];
+    if (!row || !row.isConnected) return null;
+    let remaining = anchor.charOffset;
+    const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+    let lastText: Text | null = null;
+    for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
+        lastText = text;
+        if (remaining <= text.data.length) {
+            return { node: text, offset: remaining };
+        }
+        remaining -= text.data.length;
+    }
+    if (lastText) return { node: lastText, offset: lastText.data.length };
+    return { node: row, offset: 0 };
+}
 
 function discardStalePrintRestores(): void {
     restoreMathPrint = undefined;
     restoreSourcePrint = undefined;
     restoreSearchPrint = undefined;
     restoreDiffPrint = undefined;
+    restoreSelectionPrint = undefined;
+    isPrintingActive = false;
+    pendingClearDiffDuringPrint = false;
 }
 
 window.addEventListener('beforeprint', () => {
     restoreMathPrint?.();
     restoreSourcePrint?.();
-    restoreSearchPrint?.();
     restoreDiffPrint?.();
+    restoreSearchPrint?.();
+    restoreSelectionPrint?.();
     discardStalePrintRestores();
 
     const root = shellElementById('markdown-preview');
     if (!root) return;
     const printGen = renderGeneration;
     const printEpoch = feedbackEpoch;
+    isPrintingActive = true;
+    pendingClearDiffDuringPrint = false;
+    activePrintGen = printGen;
+    activePrintEpoch = printEpoch;
     const isSamePrintDoc = () =>
         renderGeneration === printGen &&
         feedbackEpoch === printEpoch &&
         root.isConnected &&
         shellElementById('markdown-preview') === root;
+
+    // Capture Source View selection endpoints & direction BEFORE search cleanup / DOM swap so
+    // returning from print restores the user's selected text intact (W13-17).
+    const sourceSnap = getActiveSourceSnapshot();
+    if (root.classList.contains('source-mode') && sourceSnap) {
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount > 0 && !sel.isCollapsed && sel.anchorNode && sel.focusNode) {
+            const rows = Array.from(root.querySelectorAll<HTMLElement>('.source-diff-line'));
+            const anchorPos = captureSourceSelectionPoint(root, rows, sel.anchorNode, sel.anchorOffset);
+            const focusPos = captureSourceSelectionPoint(root, rows, sel.focusNode, sel.focusOffset);
+            if (anchorPos && focusPos) {
+                restoreSelectionPrint = () => {
+                    if (!isSamePrintDoc()) return;
+                    const liveSel = window.getSelection();
+                    if (!liveSel || (!liveSel.isCollapsed && liveSel.rangeCount > 0)) return;
+                    const liveRows = Array.from(root.querySelectorAll<HTMLElement>('.source-diff-line'));
+                    const startPt = resolveSourceSelectionPoint(liveRows, anchorPos);
+                    const endPt = resolveSourceSelectionPoint(liveRows, focusPos);
+                    if (!startPt || !endPt) return;
+                    try {
+                        if (typeof liveSel.setBaseAndExtent === 'function') {
+                            liveSel.setBaseAndExtent(startPt.node, startPt.offset, endPt.node, endPt.offset);
+                        } else {
+                            const r = document.createRange();
+                            r.setStart(startPt.node, startPt.offset);
+                            r.setEnd(endPt.node, endPt.offset);
+                            liveSel.removeAllRanges();
+                            liveSel.addRange(r);
+                        }
+                    } catch { /* ignore invalid restored range */ }
+                };
+            }
+        }
+    }
 
     // Temporarily detach ONLY renderer-owned diff deleted markers during print so author-authored
     // elements carrying `.render-diff-deleted-marker` remain visible in print (W8-09).
@@ -207,7 +293,11 @@ window.addEventListener('beforeprint', () => {
         restoreDiffPrint = () => {
             if (!isSamePrintDoc()) return;
             for (const { marker, placeholder } of detachedDiffMarkers) {
-                if (placeholder.isConnected) placeholder.replaceWith(marker);
+                if (pendingClearDiffDuringPrint) {
+                    placeholder.remove();
+                } else if (placeholder.isConnected) {
+                    placeholder.replaceWith(marker);
+                }
             }
         };
     }
@@ -228,7 +318,6 @@ window.addEventListener('beforeprint', () => {
 
     // Print a clean, wrapping Source View snapshot (preserving TSV notices and avoiding line clipping)
     // and restore the live interactive diff tree on afterprint.
-    const sourceSnap = getActiveSourceSnapshot();
     if (root.classList.contains('source-mode') && sourceSnap) {
         const savedFragment = document.createDocumentFragment();
         const tsvFragment = sourceSnap.format === 'tsv' ? buildTSVSourceFragment(root, sourceSnap) : null;
@@ -258,10 +347,21 @@ window.addEventListener('beforeprint', () => {
     };
 });
 window.addEventListener('afterprint', () => {
+    const applyPendingClear = pendingClearDiffDuringPrint
+        && isPrintingActive
+        && renderGeneration === activePrintGen
+        && feedbackEpoch === activePrintEpoch;
     restoreMathPrint?.(); restoreMathPrint = undefined;
     restoreSourcePrint?.(); restoreSourcePrint = undefined;
-    restoreSearchPrint?.(); restoreSearchPrint = undefined;
     restoreDiffPrint?.(); restoreDiffPrint = undefined;
+    isPrintingActive = false;
+    pendingClearDiffDuringPrint = false;
+    if (applyPendingClear) {
+        const root = shellElementById('markdown-preview');
+        if (root) clearOwnedDiffMarks(root);
+    }
+    restoreSearchPrint?.(); restoreSearchPrint = undefined;
+    restoreSelectionPrint?.(); restoreSelectionPrint = undefined;
 });
 
 function logToSwift(message: string): void {
@@ -1147,8 +1247,7 @@ window.resetDocumentSurface = () => {
     clearCachedSourceParserRetainedState();
     discardStalePrintRestores();
     closeDiagramFocus({ restoreState: false });
-    cancelPendingReadingFrames();
-    cancelPendingReadingZoom();
+    resetReadingHistory();
     hideLinkStatusBar();
     syncDocumentBaseUrl(undefined);
     helpOverlay?.hide();
@@ -1463,16 +1562,19 @@ function prepareSVGImages(roots: readonly Element[], options: RenderOptions): vo
     queryRoots(roots, 'svg image').forEach(svgImg => {
         if (preparedSVGImages.has(svgImg)) return;
         preparedSVGImages.add(svgImg);
-        const rawStandardHref = svgImg.getAttribute('href');
-        const rawXlinkHref = svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? svgImg.getAttribute('xlink:href');
-        const hasHref = rawStandardHref !== null && rawStandardHref.trim() !== '';
-        const rawHref = hasHref ? rawStandardHref : (rawXlinkHref || '');
-        // Normalize dual `href` + `xlink:href` references so no superseded `file://` attribute survives (W11-13).
+        // Match SVG 2 attribute-presence precedence and native MarkdownImageDataCollector (W11-13, Q13-17):
+        // when `href` is present (even if blank), it supersedes `xlink:href` without falling back.
+        const hasHref = svgImg.hasAttribute('href');
+        const rawHref = hasHref
+            ? (svgImg.getAttribute('href') ?? '').trim()
+            : (svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? svgImg.getAttribute('xlink:href') ?? '').trim();
         if (hasHref) {
             svgImg.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
             svgImg.removeAttribute('xlink:href');
-        } else {
-            svgImg.removeAttribute('href');
+            if (!rawHref) {
+                svgImg.removeAttribute('href');
+                return;
+            }
         }
         if (!rawHref) return;
         if (relativeImageSource(rawHref)) svgImg.setAttribute('data-original-image-source', rawHref);
@@ -1741,7 +1843,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
     const wasFollowing = followSnapshot !== undefined;
     closeDiagramFocus({ restoreState: false });
     const followingAtStart = sameDocument && followCapable && followFile?.status().active === true;
-    const preservedReading = beginReadingRender(options.documentId, { preserveScroll: followingAtStart });
+    const preservedReading = beginReadingRender(options.documentId, { preserveScroll: followingAtStart, localIdentity: documentIdentity });
     const callId = ++renderGeneration;
     currentThemeRefresh = Promise.resolve();
     currentThemeRefreshGen = callId;
@@ -1827,7 +1929,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
     let renderedDiagramThemeRev = themeRevision;
     document.documentElement.setAttribute('data-theme', currentTheme);
 
-    let commitInFlight = false;
+    let releaseFollowCommit: (() => void) | undefined;
     try {
         lastTsvLimited = false;
         lastTsvTruncated = false;
@@ -2214,11 +2316,18 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         closeDiagramFocus({ restoreState: false });
         hideLinkStatusBar();
 
-        // Freeze paused Follow anchor across DOM replacement so synthetic scroll events
-        // emitted during commit cannot overwrite the reader's saved anchor.
+        // Freeze paused Follow anchor across DOM replacement using an ownership token so a
+        // superseded render's cleanup can never unfreeze the next render's commit (W13-01).
         followFile?.status();
-        followFile?.beginCommit();
-        commitInFlight = true;
+        const commitFollowOwner = followFile;
+        const commitFollowToken = commitFollowOwner?.beginCommit();
+        let commitTokenActive = commitFollowToken !== undefined;
+        releaseFollowCommit = () => {
+            if (commitTokenActive && commitFollowOwner && commitFollowToken !== undefined) {
+                commitFollowOwner.endCommit(commitFollowToken);
+                commitTokenActive = false;
+            }
+        };
 
         rememberRenderedSource(outputDiv, text, windowLine, Object.keys(environment.references).length > 0);
         if (keepExistingFeedbackUntilCommit && !protectSelection) {
@@ -2243,8 +2352,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         if (previous) {
             const cut = blockElement(outputDiv, previous.restart.line + 1, true);
             if (!cut) {
-                followFile?.endCommit();
-                commitInFlight = false;
+                releaseFollowCommit?.();
                 followSnapshot = undefined;
                 return window.renderMarkdown(text, options);
             }
@@ -2456,11 +2564,21 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             }
         }
 
-        searchUI?.refresh({ scroll: false, preserveIndex: savedSearchIndex >= 0 ? savedSearchIndex : undefined });
+        const preserveIdx = savedSearchIndex >= 0 ? savedSearchIndex : undefined;
+        // Defer final Quick Look highlight rebuild if the user started selecting text after domCommitted (W13-02).
+        if (protectPostPublishSelection && searchUI?.isSearchVisible() && (documentSelection(outputDiv) || copyPending(outputDiv))) {
+            void waitForSafeCommit(outputDiv, isCurrent).then(safe => {
+                if (!safe || !isCurrent()) return;
+                if (!searchUI?.isSearchVisible()) return;
+                if (documentSelection(outputDiv) || copyPending(outputDiv)) return;
+                searchUI.refresh({ scroll: false, preserveIndex: preserveIdx });
+            });
+        } else {
+            searchUI?.refresh({ scroll: false, preserveIndex: preserveIdx });
+        }
         readingStatus?.render(text, options.filename, options.prevContent);
         followFile?.restoreAnchor();
-        followFile?.endCommit();
-        commitInFlight = false;
+        releaseFollowCommit?.();
         window.dispatchEvent(new Event('scroll'));
         // Force TOC -> ReadingStatus resync so reloading at the same section never leaves ReadingStatus on Section 1 (W10-12).
         toc?.syncActiveHeading();
@@ -2480,10 +2598,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         renderStatus = 'completed';
         logToSwift(`[renderMarkdown:${callId}] COMPLETE`);
     } catch (e) {
-        if (commitInFlight) {
-            followFile?.endCommit();
-            commitInFlight = false;
-        }
+        releaseFollowCommit?.();
         if (!isCurrent()) return;
         renderStatus = 'failed';
         abortReadingRender();
@@ -2495,9 +2610,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         if (errNode) markRendererOwned(errNode, 'error-node');
         publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
     } finally {
-        if (commitInFlight) {
-            followFile?.endCommit();
-        }
+        releaseFollowCommit?.();
     }
 }
 
@@ -2529,7 +2642,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         followFile?.dispose(); followFile = undefined; followSnapshot = undefined;
         closeDiagramFocus({ restoreState: false });
         hideLinkStatusBar();
-        const preservedReading = beginReadingRender(options.documentId);
+        const preservedReading = beginReadingRender(options.documentId, { localIdentity: sourceDocIdentity });
         disposeMathLayout?.(); disposeMathLayout = undefined;
         clearMathStyles();
         if (options.documentGeneration && options.documentGeneration !== feedbackGeneration()) {
@@ -2539,12 +2652,6 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         disposeBlockCopy();
         disposeMermaidLayout?.(); disposeMermaidLayout = undefined;
         disposeSVGZoom?.(); disposeSVGZoom = undefined;
-        abortActiveWork(true);
-        currentThemeRefresh = Promise.resolve();
-        currentThemeRefreshGen = callId;
-        ++themeRevision;
-        abortStaleExportWaits();
-        renderStatus = 'pending';
         clearDiagramThemeRefreshCache();
         const sameSearchDoc = !!sourceDocIdentity && lastSearchedDocumentIdentity === sourceDocIdentity;
         const savedSearchIndex = sameSearchDoc && searchUI?.isSearchVisible() && searchEngine
@@ -2650,11 +2757,20 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             const offset = windowLine + (prefix.body.length === 0 && prefix.closingLine !== undefined
                 ? prefix.closingLine
                 : text.slice(0, text.length - prefix.body.length).split(/\r\n|\r|\n/).length - 1);
+            // Index source rows by data-source-line in a single O(N) pass rather than querying the
+            // entire DOM per heading (W13-14).
+            const rowsBySourceLine = new Map<string, HTMLElement>();
+            outputDiv.querySelectorAll<HTMLElement>('[data-source-line]').forEach(row => {
+                const lineAttr = row.getAttribute('data-source-line');
+                if (lineAttr && !rowsBySourceLine.has(lineAttr)) {
+                    rowsBySourceLine.set(lineAttr, row);
+                }
+            });
             for (const token of sourceTokens) {
                 if (token.type !== 'heading_open' || !token.map) continue;
                 const id = token.attrGet('id');
                 const slug = token.attrGet('data-heading-slug');
-                const row = outputDiv.querySelector<HTMLElement>(`[data-source-line="${token.map[0] + offset + 1}"]`);
+                const row = rowsBySourceLine.get(String(token.map[0] + offset + 1));
                 if (row && id) {
                     row.id = id;
                     if (slug) row.dataset.headingSlug = slug;
@@ -2680,21 +2796,23 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         }
     };
 
+    // Initialize cancellation signal and theme revision ONCE at request entry for both immediate
+    // and deferred Source renders so a waiting `prepareExport` is never aborted at commit time (W13-03).
     const callId = ++renderGeneration;
+    abortActiveWork(true);
+    currentThemeRefresh = Promise.resolve();
+    currentThemeRefreshGen = callId;
+    const startThemeRev = ++themeRevision;
+    abortStaleExportWaits();
+    renderStatus = 'pending';
     if (protectSourceSelection && outputDivAtStart && (documentSelection(outputDivAtStart) || copyPending(outputDivAtStart))) {
         // Defer same-file automatic Quick Look Source View refreshes before rotating copy or
         // feedback generations while the current root has an active selection or pending copy (W12-01).
         const startFeedbackEpoch = feedbackEpoch;
-        const startThemeRev = themeRevision;
         const isCurrent = () => callId === renderGeneration && startFeedbackEpoch === feedbackEpoch;
         if (targetFeedbackGen && targetFeedbackGen !== feedbackGeneration()) {
             stagePendingFeedbackGeneration(targetFeedbackGen);
         }
-        abortActiveWork(true);
-        abortStaleExportWaits();
-        renderStatus = 'pending';
-        currentThemeRefresh = Promise.resolve();
-        currentThemeRefreshGen = callId;
         const deferred = (async () => {
             const safe = await waitForSafeCommit(outputDivAtStart, isCurrent);
             if (!safe || !isCurrent()) return;
@@ -2713,6 +2831,11 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
 window.clearDiffMarks = function () {
     const outputDiv = shellElementById('markdown-preview');
     if (!outputDiv) return;
+    // Defer diff-mark clearing while print temporarily parks the live tree in a fragment (W13-16).
+    if (isPrintingActive && renderGeneration === activePrintGen && feedbackEpoch === activePrintEpoch) {
+        pendingClearDiffDuringPrint = true;
+        return;
+    }
     const savedIndex = searchUI?.isSearchVisible() && searchEngine ? (searchEngine.getCurrentIndex() - 1) : -1;
     const removedSearchMarks = clearOwnedDiffMarks(outputDiv);
     if (removedSearchMarks && searchUI?.isSearchVisible()) {
@@ -2815,7 +2938,7 @@ function handleAnchorClick(e: Event): void {
     if (target?.closest('.error-feedback-controls, .block-copy-tools, .selection-copy-tools, .diagram-tools, .mermaid-tools')) return;
     const anchorEl = target?.closest('a');
     if (!anchorEl || anchorEl.closest('#toc-container .toc-nav')) return;
-    const href = anchorEl.getAttribute('href');
+    const href = readAnchorHref(anchorEl);
     if (!href) return;
 
     logToSwift(`[Click] kind=${classifyClickScheme(href)}`);
@@ -2900,9 +3023,24 @@ document.addEventListener('keydown', (e: KeyboardEvent) => {
         if (helpOverlay?.isOpen() || isDiagramFocusOpen()) return;
         window.showSearch();
     }
-    else if (isCommandOrControlOnly(e) && e.key === '0') { e.preventDefault(); applyZoomLevel(1.0); }
-    else if (isCommandOrControlOnly(e, { allowShift: true }) && (e.key === '+' || e.key === '=')) { e.preventDefault(); applyZoomLevel(getCurrentReadingZoom() + 0.1); }
-    else if (isCommandOrControlOnly(e, { allowShift: true }) && (e.key === '-' || e.key === '_')) { e.preventDefault(); applyZoomLevel(getCurrentReadingZoom() - 0.1); }
+    else if (isCommandOrControlOnly(e) && e.key === '0') {
+        e.preventDefault();
+        if (helpOverlay?.isOpen()) return;
+        if (isDiagramFocusOpen()) { stepFocusedDiagram(null); return; }
+        applyZoomLevel(1.0);
+    }
+    else if (isCommandOrControlOnly(e, { allowShift: true }) && (e.key === '+' || e.key === '=')) {
+        e.preventDefault();
+        if (helpOverlay?.isOpen()) return;
+        if (isDiagramFocusOpen()) { stepFocusedDiagram(0.25); return; }
+        applyZoomLevel(getCurrentReadingZoom() + 0.1);
+    }
+    else if (isCommandOrControlOnly(e, { allowShift: true }) && (e.key === '-' || e.key === '_')) {
+        e.preventDefault();
+        if (helpOverlay?.isOpen()) return;
+        if (isDiagramFocusOpen()) { stepFocusedDiagram(-0.25); return; }
+        applyZoomLevel(getCurrentReadingZoom() - 0.1);
+    }
 });
 
 let currentDefaultCopyFormat: DefaultCopyFormat = 'rich-text';

@@ -202,6 +202,18 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             return pos;
         };
 
+        // Detect complete protected HTML tags (e.g. `<code>`, `<pre>`, `</code>`) so an earlier
+        // literal currency sign never pairs with a `$` inside protected HTML code (W13-08).
+        const PROTECTED_INLINE_TAG_AT_START = /^<(\/)?(?:code|pre|kbd|samp|var|script|style|textarea|svg|math)(?=[\s/>])[^>]*>/i;
+        const HTML_COMMENT_AT_START = /^<!--[\s\S]*?-->/;
+        const checkHtmlBoundary = (from: number): 'abort' | number => {
+            const slice = state.src.slice(from, limit);
+            if (PROTECTED_INLINE_TAG_AT_START.test(slice)) return 'abort';
+            const comment = HTML_COMMENT_AT_START.exec(slice);
+            if (comment) return from + comment[0].length;
+            return from + 1;
+        };
+
         if (open === '$') {
             let innerBracketDepth = 0;
             let cursor = start + 1;
@@ -216,6 +228,12 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 // Skip matched CommonMark code spans so `$` inside `` `$z$` `` never closes currency `$5` (W8-05).
                 if (c === '`') {
                     cursor = skipMatchedCodeSpan(cursor);
+                    continue;
+                }
+                if (c === '<') {
+                    const next = checkHtmlBoundary(cursor);
+                    if (next === 'abort') return false;
+                    cursor = next;
                     continue;
                 }
                 if (c === '[') {
@@ -278,6 +296,12 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 }
                 if (c === '`') {
                     cursor = skipMatchedCodeSpan(cursor);
+                    continue;
+                }
+                if (c === '<') {
+                    const next = checkHtmlBoundary(cursor);
+                    if (next === 'abort') return false;
+                    cursor = next;
                     continue;
                 }
                 if (c === '[') {

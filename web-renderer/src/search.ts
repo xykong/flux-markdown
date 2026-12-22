@@ -758,8 +758,10 @@ export class SearchEngine {
         }
 
         if (shouldScroll && typeof targets[0].scrollIntoView === 'function') {
+            const reducedMotion = typeof window.matchMedia === 'function'
+                && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
             targets[0].scrollIntoView({
-                behavior: 'smooth',
+                behavior: reducedMotion ? 'auto' : 'smooth',
                 block: 'center',
                 inline: 'nearest'
             });

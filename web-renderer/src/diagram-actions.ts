@@ -8,7 +8,14 @@ let nextID = 0;
 let latestRequestId = 0;
 let latestRequestGeneration = '';
 const completed = new Map<string, string>();
-const pending = new Map<string, { host: Element; action: string; generation: string }>();
+const expiredCopyIds = new Set<string>();
+const pending = new Map<string, { host: Element; action: string; generation: string; timer?: ReturnType<typeof setTimeout> }>();
+let copyConfirmationTimeoutMs = 5000;
+
+/** Test seam for deterministic clipboard confirmation expiry without long waits (W13-13). */
+export function setDiagramCopyTimeoutForTesting(ms: number): void {
+    copyConfirmationTimeoutMs = ms;
+}
 
 function splitSVGDataSource(source: string): { base: string; fragment: string } {
     const comma = source.indexOf(',');
@@ -175,6 +182,7 @@ export function diagramSVG(host: Element): string {
 export function pruneDiagramActions(activeGeneration?: string): void {
     for (const [id, entry] of pending) {
         if (!entry.host.isConnected || (activeGeneration !== undefined && entry.generation !== activeGeneration)) {
+            if (entry.timer !== undefined) clearTimeout(entry.timer);
             pending.delete(id);
         }
     }
@@ -208,7 +216,25 @@ export function requestDiagramAction(host: Element, action: string): void {
         }
         return;
     }
-    pending.set(id, { host, action, generation });
+    // Give clipboard copy requests a bounded confirmation deadline so a missing native receipt
+    // unblocks retry and Save actions without interfering with interactive Save dialogs (W13-13).
+    const timer = action === 'copy'
+        ? setTimeout(() => {
+            const active = pending.get(id);
+            if (!active || active.generation !== generation) return;
+            pending.delete(id);
+            expiredCopyIds.add(id);
+            while (expiredCopyIds.size > 100) {
+                const oldest = expiredCopyIds.values().next().value;
+                if (oldest === undefined) break;
+                expiredCopyIds.delete(oldest);
+            }
+            if (generation === feedbackGeneration()) {
+                showWorkflowStatus(workflowLabels().actionUnavailable);
+            }
+        }, copyConfirmationTimeoutMs)
+        : undefined;
+    pending.set(id, { host, action, generation, timer });
     latestRequestId = numericId;
     latestRequestGeneration = generation;
     showWorkflowStatus(workflowLabels().preparing);
@@ -217,13 +243,16 @@ export function requestDiagramAction(host: Element, action: string): void {
     } catch {
         // Transport failure: clean up pending state and surface local feedback without re-posting
         // to the same failing bridge (W10-22).
+        if (timer !== undefined) clearTimeout(timer);
         pending.delete(id);
         showWorkflowStatus(workflowLabels().actionUnavailable);
     }
 }
 export function diagramActionResult(id: string, generation: string, status: string): void {
+    if (expiredCopyIds.has(id)) return;
     const request = pending.get(id);
     if ((!request && completed.get(id) !== generation) || (request && request.generation !== generation)) return;
+    if (request?.timer !== undefined) clearTimeout(request.timer);
     pending.delete(id); completed.set(id, generation);
     while (completed.size > 100) { const oldest = completed.keys().next().value; if (oldest === undefined) break; completed.delete(oldest); }
     if (generation !== feedbackGeneration()) return;

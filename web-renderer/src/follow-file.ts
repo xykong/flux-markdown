@@ -223,7 +223,9 @@ export class FollowFile {
     private paused = false;
     private observer?: ResizeObserver;
     private restoring = false;
-    private committing = false;
+    private commitToken = 0;
+    private activeCommitToken: number | null = null;
+    private get committing(): boolean { return this.activeCommitToken !== null; }
     private anchor?: { node: Element; line: number | null; tag: string; text: string; top: number; scroll: number };
     private pause = () => { if (this.active) { this.paused = true; this.captureAnchor(); } };
     private key = (event: KeyboardEvent) => {
@@ -259,7 +261,9 @@ export class FollowFile {
     /** Explicit user-scroll notification from native Ctrl+wheel scrollReadingSurface (S5-12). */
     notifyUserScroll(): void { this.pause(); }
     set(active: boolean): void {
-        this.active = active; this.paused = false; this.anchor = undefined; this.committing = false;
+        this.active = active; this.paused = false; this.anchor = undefined;
+        this.commitToken++;
+        this.activeCommitToken = null;
         if (active) this.observer?.observe(this.root); else this.observer?.disconnect();
         this.settle();
     }
@@ -268,15 +272,19 @@ export class FollowFile {
         if (selected && !this.paused) this.pause();
         return { active: this.active, paused: this.paused, selected, copying: copyPending(this.root) };
     }
-    /** Freezes the paused anchor before DOM replacement so synthetic scrolls during commit cannot overwrite it. */
-    beginCommit(): void {
+    /** Freezes the paused anchor before DOM replacement and returns a unique ownership token (W13-01). */
+    beginCommit(): number {
         if (this.paused && !this.anchor) {
             this.captureAnchor();
         }
-        this.committing = true;
+        const token = ++this.commitToken;
+        this.activeCommitToken = token;
+        return token;
     }
-    endCommit(): void {
-        this.committing = false;
+    endCommit(token?: number): void {
+        if (token === undefined || this.activeCommitToken === token) {
+            this.activeCommitToken = null;
+        }
     }
     private visualTop(el: Element): number {
         return readingRect(el).top;
@@ -351,7 +359,7 @@ export class FollowFile {
         }
     }
     dispose(): void {
-        this.active = false; this.committing = false; this.observer?.disconnect();
+        this.active = false; this.activeCommitToken = null; this.observer?.disconnect();
         window.removeEventListener('wheel', this.pause); window.removeEventListener('touchmove', this.pause);
         window.removeEventListener('keydown', this.key); window.removeEventListener('scroll', this.scroll);
         document.removeEventListener('pointerdown', this.pointer, true);

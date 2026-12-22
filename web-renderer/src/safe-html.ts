@@ -78,8 +78,104 @@ export function sanitizeSrcsetValue(raw: string): string | null {
     return accepted.length > 0 ? accepted.join(', ') : null;
 }
 
+const XLINK_NS = 'http://www.w3.org/1999/xlink';
+
+/** Reads an anchor's destination honoring standard `href` before legacy `xlink:href` (W13-07). */
+export function readAnchorHref(anchor: Element): string | null {
+    const standard = anchor.getAttribute('href');
+    if (standard !== null) return standard;
+    return anchor.getAttributeNS(XLINK_NS, 'href') ?? anchor.getAttribute('xlink:href');
+}
+
+/** Normalizes sanitized SVG `<a>` links to a single standard `href` attribute so click, hover, and export stay unified (W13-07). */
+function normalizeSVGAnchors(fragment: DocumentFragment): void {
+    fragment.querySelectorAll('svg a').forEach(anchor => {
+        const standard = anchor.getAttribute('href');
+        const xlink = anchor.getAttributeNS(XLINK_NS, 'href') ?? anchor.getAttribute('xlink:href');
+        if (standard === null && xlink !== null) {
+            anchor.setAttribute('href', xlink);
+        }
+        anchor.removeAttributeNS(XLINK_NS, 'href');
+        anchor.removeAttribute('xlink:href');
+    });
+}
+
+/**
+ * Validates inline document SVG `<use>` references strictly to unambiguous, cycle-free local
+ * geometry defined inside the same enclosing `<svg>` root (W13-06). Never allows external URLs.
+ */
+function validateLocalSVGUseReferences(fragment: DocumentFragment): void {
+    const svgs = Array.from(fragment.querySelectorAll('svg'));
+    for (const svg of svgs) {
+        if (svg.parentElement?.closest('svg')) continue;
+        const idCounts = new Map<string, number>();
+        const byId = new Map<string, Element>();
+        svg.querySelectorAll('[id]').forEach(el => {
+            const id = el.getAttribute('id');
+            if (!id) return;
+            idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
+            byId.set(id, el);
+        });
+        const useNodes = Array.from(svg.querySelectorAll('use'));
+        for (const node of useNodes) {
+            const hasHref = node.hasAttribute('href');
+            const rawHref = hasHref
+                ? node.getAttribute('href')
+                : (node.getAttributeNS(XLINK_NS, 'href') ?? node.getAttribute('xlink:href'));
+            // Reject any extra non-local href attribute regardless of precedence.
+            const allHrefs = Array.from(node.attributes)
+                .filter(attr => attr.localName === 'href')
+                .map(attr => attr.value);
+            if (!rawHref || !/^#[^\s#]+$/.test(rawHref) || allHrefs.some(v => !/^#[^\s#]+$/.test(v))) {
+                node.remove();
+                continue;
+            }
+            const targetId = rawHref.slice(1);
+            if (idCounts.get(targetId) !== 1) {
+                node.remove();
+                continue;
+            }
+            const target = byId.get(targetId);
+            if (!target || target === node || target.contains(node)) {
+                node.remove();
+                continue;
+            }
+            // Reject cyclic or overly deep `<use>` chains inside the SVG.
+            let current: Element | undefined = target;
+            const visited = new Set<Element>([node]);
+            let validChain = true;
+            for (let depth = 0; depth < 8 && current && current.localName.toLowerCase() === 'use'; depth++) {
+                if (visited.has(current)) { validChain = false; break; }
+                visited.add(current);
+                const nextRef = current.hasAttribute('href')
+                    ? current.getAttribute('href')
+                    : (current.getAttributeNS(XLINK_NS, 'href') ?? current.getAttribute('xlink:href'));
+                if (!nextRef || !/^#[^\s#]+$/.test(nextRef)) { validChain = false; break; }
+                const nextId = nextRef.slice(1);
+                if (idCounts.get(nextId) !== 1) { validChain = false; break; }
+                const nextEl = byId.get(nextId);
+                if (!nextEl || nextEl.contains(current)) { validChain = false; break; }
+                current = nextEl;
+            }
+            if (!validChain || (current && current.localName.toLowerCase() === 'use')) {
+                node.remove();
+                continue;
+            }
+            // Normalize validated reference onto standard `href` and strip legacy `xlink:href`.
+            node.setAttribute('href', rawHref);
+            node.removeAttributeNS(XLINK_NS, 'href');
+            node.removeAttribute('xlink:href');
+        }
+    }
+    // Remove any orphaned `<use>` outside `<svg>`.
+    fragment.querySelectorAll('use').forEach(node => {
+        if (!node.closest('svg')) node.remove();
+    });
+}
+
 const documentPolicy = {
     USE_PROFILES: { html: true, svg: true, mathMl: true },
+    ADD_TAGS: ['use'],
     FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form', 'button', 'textarea', 'select', 'base', 'link', 'meta', 'foreignObject'],
     FORBID_ATTR: ['srcdoc', 'name', 'autofocus'],
     ADD_ATTR: ['data-heading-slug'],
@@ -142,6 +238,8 @@ export function sanitizeDocumentFragment(html: string): DocumentFragment {
     // DOMPurify's `forceKeepAttr` branch skips re-writing a mutated `data.attrValue`,
     // so apply the validated candidate list explicitly on the inert fragment.
     enforceSanitizedSrcsets(fragment);
+    validateLocalSVGUseReferences(fragment);
+    normalizeSVGAnchors(fragment);
     return fragment;
 }
 
@@ -161,6 +259,7 @@ export function sanitizeDiagramHTML(html: string): string {
         const references = Array.from(node.attributes).filter(attr => attr.localName === 'href').map(attr => attr.value);
         if (references.length === 0 || references.some(href => !/^#[^\s]+$/.test(href))) node.remove();
     });
+    normalizeSVGAnchors(fragment);
     const container = document.createElement('div');
     container.appendChild(fragment);
     return container.innerHTML;

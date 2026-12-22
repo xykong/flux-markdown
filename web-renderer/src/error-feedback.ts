@@ -129,6 +129,7 @@ const RETRY_TITLES: Record<string, string> = {
 
 interface FallbackStrings {
     unavailable: string;
+    recoveryUnavailable: string;
     copy: string;
     copied: string;
     copyFailed: string;
@@ -138,6 +139,7 @@ interface FallbackStrings {
 const FALLBACK_STRINGS: Record<string, FallbackStrings> = {
     en: {
         unavailable: 'Could not reach the feedback dialog. Try again or copy this safe incident summary.',
+        recoveryUnavailable: 'Could not run the recovery action right now. Try again or copy this safe incident summary.',
         copy: 'Copy Summary',
         copied: 'Summary copied.',
         copyFailed: 'Copy failed. Select the summary below to copy it manually.',
@@ -145,6 +147,7 @@ const FALLBACK_STRINGS: Record<string, FallbackStrings> = {
     },
     zh: {
         unavailable: '暂时无法打开反馈窗口。请重试，或复制下方安全问题摘要。',
+        recoveryUnavailable: '暂时无法执行修复操作。请重试，或复制下方安全问题摘要。',
         copy: '复制摘要',
         copied: '已复制摘要。',
         copyFailed: '复制失败。请在下方选择摘要手动复制。',
@@ -152,6 +155,7 @@ const FALLBACK_STRINGS: Record<string, FallbackStrings> = {
     },
     de: {
         unavailable: 'Der Feedback-Dialog konnte nicht erreicht werden. Versuche es erneut oder kopiere diese sichere Zusammenfassung.',
+        recoveryUnavailable: 'Die Wiederherstellungsaktion konnte derzeit nicht ausgeführt werden. Versuche es erneut oder kopiere diese sichere Zusammenfassung.',
         copy: 'Zusammenfassung kopieren',
         copied: 'Zusammenfassung kopiert.',
         copyFailed: 'Kopieren fehlgeschlagen. Wähle die Zusammenfassung unten zum manuellen Kopieren aus.',
@@ -159,6 +163,7 @@ const FALLBACK_STRINGS: Record<string, FallbackStrings> = {
     },
     fr: {
         unavailable: 'Impossible d’ouvrir la fenêtre de signalement. Réessayez ou copiez ce résumé sécurisé.',
+        recoveryUnavailable: 'Impossible d’exécuter l’action de récupération pour le moment. Réessayez ou copiez ce résumé sécurisé.',
         copy: 'Copier le résumé',
         copied: 'Résumé copié.',
         copyFailed: 'Échec de la copie. Sélectionnez le résumé ci-dessous pour le copier manuellement.',
@@ -166,6 +171,7 @@ const FALLBACK_STRINGS: Record<string, FallbackStrings> = {
     },
     es: {
         unavailable: 'No se pudo abrir el diálogo de informes. Vuelve a intentarlo o copia este resumen seguro.',
+        recoveryUnavailable: 'No se pudo ejecutar la acción de recuperación en este momento. Vuelve a intentarlo o copia este resumen seguro.',
         copy: 'Copiar resumen',
         copied: 'Resumen copiado.',
         copyFailed: 'No se pudo copiar. Selecciona el resumen abajo para copiarlo manualmente.',
@@ -173,6 +179,7 @@ const FALLBACK_STRINGS: Record<string, FallbackStrings> = {
     },
     ar: {
         unavailable: 'تعذر الوصول إلى نافذة الإبلاغ. أعد المحاولة أو انسخ هذا الملخص الآمن.',
+        recoveryUnavailable: 'تعذر تنفيذ إجراء الاسترداد حاليًا. أعد المحاولة أو انسخ هذا الملخص الآمن.',
         copy: 'نسخ الملخص',
         copied: 'تم نسخ الملخص.',
         copyFailed: 'تعذر النسخ. حدد الملخص أدناه لنسخه يدويًا.',
@@ -203,26 +210,28 @@ function buildAllowlistedIncidentSummary(snapshot: FallbackIncidentSnapshot): st
     return lines.join('\n');
 }
 
+type FeedbackInteractiveAction = 'report' | 'inspect' | 'recover';
+
 interface FeedbackBridgeFallback {
-    show: (failedAction: 'report' | 'inspect') => void;
+    show: (failedAction: FeedbackInteractiveAction) => void;
     clear: () => void;
     syncLanguage: () => void;
     isShown: () => boolean;
 }
 
 /**
- * Shared actionable fallback when the native `errorFeedback` bridge is unavailable or throws (W12-08).
- * Retains the original incident identity, exposes retry against that same incident ID, and provides
- * a selectable, copyable summary limited strictly to allowlisted fields.
+ * Shared actionable fallback when the native `errorFeedback` bridge is unavailable or throws (W12-08, W13-04).
+ * Retains the original incident identity and failed action (report, inspect, or recover), exposes retry
+ * against that exact action and incident ID, and provides a selectable, copyable allowlisted summary.
  */
 function createFeedbackBridgeFallback(
     controls: HTMLElement,
     primaryButton: HTMLButtonElement,
     getIncident: () => FallbackIncidentSnapshot,
-    onRetry: (action: 'report' | 'inspect') => void
+    onRetry: (action: FeedbackInteractiveAction) => void
 ): FeedbackBridgeFallback {
     let shown = false;
-    let lastFailedAction: 'report' | 'inspect' = 'report';
+    let lastFailedAction: FeedbackInteractiveAction = 'report';
     let lastCopyState: 'idle' | 'copied' | 'failed' = 'idle';
     let panel: HTMLElement | null = null;
     let statusEl: HTMLElement | null = null;
@@ -241,14 +250,15 @@ function createFeedbackBridgeFallback(
             primaryButton.setAttribute('aria-description', disclosureText);
             return;
         }
-        primaryButton.title = strings.unavailable;
-        primaryButton.setAttribute('aria-description', strings.unavailable);
+        const failureMsg = lastFailedAction === 'recover' ? strings.recoveryUnavailable : strings.unavailable;
+        primaryButton.title = failureMsg;
+        primaryButton.setAttribute('aria-description', failureMsg);
         if (statusEl) {
             statusEl.textContent = lastCopyState === 'copied'
                 ? strings.copied
                 : lastCopyState === 'failed'
                     ? strings.copyFailed
-                    : strings.unavailable;
+                    : failureMsg;
         }
         if (retryBtn) retryBtn.textContent = RETRY_TITLES[lang] || RETRY_TITLES.en;
         if (copyBtn) copyBtn.textContent = strings.copy;
@@ -433,7 +443,7 @@ export function createLinkFailureFeedbackControls(): {
         controls,
         reportButton,
         () => ({ id, kind, reason }),
-        action => post(action)
+        action => post(action === 'inspect' ? 'inspect' : 'report')
     );
 
     const syncLanguage = (): void => {
@@ -755,22 +765,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         }
     }
 
-    function processElement(element: Element, kind: ErrorKind): void {
-        if (!generation || renderCommitPending || isElementHidden(element)) return;
-        if (requireOwned && !isRendererOwned(element, 'error-node')) return;
-        if (element.parentElement?.closest(combinedSelector)) return;
-        const existing = externalControls.get(element);
-        if (attached.get(element) === generation && existing && existing.controls.isConnected) {
-            syncControlLanguage(element, existing);
-            return;
-        }
-        if (!existing && claimedErrorElements.has(element)) return;
-        if (existing) removeEntry(element);
-
-        attached.set(element, generation);
-        claimedErrorElements.add(element);
-        const eventGeneration = generation;
-
+    function classifyElementReason(element: Element, kind: ErrorKind): string {
         const mathReasons: Record<string, string> = {
             syntax: 'mathSyntax',
             output: 'mathOutput',
@@ -780,7 +775,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         const mathFailureAttr = element.getAttribute('data-math-failure') || '';
         const mathReason = kind === 'math' ? mathReasons[mathFailureAttr] : undefined;
         const isEmbeddedImageFailure = kind === 'images' && element.getAttribute('data-image-provenance') === 'embedded';
-        const reason = element.classList.contains('module-load-error')
+        return element.classList.contains('module-load-error')
             ? 'moduleUnavailable'
             : isEmbeddedImageFailure
                 ? 'invalidInput'
@@ -789,6 +784,26 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                     : kind === 'search'
                         ? 'invalidInput'
                         : mathReason || 'operationFailed';
+    }
+
+    function processElement(element: Element, kind: ErrorKind): void {
+        if (!generation || renderCommitPending || isElementHidden(element)) return;
+        if (requireOwned && !isRendererOwned(element, 'error-node')) return;
+        if (element.parentElement?.closest(combinedSelector)) return;
+        const reason = classifyElementReason(element, kind);
+        const existing = externalControls.get(element);
+        // Re-evaluate failure classification before reusing controls so a <picture> candidate switch
+        // (e.g. local resourceUnavailable -> embedded invalidInput) allocates and records a fresh incident (W13-05).
+        if (attached.get(element) === generation && existing && existing.controls.isConnected && existing.kind === kind && existing.reason === reason) {
+            syncControlLanguage(element, existing);
+            return;
+        }
+        if (!existing && claimedErrorElements.has(element)) return;
+        if (existing) removeEntry(element);
+
+        attached.set(element, generation);
+        claimedErrorElements.add(element);
+        const eventGeneration = generation;
 
         const relativeLineNumbers = document.documentElement.getAttribute('data-line-numbers-relative') === 'true';
         const sourceBlock = element.closest('[data-source-line]');
@@ -844,7 +859,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             if (generation !== eventGeneration || renderCommitPending || !root.contains(element)) return;
             const bridge = window.webkit?.messageHandlers.errorFeedback;
             if (!bridge) {
-                if (action !== 'record') fallback.show(action === 'inspect' ? 'inspect' : 'report');
+                if (action !== 'record') fallback.show(action);
                 return;
             }
             // Retry initial 'record' registration on click if the earlier record post failed (W5-14).
@@ -853,7 +868,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                     bridge.postMessage({ action: 'record', kind, generation: eventGeneration, id, reason, ...effectiveRange });
                     deliveredRecordIDsInGeneration.add(id);
                 } catch {
-                    fallback.show(action === 'inspect' ? 'inspect' : 'report');
+                    fallback.show(action);
                     return;
                 }
             }
@@ -865,7 +880,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                     fallback.clear();
                 }
             } catch {
-                if (action !== 'record') fallback.show(action === 'inspect' ? 'inspect' : 'report');
+                if (action !== 'record') fallback.show(action);
             }
         };
 

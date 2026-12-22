@@ -152,9 +152,12 @@ function probeSVGImageHref(href: string): Promise<void> {
 }
 
 function readSVGImageHref(svgImg: Element): string {
-    const standard = svgImg.getAttribute('href');
-    if (standard !== null && standard.trim() !== '') return standard;
-    return svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? svgImg.getAttribute('xlink:href') ?? '';
+    // Match SVG 2 attribute-presence precedence and native MarkdownImageDataCollector (Q13-17):
+    // when `href` is present (even if empty/whitespace), it supersedes `xlink:href`.
+    if (svgImg.hasAttribute('href')) {
+        return (svgImg.getAttribute('href') ?? '').trim();
+    }
+    return (svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? svgImg.getAttribute('xlink:href') ?? '').trim();
 }
 
 function isAllowedSVGExportHref(href: string): boolean {

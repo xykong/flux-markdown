@@ -103,22 +103,47 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
     }
     function whollyPre(pre: Element): boolean {
         const codeRoot = soleCodeChild(pre) ?? pre;
-        const texts: Text[] = [];
-        const walker = document.createTreeWalker(codeRoot, NodeFilter.SHOW_TEXT);
-        for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
-            if (!text.data.length) continue;
-            if (text.parentElement?.closest(rendererChromeInPre)) continue;
-            if (hasIgnoredAncestor(text.parentElement) || isVisibilityHidden(text.parentElement) || hasDisplayNoneBetween(text.parentElement, codeRoot)) {
-                return false;
+        type PreToken = { kind: 'text'; node: Text } | { kind: 'br'; node: Element };
+        const tokens: PreToken[] = [];
+        const walker = document.createTreeWalker(codeRoot, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+        for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
+            if (cur.nodeType === Node.TEXT_NODE) {
+                const text = cur as Text;
+                if (!text.data.length) continue;
+                if (text.parentElement?.closest(rendererChromeInPre)) continue;
+                if (hasIgnoredAncestor(text.parentElement) || isVisibilityHidden(text.parentElement) || hasDisplayNoneBetween(text.parentElement, codeRoot)) {
+                    return false;
+                }
+                tokens.push({ kind: 'text', node: text });
+            } else if (cur instanceof Element && cur.tagName === 'BR') {
+                if (cur.closest(rendererChromeInPre)) continue;
+                if (hasIgnoredAncestor(cur) || isVisibilityHidden(cur) || hasDisplayNoneBetween(cur, codeRoot)) {
+                    return false;
+                }
+                tokens.push({ kind: 'br', node: cur });
             }
-            texts.push(text);
         }
-        if (!texts.length) {
+        if (!tokens.length) {
             const whole = document.createRange(); whole.selectNodeContents(codeRoot);
             return range.compareBoundaryPoints(Range.START_TO_START, whole) <= 0 && range.compareBoundaryPoints(Range.END_TO_END, whole) >= 0;
         }
-        const first = texts[0], last = texts[texts.length - 1];
-        return range.comparePoint(first, 0) === 0 && range.comparePoint(last, last.data.length) === 0;
+        const first = tokens[0], last = tokens[tokens.length - 1];
+        const coversFirst = first.kind === 'text'
+            ? range.comparePoint(first.node, 0) === 0
+            : (() => {
+                const r = document.createRange();
+                r.selectNode(first.node);
+                return range.compareBoundaryPoints(Range.START_TO_START, r) <= 0;
+            })();
+        if (!coversFirst) return false;
+        const coversLast = last.kind === 'text'
+            ? range.comparePoint(last.node, last.node.data.length) === 0
+            : (() => {
+                const r = document.createRange();
+                r.selectNode(last.node);
+                return range.compareBoundaryPoints(Range.END_TO_END, r) >= 0;
+            })();
+        return coversLast;
     }
     /** Lazily indexed sibling `(start:end)` counts per parent so copying N blocks stays O(N) (W5-09). */
     const siblingRangeCounts = new WeakMap<Element, Map<string, number>>();
@@ -371,6 +396,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                             const block = document.createElement('div');
                             block.textContent = fn.text;
                             block.dataset.selectionSource = fn.text;
+                            block.dataset.selectionFootnote = 'true';
                             block.setAttribute('data-source-line', String(fn.start));
                             block.setAttribute('data-source-line-end', String(fn.end));
                             frag.append(block);
@@ -464,9 +490,32 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         const math = originalMathSource(node);
         if (math !== undefined) {
             if (wholly(node)) {
-                const span = document.createElement('span'); span.textContent = math;
+                // When copying display math inside a partially selected blockquote, strip the
+                // enclosing blockquote's leading `> ` prefixes so Turndown does not double-quote it (W13-10).
+                let mathForClone = math;
+                if (nested) {
+                    let quoteDepth = 0;
+                    let ancestor = node.parentElement;
+                    while (ancestor && ancestor !== root) {
+                        if (ancestor.tagName === 'BLOCKQUOTE') quoteDepth++;
+                        ancestor = ancestor.parentElement;
+                    }
+                    if (quoteDepth > 0) {
+                        mathForClone = mathForClone
+                            .split(/\r\n|\r|\n/)
+                            .map(line => {
+                                let stripped = line;
+                                for (let i = 0; i < quoteDepth; i++) {
+                                    stripped = stripped.replace(/^[ \t]*>[ \t]?/, '');
+                                }
+                                return stripped;
+                            })
+                            .join('\n');
+                    }
+                }
+                const span = document.createElement('span'); span.textContent = mathForClone;
                 // Raw math must survive Markdown escaping.
-                span.dataset.selectionMath = math; return span;
+                span.dataset.selectionMath = mathForClone; return span;
             }
         }
         const copy = node.cloneNode(false) as Element;
@@ -498,7 +547,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         );
         const topElements = Array.from(fragment.children);
         if (!hasDirectText && topElements.length > 1) {
-            const pieces: Array<{ text: string; start: number; end: number }> = [];
+            const pieces: Array<{ text: string; start: number; end: number; isFootnote: boolean }> = [];
             let allMapped = true;
             for (const element of topElements) {
                 const start = Number(element.getAttribute('data-source-line'));
@@ -515,9 +564,21 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                     wrapper.append(element.cloneNode(true));
                     pieceText = converter.turndown(wrapper).trimEnd();
                 }
-                if (pieceText) pieces.push({ text: pieceText, start, end });
+                if (pieceText) {
+                    pieces.push({
+                        text: pieceText,
+                        start,
+                        end,
+                        isFootnote: element.getAttribute('data-selection-footnote') === 'true',
+                    });
+                }
             }
             if (allMapped && pieces.length > 0) {
+                // Restore relocated footnote definitions into original source-line order so a
+                // top-of-document definition never collapses into a trailing blockquote (W13-09).
+                if (pieces.some(p => p.isFootnote)) {
+                    pieces.sort((a, b) => a.start - b.start || a.end - b.end);
+                }
                 let joined = pieces[0].text;
                 for (let i = 1; i < pieces.length; i++) {
                     const prev = pieces[i - 1], curr = pieces[i];
@@ -525,7 +586,11 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                     while (prevLastLine > prev.start && !lines[prevLastLine - 1 - rendered.firstLine].trim()) {
                         prevLastLine--;
                     }
-                    const newlineCount = Math.max(1, curr.start - prevLastLine);
+                    const gap = curr.start - prevLastLine;
+                    // When a footnote definition is adjacent to or relocated past a block, guarantee
+                    // a full blank-line Markdown block separator rather than a lazy continuation newline.
+                    const minSep = (prev.isFootnote || curr.isFootnote || gap <= 0) ? 2 : 1;
+                    const newlineCount = Math.max(minSep, gap);
                     joined += '\n'.repeat(newlineCount) + curr.text;
                 }
                 return joined;

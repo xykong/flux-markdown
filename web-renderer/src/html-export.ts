@@ -334,24 +334,35 @@ function buildCleanPreviewClone(
             slugToId.set(slug, id);
         }
     });
-    clone.querySelectorAll<HTMLAnchorElement>('a[href^="#"]').forEach(link => {
-        const rawHref = link.getAttribute('href') || '';
+    clone.querySelectorAll('a').forEach(link => {
+        const standardHref = link.getAttribute('href');
+        const xlinkHref = link.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? link.getAttribute('xlink:href');
+        const rawHref = standardHref !== null ? standardHref : (xlinkHref || '');
+        if (!rawHref.startsWith('#')) return;
         const rawFrag = rawHref.slice(1);
         if (!rawFrag) return;
         let decoded = rawFrag;
         try { decoded = decodeURIComponent(rawFrag); } catch { /* keep raw */ }
+        const setAnchorHref = (value: string) => {
+            link.setAttribute('href', value);
+            link.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+            link.removeAttribute('xlink:href');
+        };
         const slugMapped = slugToId.get(decoded) ?? slugToId.get(rawFrag);
         if (slugMapped) {
-            link.setAttribute('href', `#${slugMapped}`);
+            setAnchorHref(`#${slugMapped}`);
             return;
         }
         if (survivingIds.has(decoded) || survivingIds.has(rawFrag)) {
+            if (standardHref === null) setAnchorHref(rawHref);
             return;
         }
         const resolved = findElementByAnchorInRoot(decoded, clone, { unambiguousOnly: true });
         const canonicalId = resolved?.getAttribute('id');
         if (canonicalId) {
-            link.setAttribute('href', `#${canonicalId}`);
+            setAnchorHref(`#${canonicalId}`);
+        } else if (standardHref === null) {
+            setAnchorHref(rawHref);
         }
     });
 
@@ -425,31 +436,32 @@ function buildCleanPreviewClone(
         });
 
         clone.querySelectorAll('svg image').forEach(svgImg => {
-            const standardHref = svgImg.getAttribute('href');
-            const xlinkHref = svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? svgImg.getAttribute('xlink:href');
-            const hasHref = standardHref !== null && standardHref.trim() !== '';
-            const rawHref = hasHref ? standardHref : (xlinkHref || '');
-            // Remove the superseded attribute unconditionally so dual `href` + `xlink:href`
-            // declarations can never leave an unpackaged `file://` or `local-md://` fallback (W11-13).
-            if (hasHref) {
+            // SVG 2 attribute-presence precedence matching native MarkdownImageDataCollector (W11-13, Q13-17).
+            const hasStandardHrefAttr = svgImg.hasAttribute('href');
+            const rawHref = hasStandardHrefAttr
+                ? (svgImg.getAttribute('href') ?? '').trim()
+                : (svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? svgImg.getAttribute('xlink:href') ?? '').trim();
+            if (hasStandardHrefAttr) {
                 svgImg.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
                 svgImg.removeAttribute('xlink:href');
-            } else {
-                svgImg.removeAttribute('href');
+                if (!rawHref) {
+                    svgImg.removeAttribute('href');
+                    return;
+                }
             }
             if (!rawHref || rawHref.startsWith('data:')) return;
             if (isLocalExportURL(rawHref)) {
                 const { path, suffix } = splitLocalImageSuffix(rawHref);
                 const fragment = preservedSVGFragment(path, suffix) || undefined;
                 const token = nextToken();
-                const attribute: 'href' | 'xlink:href' = hasHref ? 'href' : 'xlink:href';
+                const attribute: 'href' | 'xlink:href' = hasStandardHrefAttr ? 'href' : 'xlink:href';
                 slots.push({
                     token,
                     attribute,
                     required: true,
                     candidates: [{ url: rawHref, isLocal: true, fragment }],
                 });
-                if (hasHref) svgImg.setAttribute('href', token);
+                if (hasStandardHrefAttr) svgImg.setAttribute('href', token);
                 else svgImg.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', token);
             }
         });
@@ -476,19 +488,21 @@ function buildCleanPreviewClone(
             }
         });
         clone.querySelectorAll('svg image').forEach(svgImg => {
-            const standardHref = svgImg.getAttribute('href');
-            const xlinkHref = svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? svgImg.getAttribute('xlink:href');
-            const hasHref = standardHref !== null && standardHref.trim() !== '';
-            const rawHref = hasHref ? standardHref : (xlinkHref || '');
-            if (hasHref) {
+            const hasStandardHrefAttr = svgImg.hasAttribute('href');
+            const rawHref = hasStandardHrefAttr
+                ? (svgImg.getAttribute('href') ?? '').trim()
+                : (svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? svgImg.getAttribute('xlink:href') ?? '').trim();
+            if (hasStandardHrefAttr) {
                 svgImg.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
                 svgImg.removeAttribute('xlink:href');
-            } else {
-                svgImg.removeAttribute('href');
+                if (!rawHref) {
+                    svgImg.removeAttribute('href');
+                    return;
+                }
             }
             if (rawHref && isLocalExportURL(rawHref)) {
                 const rel = relativeOriginals.get(svgImg);
-                if (hasHref) {
+                if (hasStandardHrefAttr) {
                     if (rel) svgImg.setAttribute('href', rel);
                     else svgImg.removeAttribute('href');
                 } else {
@@ -511,6 +525,7 @@ interface DocumentExportMetadata {
     docTheme: string | null;
     docCodeTheme: string | null;
     lineNumbers: string | null;
+    lineNumbersRelative: string | null;
     previewDir: string | null;
     previewClass: string;
 }
@@ -522,6 +537,7 @@ function captureDocumentExportMetadata(previewDiv: HTMLElement | null): Document
         docTheme: document.documentElement.getAttribute('data-theme'),
         docCodeTheme: document.documentElement.getAttribute('data-code-theme'),
         lineNumbers: document.documentElement.getAttribute('data-line-numbers'),
+        lineNumbersRelative: document.documentElement.getAttribute('data-line-numbers-relative'),
         previewDir: previewDiv?.getAttribute('dir') ?? null,
         previewClass: previewDiv?.className || 'markdown-body',
     };
@@ -534,6 +550,7 @@ function assembleStandaloneHTML(cssText: string, meta: DocumentExportMetadata, i
         meta.docTheme ? `data-theme="${escapeHtml(meta.docTheme)}"` : '',
         meta.docCodeTheme ? `data-code-theme="${escapeHtml(meta.docCodeTheme)}"` : '',
         meta.lineNumbers ? `data-line-numbers="${escapeHtml(meta.lineNumbers)}"` : '',
+        meta.lineNumbersRelative ? `data-line-numbers-relative="${escapeHtml(meta.lineNumbersRelative)}"` : '',
     ].filter(Boolean).join(' ');
 
     const previewAttrs = [
