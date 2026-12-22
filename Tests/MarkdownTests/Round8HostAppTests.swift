@@ -451,14 +451,19 @@ final class Round8HostAppTests: XCTestCase {
         let dest1 = iso.rootDirectory.appendingPathComponent("a.html")
         let dest2 = iso.rootDirectory.appendingPathComponent("b.html")
         let retryDest = iso.rootDirectory.appendingPathComponent("a-retry.html")
+        let writerLock = NSLock()
         var write1Completion: ((Result<Void, Error>) -> Void)?
         var retryWrittenHTML: String?
 
         coord.htmlFileWriterForTesting = { html, url, done in
             if url == dest1 {
+                writerLock.lock()
                 write1Completion = done
+                writerLock.unlock()
             } else if url == retryDest {
+                writerLock.lock()
                 retryWrittenHTML = html
+                writerLock.unlock()
                 done(.success(()))
             } else {
                 done(.success(()))
@@ -503,7 +508,15 @@ final class Round8HostAppTests: XCTestCase {
             presentedRecovery = recovery
         }
 
-        write1Completion?(.failure(CocoaError(.fileWriteNoPermission)))
+        XCTAssertTrue(waitUntil {
+            writerLock.lock()
+            defer { writerLock.unlock() }
+            return write1Completion != nil
+        }, "Export A writer must be invoked on the destination queue before simulating late failure")
+        writerLock.lock()
+        let failWrite1 = write1Completion
+        writerLock.unlock()
+        failWrite1?(.failure(CocoaError(.fileWriteNoPermission)))
         XCTAssertTrue(waitUntil { presentedIncident != nil })
         XCTAssertEqual(presentedIncident?.scope, scopeA, "Late write failure must remain attributed to frozen scope A, not newer scope B")
         XCTAssertTrue(webView.subviews.compactMap({ $0 as? IncidentNotice }).isEmpty,
@@ -511,8 +524,15 @@ final class Round8HostAppTests: XCTestCase {
 
         // Invoking recovery must write snapshot A (not re-export B)!
         presentedRecovery?()
-        XCTAssertTrue(waitUntil { retryWrittenHTML != nil })
-        XCTAssertEqual(retryWrittenHTML, "<html>snapshot-A</html>")
+        XCTAssertTrue(waitUntil {
+            writerLock.lock()
+            defer { writerLock.unlock() }
+            return retryWrittenHTML != nil
+        })
+        writerLock.lock()
+        let finalRetryHTML = retryWrittenHTML
+        writerLock.unlock()
+        XCTAssertEqual(finalRetryHTML, "<html>snapshot-A</html>")
     }
 
     // MARK: - H8-08 & H8-09: CLI uses read-only prefs and bounds blocked preference reads with in-memory timeout report
