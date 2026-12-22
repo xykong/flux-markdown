@@ -1317,9 +1317,15 @@ actor FeedbackAttachmentCoordinator {
     private static var revocationGenerationsMap: [UUID: UInt64] = [:]
     /// Test hook invoked right after reading a `.staged` job and before acquiring the removal lock (S2-01).
     var beforeStagedRemoveHook: (() async -> Void)?
+    /// Test hook invoked when a concurrent caller queues behind an active per-incident owner in `acquire(_:)` (B10-39).
+    var onAcquireWaiterQueuedForTesting: ((UUID) -> Void)?
 
     func setBeforeStagedRemoveHookForTesting(_ hook: (() async -> Void)?) {
         beforeStagedRemoveHook = hook
+    }
+
+    func setOnAcquireWaiterQueuedForTesting(_ hook: ((UUID) -> Void)?) {
+        onAcquireWaiterQueuedForTesting = hook
     }
 
     private static let activeUploadsLock = NSLock()
@@ -1368,6 +1374,7 @@ actor FeedbackAttachmentCoordinator {
         }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             activeQueues[incident, default: []].append(cont)
+            onAcquireWaiterQueuedForTesting?(incident)
         }
     }
 

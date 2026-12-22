@@ -62,6 +62,19 @@ class PublicationTests(unittest.TestCase):
         git_run(self.root, 'config', 'user.name', 'Test Maintainer')
         git_run(self.root, 'remote', 'add', 'origin', 'https://github.com/xykong/flux-markdown.git')
 
+        (self.root / 'build/artifacts/FluxMarkdown.dmg').write_bytes(b'dmg-bytes')
+        tar_bytes = b'tar-bytes'
+        (self.root / 'build/artifacts/FluxMarkdown-1.0.1-macports-source.tar.gz').write_bytes(tar_bytes)
+        tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+        tar_rmd = subprocess.check_output(['/usr/bin/openssl', 'dgst', '-rmd160'], input=tar_bytes).decode('utf-8').strip().split()[-1]
+        (self.root / 'macports').mkdir(exist_ok=True)
+        (self.root / 'macports/Portfile').write_text(
+            f'github.setup xykong flux-markdown 1.0.1 v\n'
+            f'checksums rmd160 {tar_rmd} \\\n'
+            f'          sha256 {tar_sha} \\\n'
+            f'          size {len(tar_bytes)}\n',
+            encoding='utf-8',
+        )
         (self.root / '.version').write_text('1.0.1\n')
         (self.root / 'CHANGELOG.md').write_text('## [Unreleased]\n_无待发布的变更_\n\n## [1.0.1] - 2026-11-08\n- Fix\n')
         (self.root / 'appcast.xml').write_text(
@@ -71,7 +84,7 @@ class PublicationTests(unittest.TestCase):
             '<sparkle:shortVersionString>1.0.0</sparkle:shortVersionString></item>\n'
             '</channel></rss>\n'
         )
-        git_run(self.root, 'add', '.version', 'CHANGELOG.md', 'appcast.xml')
+        git_run(self.root, 'add', '.version', 'CHANGELOG.md', 'appcast.xml', 'macports/Portfile')
         git_run(self.root, 'commit', '-m', 'chore(release): bump version to 1.0.1')
         git_run(self.root, 'tag', 'v1.0.1')
         self.tag_commit = git(self.root, 'rev-parse', 'refs/tags/v1.0.1^{commit}')
@@ -88,19 +101,6 @@ class PublicationTests(unittest.TestCase):
             'notes_sha256': hashlib.sha256(notes_text.encode('utf-8')).hexdigest(),
             'changelog_sha256': hashlib.sha256(changelog_bytes).hexdigest(),
         }, indent=2) + '\n', encoding='utf-8')
-        (self.root / 'build/artifacts/FluxMarkdown.dmg').write_bytes(b'dmg-bytes')
-        tar_bytes = b'tar-bytes'
-        (self.root / 'build/artifacts/FluxMarkdown-1.0.1-macports-source.tar.gz').write_bytes(tar_bytes)
-        tar_sha = hashlib.sha256(tar_bytes).hexdigest()
-        tar_rmd = subprocess.check_output(['/usr/bin/openssl', 'dgst', '-rmd160'], input=tar_bytes).decode('utf-8').strip().split()[-1]
-        (self.root / 'macports').mkdir(exist_ok=True)
-        (self.root / 'macports/Portfile').write_text(
-            f'github.setup xykong flux-markdown 1.0.1 v\n'
-            f'checksums rmd160 {tar_rmd} \\\n'
-            f'          sha256 {tar_sha} \\\n'
-            f'          size {len(tar_bytes)}\n',
-            encoding='utf-8',
-        )
         # Generate real versioned & shared release manifests with REAL release-manifest.py!
         subprocess.run([sys.executable, 'scripts/release-manifest.py', 'write'], cwd=self.root, env=clean_git_env(), check=True)
 
@@ -118,6 +118,14 @@ printf '%s' "$ITEM" | "{sys.executable}" scripts/write-appcast-item.py appcast.x
         self.write_script('bin/git', f'''
 case "$1" in
   ls-remote)
+    if [[ " $* " == *" refs/heads/master"* ]]; then
+      if [ -f mock_remote_master_oid ]; then
+        printf '%s\\trefs/heads/master\\n' "$(cat mock_remote_master_oid)"
+      else
+        printf '%s\\trefs/heads/master\\n' "{self.tag_commit}"
+      fi
+      exit 0
+    fi
     if [ "${{MISSING_REMOTE_TAG:-0}}" = 1 ]; then
       exit 0
     fi
@@ -131,6 +139,11 @@ case "$1" in
   push)
     echo "$*" >> git-push.log
     if [ "${{FAIL_PUSH:-0}}" = 1 ]; then exit 1; fi
+    for arg in "$@"; do
+      if [[ "$arg" == *:refs/heads/master ]]; then
+        printf '%s' "${{arg%%:refs/heads/master}}" > mock_remote_master_oid
+      fi
+    done
     exit 0;;
 esac
 exec "{real_git}" "$@"

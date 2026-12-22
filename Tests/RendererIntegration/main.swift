@@ -1420,6 +1420,8 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         // CRC- and zlib-verified 1x1 RGBA PNG and 2x1 RGBA PNG fixtures.
         let png1x1 = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")!
         let png2x1 = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEElEQVR4nGNg+A+EDP//AwAO+gP9Tfzk5AAAAABJRU5ErkJggg==")!
+        expectedPNG1x1 = png1x1
+        expectedPNG2x1 = png2x1
         try! png1x1.write(to: imageURL)
         let images = LocalSchemeHandler()
         imageScheme = images
@@ -1611,8 +1613,21 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         if text.contains("Error") || text.contains("fallback") || text.hasPrefix("TSV 20,000") || text.hasPrefix("COPY performance") || text.hasPrefix("ZOOM metrics") { print(text) }
         if text == "rendererReady" && !started { started = true; next() }
     }
+    private var expectedPNG1x1 = Data()
+    private var expectedPNG2x1 = Data()
+    private var pasteboardsReleased = false
+
+    private func exitProbe(_ code: Int32) -> Never {
+        if !pasteboardsReleased {
+            pasteboardsReleased = true
+            mathPasteboard.releaseGlobally()
+            diagramPasteboard.releaseGlobally()
+        }
+        exit(code)
+    }
+
     private func next() {
-        if index == cases.count { print("PASS all \(cases.count) real WebKit cases"); exit(0) }
+        if index == cases.count { print("PASS all \(cases.count) real WebKit cases"); exitProbe(0) }
         let (name, js) = cases[index]
         // Configure per-case image allowlist and resource ceiling to reflect real app vs Quick Look boundaries.
         if name == "production host HTML package bridge end-to-end" {
@@ -1720,17 +1735,46 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                             }
                             let assembled = HTMLExportAssembler.assemble(package: pkg, snapshot: snapshot)
                             guard case .success(let finalHTML) = assembled else {
-                                fputs("FAIL host HTML package assembly failed: \(assembled)\n", stderr); exit(1)
+                                fputs("FAIL host HTML package assembly failed: \(assembled)\n", stderr); self.exitProbe(1)
                             }
-                            guard finalHTML.contains("data:image/png;base64,"),
-                                  finalHTML.contains("https://example.com/r.png 1x"),
-                                  finalHTML.contains("__FLUX_EXPORT_IMG_SLOT_0__"),
-                                  !finalHTML.contains("local-md://") else {
-                                fputs("FAIL host HTML assembled output invariant failed\n", stderr); exit(1)
+                            // B10-41: Parse assembled HTML elements and verify exact decoded bytes at
+                            // every <img> / <source> slot (1x1 pixel.png, 2x1 dark.png, 1x1 light.png),
+                            // remote descriptor in <source srcset>, and literal sentinel inside <code>.
+                            func decodeDataURI(_ uri: String) -> Data? {
+                                let prefix = "data:image/png;base64,"
+                                guard uri.hasPrefix(prefix) else { return nil }
+                                return Data(base64Encoded: String(uri.dropFirst(prefix.count)))
+                            }
+                            func extractMatches(_ pattern: String, in text: String) -> [String] {
+                                guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else { return [] }
+                                let ns = text as NSString
+                                return regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).compactMap { m in
+                                    m.numberOfRanges > 1 ? ns.substring(with: m.range(at: 1)) : nil
+                                }
+                            }
+                            let imgSrcs = extractMatches(#"<img\b[^>]*\bsrc="([^"]+)""#, in: finalHTML)
+                            let sourceSrcsets = extractMatches(#"<source\b[^>]*\bsrcset="([^"]+)""#, in: finalHTML)
+                            let codeBlocks = extractMatches(#"<code\b[^>]*>(.*?)</code>"#, in: finalHTML)
+                            guard !finalHTML.contains("local-md://"),
+                                  imgSrcs.count == 2,
+                                  decodeDataURI(imgSrcs[0]) == self.expectedPNG1x1,
+                                  decodeDataURI(imgSrcs[1]) == self.expectedPNG1x1,
+                                  sourceSrcsets.count == 1 else {
+                                fputs("FAIL host HTML element-level image substitution mismatch: imgs=\(imgSrcs.count) sources=\(sourceSrcsets.count)\n", stderr)
+                                self.exitProbe(1)
+                            }
+                            let srcsetParts = sourceSrcsets[0].components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            guard srcsetParts.count == 2,
+                                  srcsetParts[0].hasSuffix(" 2x"),
+                                  decodeDataURI(String(srcsetParts[0].dropLast(3)).trimmingCharacters(in: .whitespaces)) == self.expectedPNG2x1,
+                                  srcsetParts[1] == "https://example.com/r.png 1x",
+                                  codeBlocks.contains("__FLUX_EXPORT_IMG_SLOT_0__") else {
+                                fputs("FAIL host HTML srcset dark 2x1 / remote / literal code sentinel mismatch: \(srcsetParts) code=\(codeBlocks)\n", stderr)
+                                self.exitProbe(1)
                             }
                             print("PASS \(name)"); self.index += 1; self.next()
                         case .failure(let err):
-                            fputs("FAIL host HTML package JS error: \(err)\n", stderr); exit(1)
+                            fputs("FAIL host HTML package JS error: \(err)\n", stderr); self.exitProbe(1)
                         }
                     }
                     return
@@ -1760,8 +1804,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                     print("FAIL boundary requests did not traverse native bridge"); exit(1)
                 }
                 if name == "math native keyboard copy and reference" {
-                    guard self.mathPasteboard.string(forType: .string) == #"\(\frac{x}{2}\)"# else { print("FAIL mathematical clipboard source"); exit(1) }
-                    self.mathPasteboard.releaseGlobally()
+                    guard self.mathPasteboard.string(forType: .string) == #"\(\frac{x}{2}\)"# else { print("FAIL mathematical clipboard source"); self.exitProbe(1) }
                 }
                 if name == "editor-style line references" {
                     guard self.receivedLinks == ["notes.md:12", "src/Foo.java:57:4"] else {
@@ -1802,7 +1845,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                 print("PASS \(name)"); self.index += 1; self.next()
             default:
                 self.releaseFocusWindowIfAcquired()
-                print("FAIL \(name): \(result)"); exit(1)
+                print("FAIL \(name): \(result)"); self.exitProbe(1)
             }
         }
     }

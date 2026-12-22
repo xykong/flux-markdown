@@ -461,6 +461,8 @@ struct MarkdownWebView: NSViewRepresentable {
         private var pendingThemeReloadCompletions: [(Bool?) -> Void] = []
         /// Test hook intercepting fast-path `window.updateTheme(...)` evaluation (H8-03).
         var themeJavaScriptEvaluatorForTesting: ((String, @escaping (Any?, Error?) -> Void) -> Void)?
+        /// Test hook intercepting full-render JS evaluation (`window.renderMarkdown` / `window.renderSource`) (B10-38).
+        var renderJavaScriptEvaluatorForTesting: ((String, @escaping (Result<Any, Error>) -> Void) -> Void)?
         private var activeRenderAnalysisTask: Task<Void, Never>?
         private var activeOverlayWaitSearchID: UUID?
         private var activeOverlayWaitFileURL: URL?
@@ -1990,7 +1992,12 @@ struct MarkdownWebView: NSViewRepresentable {
                     }
 
                     webView.evaluateJavaScript("window.clearDiffMarks && window.clearDiffMarks();", completionHandler: nil)
-                    webView.callAsyncJavaScript(callJs, arguments: [:], in: nil, in: .page) { [weak self, weak webView] result in
+                    let runRenderJS: (@escaping (Result<Any, Error>) -> Void) -> Void = self.renderJavaScriptEvaluatorForTesting.map { hook in
+                        { cb in hook(callJs, cb) }
+                    } ?? { cb in
+                        webView.callAsyncJavaScript(callJs, arguments: [:], in: nil, in: .page, completionHandler: cb)
+                    }
+                    runRenderJS { [weak self, weak webView] result in
                         guard let self else { return }
                         guard let webView,
                               self.currentWebView === webView,
@@ -2781,6 +2788,10 @@ struct MarkdownWebView: NSViewRepresentable {
             activeReadToken = nil
             pendingReloadWhileReading = false
             pendingUnverifiedWriteWhileReading = false
+        }
+
+        internal func triggerReloadFromDiskForTesting(url: URL, force: Bool = true, completion: ((Bool?) -> Void)? = nil) {
+            reloadFromDisk(url: url, force: force, completion: completion)
         }
 
         private func reloadFromDisk(url: URL, force: Bool = false, isReconciliation: Bool = false, isUnverifiedWrite: Bool = false, internalRetryCount: Int = 0, completion: ((Bool?) -> Void)? = nil) {

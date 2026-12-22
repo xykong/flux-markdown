@@ -348,7 +348,9 @@ final class Round2SecurityAndQuickLookTests: XCTestCase {
             callbacks.append(completion)
             return {}
         }
-        let bridge = DiagramExportBridge(service: service, pasteboard: NSPasteboard.withUniqueName())
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let bridge = DiagramExportBridge(service: service, pasteboard: pasteboard)
         let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
         let gen = UUID().uuidString
 

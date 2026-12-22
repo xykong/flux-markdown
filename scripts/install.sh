@@ -28,9 +28,158 @@ STAGED_OBJECT_ID=""
 PLACED=false
 QL_PREFS_SNAPSHOT=""
 QL_PREFS_WRITE_MARKER=""
+QL_ELECTION_SNAPSHOT=""
+QL_ELECTION_WRITE_MARKER=""
 INSTALL_COMPLETED=false
 SIGNAL_EXIT=0
 KEEP_STAGE_ON_EXIT=false
+
+# Verify an existing destination path is a genuine FluxMarkdown bundle before moving it to
+# previous.app so an unrelated file, symlink, user data folder, or other app is NEVER destroyed (B10-01).
+verify_replaceable_target() {
+    local dst="$1"
+    if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+        return 0
+    fi
+    if [ -L "$dst" ]; then
+        echo "❌ Refusing to replace existing symlink at $dst; move or remove it manually and retry." >&2
+        return 1
+    fi
+    if [ ! -d "$dst" ]; then
+        echo "❌ Refusing to replace existing non-bundle file at $dst; move or remove it manually and retry." >&2
+        return 1
+    fi
+    if [ ! -f "$dst/Contents/Info.plist" ] || [ ! -x "$dst/Contents/MacOS/FluxMarkdown" ]; then
+        echo "❌ Refusing to replace unrelated directory at $dst (missing FluxMarkdown bundle contents); move or remove it manually and retry." >&2
+        return 1
+    fi
+    local existing_id=""
+    existing_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$dst/Contents/Info.plist" 2>/dev/null || true)
+    if [ "$existing_id" != "com.xykong.Markdown" ]; then
+        echo "❌ Refusing to replace unrelated bundle at $dst (CFBundleIdentifier=${existing_id:-unknown}); move or remove it manually and retry." >&2
+        return 1
+    fi
+    return 0
+}
+
+snapshot_ql_election() {
+    local out_json="$1"
+    python3 - "$PLUGINKIT_BIN" "$TARGET_APP" "$out_json" <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+
+pluginkit_bin, target_app, out_path = sys.argv[1:4]
+expected_ext = str(Path(target_app) / "Contents/PlugIns/MarkdownPreview.appex")
+target_id = "com.xykong.Markdown.QuickLook"
+
+def classify(output: str) -> str:
+    lines = [ln for ln in output.splitlines() if target_id in ln]
+    if not lines:
+        return "absent"
+    matched = [ln for ln in lines if expected_ext in ln] or lines
+    has_disabled = any(ln.lstrip().startswith("-") for ln in matched)
+    has_enabled = any(ln.lstrip().startswith("+") for ln in matched)
+    if has_disabled and not has_enabled:
+        return "disabled"
+    if has_enabled and not has_disabled:
+        return "enabled"
+    if has_disabled:
+        return "disabled"
+    return "default"
+
+res = subprocess.run([pluginkit_bin, "-m", "-A", "-D", "-v", "-i", target_id], capture_output=True, text=True)
+prior = classify(res.stdout) if res.returncode == 0 else "unknown"
+Path(out_path).write_text(json.dumps({"priorElection": prior}, sort_keys=True), encoding="utf-8")
+PY
+}
+
+record_ql_election_write() {
+    local snap_json="$1"
+    local marker_json="$2"
+    python3 - "$snap_json" "$marker_json" <<'PY'
+import json, os, sys, tempfile
+from pathlib import Path
+
+snap_path, marker_path = Path(sys.argv[1]), Path(sys.argv[2])
+prior = "unknown"
+if snap_path.is_file():
+    try:
+        prior = str(json.loads(snap_path.read_text(encoding="utf-8")).get("priorElection", "unknown"))
+    except Exception:
+        prior = "unknown"
+payload = {"priorElection": prior, "wroteElection": "use"}
+fd, tmp = tempfile.mkstemp(prefix=".ql-elec-", suffix=".tmp", dir=str(marker_path.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, sort_keys=True))
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, marker_path)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+}
+
+restore_ql_election() {
+    local marker_json="$1"
+    python3 - "$PLUGINKIT_BIN" "$TARGET_APP" "$marker_json" <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+
+pluginkit_bin, target_app, marker_path = sys.argv[1:4]
+expected_ext = str(Path(target_app) / "Contents/PlugIns/MarkdownPreview.appex")
+target_id = "com.xykong.Markdown.QuickLook"
+try:
+    journal = json.loads(Path(marker_path).read_text(encoding="utf-8"))
+except Exception as exc:
+    sys.stderr.write(f"⚠️  Quick Look election rollback journal unreadable ({exc}); preserving evidence.\n")
+    raise SystemExit(1)
+
+if journal.get("priorElection") != "disabled":
+    raise SystemExit(0)
+
+def query_state() -> tuple[bool, str]:
+    res = subprocess.run([pluginkit_bin, "-m", "-A", "-D", "-v", "-i", target_id], capture_output=True, text=True)
+    if res.returncode != 0:
+        return (False, "unknown")
+    lines = [ln for ln in res.stdout.splitlines() if target_id in ln]
+    if not lines:
+        return (True, "absent")
+    matched = [ln for ln in lines if expected_ext in ln] or lines
+    has_disabled = any(ln.lstrip().startswith("-") for ln in matched)
+    has_enabled = any(ln.lstrip().startswith("+") for ln in matched)
+    if has_disabled and not has_enabled:
+        return (True, "disabled")
+    if has_enabled and not has_disabled:
+        return (True, "enabled")
+    if has_disabled:
+        return (True, "disabled")
+    return (True, "default")
+
+ok, live = query_state()
+if not ok:
+    sys.stderr.write("⚠️  Could not read live Quick Look extension election during rollback.\n")
+    raise SystemExit(1)
+if live == "disabled":
+    raise SystemExit(0)
+if live != "enabled":
+    raise SystemExit(0)
+
+r = subprocess.run([pluginkit_bin, "-e", "ignore", "-i", target_id], capture_output=True, text=True)
+if r.returncode != 0:
+    sys.stderr.write(f"⚠️  Failed to restore disabled Quick Look extension election (rc={r.returncode}).\n")
+    raise SystemExit(1)
+
+ok2, verified = query_state()
+if not ok2 or verified != "disabled":
+    sys.stderr.write(f"⚠️  Quick Look extension election rollback verification failed (got {verified}).\n")
+    raise SystemExit(1)
+PY
+}
 
 # OS-managed exclusive flock(2) on inherited FD 9 (shared with install-flux-markdown.sh).
 acquire_install_lock() {
@@ -372,6 +521,12 @@ PY_RESTORE_EXCL
                     echo "⚠️  Quick Look preference rollback failed; snapshot preserved at $QL_PREFS_SNAPSHOT" >&2
                 fi
             fi
+            if [ -n "$QL_ELECTION_WRITE_MARKER" ] && [ -f "$QL_ELECTION_WRITE_MARKER" ]; then
+                if ! restore_ql_election "$QL_ELECTION_WRITE_MARKER"; then
+                    keep_stage=true
+                    echo "⚠️  Quick Look extension election rollback failed; journal preserved at $QL_ELECTION_WRITE_MARKER" >&2
+                fi
+            fi
         fi
         if [ "$keep_stage" = false ]; then
             rm -rf "$STAGE_DIR" || true
@@ -427,11 +582,15 @@ echo "📋 Configuration: $CONFIGURATION"
 echo "📋 Acquiring installer lock and staging bundle on target volume..."
 
 acquire_install_lock
+verify_replaceable_target "$TARGET_APP"
 STAGE_DIR=$(umask 077 && mktemp -d "$APP_DIR/.flux-dev-install.XXXXXX")
 QL_PREFS_SNAPSHOT="$STAGE_DIR/ql-prefs-snapshot.json"
 QL_PREFS_WRITE_MARKER="$STAGE_DIR/ql-prefs-written"
-# Resolve Quick Look preference snapshot errors BEFORE touching target app or preferences.
+QL_ELECTION_SNAPSHOT="$STAGE_DIR/ql-election-snapshot.json"
+QL_ELECTION_WRITE_MARKER="$STAGE_DIR/ql-election-written.json"
+# Resolve Quick Look preference and election snapshots BEFORE touching target app or preferences.
 snapshot_ql_keys "$QL_PREFS_SNAPSHOT"
+snapshot_ql_election "$QL_ELECTION_SNAPSHOT"
 
 INSTALLED_APP_PATH="$STAGE_DIR/FluxMarkdown.app"
 /usr/bin/ditto "$APP_PATH" "$INSTALLED_APP_PATH"
@@ -536,6 +695,7 @@ qlmanage -r
 
 # 5a. Enable QuickLook extension (required on macOS Ventura+)
 echo "🔌 Enabling QuickLook extension..."
+record_ql_election_write "$QL_ELECTION_SNAPSHOT" "$QL_ELECTION_WRITE_MARKER"
 "$PLUGINKIT_BIN" -e use -i com.xykong.Markdown.QuickLook
 
 # 5b. Ensure FluxMarkdown is FIRST in the QuickLook extension display order (even if already present later in the list).

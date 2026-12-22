@@ -461,7 +461,8 @@ exit 99
             self.assertNotEqual(res2.returncode, 0)
             self.assertIn('flux-markdown-official.rb', res2.stderr)
 
-            # P3-06: Mismatched version arg, duplicate version arg, and unknown flag must all fail BEFORE DMG/tap ops!
+            # P3-06 & B10-14: Mismatched version arg, duplicate version arg, and unknown flag must fail
+            # with preflight exit 5 BEFORE DMG/tap ops (distinct from exit 2 pending-manual-commit)!
             for bad_args in (['9.9.9'], ['1.2.3', '1.2.3'], ['--unknown-flag']):
                 res_arg = subprocess.run(
                     ['/bin/bash', 'scripts/update-homebrew-cask.sh', *bad_args],
@@ -469,7 +470,7 @@ exit 99
                     env=clean_git_env(HOMEBREW_TAP_DIR=str(tap), FLUX_ALLOW_LOCAL_TAP_ORIGIN='1'),
                     capture_output=True, text=True
                 )
-                self.assertEqual(res_arg.returncode, 2, f'Args {bad_args} must fail with exit 2: {res_arg.stderr}')
+                self.assertEqual(res_arg.returncode, 5, f'Args {bad_args} must fail with preflight exit 5: {res_arg.stderr}')
 
     @unittest.skipUnless(sys.platform == 'darwin' and Path('/usr/bin/hdiutil').is_file(), 'macOS hdiutil required')
     def test_update_homebrew_cask_positive_two_file_render_with_real_template_and_livecheck(self):
@@ -1054,20 +1055,42 @@ exit 99
             r_atx = subprocess.run(['/bin/bash', str(ROOT / 'scripts/check-links.sh'), str(atx_doc)], capture_output=True, text=True)
             self.assertEqual(r_atx.returncode, 1, 'Orphan backtick must not swallow link in following ATX heading')
 
-        # B5-27: verify_truncation.sh exits non-zero when log stream & qlmanage fail.
+        # B5-27 & B10-25: verify_truncation.sh exercises over-2-MiB fixture through real log & qlmanage
+        # shims independently and fails cleanly on each failing stage.
         with tempfile.TemporaryDirectory(prefix='flux-b527-') as d:
             tmp = Path(d)
             doc = tmp / 'large.md'
-            doc.write_text('# large\n', encoding='utf-8')
-            fail_tool = tmp / 'fail33'
-            fail_tool.write_text('#!/bin/bash\nexit 33\n', encoding='utf-8')
-            fail_tool.chmod(0o755)
-            r_trunc = subprocess.run(
+            doc.write_bytes(b'x' * (2 * 1024 * 1024 + 64))
+            log_ran = tmp / 'log-ran'
+            ql_ran = tmp / 'ql-ran'
+            fail_log = tmp / 'fail-log'
+            fail_log.write_text(f'#!/bin/bash\ntouch "{log_ran}"\nexit 33\n', encoding='utf-8')
+            fail_log.chmod(0o755)
+            ok_log = tmp / 'ok-log'
+            ok_log.write_text(f'#!/bin/bash\ntouch "{log_ran}"\nsleep 3\nexit 0\n', encoding='utf-8')
+            ok_log.chmod(0o755)
+            fail_ql = tmp / 'fail-ql'
+            fail_ql.write_text(f'#!/bin/bash\ntouch "{ql_ran}"\nexit 34\n', encoding='utf-8')
+            fail_ql.chmod(0o755)
+
+            r_log_fail = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/verify_truncation.sh'), str(doc)],
-                env=dict(os.environ, FLUX_LOG_BIN=str(fail_tool), FLUX_QLMANAGE_BIN=str(fail_tool)),
-                capture_output=True, text=True, timeout=15,
+                env=dict(os.environ, FLUX_LOG_BIN=str(fail_log), FLUX_QLMANAGE_BIN=str(fail_ql)),
+                capture_output=True, text=True, timeout=20,
             )
-            self.assertNotEqual(r_trunc.returncode, 0)
+            self.assertNotEqual(r_log_fail.returncode, 0)
+            self.assertTrue(log_ran.exists(), 'Log failure negative control must actually invoke log shim')
+            self.assertIn('Log stream exited prematurely (rc=33)', r_log_fail.stderr)
+
+            log_ran.unlink()
+            r_ql_fail = subprocess.run(
+                ['/bin/bash', str(ROOT / 'scripts/verify_truncation.sh'), str(doc)],
+                env=dict(os.environ, FLUX_LOG_BIN=str(ok_log), FLUX_QLMANAGE_BIN=str(fail_ql)),
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertNotEqual(r_ql_fail.returncode, 0)
+            self.assertTrue(ql_ran.exists(), 'qlmanage failure negative control must actually invoke qlmanage shim')
+            self.assertIn('qlmanage failed (rc=34)', r_ql_fail.stderr)
 
         # B5-28, B5-29, B5-30, B5-31: monitor-memory.py locking, lstart failure race, zero-sample rejection, SIGTERM reaping.
         with tempfile.TemporaryDirectory(prefix='flux-b528-') as d:

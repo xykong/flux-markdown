@@ -29,7 +29,7 @@ class AppcastTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         (self.root / 'scripts').mkdir()
-        for name in ['generate-appcast.sh', 'render-release-notes.cjs', 'write-appcast-item.py', 'verify-ed25519.py']:
+        for name in ['generate-appcast.sh', 'release-repo-guard.sh', 'render-release-notes.cjs', 'write-appcast-item.py', 'verify-ed25519.py']:
             if (ROOT / 'scripts' / name).exists():
                 shutil.copy(ROOT / 'scripts' / name, self.root / 'scripts' / name)
         (self.root / 'web-renderer').symlink_to(ROOT / 'web-renderer', target_is_directory=True)

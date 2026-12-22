@@ -105,23 +105,30 @@ def strip_tcl_comments(text: str) -> str:
     return '\n'.join(out_lines)
 
 
-def build_manifest(version: str, require_prep: bool = False) -> dict:
+def build_manifest(version: str, require_prep: bool = False, target_commit=None, preferred_dmg_path=None) -> dict:
     tag = 'v' + version
     commit = git_text('rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}')
-    verify_post_tag_history(commit)
-    tag_version = git_text('show', f'refs/tags/{tag}:.version')
+    verify_post_tag_history(commit, target_commit)
+    tag_version = git_text('show', f'{commit}:.version')
     if tag_version != version:
         sys.exit(f'Tag {tag} .version ({tag_version}) does not match .version ({version})')
 
-    tag_changelog_bytes = git_bytes('show', f'refs/tags/{tag}:CHANGELOG.md')
+    tag_changelog_bytes = git_bytes('show', f'{commit}:CHANGELOG.md')
     tag_changelog_sha256 = hashlib.sha256(tag_changelog_bytes).hexdigest()
 
     tarball_path = f'build/artifacts/FluxMarkdown-{version}-macports-source.tar.gz'
-    dmg_path = 'build/artifacts/FluxMarkdown.dmg'
+    versioned_dmg_path = f'build/artifacts/v{version}/FluxMarkdown.dmg'
+    shared_dmg_path = 'build/artifacts/FluxMarkdown.dmg'
+    if preferred_dmg_path:
+        dmg_path = preferred_dmg_path
+    elif Path(versioned_dmg_path).is_file():
+        dmg_path = versioned_dmg_path
+    else:
+        dmg_path = shared_dmg_path
     notes_path = 'release_notes_tmp.md'
 
     # Read each artifact ONCE into memory and reuse its exact digest everywhere so concurrent
-    # replacements between Portfile verification and manifest hashing can never mix inputs (B7-01).
+    # replacements between Portfile verification and manifest hashing can never mix inputs (B7-01, B10-04).
     dmg_bytes = Path(dmg_path).read_bytes()
     dmg_sha256 = hashlib.sha256(dmg_bytes).hexdigest()
     tarball_bytes = Path(tarball_path).read_bytes()
@@ -131,12 +138,18 @@ def build_manifest(version: str, require_prep: bool = False) -> dict:
     notes_bytes = Path(notes_path).read_bytes()
     notes_sha256 = hashlib.sha256(notes_bytes).hexdigest()
 
-    # Require macports/Portfile to exist and match version, rmd160, sha256, and size exactly once
-    # outside Tcl comments on the exact same tarball bytes (P2-11, B5-16).
-    portfile = Path('macports/Portfile')
-    if not portfile.is_file():
-        sys.exit('Missing required macports/Portfile; refusing publication manifest')
-    pf_bytes = portfile.read_bytes()
+    # Require macports/Portfile (read from exact target_commit blob when pinned — B10-05) to match
+    # version, rmd160, sha256, and size exactly once outside Tcl comments on the exact same tarball bytes (P2-11, B5-16).
+    if target_commit:
+        try:
+            pf_bytes = git_bytes('show', f'{target_commit}:macports/Portfile')
+        except subprocess.CalledProcessError:
+            sys.exit(f'Missing required macports/Portfile at commit {target_commit[:12]}; refusing publication manifest')
+    else:
+        portfile = Path('macports/Portfile')
+        if not portfile.is_file():
+            sys.exit('Missing required macports/Portfile; refusing publication manifest')
+        pf_bytes = portfile.read_bytes()
     pf_active = strip_tcl_comments(pf_bytes.decode('utf-8'))
     ver_matches = re.findall(r'^\s*github\.setup\s+xykong\s+flux-markdown\s+(\S+)\s+v\b', pf_active, re.M)
     rmd_matches = re.findall(r'\brmd160\s+([0-9a-f]+)\b', pf_active)
@@ -155,6 +168,7 @@ def build_manifest(version: str, require_prep: bool = False) -> dict:
         'version': version,
         'tag': tag,
         'commit': commit,
+        'dmg_path': dmg_path,
         'tag_changelog_sha256': tag_changelog_sha256,
         'macports_portfile_sha256': hashlib.sha256(pf_bytes).hexdigest(),
         'macports_tarball_rmd160': tarball_rmd160,
@@ -220,13 +234,28 @@ def main(argv=None) -> int:
         _atomic_write_text(versioned_record, payload)
         _atomic_write_text(latest_record, payload)
         return 0
-    if args == ['verify']:
+    if args == ['verify'] or (len(args) == 3 and args[0] == 'verify' and args[1] == '--target-commit'):
+        target_commit = git_text('rev-parse', '--verify', args[2]) if len(args) == 3 else None
         record = versioned_record if versioned_record.is_file() else latest_record
         if not record.is_file():
             sys.exit(f'Missing {versioned_record} (and {latest_record})')
         stored = json.loads(record.read_text(encoding='utf-8'))
         require_prep = ('prep_notes_sha256' in stored) or ('prep_changelog_sha256' in stored)
-        manifest = build_manifest(version, require_prep=require_prep)
+        stored_dmg_path = stored.get('dmg_path')
+        if not stored_dmg_path:
+            for k in (stored.get('sha256') or {}).keys():
+                if k.endswith('.dmg'):
+                    stored_dmg_path = k
+                    break
+        manifest = build_manifest(
+            version,
+            require_prep=require_prep,
+            target_commit=target_commit,
+            preferred_dmg_path=stored_dmg_path,
+        )
+        # Backward compatibility for pre-B10-04 manifests that omitted explicit 'dmg_path' key.
+        if 'dmg_path' not in stored:
+            manifest.pop('dmg_path', None)
         if stored != manifest:
             sys.exit('Prepared release changed: refusing publication')
         if versioned_record.is_file() and latest_record.is_file():
@@ -234,7 +263,7 @@ def main(argv=None) -> int:
             if latest_stored.get('version') == version and latest_stored != manifest:
                 sys.exit('Shared release-manifest.json disagrees with versioned manifest')
         return 0
-    sys.exit('Usage: release-manifest.py write|verify|verify-history <tag-commit>')
+    sys.exit('Usage: release-manifest.py write|verify [--target-commit OID]|verify-history <tag-commit> [target-commit]')
 
 
 if __name__ == '__main__':

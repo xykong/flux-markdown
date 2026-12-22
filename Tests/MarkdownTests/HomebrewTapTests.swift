@@ -100,32 +100,74 @@ final class HomebrewTapTests: XCTestCase {
             encoding: .utf8
         )
 
-        func runGit(_ args: [String], in dir: URL) throws {
+        // B10-02: Use ONE sanitized environment for ALL git and bash child processes (stripping
+        // GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE / GIT_COMMON_DIR / GIT_OBJECT_DIRECTORY /
+        // GIT_ALTERNATE_OBJECT_DIRECTORIES and isolating global/system git config) so the developer's
+        // live Git index or hooks can NEVER be touched even when launched with GIT_INDEX_FILE set.
+        func sanitizedEnvironment(extra: [String: String] = [:]) -> [String: String] {
+            var env = ProcessInfo.processInfo.environment.filter { key, _ in
+                !key.hasPrefix("GIT_") && key != "GH_REPO"
+            }
+            env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+            env["GIT_CONFIG_NOSYSTEM"] = "1"
+            env["GIT_TERMINAL_PROMPT"] = "0"
+            env["LC_ALL"] = "C"
+            for (k, v) in extra {
+                env[k] = v
+            }
+            return env
+        }
+
+        @discardableResult
+        func runGit(_ args: [String], in dir: URL) throws -> String {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
             p.arguments = args
             p.currentDirectoryURL = dir
-            p.standardOutput = Pipe()
-            p.standardError = Pipe()
+            p.environment = sanitizedEnvironment()
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            p.standardOutput = outPipe
+            p.standardError = errPipe
             try p.run()
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
             p.waitUntilExit()
-            XCTAssertEqual(p.terminationStatus, 0, "git \(args.joined(separator: " ")) failed")
+            XCTAssertEqual(
+                p.terminationStatus,
+                0,
+                "git \(args.joined(separator: " ")) failed: \(String(decoding: errData, as: UTF8.self))"
+            )
+            return String(decoding: outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        let originBare = tempRoot.appendingPathComponent("origin.git", isDirectory: true)
+        try FileManager.default.createDirectory(at: originBare, withIntermediateDirectories: true)
+        try runGit(["init", "--bare", "-b", "master"], in: originBare)
         try runGit(["init", "-b", "master"], in: tap)
+        // Verify resolved git directory belongs strictly inside the temporary tap before any write (B10-02).
+        let resolvedGitDir = URL(fileURLWithPath: try runGit(["rev-parse", "--absolute-git-dir"], in: tap))
+            .resolvingSymlinksInPath().path
+        let canonicalTap = tap.resolvingSymlinksInPath().path
+        XCTAssertTrue(
+            resolvedGitDir == canonicalTap + "/.git" || resolvedGitDir.hasPrefix(canonicalTap + "/"),
+            "Resolved git dir \(resolvedGitDir) must stay inside temporary tap \(canonicalTap)"
+        )
         try runGit(["config", "user.email", "test@example.com"], in: tap)
         try runGit(["config", "user.name", "Test"], in: tap)
+        try runGit(["remote", "add", "origin", originBare.path], in: tap)
         try runGit(["add", "."], in: tap)
         try runGit(["commit", "-m", "init"], in: tap)
+        try runGit(["push", "-u", "origin", "master"], in: tap)
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/bash")
         proc.arguments = [repo.appendingPathComponent("scripts/update-homebrew-cask.sh").path, "1.2.3"]
         proc.currentDirectoryURL = repo
-        var env = ProcessInfo.processInfo.environment
-        env["HOMEBREW_TAP_DIR"] = tap.path
-        env["FLUX_ALLOW_LOCAL_TAP_ORIGIN"] = "1"
-        env["CI"] = "true"
-        proc.environment = env
+        proc.environment = sanitizedEnvironment(extra: [
+            "HOMEBREW_TAP_DIR": tap.path,
+            "FLUX_ALLOW_LOCAL_TAP_ORIGIN": "1",
+            "CI": "true",
+        ])
         proc.standardInput = FileHandle.nullDevice
         let outPipe = Pipe()
         proc.standardOutput = outPipe

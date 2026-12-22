@@ -892,4 +892,23 @@ test('B7-22: label-merged-pr excludes lazy blockquotes, >=5-space list code, HTM
   assert.deepEqual(await runBody('![Fixes #12]\n\n[Fixes #12]: image.png'), []);
   assert.deepEqual(await runBody('![Fixes #13][]\n\n[fixes #13]: image.png'), []);
   assert.deepEqual(await runBody('[Fixes #14]\n\n[fixes #14]: https://example.org'), [14]);
+
+  // B10-21: Defined shortcut reference links strip their brackets through visible-label extraction
+  // so `Does [not] fix #42` preserves negation and `Fixes [#42]` extracts `#42`.
+  assert.deepEqual(await runBody('Does [not] fix #42\n\n[not]: guide.md'), []);
+  assert.deepEqual(await runBody('Fixes [#42]\n\n[#42]: https://github.com/xykong/flux-markdown/issues/42'), [42]);
+});
+
+test('feishu-upstream-watch workflow records authoritative generation artifacts outside evictable cache (B10-22)', () => {
+  const wf = parseWorkflowYaml('feishu-upstream-watch.yml');
+  assert.equal(wf.permissions?.actions, 'read');
+  const steps = wf.jobs.watch.steps;
+  const recPending = steps.find(s => s.id === 'record-pending-generation');
+  const deliver = steps.find(s => s.id === 'deliver');
+  const recCommitted = steps.find(s => s.id === 'record-committed-generation');
+  assert.ok(recPending, 'must record pending generation artifact before webhook delivery');
+  assert.match(String(recPending.uses), /^actions\/upload-artifact@[0-9a-f]{40}$/);
+  assert.match(String(deliver.if || ''), /steps\.record-pending-generation\.outcome\s*==\s*'success'/);
+  assert.ok(recCommitted, 'must record committed generation artifact after committed cache verification');
+  assert.match(String(recCommitted.uses), /^actions\/upload-artifact@[0-9a-f]{40}$/);
 });

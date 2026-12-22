@@ -9,6 +9,9 @@ source "$SCRIPT_DIR/release-repo-guard.sh"
 mkdir -p build/artifacts
 STATE_FILE="build/artifacts/publication-status.txt"
 VERSIONED_STATE_FILE=""
+CHECKPOINT_FILE=""
+MANIFEST_SHA256=""
+HAS_DURABLE_COMPLETE_CHECKPOINT=0
 STAGE=preflight
 VERIFY_DIR=""
 TMP_BASELINE=""
@@ -30,17 +33,84 @@ atomic_write_status() {
     mv "$tmp" "$target"
 }
 
+load_existing_checkpoint() {
+    HAS_DURABLE_COMPLETE_CHECKPOINT=0
+    local mf_path="build/artifacts/release-manifest-v${NEW_FULL_VERSION}.json"
+    if [ ! -f "$mf_path" ]; then
+        mf_path="build/artifacts/release-manifest.json"
+    fi
+    if [ ! -f "$mf_path" ]; then
+        return 0
+    fi
+    MANIFEST_SHA256=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$mf_path" 2>/dev/null || true)
+    if [ -n "$CHECKPOINT_FILE" ] && [ -f "$CHECKPOINT_FILE" ] && [ -n "$MANIFEST_SHA256" ]; then
+        if python3 - "$CHECKPOINT_FILE" "$MANIFEST_SHA256" <<'PY_CP_LOAD'
+import json, sys
+from pathlib import Path
+cp = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+if cp.get("manifest_sha256") == sys.argv[2] and cp.get("github") == "complete" and cp.get("sparkle") == "complete":
+    raise SystemExit(0)
+raise SystemExit(1)
+PY_CP_LOAD
+        then
+            HAS_DURABLE_COMPLETE_CHECKPOINT=1
+        fi
+    fi
+}
+
+write_durable_checkpoint() {
+    if [ "$LOCK_HELD" -ne 1 ] || [ -z "$CHECKPOINT_FILE" ] || [ -z "$MANIFEST_SHA256" ]; then
+        return 0
+    fi
+    python3 - "$CHECKPOINT_FILE" "$NEW_FULL_VERSION" "$MANIFEST_SHA256" "$GITHUB_CHANNEL_STATUS" "$SPARKLE_CHANNEL_STATUS" "$HOMEBREW_CHANNEL_STATUS" <<'PY_CP_SAVE'
+import json, os, sys, tempfile
+from pathlib import Path
+out, ver, msha, gh, sp, hb = sys.argv[1:7]
+payload = json.dumps({
+    "version": ver,
+    "manifest_sha256": msha,
+    "github": gh,
+    "sparkle": sp,
+    "homebrew": hb,
+}, indent=2, sort_keys=True) + "\n"
+target = Path(out)
+target.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp = tempfile.mkstemp(prefix=".pub-cp-", suffix=".tmp", dir=str(target.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, target)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY_CP_SAVE
+}
+
 record() {
-    # Persist channel progress atomically ONLY once this process owns the checkout/operation lock so a
-    # second process that fails preflight or times out waiting on the lock never clobbers an
-    # active or completed publication record (B7-08, B9-11).
+    # Persist last-attempt status separately from durable verified channel checkpoints so a refused
+    # retry (e.g. on a feature branch) never erases previously completed publication evidence (B7-08, B9-11, B10-08).
+    local line="$1"
+    local is_verified_channel="${2:-0}"
     if [ "$LOCK_HELD" -ne 1 ] && [ "$CHECKOUT_LOCK_HELD" -ne 1 ]; then
         return 0
     fi
+    atomic_write_status "$STATE_FILE" "$line"
     if [ -n "$VERSIONED_STATE_FILE" ] && [ "$LOCK_HELD" -eq 1 ]; then
-        atomic_write_status "$VERSIONED_STATE_FILE" "$1"
+        if [ "$is_verified_channel" -eq 1 ] || [ "$HAS_DURABLE_COMPLETE_CHECKPOINT" -ne 1 ]; then
+            atomic_write_status "$VERSIONED_STATE_FILE" "$line"
+        fi
     fi
-    atomic_write_status "$STATE_FILE" "$1"
+    if [ "$is_verified_channel" -eq 1 ]; then
+        write_durable_checkpoint
+        if [ "$GITHUB_CHANNEL_STATUS" = "complete" ] && [ "$SPARKLE_CHANNEL_STATUS" = "complete" ]; then
+            HAS_DURABLE_COMPLETE_CHECKPOINT=1
+        fi
+    fi
 }
 
 cleanup() {
@@ -62,18 +132,22 @@ on_exit() {
         if [ "$STAGE" = "homebrew" ] && [ "$GITHUB_CHANNEL_STATUS" = "complete" ] && [ "$SPARKLE_CHANNEL_STATUS" = "complete" ]; then
             if [ "$code" -eq 2 ]; then
                 HOMEBREW_CHANNEL_STATUS="pending-manual-commit"
-                record "github=complete sparkle=complete homebrew=pending-manual-commit (v$NEW_FULL_VERSION, exit=2)"
+                record "github=complete sparkle=complete homebrew=pending-manual-commit (v$NEW_FULL_VERSION, exit=2)" 1
                 echo "GitHub and Sparkle are complete; Homebrew tap changes are modified locally and require manual commit/push (exit 2)." >&2
             elif [ "$code" -eq 3 ]; then
                 HOMEBREW_CHANNEL_STATUS="pending-manual-push"
-                record "github=complete sparkle=complete homebrew=pending-manual-push (v$NEW_FULL_VERSION, exit=3)"
+                record "github=complete sparkle=complete homebrew=pending-manual-push (v$NEW_FULL_VERSION, exit=3)" 1
                 echo "GitHub and Sparkle are complete; Homebrew tap commit is ready locally and awaits git push (exit 3)." >&2
             elif [ "$code" -eq 4 ]; then
                 HOMEBREW_CHANNEL_STATUS="remote-conflict"
-                record "github=complete sparkle=complete homebrew=remote-conflict (v$NEW_FULL_VERSION, exit=4)"
+                record "github=complete sparkle=complete homebrew=remote-conflict (v$NEW_FULL_VERSION, exit=4)" 1
                 echo "GitHub and Sparkle are complete; Homebrew tap remote origin/master diverges from rendered v$NEW_FULL_VERSION casks. Inspect the remote diff manually (exit 4)." >&2
+            elif [ "$code" -eq 5 ]; then
+                HOMEBREW_CHANNEL_STATUS="preflight-failed"
+                record "incomplete: $STAGE github=$GITHUB_CHANNEL_STATUS sparkle=$SPARKLE_CHANNEL_STATUS homebrew=$HOMEBREW_CHANNEL_STATUS (v$NEW_FULL_VERSION, exit=5)" 1
+                echo "GitHub and Sparkle are complete; Homebrew updater failed preflight validation (e.g. version mismatch) without modifying the tap (exit 5)." >&2
             else
-                record "incomplete: $STAGE github=$GITHUB_CHANNEL_STATUS sparkle=$SPARKLE_CHANNEL_STATUS homebrew=$HOMEBREW_CHANNEL_STATUS (v$NEW_FULL_VERSION, exit=$code)"
+                record "incomplete: $STAGE github=$GITHUB_CHANNEL_STATUS sparkle=$SPARKLE_CHANNEL_STATUS homebrew=$HOMEBREW_CHANNEL_STATUS (v$NEW_FULL_VERSION, exit=$code)" 1
                 echo "Publication incomplete at $STAGE (exit $code). Fix the error and rerun scripts/publish-release.sh; existing assets will be verified." >&2
             fi
         else
@@ -110,10 +184,14 @@ if ! [[ "$NEW_FULL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 fi
 
 TAG="v$NEW_FULL_VERSION"
-DMG_PATH="build/artifacts/FluxMarkdown.dmg"
+DMG_PATH="build/artifacts/v${NEW_FULL_VERSION}/FluxMarkdown.dmg"
+if [ ! -f "$DMG_PATH" ]; then
+    DMG_PATH="build/artifacts/FluxMarkdown.dmg"
+fi
 MACPORTS_TARBALL="build/artifacts/FluxMarkdown-${NEW_FULL_VERSION}-macports-source.tar.gz"
 RELEASE_NOTES_FILE="release_notes_tmp.md"
 VERSIONED_STATE_FILE="build/artifacts/publication-status-v${NEW_FULL_VERSION}.txt"
+CHECKPOINT_FILE="build/artifacts/publication-checkpoint-v${NEW_FULL_VERSION}.json"
 
 STAGE="repo-validation"
 resolve_canonical_release_repo
@@ -121,6 +199,7 @@ STAGE="preflight"
 verify_origin_matches_target_repo
 acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
 LOCK_HELD=1
+load_existing_checkpoint
 record "in-progress: $STAGE (v$NEW_FULL_VERSION)"
 
 # Verify branch, staged cleanliness, and unstaged cleanliness before any remote mutation.
@@ -157,6 +236,7 @@ MANIFEST_PATH="build/artifacts/release-manifest-v${NEW_FULL_VERSION}.json"
 if [ ! -f "$MANIFEST_PATH" ]; then
     MANIFEST_PATH="build/artifacts/release-manifest.json"
 fi
+MANIFEST_SHA256=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$MANIFEST_PATH")
 MANIFEST_EXPORTS=$(python3 - "$MANIFEST_PATH" "$DMG_PATH" "$MACPORTS_TARBALL" "$RELEASE_NOTES_FILE" <<'PY'
 import json, shlex, sys
 from pathlib import Path
@@ -164,6 +244,14 @@ from pathlib import Path
 manifest = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
 dmg, tar, notes = sys.argv[2:5]
 sha = manifest['sha256']
+bound_dmg = manifest.get('dmg_path')
+if not bound_dmg:
+    for k in sha.keys():
+        if k.endswith('.dmg'):
+            bound_dmg = k
+            break
+dmg = bound_dmg or dmg
+print(f"DMG_PATH={shlex.quote(dmg)}")
 print(f"FROZEN_COMMIT={shlex.quote(manifest['commit'])}")
 print(f"FROZEN_DMG_SHA256={shlex.quote(sha[dmg])}")
 print(f"FROZEN_TARBALL_SHA256={shlex.quote(sha[tar])}")
@@ -485,7 +573,7 @@ PY
     verify_release_by_id_and_downloads "$RELEASE_ID" "just-published"
 fi
 GITHUB_CHANNEL_STATUS="complete"
-record "github=complete sparkle=pending homebrew=pending (v$NEW_FULL_VERSION)"
+record "github=complete sparkle=pending homebrew=pending (v$NEW_FULL_VERSION)" 1
 
 STAGE=sparkle
 CURRENT_APPCAST_SHA256=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' appcast.xml)
@@ -504,23 +592,29 @@ if ! git diff --quiet -- appcast.xml || ! git diff --cached --quiet -- appcast.x
     fi
     git commit --only -m "chore(sparkle): update appcast.xml for $TAG" -- appcast.xml
 fi
-# Verify committed HEAD:appcast.xml blob matches frozen preflight digest and baseline BEFORE push (P2-04).
-HEAD_APPCAST_SHA256=$(git show HEAD:appcast.xml | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
-if [ "$HEAD_APPCAST_SHA256" != "$FROZEN_APPCAST_SHA256" ]; then
-    echo "❌ Committed HEAD:appcast.xml ($HEAD_APPCAST_SHA256) differs from frozen preflight digest ($FROZEN_APPCAST_SHA256); refusing push." >&2
+# Pin the exact publication commit OID ONCE, validate appcast.xml, macports/Portfile, and post-tag
+# history at that immutable OID, push ONLY that OID, and verify remote origin/master readback (P2-04, B10-05).
+SPARKLE_PUSH_COMMIT=$(git rev-parse --verify HEAD)
+PINNED_APPCAST_SHA256=$(git show "${SPARKLE_PUSH_COMMIT}:appcast.xml" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+if [ "$PINNED_APPCAST_SHA256" != "$FROZEN_APPCAST_SHA256" ]; then
+    echo "❌ Committed ${SPARKLE_PUSH_COMMIT}:appcast.xml ($PINNED_APPCAST_SHA256) differs from frozen preflight digest ($FROZEN_APPCAST_SHA256); refusing push." >&2
     exit 1
 fi
-# Re-verify no non-release commits sit on master before pushing.
-python3 "$SCRIPT_DIR/release-manifest.py" verify
-git push origin HEAD:master
+python3 "$SCRIPT_DIR/release-manifest.py" verify --target-commit "$SPARKLE_PUSH_COMMIT"
+git push origin "${SPARKLE_PUSH_COMMIT}:refs/heads/master"
+REMOTE_MASTER_OID=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
+if [ -z "$REMOTE_MASTER_OID" ] || [ "$REMOTE_MASTER_OID" != "$SPARKLE_PUSH_COMMIT" ]; then
+    echo "❌ Remote origin/master (${REMOTE_MASTER_OID:-<empty>}) does not match pushed Sparkle commit ($SPARKLE_PUSH_COMMIT)." >&2
+    exit 1
+fi
 SPARKLE_CHANNEL_STATUS="complete"
-record "github=complete sparkle=complete homebrew=pending (v$NEW_FULL_VERSION)"
+record "github=complete sparkle=complete homebrew=pending (v$NEW_FULL_VERSION)" 1
 
 STAGE=homebrew
-# Pass the frozen manifest DMG SHA-256 so Homebrew updates verify and hash the exact published bytes (B7-04).
-FLUX_EXPECTED_DMG_SHA256="$FROZEN_DMG_SHA256" ./scripts/update-homebrew-cask.sh "$NEW_FULL_VERSION"
+# Pass the frozen manifest DMG path & SHA-256 so Homebrew updates verify and hash the exact published bytes (B7-04, B10-04).
+FLUX_DMG_PATH="$DMG_PATH" FLUX_EXPECTED_DMG_SHA256="$FROZEN_DMG_SHA256" ./scripts/update-homebrew-cask.sh "$NEW_FULL_VERSION"
 HOMEBREW_CHANNEL_STATUS="complete"
 COMPLETED=1
-record "github=complete sparkle=complete homebrew=complete (v$NEW_FULL_VERSION)"
+record "github=complete sparkle=complete homebrew=complete (v$NEW_FULL_VERSION)" 1
 printf 'GitHub and Sparkle published: %s (%s)\nHomebrew updater completed; consult its channel-specific result.\n' "$TAG" "$TARGET_REPO"
 # Retain the notes: the manifest binds their bytes and retries need them.

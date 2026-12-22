@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -121,10 +122,12 @@ try:
             max_probe_seconds = 175
         try:
             grace_seconds = float(os.environ.get('FLUX_MONITOR_GRACE_SECONDS', '20'))
-            if grace_seconds < 0:
+            # B10-34: Reject NaN/Inf/negative grace values so the measurement deadline is always finite.
+            if not math.isfinite(grace_seconds) or grace_seconds < 0 or grace_seconds > 3600:
                 grace_seconds = 20.0
         except ValueError:
             grace_seconds = 20.0
+        # Keep ONE single monotonic deadline from launch without restarting after the first lookup (B10-34).
         start = time.monotonic()
         monitor_deadline = start + max_probe_seconds + grace_seconds
         try:
@@ -140,9 +143,9 @@ try:
             remaining = monitor_deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
-            probe_started_at = process_lstart(p.pid, timeout=min(5.0, max(0.5, remaining)))
-            start = time.monotonic()
-            monitor_deadline = start + max_probe_seconds + grace_seconds
+            probe_started_at = process_lstart(p.pid, timeout=min(5.0, remaining))
+            if monitor_deadline - time.monotonic() <= 0:
+                raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
 
             def inspect_reported(reported: int, procs: dict, *, post_exit: bool = False) -> None:
                 global reported_pid, verified_pid, verified_started_at, previously_verified_pid, previously_verified_started_at, identity_verified, identity_failure_reason, pid_reused, post_exit_identified
@@ -203,7 +206,7 @@ try:
                     raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
                 trace = (out / 'stderr.log').read_text(encoding='utf-8', errors='replace')
                 reported = web_content_pid(trace)
-                procs = processes(timeout=min(5.0, max(0.5, remaining)))
+                procs = processes(timeout=min(5.0, remaining))
                 if p.poll() is not None:
                     break
                 if reported is not None:
@@ -226,11 +229,17 @@ try:
                 time.sleep(min(1.0, remaining_after))
 
             # Read final trace after process exit so fast-failing workloads still record identity/exit code (P3-22, B5-29).
-            exit_code = p.wait(timeout=max(1.0, min(5.0, max(0.5, monitor_deadline - time.monotonic()))))
+            wait_remaining = monitor_deadline - time.monotonic()
+            if wait_remaining <= 0:
+                raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
+            exit_code = p.wait(timeout=min(5.0, wait_remaining))
             final_trace = (out / 'stderr.log').read_text(encoding='utf-8', errors='replace')
             final_reported = web_content_pid(final_trace)
             if final_reported is not None:
-                inspect_reported(final_reported, processes(timeout=5.0), post_exit=True)
+                final_remaining = monitor_deadline - time.monotonic()
+                if final_remaining <= 0:
+                    raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
+                inspect_reported(final_reported, processes(timeout=min(5.0, final_remaining)), post_exit=True)
                 if not identity_verified and not (out / 'process-identity.json').exists():
                     write_json_atomic(out / 'process-identity.json', {
                         'runId': run_id,

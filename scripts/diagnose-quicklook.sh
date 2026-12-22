@@ -12,52 +12,110 @@ while [ "$#" -gt 0 ]; do
 done
 
 # Bound every external system query so stuck LaunchServices/pluginkit/defaults daemons
-# never hang callers indefinitely (B9-38).
+# never hang callers indefinitely, while revalidating (pid, ppid, lstart) before signaling
+# so recycled PIDs can never be terminated and temp files are always cleaned on exit (B9-38, B10-18).
 CMD_TIMEOUT="${FLUX_DIAG_CMD_TIMEOUT:-8}"
 if ! [[ "$CMD_TIMEOUT" =~ ^[0-9]+$ ]] || [ "$CMD_TIMEOUT" -lt 1 ]; then
     CMD_TIMEOUT=8
 fi
 
-run_bounded_output() {
-    local out_file err_file pid ticks=0 max_ticks=$((CMD_TIMEOUT * 10)) rc=0
-    out_file=$(mktemp) || return 1
-    err_file=$(mktemp) || { rm -f "$out_file"; return 1; }
-    "$@" >"$out_file" 2>"$err_file" &
-    pid=$!
-    while kill -0 "$pid" 2>/dev/null; do
-        if [ "$ticks" -ge "$max_ticks" ]; then
+ACTIVE_CHILD_PID=""
+ACTIVE_CHILD_LSTART=""
+ACTIVE_TMP_OUT=""
+ACTIVE_TMP_ERR=""
+
+pid_lstart() {
+    /bin/ps -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//' || true
+}
+pid_ppid() {
+    /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' ' || true
+}
+safe_stop_owned() {
+    local pid="$1" expected_lstart="${2:-}" cur_lstart cur_ppid
+    [ -n "$pid" ] || return 0
+    if [ -n "$expected_lstart" ]; then
+        cur_lstart=$(pid_lstart "$pid")
+        cur_ppid=$(pid_ppid "$pid")
+        if [ "$cur_lstart" = "$expected_lstart" ] && [ "$cur_ppid" = "$$" ]; then
             kill -TERM "$pid" 2>/dev/null || true
             sleep 0.1
-            kill -KILL "$pid" 2>/dev/null || true
+            if [ "$(pid_lstart "$pid")" = "$expected_lstart" ] && [ "$(pid_ppid "$pid")" = "$$" ]; then
+                kill -KILL "$pid" 2>/dev/null || true
+            fi
+        fi
+    fi
+}
+cleanup_diag() {
+    set +e
+    if [ -n "$ACTIVE_CHILD_PID" ]; then
+        safe_stop_owned "$ACTIVE_CHILD_PID" "$ACTIVE_CHILD_LSTART"
+        wait "$ACTIVE_CHILD_PID" 2>/dev/null || true
+        ACTIVE_CHILD_PID=""
+        ACTIVE_CHILD_LSTART=""
+    fi
+    [ -n "$ACTIVE_TMP_OUT" ] && rm -f "$ACTIVE_TMP_OUT"
+    [ -n "$ACTIVE_TMP_ERR" ] && rm -f "$ACTIVE_TMP_ERR"
+    ACTIVE_TMP_OUT=""
+    ACTIVE_TMP_ERR=""
+}
+trap cleanup_diag EXIT INT TERM HUP
+
+run_bounded_output() {
+    local out_file err_file pid lstart ticks=0 max_ticks=$((CMD_TIMEOUT * 10)) rc=0
+    out_file=$(mktemp) || return 1
+    err_file=$(mktemp) || { rm -f "$out_file"; return 1; }
+    ACTIVE_TMP_OUT="$out_file"
+    ACTIVE_TMP_ERR="$err_file"
+    "$@" >"$out_file" 2>"$err_file" &
+    pid=$!
+    lstart=$(pid_lstart "$pid")
+    ACTIVE_CHILD_PID="$pid"
+    ACTIVE_CHILD_LSTART="$lstart"
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$ticks" -ge "$max_ticks" ]; then
+            safe_stop_owned "$pid" "$lstart"
             wait "$pid" 2>/dev/null || true
+            ACTIVE_CHILD_PID=""
+            ACTIVE_CHILD_LSTART=""
             rm -f "$out_file" "$err_file"
+            ACTIVE_TMP_OUT=""
+            ACTIVE_TMP_ERR=""
             return 124
         fi
         sleep 0.1
         ticks=$((ticks + 1))
     done
     wait "$pid" 2>/dev/null || rc=$?
+    ACTIVE_CHILD_PID=""
+    ACTIVE_CHILD_LSTART=""
     cat "$out_file"
     rm -f "$out_file" "$err_file"
+    ACTIVE_TMP_OUT=""
+    ACTIVE_TMP_ERR=""
     return "$rc"
 }
 
 run_bounded_status() {
-    local pid ticks=0 max_ticks=$((CMD_TIMEOUT * 10)) rc=0
+    local pid lstart ticks=0 max_ticks=$((CMD_TIMEOUT * 10)) rc=0
     "$@" >/dev/null 2>&1 &
     pid=$!
+    lstart=$(pid_lstart "$pid")
+    ACTIVE_CHILD_PID="$pid"
+    ACTIVE_CHILD_LSTART="$lstart"
     while kill -0 "$pid" 2>/dev/null; do
         if [ "$ticks" -ge "$max_ticks" ]; then
-            kill -TERM "$pid" 2>/dev/null || true
-            sleep 0.1
-            kill -KILL "$pid" 2>/dev/null || true
+            safe_stop_owned "$pid" "$lstart"
             wait "$pid" 2>/dev/null || true
+            ACTIVE_CHILD_PID=""
+            ACTIVE_CHILD_LSTART=""
             return 124
         fi
         sleep 0.1
         ticks=$((ticks + 1))
     done
     wait "$pid" 2>/dev/null || rc=$?
+    ACTIVE_CHILD_PID=""
+    ACTIVE_CHILD_LSTART=""
     return "$rc"
 }
 
@@ -142,17 +200,99 @@ else
     printf '%s\n' 'extension_registrations=unavailable'
 fi
 
+# B10-32: Read the actual first array element from the exported plist (never skipping an empty or
+# malformed element at index 0) and report `unknown` if missing, unreadable, or malformed.
+first_order_result="unknown"
 if [ "$MOCK_MODE" = "1" ]; then
-    order_raw="${FLUX_DIAG_MOCK_DISPLAY_ORDER:-}"
+    first_order_result=$(/usr/bin/python3 - "${FLUX_DIAG_MOCK_DISPLAY_ORDER:-}" <<'PY_MOCK_ORD' 2>/dev/null || echo "unknown"
+import plistlib, re, sys
+
+raw = sys.argv[1]
+if not raw.strip():
+    print("unknown")
+    raise SystemExit(0)
+
+first = None
+# Support XML plist input OR `defaults read` OpenStep array format `(\n "id1",\n "id2"\n)`.
+if raw.lstrip().startswith("<?xml") or raw.lstrip().startswith("<plist"):
+    try:
+        parsed = plistlib.loads(raw.encode("utf-8"))
+        if isinstance(parsed, dict):
+            parsed = parsed.get("displayOrder")
+        if isinstance(parsed, list) and len(parsed) > 0 and isinstance(parsed[0], str):
+            first = parsed[0]
+        else:
+            print("unknown")
+            raise SystemExit(0)
+    except Exception:
+        print("unknown")
+        raise SystemExit(0)
+else:
+    s = raw.strip()
+    if s.startswith("(") and s.endswith(")"):
+        inner = s[1:-1].strip()
+        if not inner:
+            print("unknown")
+            raise SystemExit(0)
+        # Parse the exact first comma-delimited element without skipping empty/malformed entries.
+        if inner.startswith('"'):
+            m = re.match(r'^"((?:\\.|[^"\\])*)"(?:\s*,|\s*$)', inner)
+            if not m:
+                print("unknown")
+                raise SystemExit(0)
+            first = m.group(1)
+        else:
+            tok = inner.split(",", 1)[0].strip()
+            first = tok
+    else:
+        print("unknown")
+        raise SystemExit(0)
+
+if not isinstance(first, str) or not re.fullmatch(r'[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)+', first):
+    print("unknown")
+elif first == "com.xykong.Markdown.QuickLook":
+    print("true")
+else:
+    print("false")
+PY_MOCK_ORD
+    )
 else
-    order_raw=$(run_bounded_output /usr/bin/defaults read com.apple.preferences.extensions.QuickLook displayOrder || true)
+    order_plist_tmp=$(mktemp) || order_plist_tmp=""
+    if [ -n "$order_plist_tmp" ]; then
+        ACTIVE_TMP_OUT="$order_plist_tmp"
+        if run_bounded_status /usr/bin/defaults export com.apple.preferences.extensions.QuickLook "$order_plist_tmp"; then
+            first_order_result=$(/usr/bin/python3 - "$order_plist_tmp" <<'PY_LIVE_ORD' 2>/dev/null || echo "unknown"
+import plistlib, re, sys
+from pathlib import Path
+
+try:
+    data = plistlib.loads(Path(sys.argv[1]).read_bytes())
+except Exception:
+    print("unknown")
+    raise SystemExit(0)
+
+if not isinstance(data, dict):
+    print("unknown")
+    raise SystemExit(0)
+arr = data.get("displayOrder")
+if not isinstance(arr, list) or len(arr) == 0 or not isinstance(arr[0], str):
+    print("unknown")
+    raise SystemExit(0)
+first = arr[0]
+if not re.fullmatch(r'[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)+', first):
+    print("unknown")
+elif first == "com.xykong.Markdown.QuickLook":
+    print("true")
+else:
+    print("false")
+PY_LIVE_ORD
+            )
+        fi
+        rm -f "$order_plist_tmp"
+        ACTIVE_TMP_OUT=""
+    fi
 fi
-first_id=$(printf '%s\n' "$order_raw" |
-    /usr/bin/sed -E 's/[",()]//g; s/^[[:space:]]+//; s/[[:space:]]+$//' |
-    /usr/bin/grep -E '^[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)+$' | /usr/bin/head -n 1 || true)
-if [ -z "$first_id" ]; then printf '%s\n' 'flux_first_in_saved_order=unknown'
-elif [ "$first_id" = "com.xykong.Markdown.QuickLook" ]; then printf '%s\n' 'flux_first_in_saved_order=true'
-else printf '%s\n' 'flux_first_in_saved_order=false'; fi
+printf 'flux_first_in_saved_order=%s\n' "$first_order_result"
 
 if [ "$MOCK_MODE" = "1" ]; then
     if [ -n "${FLUX_DIAG_MOCK_DEFAULT_MD_HANDLER+x}" ]; then

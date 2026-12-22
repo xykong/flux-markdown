@@ -3,6 +3,29 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+if [ -f "$SCRIPT_DIR/release-repo-guard.sh" ]; then
+    # shellcheck source=scripts/release-repo-guard.sh
+    source "$SCRIPT_DIR/release-repo-guard.sh"
+else
+    detach_dmg_mount_verified() {
+        local mount_point="$1" attempt=1
+        [ -n "$mount_point" ] && [ -d "$mount_point" ] || return 0
+        while [ "$attempt" -le 5 ]; do
+            if hdiutil detach "$mount_point" -quiet >/dev/null 2>&1; then
+                rmdir "$mount_point" 2>/dev/null || true
+                return 0
+            fi
+            sleep 0.4
+            attempt=$((attempt + 1))
+        done
+        if hdiutil detach -force "$mount_point" -quiet >/dev/null 2>&1; then
+            rmdir "$mount_point" 2>/dev/null || true
+            return 0
+        fi
+        echo "⚠️  Failed to detach DMG mount: $mount_point" >&2
+        return 1
+    }
+fi
 
 ALLOW_HOST_ARCH=0
 SKIP_SOURCE_KEY_MATCH=0
@@ -67,8 +90,9 @@ fail() {
 
 cleanup() {
     if [ -n "$cleanup_mount" ] && [ -d "$cleanup_mount" ]; then
-        hdiutil detach "$cleanup_mount" -quiet >/dev/null 2>&1 || true
-        rmdir "$cleanup_mount" >/dev/null 2>&1 || true
+        if detach_dmg_mount_verified "$cleanup_mount"; then
+            cleanup_mount=""
+        fi
     fi
 }
 trap cleanup EXIT

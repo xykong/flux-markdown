@@ -29,6 +29,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: parameter-foundry-upstream-notifications
@@ -108,9 +109,19 @@ jobs:
               expectedKey: process.env.UPSTREAM_VERIFY_EXPECTED_KEY,
               core,
             });
+      # Record authoritative pending generation outside the evictable Actions Cache BEFORE sending
+      # any webhook so a later stale prefix-cache restore is detected and blocked from replaying (B10-22).
+      - id: record-pending-generation
+        name: Record authoritative pending generation outside evictable cache
+        if: steps.prepare.outputs.has_pending == 'true' && steps.confirm-pending-save.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upstream-5412-gen-${{ steps.prepare.outputs.generation }}-pending-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .upstream-watch/state.json
+          retention-days: 90
       - id: deliver
         name: Deliver remotely-checkpointed Feishu notification
-        if: steps.prepare.outputs.has_pending == 'true' && steps.confirm-pending-save.outcome == 'success'
+        if: steps.prepare.outputs.has_pending == 'true' && steps.confirm-pending-save.outcome == 'success' && steps.record-pending-generation.outcome == 'success'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
@@ -139,7 +150,8 @@ jobs:
         with:
           path: .upstream-watch/state.json
           key: upstream-5412-v2-${{ github.run_id }}-${{ github.run_attempt }}-committed
-      - name: Confirm committed cursor persistence (report manual verification needed if unconfirmed)
+      - id: confirm-committed-save
+        name: Confirm committed cursor persistence (report manual verification needed if unconfirmed)
         if: steps.save-committed.outcome == 'success'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
@@ -157,3 +169,11 @@ jobs:
               expectedKey: process.env.UPSTREAM_VERIFY_EXPECTED_KEY,
               core,
             });
+      - id: record-committed-generation
+        name: Record authoritative committed generation outside evictable cache
+        if: steps.confirm-committed-save.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upstream-5412-gen-${{ steps.deliver.outputs.generation || steps.prepare.outputs.generation }}-committed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .upstream-watch/state.json
+          retention-days: 90

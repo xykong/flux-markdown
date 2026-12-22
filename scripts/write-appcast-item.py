@@ -34,37 +34,87 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+def _mask_xml_comments(xml_text: str) -> str:
+    """Replace XML comment bodies with same-length spaces so commented <item> examples never match (B10-28)."""
+    return re.sub(r'<!--.*?-->', lambda m: ' ' * len(m.group(0)), xml_text, flags=re.S)
+
+
+def _channel_item_identity(node: ET.Element):
+    return (
+        node.findtext(f'{{{SPARKLE}}}shortVersionString'),
+        node.findtext(f'{{{SPARKLE}}}version'),
+        node.findtext('title'),
+    )
+
+
+def _find_verified_channel_item_matches(xml_text: str, *, include_ws: bool = False):
+    """Locate exact text spans of real `./channel/item` children, rejecting commented or ambiguous matches (B10-28)."""
+    root = ET.fromstring(xml_text)
+    channel_items = root.findall('./channel/item')
+    masked = _mask_xml_comments(xml_text)
+    pattern = r'[ \t]*<item\b[^>]*>.*?</item>[ \t]*(?:\r?\n)?' if include_ws else r'<item\b[^>]*>.*?</item>'
+    matches = list(re.finditer(pattern, masked, re.S))
+    if len(matches) != len(channel_items):
+        raise ValueError(
+            f'Ambiguous appcast item boundaries (regex matched {len(matches)}, XML channel has {len(channel_items)} items)'
+        )
+    identities = []
+    for idx, (m, xml_node) in enumerate(zip(matches, channel_items)):
+        raw_slice = xml_text[m.start():m.end()]
+        parsed = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw_slice}</rss>')
+        if len(parsed) != 1 or parsed[0].tag != 'item':
+            raise ValueError(f'Ambiguous appcast item block at index {idx}')
+        expected_id = _channel_item_identity(xml_node)
+        actual_id = _channel_item_identity(parsed[0])
+        if actual_id != expected_id:
+            raise ValueError(f'Appcast item boundary identity mismatch at index {idx}: {actual_id!r} != {expected_id!r}')
+        identities.append(expected_id)
+    return matches, identities
+
+
 def prune_items(xml_text, max_items):
     if max_items is None or max_items <= 0:
         return xml_text
-    matches = list(re.finditer(r'[ \t]*<item\b[^>]*>.*?</item>[ \t]*(?:\r?\n)?', xml_text, re.S))
+    matches, identities = _find_verified_channel_item_matches(xml_text, include_ws=True)
+    expected_count = min(len(matches), max_items)
     if len(matches) > max_items:
         kept = []
         pos = 0
         for idx, match in enumerate(matches):
             kept.append(xml_text[pos:match.start()])
             if idx < max_items:
-                kept.append(match.group(0))
+                kept.append(xml_text[match.start():match.end()])
             pos = match.end()
         kept.append(xml_text[pos:])
         xml_text = ''.join(kept)
     eol = '\r\n' if '\r\n' in xml_text else '\n'
     # Collapse blank or whitespace-only lines left by removed trailing items while preserving file EOL style.
-    return re.sub(r'(?:[ \t]*\r?\n){2,}([ \t]*</channel>)', lambda m: eol + m.group(1), xml_text)
+    pruned = re.sub(r'(?:[ \t]*\r?\n){2,}([ \t]*</channel>)', lambda m: eol + m.group(1), xml_text)
+    after_root = ET.fromstring(pruned)
+    after_ids = [_channel_item_identity(node) for node in after_root.findall('./channel/item')]
+    if len(after_ids) != expected_count or after_ids != identities[:expected_count]:
+        raise ValueError(
+            f'Appcast prune verification failed: expected {expected_count} retained items {identities[:expected_count]!r}, got {after_ids!r}'
+        )
+    return pruned
 
 
 def _extract_item_blocks(xml_text: str):
-    root = ET.fromstring(xml_text)
-    blocks = list(re.finditer(r'<item\b[^>]*>.*?</item>', xml_text, re.S))
-    if len(blocks) != len(root.findall('./channel/item')):
-        raise ValueError('Ambiguous appcast item boundaries')
+    matches, _ = _find_verified_channel_item_matches(xml_text, include_ws=False)
     version_tag = f'{{{SPARKLE}}}shortVersionString'
     items = []
-    for m in blocks:
-        raw = m.group(0)
+    for m in matches:
+        raw = xml_text[m.start():m.end()]
         node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw}</rss>')[0]
         items.append((node.findtext(version_tag), raw))
-    skeleton = re.sub(r'[ \t]*<item\b[^>]*>.*?</item>[ \t]*(?:\r?\n)?', '', xml_text, flags=re.S)
+    ws_matches, _ = _find_verified_channel_item_matches(xml_text, include_ws=True)
+    parts = []
+    pos = 0
+    for m in ws_matches:
+        parts.append(xml_text[pos:m.start()])
+        pos = m.end()
+    parts.append(xml_text[pos:])
+    skeleton = ''.join(parts)
     skeleton = re.sub(r'(?:[ \t]*\r?\n)+', '\n', skeleton).strip()
     return skeleton, items
 
@@ -152,17 +202,25 @@ def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS):
     version_tag = f'{{{SPARKLE}}}shortVersionString'
     if incoming[0].findtext(version_tag) != version:
         raise ValueError('Release item version mismatch')
-    blocks = list(re.finditer(r'<item\b[^>]*>.*?</item>', original, re.S))
-    if len(blocks) != len(root.findall('./channel/item')):
+    matches, _ = _find_verified_channel_item_matches(original, include_ws=False)
+
+    # Preserve all unrelated bytes (including exact CRLF/LF line endings and XML comments),
+    # while removing any existing real channel item for `version` together with its separating blank lines (B9-73, B10-28).
+    masked = _mask_xml_comments(original)
+    padded_matches = list(re.finditer(r'(?:[ \t]*\r?\n)*[ \t]*<item\b[^>]*>.*?</item>', masked, re.S))
+    if len(padded_matches) != len(matches):
         raise ValueError('Ambiguous appcast item boundaries')
-
-    # Preserve all unrelated bytes (including exact CRLF/LF line endings of historical items),
-    # while removing any existing item for `version` together with its separating blank lines (B9-73).
-    def keep_other(match):
-        node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{match[0]}</rss>')[0]
-        return '' if node.findtext(version_tag) == version else match[0]
-
-    updated = re.sub(r'(?:[ \t]*\r?\n)*[ \t]*<item\b[^>]*>.*?</item>', keep_other, original, flags=re.S)
+    rebuilt = []
+    pos = 0
+    for pm, bare_m in zip(padded_matches, matches):
+        raw_bare = original[bare_m.start():bare_m.end()]
+        node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw_bare}</rss>')[0]
+        rebuilt.append(original[pos:pm.start()])
+        if node.findtext(version_tag) != version:
+            rebuilt.append(original[pm.start():pm.end()])
+        pos = pm.end()
+    rebuilt.append(original[pos:])
+    updated = ''.join(rebuilt)
     updated, count = re.subn(r'(<language>.*?</language>)',
                             lambda match: match[0] + eol + eol + item_clean,
                             updated, count=1, flags=re.S)

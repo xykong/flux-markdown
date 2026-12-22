@@ -260,15 +260,89 @@ function verifyRemoteCheckpoint({ phase, expectedFile, restoredFile, cacheHit, m
   return { verified: true, phase, key: expected, bytes: restoredBytes.length };
 }
 
+const GENERATION_ARTIFACT_RE = /^upstream-5412-gen-(\d+)-(pending|committed)-/;
+
+/**
+ * Query authoritative non-evictable workflow artifacts to establish the highest committed/pending
+ * cursor generation persisted outside the evictable Actions prefix cache (B10-22).
+ */
+async function queryAuthoritativeMaxGeneration({ github, context }) {
+  if (!github?.rest?.actions?.listArtifactsForRepo || !context?.repo?.owner || !context?.repo?.repo) {
+    return { known: false, maxGeneration: 0, reason: 'actions-artifacts-api-unavailable' };
+  }
+  try {
+    let maxGeneration = 0;
+    let latestArtifact = null;
+    const listFn = github.rest.actions.listArtifactsForRepo;
+    let artifacts = [];
+    if (typeof github.paginate === 'function') {
+      artifacts = await github.paginate(listFn, {
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        per_page: 100,
+      });
+    } else {
+      const resp = await listFn({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        per_page: 100,
+      });
+      artifacts = resp?.data?.artifacts || [];
+    }
+    for (const art of artifacts) {
+      if (!art || art.expired) continue;
+      const m = String(art.name || '').match(GENERATION_ARTIFACT_RE);
+      if (!m) continue;
+      const gen = Number.parseInt(m[1], 10);
+      if (Number.isInteger(gen) && gen > maxGeneration) {
+        maxGeneration = gen;
+        latestArtifact = art.name;
+      }
+    }
+    return { known: true, maxGeneration, latestArtifact };
+  } catch (err) {
+    return { known: false, maxGeneration: 0, reason: err?.message || String(err) };
+  }
+}
+
+function advanceGeneration(state, floor = 0) {
+  const cur = Number.isInteger(state.generation) && state.generation >= 0 ? state.generation : 0;
+  const base = Math.max(cur, Number.isInteger(floor) && floor >= 0 ? floor : 0);
+  state.generation = base + 1;
+  return state.generation;
+}
+
 /**
  * Phase 1 (Prepare): Inspect upstream state and queue at most ONE pending delivery into `state.pending`
  * WITHOUT sending any network notification. The workflow commits this state to remote durable cache
- * and verifies exact-key readback BEFORE Phase 2 (`deliverPending`) sends the webhook, so runner loss
- * after webhook acceptance still restores `state.pending` on the next run and never double-sends.
+ * and records the authoritative generation outside the evictable cache BEFORE Phase 2 (`deliverPending`)
+ * sends the webhook, so runner loss or stale prefix-cache restores never double-send (B10-22).
  */
 function prepareNextDelivery(state, issue, comments, save, options = {}) {
   const allowBaselineInit = options.allowBaselineInit !== undefined ? Boolean(options.allowBaselineInit) : true;
   const restoredFromV1 = Boolean(options.restoredFromV1);
+  const authGen = options.authoritativeGeneration || null;
+  const authMax = (authGen && authGen.known && Number.isInteger(authGen.maxGeneration)) ? authGen.maxGeneration : 0;
+
+  if (authGen) {
+    if (!authGen.known && !allowBaselineInit) {
+      throw new Error(
+        `Cannot establish authoritative latest cursor generation outside evictable cache (${authGen.reason || 'unknown'}); ` +
+        `refusing automatic delivery to prevent replay. Re-run with initialize_baseline=true after manual verification.`
+      );
+    }
+    if (authGen.known && authMax > 0) {
+      const restoredGen = Number.isInteger(state.generation) && state.generation >= 0 ? state.generation : 0;
+      if (restoredGen < authMax && !allowBaselineInit) {
+        throw new Error(
+          `Restored cache snapshot generation (${restoredGen}) is behind authoritative latest generation (${authMax}); ` +
+          `refusing automatic delivery to prevent replaying an already-delivered notification. ` +
+          `Re-run with initialize_baseline=true after verifying Feishu.`
+        );
+      }
+    }
+  }
+
   const pendingAction = resolvePendingIfRequested(
     state,
     issue,
@@ -279,20 +353,24 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   );
 
   if (pendingAction === 'replay') {
-    return { status: 'pending-retrying', hasPending: true, url: state.pending.url };
+    advanceGeneration(state, authMax);
+    save();
+    return { status: 'pending-retrying', hasPending: true, url: state.pending.url, generation: state.generation };
   }
 
-  if (!state.version) {
+  if (!state.version || (allowBaselineInit && authMax > 0 && (Number.isInteger(state.generation) ? state.generation : 0) < authMax)) {
     if (!allowBaselineInit) {
       throw new Error('Upstream watch state missing (possible cache eviction); refusing silent baseline reset. Re-run with initialize_baseline=true after manual verification.');
     }
+    delete state.pending;
     Object.assign(state, {
       version: 1,
+      generation: advanceGeneration(state, authMax),
       metadata: metadata(issue),
       comments: Object.fromEntries(comments.map(c => [c.id, c.updated_at])),
     });
     save();
-    return { status: 'baseline-initialized', hasPending: false };
+    return { status: 'baseline-initialized', hasPending: false, generation: state.generation };
   }
   if (state.version !== 1) throw new Error('Unsupported cursor version');
 
@@ -300,6 +378,7 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   if (state.metadata !== currentMeta) {
     const statusAction = issue.state === 'closed' ? 'closed' : 'edited';
     const bodyOnly = clean(`Parameter Foundry 上游申请有更新\n${issue.title}\n状态：${issue.state}\n标签：${issue.labels.map(l => l.name).join(', ')}`);
+    advanceGeneration(state, authMax);
     state.pending = {
       eventKind: 'issue_updated',
       action: statusAction,
@@ -310,13 +389,14 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
       nextState: { metadata: currentMeta },
     };
     save();
-    return { status: 'pending-prepared', hasPending: true, url: issue.html_url };
+    return { status: 'pending-prepared', hasPending: true, url: issue.html_url, generation: state.generation };
   }
 
   for (const c of comments) {
     if (sameTimestampInstant(state.comments[c.id], c.updated_at)) continue;
     const isEdit = Boolean(state.comments[c.id]);
     const bodyOnly = clean(`Parameter Foundry 上游申请 · ${isEdit ? '评论已编辑' : '新评论'}\n${c.user?.login || 'GitHub'}\n${String(c.body || '').slice(0, 700)}`);
+    advanceGeneration(state, authMax);
     state.pending = {
       eventKind: isEdit ? 'comment_edited' : 'comment_created',
       action: isEdit ? 'edited' : 'created',
@@ -328,15 +408,18 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
       nextState: { commentId: String(c.id), updatedAt: c.updated_at },
     };
     save();
-    return { status: 'pending-prepared', hasPending: true, url: c.html_url };
+    return { status: 'pending-prepared', hasPending: true, url: c.html_url, generation: state.generation };
   }
 
-  if (restoredFromV1) {
+  if (restoredFromV1 || pendingAction === 'resolved' || pendingAction === 'cleared') {
+    advanceGeneration(state, authMax);
     save();
-    return { status: 'migrated-v1', hasPending: false };
+    if (restoredFromV1) {
+      return { status: 'migrated-v1', hasPending: false, generation: state.generation };
+    }
   }
 
-  return { status: 'up-to-date', hasPending: false };
+  return { status: 'up-to-date', hasPending: false, generation: Number.isInteger(state.generation) ? state.generation : 0 };
 }
 
 /**
@@ -359,8 +442,9 @@ async function deliverPending(state, send, save) {
     state.comments[String(pending.nextState.commentId)] = pending.nextState.updatedAt;
   }
   delete state.pending;
+  advanceGeneration(state);
   save();
-  return { delivered: true, url: pending.url };
+  return { delivered: true, url: pending.url, generation: state.generation };
 }
 
 /**
@@ -469,10 +553,18 @@ async function runPrepare({ github, context, core }) {
     });
   }
 
-  const result = prepareNextDelivery(state, issue, comments, save, { allowBaselineInit, resolvePending, legacyCursor, restoredFromV1 });
+  const authoritativeGeneration = await queryAuthoritativeMaxGeneration({ github, context });
+  const result = prepareNextDelivery(state, issue, comments, save, {
+    allowBaselineInit,
+    resolvePending,
+    legacyCursor,
+    restoredFromV1,
+    authoritativeGeneration,
+  });
   core.setOutput('has_pending', result.hasPending ? 'true' : 'false');
   core.setOutput('state_status', result.status);
-  core.info(`Upstream watch prepare completed: ${result.status}`);
+  core.setOutput('generation', String(result.generation || state.generation || 0));
+  core.info(`Upstream watch prepare completed: ${result.status} (generation=${result.generation || state.generation || 0})`);
   return result;
 }
 
@@ -482,7 +574,8 @@ async function runDeliver({ core }) {
   const save = () => writeFileAtomic(file, JSON.stringify(state));
   const send = makeSender(state.pending?.issueTitle || 'Parameter Foundry #5412');
   const result = await deliverPending(state, send, save);
-  core.info(`Upstream watch delivery accepted and cursor advanced: ${result.url}`);
+  core.setOutput('generation', String(result.generation || state.generation || 0));
+  core.info(`Upstream watch delivery accepted and cursor advanced: ${result.url} (generation=${result.generation || state.generation || 0})`);
   return result;
 }
 
@@ -497,6 +590,7 @@ module.exports = {
   prepareNextDelivery,
   deliverPending,
   verifyRemoteCheckpoint,
+  queryAuthoritativeMaxGeneration,
   reconcile,
   buildUpstreamMessage,
   makeSender,

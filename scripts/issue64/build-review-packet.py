@@ -35,9 +35,17 @@ if raw_stage is not None and raw_stage != 'prepare-export':
         f"Invalid export evidence stage must be 'prepare-export' when present (got {raw_stage!r})"
     )
 actual_candidate_sha = hashlib.sha256((out / 'candidate.pdf').read_bytes()).hexdigest()
-if export_evidence.get('candidatePDFSha256') != actual_candidate_sha:
+raw_cand_sha = export_evidence.get('candidatePDFSha256')
+raw_legacy_sha = export_evidence.get('pdfSha256')
+# B10-27: Accept canonical candidatePDFSha256 and legacy runner alias pdfSha256, rejecting conflicts.
+if raw_cand_sha is not None and raw_legacy_sha is not None and raw_cand_sha != raw_legacy_sha:
     raise SystemExit(
-        f"candidate.pdf SHA-256 mismatch (evidence={export_evidence.get('candidatePDFSha256')!r}, actual={actual_candidate_sha!r})"
+        f"Conflicting candidatePDFSha256 ({raw_cand_sha!r}) and pdfSha256 ({raw_legacy_sha!r}) in app-export-evidence.json"
+    )
+expected_candidate_sha = raw_cand_sha if raw_cand_sha is not None else raw_legacy_sha
+if not isinstance(expected_candidate_sha, str) or expected_candidate_sha != actual_candidate_sha:
+    raise SystemExit(
+        f"candidate.pdf SHA-256 mismatch (evidence={expected_candidate_sha!r}, actual={actual_candidate_sha!r})"
     )
 raw_candidate_commit = str(export_evidence.get('candidateCommit') or '').strip()
 legacy_source_commit = str(export_evidence.get('sourceCommit') or '').strip()

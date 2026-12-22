@@ -230,10 +230,17 @@ extension FeedbackAttachmentTests {
         let prevStaging = IncidentDraft.attachmentDirectoryOverride
         FeedbackAttachmentJob.directoryOverride = root.appendingPathComponent("jobs", isDirectory: true)
         IncidentDraft.attachmentDirectoryOverride = root.appendingPathComponent("staging", isDirectory: true)
+        var canSafelyDeleteRoot = false
         defer {
             FeedbackAttachmentJob.directoryOverride = prevJobs
             IncidentDraft.attachmentDirectoryOverride = prevStaging
-            try? FileManager.default.removeItem(at: root)
+            if canSafelyDeleteRoot {
+                try? FileManager.default.removeItem(at: root)
+            } else {
+                // B10-24: Retain the protected job/receipt directory on ANY ambiguous or failed
+                // cleanup/lookup so an uploaded live fixture never loses its only delete_token.
+                fputs("⚠️ Preserving live public attachment recovery directory: \(root.path)\n", stderr)
+            }
         }
         let draft = IncidentDraft(ErrorIncident(kind: .math, source: .app))
         draft.materialContext = FeedbackMaterialContext(document: "# Public attachment acceptance fixture\n\nNo user content.\n", sample: nil, originalURL: nil, provenance: "public-test-fixture", displayName: "public-fixture.md")
@@ -260,17 +267,26 @@ extension FeedbackAttachmentTests {
             }
         }
         // Revoke uploaded test object and verify remote removal BEFORE temp directory cleanup so
-        // delete_token is never discarded while a live remote object remains (B9-63).
+        // delete_token is never discarded while a live remote object remains (B9-63, B10-24).
         if let keepDir = ProcessInfo.processInfo.environment["FLUX_LIVE_ATTACHMENT_KEEP_RECEIPTS_DIR"], !keepDir.isEmpty {
             let protectedDir = URL(fileURLWithPath: keepDir, isDirectory: true)
             try FileManager.default.createDirectory(at: protectedDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let savedJob = protectedDir.appendingPathComponent("pending-revoke-\(draft.incident.id.uuidString).json")
-            try PrivateFileWriter.writeAtomic(try JSONEncoder().encode(job), to: savedJob)
+            let encoded = try JSONEncoder().encode(job)
+            try PrivateFileWriter.writeAtomic(encoded, to: savedJob)
+            let readBack = try Data(contentsOf: savedJob)
+            guard readBack == encoded else {
+                throw NSError(domain: "FeedbackAttachmentTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Recovery receipt copy readback mismatch; retaining \(root.path)"])
+            }
+            canSafelyDeleteRoot = true
         } else {
             let liveClient = FeedbackAttachmentClient()
             try await liveClient.delete(receipt)
             let afterDelete = try await liveClient.lookup(size: receipt.size, sha256: receipt.sha256, key: job.key)
-            XCTAssertNil(afterDelete, "Revoked live public test attachment must read back absent (404)")
+            guard afterDelete == nil else {
+                throw NSError(domain: "FeedbackAttachmentTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Revoked live public test attachment still returned by lookup; retaining recovery directory \(root.path)"])
+            }
+            canSafelyDeleteRoot = true
         }
     }
 }
@@ -359,10 +375,17 @@ extension FeedbackAttachmentTests {
         let prevStaging = IncidentDraft.attachmentDirectoryOverride
         FeedbackAttachmentJob.directoryOverride = root.appendingPathComponent("jobs", isDirectory: true)
         IncidentDraft.attachmentDirectoryOverride = root.appendingPathComponent("staging", isDirectory: true)
+        var canSafelyDeleteRoot = false
         defer {
             FeedbackAttachmentJob.directoryOverride = prevJobs
             IncidentDraft.attachmentDirectoryOverride = prevStaging
-            try? FileManager.default.removeItem(at: root)
+            if canSafelyDeleteRoot {
+                try? FileManager.default.removeItem(at: root)
+            } else {
+                // B10-24: Retain the protected job/receipt directory on ANY ambiguous or failed
+                // cleanup/lookup so an uploaded live fixture never loses its only delete_token.
+                fputs("⚠️ Preserving live private attachment recovery directory: \(root.path)\n", stderr)
+            }
         }
         let draft=IncidentDraft(ErrorIncident(kind:.math,source:.app));draft.materialContext=FeedbackMaterialContext(document:"# Non-sensitive private delivery fixture\nOnly maintainers may retrieve this fixture.\n",sample:nil,originalURL:nil,provenance:"private-test-fixture",displayName:"private-fixture.md")
         let controller=IncidentReportWindow(draft:draft)
@@ -376,17 +399,26 @@ extension FeedbackAttachmentTests {
         let path=root.appendingPathComponent("private-live-summary.json")
         let data=try JSONSerialization.data(withJSONObject:["form":url.absoluteString,"reference":receipt.reference,"id":receipt.id,"sha256":receipt.sha256],options:.prettyPrinted)
         try PrivateFileWriter.writeAtomic(data,to:path)
-        // Revoke uploaded private fixture and verify 404 readback before temp cleanup, unless explicitly retained (B9-63).
+        // Revoke uploaded private fixture and verify 404 readback before temp cleanup, unless explicitly retained (B9-63, B10-24).
         if let keepDir = ProcessInfo.processInfo.environment["FLUX_LIVE_ATTACHMENT_KEEP_RECEIPTS_DIR"], !keepDir.isEmpty {
             let protectedDir = URL(fileURLWithPath: keepDir, isDirectory: true)
             try FileManager.default.createDirectory(at: protectedDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let savedJob = protectedDir.appendingPathComponent("pending-revoke-\(draft.incident.id.uuidString).json")
-            try PrivateFileWriter.writeAtomic(try JSONEncoder().encode(job), to: savedJob)
+            let encoded = try JSONEncoder().encode(job)
+            try PrivateFileWriter.writeAtomic(encoded, to: savedJob)
+            let readBack = try Data(contentsOf: savedJob)
+            guard readBack == encoded else {
+                throw NSError(domain: "FeedbackAttachmentTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Recovery receipt copy readback mismatch; retaining \(root.path)"])
+            }
+            canSafelyDeleteRoot = true
         } else {
             let liveClient = FeedbackAttachmentClient()
             try await liveClient.delete(receipt)
             let afterDelete = try await liveClient.lookup(size: receipt.size, sha256: receipt.sha256, key: job.key)
-            XCTAssertNil(afterDelete, "Revoked live private test attachment must read back absent (404)")
+            guard afterDelete == nil else {
+                throw NSError(domain: "FeedbackAttachmentTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Revoked live private test attachment still returned by lookup; retaining recovery directory \(root.path)"])
+            }
+            canSafelyDeleteRoot = true
         }
     }
 }

@@ -9,6 +9,9 @@ private final class SerializedAttachmentProtocol: URLProtocol {
     static var blockPostSemaphore: DispatchSemaphore?
     static var postStartedExpectation: XCTestExpectation?
     static var postCancelledExpectation: XCTestExpectation?
+    static var postGateTimedOut = false
+    static var postCommitted = false
+    static var deleteSawUncommittedPost = false
     static var postBytes = Data()
 
     private let instanceLock = NSLock()
@@ -22,6 +25,9 @@ private final class SerializedAttachmentProtocol: URLProtocol {
         blockPostSemaphore = nil
         postStartedExpectation = nil
         postCancelledExpectation = nil
+        postGateTimedOut = false
+        postCommitted = false
+        deleteSawUncommittedPost = false
         postBytes = Data()
         lock.unlock()
     }
@@ -47,12 +53,17 @@ private final class SerializedAttachmentProtocol: URLProtocol {
             postStarted?.fulfill()
             if let postSem {
                 DispatchQueue.global().async { [weak self] in
-                    _ = postSem.wait(timeout: .now() + 5)
+                    let waitRes = postSem.wait(timeout: .now() + 5)
                     guard let self else { return }
                     self.instanceLock.lock()
                     let wasStopped = self.stopped
                     self.instanceLock.unlock()
                     guard !wasStopped else { return }
+                    if waitRes == .timedOut {
+                        Self.lock.lock()
+                        Self.postGateTimedOut = true
+                        Self.lock.unlock()
+                    }
                     self.finishRequest(method: method, path: path)
                 }
                 return
@@ -89,8 +100,12 @@ private final class SerializedAttachmentProtocol: URLProtocol {
                 schema_version: 2
             )
             Self.storedReceipt = receipt
+            Self.postCommitted = true
             body = (try? JSONEncoder().encode(receipt)) ?? Data()
         } else if method == "DELETE" {
+            if !Self.postCommitted {
+                Self.deleteSawUncommittedPost = true
+            }
             Self.storedReceipt = nil
             status = 204
         }
@@ -442,25 +457,45 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
         }
         await fulfillment(of: [postStarted], timeout: 3)
 
-        // Start a concurrent revoke (simulating close + reopen + click Delete while POST is still in flight).
-        let revokeStarted = expectation(description: "revoke task entered")
+        // Start a concurrent revoke and synchronize on ACTUAL admission to the coordinator's
+        // pending waiter queue while POST is still blocked (B10-39).
+        let revokeQueued = expectation(description: "revoke queued on coordinator behind active upload")
+        await FeedbackAttachmentCoordinator.shared.setOnAcquireWaiterQueuedForTesting { incidentID in
+            if incidentID == job.incident.id {
+                revokeQueued.fulfill()
+            }
+        }
+        defer {
+            Task { await FeedbackAttachmentCoordinator.shared.setOnAcquireWaiterQueuedForTesting(nil) }
+        }
         let revokeTask = Task {
-            revokeStarted.fulfill()
             return try await FeedbackAttachmentCoordinator.shared.revoke(incident: job.incident.id, client: revokeClient)
         }
-        await fulfillment(of: [revokeStarted], timeout: 2)
-        // Give the revoke task a brief moment to queue on the coordinator actor before releasing POST.
-        try await Task.sleep(nanoseconds: 50_000_000)
+        await fulfillment(of: [revokeQueued], timeout: 3)
+
+        // Confirm DELETE has NOT started while POST is still blocked behind the gate.
+        SerializedAttachmentProtocol.lock.lock()
+        let eventsWhileBlocked = SerializedAttachmentProtocol.events
+        SerializedAttachmentProtocol.lock.unlock()
+        XCTAssertFalse(eventsWhileBlocked.contains { $0.hasPrefix("DELETE ") }, "DELETE must never start while POST is still in flight")
 
         // Release the blocked POST so server commits the object.
         sem.signal()
         _ = try await uploadTask.value
         let revokeOutcome = try await revokeTask.value
 
-        // Revoke must have waited for upload, issued DELETE on the committed object, and removed the local folder.
+        // Revoke must have waited for upload, issued DELETE only AFTER POST committed, and removed the local folder.
+        SerializedAttachmentProtocol.lock.lock()
+        let timedOut = SerializedAttachmentProtocol.postGateTimedOut
+        let deleteBeforeCommit = SerializedAttachmentProtocol.deleteSawUncommittedPost
+        let finalEvents = SerializedAttachmentProtocol.events
+        let finalReceipt = SerializedAttachmentProtocol.storedReceipt
+        SerializedAttachmentProtocol.lock.unlock()
+        XCTAssertFalse(timedOut, "Blocked POST gate must be released by test, never via timeout")
+        XCTAssertFalse(deleteBeforeCommit, "DELETE must not execute before gated POST commits")
         XCTAssertEqual(revokeOutcome, .serverRevoked)
-        XCTAssertTrue(SerializedAttachmentProtocol.events.contains { $0.hasPrefix("DELETE /feedback/objects/") })
-        XCTAssertNil(SerializedAttachmentProtocol.storedReceipt)
+        XCTAssertTrue(finalEvents.contains { $0.hasPrefix("DELETE /feedback/objects/") })
+        XCTAssertNil(finalReceipt)
         XCTAssertNil(try FeedbackAttachmentJob.loadIfPresent(job.incident.id))
     }
 
@@ -694,25 +729,63 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
         XCTAssertEqual(controller.state.reports.count, 2)
         XCTAssertFalse(controller.state.reports.contains { $0.incident == unlinkedID })
 
-        // Disabling mid-pagination prevents page 2 from ever being requested.
+        // Disabling mid-pagination prevents page 2 from ever being requested (B10-40).
         IsolatedGitHubProtocol.reset()
         let page1Hit = expectation(description: "page 1 requested")
         let page1Release = DispatchSemaphore(value: 0)
+        var page1Signaled = false
+        defer {
+            if !page1Signaled {
+                page1Signaled = true
+                page1Release.signal()
+            }
+        }
+        let pageLock = NSLock()
+        var handledPage1 = false
+        var unexpectedPages: [String] = []
         IsolatedGitHubProtocol.handler = { req in
-            if req.url!.absoluteString.contains("page=1") {
-                page1Hit.fulfill()
-                _ = page1Release.wait(timeout: .now() + 2)
+            let pageValue = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "page" })?.value
+            if pageValue == "1" {
+                pageLock.lock()
+                let isFirst = !handledPage1
+                handledPage1 = true
+                pageLock.unlock()
+                if isFirst {
+                    page1Hit.fulfill()
+                    _ = page1Release.wait(timeout: .now() + 3)
+                }
                 let rows: [[String: Any]] = (1...100).map { ["id": $0 + 1000, "body": "r", "user": ["login": "m"], "created_at": "2026-11-17T08:00:00Z"] }
                 return (200, [:], rows)
             }
+            pageLock.lock()
+            unexpectedPages.append(req.url?.absoluteString ?? "<nil>")
+            pageLock.unlock()
             return (200, [:], [])
         }
         controller.refresh(force: true)
         await fulfillment(of: [page1Hit], timeout: 3)
         controller.enable(false)
+        page1Signaled = true
         page1Release.signal()
-        try await Task.sleep(nanoseconds: 120_000_000)
-        XCTAssertFalse(IsolatedGitHubProtocol.paths.contains { $0.contains("page=2") }, "Disabling follow-up must stop subsequent pages")
+        // Synchronize on actual refresh termination instead of a fixed 120 ms sleep (B10-40).
+        let stopDeadline = Date().addingTimeInterval(3.0)
+        while controller.isRefreshingForTesting && Date() < stopDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertFalse(controller.isRefreshingForTesting, "Refresh must settle promptly after disabling follow-up")
+        await controller.waitForPersistenceForTesting()
+        IsolatedGitHubProtocol.lock.lock()
+        let recordedPaths = IsolatedGitHubProtocol.paths
+        IsolatedGitHubProtocol.lock.unlock()
+        pageLock.lock()
+        let badPages = unexpectedPages
+        pageLock.unlock()
+        XCTAssertTrue(badPages.isEmpty, "Unexpected non-page-1 requests observed: \(badPages)")
+        let requestedPages = recordedPaths.compactMap { raw -> String? in
+            URL(string: raw).flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "page" })?.value }
+        }
+        XCTAssertFalse(requestedPages.contains("2"), "Disabling follow-up must stop subsequent pages (observed pages=\(requestedPages))")
     }
 
     // MARK: - S1-F05, S1-F06, S1-F09: General Feedback URL Budget, Draft Store & Clipboard

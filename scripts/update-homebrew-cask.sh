@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/release-repo-guard.sh"
 
 VERSION_FILE=".version"
-DMG_PATH="build/artifacts/FluxMarkdown.dmg"
+DMG_PATH="${FLUX_DMG_PATH:-}"
 TAP_DIR="${HOMEBREW_TAP_DIR:-../homebrew-tap}"
 EXPECTED_TAP_REPO="${HOMEBREW_TAP_REPO:-xykong/homebrew-tap}"
 CASK_REL="Casks/flux-markdown.rb"
@@ -29,12 +29,12 @@ while [ "$#" -gt 0 ]; do
             ;;
         -*)
             echo "❌ Error: Unknown option: $1" >&2
-            exit 2
+            exit 5
             ;;
         *)
             if [ "$VERSION_ARG_PROVIDED" -eq 1 ]; then
                 echo "❌ Error: Unexpected duplicate positional argument: '$1' (version already provided as '$REQUESTED_VERSION')" >&2
-                exit 2
+                exit 5
             fi
             VERSION_ARG_PROVIDED=1
             REQUESTED_VERSION="$1"
@@ -57,11 +57,36 @@ fi
 if [ "$VERSION_ARG_PROVIDED" -eq 1 ]; then
     if [ -z "$REQUESTED_VERSION" ] || ! [[ "$REQUESTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         echo "❌ Error: Invalid requested version format: '$REQUESTED_VERSION'" >&2
-        exit 2
+        exit 5
     fi
     if [ "$REQUESTED_VERSION" != "$VERSION" ]; then
         echo "❌ Error: Requested version ($REQUESTED_VERSION) does not match $VERSION_FILE ($VERSION)." >&2
-        exit 2
+        exit 5
+    fi
+fi
+
+if [ -z "$DMG_PATH" ]; then
+    if [ -f "build/artifacts/release-manifest-v${VERSION}.json" ]; then
+        DMG_PATH=$(python3 - "build/artifacts/release-manifest-v${VERSION}.json" <<'PY'
+import json, sys
+from pathlib import Path
+m = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+dp = m.get('dmg_path')
+if not dp:
+    for k in (m.get('sha256') or {}).keys():
+        if k.endswith('.dmg'):
+            dp = k
+            break
+print(dp or '')
+PY
+        )
+    fi
+    if [ -z "$DMG_PATH" ]; then
+        if [ -f "build/artifacts/v${VERSION}/FluxMarkdown.dmg" ]; then
+            DMG_PATH="build/artifacts/v${VERSION}/FluxMarkdown.dmg"
+        else
+            DMG_PATH="build/artifacts/FluxMarkdown.dmg"
+        fi
     fi
 fi
 
@@ -99,15 +124,20 @@ release_tap_lock() {
 }
 
 unmount_dmg() {
+    local detach_ok=true
     if [ -n "${verify_mount:-}" ] && [ -d "$verify_mount" ]; then
-        hdiutil detach "$verify_mount" -quiet >/dev/null 2>&1 || true
-        rmdir "$verify_mount" 2>/dev/null || true
-        verify_mount=""
+        if detach_dmg_mount_verified "$verify_mount"; then
+            verify_mount=""
+        else
+            detach_ok=false
+        fi
     fi
-    if [ -n "${DMG_SNAPSHOT_DIR:-}" ] && [ -d "$DMG_SNAPSHOT_DIR" ]; then
+    # Remove snapshot ONLY after detach is confirmed so an active mount never loses its backing file (B10-29).
+    if [ "$detach_ok" = true ] && [ -n "${DMG_SNAPSHOT_DIR:-}" ] && [ -d "$DMG_SNAPSHOT_DIR" ]; then
         rm -rf "$DMG_SNAPSHOT_DIR" 2>/dev/null || true
         DMG_SNAPSHOT_DIR=""
     fi
+    [ "$detach_ok" = true ]
 }
 
 cleanup_all() {
@@ -178,11 +208,19 @@ if ! [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
 fi
 EXPECTED_DMG_SHA="${FLUX_EXPECTED_DMG_SHA256:-}"
 if [ -z "$EXPECTED_DMG_SHA" ] && [ -f "build/artifacts/release-manifest-v${VERSION}.json" ]; then
-    EXPECTED_DMG_SHA=$(python3 - "build/artifacts/release-manifest-v${VERSION}.json" <<'PY'
+    EXPECTED_DMG_SHA=$(python3 - "build/artifacts/release-manifest-v${VERSION}.json" "$DMG_PATH" <<'PY'
 import json, sys
 from pathlib import Path
 m = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
-print(m.get('sha256', {}).get('build/artifacts/FluxMarkdown.dmg', ''))
+sha = m.get('sha256') or {}
+dp = m.get('dmg_path') or sys.argv[2]
+val = sha.get(dp) or sha.get('build/artifacts/FluxMarkdown.dmg', '')
+if not val:
+    for k, v in sha.items():
+        if k.endswith('.dmg'):
+            val = v
+            break
+print(val)
 PY
     )
 fi
@@ -249,8 +287,19 @@ if [ "$MOUNTED_ID" != "com.xykong.Markdown" ] || [ "$MOUNTED_VER" != "$VERSION" 
     echo "❌ Mounted DMG app mismatch (id='$MOUNTED_ID', version='$MOUNTED_VER', expected com.xykong.Markdown / $VERSION)" >&2
     exit 1
 fi
-# Unmount the snapshot only — keep FD 7 tap lock AND EXIT trap active through commit & remote verification (B7-03).
-unmount_dmg
+# Unmount the snapshot only — keep FD 7 tap lock AND EXIT trap active through commit & remote verification (B7-03, B10-29).
+unmount_dmg || { echo "❌ Failed to detach temporary DMG mount; refusing to proceed with active mount." >&2; exit 1; }
+
+# B10-13: Fetch remote master base BEFORE modifying files so unrelated unpushed commits in the tap
+# are detected before editing or pushing.
+TAP_HAS_ORIGIN=0
+TAP_REMOTE_BASE_OID=""
+TAP_PRE_UPDATE_HEAD=$(git -C "$TAP_DIR" rev-parse --verify HEAD)
+if git -C "$TAP_DIR" remote get-url origin >/dev/null 2>&1; then
+    TAP_HAS_ORIGIN=1
+    git -C "$TAP_DIR" fetch origin master
+    TAP_REMOTE_BASE_OID=$(git -C "$TAP_DIR" rev-parse --verify FETCH_HEAD)
+fi
 
 # 2. Render AND strictly validate BOTH cask files in memory BEFORE writing either file atomically.
 echo "🔧 Rendering, validating, and converging BOTH tap cask and official cask draft..."
@@ -587,6 +636,39 @@ echo ""
 cd "$TAP_DIR"
 verify_worktree_matches_rendered
 
+verify_outgoing_tap_commits_allowed() {
+    local base_oid="$1"
+    local tip_oid="$2"
+    local allow_only_clean_base="${3:-0}"
+    if [ "$tip_oid" = "$base_oid" ]; then
+        return 0
+    fi
+    if [ "$allow_only_clean_base" -eq 1 ]; then
+        echo "❌ Error: homebrew-tap local master ($tip_oid) has unpushed commit(s) ahead of origin/master ($base_oid); push or clean unrelated tap commits before rendering a fresh release update." >&2
+        return 1
+    fi
+    if ! git merge-base --is-ancestor "$base_oid" "$tip_oid" 2>/dev/null; then
+        echo "❌ Error: homebrew-tap local master ($tip_oid) diverges from origin/master ($base_oid)." >&2
+        return 4
+    fi
+    python3 - "$base_oid" "$tip_oid" "$CASK_REL" "$OFFICIAL_REL" <<'PY_TAP_OUTGOING'
+import subprocess, sys
+base_oid, tip_oid, cask_rel, official_rel = sys.argv[1:5]
+allowed = {cask_rel.encode('utf-8'), official_rel.encode('utf-8')}
+merges = [c for c in subprocess.check_output(['git', 'rev-list', '--merges', f'{base_oid}..{tip_oid}'], text=True).splitlines() if c]
+if merges:
+    sys.exit(f"❌ Refusing tap push: unpushed merge commit(s) found between origin/master and HEAD ({', '.join(merges[:3])}).")
+commits = [c for c in subprocess.check_output(['git', 'rev-list', f'{base_oid}..{tip_oid}'], text=True).splitlines() if c]
+for c in commits:
+    raw = subprocess.check_output(['git', 'diff-tree', '--no-commit-id', '--name-only', '-r', '-z', c])
+    changed = {p for p in raw.split(b'\0') if p}
+    extra = sorted(changed - allowed)
+    if extra:
+        rendered = ', '.join(repr(p.decode('utf-8', 'surrogateescape')) for p in extra)
+        sys.exit(f"❌ Refusing tap push: unpushed local commit {c[:12]} touches unrelated path(s) ({rendered}).")
+PY_TAP_OUTGOING
+}
+
 TARGET_FILES=("$CASK_REL" "$OFFICIAL_REL")
 CHANGED_FILES=()
 for f in "${TARGET_FILES[@]}"; do
@@ -596,6 +678,13 @@ for f in "${TARGET_FILES[@]}"; do
 done
 
 if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
+    # Fresh cask update MUST start from the exact remote origin/master base so unrelated unpushed
+    # local commits are never pushed along with the cask bump (B10-13).
+    if [ "$TAP_HAS_ORIGIN" -eq 1 ] && [ "$TAP_PRE_UPDATE_HEAD" != "$TAP_REMOTE_BASE_OID" ]; then
+        echo "❌ Error: homebrew-tap has unpushed local commit(s) ($TAP_PRE_UPDATE_HEAD != origin/master $TAP_REMOTE_BASE_OID); refusing to mix unrelated local work into cask update." >&2
+        exit 1
+    fi
+
     COMMIT_MSG="chore(cask): update flux-markdown to v$VERSION"
     COMMIT_CMD=(git commit --only -m "$COMMIT_MSG" -- "${CHANGED_FILES[@]}")
 
@@ -605,7 +694,7 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
         printf '   git commit --only -m %q --' "$COMMIT_MSG"
         printf ' %q' "${CHANGED_FILES[@]}"
         printf '\n'
-        echo "   git push origin HEAD:master"
+        echo "   COMMIT_OID=\$(git rev-parse --verify HEAD) && git push origin \"\${COMMIT_OID}:refs/heads/master\""
     }
 
     echo "📝 Changes detected in: ${CHANGED_FILES[*]}"
@@ -628,7 +717,11 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
             verify_worktree_matches_rendered
             git add -- "${CHANGED_FILES[@]}"
             "${COMMIT_CMD[@]}"
-            git push origin HEAD:master
+            COMMITTED_TAP_OID=$(git rev-parse --verify HEAD)
+            if [ "$TAP_HAS_ORIGIN" -eq 1 ]; then
+                verify_outgoing_tap_commits_allowed "$TAP_REMOTE_BASE_OID" "$COMMITTED_TAP_OID" 0
+            fi
+            git push origin "${COMMITTED_TAP_OID}:refs/heads/master"
             echo "✅ Changes committed and pushed to homebrew-tap"
         else
             echo "⚠️  Changes not committed. Please commit manually:"
@@ -639,16 +732,20 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
 fi
 
 # Verify BOTH remote origin/master blobs match our EXACT rendered SHA-256 digests (B7-03),
-# distinguishing local unpushed commits (exit 3) from remote divergence/conflict (exit 4) (B9-17).
+# checking ALL outgoing commits on resumed local push (B10-13) and distinguishing local unpushed
+# commits (exit 3) from remote divergence/conflict (exit 4) (B9-17).
 git fetch origin master
+REMOTE_MASTER_NOW=$(git rev-parse --verify FETCH_HEAD)
 REMOTE_TAP_SHA=$(git show "FETCH_HEAD:$CASK_REL" | shasum -a 256 | awk '{print $1}')
 REMOTE_OFF_SHA=$(git show "FETCH_HEAD:$OFFICIAL_REL" | shasum -a 256 | awk '{print $1}')
 if [ "$REMOTE_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$REMOTE_OFF_SHA" != "$RENDERED_OFFICIAL_SHA256" ]; then
-    LOCAL_HEAD_TAP_SHA=$(git show "HEAD:$CASK_REL" 2>/dev/null | shasum -a 256 | awk '{print $1}' || true)
-    LOCAL_HEAD_OFF_SHA=$(git show "HEAD:$OFFICIAL_REL" 2>/dev/null | shasum -a 256 | awk '{print $1}' || true)
+    LOCAL_HEAD_OID=$(git rev-parse --verify HEAD)
+    LOCAL_HEAD_TAP_SHA=$(git show "${LOCAL_HEAD_OID}:$CASK_REL" 2>/dev/null | shasum -a 256 | awk '{print $1}' || true)
+    LOCAL_HEAD_OFF_SHA=$(git show "${LOCAL_HEAD_OID}:$OFFICIAL_REL" 2>/dev/null | shasum -a 256 | awk '{print $1}' || true)
     if [ "$LOCAL_HEAD_TAP_SHA" = "$RENDERED_TAP_SHA256" ] && [ "$LOCAL_HEAD_OFF_SHA" = "$RENDERED_OFFICIAL_SHA256" ]; then
-        if git merge-base --is-ancestor FETCH_HEAD HEAD 2>/dev/null; then
-            echo "⚠️  Local homebrew-tap commit matches v$VERSION but has not been pushed to origin/master yet. Run: cd $(pwd) && git push origin HEAD:master" >&2
+        if git merge-base --is-ancestor "$REMOTE_MASTER_NOW" "$LOCAL_HEAD_OID" 2>/dev/null; then
+            verify_outgoing_tap_commits_allowed "$REMOTE_MASTER_NOW" "$LOCAL_HEAD_OID" 0 || exit $?
+            echo "⚠️  Local homebrew-tap commit ${LOCAL_HEAD_OID} matches v$VERSION but has not been pushed to origin/master yet. Run: cd $(pwd) && git push origin ${LOCAL_HEAD_OID}:refs/heads/master" >&2
             exit 3
         fi
     fi

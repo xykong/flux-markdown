@@ -490,3 +490,47 @@ test('B8-24: upstream status changes, comment edits, new comments, retries, and 
   assert.doesNotMatch(connMsg.content.text, /新评论/);
   assert.equal(connMsg.content.text.split(issue.html_url).length - 1, 1);
 });
+
+test('stale prefix-cache restore behind authoritative generation blocks replay until explicit baseline init (B10-22)', async () => {
+  // Run 1: baseline (gen 1) -> Run 2: comment prepared (gen 2) & delivered (gen 3).
+  const stateGen1 = {};
+  prepareNextDelivery(stateGen1, issue, [], () => {}, { allowBaselineInit: true });
+  assert.equal(stateGen1.generation, 1);
+
+  const staleRestoredSnapshot = structuredClone(stateGen1);
+  const stateGen2 = structuredClone(stateGen1);
+  prepareNextDelivery(stateGen2, issue, [comment], () => {}, { allowBaselineInit: false });
+  assert.equal(stateGen2.generation, 2);
+  await deliverPending(stateGen2, async () => {}, () => {});
+  assert.equal(stateGen2.generation, 3);
+
+  // Prefix restore returns older generation 1 snapshot while authoritative artifact store reports generation 3:
+  // MUST fail closed instead of replaying comment #1!
+  assert.throws(
+    () => prepareNextDelivery(structuredClone(staleRestoredSnapshot), issue, [comment], () => {}, {
+      allowBaselineInit: false,
+      authoritativeGeneration: { known: true, maxGeneration: 3 },
+    }),
+    /behind authoritative latest generation \(3\)/i
+  );
+
+  // Unknown authoritative generation (API outage) also fails closed when allowBaselineInit is false!
+  assert.throws(
+    () => prepareNextDelivery(structuredClone(staleRestoredSnapshot), issue, [comment], () => {}, {
+      allowBaselineInit: false,
+      authoritativeGeneration: { known: false, maxGeneration: 0, reason: 'api-timeout' },
+    }),
+    /Cannot establish authoritative latest cursor generation/i
+  );
+
+  // Explicit operator reconciliation (initialize_baseline=true) resets cursor above maxGeneration without resending!
+  const reconciled = structuredClone(staleRestoredSnapshot);
+  const res = prepareNextDelivery(reconciled, issue, [comment], () => {}, {
+    allowBaselineInit: true,
+    authoritativeGeneration: { known: true, maxGeneration: 3 },
+  });
+  assert.equal(res.status, 'baseline-initialized');
+  assert.equal(res.hasPending, false);
+  assert.equal(reconciled.generation, 4);
+  assert.equal(reconciled.comments['1'], comment.updated_at);
+});

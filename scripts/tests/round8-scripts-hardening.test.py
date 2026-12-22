@@ -27,6 +27,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def clean_git_env(**extra: str) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') and k != 'GH_REPO'}
+    # B10-36: Isolate system/global git config (e.g. gpgSign/hooks) and disable interactive prompts.
+    env['GIT_CONFIG_GLOBAL'] = '/dev/null'
+    env['GIT_CONFIG_NOSYSTEM'] = '1'
+    env['GIT_TERMINAL_PROMPT'] = '0'
     env['LC_ALL'] = 'C'
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     env.update(extra)
@@ -126,18 +130,18 @@ class Round8ScriptsHardeningTests(unittest.TestCase):
             r_500 = subprocess.run(['/bin/bash', 'scripts/delete_release.sh', '1.0.1'], cwd=root, env=env, input='y\n', capture_output=True, text=True)
             self.assertNotEqual(r_500.returncode, 0)
             self.assertFalse(push_log.exists(), 'Inconclusive 502 readback must stop BEFORE deleting remote tag')
-            rec_500 = json.loads((root / 'build/artifacts/delete-recovery-v1.0.1.json').read_text(encoding='utf-8'))
+            rec_500 = json.loads((root / 'build/artifacts/delete-recovery-xykong_flux-markdown-v1.0.1.json').read_text(encoding='utf-8'))
             self.assertEqual(rec_500['steps']['github_release'], 'unknown')
             self.assertEqual(rec_500['release_id'], 888)
             self.assertEqual(rec_500['release_body'], 'Saved body')
 
             # Reset and run attempt 1 with definite 404 readback -> remote tag fails.
             del_flag.unlink()
-            (root / 'build/artifacts/delete-recovery-v1.0.1.json').unlink()
+            (root / 'build/artifacts/delete-recovery-xykong_flux-markdown-v1.0.1.json').unlink()
             readback_mode_file.write_text('404', encoding='utf-8')
             r1 = subprocess.run(['/bin/bash', 'scripts/delete_release.sh', '1.0.1'], cwd=root, env=env, input='y\n', capture_output=True, text=True)
             self.assertNotEqual(r1.returncode, 0)
-            rec1 = json.loads((root / 'build/artifacts/delete-recovery-v1.0.1.json').read_text(encoding='utf-8'))
+            rec1 = json.loads((root / 'build/artifacts/delete-recovery-xykong_flux-markdown-v1.0.1.json').read_text(encoding='utf-8'))
             self.assertEqual(rec1['release_id'], 888)
             self.assertEqual(rec1['release_body'], 'Saved body')
             self.assertEqual(rec1['steps']['github_release'], 'deleted')
@@ -147,7 +151,7 @@ class Round8ScriptsHardeningTests(unittest.TestCase):
             #    release_body, release_assets, and github_release='deleted' MUST be preserved!
             r2 = subprocess.run(['/bin/bash', 'scripts/delete_release.sh', '1.0.1'], cwd=root, env=env, input='y\n', capture_output=True, text=True)
             self.assertNotEqual(r2.returncode, 0)
-            rec2 = json.loads((root / 'build/artifacts/delete-recovery-v1.0.1.json').read_text(encoding='utf-8'))
+            rec2 = json.loads((root / 'build/artifacts/delete-recovery-xykong_flux-markdown-v1.0.1.json').read_text(encoding='utf-8'))
             self.assertEqual(rec2['release_id'], 888, 'Retry must preserve original release_id')
             self.assertEqual(rec2['release_body'], 'Saved body', 'Retry must preserve original release_body')
             self.assertEqual(len(rec2['release_assets']), 1, 'Retry must preserve original release_assets')

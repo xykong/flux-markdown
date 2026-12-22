@@ -80,7 +80,11 @@ major="${BASH_REMATCH[1]}"
 minor="${BASH_REMATCH[2]}"
 prev_build="${BASH_REMATCH[3]}"
 
-COMMIT_COUNT=$(git rev-list --count HEAD)
+# Pin the exact release base commit ONCE before counting commits or extracting notes so any
+# concurrent local source commit landing before `git commit` is caught and rejected (B10-03).
+BASE_COMMIT=$(git rev-parse --verify HEAD)
+
+COMMIT_COUNT=$(git rev-list --count "$BASE_COMMIT")
 if ! [[ "$COMMIT_COUNT" =~ ^[0-9]+$ ]]; then
     echo "❌ Error: Invalid git commit count: '$COMMIT_COUNT'" >&2
     exit 1
@@ -145,9 +149,9 @@ if $RESUME; then
     acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
 
     # Prevent overwriting shared local DMG/notes while an earlier prepared version still has an
-    # unpublished manifest in build/artifacts/ (B9-08).
+    # unpublished manifest in build/artifacts/ (B9-08, B10-08).
     python3 - "$NEW_FULL_VERSION" <<'PY_UNPUB_GUARD'
-import json, re, sys
+import hashlib, json, re, sys
 from pathlib import Path
 
 new_ver = sys.argv[1]
@@ -161,6 +165,15 @@ for mf in sorted(art_dir.glob("release-manifest-v*.json")):
     other_ver = m.group(1)
     if other_ver == new_ver:
         continue
+    mf_sha = hashlib.sha256(mf.read_bytes()).hexdigest()
+    cp_file = art_dir / f"publication-checkpoint-v{other_ver}.json"
+    if cp_file.is_file():
+        try:
+            cp = json.loads(cp_file.read_text(encoding="utf-8"))
+            if cp.get("manifest_sha256") == mf_sha and cp.get("github") == "complete" and cp.get("sparkle") == "complete":
+                continue
+        except Exception:
+            pass
     status_file = art_dir / f"publication-status-v{other_ver}.txt"
     status_text = status_file.read_text(encoding="utf-8", errors="replace") if status_file.is_file() else ""
     if "github=complete" in status_text and "sparkle=complete" in status_text:
@@ -195,9 +208,16 @@ if intent.get('version') != version or intent.get('tag') != tag:
     sys.exit(f"❌ Preparation intent {intent_path} does not match target v{version}; refusing automatic recovery.")
 
 head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-parent = subprocess.check_output(['git', 'rev-parse', 'HEAD^'], text=True).strip()
-if parent != intent.get('base_commit'):
-    sys.exit(f"❌ HEAD^ ({parent}) does not match recorded pre-bump base commit ({intent.get('base_commit')}); resolve manually.")
+parent_line = subprocess.check_output(['git', 'rev-list', '--parents', '-n', '1', head], text=True).strip().split()
+if len(parent_line) != 2 or parent_line[1] != intent.get('base_commit'):
+    sys.exit(f"❌ HEAD parents ({parent_line[1:]}) do not match recorded pre-bump base commit ({intent.get('base_commit')}); resolve manually.")
+
+allowed_release_paths = {b'.version', b'CHANGELOG.md', b'.build_number', b'scripts/increment_version.sh'}
+raw_changed = subprocess.check_output(['git', 'diff-tree', '--no-commit-id', '--name-only', '-r', '-z', parent_line[1], head])
+changed_paths = {p for p in raw_changed.split(b'\0') if p}
+unexpected_paths = sorted(changed_paths - allowed_release_paths)
+if unexpected_paths or not {b'.version', b'CHANGELOG.md'}.issubset(changed_paths):
+    sys.exit(f"❌ Release commit {head[:12]} changed unexpected paths ({unexpected_paths!r}); resolve manually.")
 
 head_version = subprocess.check_output(['git', 'show', 'HEAD:.version'], text=True).strip()
 if head_version != version:
@@ -247,6 +267,7 @@ PY_RECOVER_INTENT
         fi
     fi
 
+    TAG_OBJECT_OID=$(git rev-parse --verify "refs/tags/$TAG")
     TAG_COMMIT=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
     [ "$(git show "refs/tags/$TAG:.version" | tr -d '[:space:]')" = "$NEW_FULL_VERSION" ] || {
         echo "❌ Tag $TAG .version does not match $NEW_FULL_VERSION" >&2
@@ -294,9 +315,9 @@ else
     acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
 
     # Prevent overwriting shared local DMG/notes while an earlier prepared version still has an
-    # unpublished manifest in build/artifacts/ (B9-08).
+    # unpublished manifest in build/artifacts/ (B9-08, B10-08).
     python3 - "$NEW_FULL_VERSION" <<'PY_UNPUB_GUARD'
-import json, re, sys
+import hashlib, json, re, sys
 from pathlib import Path
 
 new_ver = sys.argv[1]
@@ -310,6 +331,15 @@ for mf in sorted(art_dir.glob("release-manifest-v*.json")):
     other_ver = m.group(1)
     if other_ver == new_ver:
         continue
+    mf_sha = hashlib.sha256(mf.read_bytes()).hexdigest()
+    cp_file = art_dir / f"publication-checkpoint-v{other_ver}.json"
+    if cp_file.is_file():
+        try:
+            cp = json.loads(cp_file.read_text(encoding="utf-8"))
+            if cp.get("manifest_sha256") == mf_sha and cp.get("github") == "complete" and cp.get("sparkle") == "complete":
+                continue
+        except Exception:
+            pass
     status_file = art_dir / f"publication-status-v{other_ver}.txt"
     status_text = status_file.read_text(encoding="utf-8", errors="replace") if status_file.is_file() else ""
     if "github=complete" in status_text and "sparkle=complete" in status_text:
@@ -384,8 +414,8 @@ PY
     echo "----------------------------------------"
 
     # Persist pre-bump intent record BEFORE committing or tagging so any interruption between
-    # commit, tag, and prep-file creation has an unambiguous, verifiable recovery path (B7-06).
-    BASE_COMMIT=$(git rev-parse HEAD)
+    # commit, tag, and prep-file creation has an unambiguous, verifiable recovery path (B7-06, B10-03).
+    # Reuse the BASE_COMMIT pinned before commit counting and CHANGELOG extraction!
     INTENT_FILE="build/artifacts/prep-intent-v${NEW_FULL_VERSION}.json"
     python3 - "$INTENT_FILE" "$NEW_FULL_VERSION" "$TAG" "$BASE_COMMIT" "$TEMP_CHANGELOG" "$VERSIONED_NOTES" <<'PY_INTENT'
 import hashlib, json, os, sys, tempfile
@@ -435,14 +465,28 @@ PY_INTENT
     git commit --only -m "chore(release): bump version to $NEW_FULL_VERSION" -- "${COMMIT_PATHS[@]}"
     COMMITTED_HEAD=$(git rev-parse --verify HEAD)
 
-    # Verify committed HEAD:CHANGELOG.md matches pre-bump intent AND passes GitHub/Sparkle notes
-    # parity BEFORE creating the tag or retiring the intent record (B9-12).
+    # Verify committed HEAD has EXACTLY BASE_COMMIT as its sole parent, touches ONLY allowed
+    # release paths, matches pre-bump intent, AND passes GitHub/Sparkle notes parity BEFORE
+    # creating the tag or retiring the intent record (B9-12, B10-03).
     python3 - "$INTENT_FILE" "$COMMITTED_HEAD" "$NEW_FULL_VERSION" "$VERSIONED_NOTES" <<'PY_VERIFY_COMMITTED_CL'
 import hashlib, json, subprocess, sys, tempfile
 from pathlib import Path
 
 intent_path, head_oid, version, notes_path = sys.argv[1:5]
 intent = json.loads(Path(intent_path).read_text(encoding='utf-8'))
+parent_tokens = subprocess.check_output(['git', 'rev-list', '--parents', '-n', '1', head_oid], text=True).strip().split()
+if len(parent_tokens) != 2 or parent_tokens[1] != intent.get('base_commit'):
+    sys.exit(
+        f"❌ Committed release {head_oid[:12]} parents ({parent_tokens[1:]}) do not match pinned base commit "
+        f"({intent.get('base_commit')}); aborting before tag."
+    )
+allowed_paths = {b'.version', b'CHANGELOG.md', b'.build_number', b'scripts/increment_version.sh'}
+raw_changed = subprocess.check_output(['git', 'diff-tree', '--no-commit-id', '--name-only', '-r', '-z', parent_tokens[1], head_oid])
+changed_paths = {p for p in raw_changed.split(b'\0') if p}
+unexpected_paths = sorted(changed_paths - allowed_paths)
+if unexpected_paths or not {b'.version', b'CHANGELOG.md'}.issubset(changed_paths):
+    sys.exit(f"❌ Committed release {head_oid[:12]} changed unexpected paths ({unexpected_paths!r}); aborting before tag.")
+
 head_ver = subprocess.check_output(['git', 'show', f'{head_oid}:.version'], text=True).strip()
 if head_ver != version:
     sys.exit(f"❌ Committed .version ({head_ver}) differs from intended version ({version}); aborting before tag.")
@@ -465,21 +509,23 @@ finally:
 PY_VERIFY_COMMITTED_CL
 
     git tag "$TAG" "$COMMITTED_HEAD"
+    TAG_OBJECT_OID=$(git rev-parse --verify "refs/tags/$TAG")
     TAG_COMMIT=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
     APPROVED_PUSH_COMMIT="$TAG_COMMIT"
 
     # Persist immutable per-version preparation metadata atomically at tag creation and retire intent file.
-    python3 - "build/artifacts/prep-v${NEW_FULL_VERSION}.json" "$NEW_FULL_VERSION" "$TAG" "$TAG_COMMIT" "$VERSIONED_NOTES" "$INTENT_FILE" <<'PY'
+    python3 - "build/artifacts/prep-v${NEW_FULL_VERSION}.json" "$NEW_FULL_VERSION" "$TAG" "$TAG_COMMIT" "$TAG_OBJECT_OID" "$VERSIONED_NOTES" "$INTENT_FILE" <<'PY'
 import hashlib, json, os, subprocess, sys, tempfile
 from pathlib import Path
 
-prep_path, version, tag, commit, notes_path, intent_path = sys.argv[1:7]
+prep_path, version, tag, commit, tag_oid, notes_path, intent_path = sys.argv[1:8]
 notes_sha = hashlib.sha256(Path(notes_path).read_bytes()).hexdigest()
-changelog_sha = hashlib.sha256(subprocess.check_output(['git', 'show', f'refs/tags/{tag}:CHANGELOG.md'])).hexdigest()
+changelog_sha = hashlib.sha256(subprocess.check_output(['git', 'show', f'{commit}:CHANGELOG.md'])).hexdigest()
 payload = json.dumps({
     'version': version,
     'tag': tag,
     'commit': commit,
+    'tag_oid': tag_oid,
     'notes_path': notes_path,
     'notes_sha256': notes_sha,
     'changelog_sha256': changelog_sha,
@@ -503,47 +549,57 @@ Path(intent_path).unlink(missing_ok=True)
 PY
 fi
 
-# Re-verify tagged version, pinned push OID, post-tag history, and CHANGELOG digest immediately before pushing (B8-03, B9-02).
-python3 - "build/artifacts/prep-v${NEW_FULL_VERSION}.json" "$NEW_FULL_VERSION" "$TAG" "$TAG_COMMIT" "$APPROVED_PUSH_COMMIT" "$RESUME" <<'PY_PREPUSH'
+# Re-verify tagged version, pinned push OIDs (branch + tag object), post-tag history, and CHANGELOG digest immediately before pushing (B8-03, B9-02, B10-06).
+python3 - "build/artifacts/prep-v${NEW_FULL_VERSION}.json" "$NEW_FULL_VERSION" "$TAG" "$TAG_COMMIT" "$TAG_OBJECT_OID" "$APPROVED_PUSH_COMMIT" "$RESUME" <<'PY_PREPUSH'
 import hashlib, json, subprocess, sys
 from pathlib import Path
 
-prep_path, version, tag, expected_tag_commit, approved_commit, is_resume = sys.argv[1:7]
+prep_path, version, tag, expected_tag_commit, expected_tag_oid, approved_commit, is_resume = sys.argv[1:8]
 prep = json.loads(Path(prep_path).read_text(encoding='utf-8'))
 head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+tag_oid = subprocess.check_output(['git', 'rev-parse', '--verify', f'refs/tags/{tag}'], text=True).strip()
 tag_commit = subprocess.check_output(['git', 'rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}'], text=True).strip()
-if tag_commit != expected_tag_commit or prep.get('commit') != tag_commit:
-    sys.exit(f"❌ Pre-push tag commit mismatch for {tag} (expected {expected_tag_commit}, got {tag_commit})")
+if tag_oid != expected_tag_oid or tag_commit != expected_tag_commit or prep.get('commit') != tag_commit:
+    sys.exit(f"❌ Pre-push tag mismatch for {tag} (expected oid={expected_tag_oid} commit={expected_tag_commit}, got oid={tag_oid} commit={tag_commit})")
+if prep.get('tag_oid') and prep.get('tag_oid') != tag_oid:
+    sys.exit(f"❌ Pre-push tag object OID ({tag_oid}) differs from frozen prep tag_oid ({prep.get('tag_oid')})")
 if head != approved_commit:
     sys.exit(f"❌ Local HEAD ({head}) moved away from approved commit ({approved_commit}) before push; aborting.")
 if is_resume != 'true' and approved_commit != tag_commit:
     sys.exit(f"❌ Fresh release approved commit ({approved_commit}) must equal tag commit ({tag_commit}); aborting.")
-if subprocess.check_output(['git', 'show', f'refs/tags/{tag}:.version'], text=True).strip() != version:
+if subprocess.check_output(['git', 'show', f'{tag_commit}:.version'], text=True).strip() != version:
     sys.exit(f"❌ Pre-push .version in {tag} does not match {version}")
-cl_sha = hashlib.sha256(subprocess.check_output(['git', 'show', f'refs/tags/{tag}:CHANGELOG.md'])).hexdigest()
+cl_sha = hashlib.sha256(subprocess.check_output(['git', 'show', f'{tag_commit}:CHANGELOG.md'])).hexdigest()
 if cl_sha != prep.get('changelog_sha256'):
     sys.exit(f"❌ Pre-push CHANGELOG.md digest mismatch for {tag}")
 PY_PREPUSH
 python3 scripts/release-manifest.py verify-history "$TAG_COMMIT" "$APPROVED_PUSH_COMMIT"
 
-# Atomically push the EXACT pinned approved commit OID (never mutable HEAD) and tag to origin (B9-02).
-git push --atomic origin "${APPROVED_PUSH_COMMIT}:refs/heads/master" "refs/tags/$TAG"
+# Atomically push the EXACT pinned approved commit OID and EXACT tag object OID (never mutable names) to origin (B9-02, B10-06).
+git push --atomic origin "${APPROVED_PUSH_COMMIT}:refs/heads/master" "${TAG_OBJECT_OID}:refs/tags/$TAG"
 REMOTE_MASTER_OID=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
-if [ -n "$REMOTE_MASTER_OID" ] && [ "$REMOTE_MASTER_OID" != "$APPROVED_PUSH_COMMIT" ]; then
-    echo "❌ Remote origin/master ($REMOTE_MASTER_OID) does not match pushed commit ($APPROVED_PUSH_COMMIT)." >&2
+if [ -z "$REMOTE_MASTER_OID" ] || [ "$REMOTE_MASTER_OID" != "$APPROVED_PUSH_COMMIT" ]; then
+    echo "❌ Remote origin/master (${REMOTE_MASTER_OID:-<empty>}) does not match pushed commit ($APPROVED_PUSH_COMMIT)." >&2
+    exit 1
+fi
+REMOTE_TAG_INFO=$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+REMOTE_TAG_OID=$(printf '%s\n' "$REMOTE_TAG_INFO" | awk -v ref="refs/tags/$TAG" '$2 == ref {print $1}' | head -n 1)
+REMOTE_TAG_COMMIT=$(printf '%s\n' "$REMOTE_TAG_INFO" | awk -v ref="refs/tags/$TAG^{}" '$2 == ref {print $1; found=1} END {if (!found) exit 1}' 2>/dev/null || printf '%s\n' "$REMOTE_TAG_OID")
+if [ -z "$REMOTE_TAG_OID" ] || [ "$REMOTE_TAG_OID" != "$TAG_OBJECT_OID" ] || [ -z "$REMOTE_TAG_COMMIT" ] || [ "$REMOTE_TAG_COMMIT" != "$TAG_COMMIT" ]; then
+    echo "❌ Remote tag refs/tags/$TAG (oid=${REMOTE_TAG_OID:-<empty>}, commit=${REMOTE_TAG_COMMIT:-<empty>}) does not match pushed tag (oid=$TAG_OBJECT_OID, commit=$TAG_COMMIT)." >&2
     exit 1
 fi
 
-echo "🔨 Building project and DMG from exact tag $TAG..."
+echo "🔨 Building project and DMG from exact commit ${TAG_COMMIT:0:12} ($TAG)..."
 if [ "${RELEASE_REMOTE_BUILD:-0}" = 1 ]; then
-    RELEASE_APP_PATH=$(./scripts/build-release-remotely.sh "refs/tags/$TAG")
+    RELEASE_APP_PATH=$(./scripts/build-release-remotely.sh "refs/tags/$TAG" "$TAG_COMMIT")
     export RELEASE_APP_PATH
 else
     # Never inherit an unverified ambient RELEASE_APP_PATH or build from a working tree containing untracked files.
     unset RELEASE_APP_PATH
     ISOLATED_BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/flux-release-build-v${NEW_FULL_VERSION}.XXXXXX")
-    echo "📂 Extracting clean isolated checkout of $TAG into $ISOLATED_BUILD_DIR..."
-    git archive "refs/tags/$TAG" | tar -x -C "$ISOLATED_BUILD_DIR"
+    echo "📂 Extracting clean isolated checkout of ${TAG_COMMIT:0:12} into $ISOLATED_BUILD_DIR..."
+    git archive "$TAG_COMMIT" | tar -x -C "$ISOLATED_BUILD_DIR"
     (
         cd "$ISOLATED_BUILD_DIR"
         make generate
@@ -562,16 +618,22 @@ else
     ./scripts/verify-release-entitlements.sh --expected-version "$NEW_FULL_VERSION" "$RELEASE_APP_PATH"
     export RELEASE_APP_PATH
 fi
-make dmg
 
-if [ ! -f "$DMG_PATH" ]; then
-    echo "❌ Error: DMG not found at $DMG_PATH" >&2
-    exit 1
-fi
-# Preserve a version-scoped copy alongside the shared DMG path so per-version artifacts remain intact (B9-08).
+# Package directly into a private version-specific DMG path from pinned release commit inputs so
+# standalone `make dmg` or uncommitted working-tree installer edits can never taint the release DMG (B10-04, B10-07).
 VERSIONED_ARTIFACT_DIR="build/artifacts/v${NEW_FULL_VERSION}"
 mkdir -p "$VERSIONED_ARTIFACT_DIR"
-cp -f "$DMG_PATH" "$VERSIONED_ARTIFACT_DIR/FluxMarkdown.dmg"
+VERSIONED_DMG_PATH="${VERSIONED_ARTIFACT_DIR}/FluxMarkdown.dmg"
+RELEASE_HOLDING_LOCK=1 RELEASE_PACKAGE_COMMIT="$TAG_COMMIT" RELEASE_DMG_OUTPUT="$VERSIONED_DMG_PATH" ./scripts/create_dmg.sh
+
+if [ ! -f "$VERSIONED_DMG_PATH" ]; then
+    echo "❌ Error: Versioned DMG not found at $VERSIONED_DMG_PATH" >&2
+    exit 1
+fi
+# Refresh convenience copy atomically while the manifest binds strictly to $VERSIONED_DMG_PATH (B10-04).
+TMP_SHARED_DMG=$(mktemp "build/artifacts/.FluxMarkdown.dmg.XXXXXX")
+cp -f "$VERSIONED_DMG_PATH" "$TMP_SHARED_DMG"
+mv -f "$TMP_SHARED_DMG" "$DMG_PATH"
 cp -f release_notes_tmp.md "$VERSIONED_ARTIFACT_DIR/release_notes.md"
 
 echo "📦 Building MacPorts source tarball..."
@@ -593,8 +655,8 @@ if ./scripts/create_macports_tarball.sh "$NEW_FULL_VERSION"; then
             python3 scripts/release-manifest.py verify-history "$TAG_COMMIT" "$PORTFILE_PUSH_COMMIT"
             git push origin "${PORTFILE_PUSH_COMMIT}:refs/heads/master"
             REMOTE_AFTER_PF=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
-            if [ -n "$REMOTE_AFTER_PF" ] && [ "$REMOTE_AFTER_PF" != "$PORTFILE_PUSH_COMMIT" ]; then
-                echo "❌ Remote origin/master ($REMOTE_AFTER_PF) does not match pushed Portfile commit ($PORTFILE_PUSH_COMMIT)." >&2
+            if [ -z "$REMOTE_AFTER_PF" ] || [ "$REMOTE_AFTER_PF" != "$PORTFILE_PUSH_COMMIT" ]; then
+                echo "❌ Remote origin/master (${REMOTE_AFTER_PF:-<empty>}) does not match pushed Portfile commit ($PORTFILE_PUSH_COMMIT)." >&2
                 exit 1
             fi
             echo "✅ macports/Portfile committed"

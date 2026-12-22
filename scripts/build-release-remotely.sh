@@ -6,13 +6,22 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/release-repo-guard.sh
 source "$SCRIPT_DIR/release-repo-guard.sh"
 
-ref=${1:?Usage: build-release-remotely.sh REF}
+ref=${1:?Usage: build-release-remotely.sh REF [EXPECTED_COMMIT]}
+pinned_commit="${2:-}"
 resolve_canonical_release_repo
 verify_origin_matches_target_repo
 verify_github_repo_access
 
 expected_commit=$(git rev-parse --verify "$ref^{commit}")
-expected_version=$(git show "$ref:.version" | tr -d '[:space:]')
+if [ -n "$pinned_commit" ]; then
+    pinned_resolved=$(git rev-parse --verify "${pinned_commit}^{commit}")
+    if [ "$expected_commit" != "$pinned_resolved" ]; then
+        echo "❌ Ref $ref ($expected_commit) does not match pinned release commit ($pinned_resolved)." >&2
+        exit 1
+    fi
+    expected_commit="$pinned_resolved"
+fi
+expected_version=$(git show "${expected_commit}:.version" | tr -d '[:space:]')
 run_url=$(gh workflow run release-build.yml --repo "$TARGET_REPO" --ref "$ref")
 printf '%s\n' "$run_url" >&2
 run_id=${run_url##*/}

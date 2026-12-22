@@ -3,15 +3,46 @@
 # Intended to be sourced by release.sh, publish-release.sh, delete_release.sh, and build-release-remotely.sh.
 
 resolve_canonical_release_repo() {
-    TARGET_REPO="${RELEASE_TARGET_REPO:-xykong/flux-markdown}"
-    if ! [[ "$TARGET_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
-        echo "❌ Error: Invalid RELEASE_TARGET_REPO '$TARGET_REPO' (expected owner/repo)." >&2
+    local requested_repo="${RELEASE_TARGET_REPO:-xykong/flux-markdown}"
+    if ! [[ "$requested_repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+        echo "❌ Error: Invalid RELEASE_TARGET_REPO '$requested_repo' (expected owner/repo)." >&2
         return 1
     fi
     # Never let ambient GH_REPO redirect gh operations to a different repository.
     unset GH_REPO
-    CANONICAL_TARGET_REPO=$(printf '%s' "$TARGET_REPO" | tr '[:upper:]' '[:lower:]')
+    CANONICAL_TARGET_REPO=$(printf '%s' "$requested_repo" | tr '[:upper:]' '[:lower:]')
+    # Distribution channels (Sparkle feed, Homebrew tap/official cask, MacPorts Portfile, release notes)
+    # are bound to canonical xykong/flux-markdown; reject alternate repositories before any remote write (B10-12).
+    if [ "$CANONICAL_TARGET_REPO" != "xykong/flux-markdown" ]; then
+        echo "❌ Error: Alternate RELEASE_TARGET_REPO '$requested_repo' is unsupported; release distribution is canonical-only (xykong/flux-markdown)." >&2
+        return 1
+    fi
+    TARGET_REPO="xykong/flux-markdown"
     export TARGET_REPO CANONICAL_TARGET_REPO
+}
+
+# Bounded DMG detach helper: retries transient busy holds, keeps mount path on failure, and reports
+# any remaining mount instead of silently dropping detach errors (B10-29).
+detach_dmg_mount_verified() {
+    local mount_point="$1"
+    if [ -z "$mount_point" ] || [ ! -d "$mount_point" ]; then
+        return 0
+    fi
+    local attempt=1
+    while [ "$attempt" -le 5 ]; do
+        if hdiutil detach "$mount_point" -quiet >/dev/null 2>&1; then
+            rmdir "$mount_point" 2>/dev/null || true
+            return 0
+        fi
+        sleep 0.4
+        attempt=$((attempt + 1))
+    done
+    if hdiutil detach -force "$mount_point" -quiet >/dev/null 2>&1; then
+        rmdir "$mount_point" 2>/dev/null || true
+        return 0
+    fi
+    echo "⚠️  Failed to detach DMG mount: $mount_point (detach manually with: hdiutil detach -force '$mount_point')" >&2
+    return 1
 }
 
 _extract_github_owner_repo() {

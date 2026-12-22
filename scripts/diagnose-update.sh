@@ -132,9 +132,10 @@ wait_bounded() {
   return 0
 }
 # Recursively stop only live descendants whose (pid, ppid, lstart) identity still matches.
-# Prevents signaling a recycled PID after a background child has already exited.
+# Prevents signaling a recycled PID while guaranteeing NO subprocess is ever left suspended
+# under SIGSTOP if a post-stop identity lookup fails transiently (B10-19).
 stop_tree() {
-  local pid=$1 expected_lstart=${2:-} expected_ppid=${3:-} cur_lstart cur_ppid child child_lstart
+  local pid=$1 expected_lstart=${2:-} expected_ppid=${3:-} cur_lstart cur_ppid child child_lstart stopped=0
   [ -n "$pid" ] && [ -n "$expected_lstart" ] || return 0
   cur_lstart=$(pid_lstart "$pid")
   [ "$cur_lstart" = "$expected_lstart" ] || return 0
@@ -144,15 +145,39 @@ stop_tree() {
   fi
   # Freeze parent with SIGSTOP before walking children so a looping subshell (e.g. baseline)
   # cannot spawn a replacement child between child-kill and parent-kill.
-  kill -STOP "$pid" 2>/dev/null || :
+  if kill -STOP "$pid" 2>/dev/null; then
+    stopped=1
+  fi
   for child in $(/usr/bin/pgrep -P "$pid" 2>/dev/null); do
     child_lstart=$(pid_lstart "$child")
     [ -n "$child_lstart" ] && stop_tree "$child" "$child_lstart" "$pid"
   done
-  cur_lstart=$(pid_lstart "$pid")
-  [ "$cur_lstart" = "$expected_lstart" ] || return 0
+  # Direct unreaped child of THIS shell cannot have its PID recycled until wait(2) runs (B10-19).
+  if [ "$expected_ppid" = "$$" ]; then
+    kill -KILL "$pid" 2>/dev/null || :
+    return 0
+  fi
+  cur_lstart=$(pid_lstart_retry "$pid")
+  if [ -z "$cur_lstart" ]; then
+    # Transient identity lookup failure after SIGSTOP: NEVER leave the process frozen!
+    if [ "$stopped" -eq 1 ] && kill -0 "$pid" 2>/dev/null; then
+      kill -CONT "$pid" 2>/dev/null || :
+      [ -n "${safe:-}" ] && [ -d "${safe:-}" ] && echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
+    fi
+    return 0
+  fi
+  if [ "$cur_lstart" != "$expected_lstart" ]; then
+    return 0
+  fi
   if [ -n "$expected_ppid" ]; then
     cur_ppid=$(pid_ppid "$pid")
+    if [ -z "$cur_ppid" ]; then
+      if [ "$stopped" -eq 1 ] && kill -0 "$pid" 2>/dev/null; then
+        kill -CONT "$pid" 2>/dev/null || :
+        [ -n "${safe:-}" ] && [ -d "${safe:-}" ] && echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
+      fi
+      return 0
+    fi
     [ "$cur_ppid" = "$expected_ppid" ] || return 0
   fi
   kill -KILL "$pid" 2>/dev/null || :

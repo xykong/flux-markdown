@@ -6,6 +6,12 @@ if [[ $# -ne 1 || "$1" != /* || ! -f "$1" ]]; then
     exit 2
 fi
 HOST_DIR=$(mktemp -d "${TMPDIR:-/tmp}/flux-issue64-system-host.XXXXXX")
+cleanup() {
+    if [ "${FLUX_KEEP_QUICKLOOK_HOST:-0}" != "1" ] && [ -n "${HOST_DIR:-}" ] && [ -d "$HOST_DIR" ]; then
+        rm -rf "$HOST_DIR"
+    fi
+}
+trap cleanup EXIT
 HOST_APP="$HOST_DIR/Issue64QuickLookHost.app"
 mkdir -p "$HOST_APP/Contents/MacOS"
 python3 - "$HOST_APP" <<'PY'

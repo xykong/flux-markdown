@@ -3,9 +3,42 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+if [ -f "$SCRIPT_DIR/release-repo-guard.sh" ]; then
+    # shellcheck source=scripts/release-repo-guard.sh
+    source "$SCRIPT_DIR/release-repo-guard.sh"
+else
+    resolve_canonical_release_repo() {
+        local requested_repo="${RELEASE_TARGET_REPO:-xykong/flux-markdown}"
+        CANONICAL_TARGET_REPO=$(printf '%s' "$requested_repo" | tr '[:upper:]' '[:lower:]')
+        if [ "$CANONICAL_TARGET_REPO" != "xykong/flux-markdown" ]; then
+            echo "❌ Error: Alternate RELEASE_TARGET_REPO '$requested_repo' is unsupported; release distribution is canonical-only (xykong/flux-markdown)." >&2
+            return 1
+        fi
+        TARGET_REPO="xykong/flux-markdown"
+        export TARGET_REPO CANONICAL_TARGET_REPO
+    }
+    detach_dmg_mount_verified() {
+        local mount_point="$1" attempt=1
+        [ -n "$mount_point" ] && [ -d "$mount_point" ] || return 0
+        while [ "$attempt" -le 5 ]; do
+            if hdiutil detach "$mount_point" -quiet >/dev/null 2>&1; then
+                rmdir "$mount_point" 2>/dev/null || true
+                return 0
+            fi
+            sleep 0.4
+            attempt=$((attempt + 1))
+        done
+        if hdiutil detach -force "$mount_point" -quiet >/dev/null 2>&1; then
+            rmdir "$mount_point" 2>/dev/null || true
+            return 0
+        fi
+        echo "⚠️  Failed to detach DMG mount: $mount_point" >&2
+        return 1
+    }
+fi
 APPCAST_FILE="$PROJECT_ROOT/appcast.xml"
 EXPECTED_FEED_URL="${EXPECTED_FEED_URL:-https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml}"
-TARGET_REPO="${RELEASE_TARGET_REPO:-xykong/flux-markdown}"
+resolve_canonical_release_repo
 
 REQUIRE_PACKAGED_KEY="${APPCAST_REQUIRE_PACKAGED_KEY:-0}"
 REQUIRE_TAG_CHANGELOG="${APPCAST_REQUIRE_TAG_CHANGELOG:-0}"
@@ -74,8 +107,9 @@ TMP_WORK=""
 DMG_MOUNT=""
 cleanup() {
     if [ -n "$DMG_MOUNT" ] && [ -d "$DMG_MOUNT" ]; then
-        hdiutil detach "$DMG_MOUNT" -quiet >/dev/null 2>&1 || true
-        rmdir "$DMG_MOUNT" >/dev/null 2>&1 || true
+        if detach_dmg_mount_verified "$DMG_MOUNT"; then
+            DMG_MOUNT=""
+        fi
     fi
     if [ -n "$TMP_WORK" ] && [ -d "$TMP_WORK" ]; then
         rm -rf "$TMP_WORK"
@@ -209,8 +243,7 @@ if [ "$SHOULD_VERIFY_KEY" -eq 1 ]; then
         hdiutil attach "$DMG_FILE" -mountpoint "$DMG_MOUNT" -nobrowse -readonly -quiet
         PACKAGED_PLIST="$DMG_MOUNT/FluxMarkdown.app/Contents/Info.plist"
         VERIFY_PUBKEY=$(read_plist_sparkle_config "$PACKAGED_PLIST")
-        hdiutil detach "$DMG_MOUNT" -quiet >/dev/null 2>&1 || true
-        rmdir "$DMG_MOUNT" >/dev/null 2>&1 || true
+        detach_dmg_mount_verified "$DMG_MOUNT" || exit 1
         DMG_MOUNT=""
     else
         VERIFY_PUBKEY="$APPROVED_SOURCE_KEY"

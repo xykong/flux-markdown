@@ -50,24 +50,6 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
         git_run(root, 'config', 'user.email', 'test@example.com')
         git_run(root, 'config', 'user.name', 'Test Maintainer')
         git_run(root, 'remote', 'add', 'origin', 'https://github.com/xykong/flux-markdown.git')
-        (root / '.version').write_text(version + '\n', encoding='utf-8')
-        (root / 'CHANGELOG.md').write_text(f'## [Unreleased]\n_无待发布的变更_\n\n## [{version}] - 2026-12-22\n- Fix\n', encoding='utf-8')
-        (root / 'appcast.xml').write_text(
-            '<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>\n'
-            '<language>zh-CN</language>\n'
-            '<item><title>v1.0.0</title><sparkle:version>0</sparkle:version>'
-            '<sparkle:shortVersionString>1.0.0</sparkle:shortVersionString></item>\n'
-            '</channel></rss>\n',
-            encoding='utf-8',
-        )
-        git_run(root, 'add', '.version', 'CHANGELOG.md', 'appcast.xml')
-        git_run(root, 'commit', '-m', f'chore(release): bump version to {version}')
-        git_run(root, 'tag', f'v{version}')
-        tag_commit = git_run(root, 'rev-parse', f'refs/tags/v{version}^{{commit}}').stdout.strip()
-
-        notes = 'Release notes\n'
-        (root / 'release_notes_tmp.md').write_text(notes, encoding='utf-8')
-        (root / f'build/artifacts/release-notes-v{version}.md').write_text(notes, encoding='utf-8')
         (root / 'build/artifacts/FluxMarkdown.dmg').write_bytes(b'dmg-v1')
         tar_bytes = b'tar-v1'
         (root / f'build/artifacts/FluxMarkdown-{version}-macports-source.tar.gz').write_bytes(tar_bytes)
@@ -80,6 +62,24 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
             f'          size {len(tar_bytes)}\n',
             encoding='utf-8',
         )
+        (root / '.version').write_text(version + '\n', encoding='utf-8')
+        (root / 'CHANGELOG.md').write_text(f'## [Unreleased]\n_无待发布的变更_\n\n## [{version}] - 2026-12-22\n- Fix\n', encoding='utf-8')
+        (root / 'appcast.xml').write_text(
+            '<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>\n'
+            '<language>zh-CN</language>\n'
+            '<item><title>v1.0.0</title><sparkle:version>0</sparkle:version>'
+            '<sparkle:shortVersionString>1.0.0</sparkle:shortVersionString></item>\n'
+            '</channel></rss>\n',
+            encoding='utf-8',
+        )
+        git_run(root, 'add', '.version', 'CHANGELOG.md', 'appcast.xml', 'macports/Portfile')
+        git_run(root, 'commit', '-m', f'chore(release): bump version to {version}')
+        git_run(root, 'tag', f'v{version}')
+        tag_commit = git_run(root, 'rev-parse', f'refs/tags/v{version}^{{commit}}').stdout.strip()
+
+        notes = 'Release notes\n'
+        (root / 'release_notes_tmp.md').write_text(notes, encoding='utf-8')
+        (root / f'build/artifacts/release-notes-v{version}.md').write_text(notes, encoding='utf-8')
         prep = {
             'version': version,
             'tag': f'v{version}',
@@ -130,8 +130,17 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
             real_git = shutil.which('git')
             (root / 'bin/git').write_text(
                 f'#!/bin/bash\n'
-                f'if [ "$1" = "ls-remote" ]; then printf "%s\\trefs/tags/v1.0.1\\n" "{tag_commit}"; exit 0; fi\n'
-                f'if [ "$1" = "push" ]; then exit 0; fi\n'
+                f'if [ "$1" = "ls-remote" ]; then\n'
+                f'  if [[ " $* " == *" refs/heads/master"* ]]; then\n'
+                f'    if [ -f mock_remote_master_oid ]; then printf "%s\\trefs/heads/master\\n" "$(cat mock_remote_master_oid)"; else printf "%s\\trefs/heads/master\\n" "{tag_commit}"; fi\n'
+                f'    exit 0\n'
+                f'  fi\n'
+                f'  printf "%s\\trefs/tags/v1.0.1\\n" "{tag_commit}"; exit 0\n'
+                f'fi\n'
+                f'if [ "$1" = "push" ]; then\n'
+                f'  for a in "$@"; do if [[ "$a" == *:refs/heads/master ]]; then printf "%s" "${{a%%:refs/heads/master}}" > mock_remote_master_oid; fi; done\n'
+                f'  exit 0\n'
+                f'fi\n'
                 f'exec "{real_git}" "$@"\n',
                 encoding='utf-8',
             )
@@ -277,8 +286,8 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
             env = clean_git_env(PATH=f'{root / "bin"}:{os.environ["PATH"]}')
             res = subprocess.run(['/bin/bash', 'scripts/delete_release.sh', '1.0.1'], cwd=root, env=env, input='y\n', capture_output=True, text=True)
             self.assertNotEqual(res.returncode, 0)
-            rec_path = root / 'build/artifacts/delete-recovery-v1.0.1.json'
-            self.assertTrue(rec_path.is_file(), 'Partial delete must persist delete-recovery-v1.0.1.json')
+            rec_path = root / 'build/artifacts/delete-recovery-xykong_flux-markdown-v1.0.1.json'
+            self.assertTrue(rec_path.is_file(), 'Partial delete must persist repo-keyed delete-recovery-xykong_flux-markdown-v1.0.1.json')
             rec = json.loads(rec_path.read_text(encoding='utf-8'))
             self.assertEqual(rec['release_id'], 888)
             self.assertEqual(rec['steps']['github_release'], 'deleted')

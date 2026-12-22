@@ -46,6 +46,7 @@ private final class Round9MockGitHubProtocol: URLProtocol {
 final class Round9HostAppTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
     private var tempDirs: [URL] = []
+    private var createdDefaultSuites: [String] = []
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -57,6 +58,10 @@ final class Round9HostAppTests: XCTestCase {
     override func tearDownWithError() throws {
         Round9MockGitHubProtocol.reset()
         ErrorFeedback.alertPresenterForTesting = nil
+        for suite in createdDefaultSuites {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+        }
+        createdDefaultSuites.removeAll()
         for dir in tempDirs {
             try? FileManager.default.removeItem(at: dir)
         }
@@ -76,6 +81,7 @@ final class Round9HostAppTests: XCTestCase {
 
     private func makeIsolatedDefaults() -> UserDefaults {
         let suite = "com.xykong.Markdown.round9.\(UUID().uuidString)"
+        createdDefaultSuites.append(suite)
         let ud = UserDefaults(suiteName: suite)!
         ud.removePersistentDomain(forName: suite)
         return ud
@@ -245,14 +251,25 @@ final class Round9HostAppTests: XCTestCase {
 
         // Hold first write so we simulate: (1) unsaved report R added, (2) another session changes X on disk to A/C,
         // (3) user resolves X (stale A/B -> Keep A) and Y (Keep Y1).
+        // Always guarantee release + bounded semaphore wait so fixture setup failures never strand a worker (B10-37).
         let writeStarted = XCTestExpectation(description: "write started")
         let allowWrite = DispatchSemaphore(value: 0)
+        var allowWriteSignaled = false
+        var hookTimedOut = false
+        defer {
+            if !allowWriteSignaled {
+                allowWriteSignaled = true
+                allowWrite.signal()
+            }
+        }
         var hookedOnce = false
         controller.beforePersistWriteHook = {
             if !hookedOnce {
                 hookedOnce = true
                 writeStarted.fulfill()
-                allowWrite.wait()
+                if allowWrite.wait(timeout: .now() + 5.0) == .timedOut {
+                    hookTimedOut = true
+                }
             }
         }
 
@@ -277,35 +294,12 @@ final class Round9HostAppTests: XCTestCase {
         diskMutated.mergeRecoveredDiskHistory(diskBase)
         try diskMutated.save(to: file)
 
-        // Make R's initial write fail by pointing permissions or simply resolve X against A/B right now while disk has A/C.
-        // Release first write (merges R onto A/C -> succeeds or let's fail R first then trigger conflict!).
-        // Better: construct the exact H9-03 sequence deterministically!
+        allowWriteSignaled = true
         allowWrite.signal()
         await controller.waitForPersistenceForTesting()
+        XCTAssertFalse(hookTimedOut, "Persistence write hook timed out waiting for test release")
 
-        // Now test the exact H9-03 trigger:
-        // Fresh controller loaded with X:(A/B) and Y:(Y1/Y2)
-        let file2 = dir.appendingPathComponent("follow-up-2.json")
-        try base.save(to: file2)
-        let controller2 = FeedbackFollowUpController(file: file2, session: session, defaults: makeIsolatedDefaults())
-        let lockDir = dir.appendingPathComponent("unwritable", isDirectory: true)
-        try FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: true)
-
-        // Hold save for R while we update disk X to A/C, then resolve X(Keep A) + Y(Keep Y1) -> conflictChanged on X!
-        let holdSave = DispatchSemaphore(value: 0)
-        let hitHook = XCTestExpectation(description: "hit hook")
-        var didHold = false
-        controller2.beforePersistWriteHook = {
-            if !didHold {
-                didHold = true
-                hitHook.fulfill()
-                holdSave.wait()
-            }
-        }
-        // Make file2 read-only directory temporarily? No — even cleaner:
-        // Replace file2 with A/C directly while beforePersistWriteHook holds, then trigger conflict resolution on X.
-        controller2.beforePersistWriteHook = nil
-        // Fail R save first via unwritable file permission on file2's lock? Instead, use a temporary dir permission!
+        // Now test the exact H9-03 trigger deterministically via directory permission failure:
         let subDir = dir.appendingPathComponent("sub", isDirectory: true)
         try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
         let file3 = subDir.appendingPathComponent("follow-up-3.json")
@@ -674,12 +668,16 @@ final class Round9HostAppTests: XCTestCase {
     // MARK: - H9-16 & H9-30: Bounded async flush under held flock (preferences & follow-up)
 
     func testH9_16_And_H9_30_BoundedAsyncTerminationFlushDoesNotHangMainThread() async throws {
+        let standardLanguagesBefore = UserDefaults.standard.array(forKey: "AppleLanguages") as? [String]
         let dir = try makeTempDir("h9-16-30")
         let plistURL = dir.appendingPathComponent("prefs.plist")
         let store = SharedPreferenceStore(fileURL: plistURL)
+        // B10-23: Use a non-language preference (`baseFontSize`) to dirty the shared store so
+        // `LocalizationManager.applyAppleLanguages` never mutates `UserDefaults.standard`.
         let pref = AppearancePreference(sharedStore: store, localStore: makeIsolatedDefaults(), migrateFromAppGroup: false, history: nil, reportSaveFailures: false)
-        pref.uiLanguage = "fr"
+        pref.baseFontSize = 22
         XCTAssertTrue(pref.hasPendingSharedPreferenceWrites)
+        XCTAssertEqual(UserDefaults.standard.array(forKey: "AppleLanguages") as? [String], standardLanguagesBefore)
 
         // Hold cross-process flock on prefs.plist.lock so writer blocks!
         let lockURL = dir.appendingPathComponent(".prefs.plist.lock")

@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/release-repo-guard.sh
+source "$SCRIPT_DIR/release-repo-guard.sh"
+
 OFFICIAL_CASK_FILE="../homebrew-tap/Drafts/flux-markdown-official.rb"
 VERSION_FILE=".version"
 LOCAL_DMG_PATH="build/artifacts/FluxMarkdown.dmg"
@@ -54,13 +58,21 @@ EXPECTED_BUILD=$(echo "$VERSION" | cut -d'.' -f3)
 
 WORK_DIR=$(mktemp -d)
 MOUNT_DIR=""
+KEEP_WORK_ON_EXIT=0
 cleanup() {
+    local detach_ok=true
     if [ -n "$MOUNT_DIR" ] && [ -d "$MOUNT_DIR" ]; then
-        hdiutil detach "$MOUNT_DIR" -quiet >/dev/null 2>&1 || true
-        rmdir "$MOUNT_DIR" >/dev/null 2>&1 || true
+        if detach_dmg_mount_verified "$MOUNT_DIR"; then
+            MOUNT_DIR=""
+        else
+            detach_ok=false
+        fi
     fi
-    if [ "$CHECK_ONLY" -eq 1 ] && [ -d "$WORK_DIR" ]; then
+    if [ "$KEEP_WORK_ON_EXIT" -eq 0 ] && [ "$detach_ok" = true ] && [ -d "$WORK_DIR" ]; then
         rm -rf "$WORK_DIR"
+    elif [ -d "$WORK_DIR" ]; then
+        echo "📝 Retained temporary Homebrew submission directory: $WORK_DIR" >&2
+        echo "   Cleanup: rm -rf $(printf '%q' "$WORK_DIR")" >&2
     fi
 }
 trap cleanup EXIT
@@ -241,8 +253,7 @@ if ! xcrun stapler validate "$APP_PATH" >/dev/null 2>&1 && ! xcrun stapler valid
     exit 1
 fi
 
-hdiutil detach "$MOUNT_DIR" -quiet
-rmdir "$MOUNT_DIR"
+detach_dmg_mount_verified "$MOUNT_DIR" || { echo "❌ Failed to detach DMG mount: $MOUNT_DIR" >&2; exit 1; }
 MOUNT_DIR=""
 echo "✅ Bundle identity, Developer ID signature, Gatekeeper, and notarization ticket verified"
 
@@ -289,46 +300,84 @@ fi
 git fetch upstream master
 
 BRANCH="add-flux-markdown-${CASK_VERSION}"
-git checkout -B "$BRANCH" upstream/master
+# B10-15: Inspect existing open PR & fork branch before rebuilding so a failure between push and PR
+# creation resumes idempotently without non-fast-forward rejection or duplicate PRs.
+EXISTING_PR_URL=$(gh pr list --repo Homebrew/homebrew-cask --head "${GITHUB_USER}:${BRANCH}" --state open --json url --jq '.[0].url // ""' 2>/dev/null || true)
+if [ -n "$EXISTING_PR_URL" ]; then
+    echo "✅ Open Homebrew PR already exists for ${GITHUB_USER}:${BRANCH}: $EXISTING_PR_URL"
+    exit 0
+fi
 
-mkdir -p Casks/f
-cp "$FROZEN_CASK" "Casks/f/flux-markdown.rb"
+KEEP_WORK_ON_EXIT=1
+REUSE_REMOTE_BRANCH=0
+if [ -n "$(git ls-remote --heads origin "$BRANCH")" ]; then
+    echo "ℹ️  Found existing fork branch origin/$BRANCH; verifying whether it matches the checked cask..."
+    git fetch origin "$BRANCH"
+    REMOTE_BRANCH_OID=$(git rev-parse --verify FETCH_HEAD)
+    if ! git merge-base --is-ancestor upstream/master "$REMOTE_BRANCH_OID" 2>/dev/null; then
+        echo "❌ Existing fork branch origin/$BRANCH ($REMOTE_BRANCH_OID) is not based on upstream/master; inspect or delete it manually before retrying." >&2
+        exit 1
+    fi
+    REMOTE_MERGES=$(git rev-list --merges "upstream/master..${REMOTE_BRANCH_OID}")
+    REMOTE_DIFF_FILES=$(git diff --name-only "upstream/master..${REMOTE_BRANCH_OID}")
+    if [ -n "$REMOTE_MERGES" ] || [ "$REMOTE_DIFF_FILES" != "Casks/f/flux-markdown.rb" ]; then
+        echo "❌ Existing fork branch origin/$BRANCH has divergent commits/files (files='$REMOTE_DIFF_FILES'); inspect or delete it manually before retrying." >&2
+        exit 1
+    fi
+    REMOTE_CASK_TMP="$WORK_DIR/remote-branch-cask.rb"
+    git show "${REMOTE_BRANCH_OID}:Casks/f/flux-markdown.rb" > "$REMOTE_CASK_TMP"
+    if ! cmp -s "$FROZEN_CASK" "$REMOTE_CASK_TMP"; then
+        echo "❌ Existing fork branch origin/$BRANCH contains different Casks/f/flux-markdown.rb bytes than the verified frozen cask; inspect or delete it manually before retrying." >&2
+        exit 1
+    fi
+    git checkout -B "$BRANCH" "$REMOTE_BRANCH_OID"
+    REUSE_REMOTE_BRANCH=1
+    echo "✅ Reusing verified fork branch origin/$BRANCH ($REMOTE_BRANCH_OID); proceeding directly to PR creation."
+fi
 
-echo ""
-echo "📄 Cask to be submitted:"
-echo "─────────────────────────────────"
-cat Casks/f/flux-markdown.rb
-echo "─────────────────────────────────"
-echo ""
+if [ "$REUSE_REMOTE_BRANCH" -eq 0 ]; then
+    git checkout -B "$BRANCH" upstream/master
 
-brew style Casks/f/flux-markdown.rb
-echo "✅ Final style check passed"
-brew audit --cask --new --online Casks/f/flux-markdown.rb
-echo "✅ Online cask audit passed"
-echo ""
+    mkdir -p Casks/f
+    cp "$FROZEN_CASK" "Casks/f/flux-markdown.rb"
+
+    echo ""
+    echo "📄 Cask to be submitted:"
+    echo "─────────────────────────────────"
+    cat Casks/f/flux-markdown.rb
+    echo "─────────────────────────────────"
+    echo ""
+
+    brew style Casks/f/flux-markdown.rb
+    echo "✅ Final style check passed"
+    brew audit --cask --new --online Casks/f/flux-markdown.rb
+    echo "✅ Online cask audit passed"
+    echo ""
+
+    # Verify byte-for-byte identity against frozen checked cask and clean single-file PR diff against upstream/master.
+    cmp -s "$FROZEN_CASK" Casks/f/flux-markdown.rb || {
+        echo "❌ Error: Staged cask differs from verified frozen snapshot; aborting." >&2
+        exit 1
+    }
+
+    git add -- Casks/f/flux-markdown.rb
+    git commit --only -m "Add flux-markdown" -- Casks/f/flux-markdown.rb
+
+    COMMIT_OID=$(git rev-parse --verify HEAD)
+    COMMIT_COUNT=$(git rev-list --count "upstream/master..${COMMIT_OID}")
+    DIFF_FILES=$(git diff --name-only "upstream/master..${COMMIT_OID}")
+    if [ "$COMMIT_COUNT" != "1" ] || [ "$DIFF_FILES" != "Casks/f/flux-markdown.rb" ]; then
+        echo "❌ Error: Submission branch diff against upstream/master is unexpected (commits=$COMMIT_COUNT, files='$DIFF_FILES'); aborting push." >&2
+        exit 1
+    fi
+
+    git push origin "${COMMIT_OID}:refs/heads/${BRANCH}"
+fi
 
 INSTALL_CHECK_MARK=" "
 if [ "${HOMEBREW_INSTALL_VERIFIED:-0}" = "1" ]; then
     INSTALL_CHECK_MARK="x"
 fi
-
-# Verify byte-for-byte identity against frozen checked cask and clean single-file PR diff against upstream/master.
-cmp -s "$FROZEN_CASK" Casks/f/flux-markdown.rb || {
-    echo "❌ Error: Staged cask differs from verified frozen snapshot; aborting." >&2
-    exit 1
-}
-
-git add -- Casks/f/flux-markdown.rb
-git commit --only -m "Add flux-markdown" -- Casks/f/flux-markdown.rb
-
-COMMIT_COUNT=$(git rev-list --count upstream/master..HEAD)
-DIFF_FILES=$(git diff --name-only upstream/master..HEAD)
-if [ "$COMMIT_COUNT" != "1" ] || [ "$DIFF_FILES" != "Casks/f/flux-markdown.rb" ]; then
-    echo "❌ Error: Submission branch diff against upstream/master is unexpected (commits=$COMMIT_COUNT, files='$DIFF_FILES'); aborting push." >&2
-    exit 1
-fi
-
-git push origin "$BRANCH"
 
 echo ""
 echo "🚀 Creating PR to Homebrew/homebrew-cask..."

@@ -23,6 +23,10 @@ def clean_git_env(**extra: str) -> dict:
         k: v for k, v in os.environ.items()
         if not k.startswith('GIT_') and not k.startswith('FLUX_') and k != 'RELEASE_TARGET_REPO'
     }
+    # B10-36: Isolate system/global git config (e.g. gpgSign/hooks) and disable interactive prompts.
+    env['GIT_CONFIG_GLOBAL'] = '/dev/null'
+    env['GIT_CONFIG_NOSYSTEM'] = '1'
+    env['GIT_TERMINAL_PROMPT'] = '0'
     env['LC_ALL'] = 'C'
     env.update(extra)
     return env
@@ -206,7 +210,7 @@ class Round9ScriptsHardeningTests(unittest.TestCase):
                 cwd=root, env=env, input='y\n', capture_output=True, text=True, timeout=30,
             )
             self.assertNotEqual(res.returncode, 0, '502 containing "Not Found" must NOT be treated as HTTP 404')
-            rec = json.loads((root / 'build/artifacts/delete-recovery-v1.0.1.json').read_text(encoding='utf-8'))
+            rec = json.loads((root / 'build/artifacts/delete-recovery-xykong_flux-markdown-v1.0.1.json').read_text(encoding='utf-8'))
             self.assertEqual(rec['steps']['github_release'], 'unknown')
             git_lines = git_log.read_text(encoding='utf-8').splitlines()
             self.assertFalse(any(l.startswith('push ') for l in git_lines), f'Must not delete remote tag on 502: {git_lines}')
@@ -221,8 +225,8 @@ class Round9ScriptsHardeningTests(unittest.TestCase):
             # Remove local tag so ONLY remote annotated tag exists (B9-19)!
             git_run(root, 'tag', '-d', 'v1.0.1')
 
-            # Seed an earlier completed recovery log for release ID 888 (B9-18).
-            rec_path = root / 'build/artifacts/delete-recovery-v1.0.1.json'
+            # Seed an earlier completed recovery log for release ID 888 (B9-18, B10-11).
+            rec_path = root / 'build/artifacts/delete-recovery-xykong_flux-markdown-v1.0.1.json'
             rec_path.write_text(json.dumps({
                 'version': '1.0.1',
                 'tag': 'v1.0.1',
@@ -269,7 +273,7 @@ class Round9ScriptsHardeningTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
             # B9-18: Old ID 888 log archived separately; fresh active log records ID 999's exact body!
-            archived = list((root / 'build/artifacts').glob('delete-recovery-v1.0.1-id888-*.json'))
+            archived = list((root / 'build/artifacts').glob('delete-recovery-xykong_flux-markdown-v1.0.1-id888-*.json'))
             self.assertEqual(len(archived), 1, 'Previous release ID 888 recovery log must be archived separately')
             self.assertEqual(json.loads(archived[0].read_text(encoding='utf-8'))['release_body'], 'OLD BODY 888')
             active = json.loads(rec_path.read_text(encoding='utf-8'))
@@ -590,17 +594,19 @@ class Round9ScriptsHardeningTests(unittest.TestCase):
                 else:
                     self.assertNotIn('Existing editor preferences preserved.', r.stdout)
 
-            # B9-23: Rollback with >256 KiB `defaults domains` stdout MUST NOT deadlock NSPipe,
-            # must complete rollback without JXA error, and must release lock!
-            domains_ran_marker = tmp / 'defaults-domains-ran'
+            # B9-23 & B10-26: Record ordered mock calls and verify JXA ledger rollback executes
+            # `export ... ql-ledger-live.plist` immediately followed by >256 KiB `domains`, emits
+            # no rollback warning, and releases the REAL `.flux-install.flock`!
+            calls_log = tmp / 'defaults-calls.log'
             large_domains_defaults = shims / 'defaults-huge'
             large_domains_defaults.write_text(
                 '#!/usr/bin/env python3\n'
                 'import pathlib, sys\n'
-                f'marker = pathlib.Path({str(domains_ran_marker)!r})\n'
+                f'log = pathlib.Path({str(calls_log)!r})\n'
+                'with log.open("a", encoding="utf-8") as fh:\n'
+                '    fh.write(" ".join(sys.argv[1:]) + "\\n")\n'
                 'cmd = sys.argv[1] if len(sys.argv) > 1 else ""\n'
                 'if cmd == "domains":\n'
-                '    marker.write_text("ok", encoding="utf-8")\n'
                 '    sys.stdout.write(", ".join(f"com.example.domain{i}" for i in range(15000)) + "\\n")\n'
                 '    sys.exit(0)\n'
                 'if cmd == "export":\n'
@@ -633,10 +639,21 @@ class Round9ScriptsHardeningTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=20,
             )
             self.assertEqual(r_huge.returncode, 42, r_huge.stdout + r_huge.stderr)
-            self.assertTrue(domains_ran_marker.exists(), f'JXA rollback must actually execute `defaults domains`: {r_huge.stderr}')
+            ordered_calls = calls_log.read_text(encoding='utf-8').splitlines()
+            ledger_export_idxs = [i for i, line in enumerate(ordered_calls) if 'export ' in line and 'ql-ledger-live.plist' in line]
+            self.assertTrue(ledger_export_idxs, f'Expected JXA ledger export call to ql-ledger-live.plist in {ordered_calls}')
+            first_ledger_idx = ledger_export_idxs[0]
+            self.assertGreater(len(ordered_calls), first_ledger_idx + 1)
+            self.assertEqual(ordered_calls[first_ledger_idx + 1], 'domains', f'Expected large domains call right after ql-ledger-live.plist export: {ordered_calls}')
             self.assertNotIn('execution error', r_huge.stderr)
-            self.assertNotIn('Could not restore', r_huge.stderr)
-            self.assertFalse((apps / '.flux-install.lock').exists(), 'Installer lock must be released after rollback')
+            self.assertNotIn('Quick Look preference recovery failed', r_huge.stderr)
+            # Verify the ACTUAL advisory lock `.flux-install.flock` can be acquired non-blockingly after exit (B10-26).
+            import fcntl
+            flock_path = apps / '.flux-install.flock'
+            self.assertTrue(flock_path.is_file(), 'Expected real advisory lock file .flux-install.flock')
+            with flock_path.open('r+b') as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     # MARK: - B9-24: prepare-acceptance-app stages atomically and leaves no partial output on failure
 

@@ -388,7 +388,8 @@ jobs:
                     }
                   }
                 }
-                // Links `[label](dest "title")` / `[label][ref]`: keep ONLY parsed visible label text.
+                // Links `[label](dest "title")`, `[label][ref]`, and defined shortcut `[label]`
+                // (with `[label]: dest`): keep ONLY parsed visible label text (B10-21).
                 if (ch === '[') {
                   const closeBracket = findMatchingBracket(paragraph, i);
                   if (closeBracket !== -1) {
@@ -404,6 +405,13 @@ jobs:
                       if (refEnd !== -1) {
                         out += extractInlineProse(paragraph.slice(i + 1, closeBracket));
                         i = refEnd + 1;
+                        continue;
+                      }
+                    } else {
+                      const shortcutLabel = normalizeRefLabel(paragraph.slice(i + 1, closeBracket));
+                      if (shortcutLabel && definedRefLabels.has(shortcutLabel)) {
+                        out += extractInlineProse(paragraph.slice(i + 1, closeBracket));
+                        i = closeBracket + 1;
                         continue;
                       }
                     }

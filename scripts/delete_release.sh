@@ -244,35 +244,56 @@ fi
 # appears for the same version, archive the previous recovery log and start a fresh chain so the new
 # release's body/assets/tags are never dropped or mixed with the old record (B9-18, B9-19).
 mkdir -p build/artifacts
-DELETE_RECOVERY_FILE="build/artifacts/delete-recovery-v${VERSION}.json"
+SAFE_DELETE_REPO=$(printf '%s' "$CANONICAL_TARGET_REPO" | tr -c 'a-z0-9._-' '_')
+DELETE_RECOVERY_FILE="build/artifacts/delete-recovery-${SAFE_DELETE_REPO}-v${VERSION}.json"
+LEGACY_RECOVERY_FILE="build/artifacts/delete-recovery-v${VERSION}.json"
 DELETE_ATTEMPT_ID=$(python3 -c 'import datetime, uuid; print(datetime.datetime.utcnow().strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8])')
 update_delete_recovery() {
     local gh_status="$1"
     local remote_tag_status="$2"
     local local_tag_status="$3"
     local note="${4:-}"
-    python3 - "$DELETE_RECOVERY_FILE" "$VERSION" "$TAG" "$TARGET_REPO" "${RELEASE_ID:-}" "${RELEASE_DRAFT:-}" "${RECHECK_JSON:-}" "${REMOTE_TAG_OID:-}" "${REMOTE_TAG_COMMIT:-}" "${LOCAL_TAG_OID:-}" "${LOCAL_TAG_COMMIT:-}" "$gh_status" "$remote_tag_status" "$local_tag_status" "$DELETE_ATTEMPT_ID" "$note" <<'PY_DEL_REC'
+    python3 - "$DELETE_RECOVERY_FILE" "$LEGACY_RECOVERY_FILE" "$SAFE_DELETE_REPO" "$VERSION" "$TAG" "$TARGET_REPO" "${RELEASE_ID:-}" "${RELEASE_DRAFT:-}" "${RECHECK_JSON:-}" "${REMOTE_TAG_OID:-}" "${REMOTE_TAG_COMMIT:-}" "${LOCAL_TAG_OID:-}" "${LOCAL_TAG_COMMIT:-}" "$gh_status" "$remote_tag_status" "$local_tag_status" "$DELETE_ATTEMPT_ID" "$note" <<'PY_DEL_REC'
 import datetime, json, os, shutil, sys, tempfile
 from pathlib import Path
 
 (
-    out_path, version, tag, repo, rid, draft, rel_json,
+    out_path, legacy_path, safe_repo, version, tag, repo, rid, draft, rel_json,
     remote_oid, remote_commit, local_oid, local_commit, gh_st, rt_st, lt_st, attempt_id, note
-) = sys.argv[1:17]
+) = sys.argv[1:19]
 
 target = Path(out_path)
+legacy = Path(legacy_path)
+
+# B10-11: Stop BEFORE any mutation if a previously present recovery journal cannot be decoded or
+# attributed to this exact (repo, version), preserving its exact original bytes on disk.
 existing = None
-if target.is_file():
+for candidate in (target, legacy):
+    if not candidate.is_file():
+        continue
     try:
-        parsed_existing = json.loads(target.read_text(encoding="utf-8"))
-        if (
-            isinstance(parsed_existing, dict)
-            and str(parsed_existing.get("repo") or "").lower() == repo.lower()
-            and parsed_existing.get("version") == version
-        ):
-            existing = parsed_existing
-    except Exception:
-        existing = None
+        parsed_existing = json.loads(candidate.read_text(encoding="utf-8"))
+    except Exception as exc:
+        sys.exit(
+            f"❌ Existing deletion recovery journal {candidate} is damaged/undecodable ({exc}); "
+            f"preserving original bytes and aborting before any mutation."
+        )
+    if not isinstance(parsed_existing, dict):
+        sys.exit(
+            f"❌ Existing deletion recovery journal {candidate} is not a JSON object; "
+            f"preserving original bytes and aborting before any mutation."
+        )
+    rec_repo = str(parsed_existing.get("repo") or "").strip().lower()
+    rec_ver = parsed_existing.get("version")
+    if rec_repo != repo.lower() or rec_ver != version:
+        sys.exit(
+            f"❌ Existing deletion recovery journal {candidate} belongs to ({rec_repo or '<unknown>'}, v{rec_ver}) "
+            f"rather than ({repo.lower()}, v{version}); preserving original bytes and aborting before any mutation."
+        )
+    if candidate == target:
+        existing = parsed_existing
+    elif existing is None:
+        existing = parsed_existing
 
 body = ""
 assets = []
@@ -306,17 +327,37 @@ cur_snapshot = {
     "local_tag_commit": cur_local_commit,
 }
 
-# Detect recreated release with a DIFFERENT release_id for the same version (B9-18):
-# archive the earlier chain intact and open a brand-new chain for the new release ID.
+# B10-10: Detect a new release/tag incarnation and archive the prior chain intact whenever:
+# - a different numeric release_id appears, OR
+# - a real release_id appears after a tag-only recovery chain (prev_id is None), OR
+# - remote/local tag OID or peeled commit changes from the recorded incarnation!
 if existing is not None:
-    prev_id = existing.get("release_id")
-    if prev_id is not None and cur_release_id is not None and prev_id != cur_release_id:
-        archive_path = target.parent / f"delete-recovery-v{version}-id{prev_id}-{attempt_id}.json"
+    prev_snap = existing.get("initial_snapshot") if isinstance(existing.get("initial_snapshot"), dict) else {}
+    prev_id = existing.get("release_id") if existing.get("release_id") is not None else prev_snap.get("release_id")
+    prev_rt_oid = existing.get("remote_tag_oid") or prev_snap.get("remote_tag_oid")
+    prev_rt_commit = existing.get("remote_tag_commit") or prev_snap.get("remote_tag_commit")
+    prev_lt_oid = existing.get("local_tag_oid") or prev_snap.get("local_tag_oid")
+    prev_lt_commit = existing.get("local_tag_commit") or prev_snap.get("local_tag_commit")
+
+    new_incarnation = (
+        (prev_id is not None and cur_release_id is not None and prev_id != cur_release_id)
+        or (prev_id is None and cur_release_id is not None)
+        or (prev_rt_oid is not None and cur_remote_oid is not None and prev_rt_oid != cur_remote_oid)
+        or (prev_rt_commit is not None and cur_remote_commit is not None and prev_rt_commit != cur_remote_commit)
+        or (prev_lt_oid is not None and cur_local_oid is not None and prev_lt_oid != cur_local_oid)
+        or (prev_lt_commit is not None and cur_local_commit is not None and prev_lt_commit != cur_local_commit)
+    )
+    if new_incarnation:
+        label = f"id{prev_id}" if prev_id is not None else "tagonly"
+        archive_path = target.parent / f"delete-recovery-{safe_repo}-v{version}-{label}-{attempt_id}.json"
         if not archive_path.exists():
-            shutil.copyfile(target, archive_path)
+            src_to_archive = target if target.is_file() else legacy
+            if src_to_archive.is_file():
+                shutil.copyfile(src_to_archive, archive_path)
         existing = None
 
-# Preserve immutable pre-deletion snapshot captured on an earlier attempt for this same deletion chain (B8-02).
+# Preserve immutable pre-deletion snapshot for this incarnation and merge last-known non-null
+# fields across partial retries so a tag-only retry NEVER resets release_id/body/assets to null/empty (B8-02, B10-10).
 if existing is not None:
     initial_snapshot = existing.get("initial_snapshot")
     if not isinstance(initial_snapshot, dict):
@@ -330,14 +371,23 @@ if existing is not None:
             "local_tag_oid": existing.get("local_tag_oid"),
             "local_tag_commit": existing.get("local_tag_commit"),
         }
-    final_release_id = initial_snapshot.get("release_id") if initial_snapshot.get("release_id") is not None else cur_release_id
-    final_release_draft = initial_snapshot.get("release_draft") if initial_snapshot.get("release_draft") is not None else cur_release_draft
-    final_release_body = initial_snapshot.get("release_body") if initial_snapshot.get("release_id") is not None else (initial_snapshot.get("release_body") or body)
-    final_release_assets = initial_snapshot.get("release_assets") if initial_snapshot.get("release_id") is not None else (initial_snapshot.get("release_assets") or assets)
-    final_remote_oid = initial_snapshot.get("remote_tag_oid") or cur_remote_oid
-    final_remote_commit = initial_snapshot.get("remote_tag_commit") or cur_remote_commit
-    final_local_oid = initial_snapshot.get("local_tag_oid") or cur_local_oid
-    final_local_commit = initial_snapshot.get("local_tag_commit") or cur_local_commit
+
+    def first_non_null(*vals):
+        for v in vals:
+            if v is not None:
+                return v
+        return None
+
+    final_release_id = first_non_null(existing.get("release_id"), initial_snapshot.get("release_id"), cur_release_id)
+    final_release_draft = first_non_null(existing.get("release_draft"), initial_snapshot.get("release_draft"), cur_release_draft)
+    existing_body = existing.get("release_body") or initial_snapshot.get("release_body") or ""
+    final_release_body = existing_body if (existing.get("release_id") is not None or initial_snapshot.get("release_id") is not None or existing_body) else body
+    existing_assets = existing.get("release_assets") if existing.get("release_assets") else (initial_snapshot.get("release_assets") or [])
+    final_release_assets = existing_assets if (existing.get("release_id") is not None or initial_snapshot.get("release_id") is not None or existing_assets) else assets
+    final_remote_oid = first_non_null(existing.get("remote_tag_oid"), initial_snapshot.get("remote_tag_oid"), cur_remote_oid)
+    final_remote_commit = first_non_null(existing.get("remote_tag_commit"), initial_snapshot.get("remote_tag_commit"), cur_remote_commit)
+    final_local_oid = first_non_null(existing.get("local_tag_oid"), initial_snapshot.get("local_tag_oid"), cur_local_oid)
+    final_local_commit = first_non_null(existing.get("local_tag_commit"), initial_snapshot.get("local_tag_commit"), cur_local_commit)
 
     prior_steps = existing.get("steps") if isinstance(existing.get("steps"), dict) else {}
     effective_gh_st = "deleted" if (gh_st == "skipped" and prior_steps.get("github_release") == "deleted") else gh_st

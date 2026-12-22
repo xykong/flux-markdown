@@ -1,3 +1,5 @@
+import AppKit
+import WebKit
 import XCTest
 
 @MainActor
@@ -101,7 +103,7 @@ final class ThemeSwitchRenderModeTests: XCTestCase {
         XCTAssertFalse(js.contains("updateTheme"))
     }
 
-    func testDiskReloadRefreshesAllowlistWhenReferencedImagesAppearLaterWithoutMarkdownEdits() throws {
+    func testDiskReloadRefreshesAllowlistWhenReferencedImagesAppearLaterWithoutMarkdownEdits() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("flux-reload-images-\(UUID().uuidString)", isDirectory: true)
             .resolvingSymlinksInPath()
@@ -125,40 +127,62 @@ final class ThemeSwitchRenderModeTests: XCTestCase {
         """
         try markdown.write(to: docURL, atomically: true, encoding: .utf8)
 
+        // B10-38: Drive the REAL production MarkdownWebView.Coordinator + LocalSchemeHandler +
+        // reloadFromDisk path so broken reload wiring or missing allowlist updates are caught directly.
         let handler = LocalSchemeHandler()
-        handler.baseDirectory = tempDir
-        handler.allowedFileURLs = MarkdownImageDataCollector.referencedLocalImageURLs(
-            from: docURL,
+        let config = WKWebViewConfiguration()
+        config.setURLSchemeHandler(handler, forURLScheme: "local-md")
+        let webView = NativeMagnifyingWebView(frame: NSRect(x: 0, y: 0, width: 640, height: 480), configuration: config)
+        let coordinator = MarkdownWebView.Coordinator()
+        coordinator.currentWebView = webView
+        coordinator.seedCommittedRenderForThemeTesting(
+            webView: webView,
             content: markdown,
-            absoluteImageFolders: [tempDir]
+            fileURL: docURL,
+            appearanceMode: .light,
+            resolvedTheme: "light"
         )
 
+        var recordedRenderScripts: [String] = []
+        var recordedThemeCalls = 0
+        coordinator.themeJavaScriptEvaluatorForTesting = { _, cb in
+            recordedThemeCalls += 1
+            cb(nil, nil)
+        }
+        coordinator.renderJavaScriptEvaluatorForTesting = { script, cb in
+            recordedRenderScripts.append(script)
+            cb(.success(["status": "completed", "hasInlineError": false]))
+        }
+
+        // Initial production disk reload with only img01 present.
+        let firstDone = expectation(description: "first production disk reload")
+        coordinator.triggerReloadFromDiskForTesting(url: docURL, force: true) { ok in
+            XCTAssertEqual(ok, true)
+            firstDone.fulfill()
+        }
+        await fulfillment(of: [firstDone], timeout: 5.0)
+        XCTAssertEqual(recordedRenderScripts.count, 1)
+        XCTAssertTrue(recordedRenderScripts[0].contains("window.renderMarkdown("))
         XCTAssertNotNil(handler.resolveContainedFileURL(from: URL(string: "local-md://\(img1URL.path)?v=1")!))
         XCTAssertNil(handler.resolveContainedFileURL(from: URL(string: "local-md://\(img2URL.path)?v=1")!))
         XCTAssertNil(handler.resolveContainedFileURL(from: URL(string: "local-md://\(img3URL.path)?v=1")!))
 
-        // Later img02 and img03 finish writing while the markdown text stays identical.
+        // Later img02 and img03 finish writing while the Markdown text stays IDENTICAL.
         try pngHeader.write(to: img2URL)
         try pngHeader.write(to: img3URL)
 
-        let useFastPath = RenderExecutionPolicy.shouldUseThemeOnlyFastPath(
-            forceFullRender: RenderExecutionPolicy.diskReloadForcesFullRender,
-            isPreviewMode: true,
-            wasPreviewMode: true,
-            renderingPositionContent: false,
-            contentUnchanged: true,
-            fileURLUnchanged: true,
-            truncatedUnchanged: true,
-            featuresUnchanged: baseFeatures == baseFeatures,
-            presentationUnchanged: true
-        )
-        XCTAssertFalse(useFastPath)
+        // Production reload MUST bypass the theme-only fast path, update LocalSchemeHandler itself,
+        // and request a full window.renderMarkdown(...) without the test touching handler.allowedFileURLs!
+        let secondDone = expectation(description: "second production disk reload")
+        coordinator.triggerReloadFromDiskForTesting(url: docURL, force: true) { ok in
+            XCTAssertEqual(ok, true)
+            secondDone.fulfill()
+        }
+        await fulfillment(of: [secondDone], timeout: 5.0)
 
-        handler.allowedFileURLs = MarkdownImageDataCollector.referencedLocalImageURLs(
-            from: docURL,
-            content: markdown,
-            absoluteImageFolders: [tempDir]
-        )
+        XCTAssertEqual(recordedThemeCalls, 0, "Disk reload with unchanged Markdown must NOT take theme-only fast path")
+        XCTAssertEqual(recordedRenderScripts.count, 2, "Disk reload must invoke full renderMarkdown a second time")
+        XCTAssertTrue(recordedRenderScripts[1].contains("window.renderMarkdown("))
         XCTAssertNotNil(handler.resolveContainedFileURL(from: URL(string: "local-md://\(img1URL.path)?v=2")!))
         XCTAssertNotNil(handler.resolveContainedFileURL(from: URL(string: "local-md://\(img2URL.path)?v=2")!))
         XCTAssertNotNil(handler.resolveContainedFileURL(from: URL(string: "local-md://\(img3URL.path)?v=2")!))

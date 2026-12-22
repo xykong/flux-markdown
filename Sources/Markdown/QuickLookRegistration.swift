@@ -951,16 +951,64 @@ enum QuickLookRegistration {
             result.errors += performRoleAwareRestore(targets: hijackedToRestore)
         }
 
-        if result.errors.isEmpty {
-            let pluginCommands: [(String, String, [String])] = [
-                ("extension-add", "/usr/bin/pluginkit", ["-a", extensionURL.path]),
-                ("extension-enable", "/usr/bin/pluginkit", ["-e", "use", "-i", identifier])
+        let ledgerPath = ProcessInfo.processInfo.environment["FLUX_QL_CHANGE_LEDGER"]
+        var priorPluginElection: String = "unknown"
+        var ledgerPluginElectionWritten = false
+        var ledgerPriorOrder: [String]? = nil
+        var ledgerPriorFlag: Bool? = nil
+        var ledgerTargetOrder: [String] = []
+        var ledgerOrderWritten = false
+        var ledgerFlagWritten = false
+
+        func parsePluginElection(_ output: String) -> String {
+            let matching = output.components(separatedBy: .newlines).filter { $0.contains(identifier) }
+            guard !matching.isEmpty else { return "absent" }
+            let exact = matching.filter { $0.contains(extensionURL.path) }
+            let targetLines = exact.isEmpty ? matching : exact
+            let hasDisabled = targetLines.contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("-") }
+            let hasEnabled = targetLines.contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("+") }
+            if hasDisabled && !hasEnabled { return "disabled" }
+            if hasEnabled && !hasDisabled { return "enabled" }
+            if hasDisabled { return "disabled" }
+            return "default"
+        }
+
+        func writeUnifiedChangeLedger() -> Bool {
+            guard let ledgerPath, !ledgerPath.isEmpty else { return true }
+            var payload: [String: Any] = [
+                "hasPreDisplayOrder": ledgerPriorOrder != nil,
+                "hasPreUserHasOrdered": ledgerPriorFlag != nil,
+                "wroteDisplayOrder": ledgerOrderWritten,
+                "wroteUserHasOrdered": ledgerFlagWritten,
+                "priorPluginElection": priorPluginElection,
+                "wrotePluginElection": ledgerPluginElectionWritten,
             ]
-            for (step, executable, args) in pluginCommands {
-                let command = runner(executable, args)
-                if command.status != 0 {
-                    result.errors.append("\(step):\(command.status)")
-                    break
+            if let ledgerPriorOrder { payload["preDisplayOrder"] = ledgerPriorOrder }
+            if let ledgerPriorFlag { payload["preUserHasOrdered"] = ledgerPriorFlag }
+            if ledgerOrderWritten { payload["writtenDisplayOrder"] = ledgerTargetOrder }
+            if ledgerFlagWritten { payload["writtenUserHasOrdered"] = true }
+            guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+                return false
+            }
+            return (try? data.write(to: URL(fileURLWithPath: ledgerPath), options: .atomic)) != nil
+        }
+
+        if result.errors.isEmpty {
+            let addCmd = runner("/usr/bin/pluginkit", ["-a", extensionURL.path])
+            if addCmd.status != 0 {
+                result.errors.append("extension-add:\(addCmd.status)")
+            } else {
+                let priorCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
+                if priorCmd.status == 0 {
+                    priorPluginElection = parsePluginElection(priorCmd.output)
+                }
+                if priorPluginElection == "disabled" {
+                    ledgerPluginElectionWritten = true
+                    _ = writeUnifiedChangeLedger()
+                }
+                let enableCmd = runner("/usr/bin/pluginkit", ["-e", "use", "-i", identifier])
+                if enableCmd.status != 0 {
+                    result.errors.append("extension-enable:\(enableCmd.status)")
                 }
             }
             // When `lsregister` exited non-zero with an ambiguous Spotlight warning, require positive
@@ -987,34 +1035,15 @@ enum QuickLookRegistration {
                     if case .valid(let items) = beforeOrder { return items }
                     return nil
                 }()
+                ledgerPriorOrder = priorOrder
                 // Freeze `priorFlag` ONLY immediately before writing `userHasOrdered` so concurrent
                 // updates made during the `displayOrder` write are never overwritten on rollback (B9-22).
                 var priorFlag: Bool? = nil
                 let targetOrder = [identifier] + (priorOrder ?? []).filter { $0 != identifier }
-                let ledgerPath = ProcessInfo.processInfo.environment["FLUX_QL_CHANGE_LEDGER"]
-                var ledgerOrderWritten = false
-                var ledgerFlagWritten = false
+                ledgerTargetOrder = targetOrder
                 func writeChangeLedger() -> Bool {
-                    guard let ledgerPath, !ledgerPath.isEmpty else { return true }
-                    var payload: [String: Any] = [
-                        "hasPreDisplayOrder": priorOrder != nil,
-                        "hasPreUserHasOrdered": priorFlag != nil,
-                        "wroteDisplayOrder": ledgerOrderWritten,
-                        "wroteUserHasOrdered": ledgerFlagWritten,
-                    ]
-                    if let priorOrder { payload["preDisplayOrder"] = priorOrder }
-                    if let priorFlag { payload["preUserHasOrdered"] = priorFlag }
-                    if ledgerOrderWritten { payload["writtenDisplayOrder"] = targetOrder }
-                    if ledgerFlagWritten { payload["writtenUserHasOrdered"] = true }
-                    guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
-                        return false
-                    }
-                    do {
-                        try data.write(to: URL(fileURLWithPath: ledgerPath), options: .atomic)
-                        return true
-                    } catch {
-                        return false
-                    }
+                    ledgerPriorFlag = priorFlag
+                    return writeUnifiedChangeLedger()
                 }
 
                 func rollbackDisplayOrderIfStillWritten() -> String? {
@@ -1162,6 +1191,33 @@ enum QuickLookRegistration {
                             if reset.status != 0 { result.warnings.append("cache-reset:\(reset.status)") }
                         }
                     }
+                }
+            }
+        }
+
+        // If repair failed AFTER we enabled a previously disabled Quick Look extension, conditionally
+        // restore the disabled election and verify readback so failed upgrades never leave previews enabled (B10-16).
+        if !result.errors.isEmpty && ledgerPluginElectionWritten && priorPluginElection == "disabled" {
+            let liveCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
+            if liveCmd.status != 0 {
+                result.errors.append("extension-election-rollback-failed")
+            } else {
+                let liveState = parsePluginElection(liveCmd.output)
+                if liveState == "disabled" {
+                    ledgerPluginElectionWritten = false
+                    _ = writeUnifiedChangeLedger()
+                } else if liveState == "enabled" {
+                    let ignoreCmd = runner("/usr/bin/pluginkit", ["-e", "ignore", "-i", identifier])
+                    let verifyCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
+                    if ignoreCmd.status == 0 && verifyCmd.status == 0 && parsePluginElection(verifyCmd.output) == "disabled" {
+                        ledgerPluginElectionWritten = false
+                        _ = writeUnifiedChangeLedger()
+                    } else {
+                        result.errors.append("extension-election-rollback-failed")
+                    }
+                } else {
+                    ledgerPluginElectionWritten = false
+                    _ = writeUnifiedChangeLedger()
                 }
             }
         }

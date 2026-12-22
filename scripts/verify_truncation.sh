@@ -77,19 +77,24 @@ wait_bounded() {
     WAIT_EXIT_CODE=$rc
     return 0
 }
+SAFE_STOP_SIGNAL=""
 safe_stop_owned() {
     local pid=$1 expected_lstart=${2:-} cur_lstart cur_ppid
+    SAFE_STOP_SIGNAL=""
     [ -n "$pid" ] && [ -n "$expected_lstart" ] || return 1
     cur_lstart=$(pid_lstart "$pid")
     cur_ppid=$(pid_ppid "$pid")
     if [ "$cur_lstart" = "$expected_lstart" ] && [ "$cur_ppid" = "$$" ]; then
         if kill -TERM "$pid" 2>/dev/null; then
+            SAFE_STOP_SIGNAL="TERM"
             sleep 0.1
             if [ "$(pid_lstart "$pid")" = "$expected_lstart" ] && [ "$(pid_ppid "$pid")" = "$$" ]; then
-                kill -KILL "$pid" 2>/dev/null || true
+                if kill -KILL "$pid" 2>/dev/null; then
+                    SAFE_STOP_SIGNAL="KILL"
+                fi
             fi
+            return 0
         fi
-        return 0
     fi
     return 1
 }
@@ -148,14 +153,24 @@ echo "Waiting for preview generation..."
 sleep 5
 
 QL_RC=0
+QL_STOP_SIGNAL=""
 if kill -0 "$QL_PID" 2>/dev/null; then
-    safe_stop_owned "$QL_PID" "$QL_LSTART" || true
+    if safe_stop_owned "$QL_PID" "$QL_LSTART"; then
+        QL_STOP_SIGNAL="$SAFE_STOP_SIGNAL"
+    fi
     wait_bounded "$QL_PID" 25 || true
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
         echo "❌ qlmanage did not terminate within cleanup deadline; aborting without blocking." >&2
         QL_PID=""
         QL_LSTART=""
         exit 1
+    fi
+    # Always propagate reaped status; allow ONLY expected signal exit statuses caused by our own stop signal (B10-20).
+    QL_RC="$WAIT_EXIT_CODE"
+    if [ "$QL_RC" -eq 143 ] && { [ "$QL_STOP_SIGNAL" = "TERM" ] || [ "$QL_STOP_SIGNAL" = "KILL" ]; }; then
+        QL_RC=0
+    elif [ "$QL_RC" -eq 137 ] && [ "$QL_STOP_SIGNAL" = "KILL" ]; then
+        QL_RC=0
     fi
 else
     wait_bounded "$QL_PID" 15 || true

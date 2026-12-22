@@ -1,23 +1,68 @@
 #!/bin/bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/release-repo-guard.sh
+source "$SCRIPT_DIR/release-repo-guard.sh"
+
 APP_NAME="FluxMarkdown"
 APP_BUNDLE="${APP_NAME}.app"
 DMG_NAME="FluxMarkdown.dmg"
 OUTPUT_DIR="build/artifacts"
+DMG_OUTPUT="${RELEASE_DMG_OUTPUT:-$OUTPUT_DIR/$DMG_NAME}"
+PACKAGE_COMMIT="${RELEASE_PACKAGE_COMMIT:-}"
+HOLDING_LOCK="${RELEASE_HOLDING_LOCK:-0}"
+ACQUIRED_LOCAL_LOCK=false
 TMP_DIR=""
 TMP_BUILD_DIR=""
 TMP_DMG=""
+TMP_BG_DIR=""
+VERIFY_MOUNT=""
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --output)
+            [ "$#" -ge 2 ] || { echo "❌ Missing value for --output" >&2; exit 2; }
+            DMG_OUTPUT="$2"
+            shift 2
+            ;;
+        --commit)
+            [ "$#" -ge 2 ] || { echo "❌ Missing value for --commit" >&2; exit 2; }
+            PACKAGE_COMMIT="$2"
+            shift 2
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--output PATH] [--commit OID]"
+            exit 0
+            ;;
+        *)
+            echo "❌ Unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
 
 cleanup() {
+    if [ -n "$VERIFY_MOUNT" ] && [ -d "$VERIFY_MOUNT" ]; then
+        if detach_dmg_mount_verified "$VERIFY_MOUNT"; then
+            VERIFY_MOUNT=""
+        fi
+    fi
     if [ -n "$TMP_DMG" ] && [ -f "$TMP_DMG" ]; then
         rm -f "$TMP_DMG"
     fi
     if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
         rm -rf "$TMP_DIR"
     fi
+    if [ -n "$TMP_BG_DIR" ] && [ -d "$TMP_BG_DIR" ]; then
+        rm -rf "$TMP_BG_DIR"
+    fi
     if [ -n "$TMP_BUILD_DIR" ] && [ -d "$TMP_BUILD_DIR" ]; then
         rm -rf "$TMP_BUILD_DIR"
+    fi
+    if [ "$ACQUIRED_LOCAL_LOCK" = true ]; then
+        release_checkout_release_lock
+        ACQUIRED_LOCAL_LOCK=false
     fi
 }
 trap cleanup EXIT
@@ -27,12 +72,61 @@ if [ -n "${LOCAL_DEPLOYMENT_TARGET:-}" ]; then
     exit 1
 fi
 
+# Coordinate standalone DMG packaging with release preparation/publication via the shared checkout
+# lock and refuse overwriting a DMG path already bound by a frozen release manifest (B10-04).
+if [ "$HOLDING_LOCK" != "1" ]; then
+    acquire_checkout_release_lock ""
+    ACQUIRED_LOCAL_LOCK=true
+fi
+
+EXPECTED_VERSION="$(tr -d '[:space:]' < .version 2>/dev/null || true)"
+if [ "$HOLDING_LOCK" != "1" ] && [ -n "$EXPECTED_VERSION" ]; then
+    python3 - "$DMG_OUTPUT" "$EXPECTED_VERSION" <<'PY_FROZEN_DMG'
+import json, os, sys
+from pathlib import Path
+
+target = os.path.normpath(sys.argv[1])
+version = sys.argv[2]
+art_dir = Path("build/artifacts")
+if not art_dir.is_dir():
+    raise SystemExit(0)
+candidates = list(art_dir.glob("release-manifest-v*.json"))
+latest = art_dir / "release-manifest.json"
+if latest.is_file():
+    candidates.append(latest)
+for mf in candidates:
+    try:
+        data = json.loads(mf.read_text(encoding="utf-8"))
+    except Exception:
+        continue
+    sha_map = data.get("sha256") or {}
+    bound_paths = {os.path.normpath(k) for k in sha_map.keys()}
+    if data.get("dmg_path"):
+        bound_paths.add(os.path.normpath(str(data["dmg_path"])))
+    if target in bound_paths:
+        mver = str(data.get("version") or version)
+        cp = art_dir / f"publication-checkpoint-v{mver}.json"
+        published = False
+        if cp.is_file():
+            try:
+                cp_data = json.loads(cp.read_text(encoding="utf-8"))
+                if cp_data.get("github") == "complete" and cp_data.get("sparkle") == "complete":
+                    published = True
+            except Exception:
+                pass
+        if not published:
+            sys.exit(
+                f"❌ Refusing to overwrite {target}: path is bound by frozen unpublished release manifest {mf}. "
+                f"Pass --output build/artifacts/standalone/FluxMarkdown.dmg for standalone packaging."
+            )
+PY_FROZEN_DMG
+fi
+
 echo "🚀 Starting DMG creation for ${APP_NAME}..."
 
 # 1. Ensure a fresh Release build into an isolated invocation-private output directory so
 # ambient CONFIGURATION=Debug or stale DerivedData Release bundles can never leak in (B9-07).
 echo "📦 Building application..."
-EXPECTED_VERSION="$(tr -d '[:space:]' < .version 2>/dev/null || true)"
 APP_PATH="${RELEASE_APP_PATH:-}"
 if [ -z "$APP_PATH" ]; then
     HOST_ARCH="$(uname -m)"
@@ -56,29 +150,41 @@ fi
 
 echo "✅ Found app at: $APP_PATH"
 
-# 3. Create artifacts directory
-mkdir -p "$OUTPUT_DIR"
+# 3. Create output directory
+DMG_OUTPUT_DIR="$(dirname "$DMG_OUTPUT")"
+DMG_OUTPUT_NAME="$(basename "$DMG_OUTPUT")"
+mkdir -p "$DMG_OUTPUT_DIR"
 
-# 4. Prepare temporary folder
+# 4. Prepare temporary folder (extracting installer & artwork from pinned commit when releasing — B10-07)
 TMP_DIR=$(mktemp -d)
 echo "📂 Preparing DMG content in $TMP_DIR..."
 cp -R "$APP_PATH" "$TMP_DIR/"
-cp scripts/install-flux-markdown.sh "$TMP_DIR/install-flux-markdown.sh"
-chmod +x "$TMP_DIR/install-flux-markdown.sh"
-# 4.5. Pre-seed the background directory with Retina asset for Finder
 mkdir -p "$TMP_DIR/.background"
-cp assets/dmg/background@2x.png "$TMP_DIR/.background/background@2x.png"
+BG_TIFF_PATH="assets/dmg/background.tiff"
+if [ -n "$PACKAGE_COMMIT" ]; then
+    PINNED_OID=$(git rev-parse --verify "${PACKAGE_COMMIT}^{commit}")
+    TMP_BG_DIR=$(mktemp -d)
+    git show "${PINNED_OID}:scripts/install-flux-markdown.sh" > "$TMP_DIR/install-flux-markdown.sh"
+    chmod 0755 "$TMP_DIR/install-flux-markdown.sh"
+    git show "${PINNED_OID}:assets/dmg/background@2x.png" > "$TMP_DIR/.background/background@2x.png"
+    git show "${PINNED_OID}:assets/dmg/background.tiff" > "$TMP_BG_DIR/background.tiff"
+    BG_TIFF_PATH="$TMP_BG_DIR/background.tiff"
+else
+    cp scripts/install-flux-markdown.sh "$TMP_DIR/install-flux-markdown.sh"
+    chmod +x "$TMP_DIR/install-flux-markdown.sh"
+    cp assets/dmg/background@2x.png "$TMP_DIR/.background/background@2x.png"
+fi
 
-# 5. Create DMG into a staging path, verify it, then atomically replace OUTPUT_DIR/DMG_NAME.
+# 5. Create DMG into a staging path, verify it, then atomically replace DMG_OUTPUT.
 echo "💿 Creating styled DMG using create-dmg..."
-TMP_DMG="$OUTPUT_DIR/.${DMG_NAME}.staging.$$.dmg"
+TMP_DMG="$DMG_OUTPUT_DIR/.${DMG_OUTPUT_NAME}.staging.$$.dmg"
 rm -f "$TMP_DMG"
 
 # Volume name must change to bypass Finder cache for the layout
 VOLUME_NAME="Install ${APP_NAME}"
 create-dmg \
   --volname "${VOLUME_NAME}" \
-  --background "assets/dmg/background.tiff" \
+  --background "$BG_TIFF_PATH" \
   --window-pos 200 120 \
   --window-size 660 468 \
   --icon-size 100 \
@@ -90,9 +196,28 @@ create-dmg \
 
 echo "🔐 Verifying release entitlements on staged DMG..."
 ./scripts/verify-release-entitlements.sh --expected-version "$EXPECTED_VERSION" "$TMP_DMG"
-mv -f "$TMP_DMG" "$OUTPUT_DIR/$DMG_NAME"
+
+if [ -n "$PACKAGE_COMMIT" ]; then
+    echo "🔐 Verifying packaged installer bytes against pinned commit ${PINNED_OID:0:12}..."
+    VERIFY_MOUNT=$(mktemp -d)
+    hdiutil attach "$TMP_DMG" -mountpoint "$VERIFY_MOUNT" -nobrowse -readonly -quiet
+    if [ ! -x "$VERIFY_MOUNT/install-flux-markdown.sh" ]; then
+        echo "❌ Staged DMG is missing executable install-flux-markdown.sh" >&2
+        exit 1
+    fi
+    EXPECTED_INSTALLER_SHA=$(git show "${PINNED_OID}:scripts/install-flux-markdown.sh" | shasum -a 256 | awk '{print $1}')
+    ACTUAL_INSTALLER_SHA=$(shasum -a 256 "$VERIFY_MOUNT/install-flux-markdown.sh" | awk '{print $1}')
+    if [ "$ACTUAL_INSTALLER_SHA" != "$EXPECTED_INSTALLER_SHA" ]; then
+        echo "❌ Staged DMG installer bytes ($ACTUAL_INSTALLER_SHA) differ from pinned commit ${PINNED_OID:0:12} ($EXPECTED_INSTALLER_SHA)" >&2
+        exit 1
+    fi
+    detach_dmg_mount_verified "$VERIFY_MOUNT" || exit 1
+    VERIFY_MOUNT=""
+fi
+
+mv -f "$TMP_DMG" "$DMG_OUTPUT"
 TMP_DMG=""
 
 echo ""
-echo "✅ DMG created successfully at: $OUTPUT_DIR/$DMG_NAME"
+echo "✅ DMG created successfully at: $DMG_OUTPUT"
 echo ""

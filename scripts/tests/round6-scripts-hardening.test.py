@@ -108,27 +108,33 @@ class Round6ScriptsHardeningTests(unittest.TestCase):
     def test_p2_12_verify_truncation_rejects_unrelated_window_log_and_accepts_structured_event(self):
         with tempfile.TemporaryDirectory(prefix='flux-r6-trunc-') as d:
             tmp = Path(d)
-            small = tmp / 'small.md'
-            small.write_text('# Hi\n', encoding='utf-8')
+            big = tmp / 'big.md'
+            big_size = 2 * 1024 * 1024 + 64
+            big.write_bytes(b'x' * big_size)
+            ql_invoked = tmp / 'ql-invoked'
+            log_invoked = tmp / 'log-invoked'
             fake_ql = tmp / 'ql'
-            fake_ql.write_text('#!/bin/bash\nexit 0\n', encoding='utf-8')
+            fake_ql.write_text(f'#!/bin/bash\ntouch "{ql_invoked}"\nexit 0\n', encoding='utf-8')
             fake_ql.chmod(0o755)
 
-            # Unrelated window log on 5-byte file MUST fail!
+            # B10-25: Use over-2-MiB fixture so unrelated window log actually exercises both shims
+            # and fails at the downstream log parser stage (NOT the 2 MiB size guard).
             fake_log_bad = tmp / 'log-bad'
-            fake_log_bad.write_text('#!/bin/bash\nsleep 2.5\necho "[windowDidChangeScreen] Window changed screen"\nexit 0\n', encoding='utf-8')
+            fake_log_bad.write_text(
+                f'#!/bin/bash\ntouch "{log_invoked}"\nsleep 2.5\necho "[windowDidChangeScreen] Window changed screen"\nexit 0\n',
+                encoding='utf-8',
+            )
             fake_log_bad.chmod(0o755)
             r_bad = subprocess.run(
-                ['/bin/bash', str(ROOT / 'scripts/verify_truncation.sh'), str(small)],
+                ['/bin/bash', str(ROOT / 'scripts/verify_truncation.sh'), str(big)],
                 env=dict(os.environ, FLUX_LOG_BIN=str(fake_log_bad), FLUX_QLMANAGE_BIN=str(fake_ql)),
                 capture_output=True, text=True, timeout=20,
             )
             self.assertNotEqual(r_bad.returncode, 0, 'Unrelated window log must NOT pass truncation verification')
+            self.assertTrue(log_invoked.exists() and ql_invoked.exists(), 'Both log and qlmanage shims must run on over-limit fixture')
+            self.assertIn('Truncation unconfirmed', r_bad.stderr)
 
             # Exact structured token-correlated MarkdownPreview FluxQuickLookTruncation event with real 2 MiB limit MUST pass (B7-25)!
-            big = tmp / 'big.md'
-            big_size = 2 * 1024 * 1024 + 64
-            big.write_bytes(b'x' * big_size)
             fake_log_ok = tmp / 'log-ok'
             fake_log_ok.write_text(
                 f'#!/bin/bash\n'

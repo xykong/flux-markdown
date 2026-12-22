@@ -127,6 +127,7 @@ for prov_path in provenance_candidates:
         candidate_provenance = f'verified-build-record:{prov_path.name}'
         break
 
+valid_pdf_sha = digest(out / 'valid.pdf')
 r = {
     'runnerCommit': runner_commit,
     'runnerWorktreeDirty': runner_dirty,
@@ -139,7 +140,8 @@ r = {
     'fixtureSha256': digest(Path('docs/research/issue64/valid-original-syntax.md')),
     'bundleIndexSha256': index_sha,
     'executableSha256': executable_sha,
-    'pdfSha256': digest(out / 'valid.pdf'),
+    'candidatePDFSha256': valid_pdf_sha,
+    'pdfSha256': valid_pdf_sha,
     'structure': json.loads((out / 'structure.json').read_text()),
     'signatureVerified': True,
     'invalidExport': {

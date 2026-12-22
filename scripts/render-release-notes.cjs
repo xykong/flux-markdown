@@ -297,9 +297,39 @@ function extractHtmlLinkHrefs(htmlText) {
     return hrefs;
 }
 
+function isPureArtworkInline(inlineTok) {
+    if (!inlineTok || !Array.isArray(inlineTok.children) || inlineTok.children.length === 0) return false;
+    let sawImage = false;
+    for (const c of inlineTok.children) {
+        if (c.type === 'image') {
+            sawImage = true;
+        } else if (c.type === 'html_inline' && /^<\s*img\b[^>]*>$/i.test((c.content || '').trim())) {
+            sawImage = true;
+        } else if (c.type === 'softbreak' || c.type === 'hardbreak') {
+            continue;
+        } else if (c.type === 'text' && !(c.content || '').trim()) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return sawImage;
+}
+
+function isPureArtworkHtmlBlock(rawContent) {
+    const trimmed = String(rawContent || '').trim();
+    if (!trimmed) return true;
+    if (/^<!--[\s\S]*-->$/.test(trimmed)) return true;
+    if (/^(?:<\s*(?:p|div|figure|center)\b[^>]*>\s*)?<\s*img\b[^>]*>(?:\s*<\/\s*(?:p|div|figure|center)\s*>)?$/i.test(trimmed)) {
+        return true;
+    }
+    return false;
+}
+
 function collectNormalizedSemantics(markdownText) {
     const tokens = mdSafe.parse(markdownText, {});
     const items = [];
+    const blocks = [];
     const links = [];
     const handles = new Set();
 
@@ -332,12 +362,29 @@ function collectNormalizedSemantics(markdownText) {
         if (t.type === 'inline') {
             walkInline(t);
             const rendered = mdSafe.renderer.renderInline(t.children || [], mdSafe.options, {});
-            items.push(rendered.replace(/\s+/g, ' ').trim());
+            const normalized = rendered.replace(/\s+/g, ' ').trim();
+            items.push(normalized);
+            if (!isPureArtworkInline(t) && normalized) {
+                blocks.push(`inline:${normalized}`);
+            }
+        } else if (t.type === 'fence') {
+            // Preserve fenced command/code blocks with language info & exact content (B10-09).
+            const info = (t.info || '').trim();
+            const content = String(t.content || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
+            blocks.push(`fence:${info}:${content}`);
+        } else if (t.type === 'code_block') {
+            const content = String(t.content || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
+            blocks.push(`code_block:${content}`);
+        } else if (t.type === 'html_block') {
+            if (!isPureArtworkHtmlBlock(t.content)) {
+                blocks.push(`html:${String(t.content || '').trim()}`);
+            }
         }
     }
     links.sort((a, b) => (a.href === b.href ? a.text.localeCompare(b.text) : a.href.localeCompare(b.href)));
     return {
         items,
+        blocks,
         links,
         handles: [...handles].sort(),
         html: mdSafe.render(markdownText),
@@ -369,9 +416,9 @@ function verifyReleaseNotesParity(notesMarkdown, stagedChangelog, version) {
     return { sparkleHtml, links: fromGitHub.links, handles: fromGitHub.handles };
 }
 
-/// Validates an already-published GitHub release body against frozen notes: allows approved top
-/// celebration artwork or minor metadata additions while rejecting empty bodies or dropped
-/// items, links, or attribution handles (B9-16).
+/// Validates an already-published GitHub release body against frozen notes: allows approved
+/// celebration artwork while comparing ordered rendered blocks including fenced/indented code
+/// blocks and exact multiplicity (B9-16, B10-09).
 function verifyPublishedReleaseBody(publishedBody, frozenNotesMarkdown, version) {
     const trimmed = String(publishedBody || '').trim();
     if (!trimmed) {
@@ -391,11 +438,25 @@ function verifyPublishedReleaseBody(publishedBody, frozenNotesMarkdown, version)
             throw new Error(`Published GitHub release body for v${version} is missing required attribution ${handle}; manual review required.`);
         }
     }
-    const actualItemSet = new Set(actual.items);
-    const missingItems = expected.items.filter((item) => item && !actualItemSet.has(item));
-    if (missingItems.length > 0) {
+    // Verify EVERY expected rendered block (inline items, fenced command blocks, indented code blocks,
+    // and non-artwork HTML blocks) appears in exact order with full multiplicity (B10-09).
+    let cursor = 0;
+    for (let idx = 0; idx < expected.blocks.length; idx++) {
+        const expBlock = expected.blocks[idx];
+        const foundAt = actual.blocks.indexOf(expBlock, cursor);
+        if (foundAt === -1) {
+            throw new Error(
+                `Published GitHub release body for v${version} is missing or altered frozen block #${idx + 1} (${expBlock.slice(0, 80)}); manual review required.`
+            );
+        }
+        cursor = foundAt + 1;
+    }
+    // Also reject altered/inserted code blocks that were not part of the frozen release notes.
+    const expectedCodeBlocks = expected.blocks.filter((b) => b.startsWith('fence:') || b.startsWith('code_block:'));
+    const actualCodeBlocks = actual.blocks.filter((b) => b.startsWith('fence:') || b.startsWith('code_block:'));
+    if (actualCodeBlocks.length !== expectedCodeBlocks.length) {
         throw new Error(
-            `Published GitHub release body for v${version} is missing ${missingItems.length} frozen release-note item(s); manual review required.`
+            `Published GitHub release body for v${version} changed code/command blocks (expected ${expectedCodeBlocks.length}, found ${actualCodeBlocks.length}); manual review required.`
         );
     }
     return true;

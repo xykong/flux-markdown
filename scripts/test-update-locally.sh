@@ -493,13 +493,15 @@ PY_VERIFY_OLD
 if [ "${FLUX_LOCAL_UPDATE_STOP_SERVER:-0}" = "1" ]; then
     stop_owned_http_server
 else
-    # Generate identity-checked cleanup helper BEFORE releasing server parent-liveness guard (B7-26, B8-25, B9-27).
-    # Distinguishes confirmed-absent, identity-unverified (non-zero, keeps diagnostics), and verified-stopped.
-    cat > "$WORK_DIR/stop-server.sh" <<STOP_EOF
+    # Generate identity-checked cleanup helper BEFORE releasing server parent-liveness guard (B7-26, B8-25, B9-27, B10-31).
+    # Use a single-quoted heredoc locating server.json relative to stop-server.sh at runtime so TMPDIR
+    # paths containing `$VAR` or shell metacharacters are never re-expanded under `set -u`.
+    cat > "$WORK_DIR/stop-server.sh" <<'STOP_EOF'
 #!/bin/bash
 set -euo pipefail
 export LC_ALL=C
-python3 - "$SERVER_INFO" <<'PY'
+STOP_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+python3 - "$STOP_SCRIPT_DIR/server.json" <<'PY'
 import errno, json, os, pathlib, signal, subprocess, sys, time
 
 info = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
@@ -584,12 +586,15 @@ if [ -n "$HTTP_PID" ]; then
     echo "   Loopback server PID: $HTTP_PID (start: $HTTP_LSTART)"
 fi
 echo ""
+OLD_APP_QUOTED=$(printf '%q' "$OLD_APP")
+WORK_DIR_QUOTED=$(printf '%q' "$WORK_DIR")
+STOP_HELPER_QUOTED=$(printf '%q' "$WORK_DIR/stop-server.sh")
 echo "🧪 To run manually (inside an isolated test account / VM only):"
-echo "   open '$OLD_APP'"
+echo "   open $OLD_APP_QUOTED"
 echo ""
 echo "🗑️  Cleanup when finished:"
 if [ -n "$HTTP_PID" ]; then
-    echo "   '$WORK_DIR/stop-server.sh' && rm -rf '$WORK_DIR'"
+    echo "   $STOP_HELPER_QUOTED && rm -rf $WORK_DIR_QUOTED"
 else
-    echo "   rm -rf '$WORK_DIR'"
+    echo "   rm -rf $WORK_DIR_QUOTED"
 fi
