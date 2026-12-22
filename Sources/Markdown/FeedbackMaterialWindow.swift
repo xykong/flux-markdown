@@ -113,9 +113,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     static var spillFileRemoverForTesting: ((URL) throws -> Void)?
     static var spillDirectoryEnumeratorForTesting: ((URL) throws -> [(url: URL, mtime: Date, size: Int)])?
     static var confirmOversizedCloseAlertForTesting: ((FeedbackMaterialWindow) -> OversizedCloseChoice)?
+    static var confirmSpillRestoreConflictForTesting: ((FeedbackMaterialWindow) -> SpillRestoreConflictChoice)?
     static var lastOversizedCloseOfferedPlainTextForTesting = false
     static var lastOversizedCloseOfferedZIPForTesting = false
     enum OversizedCloseChoice { case keepOpen, saveZIP, savePlainText, discardAndClose }
+    enum SpillRestoreConflictChoice { case keepBoth, useRestored, keepCurrent }
 
     private static var spillDirectory: URL {
         spillDirectoryForTesting
@@ -126,10 +128,27 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         spillDirectory.appendingPathComponent("\(id.uuidString).json")
     }
 
-    /// Encodes `state` first, verifies/reclaims capacity in `spillDirectory` BEFORE committing the
-    /// replacement file, and fails closed on enumeration, sizing, or removal errors so the spill
-    /// directory can never silently grow beyond the 64 MiB budget (H13-13).
-    private static func writeSpillState(_ state: PreservedMaterialState, for id: UUID) -> Bool {
+    /// Distinct secondary spill filename used when `id`'s primary spill file is currently unreadable
+    /// so closing with >24 MiB of new edits never destroys the protected original copy (H14-01).
+    private static func secondarySpillFileURL(for id: UUID) -> URL {
+        spillDirectory.appendingPathComponent("\(id.uuidString).new-draft.json")
+    }
+
+    private static func incidentIDFromSpillFilename(_ filename: String) -> UUID? {
+        if filename.hasSuffix(".new-draft.json") {
+            return UUID(uuidString: String(filename.dropLast(".new-draft.json".count)))
+        }
+        if filename.hasSuffix(".json") {
+            return UUID(uuidString: String(filename.dropLast(".json".count)))
+        }
+        return nil
+    }
+
+    /// Transactionally encodes, validates budget, and writes `state` without EVER deleting another
+    /// incident's sole saved draft. Only entries backed by live RAM or an open window are eligible
+    /// for post-publication reclamation, and even those are reclaimed ONLY AFTER the new spill
+    /// succeeds atomically (H13-13, H14-01, H14-02).
+    private static func writeSpillState(_ state: PreservedMaterialState, for id: UUID, preserveProtectedPrimary: Bool = false) -> Bool {
         guard state.approximateByteSize <= maxSpillEntryBytes else { return false }
         let dir = spillDirectory
         do {
@@ -137,8 +156,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             let data = try JSONEncoder().encode(state)
             guard data.count <= maxSpillTotalBytes else { return false }
 
-            let target = spillFileURL(for: id)
-            let protectedName = target.lastPathComponent
+            let target = preserveProtectedPrimary ? secondarySpillFileURL(for: id) : spillFileURL(for: id)
+            let targetName = target.lastPathComponent
             let entries: [(url: URL, mtime: Date, size: Int)]
             if let enumerator = spillDirectoryEnumeratorForTesting {
                 entries = try enumerator(dir)
@@ -159,30 +178,52 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 entries = collected
             }
 
-            var otherEntries = entries.filter { $0.url.lastPathComponent != protectedName }
-            var otherBytes = otherEntries.reduce(0) { $0 + $1.size }
-            let remover = spillFileRemoverForTesting ?? { try FileManager.default.removeItem(at: $0) }
-            if otherBytes + data.count > maxSpillTotalBytes {
-                otherEntries.sort { $0.mtime < $1.mtime }
-                for entry in otherEntries {
-                    guard otherBytes + data.count > maxSpillTotalBytes else { break }
-                    do {
-                        try remover(entry.url)
-                        otherBytes -= entry.size
-                    } catch {
-                        // Keep trying remaining older entries, but refuse to commit if budget cannot be met!
-                        continue
-                    }
+            let otherEntries = entries.filter { $0.url.lastPathComponent != targetName }
+            var soleCopyBytes = 0
+            var disposableEntries: [(url: URL, mtime: Date, size: Int)] = []
+            for entry in otherEntries {
+                let entryID = incidentIDFromSpillFilename(entry.url.lastPathComponent)
+                let isBackedInMemoryOrOpen = entryID.map { preservedStates[$0] != nil || retained[$0] != nil } ?? false
+                let isOwnProtectedPrimary = preserveProtectedPrimary && entry.url.lastPathComponent == spillFileURL(for: id).lastPathComponent
+                if isBackedInMemoryOrOpen && !isOwnProtectedPrimary {
+                    disposableEntries.append(entry)
+                } else {
+                    soleCopyBytes += entry.size
                 }
             }
-            guard otherBytes + data.count <= maxSpillTotalBytes else {
+
+            // Never delete another incident's sole saved draft (or our own protected unreadable file)
+            // to make room; fail closed so the new window stays open and offers export (H14-02).
+            guard soleCopyBytes + data.count <= maxSpillTotalBytes else {
                 return false
             }
 
+            let totalBeforeWrite = soleCopyBytes + disposableEntries.reduce(0) { $0 + $1.size } + data.count
+            // Stage and publish replacement FIRST so a write error NEVER deletes any prior file (H14-02).
             if let writer = spillFileWriterForTesting {
                 try writer(data, target)
             } else {
                 try PrivateFileWriter.writeAtomic(data, to: target)
+            }
+
+            // Only AFTER successful atomic publication, reclaim disposable entries if over budget.
+            if totalBeforeWrite > maxSpillTotalBytes {
+                var remainingTotal = totalBeforeWrite
+                let remover = spillFileRemoverForTesting ?? { try FileManager.default.removeItem(at: $0) }
+                for entry in disposableEntries.sorted(by: { $0.mtime < $1.mtime }) {
+                    guard remainingTotal > maxSpillTotalBytes else { break }
+                    do {
+                        try remover(entry.url)
+                        remainingTotal -= entry.size
+                    } catch {
+                        continue
+                    }
+                }
+                if remainingTotal > maxSpillTotalBytes {
+                    // Could not reclaim disposable copies to honor the disk budget: roll back newly written file.
+                    try? FileManager.default.removeItem(at: target)
+                    return false
+                }
             }
             return true
         } catch {
@@ -192,8 +233,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     /// Loads an existing spill file WITHOUT deleting it up front so a transient read or decode
     /// failure never destroys the sole saved copy of oversized user edits (H13-01).
-    private static func loadSpillState(for id: UUID) -> SpillLoadOutcome {
-        let file = spillFileURL(for: id)
+    private static func loadSpillState(at file: URL) -> SpillLoadOutcome {
         var st = stat()
         let exists = file.withUnsafeFileSystemRepresentation { path -> Bool in
             guard let path else { return false }
@@ -214,6 +254,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         } catch {
             return .unreadable(error, fileURL: file)
         }
+    }
+
+    private static func loadSpillState(for id: UUID) -> SpillLoadOutcome {
+        loadSpillState(at: spillFileURL(for: id))
     }
 
     static var totalPreservedInMemoryBytesForTesting: Int {
@@ -246,6 +290,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     /// Injectable destination & file writer hooks for plain-text Save As recovery (H13-12).
     var savePlainTextDestinationProviderForTesting: (() -> URL?)?
     var plainTextFileWriterForTesting: ((String, URL) throws -> Void)?
+    /// Injectable hook observing detached confirmed ZIP save failures after window closure (H14-13).
+    var detachedZIPSaveFailurePresenterForTesting: ((ErrorIncident, URL, Error, @escaping () -> Void) -> Void)?
 
     private let source = NSTextView()
     private let mode = NSPopUpButton()
@@ -272,8 +318,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private var lastFailureIncident: ErrorIncident?
     private var lastFailureDraft: IncidentDraft?
     private var hasProtectedUnreadableSpill = false
+    private var materialEditRevisionAtUnreadableLoad: UInt64 = 0
     private var pendingUnreadableSpillError: Error?
     private var pendingCloseDisposition: PendingCloseDisposition = .none
+    private var operationFailureRevision: UInt64 = 0
+    private var plainTextSaveAttemptID: UInt64 = 0
     private(set) var packageURL: URL?
     private var packageDigestSHA256: String?
     private var packageSelectionRevision: UInt64 = 0
@@ -281,6 +330,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private var documentSlot: MaterialSlot?
     private var previousDocumentSlot: MaterialSlot?
     private var activeModeIndex = 0
+    /// Cancellable pre-confirmation preparation arbiter (cancelled on close/edit); confirmed
+    /// post-Save-Panel file writes run to completion independently via `DestinationPublicationQueue` (H14-13).
+    private var prepareZIPArbiter: ZIPCommitArbiter?
     private var zipCommitArbiter: ZIPCommitArbiter?
     private var zipOperationRevision: UInt64 = 0
     private var resourceSelectionRevision: UInt64 = 0
@@ -319,6 +371,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     var currentResourcesForTesting: [URL] { activeSlot?.resources ?? [] }
     var sampleTextForTesting: String { sampleSlot.text }
+    var documentTextForTesting: String? { documentSlot?.text }
     var editorTextForTesting: String { source.string }
     var includeDiagnosticsStateForTesting: Bool { include.state == .on }
     var statusTextForTesting: String { status.stringValue }
@@ -458,16 +511,21 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let incomingBytes = state.approximateByteSize
         if incomingBytes > Self.maxPreservedByteBudget {
             // Never insert an oversized state into static RAM or evict earlier drafts.
+            // If an unreadable primary spill file is protected, write new edits to the distinct
+            // secondary spill filename so the unreadable original is NEVER overwritten (H14-01).
             Self.preservedStates.removeValue(forKey: id)
             Self.preservedOrder.removeAll { $0 == id }
-            let wrote = Self.writeSpillState(state, for: id)
-            if wrote { hasProtectedUnreadableSpill = false }
+            let wrote = Self.writeSpillState(state, for: id, preserveProtectedPrimary: hasProtectedUnreadableSpill)
+            if wrote && !hasProtectedUnreadableSpill {
+                try? FileManager.default.removeItem(at: Self.secondarySpillFileURL(for: id))
+            }
             return wrote
         }
         // Protect an unreadable spill file on disk from silent cleanup when closing a smaller
-        // fallback editor until explicit discard or a verified replacement/restore succeeds (H13-01).
+        // fallback editor until explicit discard or a verified replacement/restore succeeds (H13-01, H14-01).
         if !hasProtectedUnreadableSpill {
             try? FileManager.default.removeItem(at: Self.spillFileURL(for: id))
+            try? FileManager.default.removeItem(at: Self.secondarySpillFileURL(for: id))
         }
         // Evict oldest entries BEFORE inserting so aggregate in-memory bytes strictly stay <= 24 MiB.
         Self.preservedStates.removeValue(forKey: id)
@@ -518,17 +576,29 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         self.draft = draft
         self.handoffRevision = draft.materialRevision
         var restoredSpillFileToConsume: URL? = nil
+        var restoredSecondarySpillFileToConsume: URL? = nil
         var restoredState: PreservedMaterialState? = Self.preservedStates[draft.incident.id]
+        var hadSecondaryDraftWithProtectedPrimary = false
         if restoredState == nil {
             switch Self.loadSpillState(for: draft.incident.id) {
             case .absent:
-                break
+                if case .restored(let secState, let secFile) = Self.loadSpillState(at: Self.secondarySpillFileURL(for: draft.incident.id)) {
+                    restoredState = secState
+                    restoredSecondarySpillFileToConsume = secFile
+                }
             case .restored(let state, let fileURL):
                 restoredState = state
                 restoredSpillFileToConsume = fileURL
             case .unreadable(let error, _):
                 self.hasProtectedUnreadableSpill = true
                 self.pendingUnreadableSpillError = error
+                // If user closed with >24 MiB of new edits while primary was unreadable, load the
+                // distinct secondary draft while keeping the primary protected for reconciliation (H14-01).
+                if case .restored(let secState, let secFile) = Self.loadSpillState(at: Self.secondarySpillFileURL(for: draft.incident.id)) {
+                    restoredState = secState
+                    restoredSecondarySpillFileToConsume = secFile
+                    hadSecondaryDraftWithProtectedPrimary = true
+                }
             }
         }
         if let preserved = restoredState {
@@ -828,7 +898,17 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         // retry + contextual feedback whenever an existing spill file could not be read (H13-01).
         if let spillFile = restoredSpillFileToConsume {
             try? FileManager.default.removeItem(at: spillFile)
-        } else if hasProtectedUnreadableSpill {
+        }
+        if let secFile = restoredSecondarySpillFileToConsume {
+            try? FileManager.default.removeItem(at: secFile)
+        }
+        if hasProtectedUnreadableSpill {
+            // If new edits were restored from secondary spill, advance resourceSelectionRevision
+            // beyond materialEditRevisionAtUnreadableLoad so Retry recognizes both drafts exist (H14-01).
+            materialEditRevisionAtUnreadableLoad = resourceSelectionRevision
+            if hadSecondaryDraftWithProtectedPrimary {
+                resourceSelectionRevision &+= 1
+            }
             let err = pendingUnreadableSpillError
             pendingUnreadableSpillError = nil
             setStatus(.key("Could not restore previously saved oversized edits. Retry restoring them or discard them to start fresh.", tone: .error))
@@ -839,6 +919,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     required init?(coder: NSCoder) { nil }
 
     @objc private func retrySpillRestore() {
+        commitCurrentEditorText()
         switch Self.loadSpillState(for: draft.incident.id) {
         case .absent:
             hasProtectedUnreadableSpill = false
@@ -846,6 +927,95 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             clearOperationFailure()
             setStatus(.none)
         case .restored(let preserved, let fileURL):
+            let currentHasNewEdits = resourceSelectionRevision > materialEditRevisionAtUnreadableLoad
+            var choice: SpillRestoreConflictChoice = .useRestored
+            if currentHasNewEdits {
+                if let hook = Self.confirmSpillRestoreConflictForTesting {
+                    choice = hook(self)
+                } else if FeedbackPanelStyle.isRunningUnderXCTest {
+                    choice = .keepBoth
+                } else {
+                    let alert = NSAlert()
+                    alert.alertStyle = .informational
+                    alert.messageText = ErrorFeedback.text("Restore previously saved edits?")
+                    alert.informativeText = ErrorFeedback.text("You edited the current draft while the earlier oversized copy was unreadable. Keep both versions, replace with the restored copy, or keep your current edits.")
+                    alert.addButton(withTitle: ErrorFeedback.text("Keep Both"))
+                    alert.addButton(withTitle: ErrorFeedback.text("Use Restored Copy"))
+                    alert.addButton(withTitle: ErrorFeedback.text("Keep Current Edits"))
+                    switch alert.runModal() {
+                    case .alertSecondButtonReturn: choice = .useRestored
+                    case .alertThirdButtonReturn: choice = .keepCurrent
+                    default: choice = .keepBoth
+                    }
+                }
+            }
+
+            if choice == .keepCurrent {
+                // Keep the current editor edits intact; leave the recovered file untouched until explicit discard.
+                setStatus(.key("Kept your current edits. Previously saved copy remains on disk until discarded."))
+                return
+            }
+
+            if choice == .keepBoth {
+                // Non-destructively preserve BOTH the newly edited text AND the restored copy across slots (H14-01).
+                let currentText = activeSlot?.text ?? source.string
+                let currentSlotCopy = activeSlot ?? MaterialSlot(
+                    text: currentText,
+                    originalURL: nil,
+                    provenance: "user-edited-sample",
+                    displayName: "sample.md",
+                    resources: []
+                )
+                let restoredPrimary = (preserved.activeModeIndex == 1 ? preserved.documentSlot : nil) ?? preserved.sampleSlot
+                if activeModeIndex == 1 {
+                    // Current edits live in documentSlot; keep restored copy in sampleSlot & previousDocumentSlot.
+                    if sampleSlot.text.isEmpty {
+                        sampleSlot = MaterialSlot(
+                            text: restoredPrimary.text,
+                            originalURL: restoredPrimary.originalURL,
+                            provenance: restoredPrimary.provenance,
+                            displayName: restoredPrimary.displayName ?? "restored-sample.md",
+                            resources: restoredPrimary.resources
+                        )
+                    } else {
+                        previousDocumentSlot = restoredPrimary
+                    }
+                } else {
+                    // Current edits live in sampleSlot; place restored copy in documentSlot (or previousDocumentSlot if occupied).
+                    if documentSlot == nil {
+                        documentSlot = restoredPrimary
+                    } else {
+                        previousDocumentSlot = documentSlot
+                        documentSlot = restoredPrimary
+                    }
+                    sampleSlot = currentSlotCopy
+                }
+                if preserved.diagnosticsEditRevision > draft.diagnosticsEditRevision {
+                    draft.includeDiagnostics = preserved.includeDiagnostics
+                    draft.diagnosticsEditRevision = preserved.diagnosticsEditRevision
+                    draft.explicitDiagnosticsChoice = preserved.explicitDiagnosticsChoice
+                }
+                if preserved.diagnosticsContentRevision > draft.diagnosticsContentRevision {
+                    draft.customDiagnostics = preserved.customDiagnostics
+                    draft.diagnosticsContentRevision = preserved.diagnosticsContentRevision
+                }
+                if preserved.textEditRevision > draft.textEditRevision {
+                    draft.notes = preserved.notes
+                    draft.textEditRevision = preserved.textEditRevision
+                }
+                hasProtectedUnreadableSpill = false
+                retrySpillRestoreButton.isHidden = true
+                try? FileManager.default.removeItem(at: fileURL)
+                try? FileManager.default.removeItem(at: Self.secondarySpillFileURL(for: draft.incident.id))
+                clearOperationFailure()
+                resourceSelectionRevision &+= 1
+                invalidatePendingZIP(clearStatusMessage: false)
+                updateFiles()
+                updateActionAvailability()
+                setStatus(.key("Kept both versions. Switch material mode or use Restore Previous Document to access both drafts.", tone: .success))
+                return
+            }
+
             sampleSlot = preserved.sampleSlot
             documentSlot = preserved.documentSlot
             previousDocumentSlot = preserved.previousDocumentSlot
@@ -869,6 +1039,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             hasProtectedUnreadableSpill = false
             retrySpillRestoreButton.isHidden = true
             try? FileManager.default.removeItem(at: fileURL)
+            try? FileManager.default.removeItem(at: Self.secondarySpillFileURL(for: draft.incident.id))
             clearOperationFailure()
             resourceSelectionRevision &+= 1
             invalidatePendingZIP(clearStatusMessage: false)
@@ -884,6 +1055,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     private func recordOperationFailure(_ incident: ErrorIncident) {
+        operationFailureRevision &+= 1
         lastFailureIncident = incident
         let failureDraft = IncidentDraft(incident)
         // Never include the selected material automatically when reporting a material-handling error (H10-49).
@@ -933,10 +1105,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         })
     }
 
-    private func invalidatePendingZIP(clearStatusMessage: Bool = true) {
-        let hadActiveOrPreparedZIP = (zipCommitArbiter != nil) || (packageURL != nil)
+    private func invalidatePendingZIP(clearStatusMessage: Bool = true, cancelConfirmedWrite: Bool = true) {
+        let hadActiveOrPreparedZIP = (prepareZIPArbiter != nil) || (zipCommitArbiter != nil) || (packageURL != nil)
         zipOperationRevision &+= 1
-        if let arbiter = zipCommitArbiter {
+        if let prep = prepareZIPArbiter {
+            prep.tryCancelBeforeCommit()
+            prepareZIPArbiter = nil
+        }
+        if cancelConfirmedWrite, let arbiter = zipCommitArbiter {
             if arbiter.tryCancelBeforeCommit() {
                 zipCommitArbiter = nil
             }
@@ -955,7 +1131,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private func updateActionAvailability() {
         let busy = isChoosingDocument || isValidatingResources
         let hasSelection = activeSlot != nil && !busy
-        saveButton.isEnabled = hasSelection && zipCommitArbiter == nil
+        saveButton.isEnabled = hasSelection && prepareZIPArbiter == nil && zipCommitArbiter == nil
         openPageButton.isEnabled = hasSelection
         showZIPButton.isEnabled = !busy && packageURL != nil && packageDigestSHA256 != nil && packageSelectionRevision == resourceSelectionRevision
         // Keep Restore Previous Document available whenever a prior edited document is saved,
@@ -1408,10 +1584,46 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let compressor = compressorURL
         let customWriterWithDigest = zipWriterWithDigestForTesting
         let customWriter = zipWriterForTesting
+        let detachedPresenter = detachedZIPSaveFailurePresenterForTesting
         updateActionAvailability()
         setStatus(.key("Preparing ZIP…"))
-        DestinationPublicationQueue.shared.enqueueConfirmedWrite(to: url) { [weak self] isSuperseded, releaseQueue in
-            defer { releaseQueue() }
+
+        func presentDetachedZIPFailure(_ writeError: Error, destination: URL) {
+            let failureIncident = ErrorFeedback.capture(.general, error: writeError, stage: "material-package")
+            let retryZIPSave: () -> Void = {
+                let panel = NSSavePanel()
+                panel.nameFieldStringValue = "FluxMarkdown-reproduction.zip"
+                panel.allowedFileTypes = ["zip"]
+                guard panel.runModal() == .OK, let retryURL = panel.url else { return }
+                DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(to: retryURL) { isSuperseded, done in
+                    guard !isSuperseded() else { done(.superseded); return }
+                    let retryResult = Result {
+                        _ = try package.writeZIP(to: retryURL, shouldCancel: isSuperseded, compressorURL: compressor)
+                    }
+                    switch retryResult {
+                    case .success:
+                        done(.succeeded)
+                    case .failure(let retryErr):
+                        done(.failed)
+                        DispatchQueue.main.async {
+                            presentDetachedZIPFailure(retryErr, destination: retryURL)
+                        }
+                    }
+                }
+            }
+            if let detachedPresenter {
+                detachedPresenter(failureIncident, destination, writeError, retryZIPSave)
+            } else if !FeedbackPanelStyle.isRunningUnderXCTest {
+                ErrorFeedback.present(
+                    failureIncident,
+                    guidance: "Could not save the reproduction ZIP. Choose another folder to retry saving this package.",
+                    recoveryTitle: "Choose Another Folder",
+                    recovery: retryZIPSave
+                )
+            }
+        }
+
+        DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(to: url) { [weak self] isSuperseded, releaseQueue in
             let result: Result<(url: URL, digest: String), Error> = Result {
                 if arbiter.isCancelled {
                     throw CancellationError()
@@ -1443,23 +1655,48 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 arbiter.markCommitted()
                 return (url, stagedDigest)
             }
+            switch result {
+            case .success:
+                releaseQueue(.succeeded)
+            case .failure(is DestinationSupersededError):
+                releaseQueue(.superseded)
+            case .failure(is CancellationError):
+                releaseQueue(.cancelled)
+            case .failure:
+                releaseQueue(.failed)
+            }
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self else {
+                    // Window closed after destination confirmation: keep confirmed write alive and
+                    // surface any real I/O failure through a surviving recoverable owner (H14-13).
+                    if case .failure(let writeError) = result,
+                       !(writeError is CancellationError),
+                       !(writeError is DestinationSupersededError) {
+                        presentDetachedZIPFailure(writeError, destination: url)
+                    }
+                    completion?(result.map(\.url))
+                    return
+                }
                 if self.zipCommitArbiter === arbiter { self.zipCommitArbiter = nil }
                 let stillCurrent = !self.isClosed
                     && !self.isChoosingDocument
                     && self.zipOperationRevision == capturedOpRev
                     && self.resourceSelectionRevision == targetSelectionRev
                 if !stillCurrent {
-                    // If the atomic replace already committed before cancellation arrived, report
-                    // the committed write accurately ONLY if no newer save superseded this view (H10-48, H11-02).
-                    if case .success(let saved) = result, arbiter.didCommit {
+                    // If the confirmed write finished after close or selection edit, surface real
+                    // failures through a surviving owner and report committed saves accurately (H10-48, H11-02, H14-13).
+                    switch result {
+                    case .success(let saved):
                         if !self.isClosed && self.packageURL == nil {
                             self.setStatus(.key("Previous ZIP write finished before cancellation. Save a new ZIP for your updated selection."))
                         }
                         self.updateActionAvailability()
                         completion?(.success(saved.url))
-                    } else {
+                    case .failure(let writeError) where !(writeError is CancellationError) && !(writeError is DestinationSupersededError):
+                        self.updateActionAvailability()
+                        presentDetachedZIPFailure(writeError, destination: url)
+                        completion?(.failure(writeError))
+                    default:
                         self.updateActionAvailability()
                         completion?(.failure(CancellationError()))
                     }
@@ -1513,9 +1750,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let capturedSelectionRev = resourceSelectionRevision
         zipOperationRevision &+= 1
         let capturedOpRev = zipOperationRevision
-        zipCommitArbiter?.tryCancelBeforeCommit()
+        prepareZIPArbiter?.tryCancelBeforeCommit()
         let arbiter = ZIPCommitArbiter()
-        zipCommitArbiter = arbiter
+        prepareZIPArbiter = arbiter
         updateActionAvailability()
         setStatus(.key("Preparing ZIP…"))
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -1533,7 +1770,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             }
             DispatchQueue.main.async {
                 guard let self else { return }
-                if self.zipCommitArbiter === arbiter { self.zipCommitArbiter = nil }
+                if self.prepareZIPArbiter === arbiter { self.prepareZIPArbiter = nil }
                 guard !self.isClosed,
                       !self.isChoosingDocument,
                       self.zipOperationRevision == capturedOpRev,
@@ -1692,29 +1929,50 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             completion?(false)
             return
         }
+        plainTextSaveAttemptID &+= 1
+        let capturedSaveAttempt = plainTextSaveAttemptID
+        let capturedSelectionRev = resourceSelectionRevision
+        let capturedErrorRev = operationFailureRevision
         let writer = plainTextFileWriterForTesting ?? { body, dest in
             try PrivateFileWriter.writeAtomic(Data(body.utf8), to: dest)
         }
-        DestinationPublicationQueue.shared.enqueueConfirmedWrite(to: url) { [weak self] isSuperseded, done in
-            defer { done() }
+        DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(to: url) { [weak self] isSuperseded, done in
             guard !isSuperseded() else {
+                done(.superseded)
                 DispatchQueue.main.async { completion?(false) }
                 return
             }
             let writeResult = Result { try writer(text, url) }
+            switch writeResult {
+            case .success:
+                done(.succeeded)
+            case .failure:
+                done(.failed)
+            }
             DispatchQueue.main.async {
                 guard let self else {
                     completion?(false)
                     return
                 }
+                let isLatestAttempt = !self.isClosed && self.plainTextSaveAttemptID == capturedSaveAttempt
                 switch writeResult {
                 case .success:
-                    self.clearOperationFailure()
-                    self.setStatus(.key("Saved draft text locally.", tone: .success))
+                    // Preserve any newer failure (e.g. failed document choice) and avoid claiming newer
+                    // edits are saved in an earlier plain-text snapshot (H14-15).
+                    if isLatestAttempt && self.operationFailureRevision == capturedErrorRev {
+                        if self.resourceSelectionRevision == capturedSelectionRev {
+                            self.clearOperationFailure()
+                            self.setStatus(.key("Saved draft text locally.", tone: .success))
+                        } else {
+                            self.setStatus(.key("Saved previous draft snapshot locally. Current edits are not in that file."))
+                        }
+                    }
                     completion?(true)
                 case .failure(let error):
-                    self.setStatus(.key("Could not save the draft text. Choose another save location or keep this window open.", tone: .error))
-                    self.recordOperationFailure(ErrorFeedback.capture(.fileRead, error: error, stage: "material-plain-save"))
+                    if isLatestAttempt {
+                        self.setStatus(.key("Could not save the draft text. Choose another save location or keep this window open.", tone: .error))
+                        self.recordOperationFailure(ErrorFeedback.capture(.fileRead, error: error, stage: "material-plain-save"))
+                    }
                     completion?(false)
                 }
             }
@@ -1723,11 +1981,22 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     private func canOfferZIPForActiveSlot() -> Bool {
         guard let slot = activeSlot else { return false }
+        let modeName = (activeModeIndex == 1 && slot.provenance != "user-edited-fallback-sample") ? "document" : "sample"
         let includeDiag = include.state == .on
-        let diagBytes = includeDiag ? draft.report.utf8.count : 0
-        // Leave headroom for manifest.json; reject single inputs above the 20 MiB ZIP ceiling (H13-12).
+        let diagReport = includeDiag ? draft.report : ""
         let limit = Self.zipInputLimitForTesting ?? FeedbackReproduction.inputLimit
-        return (slot.text.utf8.count + diagBytes) <= limit
+        // Share the exact package budget calculation (including manifest.json and selected resources)
+        // so the close prompt never offers a ZIP guaranteed to fail at the boundary (H14-14).
+        return FeedbackReproduction.fitsWithinPackageBudget(
+            source: slot.text,
+            mode: modeName,
+            diagnostics: diagReport,
+            incident: draft.incident.id,
+            originalURL: slot.originalURL,
+            resources: slot.resources,
+            provenance: slot.provenance + "-reviewable-editable-copy",
+            limit: limit
+        )
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -1736,18 +2005,22 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         guard state.approximateByteSize > Self.maxPreservedByteBudget else {
             return true
         }
-        // Try spilling to private bounded disk storage first so normal oversized closes succeed
-        // without exceeding RAM or losing edits; if spill fails, keep editor open with a recovery choice (H12-13, H13-11, H13-12).
-        if Self.writeSpillState(state, for: draft.incident.id) {
+        // Try spilling to private bounded disk storage first (without overwriting a protected unreadable
+        // primary spill file or deleting another incident's sole saved draft, H14-01, H14-02).
+        if Self.writeSpillState(state, for: draft.incident.id, preserveProtectedPrimary: hasProtectedUnreadableSpill) {
             Self.preservedStates.removeValue(forKey: draft.incident.id)
             Self.preservedOrder.removeAll { $0 == draft.incident.id }
-            hasProtectedUnreadableSpill = false
+            if !hasProtectedUnreadableSpill {
+                try? FileManager.default.removeItem(at: Self.secondarySpillFileURL(for: draft.incident.id))
+            }
             pendingCloseDisposition = .alreadyPreserved
             return true
         }
         let offerZIP = canOfferZIPForActiveSlot()
+        let hasPopulatedText = !(activeSlot?.text ?? source.string).isEmpty
+        let offerPlainText = hasPopulatedText || !offerZIP
         Self.lastOversizedCloseOfferedZIPForTesting = offerZIP
-        Self.lastOversizedCloseOfferedPlainTextForTesting = !offerZIP
+        Self.lastOversizedCloseOfferedPlainTextForTesting = offerPlainText
         let choice: OversizedCloseChoice
         if let hook = Self.confirmOversizedCloseAlertForTesting {
             choice = hook(self)
@@ -1756,13 +2029,15 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             alert.alertStyle = .warning
             alert.messageText = ErrorFeedback.text("Reproduction materials are too large to archive automatically")
             if offerZIP {
-                alert.informativeText = ErrorFeedback.text("Save a Reproduction ZIP first, keep this window open, or close and discard these oversized edits.")
+                alert.informativeText = ErrorFeedback.text("Save a Reproduction ZIP or plain text first, keep this window open, or close and discard these oversized edits.")
                 alert.addButton(withTitle: ErrorFeedback.text("Keep Open"))
                 alert.addButton(withTitle: ErrorFeedback.text("Save Reproduction ZIP…"))
+                alert.addButton(withTitle: ErrorFeedback.text("Save Plain Text…"))
                 alert.addButton(withTitle: ErrorFeedback.text("Discard Edits"))
                 switch alert.runModal() {
                 case .alertSecondButtonReturn: choice = .saveZIP
-                case .alertThirdButtonReturn: choice = .discardAndClose
+                case .alertThirdButtonReturn: choice = .savePlainText
+                case NSApplication.ModalResponse(rawValue: NSApplication.ModalResponse.alertThirdButtonReturn.rawValue + 1): choice = .discardAndClose
                 default: choice = .keepOpen
                 }
             } else {
@@ -1797,6 +2072,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             Self.preservedStates.removeValue(forKey: draft.incident.id)
             Self.preservedOrder.removeAll { $0 == draft.incident.id }
             try? FileManager.default.removeItem(at: Self.spillFileURL(for: draft.incident.id))
+            try? FileManager.default.removeItem(at: Self.secondarySpillFileURL(for: draft.incident.id))
             return true
         }
     }
@@ -1811,6 +2087,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             Self.preservedStates.removeValue(forKey: draft.incident.id)
             Self.preservedOrder.removeAll { $0 == draft.incident.id }
             try? FileManager.default.removeItem(at: Self.spillFileURL(for: draft.incident.id))
+            try? FileManager.default.removeItem(at: Self.secondarySpillFileURL(for: draft.incident.id))
         case .none:
             _ = preserveSlotsForIncident()
         }
@@ -1820,7 +2097,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         validatingResourceSelectionRevision = nil
         activeDocumentChooseToken &+= 1
         resourceSelectionRevision &+= 1
-        invalidatePendingZIP()
+        // Only cancel pre-confirmation ZIP preparation on close; let an already-confirmed
+        // post-Save-Panel immutable file write finish independently via DestinationPublicationQueue (H14-13).
+        invalidatePendingZIP(clearStatusMessage: false, cancelConfirmedWrite: false)
         // Release closed window controller immediately after archiving slots so burst opens never leak memory (H11-20).
         if Self.retained[draft.incident.id] === self {
             Self.retained.removeValue(forKey: draft.incident.id)

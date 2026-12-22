@@ -334,3 +334,7 @@
 "The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "已达到附件存储上限（100 个已保存附件）。请打开“我的反馈”删除较早的附件后重试，或排除此文件以继续。";
 "Open My Feedback" = "打开“我的反馈”";
 "Choose another folder to save this report, or copy it to the clipboard instead." = "请选择其他文件夹保存此报告，或将其复制到剪贴板。";
+
+/* Round 14 host app & shared error guidance */
+"Could not copy the document path. Select it below to copy manually." = "无法复制文档路径。请在下方选中并手动复制。";
+"Previous report snapshot saved. Current edits are not in that file." = "已保存之前的报告快照。当前更改不在此文件中。";

@@ -469,11 +469,18 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var statusOperationKey: FollowUpOperationKey? = nil
     private var isUpdatingManagedStatus = false
     /// Per-Issue notification failure & acceptance tracking ordered by monotonic attempt sequence
-    /// so an older reply's late success can never clear a newer attempt's delivery failure (H12-11, H13-17).
+    /// so an older reply's late success can never clear a newer attempt's delivery failure, and an
+    /// earlier higher reply ID never suppresses a newer failed delivery attempt for an older unread reply (H12-11, H13-17, H14-21).
     private var notificationAttemptSequence: UInt64 = 0
     private var failedNotificationAttemptByIssue: [Int: (targetID: String, attemptSeq: UInt64)] = [:]
     private var latestNotificationAttemptSeqByIssue: [Int: UInt64] = [:]
-    private var latestAcceptedReplyIDByIssue: [Int: Int64] = [:]
+    private var latestAcceptedAttemptSeqByIssue: [Int: UInt64] = [:]
+    /// Fair round-robin cursors retained across rate-limited refresh runs so neither discovery nor
+    /// later linked Issues can be starved by repeated 429 responses (H14-22).
+    private var nextDiscoveryIncidentCursorID: UUID? = nil
+    private var nextLinkedReportCursorID: UUID? = nil
+    private var prioritizeCommentPollingNext = false
+    @Published private(set) var focusedReplyID: String? = nil
     private var linkingIncidents = Set<UUID>()
     private var deferredManualLinksDuringFreeze: [(incident: UUID, input: String)] = []
     @Published private(set) var historyUnavailable = false
@@ -909,21 +916,32 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     self.clearFailure(for: .historyLoad)
                 }
                 NSApp?.dockTile.badgeLabel = self.unreadCount > 0 ? String(self.unreadCount) : nil
-                // Replay any notification clicks queued during startup initial load (H9-29, H10-37).
+                // Replay any notification clicks queued during startup initial load, surfacing
+                // My Feedback focused on the first failed row if opening failed (H9-29, H10-37, H14-20).
                 let queuedClicks = self.pendingNotificationClickIDs
                 self.pendingNotificationClickIDs.removeAll()
                 if !queuedClicks.isEmpty {
                     if self.historyUnavailable {
                         self.show()
                     } else {
-                        var openedAny = false
+                        var needsWindow = false
+                        var firstFailedReplyID: String? = nil
                         for replyID in queuedClicks {
                             if let item = self.state.unread.first(where: { $0.id == replyID }) {
-                                self.open(item)
-                                openedAny = true
+                                if !self.open(item) {
+                                    needsWindow = true
+                                    if firstFailedReplyID == nil {
+                                        firstFailedReplyID = item.id
+                                    }
+                                }
+                            } else {
+                                needsWindow = true
                             }
                         }
-                        if !openedAny {
+                        if needsWindow {
+                            if let firstFailedReplyID {
+                                self.focusedReplyID = firstFailedReplyID
+                            }
                             self.show()
                         }
                     }
@@ -1564,12 +1582,22 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         return true
     }
 
-    func open(_ item: FeedbackUnreadReply) {
+    /// Returns `false` if this exact `(incidentID, key)` was already deleted in My Feedback so
+    /// startup restoration never reopens a user-deleted attachment draft (H14-18).
+    func isAttachmentKeyStillValid(incidentID: UUID, key: String) -> Bool {
+        deletedAttachmentKeys[incidentID] != key
+    }
+
+    @discardableResult
+    func open(_ item: FeedbackUnreadReply) -> Bool {
         if state.activate(item, open: openURL, compact: false) {
             // Clear any stale failed-copy fallback and row-scoped open failure on success (H5-25, H9-50).
             dismissFailedCopyLink(forItemID: item.id)
             clearFailure(for: .replyOpen(item.id))
             clearStatus(for: .replyOpen(item.id))
+            if focusedReplyID == item.id {
+                focusedReplyID = nil
+            }
             if failedNotificationAttemptByIssue[item.issue.number]?.targetID == item.id {
                 failedNotificationAttemptByIssue.removeValue(forKey: item.issue.number)
                 if failedNotificationAttemptByIssue.isEmpty {
@@ -1586,6 +1614,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["issue-\(item.issue.number)"])
             }
             notifyNewReplies()
+            return true
         } else {
             let key = "Could not open the reply. Try again or copy its link."
             setStatusKey(key, for: .replyOpen(item.id))
@@ -1597,6 +1626,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 messageKey: key,
                 recoveryTitle: "Try Again"
             )
+            return false
         }
     }
 
@@ -1979,105 +2009,127 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
 
             // Phase 1: auto-discover unlinked drafts with bounded per-bucket / per-incident resumable
             // pagination (H9-23), strict marker ambiguity counting on malformed rows (H9-25), off-main
-            // batch matching (H9-54), and immediate durable commit before attachment association (H9-28).
-            let pendingUnlinked = self.state.reports.filter { $0.issue == nil }
-            let resumingReports = pendingUnlinked.filter {
-                if let p = $0.discoveryProgress { return !p.overLimit }
-                return false
-            }
-            let freshReports = pendingUnlinked
-                .filter { $0.discoveryProgress == nil }
-                .sorted { $0.date > $1.date }
-
-            // Group fresh reports newest-first into 1-hour windows so 100 concurrent reports still share
-            // one request (H9-54) while an older stale report is isolated from newer reports (H9-23).
-            var freshBuckets: [[FeedbackTrackedReport]] = []
-            for report in freshReports {
-                if let lastBucket = freshBuckets.last,
-                   let newestInBucket = lastBucket.first,
-                   newestInBucket.date.timeIntervalSince(report.date) <= 3600 {
-                    freshBuckets[freshBuckets.count - 1].append(report)
-                } else {
-                    freshBuckets.append([report])
-                }
-            }
-
+            // batch matching (H9-54), immediate durable commit before attachment association (H9-28),
+            // and fair round-robin cursor retention across repeated rate limits (H14-22).
             @MainActor
-            func applyMatchedBatch(
-                rows: [[String: Any]],
-                targetIncidents: Set<UUID>,
-                allowAssociateOnComplete: Bool
-            ) async -> (matchesByIncident: [UUID: [FeedbackIssue]], ambiguous: Set<UUID>, hasMalformed: Bool, newlyLinked: [(UUID, Int)]) {
-                let classified: (matches: [UUID: [FeedbackIssue]], ambiguous: Set<UUID>, hasMalformed: Bool) = await withCheckedContinuation { cont in
-                    self.decodingQueue.async {
-                        let result = Self.classifyDiscoveryRows(rows, pendingIncidents: targetIncidents)
-                        cont.resume(returning: result)
-                    }
+            func runDiscoveryPhase() async -> [UUID] {
+                var discoveredIncidents: [UUID] = []
+                let pendingUnlinked = self.state.reports.filter { $0.issue == nil }
+                var resumingReports = pendingUnlinked.filter {
+                    if let p = $0.discoveryProgress { return !p.overLimit }
+                    return false
                 }
-                // Recheck cancellation, generation, and enablement IMMEDIATELY after background classification
-                // so disabling reply checks mid-classification never mutates live state or starts links (H10-32).
-                guard await canContinue() else {
-                    return ([:], [], false, [])
-                }
-                var newlyLinked: [(UUID, Int)] = []
-                if allowAssociateOnComplete {
-                    for incident in targetIncidents where !classified.ambiguous.contains(incident) {
-                        guard let matches = classified.matches[incident], matches.count == 1 else { continue }
-                        if let linkedNum = try? self.associateIssueForIncident(incident, candidates: matches, manual: true) {
-                            newlyLinked.append((incident, linkedNum))
-                        }
-                    }
-                }
-                return (classified.matches, classified.ambiguous, classified.hasMalformed, newlyLinked)
-            }
+                let freshReports = pendingUnlinked
+                    .filter { $0.discoveryProgress == nil }
+                    .sorted { $0.date > $1.date }
 
-            func fetchDiscoveryPagesWithDriftAndSizeRetry(
-                sinceISO: String,
-                initialStartPage: Int,
-                initialPerPage: Int,
-                maxPages: Int
-            ) async throws -> (items: [[String: Any]], hasMore: Bool, nextPage: Int, lastPageLastRow: [String: Any]?, effectivePerPage: Int, restarted: Bool) {
-                var currentStart = initialStartPage
-                var currentPerPage = initialPerPage
-                var restarted = false
-                var driftRetries = 0
-                let maxDriftRetries = 2
-                while true {
-                    do {
-                        let res = try await self.github.pages(
-                            "issues?state=all&sort=updated&direction=desc&since=\(sinceISO)",
-                            startPage: currentStart,
-                            maxPages: maxPages,
-                            perPage: currentPerPage,
-                            boundaryKey: issueBoundaryKey,
-                            shouldContinue: canContinue
-                        )
-                        return (res.items, res.hasMore, res.nextPage, res.lastPageLastRow, currentPerPage, restarted)
-                    } catch FeedbackGitHubError.pageBoundaryDrifted {
-                        driftRetries += 1
-                        guard driftRetries <= maxDriftRetries else {
-                            throw FeedbackGitHubError.pageBoundaryDrifted
-                        }
-                        currentStart = 1
-                        restarted = true
-                    } catch FeedbackGitHubError.responseTooLarge {
-                        guard let smaller = Self.nextSmallerPerPage(after: currentPerPage) else {
-                            throw FeedbackGitHubError.responseTooLarge
-                        }
-                        currentPerPage = smaller
-                        currentStart = 1
-                        restarted = true
+                // Group fresh reports newest-first into 1-hour windows so 100 concurrent reports still share
+                // one request (H9-54) while an older stale report is isolated from newer reports (H9-23).
+                var freshBuckets: [[FeedbackTrackedReport]] = []
+                for report in freshReports {
+                    if let lastBucket = freshBuckets.last,
+                       let newestInBucket = lastBucket.first,
+                       newestInBucket.date.timeIntervalSince(report.date) <= 3600 {
+                        freshBuckets[freshBuckets.count - 1].append(report)
+                    } else {
+                        freshBuckets.append([report])
                     }
                 }
-            }
 
-            // 1A: Process fresh buckets (newest first).
-            for bucket in freshBuckets {
-                guard !rateLimited else { break }
-                guard await canContinue() else { break }
-                guard let bucketOldest = bucket.map(\.date).min() else { continue }
-                let since = ISO8601DateFormatter().string(from: bucketOldest.addingTimeInterval(-300))
-                do {
+                let startWithResuming: Bool
+                if let cursorID = self.nextDiscoveryIncidentCursorID,
+                   let resumeIdx = resumingReports.firstIndex(where: { $0.incident == cursorID }) {
+                    resumingReports = Array(resumingReports[resumeIdx...]) + Array(resumingReports[..<resumeIdx])
+                    startWithResuming = true
+                } else {
+                    startWithResuming = false
+                    if let cursorID = self.nextDiscoveryIncidentCursorID,
+                       let bucketIdx = freshBuckets.firstIndex(where: { $0.contains(where: { $0.incident == cursorID }) }) {
+                        freshBuckets = Array(freshBuckets[bucketIdx...]) + Array(freshBuckets[..<bucketIdx])
+                    }
+                }
+
+                @MainActor
+                func applyMatchedBatch(
+                    rows: [[String: Any]],
+                    targetIncidents: Set<UUID>,
+                    allowAssociateOnComplete: Bool
+                ) async -> (matchesByIncident: [UUID: [FeedbackIssue]], ambiguous: Set<UUID>, hasMalformed: Bool, newlyLinked: [(UUID, Int)]) {
+                    let classified: (matches: [UUID: [FeedbackIssue]], ambiguous: Set<UUID>, hasMalformed: Bool) = await withCheckedContinuation { cont in
+                        self.decodingQueue.async {
+                            let result = Self.classifyDiscoveryRows(rows, pendingIncidents: targetIncidents)
+                            cont.resume(returning: result)
+                        }
+                    }
+                    // Recheck cancellation, generation, and enablement IMMEDIATELY after background classification
+                    // so disabling reply checks mid-classification never mutates live state or starts links (H10-32).
+                    guard await canContinue() else {
+                        return ([:], [], false, [])
+                    }
+                    var newlyLinked: [(UUID, Int)] = []
+                    if allowAssociateOnComplete {
+                        for incident in targetIncidents where !classified.ambiguous.contains(incident) {
+                            guard let matches = classified.matches[incident], matches.count == 1 else { continue }
+                            if let linkedNum = try? self.associateIssueForIncident(incident, candidates: matches, manual: true) {
+                                newlyLinked.append((incident, linkedNum))
+                            }
+                        }
+                    }
+                    return (classified.matches, classified.ambiguous, classified.hasMalformed, newlyLinked)
+                }
+
+                func fetchDiscoveryPagesWithDriftAndSizeRetry(
+                    sinceISO: String,
+                    initialStartPage: Int,
+                    initialPerPage: Int,
+                    maxPages: Int
+                ) async throws -> (items: [[String: Any]], hasMore: Bool, nextPage: Int, lastPageLastRow: [String: Any]?, effectivePerPage: Int, restarted: Bool) {
+                    var currentStart = initialStartPage
+                    var currentPerPage = initialPerPage
+                    var restarted = false
+                    var driftRetries = 0
+                    let maxDriftRetries = 2
+                    while true {
+                        do {
+                            let res = try await self.github.pages(
+                                "issues?state=all&sort=updated&direction=desc&since=\(sinceISO)",
+                                startPage: currentStart,
+                                maxPages: maxPages,
+                                perPage: currentPerPage,
+                                boundaryKey: issueBoundaryKey,
+                                shouldContinue: canContinue
+                            )
+                            return (res.items, res.hasMore, res.nextPage, res.lastPageLastRow, currentPerPage, restarted)
+                        } catch FeedbackGitHubError.pageBoundaryDrifted {
+                            driftRetries += 1
+                            guard driftRetries <= maxDriftRetries else {
+                                throw FeedbackGitHubError.pageBoundaryDrifted
+                            }
+                            currentStart = 1
+                            restarted = true
+                        } catch FeedbackGitHubError.responseTooLarge {
+                            guard let smaller = Self.nextSmallerPerPage(after: currentPerPage) else {
+                                throw FeedbackGitHubError.responseTooLarge
+                            }
+                            currentPerPage = smaller
+                            currentStart = 1
+                            restarted = true
+                        }
+                    }
+                }
+
+                // 1A: Process fresh buckets (rotated from fair discovery cursor).
+                @MainActor
+                func runFreshBuckets() async {
+                    for (bucketIdx, bucket) in freshBuckets.enumerated() {
+                        guard !rateLimited else { break }
+                        guard await canContinue() else { break }
+                        guard let bucketOldest = bucket.map(\.date).min() else { continue }
+                        let nextCursorID: UUID? = (bucketIdx + 1 < freshBuckets.count)
+                            ? freshBuckets[bucketIdx + 1].first?.incident
+                            : (resumingReports.first?.incident ?? freshBuckets.first?.first?.incident)
+                        let since = ISO8601DateFormatter().string(from: bucketOldest.addingTimeInterval(-300))
+                        do {
                     let pageResult = try await fetchDiscoveryPagesWithDriftAndSizeRetry(
                         sinceISO: since,
                         initialStartPage: 1,
@@ -2205,6 +2257,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             } catch FeedbackGitHubError.cancelled, is CancellationError {
                                 break
                             } catch FeedbackGitHubError.rateLimited {
+                                self.nextDiscoveryIncidentCursorID = newer.incident
                                 rateLimited = true
                                 anyError = true
                                 break
@@ -2214,30 +2267,53 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             }
                         }
                     }
+                    if !rateLimited {
+                        self.nextDiscoveryIncidentCursorID = nextCursorID
+                    }
                 } catch FeedbackGitHubError.cancelled, is CancellationError {
                     break
                 } catch FeedbackGitHubError.rateLimited {
+                    self.nextDiscoveryIncidentCursorID = bucket.first?.incident
                     rateLimited = true
                     anyError = true
                     break
                 } catch {
                     anyError = true
                     lastSyncError = error
+                    self.nextDiscoveryIncidentCursorID = nextCursorID
                 }
-            }
+                }
+                }
 
-            // 1B: Resume any reports with saved bounded discovery cursors across batches (H9-23),
-            // verifying BOTH the page-1 head AND the last scanned page boundary before trusting
-            // uniqueness across pages so deletions/reorders shifting duplicates onto an already-scanned
-            // page NEVER auto-link an ambiguous Issue (H10-36, H12-03).
-            for report in resumingReports {
-                guard !rateLimited else { break }
-                guard await canContinue() else { break }
-                guard let liveReport = self.state.reports.first(where: { $0.incident == report.incident && $0.issue == nil }),
-                      let progress = liveReport.discoveryProgress,
-                      !progress.overLimit else { continue }
-                do {
-                    var effectiveProgress = progress
+                // 1B: Resume any reports with saved bounded discovery cursors across batches (H9-23),
+                // verifying BOTH the page-1 head AND the last scanned page boundary before trusting
+                // uniqueness across pages so deletions/reorders shifting duplicates onto an already-scanned
+                // page NEVER auto-link an ambiguous Issue (H10-36, H12-03).
+                @MainActor
+                func runResumingReports() async {
+                for (resumeIdx, report) in resumingReports.enumerated() {
+                    guard !rateLimited else { break }
+                    guard await canContinue() else { break }
+                    let nextCursorID: UUID? = (resumeIdx + 1 < resumingReports.count)
+                        ? resumingReports[resumeIdx + 1].incident
+                        : (freshBuckets.first?.first?.incident ?? resumingReports.first?.incident)
+                    guard let liveReport = self.state.reports.first(where: { $0.incident == report.incident && $0.issue == nil }),
+                          let progress = liveReport.discoveryProgress,
+                          !progress.overLimit else {
+                        self.nextDiscoveryIncidentCursorID = nextCursorID
+                        continue
+                    }
+                    var didRateLimitResume = false
+                    var didCancelResume = false
+                    defer {
+                        if didRateLimitResume {
+                            self.nextDiscoveryIncidentCursorID = report.incident
+                        } else if !didCancelResume {
+                            self.nextDiscoveryIncidentCursorID = nextCursorID
+                        }
+                    }
+                    do {
+                        var effectiveProgress = progress
                     var effectivePerPage = progress.effectivePerPage
                     var restartedFromPage1 = false
                     var pageResult: (items: [[String: Any]], hasMore: Bool, nextPage: Int, lastPageLastRow: [String: Any]?)
@@ -2591,51 +2667,86 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             anySuccess = true
                         }
                     }
-                } catch FeedbackGitHubError.cancelled, is CancellationError {
-                    break
-                } catch FeedbackGitHubError.rateLimited {
-                    rateLimited = true
-                    anyError = true
-                    break
-                } catch {
-                    anyError = true
-                    lastSyncError = error
+                    } catch FeedbackGitHubError.cancelled, is CancellationError {
+                        didCancelResume = true
+                        break
+                    } catch FeedbackGitHubError.rateLimited {
+                        didRateLimitResume = true
+                        rateLimited = true
+                        anyError = true
+                        break
+                    } catch {
+                        anyError = true
+                        lastSyncError = error
+                    }
                 }
-            }
+                }
 
-            // Commit Phase 1 accepted links/progress immediately BEFORE starting Phase 2 or associating
-            // attachments, so disabling follow-up during Phase 2 never loses discovered links (H9-28).
-            if acceptedLocalMutations {
-                let phase1Saved = await persistAcceptedPhaseNow()
-                acceptedLocalMutations = false
-                // Recheck enablement & durable `(incident, issueNumber)` commit BEFORE launching any
-                // attachment association network work (H10-30, H10-32).
-                let stillEnabled = await canContinue()
-                if phase1Saved && !newlyDiscoveredLinks.isEmpty && stillEnabled {
-                    for (incID, issueNum) in newlyDiscoveredLinks {
-                        if self.persistedLinkedIssueByIncident[incID] == issueNum,
-                           self.state.reports.first(where: { $0.incident == incID })?.issue?.number == issueNum {
-                            Task {
-                                await FeedbackAttachmentCoordinator.shared.associate(incident: incID, issue: issueNum, client: attachmentClient)
+                if startWithResuming {
+                    await runResumingReports()
+                    if !rateLimited, await canContinue() {
+                        await runFreshBuckets()
+                    }
+                } else {
+                    await runFreshBuckets()
+                    if !rateLimited, await canContinue() {
+                        await runResumingReports()
+                    }
+                }
+
+                // Commit Phase 1 accepted links/progress immediately BEFORE starting Phase 2 or associating
+                // attachments, so disabling follow-up during Phase 2 never loses discovered links (H9-28).
+                if acceptedLocalMutations {
+                    let phase1Saved = await persistAcceptedPhaseNow()
+                    acceptedLocalMutations = false
+                    // Recheck enablement & durable `(incident, issueNumber)` commit BEFORE launching any
+                    // attachment association network work (H10-30, H10-32).
+                    let stillEnabled = await canContinue()
+                    if phase1Saved && !newlyDiscoveredLinks.isEmpty && stillEnabled {
+                        for (incID, issueNum) in newlyDiscoveredLinks {
+                            if self.persistedLinkedIssueByIncident[incID] == issueNum,
+                               self.state.reports.first(where: { $0.incident == incID })?.issue?.number == issueNum {
+                                discoveredIncidents.append(incID)
+                                Task {
+                                    await FeedbackAttachmentCoordinator.shared.associate(incident: incID, issue: issueNum, client: attachmentClient)
+                                }
                             }
                         }
                     }
+                    newlyDiscoveredLinks.removeAll()
                 }
-                newlyDiscoveredLinks.removeAll()
+                return discoveredIncidents
             }
 
             // Phase 2: fetch comments per linked Issue independently with resumable page cursor (H9-24),
-            // intra-batch boundary validation (H12-02), and stepped-down per_page recovery for oversized pages (H12-20).
-            let canRunPhase2: Bool
-            if rateLimited {
-                canRunPhase2 = false
-            } else {
-                canRunPhase2 = await canContinue()
-            }
-            if canRunPhase2 {
-                let incidentIDs = self.state.reports.compactMap { $0.issue != nil ? $0.incident : nil }
-                for incidentID in incidentIDs {
+            // intra-batch boundary validation (H12-02), stepped-down per_page recovery for oversized pages (H12-20),
+            // and fair round-robin cursor retention across repeated rate limits (H14-22).
+            @MainActor
+            func runLinkedCommentsPhase(onlyIncidents: Set<UUID>? = nil) async {
+                guard !rateLimited, await canContinue() else { return }
+                var incidentIDs = self.state.reports.compactMap { $0.issue != nil ? $0.incident : nil }
+                if let onlyIncidents {
+                    incidentIDs = incidentIDs.filter { onlyIncidents.contains($0) }
+                } else if let cursorID = self.nextLinkedReportCursorID,
+                          let idx = incidentIDs.firstIndex(of: cursorID) {
+                    incidentIDs = Array(incidentIDs[idx...]) + Array(incidentIDs[..<idx])
+                }
+                for (idx, incidentID) in incidentIDs.enumerated() {
                     guard await canContinue() else { break }
+                    let nextIncidentID: UUID? = incidentIDs.count > 1
+                        ? incidentIDs[(idx + 1) % incidentIDs.count]
+                        : incidentID
+                    var didRateLimitComment = false
+                    var didCancelComment = false
+                    defer {
+                        if onlyIncidents == nil {
+                            if didRateLimitComment {
+                                self.nextLinkedReportCursorID = incidentID
+                            } else if !didCancelComment {
+                                self.nextLinkedReportCursorID = nextIncidentID
+                            }
+                        }
+                    }
                     guard let liveReport = self.state.reports.first(where: { $0.incident == incidentID }),
                           let liveIssue = liveReport.issue else { continue }
                     let targetIssueNumber = liveIssue.number
@@ -2968,14 +3079,58 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         self.persistRevision &+= 1
                         anySuccess = true
                     } catch FeedbackGitHubError.cancelled, is CancellationError {
+                        didCancelComment = true
                         break
                     } catch FeedbackGitHubError.rateLimited {
+                        didRateLimitComment = true
                         rateLimited = true
                         anyError = true
                         break
                     } catch {
                         anyError = true
                         lastSyncError = error
+                    }
+                }
+            }
+
+            // Alternate starting phase across rate-limited runs so neither unlinked discovery nor
+            // linked comment polling can starve the other (H14-22).
+            let hasDiscoveryWork = self.state.reports.contains { report in
+                guard report.issue == nil else { return false }
+                if let p = report.discoveryProgress { return !p.overLimit }
+                return true
+            }
+            let hasCommentWork = self.state.reports.contains { $0.issue != nil }
+            let startWithComments = self.prioritizeCommentPollingNext && hasCommentWork
+            if startWithComments {
+                await runLinkedCommentsPhase()
+                if acceptedLocalMutations {
+                    _ = await persistAcceptedPhaseNow()
+                    acceptedLocalMutations = false
+                }
+                if rateLimited {
+                    if hasDiscoveryWork {
+                        self.prioritizeCommentPollingNext = false
+                    }
+                } else if await canContinue() {
+                    self.prioritizeCommentPollingNext = false
+                    let discovered = await runDiscoveryPhase()
+                    if rateLimited && hasCommentWork {
+                        self.prioritizeCommentPollingNext = true
+                    } else if !discovered.isEmpty, await canContinue() {
+                        await runLinkedCommentsPhase(onlyIncidents: Set(discovered))
+                    }
+                }
+            } else {
+                _ = await runDiscoveryPhase()
+                if rateLimited {
+                    if hasCommentWork {
+                        self.prioritizeCommentPollingNext = true
+                    }
+                } else if await canContinue() {
+                    await runLinkedCommentsPhase()
+                    if rateLimited && hasDiscoveryWork {
+                        self.prioritizeCommentPollingNext = false
                     }
                 }
             }
@@ -3152,18 +3307,19 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             content.threadIdentifier = "issue-\(target.issue.number)"
             let request = UNNotificationRequest(identifier: "issue-\(target.issue.number)", content: content, trigger: nil)
             let targetID = target.id
-            let targetReplyID = target.reply.id
             let completion: @Sendable (Error?) -> Void = { [weak self] error in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.inFlightNotificationIDs.remove(targetID)
-                    // Record dedup ID only after the notification system confirms acceptance; order
-                    // attempts per Issue so a late success from an older attempt A never clears a
-                    // newer attempt B's failure, while a newer acceptance still retires older failures (H11-26, H12-11, H13-17).
+                    // Record dedup ID only after the notification system confirms acceptance; compare
+                    // acceptance and failure strictly by monotonic attempt sequence and exact target ID
+                    // so a previously accepted higher reply ID never suppresses a newer failed delivery
+                    // attempt for a remaining unread reply, while late failures from older attempts stay suppressed (H11-26, H12-11, H13-17, H14-21).
                     if let error {
-                        let supersededByAccepted = (self.latestAcceptedReplyIDByIssue[issueNumber] ?? 0) >= targetReplyID
+                        let alreadyDeliveredThisTarget = self.notifiedLog.contains(targetID)
+                        let supersededByAcceptedAttempt = (self.latestAcceptedAttemptSeqByIssue[issueNumber] ?? 0) > attemptSeq
                         let supersededByNewerAttempt = (self.latestNotificationAttemptSeqByIssue[issueNumber] ?? 0) > attemptSeq
-                        if !supersededByAccepted && !supersededByNewerAttempt,
+                        if !alreadyDeliveredThisTarget && !supersededByAcceptedAttempt && !supersededByNewerAttempt,
                            self.effectiveEnabled,
                            self.state.unread.contains(where: { $0.id == targetID }) {
                             self.failedNotificationAttemptByIssue[issueNumber] = (targetID, attemptSeq)
@@ -3179,9 +3335,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         }
                     } else {
                         self.notifiedLog = Self.appendNotifiedID(targetID, to: self.notifiedLog, limit: 1000)
-                        self.latestAcceptedReplyIDByIssue[issueNumber] = max(
-                            self.latestAcceptedReplyIDByIssue[issueNumber] ?? 0,
-                            targetReplyID
+                        self.latestAcceptedAttemptSeqByIssue[issueNumber] = max(
+                            self.latestAcceptedAttemptSeqByIssue[issueNumber] ?? 0,
+                            attemptSeq
                         )
                         if let existingFailure = self.failedNotificationAttemptByIssue[issueNumber],
                            existingFailure.attemptSeq <= attemptSeq {
@@ -3220,7 +3376,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             return
         }
         if let item = state.unread.first(where: { $0.id == replyID }) {
-            open(item)
+            if !open(item) {
+                focusedReplyID = item.id
+                show()
+            }
         } else {
             show()
         }
@@ -3312,8 +3471,9 @@ private struct FeedbackFollowUpView: View {
     @ObservedObject private var preference = AppearancePreference.shared
     @State private var links: [UUID: String] = [:]
     var body: some View {
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 12) {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 12) {
                 Text(ErrorFeedback.text("My Feedback")).font(.title2)
                 Toggle(
                     ErrorFeedback.text("Check my submitted Issues for replies"),
@@ -3433,6 +3593,12 @@ private struct FeedbackFollowUpView: View {
                             }
                         }
                         .padding(.vertical, 4)
+                        .padding(.horizontal, controller.focusedReplyID == item.id ? 6 : 0)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(controller.focusedReplyID == item.id ? Color.accentColor : Color.clear, lineWidth: 1.5)
+                        )
+                        .id(item.id)
                     }
                 }
 
@@ -3668,6 +3834,17 @@ private struct FeedbackFollowUpView: View {
                 }
             }
             .padding(20)
+        }
+        .onAppear {
+            if let targetID = controller.focusedReplyID {
+                proxy.scrollTo(targetID, anchor: .center)
+            }
+        }
+        .onChange(of: controller.focusedReplyID) { targetID in
+            if let targetID {
+                proxy.scrollTo(targetID, anchor: .center)
+            }
+        }
         }
         .frame(minWidth: 460, minHeight: 320)
         .interfaceLayoutDirection(for: preference.uiLanguage)

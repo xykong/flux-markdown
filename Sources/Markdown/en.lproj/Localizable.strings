@@ -633,3 +633,23 @@
 "The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue.";
 "Open My Feedback" = "Open My Feedback";
 "Choose another folder to save this report, or copy it to the clipboard instead." = "Choose another folder to save this report, or copy it to the clipboard instead.";
+
+/* Round 14 host app & shared error guidance */
+"Could not copy the document path. Select it below to copy manually." = "Could not copy the document path. Select it below to copy manually.";
+"Previous report snapshot saved. Current edits are not in that file." = "Previous report snapshot saved. Current edits are not in that file.";
+"The export timed out while writing the final PDF. Check whether the destination file was created or updated before retrying, or choose a different output path." = "The export timed out while writing the final PDF. Check whether the destination file was created or updated before retrying, or choose a different output path.";
+"Restore previously saved edits?" = "Restore previously saved edits?";
+"You edited the current draft while the earlier oversized copy was unreadable. Keep both versions, replace with the restored copy, or keep your current edits." = "You edited the current draft while the earlier oversized copy was unreadable. Keep both versions, replace with the restored copy, or keep your current edits.";
+"Keep Both" = "Keep Both";
+"Use Restored Copy" = "Use Restored Copy";
+"Keep Current Edits" = "Keep Current Edits";
+"Kept your current edits. Previously saved copy remains on disk until discarded." = "Kept your current edits. Previously saved copy remains on disk until discarded.";
+"Kept both versions. Switch material mode or use Restore Previous Document to access both drafts." = "Kept both versions. Switch material mode or use Restore Previous Document to access both drafts.";
+"Could not save the reproduction ZIP. Choose another folder to retry saving this package." = "Could not save the reproduction ZIP. Choose another folder to retry saving this package.";
+"Saved previous draft snapshot locally. Current edits are not in that file." = "Saved previous draft snapshot locally. Current edits are not in that file.";
+"Save a Reproduction ZIP or plain text first, keep this window open, or close and discard these oversized edits." = "Save a Reproduction ZIP or plain text first, keep this window open, or close and discard these oversized edits.";
+"Quick Look repair" = "Quick Look repair";
+"error history clear" = "error history clear";
+"The PDF export is still waiting on the destination folder. Check whether the file was saved before trying again or choosing another folder." = "The PDF export is still waiting on the destination folder. Check whether the file was saved before trying again or choosing another folder.";
+"FluxMarkdown could not confirm that the installed Quick Look extension is enabled. Open System Settings > Login Items & Extensions > Quick Look or try repairing Quick Look again." = "FluxMarkdown could not confirm that the installed Quick Look extension is enabled. Open System Settings > Login Items & Extensions > Quick Look or try repairing Quick Look again.";
+"Repair Quick Look" = "Repair Quick Look";

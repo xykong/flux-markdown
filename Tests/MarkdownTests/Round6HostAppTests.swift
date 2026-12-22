@@ -192,6 +192,9 @@ final class Round6HostAppTests: XCTestCase {
                 )
             },
             runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: "+    \(QuickLookRegistration.identifier)(1.0)\t\(fakeExt.path)\n")
+                }
                 if exec == "/usr/bin/pluginkit" && args.contains("-a") {
                     // Simulate concurrent user edits during pluginkit!
                     liveOrder = ["com.example.B", "com.example.C", "com.example.A"]
@@ -241,6 +244,7 @@ final class Round6HostAppTests: XCTestCase {
         try FileManager.default.createDirectory(at: fakeExt, withIntermediateDirectories: true)
 
         // Case 1: Step 1 (displayOrder) lands on disk, THEN times out (-15) -> must roll back displayOrder to [A, B]!
+        let enabledOut = "+    \(QuickLookRegistration.identifier)(1.0)\t\(fakeExt.path)\n"
         var order1: QuickLookRegistration.SavedOrderState = .valid(["A", "B"])
         var flag1: QuickLookRegistration.SavedBoolState = .valid(false)
         let r1 = QuickLookRegistration.repair(
@@ -248,6 +252,9 @@ final class Round6HostAppTests: XCTestCase {
             explicitEditors: [:],
             orderSnapshotProvider: { .init(displayOrder: order1, userHasOrdered: flag1) },
             runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: enabledOut)
+                }
                 if exec == "/usr/bin/defaults" && args[0] == "write" && args[2] == "displayOrder" {
                     let values = Array(args.dropFirst(4))
                     order1 = .valid(values)
@@ -272,6 +279,9 @@ final class Round6HostAppTests: XCTestCase {
             explicitEditors: [:],
             orderSnapshotProvider: { .init(displayOrder: order2, userHasOrdered: flag2) },
             runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: enabledOut)
+                }
                 if exec == "/usr/bin/defaults" && args[0] == "write" && args[2] == "displayOrder" {
                     order2 = .valid(Array(args.dropFirst(4)))
                     return RegistrationCommandResult(status: 0, output: "")
@@ -300,6 +310,9 @@ final class Round6HostAppTests: XCTestCase {
             explicitEditors: [:],
             orderSnapshotProvider: { .init(displayOrder: order3, userHasOrdered: flag3) },
             runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: enabledOut)
+                }
                 if exec == "/usr/bin/defaults" && args[0] == "write" && args[2] == "displayOrder" {
                     let vals = Array(args.dropFirst(4))
                     if vals.first == QuickLookRegistration.identifier {

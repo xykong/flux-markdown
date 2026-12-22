@@ -111,8 +111,19 @@ enum DocumentContentTypes {
 /// classification for app-side and CLI document opens.
 enum DocumentOpenSupport {
     private static let iCloudFaultType = UTType("com.apple.icloud-file-fault")
-    private static let ioQueue = DispatchQueue(label: "com.xykong.Markdown.DocumentOpenSupport", qos: .userInitiated)
+    /// Bounded concurrent resolution pool so one stalled network/external volume never blocks
+    /// unrelated local document opens in WelcomeView or URL events (H14-10).
+    private static let ioQueue = DispatchQueue(
+        label: "com.xykong.Markdown.DocumentOpenSupport",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private static let concurrencySemaphore = DispatchSemaphore(value: 6)
     private static let maxResolutionHops = 16
+    /// Injectable test overrides for per-resolution timeout and slow-mount simulation (H14-10).
+    static var resolutionTimeoutForTesting: TimeInterval?
+    static var resolverForTesting: ((URL) -> Result<URL, Error>)?
+    private static let defaultResolutionTimeout: TimeInterval = 10.0
 
     private struct FileIdentity: Hashable {
         let dev: dev_t
@@ -239,25 +250,92 @@ enum DocumentOpenSupport {
         return .failure(cocoaError(forPOSIX: ELOOP))
     }
 
-    /// Runs `resolveForOpening` off the main thread and delivers the result on main.
-    static func resolveForOpeningAsync(_ url: URL, completion: @escaping (Result<URL, Error>) -> Void) {
-        ioQueue.async {
-            let result = resolveForOpening(url)
+    /// Runs `resolveForOpening` off the main thread with bounded concurrency and a one-shot
+    /// per-resolution deadline so a stalled mount cannot wedge unrelated local opens (H14-10).
+    static func resolveForOpeningAsync(
+        _ url: URL,
+        timeout: TimeInterval? = nil,
+        completion: @escaping (Result<URL, Error>) -> Void
+    ) {
+        let effectiveTimeout = max(0.05, timeout ?? resolutionTimeoutForTesting ?? defaultResolutionTimeout)
+        let customResolver = resolverForTesting
+        let settleLock = NSLock()
+        var settled = false
+        var timer: DispatchWorkItem?
+
+        func finishOnce(_ result: Result<URL, Error>) {
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            settled = true
+            let activeTimer = timer
+            timer = nil
+            settleLock.unlock()
+            activeTimer?.cancel()
             DispatchQueue.main.async { completion(result) }
+        }
+
+        let timeoutWork = DispatchWorkItem {
+            finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+        }
+        settleLock.lock()
+        timer = timeoutWork
+        settleLock.unlock()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + effectiveTimeout, execute: timeoutWork)
+
+        ioQueue.async {
+            if concurrencySemaphore.wait(timeout: .now() + effectiveTimeout) == .timedOut {
+                finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+                return
+            }
+            defer { concurrencySemaphore.signal() }
+            let result = customResolver?(url) ?? resolveForOpening(url)
+            finishOnce(result)
         }
     }
 
     /// Resolves opening target AND one physical canonical path (resolving symlinked parent directories)
-    /// off the main thread so deep-link position, search, and placement share one canonical key (H10-05).
+    /// off the main thread with bounded concurrency and a per-resolution deadline (H10-05, H14-10).
     static func resolveForOpeningWithCanonicalPathAsync(
         _ url: URL,
+        timeout: TimeInterval? = nil,
         completion: @escaping (Result<(url: URL, canonicalPath: String), Error>) -> Void
     ) {
+        let effectiveTimeout = max(0.05, timeout ?? resolutionTimeoutForTesting ?? defaultResolutionTimeout)
+        let customResolver = resolverForTesting
+        let settleLock = NSLock()
+        var settled = false
+        var timer: DispatchWorkItem?
+
+        func finishOnce(_ result: Result<(url: URL, canonicalPath: String), Error>) {
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            settled = true
+            let activeTimer = timer
+            timer = nil
+            settleLock.unlock()
+            activeTimer?.cancel()
+            DispatchQueue.main.async { completion(result) }
+        }
+
+        let timeoutWork = DispatchWorkItem {
+            finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+        }
+        settleLock.lock()
+        timer = timeoutWork
+        settleLock.unlock()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + effectiveTimeout, execute: timeoutWork)
+
         ioQueue.async {
-            let result = resolveForOpening(url).map { resolved in
+            if concurrencySemaphore.wait(timeout: .now() + effectiveTimeout) == .timedOut {
+                finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+                return
+            }
+            defer { concurrencySemaphore.signal() }
+            let resolvedResult = customResolver?(url) ?? resolveForOpening(url)
+            let result = resolvedResult.map { resolved in
                 (url: resolved, canonicalPath: canonicalPhysicalPath(for: resolved))
             }
-            DispatchQueue.main.async { completion(result) }
+            finishOnce(result)
         }
     }
 

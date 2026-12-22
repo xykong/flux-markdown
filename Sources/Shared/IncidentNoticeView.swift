@@ -318,6 +318,14 @@ final class IncidentNotice: NSView {
         super.layout()
     }
     @objc private func recover() {
+        performRecoveryAction()
+    }
+
+    internal func performRecoveryForTesting() {
+        recover()
+    }
+
+    private func performRecoveryAction() {
         if dismissesOnRecovery { removeFromSuperview() }
         recovery?()
     }
@@ -333,24 +341,25 @@ final class IncidentNotice: NSView {
         }
         return collect(self)
     }
-    private func makeHostBoundFailurePresenter() -> (IncidentDraft, Bool) -> Void {
-        weak var hostView = superview
+    private func makeHostBoundFailurePresenter() -> (IncidentDraft, Bool) -> Bool {
+        weak let hostView = superview
         let capturedToken = Self.documentToken(for: hostView)
         let flag = dismissalFlag
         return { failedDraft, unconfirmed in
-            guard let hostView, !flag.dismissed else { return }
-            guard Self.documentToken(for: hostView) == capturedToken else { return }
+            guard let hostView, !flag.dismissed else { return false }
+            guard Self.documentToken(for: hostView) == capturedToken else { return false }
             Self.fallback(in: hostView, draft: failedDraft, unconfirmed: unconfirmed)
+            return true
         }
     }
 
     @objc private func report() {
         let onFailure = makeHostBoundFailurePresenter()
-        ErrorFeedback.report(draft, onDeliveryFailure: onFailure)
+        ErrorFeedback.report(draft, onDeliveryFailureHandled: onFailure)
     }
     @objc private func review() {
         let onFailure = makeHostBoundFailurePresenter()
-        ErrorFeedback.report(draft, review: true, onDeliveryFailure: onFailure)
+        ErrorFeedback.report(draft, review: true, onDeliveryFailureHandled: onFailure)
     }
     internal func triggerReportForTesting() { report() }
     internal func triggerReviewForTesting() { review() }

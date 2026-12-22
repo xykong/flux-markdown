@@ -974,7 +974,8 @@ final class Round13HostAppTests: XCTestCase {
 
     func testH13_19_CoherentRoleSnapshotDoesNotRestoreStaleAppAOverNewerAppB() throws {
         let app = isolation.rootDirectory.appendingPathComponent("FluxMarkdown.app")
-        try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex"), withIntermediateDirectories: true)
+        let ext = app.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
+        try FileManager.default.createDirectory(at: ext, withIntermediateDirectories: true)
 
         var lsRegistered = false
         var liveRoles = QuickLookRegistration.EditorRoleHandlers(all: "com.example.AppB", viewer: "com.example.AppB", editor: "com.example.AppB")
@@ -987,6 +988,9 @@ final class Round13HostAppTests: XCTestCase {
             currentEditorProvider: { _ in liveRoles.all },
             orderSnapshotProvider: { .init(displayOrder: .valid([QuickLookRegistration.identifier]), userHasOrdered: .valid(true)) },
             runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: "+    \(QuickLookRegistration.identifier)(1.0)\t\(ext.path)\n")
+                }
                 if exec.hasSuffix("lsregister") {
                     lsRegistered = true
                     liveRoles = QuickLookRegistration.EditorRoleHandlers(all: "com.xykong.Markdown", viewer: "com.xykong.Markdown", editor: "com.xykong.Markdown")

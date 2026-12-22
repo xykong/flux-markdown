@@ -628,3 +628,23 @@
 "The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "تم الوصول إلى حد تخزين المرفقات (100 مرفق محفوظ). افتح «ملاحظاتي» لحذف مرفق قديم ثم حاول مرة أخرى، أو استبعد الملف للمتابعة.";
 "Open My Feedback" = "فتح ملاحظاتي";
 "Choose another folder to save this report, or copy it to the clipboard instead." = "اختر مجلدًا آخر لحفظ هذا التقرير، أو انسخه إلى الحافظة بدلًا من ذلك.";
+
+/* Round 14 host app & shared error guidance */
+"Could not copy the document path. Select it below to copy manually." = "تعذر نسخ مسار المستند. حدده أدناه لنسخه يدويًا.";
+"Previous report snapshot saved. Current edits are not in that file." = "تم حفظ لقطة التقرير السابقة. التعديلات الحالية ليست في هذا الملف.";
+"The export timed out while writing the final PDF. Check whether the destination file was created or updated before retrying, or choose a different output path." = "انتهت مهلة التصدير أثناء كتابة ملف PDF النهائي. تحقق مما إذا كان الملف الوجهة قد أُنشئ أو حُدّث قبل إعادة المحاولة، أو اختر مسار إخراج آخر.";
+"Restore previously saved edits?" = "هل تريد استعادة التعديلات المحفوظة سابقًا؟";
+"You edited the current draft while the earlier oversized copy was unreadable. Keep both versions, replace with the restored copy, or keep your current edits." = "لقد عدّلت المسودة الحالية بينما كانت النسخة السابقة الكبيرة غير قابلة للقراءة. يمكنك الاحتفاظ بالنسختين، أو الاستبدال بالنسخة المستعادة، أو الاحتفاظ بتعديلاتك الحالية.";
+"Keep Both" = "الاحتفاظ بالاثنين";
+"Use Restored Copy" = "استخدام النسخة المستعادة";
+"Keep Current Edits" = "الاحتفاظ بالتعديلات الحالية";
+"Kept your current edits. Previously saved copy remains on disk until discarded." = "تم الاحتفاظ بتعديلاتك الحالية. تبقى النسخة المحفوظة سابقًا على القرص حتى يتم تجاهلها.";
+"Kept both versions. Switch material mode or use Restore Previous Document to access both drafts." = "تم الاحتفاظ بالنسختين. بدّل وضع المواد أو استخدم «استعادة المستند السابق» للوصول إلى كلتا المسودتين.";
+"Could not save the reproduction ZIP. Choose another folder to retry saving this package." = "تعذر حفظ ملف ZIP لإعادة الإنتاج. اختر مجلدًا آخر لإعادة محاولة حفظ هذه الحزمة.";
+"Saved previous draft snapshot locally. Current edits are not in that file." = "تم حفظ لقطة المسودة السابقة محليًا. التعديلات الحالية ليست في هذا الملف.";
+"Save a Reproduction ZIP or plain text first, keep this window open, or close and discard these oversized edits." = "احفظ ملف ZIP لإعادة الإنتاج أو نصًا عاديًا أولاً، أو أبقِ هذه النافذة مفتوحة، أو أغلقها وتجاهل هذه التعديلات الكبيرة جدًا.";
+"Quick Look repair" = "إصلاح المعاينة السريعة";
+"error history clear" = "مسح سجل الأخطاء";
+"The PDF export is still waiting on the destination folder. Check whether the file was saved before trying again or choosing another folder." = "لا يزال تصدير PDF بانتظار مجلد الوجهة. تحقق مما إذا تم حفظ الملف قبل إعادة المحاولة أو اختيار مجلد آخر.";
+"FluxMarkdown could not confirm that the installed Quick Look extension is enabled. Open System Settings > Login Items & Extensions > Quick Look or try repairing Quick Look again." = "تعذر على FluxMarkdown تأكيد تفعيل ملحق المعاينة السريعة المثبت. افتح إعدادات النظام > عناصر تسجيل الدخول والملحقات > المعاينة السريعة أو أعد محاولة إصلاح المعاينة السريعة.";
+"Repair Quick Look" = "إصلاح المعاينة السريعة";

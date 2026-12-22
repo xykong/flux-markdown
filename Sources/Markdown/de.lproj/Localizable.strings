@@ -633,3 +633,23 @@
 "The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "Das Speicherlimit für Anhänge (100 gespeicherte Anhänge) wurde erreicht. Öffnen Sie „Mein Feedback“, um einen älteren Anhang zu löschen, und versuchen Sie es erneut, oder schließen Sie die Datei aus, um fortzufahren.";
 "Open My Feedback" = "Mein Feedback öffnen";
 "Choose another folder to save this report, or copy it to the clipboard instead." = "Wählen Sie einen anderen Ordner zum Speichern dieses Berichts oder kopieren Sie ihn stattdessen in die Zwischenablage.";
+
+/* Round 14 host app & shared error guidance */
+"Could not copy the document path. Select it below to copy manually." = "Der Dokumentpfad konnte nicht kopiert werden. Wählen Sie ihn unten aus, um ihn manuell zu kopieren.";
+"Previous report snapshot saved. Current edits are not in that file." = "Früherer Berichtsstand gespeichert. Aktuelle Änderungen sind in dieser Datei nicht enthalten.";
+"The export timed out while writing the final PDF. Check whether the destination file was created or updated before retrying, or choose a different output path." = "Zeitüberschreitung beim Schreiben der endgültigen PDF-Datei. Prüfen Sie vor einem erneuten Versuch, ob die Zieldatei erstellt oder aktualisiert wurde, oder wählen Sie einen anderen Ausgabepfad.";
+"Restore previously saved edits?" = "Zuvor gespeicherte Änderungen wiederherstellen?";
+"You edited the current draft while the earlier oversized copy was unreadable. Keep both versions, replace with the restored copy, or keep your current edits." = "Sie haben den aktuellen Entwurf bearbeitet, während die frühere zu große Kopie nicht lesbar war. Behalten Sie beide Versionen, ersetzen Sie sie durch die wiederhergestellte Kopie oder behalten Sie Ihre aktuellen Änderungen.";
+"Keep Both" = "Beide behalten";
+"Use Restored Copy" = "Wiederhergestellte Kopie verwenden";
+"Keep Current Edits" = "Aktuelle Änderungen behalten";
+"Kept your current edits. Previously saved copy remains on disk until discarded." = "Ihre aktuellen Änderungen wurden behalten. Die zuvor gespeicherte Kopie bleibt bis zum Verwerfen auf der Festplatte.";
+"Kept both versions. Switch material mode or use Restore Previous Document to access both drafts." = "Beide Versionen wurden behalten. Wechseln Sie den Materialmodus oder verwenden Sie „Vorheriges Dokument wiederherstellen“, um auf beide Entwürfe zuzugreifen.";
+"Could not save the reproduction ZIP. Choose another folder to retry saving this package." = "Das Reproduktions-ZIP konnte nicht gespeichert werden. Wählen Sie einen anderen Ordner, um das Speichern erneut zu versuchen.";
+"Saved previous draft snapshot locally. Current edits are not in that file." = "Früherer Entwurfsstand lokal gespeichert. Aktuelle Änderungen sind in dieser Datei nicht enthalten.";
+"Save a Reproduction ZIP or plain text first, keep this window open, or close and discard these oversized edits." = "Speichern Sie zuerst ein Reproduktions-ZIP oder reinen Text, lassen Sie dieses Fenster geöffnet oder schließen Sie es und verwerfen Sie diese zu großen Änderungen.";
+"Quick Look repair" = "Übersicht-Reparatur";
+"error history clear" = "Löschen des Fehlerverlaufs";
+"The PDF export is still waiting on the destination folder. Check whether the file was saved before trying again or choosing another folder." = "Der PDF-Export wartet noch auf den Zielordner. Prüfen Sie, ob die Datei gespeichert wurde, bevor Sie es erneut versuchen oder einen anderen Ordner wählen.";
+"FluxMarkdown could not confirm that the installed Quick Look extension is enabled. Open System Settings > Login Items & Extensions > Quick Look or try repairing Quick Look again." = "FluxMarkdown konnte nicht bestätigen, dass die installierte Übersicht-Erweiterung aktiviert ist. Öffnen Sie Systemeinstellungen > Anmeldeobjekte & Erweiterungen > Übersicht oder versuchen Sie die Reparatur erneut.";
+"Repair Quick Look" = "Übersicht reparieren";

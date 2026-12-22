@@ -573,7 +573,10 @@ final class Round10HostAppTests: XCTestCase {
                     userHasOrdered: .valid(true)
                 )
             },
-            runner: { exec, _ in
+            runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: "+    \(QuickLookRegistration.identifier)(1.0)\t\(extURL.path)\n")
+                }
                 if exec.hasSuffix("lsregister") {
                     for k in currentAll.keys { currentAll[k] = selfID }
                 }
@@ -618,7 +621,10 @@ final class Round10HostAppTests: XCTestCase {
                     userHasOrdered: .valid(true)
                 )
             },
-            runner: { exec, _ in
+            runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: "+    \(QuickLookRegistration.identifier)(1.0)\t\(extURL.path)\n")
+                }
                 if exec.hasSuffix("lsregister") {
                     roles = QuickLookRegistration.EditorRoleHandlers(all: selfID, viewer: selfID, editor: selfID)
                 }
@@ -669,7 +675,12 @@ final class Round10HostAppTests: XCTestCase {
                     userHasOrdered: .valid(true)
                 )
             },
-            runner: { _, _ in RegistrationCommandResult(status: 0, output: "") },
+            runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: "+    \(QuickLookRegistration.identifier)(1.0)\t\(extURL.path)\n")
+                }
+                return RegistrationCommandResult(status: 0, output: "")
+            },
             preserveConcurrentExplicitEditors: true,
             roleHandlersProvider: { $0 == uti ? roles : QuickLookRegistration.EditorRoleHandlers(all: nil, viewer: nil, editor: nil) },
             setRoleHandlerProvider: { type, role, target in

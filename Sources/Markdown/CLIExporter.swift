@@ -439,7 +439,8 @@ final class CLIExporter: NSObject {
             stage: .timeout,
             languagePreference: cachedLanguage,
             fastInMemory: true,
-            precomputedTimeoutStrings: cachedTimeoutStrings
+            precomputedTimeoutStrings: cachedTimeoutStrings,
+            isCommitPublicationTimeout: true
         ) + "\n"
         if let hook = reportOutputHandlerForTesting {
             hook(formatted)
@@ -1085,14 +1086,18 @@ extension CLIExporter: WKScriptMessageHandler {
 enum CLIErrorGuidance {
     struct PrecomputedStrings {
         let nextStep: String
+        let commitTimeoutNextStep: String
         let nextLabel: String
         let reportLabel: String
         let summaryLabel: String
     }
 
+    static let commitPublicationTimeoutGuidanceKey = "The export timed out while writing the final PDF. Check whether the destination file was created or updated before retrying, or choose a different output path."
+
     static func precomputeTimeoutStrings(languagePreference: String?) -> PrecomputedStrings {
         PrecomputedStrings(
             nextStep: guidanceLine(kind: .exportPDF, stage: .timeout, languagePreference: languagePreference, fastInMemory: false),
+            commitTimeoutNextStep: localized(commitPublicationTimeoutGuidanceKey, languagePreference: languagePreference, fastInMemory: false),
             nextLabel: localized("Next step:", languagePreference: languagePreference, fastInMemory: false),
             reportLabel: localized("Report this problem (review before publishing):", languagePreference: languagePreference, fastInMemory: false),
             summaryLabel: localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference, fastInMemory: false)
@@ -1146,7 +1151,8 @@ enum CLIErrorGuidance {
         renderingBlocker: FailureKind? = nil,
         languagePreference: String? = nil,
         fastInMemory: Bool = false,
-        precomputedTimeoutStrings: PrecomputedStrings? = nil
+        precomputedTimeoutStrings: PrecomputedStrings? = nil,
+        isCommitPublicationTimeout: Bool = false
     ) -> String {
         let env = fastInMemory
             ? DiagnosticEnvironment.fastInMemorySnapshot(languagePreference: languagePreference ?? "unknown")
@@ -1156,7 +1162,7 @@ enum CLIErrorGuidance {
             source: .cli,
             error: error,
             environment: env,
-            stage: stage.incidentStage
+            stage: isCommitPublicationTimeout ? "commit-pdf" : stage.incidentStage
         )
         if let reason {
             incident.reason = reason
@@ -1164,13 +1170,19 @@ enum CLIErrorGuidance {
         if let renderingBlocker, (kind == .exportPDF || kind == .exportHTML) {
             incident.renderingBlocker = renderingBlocker
         }
-        let nextStep = precomputedTimeoutStrings?.nextStep ?? guidanceLine(
-            kind: kind,
-            stage: stage,
-            renderingBlocker: renderingBlocker,
-            languagePreference: languagePreference,
-            fastInMemory: fastInMemory
-        )
+        let nextStep: String
+        if isCommitPublicationTimeout {
+            nextStep = precomputedTimeoutStrings?.commitTimeoutNextStep
+                ?? localized(commitPublicationTimeoutGuidanceKey, languagePreference: languagePreference, fastInMemory: fastInMemory)
+        } else {
+            nextStep = precomputedTimeoutStrings?.nextStep ?? guidanceLine(
+                kind: kind,
+                stage: stage,
+                renderingBlocker: renderingBlocker,
+                languagePreference: languagePreference,
+                fastInMemory: fastInMemory
+            )
+        }
         let nextLabel = precomputedTimeoutStrings?.nextLabel ?? localized("Next step:", languagePreference: languagePreference, fastInMemory: fastInMemory)
         let reportLabel = precomputedTimeoutStrings?.reportLabel ?? localized("Report this problem (review before publishing):", languagePreference: languagePreference, fastInMemory: fastInMemory)
         let summaryLabel = precomputedTimeoutStrings?.summaryLabel ?? localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference, fastInMemory: fastInMemory)

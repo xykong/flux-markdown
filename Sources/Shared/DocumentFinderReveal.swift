@@ -165,16 +165,29 @@ enum DocumentFinderReveal {
         )
     }
 
-    private static func presentSelectablePathFallback(for originalURL: URL) {
+    /// Test hook capturing the final selectable-path fallback dialog & safe `.copy` incident (H14-24).
+    static var selectablePathFallbackPresenterForTesting: ((ErrorIncident, String, NSAlert) -> Void)?
+
+    internal static func presentSelectablePathFallback(for originalURL: URL) {
+        // Capture a safe clipboard-copy failure incident (path stays strictly local in the
+        // selectable field and is NEVER included in diagnostics or the feedback report, H14-24).
+        let incident = ErrorFeedback.capture(.copy, reason: .operationFailed, stage: "finder-copy-path")
+        let draft = IncidentDraft(incident)
         let alert = NSAlert()
-        alert.messageText = ErrorFeedback.text("Copy Document Path")
-        alert.informativeText = ErrorFeedback.text(finderGuidanceKey)
-        let field = NSTextField(wrappingLabelWithString: originalURL.path)
-        field.isSelectable = true
-        field.frame = NSRect(x: 0, y: 0, width: 420, height: 48)
-        alert.accessoryView = field
+        alert.alertStyle = .warning
+        alert.messageText = ErrorFeedback.text(FailureKind.copy.title)
+        alert.informativeText = ErrorFeedback.text("Could not copy the document path. Select it below to copy manually.")
+        alert.accessoryView = IncidentFeedbackControls.makeFallbackAccessory(address: originalURL.path, draft: draft)
+        alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
         alert.addButton(withTitle: ErrorFeedback.text("Close"))
-        alert.runModal()
+        if let hook = selectablePathFallbackPresenterForTesting {
+            hook(incident, originalURL.path, alert)
+            return
+        }
+        guard !FeedbackPanelStyle.isRunningUnderXCTest else { return }
+        if alert.runModal() == .alertFirstButtonReturn {
+            ErrorFeedback.report(draft, failure: { ErrorFeedback.showDraft($0, failed: true) })
+        }
     }
 
     static func revealWithFeedback(_ url: URL) {

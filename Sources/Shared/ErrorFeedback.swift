@@ -317,6 +317,11 @@ enum ErrorFeedback {
     static var setFollowReplies: ((Bool) -> Void)?
     static var supplementProvider: ((ErrorIncident, @escaping (ErrorIncident) -> Void) -> Void)?
     private static var pending = Set<UUID>()
+    /// Optional hook wired by FeedbackFollowUpController to check whether an attachment job key
+    /// was explicitly deleted before startup restoration presents it (H14-18).
+    static var isRestoredAttachmentStillValid: ((UUID, String) -> Bool)?
+    /// Test hook invoked on `restoreIOQueue` right before reading each candidate pending job (H14-18).
+    static var beforeRestoreJobReadForTesting: ((UUID) -> Void)?
     private static var windows: [UUID: IncidentReportWindow] = [:]
     private static var drafts: [UUID: IncidentDraft] = [:]
     private static var draftOrder: [UUID] = []
@@ -478,26 +483,85 @@ enum ErrorFeedback {
 
     private static let restoreIOQueue = DispatchQueue(label: "com.markdownquicklook.app.feedback-restore-io", qos: .utility)
 
-    /// Restores up to 3 un-opened pending uploads off the main thread so startup never blocks
-    /// reading 20 MB sidecar documents or hashing 25 MB archives on the UI thread (Q7-22).
+    /// Restores up to 3 un-opened pending uploads off the main thread, revalidating each job's
+    /// metadata key, revision, and revocation generation after reading and on main so an attachment
+    /// deleted in My Feedback while another job is hydrating is never reopened (Q7-22, H14-18).
     static func restorePendingUploads(completion: (() -> Void)? = nil) {
+        let preReadHook = beforeRestoreJobReadForTesting
         restoreIOQueue.async {
             IncidentDocumentTransfer.sweepExpired()
             FeedbackAttachmentJob.pruneExpired()
             IncidentDraft.sweepTemporaryAttachments()
             let pending = FeedbackAttachmentJob.allMetadata().filter { !$0.opened }.prefix(3)
-            let hydrated: [(draft: IncidentDraft, zipSHA256: String?, isLocalStaged: Bool)] = pending.map { meta in
-                let draft = meta.draft()
+            struct RestoredItem {
+                let draft: IncidentDraft
+                let zipSHA256: String?
+                let isLocalStaged: Bool
+                let incidentID: UUID
+                let expectedKey: String
+                let expectedRevision: Int
+                let revocationGeneration: UInt64
+            }
+            var hydrated: [RestoredItem] = []
+            for meta in pending {
+                let incidentID = meta.incident.id
+                let expectedKey = meta.key
+                let revGen = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incidentID)
+                preReadHook?(incidentID)
+                guard let liveBefore = try? FeedbackAttachmentJob.loadMetadataIfPresent(incidentID),
+                      !liveBefore.opened,
+                      liveBefore.key == expectedKey else {
+                    continue
+                }
+                let draft = liveBefore.draft()
                 var verifiedSHA: String? = nil
-                if let jobSHA = meta.zipSHA256,
-                   FileManager.default.fileExists(atPath: meta.zip.path),
-                   (try? meta.readVerifiedZIP()) != nil {
+                if let jobSHA = liveBefore.zipSHA256,
+                   FileManager.default.fileExists(atPath: liveBefore.zip.path),
+                   (try? liveBefore.readVerifiedZIP()) != nil {
                     verifiedSHA = jobSHA
                 }
-                return (draft, verifiedSHA, meta.displayUploadState == .staged)
+                // Revalidate live metadata key, revision, opened flag, and revocation generation AFTER
+                // reading sidecars/ZIP so concurrent deletion/replacement never resurrects stale state (H14-18).
+                guard let liveAfter = try? FeedbackAttachmentJob.loadMetadataIfPresent(incidentID),
+                      !liveAfter.opened,
+                      liveAfter.key == liveBefore.key,
+                      liveAfter.effectiveRevision == liveBefore.effectiveRevision,
+                      FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incidentID) == revGen else {
+                    continue
+                }
+                hydrated.append(RestoredItem(
+                    draft: draft,
+                    zipSHA256: verifiedSHA,
+                    isLocalStaged: liveAfter.displayUploadState == .staged,
+                    incidentID: incidentID,
+                    expectedKey: expectedKey,
+                    expectedRevision: liveAfter.effectiveRevision,
+                    revocationGeneration: revGen
+                ))
+            }
+            // Re-check every buffered item right before handing off to main so an earlier item
+            // deleted, opened, or replaced while a later item was hydrating is dropped cleanly (H14-18).
+            let verifiedBatch = hydrated.filter { item in
+                guard FeedbackAttachmentCoordinator.currentRevocationGeneration(for: item.incidentID) == item.revocationGeneration,
+                      let latest = try? FeedbackAttachmentJob.loadMetadataIfPresent(item.incidentID),
+                      !latest.opened,
+                      latest.key == item.expectedKey,
+                      latest.effectiveRevision == item.expectedRevision else {
+                    return false
+                }
+                return true
             }
             DispatchQueue.main.async {
-                for item in hydrated {
+                for item in verifiedBatch {
+                    guard FeedbackAttachmentCoordinator.currentRevocationGeneration(for: item.incidentID) == item.revocationGeneration else {
+                        continue
+                    }
+                    if let validator = isRestoredAttachmentStillValid, !validator(item.incidentID, item.expectedKey) {
+                        continue
+                    }
+                    if windows[item.incidentID] != nil {
+                        continue
+                    }
                     if let sha = item.zipSHA256 {
                         item.draft.attachmentZipSHA256 = sha
                         item.draft.attachmentZipVerified = true
@@ -694,43 +758,170 @@ enum ErrorFeedback {
         return incident
     }
 
-    static func report(_ requestDraft: IncidentDraft, review: Bool = false, failure: ((IncidentDraft) -> Void)? = nil, onDeliveryFailure: ((IncidentDraft, Bool) -> Void)? = nil, openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }, collectSupplement: Bool = true, bringForward: Bool = true, forceInvalidateConsent: Bool = false) {
+    private struct FrozenBrowserLaunchPayload {
+        let incident: ErrorIncident
+        let includeDiagnostics: Bool
+        let notes: String
+        let customDiagnostics: String?
+        let attachedPublic: URL?
+        let attachedPrivate: String?
+        let preparedJobKey: String?
+
+        init(from draft: IncidentDraft) {
+            self.incident = draft.incident
+            self.includeDiagnostics = draft.includeDiagnostics
+            self.notes = draft.notes
+            self.customDiagnostics = draft.customDiagnostics
+            self.attachedPublic = draft.includeDocument && draft.shareAttachment ? draft.uploadedAttachment : nil
+            self.attachedPrivate = draft.includeDocument && !draft.shareAttachment ? draft.uploadedAttachmentReference : nil
+            self.preparedJobKey = draft.preparedAttachmentJobKey
+        }
+
+        func makeFallbackDraft() -> IncidentDraft {
+            let d = IncidentDraft(incident)
+            d.includeDiagnostics = includeDiagnostics
+            d.restoreNotes(notes)
+            d.customDiagnostics = customDiagnostics
+            if attachedPublic != nil {
+                d.includeDocument = true
+                d.shareAttachment = true
+                d.uploadedAttachment = attachedPublic
+            } else if attachedPrivate != nil {
+                d.includeDocument = true
+                d.shareAttachment = false
+                d.uploadedAttachmentReference = attachedPrivate
+            }
+            d.preparedAttachmentJobKey = preparedJobKey
+            return d
+        }
+    }
+
+    static func report(_ requestDraft: IncidentDraft, review: Bool = false, failure: ((IncidentDraft) -> Void)? = nil, onDeliveryFailure: ((IncidentDraft, Bool) -> Void)? = nil, onDeliveryFailureHandled: ((IncidentDraft, Bool) -> Bool)? = nil, openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }, collectSupplement: Bool = true, bringForward: Bool = true, forceInvalidateConsent: Bool = false) {
+        reportInternal(
+            requestDraft,
+            review: review,
+            failure: failure,
+            onDeliveryFailure: onDeliveryFailure,
+            onDeliveryFailureHandled: onDeliveryFailureHandled,
+            openURL: openURL,
+            collectSupplement: collectSupplement,
+            bringForward: bringForward,
+            forceInvalidateConsent: forceInvalidateConsent,
+            frozenLaunchPayload: nil
+        )
+    }
+
+    private static func reportInternal(_ requestDraft: IncidentDraft, review: Bool, failure: ((IncidentDraft) -> Void)?, onDeliveryFailure: ((IncidentDraft, Bool) -> Void)?, onDeliveryFailureHandled: ((IncidentDraft, Bool) -> Bool)?, openURL: @escaping (URL) -> Bool, collectSupplement: Bool, bringForward: Bool, forceInvalidateConsent: Bool, frozenLaunchPayload: FrozenBrowserLaunchPayload?) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async {
-                report(requestDraft, review: review, failure: failure, onDeliveryFailure: onDeliveryFailure, openURL: openURL, collectSupplement: collectSupplement, bringForward: bringForward, forceInvalidateConsent: forceInvalidateConsent)
+                reportInternal(requestDraft, review: review, failure: failure, onDeliveryFailure: onDeliveryFailure, onDeliveryFailureHandled: onDeliveryFailureHandled, openURL: openURL, collectSupplement: collectSupplement, bringForward: bringForward, forceInvalidateConsent: forceInvalidateConsent, frozenLaunchPayload: frozenLaunchPayload)
             }
             return
         }
         let notifyFailure: (IncidentDraft, Bool) -> Void = { failedDraft, unconfirmed in
-            if let onDeliveryFailure {
+            if let onDeliveryFailureHandled {
+                if !onDeliveryFailureHandled(failedDraft, unconfirmed) && !isQuickLookProcess {
+                    // Originating surface disappeared or was superseded: reopen the original draft
+                    // in an independent native window instead of dropping the browser failure (H14-16).
+                    showDraft(failedDraft, failed: true)
+                }
+            } else if let onDeliveryFailure {
                 onDeliveryFailure(failedDraft, unconfirmed)
-            } else {
-                failure?(failedDraft)
+            } else if let failure {
+                failure(failedDraft)
+            } else if !isQuickLookProcess {
+                showDraft(failedDraft, failed: true)
             }
         }
-        let (draft, rememberedChanged) = remember(requestDraft)
-        let materialChanged = forceInvalidateConsent || rememberedChanged
-        guard pending.count < 100 else { notifyFailure(draft, false); return }
+
+        // Host-side explicit review (`review: true`) must NEVER be suppressed by an in-flight or
+        // recently completed browser launch for the same incident, and must apply material updates
+        // cleanly through `remember` + consent invalidation without mutating a frozen browser launch (H14-17).
+        if !isQuickLookProcess && review {
+            let (draft, rememberedChanged) = remember(requestDraft)
+            let materialChanged = forceInvalidateConsent || rememberedChanged
+            if collectSupplement, draft.includeDiagnostics, draft.incident.quickLookCheck == nil,
+               [.quickLook, .images, .previewLimit, .previewLimitBeyondApp, .fileRead].contains(draft.incident.kind),
+               let provider = supplementProvider {
+                var finished = false
+                let finish: (ErrorIncident) -> Void = { incident in
+                    guard !finished else { return }; finished = true
+                    if incident.id == draft.incident.id && incident.isValid { draft.incident = incident }
+                    store.record(draft.incident)
+                    showDraft(draft, bringForward: bringForward, forceInvalidateConsent: materialChanged)
+                }
+                provider(draft.incident) { incident in DispatchQueue.main.async { finish(incident) } }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                    guard !finished else { return }
+                    var partial = draft.incident; partial.historyUnavailable = true
+                    finish(partial)
+                }
+                return
+            }
+            store.record(draft.incident)
+            showDraft(draft, bringForward: bringForward, forceInvalidateConsent: materialChanged)
+            return
+        }
+
+        // Freeze the first action's safe browser payload BEFORE async supplement collection so an
+        // intervening explicit material review cannot alter the in-flight browser prefill (H14-17).
+        let effectivePayload: FrozenBrowserLaunchPayload?
+        let draft: IncidentDraft
+        let materialChanged: Bool
+        if let frozenLaunchPayload {
+            effectivePayload = frozenLaunchPayload
+            draft = requestDraft
+            materialChanged = forceInvalidateConsent
+        } else {
+            let remembered = remember(requestDraft)
+            draft = remembered.draft
+            materialChanged = forceInvalidateConsent || remembered.materialChanged
+            effectivePayload = isQuickLookProcess ? nil : FrozenBrowserLaunchPayload(from: draft)
+        }
+        guard pending.count < 100 else { notifyFailure(effectivePayload?.makeFallbackDraft() ?? draft, false); return }
         guard pending.insert(draft.incident.id).inserted else { return }
-        if collectSupplement, draft.includeDiagnostics, draft.incident.quickLookCheck == nil,
+        if collectSupplement, (effectivePayload?.includeDiagnostics ?? draft.includeDiagnostics),
+           (effectivePayload?.incident.quickLookCheck ?? draft.incident.quickLookCheck) == nil,
            [.quickLook, .images, .previewLimit, .previewLimitBeyondApp, .fileRead].contains(draft.incident.kind),
            let provider = supplementProvider, Bundle.main.bundleIdentifier != "com.xykong.Markdown.QuickLook" {
+            let capturedPayload = effectivePayload ?? FrozenBrowserLaunchPayload(from: draft)
             var finished = false
             let finish: (ErrorIncident) -> Void = { incident in
                 guard !finished else { return }; finished = true
-                if incident.id == draft.incident.id && incident.isValid { draft.incident = incident }
+                let enrichedIncident = (incident.id == capturedPayload.incident.id && incident.isValid) ? incident : capturedPayload.incident
+                if enrichedIncident.id == draft.incident.id && enrichedIncident.isValid {
+                    draft.incident = enrichedIncident
+                }
+                let enrichedPayload = FrozenBrowserLaunchPayload(
+                    from: {
+                        let tmp = capturedPayload.makeFallbackDraft()
+                        tmp.incident = enrichedIncident
+                        return tmp
+                    }()
+                )
                 pending.remove(draft.incident.id)
-                report(draft, review: review, failure: failure, onDeliveryFailure: onDeliveryFailure, openURL: openURL, collectSupplement: false, bringForward: bringForward, forceInvalidateConsent: materialChanged)
+                reportInternal(
+                    draft,
+                    review: false,
+                    failure: failure,
+                    onDeliveryFailure: onDeliveryFailure,
+                    onDeliveryFailureHandled: onDeliveryFailureHandled,
+                    openURL: openURL,
+                    collectSupplement: false,
+                    bringForward: bringForward,
+                    forceInvalidateConsent: materialChanged,
+                    frozenLaunchPayload: enrichedPayload
+                )
             }
-            provider(draft.incident) { incident in DispatchQueue.main.async { finish(incident) } }
+            provider(capturedPayload.incident) { incident in DispatchQueue.main.async { finish(incident) } }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                 guard !finished else { return }
-                var partial = draft.incident; partial.historyUnavailable = true
+                var partial = capturedPayload.incident; partial.historyUnavailable = true
                 finish(partial)
             }
             return
         }
-        store.record(draft.incident)
+        store.record(effectivePayload?.incident ?? draft.incident)
         if isQuickLookProcess {
             // Preserve complete user notes through Quick Look handoff whenever within the
             // 8,000-byte notes and 16,384-byte envelope limits; apply URL prefill shortening
@@ -796,31 +987,26 @@ enum ErrorFeedback {
                 SearchLaunchClient.reportErrorWithOutcome(data, completion: finishOutcome)
             }
         } else {
-            if review {
-                pending.remove(draft.incident.id)
-                showDraft(draft, bringForward: bringForward, forceInvalidateConsent: materialChanged)
-                return
-            }
-            let attachedPublic = draft.includeDocument && draft.shareAttachment ? draft.uploadedAttachment : nil
-            let attachedPrivate = draft.includeDocument && !draft.shareAttachment ? draft.uploadedAttachmentReference : nil
-            let opened = openURL(draft.incident.feedbackURL(includeDiagnostics: draft.includeDiagnostics, notes: draft.notes, attachment: attachedPublic, attachmentReference: attachedPrivate, customDiagnostics: draft.customDiagnostics))
+            let launchPayload = effectivePayload ?? FrozenBrowserLaunchPayload(from: draft)
+            let opened = openURL(launchPayload.incident.feedbackURL(
+                includeDiagnostics: launchPayload.includeDiagnostics,
+                notes: launchPayload.notes,
+                attachment: launchPayload.attachedPublic,
+                attachmentReference: launchPayload.attachedPrivate,
+                customDiagnostics: launchPayload.customDiagnostics
+            ))
             // Keep the same draft reachable even if the browser later fails to load/sign in.
             if !opened {
-                if onDeliveryFailure != nil || failure != nil {
-                    notifyFailure(draft, false)
-                } else {
-                    showDraft(draft, failed: true)
-                }
-            }
-            else {
+                notifyFailure(draft, false)
+            } else {
                 // Register for follow-up Issue discovery only after the browser handoff actually succeeded.
-                reportPrepared?(draft.incident)
-                windows[draft.incident.id]?.updateStatus(failed: false)
+                reportPrepared?(launchPayload.incident)
+                windows[launchPayload.incident.id]?.updateStatus(failed: false)
                 // Coordinate `opened` persistence through FeedbackAttachmentCoordinator with the exact
                 // prepared job key so a delayed task can never hide a replacement draft (S2-29).
-                if attachedPublic != nil || attachedPrivate != nil {
-                    let incidentID = draft.incident.id
-                    let expectedKey = draft.preparedAttachmentJobKey
+                if launchPayload.attachedPublic != nil || launchPayload.attachedPrivate != nil {
+                    let incidentID = launchPayload.incident.id
+                    let expectedKey = launchPayload.preparedJobKey
                     Task {
                         await FeedbackAttachmentCoordinator.shared.markOpened(incident: incidentID, expectedKey: expectedKey)
                     }
@@ -1097,6 +1283,9 @@ enum ErrorFeedback {
 
 final class RendererErrorRegistry {
     var onFailure: ((IncidentDraft) -> Void)?
+    /// Returning variant allowing the host to signal whether recovery was actually presented
+    /// (returning `false` lets `ErrorFeedback.report` fall back to an independent native window, H14-16).
+    var onFailureHandled: ((IncidentDraft) -> Bool)?
     var onRecover: ((ErrorIncident) -> Void)?
     private(set) var scope = UUID()
     private var incidents: [String: ErrorIncident] = [:]
@@ -1345,14 +1534,21 @@ final class RendererErrorRegistry {
         guard let body = body as? [String: Any], let event = receive(body) else { return }
         if event.action == "recover" { onRecover?(event.incident); return }
         let generation = scope
-        let failure: (IncidentDraft) -> Void = { [weak self] draft in
-            guard let self, self.scope == generation else { return }
-            self.onFailure?(draft)
+        let onFailureHandled: (IncidentDraft, Bool) -> Bool = { [weak self] draft, _ in
+            guard let self, self.scope == generation else { return false }
+            if let handled = self.onFailureHandled {
+                return handled(draft)
+            }
+            if let legacy = self.onFailure {
+                legacy(draft)
+                return true
+            }
+            return false
         }
         let draft = IncidentDraft(event.incident)
         if let id = body["id"] as? String { draft.materialContext = contexts[id] }
-        if event.action == "report" { ErrorFeedback.report(draft, failure: failure) }
-        if event.action == "inspect" { ErrorFeedback.report(draft, review: true, failure: failure) }
+        if event.action == "report" { ErrorFeedback.report(draft, onDeliveryFailureHandled: onFailureHandled) }
+        if event.action == "inspect" { ErrorFeedback.report(draft, review: true, onDeliveryFailureHandled: onFailureHandled) }
         if event.action == "materials" { ErrorFeedback.prepareMaterials(draft) }
         if event.action == "followUp" { ErrorFeedback.openFollowUp(event.incident) }
     }

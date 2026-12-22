@@ -137,6 +137,7 @@ final class Round7HostAppTests: XCTestCase {
         var setCalls: [(String, String)] = []
         var orderState: QuickLookRegistration.SavedOrderState = .absent
         var flagState: QuickLookRegistration.SavedBoolState = .absent
+        let enabledOut = "+    \(QuickLookRegistration.identifier)(1.0)\t\(fakeApp.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex").path)\n"
         let autoResult = QuickLookRegistration.repair(
             appURL: fakeApp,
             explicitEditors: nil,
@@ -152,6 +153,9 @@ final class Round7HostAppTests: XCTestCase {
             },
             orderSnapshotProvider: { .init(displayOrder: orderState, userHasOrdered: flagState) },
             runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: enabledOut)
+                }
                 if exec == "/usr/bin/defaults", args.count >= 4 {
                     if args[2] == "displayOrder" { orderState = .valid(Array(args.dropFirst(4))) }
                     if args[2] == "userHasOrdered" { flagState = .valid(args[4] == "true") }
@@ -177,6 +181,9 @@ final class Round7HostAppTests: XCTestCase {
             },
             orderSnapshotProvider: { .init(displayOrder: orderState, userHasOrdered: flagState) },
             runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: enabledOut)
+                }
                 if exec == "/usr/bin/defaults", args.count >= 4 {
                     if args[2] == "displayOrder" { orderState = .valid(Array(args.dropFirst(4))) }
                     if args[2] == "userHasOrdered" { flagState = .valid(args[4] == "true") }
@@ -194,12 +201,18 @@ final class Round7HostAppTests: XCTestCase {
         let dir = try makeTempDir("h7-03")
         let fakeApp = try makeFakeApp(in: dir)
 
+        let enabledOut = "+    \(QuickLookRegistration.identifier)(1.0)\t\(fakeApp.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex").path)\n"
         // Case 1: Both `defaults write` return 0, but snapshot stays stale ([A, B], false) -> MUST FAIL!
         let stale = QuickLookRegistration.repair(
             appURL: fakeApp,
             explicitEditors: [:],
             orderSnapshotProvider: { .init(displayOrder: .valid(["A", "B"]), userHasOrdered: .valid(false)) },
-            runner: { _, _ in RegistrationCommandResult(status: 0, output: "") }
+            runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: enabledOut)
+                }
+                return RegistrationCommandResult(status: 0, output: "")
+            }
         )
         XCTAssertFalse(stale.succeeded, "Stale readable preferences must never be reported as repaired")
         XCTAssertTrue(stale.errors.contains("preview-order-unconfirmed"))
@@ -210,7 +223,12 @@ final class Round7HostAppTests: XCTestCase {
             appURL: fakeApp,
             explicitEditors: [:],
             orderSnapshotProvider: { .init(displayOrder: .absent, userHasOrdered: .absent) },
-            runner: { _, _ in RegistrationCommandResult(status: 0, output: "") }
+            runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: enabledOut)
+                }
+                return RegistrationCommandResult(status: 0, output: "")
+            }
         )
         XCTAssertFalse(absent.succeeded)
         XCTAssertEqual(absent.failureStage, "preview-order-unconfirmed")
@@ -223,6 +241,9 @@ final class Round7HostAppTests: XCTestCase {
             explicitEditors: [:],
             orderSnapshotProvider: { .init(displayOrder: liveOrder, userHasOrdered: liveFlag) },
             runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: enabledOut)
+                }
                 if exec == "/usr/bin/defaults", args.count >= 4, args[0] == "write", args[2] == "displayOrder" {
                     liveOrder = .valid(Array(args.dropFirst(4)))
                 }

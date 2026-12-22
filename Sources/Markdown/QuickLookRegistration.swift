@@ -307,6 +307,8 @@ struct QuickLookRepairResult {
             return "pluginkit-add"
         case "extension-enable":
             return "pluginkit-use"
+        case "extension-enable-unconfirmed":
+            return "extension-enable-unconfirmed"
         case "extension-election-read":
             return "extension-election-read"
         case "extension-election-ledger-failed":
@@ -693,6 +695,124 @@ enum QuickLookRegistration {
         }
     }
 
+    /// Test override for the durable GUI repair ledger path so XCTest never writes to live App Support (H14-03).
+    static var defaultLedgerURLForTesting: URL? = nil
+
+    static func resolvedDefaultGUILedgerURL() -> URL {
+        if let testURL = defaultLedgerURLForTesting {
+            return testURL
+        }
+        if FeedbackPanelStyle.isRunningUnderXCTest {
+            return FileManager.default.temporaryDirectory
+                .appendingPathComponent("flux-ql-xctest-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+                .appendingPathComponent("QuickLookRepairLedger.json")
+        }
+        return SharedPreferenceStore.applicationSupportDirectory()
+            .appendingPathComponent("QuickLookRepairLedger.json")
+    }
+
+    /// Reconciles a durable GUI Quick Look repair ledger left behind by an interrupted or force-quit
+    /// repair. Always re-reads live system values before undoing any recorded change so later user
+    /// choices survive untouched (H14-03).
+    @discardableResult
+    static func reconcileInterruptedGUILedger(
+        at ledgerURL: URL? = nil,
+        runner: Runner = run,
+        currentEditorProvider: (String) -> String? = currentEditor,
+        setEditorProvider: (String, String) -> OSStatus = setEditor,
+        orderSnapshotProvider: () -> OrderPreferencesSnapshot = { currentOrderPreferencesSnapshot() },
+        expectedExtensionURL: URL? = nil
+    ) -> Bool {
+        let targetURL = ledgerURL ?? resolvedDefaultGUILedgerURL()
+        guard FileManager.default.fileExists(atPath: targetURL.path),
+              let data = try? Data(contentsOf: targetURL),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return true
+        }
+        let appIdentifier = "com.xykong.Markdown"
+        func isSelfApp(_ value: String?) -> Bool {
+            value?.caseInsensitiveCompare(appIdentifier) == .orderedSame
+        }
+
+        var allReconciled = true
+
+        // 1. Interrupted after `lsregister -f` before editor restore completed:
+        //    only restore UTIs that are STILL hijacked to FluxMarkdown (preserve later user choices).
+        if (json["editorsRestored"] as? Bool) == false,
+           let preEditors = json["preEditors"] as? [String: String] {
+            for (uti, priorHandler) in preEditors where types.contains(uti) && !isSelfApp(priorHandler) {
+                let live = currentEditorProvider(uti)
+                guard isSelfApp(live) else { continue }
+                let st = setEditorProvider(uti, priorHandler)
+                if st != noErr {
+                    allReconciled = false
+                }
+            }
+        }
+
+        // 2. Interrupted after writing `displayOrder` before `userHasOrdered` completed:
+        //    only roll back if live `displayOrder` still matches what we wrote.
+        let wroteOrder = (json["wroteDisplayOrder"] as? Bool) == true
+        let wroteFlag = (json["wroteUserHasOrdered"] as? Bool) == true
+        if wroteOrder && !wroteFlag,
+           let writtenOrder = json["writtenDisplayOrder"] as? [String] {
+            let preferences = "com.apple.preferences.extensions.QuickLook"
+            let liveOrder = orderSnapshotProvider().displayOrder
+            switch liveOrder {
+            case .valid(let current) where current == writtenOrder:
+                let hasPre = (json["hasPreDisplayOrder"] as? Bool) == true
+                let preOrder = json["preDisplayOrder"] as? [String] ?? []
+                let cmd: RegistrationCommandResult
+                if hasPre {
+                    cmd = runner("/usr/bin/defaults", ["write", preferences, "displayOrder", "-array"] + preOrder)
+                } else {
+                    cmd = runner("/usr/bin/defaults", ["delete", preferences, "displayOrder"])
+                }
+                if cmd.status != 0 {
+                    allReconciled = false
+                }
+            case .unreadable:
+                allReconciled = false
+            case .valid, .absent:
+                // User or system already changed `displayOrder`; preserve current choice.
+                break
+            }
+        }
+
+        // 3. Pending plugin election rollback from an interrupted run:
+        if (json["wrotePluginElection"] as? Bool) == true,
+           (json["pluginElectionRollbackState"] as? String) == "pending",
+           let priorElection = json["priorPluginElection"] as? String,
+           priorElection == "disabled" || priorElection == "default" || priorElection == "absent" {
+            let query = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
+            if query.status != 0 {
+                allReconciled = false
+            } else {
+                let isStillEnabled: Bool = {
+                    if let ext = expectedExtensionURL {
+                        let summary = registrationSummary(query.output, expectedExtension: ext)
+                        return summary["installedCopyEnabled"] == "true"
+                    }
+                    return query.output.split(separator: "\n").contains {
+                        $0.contains(identifier) && $0.trimmingCharacters(in: .whitespaces).hasPrefix("+")
+                    }
+                }()
+                if isStillEnabled {
+                    let targetMode = (priorElection == "disabled") ? "ignore" : "default"
+                    let rollbackCmd = runner("/usr/bin/pluginkit", ["-e", targetMode, "-i", identifier])
+                    if rollbackCmd.status != 0 {
+                        allReconciled = false
+                    }
+                }
+            }
+        }
+
+        if allReconciled {
+            try? FileManager.default.removeItem(at: targetURL)
+        }
+        return allReconciled
+    }
+
     /// Full Quick Look registration repair with per-role editor preservation, zero mutations on
     /// pre-registration signature failure, editor restoration BEFORE Quick Look preference writes,
     /// fresh pre-write read of `userHasOrdered`, positive readback on ambiguous `lsregister` exit,
@@ -765,6 +885,69 @@ enum QuickLookRegistration {
             preRegisterBaseline = coherentBaseline
         } else {
             preRegisterBaseline = captureEditors()
+        }
+
+        let envLedgerPath = ProcessInfo.processInfo.environment["FLUX_QL_CHANGE_LEDGER"]
+        let defaultGUILedgerURL = resolvedDefaultGUILedgerURL()
+        let effectiveLedgerPath: String? = (envLedgerPath != nil && !envLedgerPath!.isEmpty)
+            ? envLedgerPath
+            : ((explicitEditors == nil || defaultLedgerURLForTesting != nil) ? defaultGUILedgerURL.path : nil)
+        let ownsDefaultGUILedger = (envLedgerPath == nil || envLedgerPath!.isEmpty) && (effectiveLedgerPath != nil)
+        var priorPluginElection: String = "unknown"
+        var ledgerPluginElectionWritten = false
+        /// Explicitly distinguishes `"unknown"` (unreadable / never verified), `"pending"` (enabled from disabled,
+        /// rollback still required on failure), `"retired"` (verified restored or never needed), and `"not-needed"` (H11-28).
+        var pluginElectionRollbackState: String = "unknown"
+        var ledgerPriorOrder: [String]? = nil
+        var ledgerPriorFlag: Bool? = nil
+        var ledgerTargetOrder: [String] = []
+        var ledgerOrderWritten = false
+        var ledgerFlagWritten = false
+        var ledgerEditorsRestored = false
+
+        func writeUnifiedChangeLedger() -> Bool {
+            guard let effectiveLedgerPath, !effectiveLedgerPath.isEmpty else { return true }
+            let targetURL = URL(fileURLWithPath: effectiveLedgerPath)
+            var payload: [String: Any] = [
+                "editorsRestored": ledgerEditorsRestored,
+                "preEditors": preRegisterBaseline,
+                "hasPreDisplayOrder": ledgerPriorOrder != nil,
+                "hasPreUserHasOrdered": ledgerPriorFlag != nil,
+                "wroteDisplayOrder": ledgerOrderWritten,
+                "wroteUserHasOrdered": ledgerFlagWritten,
+                "priorPluginElection": priorPluginElection,
+                "wrotePluginElection": ledgerPluginElectionWritten,
+                "pluginElectionRollbackState": pluginElectionRollbackState,
+            ]
+            if let ledgerPriorOrder { payload["preDisplayOrder"] = ledgerPriorOrder }
+            if let ledgerPriorFlag { payload["preUserHasOrdered"] = ledgerPriorFlag }
+            if ledgerOrderWritten { payload["writtenDisplayOrder"] = ledgerTargetOrder }
+            if ledgerFlagWritten { payload["writtenUserHasOrdered"] = true }
+            guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+                return false
+            }
+            if ownsDefaultGUILedger {
+                try? FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            }
+            return (try? data.write(to: targetURL, options: .atomic)) != nil
+        }
+
+        defer {
+            // Retire the app-owned durable GUI repair ledger once repair settles cleanly with
+            // no pending rollback state; preserve it on interrupted or pending-rollback exit (H14-03).
+            if ownsDefaultGUILedger,
+               let effectiveLedgerPath,
+               ledgerEditorsRestored,
+               pluginElectionRollbackState != "pending",
+               result.errors.isEmpty {
+                try? FileManager.default.removeItem(atPath: effectiveLedgerPath)
+            }
+        }
+
+        // Persist pre-mutation editor baseline BEFORE `lsregister -f` so an interrupted GUI repair
+        // can safely recover hijacked handlers on next launch without overwriting later user choices (H14-03).
+        if ownsDefaultGUILedger {
+            _ = writeUnifiedChangeLedger()
         }
 
         let lsCmd = runner(
@@ -1004,18 +1187,10 @@ enum QuickLookRegistration {
             }
             result.errors += performRoleAwareRestore(targets: hijackedToRestore)
         }
-
-        let ledgerPath = ProcessInfo.processInfo.environment["FLUX_QL_CHANGE_LEDGER"]
-        var priorPluginElection: String = "unknown"
-        var ledgerPluginElectionWritten = false
-        /// Explicitly distinguishes `"unknown"` (unreadable / never verified), `"pending"` (enabled from disabled,
-        /// rollback still required on failure), `"retired"` (verified restored or never needed), and `"not-needed"` (H11-28).
-        var pluginElectionRollbackState: String = "unknown"
-        var ledgerPriorOrder: [String]? = nil
-        var ledgerPriorFlag: Bool? = nil
-        var ledgerTargetOrder: [String] = []
-        var ledgerOrderWritten = false
-        var ledgerFlagWritten = false
+        ledgerEditorsRestored = !result.errors.contains { $0.hasPrefix("editor-restore") }
+        if ownsDefaultGUILedger {
+            _ = writeUnifiedChangeLedger()
+        }
 
         func matchesExpectedPluginIdentifier(_ line: Substring) -> Bool {
             guard let range = line.range(of: identifier) else { return false }
@@ -1051,27 +1226,6 @@ enum QuickLookRegistration {
             if hasDisabled { return "disabled" }
             if hasEnabled { return "enabled" }
             return "default"
-        }
-
-        func writeUnifiedChangeLedger() -> Bool {
-            guard let ledgerPath, !ledgerPath.isEmpty else { return true }
-            var payload: [String: Any] = [
-                "hasPreDisplayOrder": ledgerPriorOrder != nil,
-                "hasPreUserHasOrdered": ledgerPriorFlag != nil,
-                "wroteDisplayOrder": ledgerOrderWritten,
-                "wroteUserHasOrdered": ledgerFlagWritten,
-                "priorPluginElection": priorPluginElection,
-                "wrotePluginElection": ledgerPluginElectionWritten,
-                "pluginElectionRollbackState": pluginElectionRollbackState,
-            ]
-            if let ledgerPriorOrder { payload["preDisplayOrder"] = ledgerPriorOrder }
-            if let ledgerPriorFlag { payload["preUserHasOrdered"] = ledgerPriorFlag }
-            if ledgerOrderWritten { payload["writtenDisplayOrder"] = ledgerTargetOrder }
-            if ledgerFlagWritten { payload["writtenUserHasOrdered"] = true }
-            guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
-                return false
-            }
-            return (try? data.write(to: URL(fileURLWithPath: ledgerPath), options: .atomic)) != nil
         }
 
         if result.errors.isEmpty {
@@ -1124,17 +1278,35 @@ enum QuickLookRegistration {
                             let enableCmd = runner("/usr/bin/pluginkit", ["-e", "use", "-i", identifier])
                             if enableCmd.status != 0 {
                                 result.errors.append("extension-enable:\(enableCmd.status)")
+                            } else {
+                                // Require bounded exact-path post-enable readback confirming a unique
+                                // `enabled` (+) election before claiming success (H14-04).
+                                var postState = "absent"
+                                var postStatus: Int32 = 0
+                                for _ in 0..<3 {
+                                    let postCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
+                                    postStatus = postCmd.status
+                                    guard postCmd.status == 0 else {
+                                        postState = "read-failed"
+                                        break
+                                    }
+                                    postState = parsePluginElection(postCmd.output)
+                                    if postState == "enabled" { break }
+                                    if postState != "absent" { break }
+                                }
+                                if postStatus != 0 || postState != "enabled" {
+                                    result.errors.append("extension-enable-unconfirmed:\(postState)")
+                                }
                             }
                         }
                     }
                 }
             }
             // When `lsregister` exited non-zero with an ambiguous Spotlight warning, require positive
-            // `pluginkit` registration readback before declaring registration succeeded (H9-22).
+            // `pluginkit` unique exact-path `enabled` readback before declaring registration succeeded (H9-22, H14-04).
             if result.errors.isEmpty && hadAmbiguousLSWarning && verifyAmbiguousLSReadback {
                 let verifyCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
-                let summary = registrationSummary(verifyCmd.output, expectedExtension: extensionURL)
-                if verifyCmd.status != 0 || summary["installedCopyRegistered"] != "true" {
+                if verifyCmd.status != 0 || parsePluginElection(verifyCmd.output) != "enabled" {
                     result.errors.append("launchservices:\(lsCmd.status)")
                 }
             }
@@ -1600,6 +1772,14 @@ final class QuickLookRepairController {
             reason: result.failureReason,
             stage: result.failureStage
         )
+        if result.failureStage == "extension-enable-unconfirmed" {
+            return FailurePresentation(
+                incident: incident,
+                guidance: "FluxMarkdown could not confirm that the installed Quick Look extension is enabled. Open System Settings > Login Items & Extensions > Quick Look or try repairing Quick Look again.",
+                recoveryTitle: "Repair Quick Look",
+                recovery: retry
+            )
+        }
         if result.failureStage == "extension-election-rollback" || result.failureStage == "extension-election-ledger-retire" {
             // Bind Extension Settings launch-failure recovery strictly to retrying Settings launch
             // (bounded to 1 retry before offering Copy Settings Link), NEVER re-running full repair (H12-18).
@@ -1725,13 +1905,76 @@ final class QuickLookRepairController {
         )
     }
 
+    private let terminationLock = NSLock()
+    private var repairWaiters: [(id: UUID, timer: DispatchSourceTimer, completion: (Bool) -> Void)] = []
+    private var isRepairActiveLocked = false
+
+    /// True while a GUI Quick Look repair is mutating/restoring system registrations or preferences (H14-03).
+    var hasPendingRepair: Bool {
+        terminationLock.lock()
+        defer { terminationLock.unlock() }
+        return isRepairActiveLocked
+    }
+
+    /// Waits up to `timeout` seconds for an active GUI Quick Look repair to complete restoration
+    /// and readback before allowing termination (H14-03).
+    func waitForPendingRepairAsync(timeout: TimeInterval, completion: @escaping (Bool) -> Void) {
+        terminationLock.lock()
+        if !isRepairActiveLocked {
+            terminationLock.unlock()
+            DispatchQueue.main.async { completion(true) }
+            return
+        }
+        let waiterID = UUID()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        timer.schedule(deadline: .now() + max(0.05, timeout))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.terminationLock.lock()
+            let idx = self.repairWaiters.firstIndex { $0.id == waiterID }
+            let removed = idx.map { self.repairWaiters.remove(at: $0) }
+            self.terminationLock.unlock()
+            removed?.timer.cancel()
+            if let cb = removed?.completion {
+                DispatchQueue.main.async { cb(false) }
+            }
+        }
+        repairWaiters.append((id: waiterID, timer: timer, completion: completion))
+        terminationLock.unlock()
+        timer.resume()
+    }
+
+    private func markRepairStarted() {
+        terminationLock.lock()
+        isRepairActiveLocked = true
+        terminationLock.unlock()
+    }
+
+    private func markRepairFinished() {
+        terminationLock.lock()
+        isRepairActiveLocked = false
+        let waiters = repairWaiters
+        repairWaiters.removeAll()
+        terminationLock.unlock()
+        for waiter in waiters {
+            waiter.timer.cancel()
+            DispatchQueue.main.async { waiter.completion(true) }
+        }
+    }
+
+    /// Injectable repair runner for deterministic GUI termination-deferral tests (H14-03).
+    var repairRunnerForTesting: (() -> QuickLookRepairResult)?
+
     func show() {
         guard !running else { return }
         running = true
+        markRepairStarted()
+        let runRepair = repairRunnerForTesting ?? { QuickLookRegistration.repairCurrentApp() }
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = QuickLookRegistration.repairCurrentApp()
+            let result = runRepair()
             DispatchQueue.main.async {
                 self.running = false
+                self.markRepairFinished()
                 if !result.succeeded {
                     let presentation = Self.failurePresentation(for: result, retry: { self.show() })
                     ErrorFeedback.present(
@@ -1742,6 +1985,7 @@ final class QuickLookRepairController {
                     )
                     return
                 }
+                guard !FeedbackPanelStyle.isRunningUnderXCTest else { return }
                 let presentation = Self.successPresentation(for: result)
                 let alert = NSAlert()
                 alert.messageText = presentation.title

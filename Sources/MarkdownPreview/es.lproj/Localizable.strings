@@ -334,3 +334,7 @@
 "The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "Se alcanzó el límite de almacenamiento de adjuntos (100 adjuntos guardados). Abre «Mis comentarios» para eliminar un adjunto anterior y vuelve a intentarlo, o excluye el archivo para continuar.";
 "Open My Feedback" = "Abrir Mis comentarios";
 "Choose another folder to save this report, or copy it to the clipboard instead." = "Elige otra carpeta para guardar este informe o cópialo en el portapapeles.";
+
+/* Round 14 host app & shared error guidance */
+"Could not copy the document path. Select it below to copy manually." = "No se pudo copiar la ruta del documento. Selecciónala abajo para copiarla manualmente.";
+"Previous report snapshot saved. Current edits are not in that file." = "Se guardó la instantánea anterior del informe. Los cambios actuales no están en ese archivo.";

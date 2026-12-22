@@ -139,7 +139,7 @@ struct ErrorIncident: Codable {
 
     static let allowedStages: Set<String> = [
         "preference-save", "diagnostic-history-save", "relaunch",
-        "quit-save", "quit-save-preferences", "quit-save-history", "quit-save-followup", "quit-save-telemetry", "quit-save-publication", "quit-save-multiple",
+        "quit-save", "quit-save-preferences", "quit-save-history", "quit-save-followup", "quit-save-telemetry", "quit-save-publication", "quit-save-quicklook-repair", "quit-save-history-clear", "quit-save-multiple",
         "history-clear", "help-open", "promotion-claim",
         "usage-enable", "usage-disable", "usage-read",
         "signature-launch", "signature-timeout", "signature-invalid",
@@ -147,12 +147,12 @@ struct ErrorIncident: Codable {
         "preview-order", "preview-order-rollback", "preview-order-readback",
         "preview-order-unconfirmed", "preview-order-ledger",
         "editor-restore", "editor-restore-unconfirmed", "editor-preservation-unconfirmed",
-        "pluginkit-add", "pluginkit-use", "qlmanage-reset",
+        "pluginkit-add", "pluginkit-use", "extension-enable-unconfirmed", "qlmanage-reset",
         "extension-election-read", "extension-election-ledger", "extension-election-rollback", "extension-election-ledger-retire",
         "launchservices-spotlight-scan", "repair-warning",
         "repair-warn-cache-editor", "repair-warn-cache-spotlight",
         "repair-warn-editor-spotlight", "repair-warn-cache-editor-spotlight",
-        "repair-validate-arguments", "repair-failed",
+        "repair-validate-arguments", "cli-validate-arguments", "repair-failed",
         "self-test-setup", "self-test-log-unavailable", "self-test-unconfirmed",
         "handoff-expired",
         "follow-up-load", "follow-up-save", "follow-up-sync",
@@ -164,7 +164,7 @@ struct ErrorIncident: Codable {
         "validate-input", "read-input", "load-renderer", "render-markdown",
         "prepare-export", "write-html", "print-pdf", "commit-pdf", "timeout",
         "export-diagram", "export-image", "export-timeout",
-        "open-document", "open-download-page", "copy-download-link"
+        "open-document", "open-download-page", "copy-download-link", "finder-copy-path"
     ]
 
     init(kind: FailureKind, source: IncidentSource, phase: IncidentPhase = .failed, scope: UUID? = nil,
@@ -616,7 +616,20 @@ final class ErrorIncidentStore {
     private var values: [ErrorIncident] = []
     private var nextRecordRevision: UInt64 = 0
     private var uncommittedAdditions: [QueuedIncident] = []
+    private final class ClearDrainWaiter {
+        let id = UUID()
+        let timer: DispatchSourceTimer
+        let completion: (Bool) -> Void
+        var hadFailure = false
+
+        init(timer: DispatchSourceTimer, completion: @escaping (Bool) -> Void) {
+            self.timer = timer
+            self.completion = completion
+        }
+    }
+
     private var pendingClearCount = 0
+    private var clearDrainWaiters: [ClearDrainWaiter] = []
     private var needsHistoryRecovery = false
     private var _unavailable = false
     var beforeWriteForTesting: (() -> Void)?
@@ -634,6 +647,54 @@ final class ErrorIncidentStore {
         lock.lock()
         defer { lock.unlock() }
         return pendingClearCount > 0 || !uncommittedAdditions.isEmpty
+    }
+
+    /// Waits up to `timeout` seconds for any in-flight `clearAsync` operations to finish on disk
+    /// before quitting, returning `true` ONLY when every pending clear succeeded (H14-07).
+    func waitForPendingClearsAsync(timeout: TimeInterval, completion: @escaping (Bool) -> Void) {
+        lock.lock()
+        if pendingClearCount == 0 {
+            lock.unlock()
+            DispatchQueue.main.async { completion(true) }
+            return
+        }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        let waiter = ClearDrainWaiter(timer: timer, completion: completion)
+        timer.schedule(deadline: .now() + max(0.05, timeout))
+        timer.setEventHandler { [weak self, weak waiter] in
+            guard let self, let waiter else { return }
+            self.lock.lock()
+            let idx = self.clearDrainWaiters.firstIndex { $0.id == waiter.id }
+            let removed = idx.map { self.clearDrainWaiters.remove(at: $0) }
+            self.lock.unlock()
+            removed?.timer.cancel()
+            if let cb = removed?.completion {
+                DispatchQueue.main.async { cb(false) }
+            }
+        }
+        clearDrainWaiters.append(waiter)
+        lock.unlock()
+        timer.resume()
+    }
+
+    private func recordClearFinished(succeeded: Bool) {
+        lock.lock()
+        pendingClearCount = max(0, pendingClearCount - 1)
+        if !succeeded {
+            for w in clearDrainWaiters { w.hadFailure = true }
+        }
+        let waiters: [(ClearDrainWaiter, Bool)]
+        if pendingClearCount == 0 && !clearDrainWaiters.isEmpty {
+            waiters = clearDrainWaiters.map { ($0, !$0.hadFailure) }
+            clearDrainWaiters.removeAll()
+        } else {
+            waiters = []
+        }
+        lock.unlock()
+        for (waiter, ok) in waiters {
+            waiter.timer.cancel()
+            DispatchQueue.main.async { waiter.completion(ok) }
+        }
     }
 
     var unavailable: Bool {
@@ -771,6 +832,9 @@ final class ErrorIncidentStore {
             if let cb = attempt.expireIfPending() {
                 self?.lock.lock()
                 self?._unavailable = true
+                if let self {
+                    for w in self.clearDrainWaiters { w.hadFailure = true }
+                }
                 self?.lock.unlock()
                 DispatchQueue.main.async { cb(false) }
             }
@@ -785,10 +849,9 @@ final class ErrorIncidentStore {
                 }
                 return
             }
+            var clearSucceeded = false
             defer {
-                self.lock.lock()
-                self.pendingClearCount = max(0, self.pendingClearCount - 1)
-                self.lock.unlock()
+                self.recordClearFinished(succeeded: clearSucceeded)
             }
             if attempt.isExpiredOrSettled || Date() >= deadline {
                 if let cb = attempt.settle(false) {
@@ -805,6 +868,7 @@ final class ErrorIncidentStore {
                 deadline: deadline,
                 attempt: attempt
             )
+            clearSucceeded = ok
             if let cb = attempt.settle(ok) {
                 DispatchQueue.main.async { cb(ok) }
             }

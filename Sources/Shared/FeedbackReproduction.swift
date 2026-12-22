@@ -216,6 +216,82 @@ enum FeedbackReproduction {
         entries.append(Entry(name: "manifest.json", data: metadata))
         return Package(entries: entries, missing: missing)
     }
+
+    /// Computes the exact package input budget including `manifest.json` and selected resources
+    /// using the same schema as `prepare(...)` so oversized-draft prompts never offer a ZIP that
+    /// cannot fit at the exact boundary (H14-14).
+    static func fitsWithinPackageBudget(
+        source: String,
+        mode: String,
+        diagnostics: String,
+        incident: UUID,
+        originalURL: URL? = nil,
+        resources: [URL] = [],
+        provenance: String = "selected-at-report-time",
+        limit: Int = FeedbackReproduction.inputLimit
+    ) -> Bool {
+        guard ["sample", "document"].contains(mode), resources.count <= 96 else { return false }
+        let primaryName = mode == "document" ? "document.md" : "sample.md"
+        let sourceBytes = source.utf8.count
+        let diagBytes = diagnostics.utf8.count
+        var total = sourceBytes + diagBytes
+        guard total <= limit else { return false }
+
+        var fileEntries: [[String: Any]] = [
+            ["name": primaryName, "bytes": sourceBytes],
+            ["name": "diagnostics.txt", "bytes": diagBytes],
+        ]
+        let refs = references(source)
+        let rawBase = originalURL?.deletingLastPathComponent().standardizedFileURL
+        let canonicalBase = rawBase?.resolvingSymlinksInPath().standardizedFileURL
+        var included = Set<String>()
+        var includedNormalized = Set<String>(reservedRootNamesLowercased)
+
+        for url in resources {
+            guard let rawBase, let canonicalBase, url.isFileURL else { return false }
+            let standardizedURL = url.standardizedFileURL
+            let canonicalURL = standardizedURL.resolvingSymlinksInPath().standardizedFileURL
+            guard let reference = refs.first(where: { ref in
+                guard let rel = relativeName(ref) else { return false }
+                let rawCandidate = rawBase.appendingPathComponent(rel).standardizedFileURL
+                let canonicalCandidate = canonicalBase.appendingPathComponent(rel).standardizedFileURL
+                return rawCandidate == standardizedURL || canonicalCandidate == canonicalURL
+            }),
+            let name = relativeName(reference) else {
+                return false
+            }
+            let normalizedName = name.precomposedStringWithCanonicalMapping.lowercased()
+            guard !included.contains(name), !includedNormalized.contains(normalizedName) else { return false }
+            let components = name.split(separator: "/").map(String.init)
+            guard let statInfo = try? BoundedFileReader.statSecureNoFollow(
+                relativeTo: canonicalBase,
+                relativeComponents: components
+            ) else {
+                return false
+            }
+            guard statInfo.size <= UInt64(limit - total) else { return false }
+            let sz = Int(statInfo.size)
+            total += sz
+            fileEntries.append(["name": name, "bytes": sz])
+            included.insert(name)
+            includedNormalized.insert(normalizedName)
+        }
+
+        let missing = refs.filter { ref in relativeName(ref).map { !included.contains($0) } ?? true }
+        let manifest: [String: Any] = [
+            "schema": 1,
+            "incident": incident.uuidString,
+            "mode": mode,
+            "provenance": provenance,
+            "resourcesProvenance": "selected-at-report-time",
+            "files": fileEntries,
+            "notIncludedReferences": missing
+        ]
+        guard let metadata = try? JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys]) else {
+            return false
+        }
+        return total + metadata.count <= limit
+    }
 }
 
 /// Ephemeral native context; never persisted with the diagnostic incident.

@@ -329,3 +329,7 @@
 "The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "تم الوصول إلى حد تخزين المرفقات (100 مرفق محفوظ). افتح «ملاحظاتي» لحذف مرفق قديم ثم حاول مرة أخرى، أو استبعد الملف للمتابعة.";
 "Open My Feedback" = "فتح ملاحظاتي";
 "Choose another folder to save this report, or copy it to the clipboard instead." = "اختر مجلدًا آخر لحفظ هذا التقرير، أو انسخه إلى الحافظة بدلًا من ذلك.";
+
+/* Round 14 host app & shared error guidance */
+"Could not copy the document path. Select it below to copy manually." = "تعذر نسخ مسار المستند. حدده أدناه لنسخه يدويًا.";
+"Previous report snapshot saved. Current edits are not in that file." = "تم حفظ لقطة التقرير السابقة. التعديلات الحالية ليست في هذا الملف.";

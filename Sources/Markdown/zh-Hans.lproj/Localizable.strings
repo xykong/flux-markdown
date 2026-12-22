@@ -633,3 +633,23 @@
 "The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "已达到附件存储上限（100 个已保存附件）。请打开“我的反馈”删除较早的附件后重试，或排除此文件以继续。";
 "Open My Feedback" = "打开“我的反馈”";
 "Choose another folder to save this report, or copy it to the clipboard instead." = "请选择其他文件夹保存此报告，或将其复制到剪贴板。";
+
+/* Round 14 host app & shared error guidance */
+"Could not copy the document path. Select it below to copy manually." = "无法复制文档路径。请在下方选中并手动复制。";
+"Previous report snapshot saved. Current edits are not in that file." = "已保存之前的报告快照。当前更改不在此文件中。";
+"The export timed out while writing the final PDF. Check whether the destination file was created or updated before retrying, or choose a different output path." = "导出在写入最终 PDF 时超时。重试前请检查目标文件是否已创建或更新，或选择其他输出路径。";
+"Restore previously saved edits?" = "恢复之前保存的更改？";
+"You edited the current draft while the earlier oversized copy was unreadable. Keep both versions, replace with the restored copy, or keep your current edits." = "在先前的超大副本无法读取期间，你编辑了当前草稿。你可以保留两个版本、替换为恢复的副本，或保留当前更改。";
+"Keep Both" = "保留两者";
+"Use Restored Copy" = "使用恢复的副本";
+"Keep Current Edits" = "保留当前更改";
+"Kept your current edits. Previously saved copy remains on disk until discarded." = "已保留你的当前更改。之前保存的副本在丢弃前会继续保留在磁盘上。";
+"Kept both versions. Switch material mode or use Restore Previous Document to access both drafts." = "已保留两个版本。切换材料模式或使用“恢复先前的文档”即可访问两份草稿。";
+"Could not save the reproduction ZIP. Choose another folder to retry saving this package." = "无法保存复现 ZIP 包。请选择其他文件夹重试保存此压缩包。";
+"Saved previous draft snapshot locally. Current edits are not in that file." = "已在本地保存之前的草稿快照。当前更改不在此文件中。";
+"Save a Reproduction ZIP or plain text first, keep this window open, or close and discard these oversized edits." = "请先保存复现 ZIP 或纯文本，保持此窗口打开，或关闭并丢弃这些超大更改。";
+"Quick Look repair" = "快速查看修复";
+"error history clear" = "错误历史清除";
+"The PDF export is still waiting on the destination folder. Check whether the file was saved before trying again or choosing another folder." = "PDF 导出仍在等待目标文件夹完成写入。请先检查文件是否已保存，然后再重试或选择其他文件夹。";
+"FluxMarkdown could not confirm that the installed Quick Look extension is enabled. Open System Settings > Login Items & Extensions > Quick Look or try repairing Quick Look again." = "FluxMarkdown 无法确认已安装的快速查看扩展处于启用状态。请前往“系统设置 > 登录项与扩展 > 快速查看”，或重试修复快速查看。";
+"Repair Quick Look" = "修复快速查看";

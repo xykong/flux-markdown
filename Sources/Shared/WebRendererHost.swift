@@ -249,9 +249,14 @@ enum WebRendererHost {
     /// Attaches an in-memory CorePrinting generic printer (`PMCreateGenericPrinter`) so PDF export
     /// succeeds even on Macs with zero configured printers (avoiding `-30872 kPMNoDefaultPrinter`).
     /// Returns a cancellation closure that cleans up any staging PDF file if the caller times out.
-    /// Dedicated serial I/O queue for PDF preflight collision/writability checks and staging verification/commit
-    /// so slow volumes or destinations never block the AppKit main thread (H8-06).
-    private static let pdfExportIOQueue = DispatchQueue(label: "com.xykong.Markdown.PDFExportIO", qos: .userInitiated)
+    /// Concurrent I/O pool for PDF preflight and destination commits so a stalled destination
+    /// volume never blocks unrelated PDF exports to healthy volumes (`DestinationPublicationQueue`
+    /// serializes writes targeting the same physical destination) (H8-06, H14-09).
+    private static let pdfExportIOQueue = DispatchQueue(
+        label: "com.xykong.Markdown.PDFExportIO",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
     /// Test hook invoked on `pdfExportIOQueue` before preflight checks (H8-06).
     static var beforePDFExportPreflightHook: (() -> Void)?
     /// Test hook invoked on `pdfExportIOQueue` immediately before probing whether destination exists (cancellable pre-commit phase, H13-08).
@@ -272,6 +277,7 @@ enum WebRendererHost {
                           destinationTicket: DestinationPublicationQueue.Ticket? = nil,
                           beginCommit: (() -> Bool)? = nil,
                           onRunnerCreated: ((@escaping () -> Void) -> Void)? = nil,
+                          onPrintCaptureCompleted: (() -> Void)? = nil,
                           onCommitSettledOffMain: ((Bool) -> Void)? = nil,
                           completion: @escaping (Bool) -> Void) -> () -> Void {
         dispatchPrecondition(condition: .onQueue(.main))
@@ -288,6 +294,7 @@ enum WebRendererHost {
             arbiter: arbiter,
             destinationTicket: destinationTicket,
             beginCommit: beginCommit,
+            onPrintCaptureCompleted: onPrintCaptureCompleted,
             onCommitSettledOffMain: onCommitSettledOffMain,
             completion: completion
         )
@@ -507,8 +514,11 @@ final class PDFPrintOperationRunner: NSObject {
     private let destinationTicket: DestinationPublicationQueue.Ticket?
     private var ticketConsumedOrCancelled = false
     private let beginCommit: (() -> Bool)?
+    private let onPrintCaptureCompleted: (() -> Void)?
     private let onCommitSettledOffMain: ((Bool) -> Void)?
     private let completion: (Bool) -> Void
+    /// Bounded wait for failed-commit staging removal before firing terminal CLI callbacks (H14-08).
+    static var stagingCleanupWaitTimeoutForTesting: TimeInterval?
 
     init(
         stagingURL: URL,
@@ -519,6 +529,7 @@ final class PDFPrintOperationRunner: NSObject {
         arbiter: PDFPublicationArbiter,
         destinationTicket: DestinationPublicationQueue.Ticket? = nil,
         beginCommit: (() -> Bool)?,
+        onPrintCaptureCompleted: (() -> Void)? = nil,
         onCommitSettledOffMain: ((Bool) -> Void)? = nil,
         completion: @escaping (Bool) -> Void
     ) {
@@ -530,6 +541,7 @@ final class PDFPrintOperationRunner: NSObject {
         self.arbiter = arbiter
         self.destinationTicket = destinationTicket
         self.beginCommit = beginCommit
+        self.onPrintCaptureCompleted = onPrintCaptureCompleted
         self.onCommitSettledOffMain = onCommitSettledOffMain
         self.completion = completion
     }
@@ -620,32 +632,44 @@ final class PDFPrintOperationRunner: NSObject {
         let replaceHook = WebRendererHost.beforePDFReplaceItemHook
         DispatchQueue.main.async {
             Self.activeRunners.remove(self)
+            // NSPrintOperation has finished capturing the WebView into the immutable staging file:
+            // release the host WebView immediately so rendering never stalls behind destination I/O (H14-09).
+            self.onPrintCaptureCompleted?()
 
-            let runCommitBody: (_ isSuperseded: @escaping () -> Bool, _ done: @escaping () -> Void) -> Void = { isSuperseded, done in
+            let runCommitBody: (_ isSuperseded: @escaping () -> Bool, _ done: @escaping (DestinationPublicationQueue.PublicationOutcome) -> Void) -> Void = { isSuperseded, done in
                 let fm = FileManager.default
-                func dispatchAsyncStagingCleanup() {
+                func removeStagingFileBounded(wait: Bool) {
                     let remover = Self.removeStagingItemForTesting
+                    let cleanupDone = wait ? DispatchSemaphore(value: 0) : nil
                     Self.pdfStagingCleanupQueue.async {
                         if let remover {
                             remover(staging)
                         } else {
                             try? FileManager.default.removeItem(at: staging)
                         }
+                        cleanupDone?.signal()
+                    }
+                    if let cleanupDone {
+                        let waitSecs = max(0.05, Self.stagingCleanupWaitTimeoutForTesting ?? 0.5)
+                        _ = cleanupDone.wait(timeout: .now() + waitSecs)
                     }
                 }
+                var settledOutcome: DestinationPublicationQueue.PublicationOutcome = .cancelled
                 defer {
-                    done()
+                    done(settledOutcome)
                 }
                 guard !self.arbiter.isCancelled else {
-                    dispatchAsyncStagingCleanup()
+                    settledOutcome = .cancelled
+                    removeStagingFileBounded(wait: false)
                     return
                 }
 
                 let attrs = try? fm.attributesOfItem(atPath: staging.path)
                 let fileSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
                 guard success && fileSize > 0 else {
+                    settledOutcome = .failed
                     if self.arbiter.tryMarkRunnerPreCommitFailure() {
-                        dispatchAsyncStagingCleanup()
+                        removeStagingFileBounded(wait: true)
                         guard !self.arbiter.isExternallyCancelled else { return }
                         DispatchQueue.main.async { callback(false) }
                     }
@@ -657,8 +681,9 @@ final class PDFPrintOperationRunner: NSObject {
                     protectedInputURLs: protectedURLs,
                     protectedInputIdentity: protectedIdentity
                 ) else {
+                    settledOutcome = .failed
                     if self.arbiter.tryMarkRunnerPreCommitFailure() {
-                        dispatchAsyncStagingCleanup()
+                        removeStagingFileBounded(wait: true)
                         guard !self.arbiter.isExternallyCancelled else { return }
                         DispatchQueue.main.async { callback(false) }
                     }
@@ -669,20 +694,23 @@ final class PDFPrintOperationRunner: NSObject {
                 // stalled probe on a slow volume remains bounded by CLI deadlines and signals (H13-08).
                 probeHook?()
                 guard !self.arbiter.isCancelled else {
-                    dispatchAsyncStagingCleanup()
+                    settledOutcome = .cancelled
+                    removeStagingFileBounded(wait: false)
                     return
                 }
                 let destinationExists = fm.fileExists(atPath: destination.path)
                 guard !self.arbiter.isCancelled else {
-                    dispatchAsyncStagingCleanup()
+                    settledOutcome = .cancelled
+                    removeStagingFileBounded(wait: false)
                     return
                 }
 
                 commitHook?()
                 // Reject tickets superseded by a newer confirmed export to the same destination (H11-03).
                 if isSuperseded() {
+                    settledOutcome = .superseded
                     if self.arbiter.tryMarkRunnerPreCommitFailure() {
-                        dispatchAsyncStagingCleanup()
+                        removeStagingFileBounded(wait: false)
                         guard !self.arbiter.isExternallyCancelled else { return }
                         DispatchQueue.main.async { callback(false) }
                     }
@@ -690,13 +718,15 @@ final class PDFPrintOperationRunner: NSObject {
                 }
                 // Narrow `.committing` strictly to the final atomic publication step (H13-08).
                 guard self.arbiter.tryBeginCommit() else {
-                    dispatchAsyncStagingCleanup()
+                    settledOutcome = .cancelled
+                    removeStagingFileBounded(wait: false)
                     return
                 }
                 if isSuperseded() || (beginCommit != nil && beginCommit?() == false) {
+                    settledOutcome = isSuperseded() ? .superseded : .failed
+                    removeStagingFileBounded(wait: true)
                     _ = self.arbiter.finishCommit(succeeded: false)
                     self.onCommitSettledOffMain?(false)
-                    dispatchAsyncStagingCleanup()
                     // Always deliver a single terminal callback when commit is rejected (H11-03).
                     DispatchQueue.main.async { callback(false) }
                     return
@@ -722,25 +752,27 @@ final class PDFPrintOperationRunner: NSObject {
                 } catch {
                     committed = false
                 }
-                // Settle arbiter and off-main completion BEFORE dispatching failed-staging cleanup
-                // so a stalled delete on a failing destination cannot block CLI settlement (H13-08).
+                settledOutcome = committed ? .succeeded : .failed
+                // Clean up failed staging file BEFORE firing terminal off-main CLI callbacks so
+                // `exit(1)` never leaves hidden `.flux-pdf-*` remnants in the destination directory,
+                // while bounding the wait so a hung volume still terminates cleanly (H13-08, H14-08).
+                if !committed {
+                    removeStagingFileBounded(wait: true)
+                }
                 _ = self.arbiter.finishCommit(succeeded: committed)
                 self.onCommitSettledOffMain?(committed)
-                if !committed {
-                    dispatchAsyncStagingCleanup()
-                }
                 DispatchQueue.main.async { callback(committed) }
             }
 
             if let ticket = self.claimDestinationTicket() {
-                DestinationPublicationQueue.shared.enqueueConfirmedWrite(ticket: ticket, to: destination) { isSuperseded, done in
+                DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(ticket: ticket, to: destination) { isSuperseded, done in
                     self.ioQueue.async {
                         runCommitBody(isSuperseded, done)
                     }
                 }
             } else {
                 self.ioQueue.async {
-                    runCommitBody({ false }, {})
+                    runCommitBody({ false }, { _ in })
                 }
             }
         }

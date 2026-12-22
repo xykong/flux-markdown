@@ -334,3 +334,7 @@
 "The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "La limite de stockage des pièces jointes (100 pièces jointes enregistrées) est atteinte. Ouvrez « Mes commentaires » pour supprimer une ancienne pièce jointe puis réessayez, ou excluez le fichier pour continuer.";
 "Open My Feedback" = "Ouvrir Mes commentaires";
 "Choose another folder to save this report, or copy it to the clipboard instead." = "Choisissez un autre dossier pour enregistrer ce rapport ou copiez-le dans le presse-papiers.";
+
+/* Round 14 host app & shared error guidance */
+"Could not copy the document path. Select it below to copy manually." = "Impossible de copier le chemin du document. Sélectionnez-le ci-dessous pour le copier manuellement.";
+"Previous report snapshot saved. Current edits are not in that file." = "L'instantané précédent du rapport a été enregistré. Les modifications actuelles ne figurent pas dans ce fichier.";

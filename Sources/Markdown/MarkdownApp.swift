@@ -97,8 +97,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         installFeedbackPresenters()
+        ErrorFeedback.isRestoredAttachmentStillValid = { incidentID, key in
+            MainActor.assumeIsolated {
+                FeedbackFollowUpController.shared.isAttachmentKeyStillValid(incidentID: incidentID, key: key)
+            }
+        }
         Task { @MainActor in FeedbackFollowUpController.shared.start() }
         ErrorFeedback.restorePendingUploads()
+        if !FeedbackPanelStyle.isRunningUnderXCTest {
+            DispatchQueue.global(qos: .utility).async {
+                QuickLookRegistration.reconcileInterruptedGUILedger()
+            }
+        }
         _ = StarReminderStore.shared
         NotificationCenter.default.addObserver(forName: Notification.Name("FluxMarkdown.TestQuickLook"), object: nil, queue: .main) { _ in
             QuickLookSelfTest.shared.show()
@@ -212,8 +222,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     static var terminationFollowUpFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationTelemetryFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationPublicationFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
+    static var terminationQuickLookRepairFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
+    static var terminationErrorHistoryClearFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationNeedsFlushOverrideForTesting: (prefs: Bool, followUp: Bool, telemetry: Bool)?
     static var terminationNeedsPublicationFlushOverrideForTesting: Bool?
+    static var terminationNeedsQuickLookRepairFlushOverrideForTesting: Bool?
+    static var terminationNeedsErrorHistoryClearFlushOverrideForTesting: Bool?
+    /// Test hook inspecting the exact quit warning message, informative text, and captured incident stage (H14-06, H14-25).
+    static var terminationWarningAlertPresenterForTesting: ((NSAlert, ErrorIncident) -> NSApplication.ModalResponse)?
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if Self.isRegisterOnlyLaunch { return .terminateNow }
@@ -232,13 +248,25 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             FeedbackFollowUpController.shared.isRefreshingForTesting
         }
         // Track confirmed Save Report / HTML / ZIP / draft writes queued on DestinationPublicationQueue
-        // so quitting never silently abandons a confirmed file save (H13-02).
+        // so quitting never silently abandons a confirmed file save (H13-02, H14-05).
         let needsPublicationFlush: Bool = {
             if let explicit = Self.terminationNeedsPublicationFlushOverrideForTesting { return explicit }
             if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
             return DestinationPublicationQueue.shared.hasPendingConfirmedWrites
         }()
-        let willDeferTermination = needsPrefFlush || initialFollowUpNeedsFlush || needsTelemetryFlush || needsPublicationFlush || hasPendingRelaunch
+        // Defer quit while a GUI Quick Look repair is actively mutating/restoring system handlers (H14-03).
+        let needsQuickLookRepairFlush: Bool = {
+            if let explicit = Self.terminationNeedsQuickLookRepairFlushOverrideForTesting { return explicit }
+            if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
+            return QuickLookRepairController.shared.hasPendingRepair
+        }()
+        // Defer quit while an asynchronous Clear Error History write is still pending (H14-07).
+        let needsErrorHistoryClearFlush: Bool = {
+            if let explicit = Self.terminationNeedsErrorHistoryClearFlushOverrideForTesting { return explicit }
+            if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
+            return ErrorFeedback.store.hasPendingClear
+        }()
+        let willDeferTermination = needsPrefFlush || initialFollowUpNeedsFlush || needsTelemetryFlush || needsPublicationFlush || needsQuickLookRepairFlush || needsErrorHistoryClearFlush || hasPendingRelaunch
         guard willDeferTermination else {
             return .terminateNow
         }
@@ -269,7 +297,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         var followUpSaved = !needsFollowUpFlush
         var telemetrySaved = !needsTelemetryFlush
         var publicationSaved = !needsPublicationFlush
-        var remainingTasks = (needsPrefFlush ? 1 : 0) + (needsFollowUpFlush ? 1 : 0) + (needsTelemetryFlush ? 1 : 0) + (needsPublicationFlush ? 1 : 0)
+        var qlRepairSaved = !needsQuickLookRepairFlush
+        var errorHistoryClearSaved = !needsErrorHistoryClearFlush
+        var remainingTasks = (needsPrefFlush ? 1 : 0)
+            + (needsFollowUpFlush ? 1 : 0)
+            + (needsTelemetryFlush ? 1 : 0)
+            + (needsPublicationFlush ? 1 : 0)
+            + (needsQuickLookRepairFlush ? 1 : 0)
+            + (needsErrorHistoryClearFlush ? 1 : 0)
         var outerTimer: DispatchSourceTimer?
 
         func finalizeDecision() {
@@ -280,6 +315,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             var fSaved = followUpSaved
             let tSaved = telemetrySaved
             let pubSaved = publicationSaved
+            let repairDone = qlRepairSaved
+            let clearDone = errorHistoryClearSaved
             let timer = outerTimer
             outerTimer = nil
             settleLock.unlock()
@@ -316,26 +353,27 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 func evaluateAndReply(finalFollowUpSaved: Bool) {
                     let pSaved = pResult.preferencesSaved
                     let hSaved = pResult.historySaved
-                    if pSaved && hSaved && finalFollowUpSaved && tSaved && pubSaved {
+                    if pSaved && hSaved && finalFollowUpSaved && tSaved && pubSaved && repairDone && clearDone {
                         finishReply(true)
                         return
                     }
+                    let allAuxSaved = tSaved && pubSaved && repairDone && clearDone
                     if let fullDecider = Self.terminationFailureDeciderFullForTesting {
-                        finishReply(fullDecider(pResult, finalFollowUpSaved, tSaved && pubSaved))
+                        finishReply(fullDecider(pResult, finalFollowUpSaved, allAuxSaved))
                         return
                     }
                     if let detailedDecider = Self.terminationFailureDeciderDetailedForTesting {
-                        finishReply(detailedDecider(pSaved && hSaved, finalFollowUpSaved, tSaved && pubSaved))
+                        finishReply(detailedDecider(pSaved && hSaved, finalFollowUpSaved, allAuxSaved))
                         return
                     }
                     if let decider = Self.terminationFailureDeciderForTesting {
-                        finishReply(decider(pSaved && hSaved, finalFollowUpSaved && tSaved && pubSaved))
+                        finishReply(decider(pSaved && hSaved, finalFollowUpSaved && allAuxSaved))
                         return
                     }
 
                     // Name the specific failing subsystem(s) cleanly (separating preferences from
                     // diagnostic history so unreadable future-schema history never blames preferences, Q11-07),
-                    // capture ONE frozen draft before presenting, and attach shared disclosure + opt-out controls (H10-23, H11-33).
+                    // capture ONE frozen draft before presenting, and attach shared disclosure + opt-out controls (H10-23, H11-33, H14-25).
                     var failedNames: [String] = []
                     var failedTags: [String] = []
                     if !pSaved {
@@ -356,7 +394,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     if !pubSaved {
                         failedNames.append(NSLocalizedString("saved files", comment: "Failed quit subsystem: saved files"))
-                        failedTags.append("files")
+                        failedTags.append("publication")
+                    }
+                    if !repairDone {
+                        failedNames.append(NSLocalizedString("Quick Look repair", comment: "Failed quit subsystem: Quick Look repair"))
+                        failedTags.append("quicklook-repair")
+                    }
+                    if !clearDone {
+                        failedNames.append(NSLocalizedString("error history clear", comment: "Failed quit subsystem: error history clear"))
+                        failedTags.append("history-clear")
                     }
                     let failingSummary = failedNames.joined(separator: ", ")
                     let quitStage: String
@@ -371,7 +417,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     let frozenDraft = IncidentDraft(frozenIncident)
 
                     let alert = NSAlert()
-                    if pSaved && finalFollowUpSaved && tSaved && !hSaved && pResult.historyUnreadableOnDisk {
+                    // Require ALL non-history subsystems (including pubSaved, repairDone, clearDone) to succeed
+                    // before showing the history-only message so an unfinished export or repair is never hidden (H14-06).
+                    if pSaved && finalFollowUpSaved && tSaved && pubSaved && repairDone && clearDone && !hSaved && pResult.historyUnreadableOnDisk {
                         alert.messageText = NSLocalizedString("Preferences saved, but diagnostic history could not be updated", comment: "Termination warning when only unreadable history failed")
                         alert.informativeText = NSLocalizedString("Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem.", comment: "Termination detail when unreadable history preserved")
                     } else {
@@ -385,7 +433,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel"))
                     alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
                     alert.addButton(withTitle: NSLocalizedString("Quit Anyway", comment: "Quit anyway button"))
-                    let response = alert.runModal()
+                    let response: NSApplication.ModalResponse
+                    if let testPresenter = Self.terminationWarningAlertPresenterForTesting {
+                        response = testPresenter(alert, frozenIncident)
+                    } else if FeedbackPanelStyle.isRunningUnderXCTest {
+                        response = .alertFirstButtonReturn
+                    } else {
+                        response = alert.runModal()
+                    }
                     if response == .alertSecondButtonReturn {
                         // Cancel termination first so unsaved preference/opt-out/follow-up edits stay alive (H10-23, H11-33).
                         finishReply(false)
@@ -490,6 +545,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             flush(timeout) { ok in
                 completeSubtask { publicationSaved = ok }
+            }
+        }
+        if needsQuickLookRepairFlush {
+            let flush = Self.terminationQuickLookRepairFlusherForTesting ?? { t, cb in
+                QuickLookRepairController.shared.waitForPendingRepairAsync(timeout: t, completion: cb)
+            }
+            flush(timeout) { ok in
+                completeSubtask { qlRepairSaved = ok }
+            }
+        }
+        if needsErrorHistoryClearFlush {
+            let flush = Self.terminationErrorHistoryClearFlusherForTesting ?? { t, cb in
+                ErrorFeedback.store.waitForPendingClearsAsync(timeout: t, completion: cb)
+            }
+            flush(timeout) { ok in
+                completeSubtask { errorHistoryClearSaved = ok }
             }
         }
         return .terminateLater

@@ -138,6 +138,7 @@ final class Round9HostAppTests: XCTestCase {
             withIntermediateDirectories: true
         )
         let ok = RegistrationCommandResult(status: 0, output: "")
+        let enabledPK = RegistrationCommandResult(status: 0, output: "+    \(QuickLookRegistration.identifier)(1.0)\t\(appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex").path)\n")
 
         // Scenario 1: viewer = EditorA, editor = EditorB; lsregister hijacks .all & .viewer to FluxMarkdown
         // while leaving .editor = EditorB. Repair MUST restore ONLY .viewer = EditorA (NEVER write .all = EditorA!).
@@ -157,6 +158,7 @@ final class Round9HostAppTests: XCTestCase {
             },
             orderSnapshotProvider: { orderSnap },
             runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" { return enabledPK }
                 if exec.hasSuffix("lsregister") {
                     liveAll = "com.xykong.Markdown"
                     liveViewer = "com.xykong.Markdown"
@@ -194,6 +196,7 @@ final class Round9HostAppTests: XCTestCase {
             currentEditorProvider: { $0 == "public.markdown" ? live2 : nil },
             orderSnapshotProvider: { orderSnap },
             runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" { return enabledPK }
                 if exec.hasSuffix("lsregister") { live2 = "com.example.editorC" }
                 if exec == "/usr/bin/defaults", args.count >= 4 {
                     if args[2] == "displayOrder" { orderSnap.displayOrder = .valid(Array(args.dropFirst(4))) }

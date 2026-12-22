@@ -1269,10 +1269,13 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         if includeDiagnostics {
             if hasCustomDiagnosticsSidecar == true {
                 if let diagData = try? BoundedFileReader.read(diagnosticsFile, maxBytes: Self.maxMetadataBytes, rejectSymlink: true),
-                   let diagText = String(data: diagData, encoding: .utf8) {
+                   let diagText = String(data: diagData, encoding: .utf8),
+                   (customDiagnosticsSHA256 == nil || FeedbackAttachmentClient.digest(diagData) == customDiagnosticsSHA256) {
                     draft.customDiagnostics = diagText
                 } else {
-                    // Default to exclusion while saved edited diagnostics are unavailable and require explicit review (S2-04, H07).
+                    // Default to exclusion when saved edited diagnostics are unavailable OR tampered/truncated
+                    // (even if still valid UTF-8) and require explicit review before re-including (S2-04, H07, H14-19).
+                    draft.customDiagnostics = nil
                     draft.includeDiagnostics = false
                     draft.requiresDiagnosticsReview = true
                 }

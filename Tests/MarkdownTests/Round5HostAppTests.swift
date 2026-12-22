@@ -202,6 +202,7 @@ final class Round5HostAppTests: XCTestCase {
 
         // H5-15: Long >128-byte existing entry is preserved verbatim; displayOrder write failure stops before userHasOrdered;
         // userHasOrdered write failure rolls back displayOrder!
+        let enabledOutput = "+    \(QuickLookRegistration.identifier)(1.0)\t\(fakeExt.path)\n"
         let longID = "com.example." + String(repeating: "a", count: 130)
         var calls: [(String, [String])] = []
         let preserved = QuickLookRegistration.repair(
@@ -210,6 +211,9 @@ final class Round5HostAppTests: XCTestCase {
             orderState: .valid([longID, QuickLookRegistration.identifier]),
             runner: { exec, args in
                 calls.append((exec, args))
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: enabledOutput)
+                }
                 return RegistrationCommandResult(status: 0, output: "")
             },
             restore: { _ in [] }
@@ -226,6 +230,9 @@ final class Round5HostAppTests: XCTestCase {
             orderState: .valid(["com.other.QL"]),
             runner: { exec, args in
                 callsOrderFail.append((exec, args))
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: enabledOutput)
+                }
                 if exec == "/usr/bin/defaults" && args.contains("displayOrder") {
                     return RegistrationCommandResult(status: 1, output: "write failed")
                 }
@@ -246,6 +253,9 @@ final class Round5HostAppTests: XCTestCase {
             orderState: .valid(["com.other.QL"]),
             runner: { exec, args in
                 callsFlagFail.append((exec, args))
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: enabledOutput)
+                }
                 if exec == "/usr/bin/defaults" && args.contains("userHasOrdered") {
                     return RegistrationCommandResult(status: 1, output: "flag failed")
                 }

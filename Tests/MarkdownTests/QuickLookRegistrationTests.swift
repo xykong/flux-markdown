@@ -21,12 +21,19 @@ final class QuickLookRegistrationTests: XCTestCase {
     func testOnlyKnownSpotlightErrorIsToleratedAndOrderPreservesOtherProviders() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let app = directory.appendingPathComponent("FluxMarkdown.app")
-        try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex"), withIntermediateDirectories: true)
+        let ext = app.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
+        try FileManager.default.createDirectory(at: ext, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         var arguments: [[String]] = []
         let result = QuickLookRegistration.repair(appURL: app, editors: [:], order: ["com.example.Other",QuickLookRegistration.identifier], runner: { executable, args in
             arguments.append(args)
-            return executable.hasSuffix("lsregister") ? RegistrationCommandResult(status: 1, output: "scan failed (-10822)") : RegistrationCommandResult(status: 0, output: "")
+            if executable.hasSuffix("lsregister") {
+                return RegistrationCommandResult(status: 1, output: "scan failed (-10822)")
+            }
+            if executable.hasSuffix("pluginkit") && args.first == "-m" {
+                return RegistrationCommandResult(status: 0, output: "+    \(QuickLookRegistration.identifier)(1.0)\t\(ext.path)\n")
+            }
+            return RegistrationCommandResult(status: 0, output: "")
         }, restore: { _ in [] })
         XCTAssertTrue(result.succeeded)
         XCTAssertEqual(result.warnings, ["launchservices-spotlight-scan"])

@@ -334,3 +334,7 @@
 "The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue.";
 "Open My Feedback" = "Open My Feedback";
 "Choose another folder to save this report, or copy it to the clipboard instead." = "Choose another folder to save this report, or copy it to the clipboard instead.";
+
+/* Round 14 host app & shared error guidance */
+"Could not copy the document path. Select it below to copy manually." = "Could not copy the document path. Select it below to copy manually.";
+"Previous report snapshot saved. Current edits are not in that file." = "Previous report snapshot saved. Current edits are not in that file.";

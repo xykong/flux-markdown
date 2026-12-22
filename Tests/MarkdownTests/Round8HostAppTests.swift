@@ -602,6 +602,7 @@ final class Round8HostAppTests: XCTestCase {
     func testH8_10_EmptyAndPartialExplicitEditorSnapshotsStillProtectUnlistedUTIs() throws {
         let appURL = try makeFakeAppBundle(in: iso.rootDirectory)
         let ok = RegistrationCommandResult(status: 0, output: "")
+        let enabledPK = RegistrationCommandResult(status: 0, output: "+    \(QuickLookRegistration.identifier)(1.0)\t\(appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex").path)\n")
 
         // Empty explicit snapshot `{}`: pre-registration baseline has EditorA on net.daringfireball.markdown,
         // and lsregister hijacks it to com.xykong.Markdown -> must restore EditorA!
@@ -621,6 +622,7 @@ final class Round8HostAppTests: XCTestCase {
             },
             orderSnapshotProvider: { orderSnap },
             runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" { return enabledPK }
                 if exec.hasSuffix("lsregister") {
                     liveHandlers["net.daringfireball.markdown"] = "com.xykong.Markdown"
                 } else if exec == "/usr/bin/defaults", args.count >= 4 {
@@ -656,6 +658,7 @@ final class Round8HostAppTests: XCTestCase {
             },
             orderSnapshotProvider: { orderSnap },
             runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" { return enabledPK }
                 if exec.hasSuffix("lsregister") {
                     liveHandlers["net.daringfireball.markdown"] = "com.xykong.Markdown"
                     liveHandlers["public.markdown"] = "com.xykong.Markdown"
@@ -679,6 +682,7 @@ final class Round8HostAppTests: XCTestCase {
     func testH8_11_MixedUnreadableQuickLookPreferencesStillRollBackConfirmedKey() throws {
         let appURL = try makeFakeAppBundle(in: iso.rootDirectory)
         let ok = RegistrationCommandResult(status: 0, output: "")
+        let enabledPK = RegistrationCommandResult(status: 0, output: "+    \(QuickLookRegistration.identifier)(1.0)\t\(appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex").path)\n")
         let targetOrder = [QuickLookRegistration.identifier, "com.other.ql"]
 
         // Case 1: displayOrder confirmed as targetOrder, userHasOrdered becomes .unreadable -> roll back displayOrder!
@@ -693,6 +697,7 @@ final class Round8HostAppTests: XCTestCase {
             currentEditorProvider: { _ in nil },
             orderSnapshotProvider: { snap },
             runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" { return enabledPK }
                 if exec == "/usr/bin/defaults" {
                     defaultsCalls.append(args)
                     if args[0] == "write" && args[2] == "displayOrder" {
@@ -723,6 +728,7 @@ final class Round8HostAppTests: XCTestCase {
             currentEditorProvider: { _ in nil },
             orderSnapshotProvider: { snap2 },
             runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" { return enabledPK }
                 if exec == "/usr/bin/defaults" {
                     if args[0] == "write" && args[2] == "displayOrder" {
                         snap2.displayOrder = .unreadable
@@ -743,6 +749,7 @@ final class Round8HostAppTests: XCTestCase {
     func testH8_12_And_H8_14_UnconfirmedEditorsSplitRolesAndCacheResetWarning() throws {
         let appURL = try makeFakeAppBundle(in: iso.rootDirectory)
         let ok = RegistrationCommandResult(status: 0, output: "")
+        let enabledPK = RegistrationCommandResult(status: 0, output: "+    \(QuickLookRegistration.identifier)(1.0)\t\(appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex").path)\n")
 
         // 1. Post-registration nil lookup -> editor-preservation-unconfirmed warning!
         var currentMap: [String: String] = ["net.daringfireball.markdown": "com.example.editorA"]
@@ -753,6 +760,7 @@ final class Round8HostAppTests: XCTestCase {
             currentEditorProvider: { currentMap[$0] },
             orderSnapshotProvider: { orderSnap },
             runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" { return enabledPK }
                 if exec.hasSuffix("lsregister") { currentMap.removeAll() }
                 if exec == "/usr/bin/defaults", args.count >= 4 {
                     if args[2] == "displayOrder" { orderSnap.displayOrder = .valid(Array(args.dropFirst(4))) }
@@ -778,6 +786,7 @@ final class Round8HostAppTests: XCTestCase {
             currentEditorProvider: { $0 == "public.markdown" ? "com.example.editorA" : nil },
             orderSnapshotProvider: { orderSnap },
             runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" { return enabledPK }
                 if exec.hasSuffix("lsregister") { postSplit = true }
                 if exec == "/usr/bin/defaults", args.count >= 4 {
                     if args[2] == "displayOrder" { orderSnap.displayOrder = .valid(Array(args.dropFirst(4))) }
@@ -804,6 +813,7 @@ final class Round8HostAppTests: XCTestCase {
             currentEditorProvider: { _ in nil },
             orderSnapshotProvider: { orderSnap },
             runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" { return enabledPK }
                 if exec == "/usr/bin/defaults", args.count >= 4 {
                     if args[2] == "displayOrder" { orderSnap.displayOrder = .valid(Array(args.dropFirst(4))) }
                     if args[2] == "userHasOrdered" { orderSnap.userHasOrdered = .valid(args[4] == "true") }

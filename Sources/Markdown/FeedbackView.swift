@@ -280,9 +280,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let saveReqID = latestSaveRequestID
         // Serialize report saves per destination in confirmation order so an earlier slow save A
         // can never replace a newer confirmed save B or overwrite current success status (H11-16).
-        DestinationPublicationQueue.shared.enqueueConfirmedWrite(to: url) { [weak self] isSuperseded, releaseQueue in
-            defer { releaseQueue() }
+        DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(to: url) { [weak self] isSuperseded, releaseQueue in
             if isSuperseded() {
+                releaseQueue(.superseded)
                 Task { @MainActor in
                     completion?(false, false)
                 }
@@ -295,6 +295,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             } catch {
                 ok = false
             }
+            releaseQueue(ok ? .succeeded : .failed)
             Task { @MainActor [weak self] in
                 var draftUnchanged = false
                 if let self, self.trackingIncident.id == capturedIncidentID {

@@ -76,6 +76,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     var documentReplaceTimeoutForTesting: TimeInterval?
     private let defaultDocumentReplaceTimeout: TimeInterval = 15.0
     private var saveReportAttemptID: UInt64 = 0
+    private var statusErrorRevision: UInt64 = 0
     private var activeVerifyToken: UUID?
     private var verifyingReviewedResources: Bool { activeVerifyToken != nil }
     private var uploadTask: Task<Void, Never>?
@@ -2448,6 +2449,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         guard let url = destination else { return }
         saveReportAttemptID &+= 1
         let attemptID = saveReportAttemptID
+        let capturedTextRev = draft.textEditRevision
+        let capturedDiagRev = draft.diagnosticsEditRevision
+        let capturedDiagContentRev = draft.diagnosticsContentRevision
+        let capturedMaterialRev = draft.materialRevision
+        let capturedNotes = draft.notes
+        let capturedIncludeDiag = draft.includeDiagnostics
+        let capturedErrorRev = statusErrorRevision
         let writer = saveReportFileWriterForTesting ?? { text, dest in
             try PrivateFileWriter.writeAtomic(Data(text.utf8), to: dest)
         }
@@ -2476,11 +2484,24 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 switch result {
                 case .success:
                     if windowActiveForAttempt, let self {
-                        self.status.stringValue = ErrorFeedback.text("Report saved.")
+                        // Preserve newer errors and avoid claiming newer edits are saved in an older snapshot (H14-15).
+                        guard self.statusErrorRevision == capturedErrorRev else { return }
+                        let contentMatches = self.draft.textEditRevision == capturedTextRev
+                            && self.draft.diagnosticsEditRevision == capturedDiagRev
+                            && self.draft.diagnosticsContentRevision == capturedDiagContentRev
+                            && self.draft.materialRevision == capturedMaterialRev
+                            && self.notes.string == capturedNotes
+                            && self.draft.includeDiagnostics == capturedIncludeDiag
+                        if contentMatches {
+                            self.status.stringValue = ErrorFeedback.text("Report saved.")
+                        } else {
+                            self.status.stringValue = ErrorFeedback.text("Previous report snapshot saved. Current edits are not in that file.")
+                        }
                         self.syncStatusBannerAppearance(for: self.status.stringValue)
                     }
                 case .failure(let writeError):
                     if windowActiveForAttempt, let self {
+                        self.statusErrorRevision &+= 1
                         self.status.stringValue = ErrorFeedback.text("Could not save the report. You can copy it instead.")
                         self.syncStatusBannerAppearance(for: self.status.stringValue)
                     } else {
