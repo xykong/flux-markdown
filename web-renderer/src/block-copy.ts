@@ -35,13 +35,24 @@ export function soleCodeChild(pre: Element): HTMLElement | null {
     return codeEl;
 }
 
+function readPreNode(node: Node): string {
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
+    if (!(node instanceof Element) || node.matches(ignored)) return '';
+    if (node.tagName === 'BR') return '\n';
+    let text = '';
+    for (const child of Array.from(node.childNodes)) {
+        text += readPreNode(child);
+    }
+    return text;
+}
+
 function readPreText(pre: Element): string {
     const sole = soleCodeChild(pre);
-    if (sole) return sole.textContent ?? '';
+    if (sole) return readPreNode(sole);
     let text = '';
     for (const child of Array.from(pre.childNodes)) {
         if (child instanceof Element && child.matches(ignored)) continue;
-        text += child.textContent ?? '';
+        text += readPreNode(child);
     }
     return text;
 }

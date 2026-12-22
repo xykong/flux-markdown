@@ -192,12 +192,13 @@ export async function renderTypstViaTranspilation(
  */
 export async function renderTypstViaNative(
     typstCode: string,
-    isCurrent: () => boolean = () => true
+    isCurrent: () => boolean = () => true,
+    signal?: AbortSignal
 ): Promise<string> {
-    if (!isCurrent()) return '';
+    if (!isCurrent() || signal?.aborted) return '';
     const { renderTypstViaNative: renderNative } = await import('./typst-native');
-    if (!isCurrent()) return '';
-    return renderNative(typstCode, isCurrent);
+    if (!isCurrent() || signal?.aborted) return '';
+    return renderNative(typstCode, isCurrent, signal);
 }
 
 /**
@@ -212,16 +213,17 @@ export async function renderTypstBlock(
     typstCode: string,
     context: string,
     host?: HTMLElement,
-    isCurrent: () => boolean = () => true
+    isCurrent: () => boolean = () => true,
+    signal?: AbortSignal
 ): Promise<string> {
-    if (!isCurrent()) return '';
+    if (!isCurrent() || signal?.aborted) return '';
     if (context === 'app') {
         try {
-            const nativeHtml = await renderTypstViaNative(typstCode, isCurrent);
-            if (!isCurrent()) return '';
+            const nativeHtml = await renderTypstViaNative(typstCode, isCurrent, signal);
+            if (!isCurrent() || signal?.aborted) return '';
             return nativeHtml;
         } catch (err) {
-            if (!isCurrent()) return '';
+            if (!isCurrent() || signal?.aborted) return '';
             if (err instanceof Error && err.name === 'TypstCompileError') {
                 return formatTypstError(typstCode, err);
             }
@@ -232,7 +234,7 @@ export async function renderTypstBlock(
             } catch { /* ignore */ }
         }
     }
-    if (!isCurrent()) return '';
+    if (!isCurrent() || signal?.aborted) return '';
     try {
         const html = await renderTypstViaTranspilation(typstCode, host, isCurrent);
         if (!isCurrent()) return '';

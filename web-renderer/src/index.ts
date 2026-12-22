@@ -690,6 +690,7 @@ let activeRenderAbort = new AbortController();
 let activeThemeAbort = new AbortController();
 let renderStatus: RenderLifecycleStatus = 'idle';
 let renderMode: 'preview' | 'source' = 'preview';
+let renderedViewMode: 'preview' | 'source' | undefined;
 let followFile: FollowFile | undefined;
 let renderedDocumentIdentity: string | undefined;
 let followSnapshot: FollowSnapshot | undefined;
@@ -742,15 +743,28 @@ function hashStringComplete(value: string): string {
     return `${value.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
 }
 
-function computeImageSignature(options: RenderOptions): string {
+export function computeImageSignature(options: RenderOptions): string {
     // Include BOTH imageAliases/imageAssets AND imageData so mixed-map callers invalidate Follow
-    // reuse whenever fallback imageData bytes change (W9-02).
+    // reuse whenever fallback imageData bytes change (W9-02). Memoize each shared asset ID once
+    // per invocation so N aliases to the same asset never rescan its payload N times (W12-13).
     const parts: string[] = [];
     if (options.imageAssets && options.imageAliases) {
+        const assetHashCache = new Map<string, string>();
         for (const key of Object.keys(options.imageAliases).sort()) {
             const id = options.imageAliases[key];
-            const val = id ? options.imageAssets[id] || '' : '';
-            parts.push(`a:${key}=${hashStringComplete(val)}`);
+            let hashed: string;
+            if (id) {
+                const cached = assetHashCache.get(id);
+                if (cached !== undefined) {
+                    hashed = cached;
+                } else {
+                    hashed = hashStringComplete(options.imageAssets[id] || '');
+                    assetHashCache.set(id, hashed);
+                }
+            } else {
+                hashed = hashStringComplete('');
+            }
+            parts.push(`a:${key}=${hashed}`);
         }
     }
     if (options.imageData) {
@@ -1089,6 +1103,7 @@ function clearAuxiliaryUIOnFailure(outputDiv: HTMLElement): void {
     setActiveSourceSnapshot(null);
     followSnapshot = undefined;
     renderedDocumentIdentity = undefined;
+    renderedViewMode = undefined;
     lastSearchedDocumentIdentity = undefined;
     searchEngine?.clear();
     searchUI?.hide();
@@ -1112,6 +1127,7 @@ window.invalidateRender = () => {
     pruneDiagramActions();
     followSnapshot = undefined;
     renderedDocumentIdentity = undefined;
+    renderedViewMode = undefined;
     lastSearchedDocumentIdentity = undefined;
     setActiveSourceSnapshot(null);
     beginPendingFeedbackGeneration('');
@@ -1148,6 +1164,7 @@ window.resetDocumentSurface = () => {
     clearMathStyles();
     pruneDiagramActions();
     renderedDocumentIdentity = undefined;
+    renderedViewMode = undefined;
     lastSearchedDocumentIdentity = undefined;
     setActiveSourceSnapshot(null);
     beginPendingFeedbackGeneration('');
@@ -1339,10 +1356,18 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
             const failingOrig = resolveFailingOriginal();
             const failingIsLocal = isLocalOrigin(failingOrig)
                 || ((presetAbsoluteLocal || presetLocalProvenance) && failingOrig === originalSrc);
+            const activeSrc = img.currentSrc || img.getAttribute('src') || '';
+            const failingIsEmbedded = !failingIsLocal
+                && !(failingOrig && isRemoteImageSource(failingOrig))
+                && ((!!failingOrig && /^data:/i.test(failingOrig)) || /^data:/i.test(activeSrc));
             if (failingIsLocal) {
                 img.dataset.imageProvenance = 'local';
             } else if (failingOrig && isRemoteImageSource(failingOrig)) {
                 img.dataset.imageProvenance = 'remote';
+            } else if (failingIsEmbedded) {
+                // Mark literal embedded data-URI payloads so broken embedded images expose a
+                // source-oriented primary recovery action without offering folder access (W12-09).
+                img.dataset.imageProvenance = 'embedded';
             } else {
                 delete img.dataset.imageProvenance;
             }
@@ -1357,6 +1382,8 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
             img.dataset.imageProvenance = 'local';
         } else if (imgOwnCandidates.some(c => isRemoteImageSource(c))) {
             img.dataset.imageProvenance = 'remote';
+        } else if (imgOwnCandidates.some(c => /^data:/i.test(c))) {
+            img.dataset.imageProvenance = 'embedded';
         } else {
             delete img.dataset.imageProvenance;
         }
@@ -1456,6 +1483,8 @@ function prepareSVGImages(roots: readonly Element[], options: RenderOptions): vo
             svgImg.setAttribute('data-image-provenance', 'local');
         } else if (isRemoteImageSource(rawHref)) {
             svgImg.setAttribute('data-image-provenance', 'remote');
+        } else if (/^data:/i.test(rawHref)) {
+            svgImg.setAttribute('data-image-provenance', 'embedded');
         } else {
             svgImg.removeAttribute('data-image-provenance');
         }
@@ -1488,6 +1517,8 @@ function prepareSVGImages(roots: readonly Element[], options: RenderOptions): vo
                     outer.setAttribute('data-image-provenance', 'local');
                 } else if (outer.querySelector('image.image-load-failed[data-image-provenance="remote"]')) {
                     outer.setAttribute('data-image-provenance', 'remote');
+                } else if (outer.querySelector('image.image-load-failed[data-image-provenance="embedded"]')) {
+                    outer.setAttribute('data-image-provenance', 'embedded');
                 } else {
                     outer.removeAttribute('data-image-provenance');
                 }
@@ -1680,21 +1711,24 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
     const followCapable = options.context === 'quicklook' && options.followFile === true && options.format !== 'tsv';
     document.documentElement.dataset.followControl = String(followCapable);
     const documentIdentity = options.documentId || options.documentGeneration || `${options.context || ''}:${options.baseUrl || ''}/${options.filename || ''}`;
-    const sameDocument = renderedDocumentIdentity !== undefined && renderedDocumentIdentity === documentIdentity;
+    const sameDocument = renderedDocumentIdentity !== undefined && renderedDocumentIdentity === documentIdentity && renderedViewMode === 'preview';
     const protectSelection = options.context === 'quicklook' && currentContext === 'quicklook' &&
         sameDocument && options.format !== 'tsv';
     const outputRoot = shellElementById('markdown-preview');
     if (!followCapable || !sameDocument || (outputRoot && followFile && !followFile.owns(outputRoot))) {
         followFile?.dispose(); followFile = undefined; followSnapshot = undefined;
     }
+    let preflightImageSig: string | undefined;
     if (options.followAppendBase !== undefined) {
         const base = followSnapshot;
-        const imgSig = computeImageSignature(options);
         if (!followCapable || followFile?.status().active !== true || !base ||
             base.text.length !== options.followAppendBase || base.key !== followKey(options) ||
-            (base.imageSignature ?? '') !== imgSig ||
             (base.hasSchemeImages && (base.renderVersion ?? undefined) !== (options.renderVersion ?? undefined)) ||
             base.hasUnresolvedPrefixContext) {
+            return { needsFullRender: true };
+        }
+        preflightImageSig = computeImageSignature(options);
+        if ((base.imageSignature ?? '') !== preflightImageSig) {
             return { needsFullRender: true };
         }
         text = base.text + text;
@@ -1818,6 +1852,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
                 ? (searchEngine.getCurrentIndex() - 1)
                 : -1;
             renderedDocumentIdentity = documentIdentity;
+            renderedViewMode = 'preview';
             lastSearchedDocumentIdentity = documentIdentity;
             document.documentElement.setAttribute('data-document-format', 'tsv');
             searchEngine?.clear();
@@ -1870,7 +1905,10 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         installSourceRuleWrappers(parser);
         const prefix = text.slice(0, text.length - body.length);
         const key = followKey(options);
-        const imageSig = computeImageSignature(options);
+        const following = followCapable && followFile?.status().active === true;
+        // Skip scanning image payloads when Follow cannot compare or save a snapshot, and reuse
+        // any signature already computed during followAppendBase preflight (W12-13).
+        const imageSig = following ? (preflightImageSig ?? computeImageSignature(options)) : '';
         const parseEnvironment = (lineOffset: number, seed?: FollowSnapshot) => ({
             baseUrl: options.baseUrl,
             canChooseImageFolder: options.canChooseImageFolder,
@@ -1886,7 +1924,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             footnotes: undefined as unknown,
             mathmlBlocks: [] as MathMLBlockEntry[],
         });
-        let previous = followCapable && followFile?.status().active === true
+        let previous = following
             ? reusableSnapshot(text, key, prefix, imageSig, options.renderVersion, activeTheme, outputDiv)
             : undefined;
         let tailSource = '';
@@ -1918,7 +1956,6 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             ? [...previous.headings.filter(heading => heading.line < restartLine!), ...parsedHeadings]
             : parsedHeadings;
         const tempDiv = document.createElement('div');
-        const following = followCapable && followFile?.status().active === true;
         const canBatch = largePreview &&
             options.progressive !== false && !previous && !(following && wasFollowing) && !mathSources.length && !environment.footnotes;
         const batches = canBatch ? quickLookTokenBatches(tokens, following) : [];
@@ -2097,7 +2134,10 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
                                 target.setAttribute('data-math-first', String(failedSource.firstLine));
                                 target.setAttribute('data-math-last', String(failedSource.lastLine));
                             }
-                            if (failure.code === 'input-limit') target.classList.add('math-input-limit');
+                            if (failure.code === 'input-limit') {
+                                target.classList.add('math-input-limit');
+                                target.setAttribute('data-math-limit-kind', result.limitKinds?.[item.id] || 'expression');
+                            }
                             if (failure.code === 'unsupported-resource') target.classList.add('math-resource-unsupported');
                         }
                     }
@@ -2263,6 +2303,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
             };
         }
         renderedDocumentIdentity = documentIdentity;
+        renderedViewMode = 'preview';
         if (followCapable && !followFile) {
             followFile = new FollowFile(outputDiv);
             // Apply any early Follow toggle requested before FollowFile was created.
@@ -2377,7 +2418,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}): Pr
         if (!isCurrent()) return;
 
         if (enableTypst) {
-            await renderTypstDiagrams(roots, outputDiv, options.context || 'quicklook', protectPostPublishSelection, isCurrent, logToSwift, handleDiagramMounted);
+            await renderTypstDiagrams(roots, outputDiv, options.context || 'quicklook', protectPostPublishSelection, isCurrent, logToSwift, handleDiagramMounted, { signal: renderSignal });
             if (!isCurrent()) return;
         }
 
@@ -2465,167 +2506,208 @@ window.renderMarkdown = (text, options) => {
     return currentRender;
 };
 
-window.renderSource = function (text: string, theme: string, prevContent?: string, options: RenderOptions = {}) {
-    pendingSearchRefreshAfterDiagramFocus = false;
-    savedSearchIndexBeforeFocusTheme = -1;
-    hideLinkOpenFailureNotice();
-    discardStalePrintRestores();
-    followFile?.dispose(); followFile = undefined; followSnapshot = undefined; renderedDocumentIdentity = undefined;
-    closeDiagramFocus({ restoreState: false });
-    hideLinkStatusBar();
-    const preservedReading = beginReadingRender(options.documentId);
-    disposeMathLayout?.(); disposeMathLayout = undefined;
-    clearMathStyles();
-    const targetFeedbackGen = options.documentGeneration || pendingFeedbackGeneration() || feedbackGeneration();
-    if (options.documentGeneration && options.documentGeneration !== feedbackGeneration()) {
-        beginPendingFeedbackGeneration(options.documentGeneration);
-    }
-    pruneDiagramActions(targetFeedbackGen);
-    disposeBlockCopy();
-    disposeMermaidLayout?.(); disposeMermaidLayout = undefined;
-    disposeSVGZoom?.(); disposeSVGZoom = undefined;
-    currentRender = Promise.resolve();
-    const callId = ++renderGeneration;
-    abortActiveWork(true);
-    currentThemeRefresh = Promise.resolve();
-    currentThemeRefreshGen = callId;
-    ++themeRevision;
-    abortStaleExportWaits();
-    renderStatus = 'pending';
-    clearDiagramThemeRefreshCache();
+window.renderSource = function (text: string, theme: string, prevContent?: string, options: RenderOptions = {}): void | Promise<void> {
     const sourceDocIdentity = options.documentId || options.documentGeneration || `${options.context || ''}:${options.baseUrl || ''}/${options.filename || ''}`;
-    const sameSearchDoc = !!sourceDocIdentity && lastSearchedDocumentIdentity === sourceDocIdentity;
-    const savedSearchIndex = sameSearchDoc && searchUI?.isSearchVisible() && searchEngine
-        ? (searchEngine.getCurrentIndex() - 1)
-        : -1;
-    lastSearchedDocumentIdentity = sourceDocIdentity;
-    searchEngine?.clear();
-    logToSwift(`[renderSource:${callId}] START textLen=${text.length}`);
-
-    const showLineNumbers = options.showLineNumbers !== undefined ? options.showLineNumbers : lastShowLineNumbers;
-    lastShowLineNumbers = showLineNumbers;
-    document.documentElement.setAttribute('data-line-numbers', showLineNumbers ? 'true' : 'false');
-
-    const normalizedTheme = (theme === 'light') ? 'default' : theme;
-    activeTheme = normalizedTheme === 'dark' ? 'dark' : 'default';
-    document.documentElement.setAttribute('data-theme', normalizedTheme);
-    syncDocumentBaseUrl(options.baseUrl);
-    const outputDiv = shellElementById('markdown-preview');
-    const loadingDiv = shellElementById('loading-status');
-
-    if (loadingDiv) loadingDiv.style.display = 'none';
-
-    if (!outputDiv) {
-        renderStatus = 'failed';
-        abortReadingRender();
-        logToSwift('JS Error: markdown-preview element not found');
-        return;
-    }
-
-    initializeShell(options, outputDiv);
-    // Clear prior Markdown renderedSource snapshot when switching to Source View or TSV (W5-21).
-    clearRenderedSource(outputDiv);
-
     const docFormat = options.format === 'tsv' ? 'tsv' : 'markdown';
-    const windowLine = options.sourceLineStart ?? 0;
-    const unknownLineOffset = options.sourceLineStartUnknown === true;
-    document.documentElement.setAttribute('data-line-numbers-relative', unknownLineOffset ? 'true' : 'false');
-    document.documentElement.dataset.documentFormat = docFormat;
-    setViewModeAttribute('source');
-    setActiveSourceSnapshot({
-        text,
-        theme: normalizedTheme,
-        format: docFormat,
-        isTruncated: options.isTruncated === true,
-        sourceLineStart: windowLine,
-        sourceLineStartUnknown: unknownLineOffset,
-    });
+    const sameSourceDocument = renderedDocumentIdentity !== undefined
+        && renderedDocumentIdentity === sourceDocIdentity
+        && renderedViewMode === 'source';
+    const protectSourceSelection = options.context === 'quicklook'
+        && currentContext === 'quicklook'
+        && sameSourceDocument
+        && docFormat !== 'tsv'
+        && options.deferForSelection !== false;
+    const outputDivAtStart = shellElementById('markdown-preview');
+    const targetFeedbackGen = options.documentGeneration || pendingFeedbackGeneration() || feedbackGeneration();
+    const normalizedTheme = (theme === 'light') ? 'default' : theme;
 
-    lastTsvLimited = false;
-    lastTsvTruncated = false;
-    if (docFormat === 'tsv') {
-        document.documentElement.setAttribute('data-line-numbers', 'false');
-        document.documentElement.setAttribute('data-line-numbers-relative', 'false');
-        outputDiv.classList.add('source-mode');
-        outputDiv.setAttribute('dir', 'ltr');
-        const preview = renderTSVTable(text, options.isTruncated === true);
-        lastTsvLimited = preview.result.limited;
-        lastTsvTruncated = preview.result.truncated;
-        outputDiv.replaceChildren();
-        const notice = preview.element.querySelector('.tsv-truncated, .tsv-empty');
-        if (notice) outputDiv.appendChild(notice);
-        const pre = document.createElement('pre');
-        pre.textContent = text;
-        outputDiv.appendChild(pre);
-        pruneDisconnectedDiffMarks(outputDiv);
-        publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
-        blockquoteCollapse?.reset();
-        toc?.render([]);
-        searchUI?.refresh({ scroll: false, preserveIndex: savedSearchIndex >= 0 ? savedSearchIndex : undefined });
-        readingStatus?.render(text, options.filename);
-        finishReadingRender(options.readingState, preservedReading);
-        committedThemeRevision = themeRevision;
-        completedRenderGeneration = callId;
-        renderStatus = 'completed';
-        return;
-    }
-    outputDiv.classList.add('source-mode');
-    readingStatus?.render(text);
-    toc?.render([]);
+    const commitSourceRender = (callId: number, effectiveTheme: string): void => {
+        pendingSearchRefreshAfterDiagramFocus = false;
+        savedSearchIndexBeforeFocusTheme = -1;
+        hideLinkOpenFailureNotice();
+        discardStalePrintRestores();
+        followFile?.dispose(); followFile = undefined; followSnapshot = undefined;
+        closeDiagramFocus({ restoreState: false });
+        hideLinkStatusBar();
+        const preservedReading = beginReadingRender(options.documentId);
+        disposeMathLayout?.(); disposeMathLayout = undefined;
+        clearMathStyles();
+        if (options.documentGeneration && options.documentGeneration !== feedbackGeneration()) {
+            beginPendingFeedbackGeneration(options.documentGeneration);
+        }
+        pruneDiagramActions(targetFeedbackGen);
+        disposeBlockCopy();
+        disposeMermaidLayout?.(); disposeMermaidLayout = undefined;
+        disposeSVGZoom?.(); disposeSVGZoom = undefined;
+        abortActiveWork(true);
+        currentThemeRefresh = Promise.resolve();
+        currentThemeRefreshGen = callId;
+        ++themeRevision;
+        abortStaleExportWaits();
+        renderStatus = 'pending';
+        clearDiagramThemeRefreshCache();
+        const sameSearchDoc = !!sourceDocIdentity && lastSearchedDocumentIdentity === sourceDocIdentity;
+        const savedSearchIndex = sameSearchDoc && searchUI?.isSearchVisible() && searchEngine
+            ? (searchEngine.getCurrentIndex() - 1)
+            : -1;
+        lastSearchedDocumentIdentity = sourceDocIdentity;
+        searchEngine?.clear();
+        logToSwift(`[renderSource:${callId}] START textLen=${text.length}`);
 
-    try {
-        const oldText = (prevContent && prevContent.length > 0) ? prevContent : '';
-        const diffs = computeLineDiff(oldText, text, { sourceView: true }).map(diff => windowLine === 0 ? diff : {
-            ...diff,
-            oldLineNumber: diff.oldLineNumber === null ? null : diff.oldLineNumber + windowLine,
-            newLineNumber: diff.newLineNumber === null ? null : diff.newLineNumber + windowLine,
+        const showLineNumbers = options.showLineNumbers !== undefined ? options.showLineNumbers : lastShowLineNumbers;
+        lastShowLineNumbers = showLineNumbers;
+        document.documentElement.setAttribute('data-line-numbers', showLineNumbers ? 'true' : 'false');
+
+        activeTheme = effectiveTheme === 'dark' ? 'dark' : 'default';
+        document.documentElement.setAttribute('data-theme', effectiveTheme);
+        syncDocumentBaseUrl(options.baseUrl);
+        const outputDiv = shellElementById('markdown-preview');
+        const loadingDiv = shellElementById('loading-status');
+
+        if (loadingDiv) loadingDiv.style.display = 'none';
+
+        if (!outputDiv) {
+            renderStatus = 'failed';
+            abortReadingRender();
+            logToSwift('JS Error: markdown-preview element not found');
+            return;
+        }
+
+        initializeShell(options, outputDiv);
+        // Clear prior Markdown renderedSource snapshot when switching to Source View or TSV (W5-21).
+        clearRenderedSource(outputDiv);
+
+        const windowLine = options.sourceLineStart ?? 0;
+        const unknownLineOffset = options.sourceLineStartUnknown === true;
+        document.documentElement.setAttribute('data-line-numbers-relative', unknownLineOffset ? 'true' : 'false');
+        document.documentElement.dataset.documentFormat = docFormat;
+        setViewModeAttribute('source');
+        renderedDocumentIdentity = sourceDocIdentity;
+        renderedViewMode = 'source';
+        setActiveSourceSnapshot({
+            text,
+            theme: effectiveTheme,
+            format: docFormat,
+            isTruncated: options.isTruncated === true,
+            sourceLineStart: windowLine,
+            sourceLineStartUnknown: unknownLineOffset,
         });
-        outputDiv.innerHTML = diffAnimator.buildSourceHTML(diffs, theme, unknownLineOffset);
-        diffAnimator.attachSourceMarkListeners(outputDiv);
-        publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
-        blockquoteCollapse?.reset();
-        updateReadingControlsLayout();
-        const suppressFrontMatter = windowLine > 0 || options.windowStartsAfterByteZero === true || unknownLineOffset;
-        const prefix = suppressFrontMatter ? { yaml: null, body: text, closingLine: undefined } : extractFrontMatter(text);
-        const cachedSource = getSourceParser(options.enableEmoji !== false);
-        let sourceTokens: ReturnType<MarkdownIt['parse']>;
+
+        lastTsvLimited = false;
+        lastTsvTruncated = false;
+        if (docFormat === 'tsv') {
+            document.documentElement.setAttribute('data-line-numbers', 'false');
+            document.documentElement.setAttribute('data-line-numbers-relative', 'false');
+            outputDiv.classList.add('source-mode');
+            outputDiv.setAttribute('dir', 'ltr');
+            const preview = renderTSVTable(text, options.isTruncated === true);
+            lastTsvLimited = preview.result.limited;
+            lastTsvTruncated = preview.result.truncated;
+            outputDiv.replaceChildren();
+            const notice = preview.element.querySelector('.tsv-truncated, .tsv-empty');
+            if (notice) outputDiv.appendChild(notice);
+            const pre = document.createElement('pre');
+            pre.textContent = text;
+            outputDiv.appendChild(pre);
+            pruneDisconnectedDiffMarks(outputDiv);
+            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
+            blockquoteCollapse?.reset();
+            toc?.render([]);
+            searchUI?.refresh({ scroll: false, preserveIndex: savedSearchIndex >= 0 ? savedSearchIndex : undefined });
+            readingStatus?.render(text, options.filename);
+            finishReadingRender(options.readingState, preservedReading);
+            committedThemeRevision = themeRevision;
+            completedRenderGeneration = callId;
+            renderStatus = 'completed';
+            return;
+        }
+        outputDiv.classList.add('source-mode');
+        readingStatus?.render(text);
+        toc?.render([]);
+
         try {
-            sourceTokens = cachedSource.parser.parse(prefix.body, {});
-        } finally {
-            // Release per-parse math sources immediately so cached outline parsers retain zero old document text (W10-06).
-            cachedSource.sources.length = 0;
-        }
-        const offset = windowLine + (prefix.body.length === 0 && prefix.closingLine !== undefined
-            ? prefix.closingLine
-            : text.slice(0, text.length - prefix.body.length).split(/\r\n|\r|\n/).length - 1);
-        for (const token of sourceTokens) {
-            if (token.type !== 'heading_open' || !token.map) continue;
-            const id = token.attrGet('id');
-            const slug = token.attrGet('data-heading-slug');
-            const row = outputDiv.querySelector<HTMLElement>(`[data-source-line="${token.map[0] + offset + 1}"]`);
-            if (row && id) {
-                row.id = id;
-                if (slug) row.dataset.headingSlug = slug;
+            const oldText = (prevContent && prevContent.length > 0) ? prevContent : '';
+            const diffs = computeLineDiff(oldText, text, { sourceView: true }).map(diff => windowLine === 0 ? diff : {
+                ...diff,
+                oldLineNumber: diff.oldLineNumber === null ? null : diff.oldLineNumber + windowLine,
+                newLineNumber: diff.newLineNumber === null ? null : diff.newLineNumber + windowLine,
+            });
+            outputDiv.innerHTML = diffAnimator.buildSourceHTML(diffs, effectiveTheme, unknownLineOffset);
+            diffAnimator.attachSourceMarkListeners(outputDiv);
+            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
+            blockquoteCollapse?.reset();
+            updateReadingControlsLayout();
+            const suppressFrontMatter = windowLine > 0 || options.windowStartsAfterByteZero === true || unknownLineOffset;
+            const prefix = suppressFrontMatter ? { yaml: null, body: text, closingLine: undefined } : extractFrontMatter(text);
+            const cachedSource = getSourceParser(options.enableEmoji !== false);
+            let sourceTokens: ReturnType<MarkdownIt['parse']>;
+            try {
+                sourceTokens = cachedSource.parser.parse(prefix.body, {});
+            } finally {
+                // Release per-parse math sources immediately so cached outline parsers retain zero old document text (W10-06).
+                cachedSource.sources.length = 0;
             }
+            const offset = windowLine + (prefix.body.length === 0 && prefix.closingLine !== undefined
+                ? prefix.closingLine
+                : text.slice(0, text.length - prefix.body.length).split(/\r\n|\r|\n/).length - 1);
+            for (const token of sourceTokens) {
+                if (token.type !== 'heading_open' || !token.map) continue;
+                const id = token.attrGet('id');
+                const slug = token.attrGet('data-heading-slug');
+                const row = outputDiv.querySelector<HTMLElement>(`[data-source-line="${token.map[0] + offset + 1}"]`);
+                if (row && id) {
+                    row.id = id;
+                    if (slug) row.dataset.headingSlug = slug;
+                }
+            }
+            searchUI?.refresh({ scroll: false, preserveIndex: savedSearchIndex >= 0 ? savedSearchIndex : undefined });
+            disposeSelectionCopy = installSelectionCopy(outputDiv, feedbackGeneration(), options);
+            finishReadingRender(options.readingState, preservedReading);
+            committedThemeRevision = themeRevision;
+            completedRenderGeneration = callId;
+            renderStatus = 'completed';
+            logToSwift(`[Source View] Rendered ${text.length} characters`);
+        } catch (e) {
+            renderStatus = 'failed';
+            abortReadingRender();
+            logToSwift('JS Error during source rendering');
+            clearAuxiliaryUIOnFailure(outputDiv);
+            const labels = rendererLabels();
+            outputDiv.innerHTML = `<div class="source-render-error"><h3>${escapeHtml(labels.sourceRenderingError)}</h3><p class="render-error-guidance">${escapeHtml(labels.sourceRenderingErrorGuidance)}</p><details class="render-error-details"><summary>${escapeHtml(labels.technicalDetails)}</summary><pre>${escapeHtml(String(e))}</pre></details></div>`;
+            const errNode = outputDiv.querySelector('.source-render-error');
+            if (errNode) markRendererOwned(errNode, 'error-node');
+            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
         }
-        searchUI?.refresh({ scroll: false, preserveIndex: savedSearchIndex >= 0 ? savedSearchIndex : undefined });
-        disposeSelectionCopy = installSelectionCopy(outputDiv, feedbackGeneration(), options);
-        finishReadingRender(options.readingState, preservedReading);
-        committedThemeRevision = themeRevision;
-        completedRenderGeneration = callId;
-        renderStatus = 'completed';
-        logToSwift(`[Source View] Rendered ${text.length} characters`);
-    } catch (e) {
-        renderStatus = 'failed';
-        abortReadingRender();
-        logToSwift('JS Error during source rendering');
-        clearAuxiliaryUIOnFailure(outputDiv);
-        const labels = rendererLabels();
-        outputDiv.innerHTML = `<div class="source-render-error"><h3>${escapeHtml(labels.sourceRenderingError)}</h3><p class="render-error-guidance">${escapeHtml(labels.sourceRenderingErrorGuidance)}</p><details class="render-error-details"><summary>${escapeHtml(labels.technicalDetails)}</summary><pre>${escapeHtml(String(e))}</pre></details></div>`;
-        const errNode = outputDiv.querySelector('.source-render-error');
-        if (errNode) markRendererOwned(errNode, 'error-node');
-        publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
+    };
+
+    const callId = ++renderGeneration;
+    if (protectSourceSelection && outputDivAtStart && (documentSelection(outputDivAtStart) || copyPending(outputDivAtStart))) {
+        // Defer same-file automatic Quick Look Source View refreshes before rotating copy or
+        // feedback generations while the current root has an active selection or pending copy (W12-01).
+        const startFeedbackEpoch = feedbackEpoch;
+        const startThemeRev = themeRevision;
+        const isCurrent = () => callId === renderGeneration && startFeedbackEpoch === feedbackEpoch;
+        if (targetFeedbackGen && targetFeedbackGen !== feedbackGeneration()) {
+            stagePendingFeedbackGeneration(targetFeedbackGen);
+        }
+        abortActiveWork(true);
+        abortStaleExportWaits();
+        renderStatus = 'pending';
+        currentThemeRefresh = Promise.resolve();
+        currentThemeRefreshGen = callId;
+        const deferred = (async () => {
+            const safe = await waitForSafeCommit(outputDivAtStart, isCurrent);
+            if (!safe || !isCurrent()) return;
+            if (documentSelection(outputDivAtStart) || copyPending(outputDivAtStart)) return;
+            const effectiveTheme = themeRevision !== startThemeRev ? activeTheme : normalizedTheme;
+            commitSourceRender(callId, effectiveTheme);
+        })();
+        currentRender = deferred;
+        return deferred;
     }
+
+    currentRender = Promise.resolve();
+    commitSourceRender(callId, normalizedTheme);
 };
 
 window.clearDiffMarks = function () {
@@ -2659,35 +2741,18 @@ window.updateTheme = function (theme: string) {
         currentThemeRefreshGen = gen;
         if (renderStatus === 'pending') {
             // Let the active render's reconciliation loop refresh newly mounted diagrams in order
-            // rather than racing a concurrent Mermaid/Vega pass against partial DOM output.
-            currentThemeRefresh = currentRender.then(() => {
-                if (isCurrent() && searchUI?.isSearchVisible()) {
-                    if (isDiagramFocusOpen()) {
-                        if (!pendingSearchRefreshAfterDiagramFocus && searchEngine) {
-                            savedSearchIndexBeforeFocusTheme = searchEngine.getCurrentIndex() - 1;
-                        }
-                        pendingSearchRefreshAfterDiagramFocus = true;
-                    }
-                    searchUI.refresh({ scroll: false });
-                }
-            });
+            // and re-run search once at commit rather than racing a redundant Find refresh (W12-02).
+            currentThemeRefresh = currentRender.then(() => {});
         } else {
             const focusDialog = document.querySelector('body > section#diagram-focus[role="dialog"]');
             const hasThemeDiagrams = !!outputDiv.querySelector('.mermaid, .vega-diagram')
                 || !!focusDialog?.querySelector('.mermaid, .vega-diagram');
             if (!hasThemeDiagrams) {
+                // Pure CSS-only theme change: keep existing text nodes, Find highlight spans,
+                // active DOM selections, and pending copy receipts completely intact (W12-02).
                 committedThemeRevision = myThemeRev;
                 currentThemeRefresh = Promise.resolve();
                 if (followSnapshot) followSnapshot.renderedTheme = activeTheme;
-                if (searchUI?.isSearchVisible()) {
-                    if (isDiagramFocusOpen()) {
-                        if (!pendingSearchRefreshAfterDiagramFocus && searchEngine) {
-                            savedSearchIndexBeforeFocusTheme = searchEngine.getCurrentIndex() - 1;
-                        }
-                        pendingSearchRefreshAfterDiagramFocus = true;
-                    }
-                    searchUI.refresh({ scroll: false });
-                }
                 return;
             }
             const refreshOptions = diagramThemeRefreshOptions;
@@ -2698,7 +2763,7 @@ window.updateTheme = function (theme: string) {
                 logToSwift,
                 el => prepareSVGImages([el], refreshOptions),
                 { protectSelection: currentContext === 'quicklook', signal: themeSignal }
-            ).then((outcome) => {
+            ).then(async (outcome) => {
                 if (outcome === 'committed' && isCurrent()) {
                     if (!disposeMermaidLayout && outputDiv.querySelector('.mermaid svg')) {
                         disposeMermaidLayout = installMermaidLayout(outputDiv);
@@ -2712,6 +2777,12 @@ window.updateTheme = function (theme: string) {
                             savedSearchIndexBeforeFocusTheme = searchEngine.getCurrentIndex() - 1;
                         }
                         pendingSearchRefreshAfterDiagramFocus = true;
+                        return;
+                    }
+                    // Defer destructive Find reindexing while a user selection or copy is active (W12-02).
+                    if (documentSelection(outputDiv) || copyPending(outputDiv)) {
+                        const safe = await waitForSafeCommit(outputDiv, isCurrent);
+                        if (!safe || !isCurrent() || !searchUI?.isSearchVisible()) return;
                     }
                     searchUI.refresh({ scroll: false });
                 }

@@ -110,12 +110,27 @@ function hasFailureMatch(root: HTMLElement, selector: string, requireOwned: bool
 function markSVGImageExportFailure(svgImg: Element): void {
     svgImg.classList.add('image-load-failed');
     markRendererOwned(svgImg, 'error-node');
+    if (!svgImg.getAttribute('data-image-provenance') && /^data:/i.test(readSVGImageHref(svgImg))) {
+        svgImg.setAttribute('data-image-provenance', 'embedded');
+    }
     let outer = svgImg.closest('svg');
     while (outer?.parentElement?.closest('svg')) {
         outer = outer.parentElement.closest('svg');
     }
     if (outer) {
         outer.classList.add('svg-image-load-failed');
+        if (outer.querySelector('image.image-load-failed[data-choose-image-folder="true"]')) {
+            outer.setAttribute('data-choose-image-folder', 'true');
+        } else {
+            outer.removeAttribute('data-choose-image-folder');
+        }
+        if (outer.querySelector('image.image-load-failed[data-image-provenance="local"]')) {
+            outer.setAttribute('data-image-provenance', 'local');
+        } else if (outer.querySelector('image.image-load-failed[data-image-provenance="remote"]')) {
+            outer.setAttribute('data-image-provenance', 'remote');
+        } else if (outer.querySelector('image.image-load-failed[data-image-provenance="embedded"]')) {
+            outer.setAttribute('data-image-provenance', 'embedded');
+        }
         markRendererOwned(outer, 'error-node');
     }
 }

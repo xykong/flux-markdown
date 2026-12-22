@@ -826,7 +826,8 @@ export async function renderTypstDiagrams(
     protectSelection: boolean,
     isCurrent: () => boolean,
     logToSwift: (msg: string) => void,
-    onDiagramMounted?: (el: Element) => void
+    onDiagramMounted?: (el: Element) => void,
+    options?: { signal?: AbortSignal }
 ): Promise<void> {
     const typstPlaceholders = queryRoots(roots, '.typst-placeholder');
     if (typstPlaceholders.length === 0) return;
@@ -839,7 +840,7 @@ export async function renderTypstDiagrams(
             const source = placeholder.getAttribute('data-typst-source') || '';
             const lang = placeholder.getAttribute('data-typst-lang') || 'typst';
             try {
-                const rendered = await renderTypstBlock(source, context, outputDiv, isCurrent);
+                const rendered = await renderTypstBlock(source, context, outputDiv, isCurrent, options?.signal);
                 if (!isCurrent()) return;
                 const block = document.createElement('div');
                 if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;

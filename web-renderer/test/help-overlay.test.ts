@@ -20,13 +20,33 @@ describe('HelpOverlay — Cmd-hold trigger', () => {
     });
 
     afterEach(() => {
+        overlay.dispose();
+        window.__fluxContext = undefined;
+        window.__fluxLang = undefined;
         jest.clearAllTimers();
     });
 
-    test('pure Cmd hold for 2s shows the overlay', () => {
+    test('pure Cmd hold for 2s shows the overlay with one connected dialog and focus inside it', () => {
         fireKeydown('Meta');
         jest.advanceTimersByTime(2000);
         expect(overlay['isVisible']).toBe(true);
+        const dialogs = document.querySelectorAll('#help-overlay');
+        expect(dialogs).toHaveLength(1);
+        expect(dialogs[0].isConnected).toBe(true);
+        expect(dialogs[0].contains(document.activeElement)).toBe(true);
+    });
+
+    test('W12-15: repeated create/dispose cycles leave only one active Cmd-hold listener and dialog', () => {
+        overlay.dispose();
+        const second = new HelpOverlay();
+        second.dispose();
+        overlay = new HelpOverlay();
+        fireKeydown('Meta');
+        jest.advanceTimersByTime(2000);
+        const dialogs = document.querySelectorAll('#help-overlay');
+        expect(dialogs).toHaveLength(1);
+        expect(dialogs[0].isConnected).toBe(true);
+        expect(dialogs[0].contains(document.activeElement)).toBe(true);
     });
 
     test('Cmd released before 2s does NOT show overlay', () => {
@@ -90,6 +110,9 @@ describe('HelpOverlay — Cmd-hold checkbox preference', () => {
     });
 
     afterEach(() => {
+        overlay.dispose();
+        window.__fluxContext = undefined;
+        window.__fluxLang = undefined;
         jest.clearAllTimers();
     });
 

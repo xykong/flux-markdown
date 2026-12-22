@@ -34,6 +34,7 @@ export interface RenderOptions {
     sourceLineStartUnknown?: boolean;
     windowStartsAfterByteZero?: boolean;
     progressive?: boolean;
+    deferForSelection?: boolean;
     documentGeneration?: string;
     renderVersion?: number;
     format?: 'markdown' | 'tsv';

@@ -42,6 +42,34 @@ describe('window.updateTheme', () => {
     expect(preview?.innerHTML).toBe(domBeforeSwitch);
   });
 
+  test('W12-02: CSS-only theme change preserves Find highlight span identity and user DOM selection', async () => {
+    document.body.innerHTML = '<div id="markdown-preview"></div><div id="search-container"></div>';
+    await window.renderMarkdown('# Hello\n\nOrdinary prose with keyword inside it.', { context: 'quicklook' });
+    window.showSearch();
+    const input = document.querySelector<HTMLInputElement>('#search-container input[type="text"], #search-container input');
+    expect(input).not.toBeNull();
+    input!.value = 'keyword';
+    input!.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const highlight = document.querySelector<HTMLElement>('#markdown-preview .search-highlight, #markdown-preview mark');
+    expect(highlight).not.toBeNull();
+    const textNode = highlight!.firstChild!;
+    const range = document.createRange();
+    range.setStart(textNode, 1);
+    range.setEnd(textNode, 5);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+
+    window.updateTheme('dark');
+
+    expect(highlight!.isConnected).toBe(true);
+    expect(sel.rangeCount).toBe(1);
+    expect(sel.toString()).toBe('eywo');
+    expect(sel.getRangeAt(0).startContainer).toBe(textNode);
+    sel.removeAllRanges();
+  });
+
   test('can be called multiple times without resetting DOM content', async () => {
     await window.renderMarkdown('# Persistent Content');
     const preview = document.getElementById('markdown-preview');

@@ -31,9 +31,24 @@
     .error-feedback-controls > button:focus-visible { box-shadow: inset 0 0 0 2px currentColor; }
 }
 .error-feedback-fallback {
-    display: inline-block; padding: 2px 6px; border-radius: 4px;
-    background: rgba(189, 36, 36, 0.1); color: #bd2424; font: 500 11px/16px system-ui;
-    white-space: normal; max-width: 280px;
+    display: flex; flex-direction: column; gap: 4px;
+    padding: 6px 8px; border-radius: 6px;
+    background: rgba(189, 36, 36, 0.08); color: #bd2424; font: 500 11px/16px system-ui;
+    white-space: normal; max-width: 320px; width: 100%; box-sizing: border-box;
+}
+.error-feedback-fallback-actions {
+    display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center;
+}
+.error-feedback-fallback-actions > button {
+    -webkit-appearance: none; appearance: none;
+    padding: 2px 8px; border: 1px solid currentColor; border-radius: 4px;
+    background: transparent; color: inherit; font: 600 11px/16px system-ui; cursor: pointer;
+}
+.error-feedback-fallback-summary {
+    width: 100%; box-sizing: border-box; resize: vertical;
+    font: 11px/15px ui-monospace, SFMono-Regular, Menlo, monospace;
+    padding: 4px 6px; border: 1px solid rgba(189, 36, 36, 0.35); border-radius: 4px;
+    background: rgba(255, 255, 255, 0.7); color: inherit;
 }
 @media (prefers-color-scheme: dark) {
     :root:not([data-theme="default"]) .error-feedback-controls > button,

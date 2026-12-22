@@ -14,17 +14,32 @@ function utf8Bytes(text: string): number {
     return bytes;
 }
 
-export function partitionMathSources(sources: readonly MathSource[]): { accepted: MathSource[]; rejected: MathSource[] } {
+export type MathLimitKind = 'expression' | 'document';
+
+export function partitionMathSources(sources: readonly MathSource[]): {
+    accepted: MathSource[];
+    rejected: MathSource[];
+    limitKinds: Record<string, MathLimitKind>;
+} {
     const accepted: MathSource[] = [], rejected: MathSource[] = [];
+    const limitKinds: Record<string, MathLimitKind> = {};
     let total = 0;
     let exhausted = false;
     for (const source of sources) {
         const bytes = utf8Bytes(source.payload);
-        if (bytes > MATH_LIMITS.expressionBytes) { rejected.push(source); continue; }
+        if (bytes > MATH_LIMITS.expressionBytes) {
+            rejected.push(source);
+            limitKinds[source.id] = 'expression';
+            continue;
+        }
         if (accepted.length >= MATH_LIMITS.items || total + bytes > MATH_LIMITS.documentBytes) exhausted = true;
-        if (exhausted) { rejected.push(source); continue; }
+        if (exhausted) {
+            rejected.push(source);
+            limitKinds[source.id] = 'document';
+            continue;
+        }
         total += bytes;
         accepted.push(source);
     }
-    return { accepted, rejected };
+    return { accepted, rejected, limitKinds };
 }

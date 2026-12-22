@@ -60,6 +60,18 @@ export function splitLocalImageSuffix(source: string): { path: string; suffix: s
 }
 
 /**
+ * Canonicalizes an SVG view fragment (`#detail`, `#svgView(viewBox(0, 0, 20, 10))`) for
+ * transport by percent-encoding literal whitespace and attribute-unsafe delimiters without
+ * double-encoding existing `%XX` escapes (W12-05).
+ */
+export function canonicalizeSVGFragment(fragment: string): string {
+    if (!fragment || !fragment.startsWith('#') || fragment.length <= 1) return '';
+    return '#' + fragment.slice(1).replace(/[\s"'<>]/g, ch =>
+        ch === "'" ? '%27' : encodeURIComponent(ch)
+    );
+}
+
+/**
  * Extracts a meaningful SVG view fragment (such as `#detail` or `#svgView(viewBox(...))`)
  * while discarding GitHub display markers (`#gh-dark-mode-only` / `#gh-light-mode-only`)
  * and non-SVG fragments.
@@ -70,7 +82,7 @@ export function preservedSVGFragment(path: string, suffix: string): string {
     if (hashIdx < 0) return '';
     const fragment = suffix.slice(hashIdx);
     if (fragment.length <= 1 || GITHUB_THEME_FRAGMENT_RE.test(fragment)) return '';
-    return fragment;
+    return canonicalizeSVGFragment(fragment);
 }
 
 function encodeLiteralPathDelimiters(path: string): string {

@@ -329,6 +329,7 @@ export class HelpOverlay {
     private cmdHoldTimer: ReturnType<typeof setTimeout> | null = null;
     private cmdHoldActive = false;
     private toastTimers: Array<ReturnType<typeof setTimeout>> = [];
+    private toastPendingMount = false;
     private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
     private keyupHandler: ((e: KeyboardEvent) => void) | null = null;
     private blurHandler: (() => void) | null = null;
@@ -544,24 +545,43 @@ export class HelpOverlay {
         document.addEventListener('flux-overlay-changed', this.overlayChangeHandler);
     }
 
+    private isToastEligibleContext(): boolean {
+        const ctx = window.__fluxContext || document.documentElement.getAttribute('data-context') || 'app';
+        return ctx !== 'finder';
+    }
+
     private clearToastTimers(): void {
         for (const timer of this.toastTimers) clearTimeout(timer);
         this.toastTimers = [];
+        this.toastPendingMount = false;
     }
 
     private showFirstRunToast(): void {
+        // Suppress first-run hint in compact Finder preview pane (no Help toolbar button) and
+        // persist FIRST_RUN_KEY only when an eligible tip actually displays (W12-14).
+        if (!this.isToastEligibleContext() || this.toastEl || this.toastPendingMount) return;
+        try {
+            if (localStorage.getItem(FIRST_RUN_KEY)) return;
+        } catch {
+            return;
+        }
+        this.toastPendingMount = true;
+        this.toastTimers.push(setTimeout(() => {
+            this.toastPendingMount = false;
+            this.mountToast();
+        }, 1500));
+    }
+
+    private mountToast(): void {
+        // Do not mount the first-run tip while Help or Diagram Focus owns modal focus,
+        // or while running in compact Finder mode (W9-26, W12-14).
+        if (this.isVisible || isDiagramFocusOpen() || !this.overlayEl || !this.isToastEligibleContext()) return;
         try {
             if (localStorage.getItem(FIRST_RUN_KEY)) return;
             localStorage.setItem(FIRST_RUN_KEY, '1');
         } catch {
             return;
         }
-        this.toastTimers.push(setTimeout(() => this.mountToast(), 1500));
-    }
-
-    private mountToast(): void {
-        // Do not mount the first-run tip while Help or Diagram Focus owns modal focus (W9-26).
-        if (this.isVisible || isDiagramFocusOpen() || !this.overlayEl) return;
         const lang = detectLang();
         const s = STRINGS[lang];
         const toast = document.createElement('div');
@@ -631,6 +651,12 @@ export class HelpOverlay {
         const ctx = window.__fluxContext || 'app';
         const strings = STRINGS[lang];
         this.overlayEl.setAttribute('aria-label', strings.title);
+        if (!this.isToastEligibleContext()) {
+            this.dismissToast();
+        } else if (this.renderedContext !== ctx) {
+            // Re-evaluate first-run hint eligibility upon promotion from compact Finder to expanded preview (W12-14).
+            this.showFirstRunToast();
+        }
         if (this.renderedLang === lang && this.renderedContext === ctx) return;
         this.renderedLang = lang;
         this.renderedContext = ctx;

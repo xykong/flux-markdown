@@ -196,12 +196,23 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             return runEnd;
         };
 
+        const skipTexComment = (from: number): number => {
+            let pos = from + 1;
+            while (pos < limit && state.src[pos] !== '\n' && state.src[pos] !== '\r') pos++;
+            return pos;
+        };
+
         if (open === '$') {
             let innerBracketDepth = 0;
             let cursor = start + 1;
             while (cursor < limit) {
                 const c = state.src[cursor];
                 if (c === '\\') { cursor += 2; continue; }
+                // Ignore unescaped TeX comments through end of line inside inline `$...$` (W12-04).
+                if (c === '%') {
+                    cursor = skipTexComment(cursor);
+                    continue;
+                }
                 // Skip matched CommonMark code spans so `$` inside `` `$z$` `` never closes currency `$5` (W8-05).
                 if (c === '`') {
                     cursor = skipMatchedCodeSpan(cursor);
@@ -261,9 +272,8 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                     continue;
                 }
                 if (c === '%') {
-                    // Ignore unescaped TeX comments through end of line inside inline `\(...\)` (W11-09).
-                    cursor++;
-                    while (cursor < limit && state.src[cursor] !== '\n') cursor++;
+                    // Ignore unescaped TeX comments through end of line inside inline `\(...\)` (W11-09, W12-04).
+                    cursor = skipTexComment(cursor);
                     continue;
                 }
                 if (c === '`') {

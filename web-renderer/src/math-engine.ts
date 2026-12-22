@@ -10,7 +10,7 @@ import { createMathInput } from './math-identity';
 import { installMathFontLoader } from './math-font-loader';
 import { sanitizeMathOutput } from './safe-html';
 import type { MathSource } from './math-syntax';
-import { partitionMathSources } from './math-limits';
+import { partitionMathSources, type MathLimitKind } from './math-limits';
 
 const adaptor = browserAdaptor();
 AssistiveMmlHandler(RegisterHTMLHandler(adaptor));
@@ -18,7 +18,11 @@ installMathFontLoader();
 
 export interface MathEngineResult {
     items: Array<{ id: string; html: string }>;
-    errors: Array<{ sourceId: string; code: 'syntax' | 'output' | 'unresolved-reference' | 'input-limit' | 'unsupported-resource' }>;
+    errors: Array<{
+        sourceId: string;
+        code: 'syntax' | 'output' | 'unresolved-reference' | 'input-limit' | 'unsupported-resource';
+    }>;
+    limitKinds?: Record<string, MathLimitKind>;
     css: string;
 }
 
@@ -27,7 +31,7 @@ export async function renderMathSources(sources: readonly MathSource[], namespac
     const checkCurrent = () => { if (!isCurrent()) throw new Error('Mathematical render superseded'); };
     checkCurrent();
     ensureMathCompatibility();
-    const { accepted, rejected } = partitionMathSources(sources);
+    const { accepted, rejected, limitKinds } = partitionMathSources(sources);
     if (rejected.length) {
         const result = accepted.length ? await renderMathSources(accepted, namespace, host, isCurrent) : { items: [], errors: [], css: '' } satisfies MathEngineResult;
         const rendered = new Map(result.items.map(item => [item.id, item.html]));
@@ -37,7 +41,12 @@ export async function renderMathSources(sources: readonly MathSource[], namespac
             rendered.set(source.id, text.innerHTML);
         }
         return { items: sources.map(source => ({ id: source.id, html: rendered.get(source.id)! })),
-            errors: [...rejected.map(source => ({sourceId:source.id,code:'input-limit' as const})), ...result.errors], css: result.css };
+            errors: [...rejected.map(source => ({
+                sourceId: source.id,
+                code: 'input-limit' as const,
+            })), ...result.errors],
+            limitKinds,
+            css: result.css };
     }
     const stage = document.createElement('div');
     const style = host ? getComputedStyle(host) : null;

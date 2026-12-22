@@ -113,7 +113,7 @@ test('the contents column appears with the first slice even when that slice has 
     expect(linksAtFirstCommit).toBeGreaterThan(0);
 });
 
-test('parsing the window in segments gives the same page as one parse', async () => {
+test('whole-fragment DOM slicing with Mermaid fences gives the same page as one commit', async () => {
     let text = '---\ntitle: Log\n---\n\n# Session\n\n';
     for (let i = 0; i < 300; i++) {
         text += `## Turn\n\nReply ${i} ${'words '.repeat(80)}\n\n- item a\n\n- item b\n\n  continued\n\n1. one\n\n2. two\n\n` +
@@ -124,6 +124,38 @@ test('parsing the window in segments gives the same page as one parse', async ()
     const single = clean();
     await window.renderMarkdown(text, {...options, documentGeneration: 'segmented'});
     expect(clean()).toBe(single);
+});
+
+test('W12-16: large eligible mixed-content fixture enters token batching in forward and tail-first order with exact output parity', async () => {
+    let text = '---\ntitle: Log\n---\n\n# Session\n\n';
+    for (let i = 0; i < 650; i++) {
+        text += `## Turn ${i}\n\nReply ${i} ${'words '.repeat(80)}\n\n- item a\n\n- item b\n\n  continued\n\n1. one\n\n2. two\n\n` +
+            `\`\`\`text\nlog ${i}\n\nWord after blank inside code\n\`\`\`\n\n| a | b |\n|---|---|\n| ${i} | x |\n\nTerm ${i}\n: definition\n\n> quote ${i}\nlazy line\n\n`;
+    }
+    text += 'MIXED-TAIL-MARKER\n';
+    expect(text.length).toBeGreaterThan(400_000);
+
+    const sanitizer = jest.spyOn(require('../src/safe-html'), 'sanitizeDocumentFragment');
+    try {
+        await window.renderMarkdown(text, {...options, progressive: false});
+        const expected = clean();
+
+        // Forward token batching: multiple sanitizer calls and identical DOM.
+        sanitizer.mockClear();
+        await window.renderMarkdown(text, {...options, documentGeneration: 'w12-16-forward'});
+        expect(sanitizer.mock.calls.length).toBeGreaterThan(1);
+        expect(clean()).toBe(expected);
+
+        // Tail-first token batching (Follow active): multiple sanitizer calls and identical DOM.
+        await window.renderMarkdown('start', {...options, documentGeneration: 'w12-16-tail-seed'});
+        window.setQuickLookFollow(true);
+        sanitizer.mockClear();
+        await window.renderMarkdown(text, {...options, documentGeneration: 'w12-16-tail-seed'});
+        expect(sanitizer.mock.calls.length).toBeGreaterThan(1);
+        expect(clean()).toBe(expected);
+    } finally {
+        sanitizer.mockRestore();
+    }
 });
 
 test('only large pages ask WebKit to skip distant blocks', async () => {

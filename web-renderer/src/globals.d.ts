@@ -110,7 +110,7 @@ interface Window {
     resetDocumentSurface: () => void;
     verifyQuickLookProbe: (heading: string, boldText: string) => boolean;
     renderMarkdown: (text: string, options?: import('./render-types').RenderOptions) => Promise<import('./render-types').RenderResult>;
-    renderSource: (text: string, theme: string, prevContent?: string, options?: import('./render-types').RenderOptions) => void;
+    renderSource: (text: string, theme: string, prevContent?: string, options?: import('./render-types').RenderOptions) => void | Promise<void>;
     clearDiffMarks: () => void;
     setContentsSide: (side: string) => void;
     updateTheme: (theme: string) => void;

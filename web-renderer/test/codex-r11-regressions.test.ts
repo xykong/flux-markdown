@@ -103,10 +103,17 @@ describe('Round 11 web-renderer regressions (W11-01..W11-21)', () => {
         expect(feedbackPost).toHaveBeenCalledTimes(2);
         expect(feedbackPost.mock.calls[1][0]).toMatchObject({ action: 'inspect', kind: 'link', id: rec.id, generation: 'gen-w11-02' });
 
-        // Throwing feedback bridge displays accessible Help menu fallback guidance.
+        // Throwing feedback bridge displays an actionable fallback with retry + selectable safe summary (no Help menu instruction, W12-08).
         window.webkit!.messageHandlers.errorFeedback = { postMessage: () => { throw new Error('feedback down'); } };
         notice.querySelector<HTMLButtonElement>('.link-open-failure-report')!.click();
-        expect(notice.querySelector('.error-feedback-fallback')?.textContent).toContain('Help');
+        const fallback = notice.querySelector('.error-feedback-fallback')!;
+        expect(fallback).not.toBeNull();
+        expect(fallback.querySelector('.error-feedback-fallback-retry')).not.toBeNull();
+        expect(fallback.querySelector('.error-feedback-fallback-copy')).not.toBeNull();
+        const summary = fallback.querySelector<HTMLTextAreaElement>('.error-feedback-fallback-summary')!;
+        expect(summary.value).toContain(`Incident ID: ${rec.id}`);
+        expect(summary.value).toContain('Component: link');
+        expect(fallback.textContent).not.toContain('Help');
     });
 
     test('W11-03: app same-document reload retains generation A feedback until DOM commit, while switching files invalidates immediately', async () => {

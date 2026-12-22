@@ -14,7 +14,8 @@
 [data-context="finder"] #toc-container,
 [data-context="finder"] #search-container,
 [data-context="finder"] #collapse-btn-container,
-[data-context="finder"] #link-status-bar {
+[data-context="finder"] #link-status-bar,
+[data-context="finder"] #help-toast {
     display: none !important;
 }
 

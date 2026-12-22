@@ -66,7 +66,10 @@ function fingerprint(element: HTMLElement): string {
         lastBlockHost = host;
     }
     let value=2166136261;
-    for(const c of text.replace(/\s+/g,' ').trim().slice(0,4096))value=Math.imul(value^c.charCodeAt(0),16777619);
+    const normalized=text.replace(/\s+/g,' ').trim().slice(0,4096);
+    // Hash every UTF-16 code unit so supplementary Unicode characters (e.g. 😀 vs 😁)
+    // incorporate both surrogates while preserving identical hashes for existing BMP snapshots (W12-12).
+    for(let i=0;i<normalized.length;i++)value=Math.imul(value^normalized.charCodeAt(i),16777619);
     return (value>>>0).toString(16);
 }
 const MAX_SNAPSHOT_ID_UTF8_BYTES = 1024;

@@ -28,6 +28,8 @@ export type RendererLabels = {
     tsvPreviewLimited: string;
     imageNotFound: string;
     mathUnsupportedResource: string;
+    mathExpressionLimit: string;
+    mathDocumentLimit: string;
     diffDeleted: string;
     linkOpenFailed: string;
     copyLink: string;
@@ -58,6 +60,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvPreviewLimited: 'Preview limited to the readable TSV range.',
         imageNotFound: '⚠️ Couldn’t load image',
         mathUnsupportedResource: 'This formula references an unsupported image resource.',
+        mathExpressionLimit: 'This formula exceeds the 64 KB size limit. Simplify or split it into smaller formulas.',
+        mathDocumentLimit: 'This document reached the math rendering limit. Split the document or reduce the number of formulas.',
         diffDeleted: 'deleted',
         linkOpenFailed: 'Could not open this link.',
         copyLink: 'Copy Link',
@@ -86,6 +90,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvPreviewLimited: '预览仅显示可读取的 TSV 范围。',
         imageNotFound: '⚠️ 无法加载图片',
         mathUnsupportedResource: '此公式包含不受支持的图片资源。',
+        mathExpressionLimit: '此公式超过 64 KB 大小限制。请简化或拆分为更小的公式。',
+        mathDocumentLimit: '此文档已达到数学公式渲染上限。请拆分文档或减少公式数量。',
         diffDeleted: '已删除',
         linkOpenFailed: '无法打开此链接。',
         copyLink: '复制链接',
@@ -114,6 +120,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvPreviewLimited: 'Vorschau auf den lesbaren TSV-Bereich begrenzt.',
         imageNotFound: '⚠️ Bild konnte nicht geladen werden',
         mathUnsupportedResource: 'Diese Formel enthält eine nicht unterstützte Bildressource.',
+        mathExpressionLimit: 'Diese Formel überschreitet das Größenlimit von 64 KB. Vereinfache oder teile sie in kleinere Formeln auf.',
+        mathDocumentLimit: 'Dieses Dokument hat das Limit für das Rendern von Formeln erreicht. Teile das Dokument auf oder reduziere die Anzahl der Formeln.',
         diffDeleted: 'gelöscht',
         linkOpenFailed: 'Dieser Link konnte nicht geöffnet werden.',
         copyLink: 'Link kopieren',
@@ -142,6 +150,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvPreviewLimited: 'Aperçu limité à la plage TSV lisible.',
         imageNotFound: '⚠️ Impossible de charger l’image',
         mathUnsupportedResource: 'Cette formule contient une image non prise en charge.',
+        mathExpressionLimit: 'Cette formule dépasse la limite de 64 Ko. Simplifiez-la ou divisez-la en formules plus courtes.',
+        mathDocumentLimit: 'Ce document a atteint la limite de rendu mathématique. Divisez le document ou réduisez le nombre de formules.',
         diffDeleted: 'supprimé',
         linkOpenFailed: 'Impossible d’ouvrir ce lien.',
         copyLink: 'Copier le lien',
@@ -170,6 +180,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvPreviewLimited: 'La vista previa está limitada al rango TSV legible.',
         imageNotFound: '⚠️ No se pudo cargar la imagen',
         mathUnsupportedResource: 'Esta fórmula incluye una imagen que no es compatible.',
+        mathExpressionLimit: 'Esta fórmula supera el límite de 64 KB. Simplifícala o divídela en fórmulas más pequeñas.',
+        mathDocumentLimit: 'Este documento alcanzó el límite de renderizado matemático. Divide el documento o reduce la cantidad de fórmulas.',
         diffDeleted: 'eliminado',
         linkOpenFailed: 'No se pudo abrir este enlace.',
         copyLink: 'Copiar enlace',
@@ -198,6 +210,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         tsvPreviewLimited: 'المعاينة محدودة بنطاق TSV القابل للقراءة.',
         imageNotFound: '⚠️ تعذر تحميل الصورة',
         mathUnsupportedResource: 'تحتوي هذه الصيغة على صورة غير مدعومة.',
+        mathExpressionLimit: 'تتجاوز هذه الصيغة حد الحجم البالغ 64 كيلوبايت. بسّطها أو قسّمها إلى صيغ أصغر.',
+        mathDocumentLimit: 'بلغ هذا المستند الحد الأقصى لعرض الصيغ الرياضية. قسّم المستند أو قلّل عدد الصيغ.',
         diffDeleted: 'محذوف',
         linkOpenFailed: 'تعذر فتح هذا الرابط.',
         copyLink: 'نسخ الرابط',

@@ -341,61 +341,156 @@ export class DiffAnimator {
       return null;
     };
 
+    // Parse source intervals once for both deletion marker placement and block highlighting (W12-07).
+    interface MappedBlock {
+      el: HTMLElement;
+      start: number;
+      end: number;
+      span: number;
+      domOrder: number;
+      active: boolean;
+    }
+    const mappedBlocks: MappedBlock[] = [];
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i];
+      const startAttr = el.getAttribute('data-source-line');
+      if (!startAttr) continue;
+      const start = parseInt(startAttr, 10);
+      if (isNaN(start)) continue;
+      const endAttr = el.getAttribute('data-source-line-end');
+      const rawEnd = endAttr ? parseInt(endAttr, 10) : start;
+      if (isNaN(rawEnd)) continue;
+      const end = Math.max(start, rawEnd);
+      mappedBlocks.push({ el, start, end, span: end - start, domOrder: i, active: false });
+    }
+
     // Place at most one valid block-level marker per deleted-above line at its most specific
-    // valid structural boundary (never duplicating across ancestors or inserting divs inside tables/lists).
-    // When a removal precedes an unmapped blank line, attach to the next mapped block or fall back
-    // to a trailing deletion marker when no mapped block follows (W9-23).
+    // valid structural boundary using a single sorted sweep over parsed source intervals (O((E + D) log E))
+    // instead of rescanning every block per deletion hunk (W9-23, W12-07).
+    const sortedTargets = Array.from(newLinesWithDeletedAbove).sort((a, b) => a - b);
     const placedBeforeAnchors = new Set<HTMLElement>();
-    for (const targetNewLn of newLinesWithDeletedAbove) {
-      let bestEl: HTMLElement | null = null;
-      let bestSpan = Number.POSITIVE_INFINITY;
-      let nextEl: HTMLElement | null = null;
-      let nextStartLine = Number.POSITIVE_INFINITY;
-      let nextSpan = Number.POSITIVE_INFINITY;
-      for (const el of elements) {
-        const startAttr = el.getAttribute('data-source-line');
-        if (!startAttr) continue;
-        const startLine = parseInt(startAttr, 10);
-        if (isNaN(startLine)) continue;
-        const endAttr = el.getAttribute('data-source-line-end');
-        const endLine = endAttr ? parseInt(endAttr, 10) : startLine;
-        const span = Math.max(startLine, endLine) - startLine;
-        if (startLine <= targetNewLn && targetNewLn <= Math.max(startLine, endLine)) {
-          if (span < bestSpan || (span === bestSpan && bestEl && bestEl.contains(el))) {
-            bestEl = el;
-            bestSpan = span;
-          }
-        } else if (startLine > targetNewLn) {
-          if (
-            startLine < nextStartLine ||
-            (startLine === nextStartLine && (span < nextSpan || (span === nextSpan && nextEl && nextEl.contains(el))))
-          ) {
-            nextEl = el;
-            nextStartLine = startLine;
-            nextSpan = span;
+    if (sortedTargets.length > 0) {
+      const byStart = [...mappedBlocks].sort((a, b) =>
+        a.start - b.start || a.span - b.span || a.domOrder - b.domOrder
+      );
+
+      const heapPush = (heap: MappedBlock[], item: MappedBlock, less: (a: MappedBlock, b: MappedBlock) => boolean): void => {
+        heap.push(item);
+        let idx = heap.length - 1;
+        while (idx > 0) {
+          const parent = (idx - 1) >> 1;
+          if (!less(heap[idx], heap[parent])) break;
+          const tmp = heap[parent];
+          heap[parent] = heap[idx];
+          heap[idx] = tmp;
+          idx = parent;
+        }
+      };
+      const heapPop = (heap: MappedBlock[], less: (a: MappedBlock, b: MappedBlock) => boolean): MappedBlock | undefined => {
+        if (heap.length === 0) return undefined;
+        const top = heap[0];
+        const last = heap.pop()!;
+        if (heap.length > 0) {
+          heap[0] = last;
+          let idx = 0;
+          const n = heap.length;
+          while (true) {
+            const left = (idx << 1) + 1;
+            const right = left + 1;
+            let best = idx;
+            if (left < n && less(heap[left], heap[best])) best = left;
+            if (right < n && less(heap[right], heap[best])) best = right;
+            if (best === idx) break;
+            const tmp = heap[best];
+            heap[best] = heap[idx];
+            heap[idx] = tmp;
+            idx = best;
           }
         }
+        return top;
+      };
+
+      const lessByEnd = (a: MappedBlock, b: MappedBlock): boolean => a.end < b.end;
+      const lessBySpan = (a: MappedBlock, b: MappedBlock): boolean =>
+        a.span < b.span || (a.span === b.span && a.domOrder < b.domOrder);
+
+      const activeByEnd: MappedBlock[] = [];
+      const activeBySpan: MappedBlock[] = [];
+      let startPtr = 0;
+
+      for (const targetNewLn of sortedTargets) {
+        while (startPtr < byStart.length && byStart[startPtr].start <= targetNewLn) {
+          const block = byStart[startPtr++];
+          if (block.end >= targetNewLn) {
+            block.active = true;
+            heapPush(activeByEnd, block, lessByEnd);
+            heapPush(activeBySpan, block, lessBySpan);
+          }
+        }
+        while (activeByEnd.length > 0 && activeByEnd[0].end < targetNewLn) {
+          const expired = heapPop(activeByEnd, lessByEnd)!;
+          expired.active = false;
+        }
+        while (activeBySpan.length > 0 && !activeBySpan[0].active) {
+          heapPop(activeBySpan, lessBySpan);
+        }
+
+        let chosen: HTMLElement | null = null;
+        if (activeBySpan.length > 0) {
+          const minSpan = activeBySpan[0].span;
+          const ties: MappedBlock[] = [];
+          while (activeBySpan.length > 0) {
+            if (!activeBySpan[0].active) {
+              heapPop(activeBySpan, lessBySpan);
+              continue;
+            }
+            if (activeBySpan[0].span !== minSpan) break;
+            ties.push(heapPop(activeBySpan, lessBySpan)!);
+          }
+          // Preserve exact original DOM pre-order tie-break: descendant (`best.el.contains(cand.el)`) wins.
+          let best = ties[0];
+          for (let i = 1; i < ties.length; i++) {
+            if (best.el.contains(ties[i].el)) {
+              best = ties[i];
+            }
+          }
+          chosen = best.el;
+          for (const item of ties) {
+            heapPush(activeBySpan, item, lessBySpan);
+          }
+        } else if (startPtr < byStart.length) {
+          // Nearest following block: smallest start > target, tie-broken by smallest span, then deepest descendant.
+          const minStart = byStart[startPtr].start;
+          const minSpan = byStart[startPtr].span;
+          let bestNext = byStart[startPtr];
+          for (let i = startPtr + 1; i < byStart.length && byStart[i].start === minStart && byStart[i].span === minSpan; i++) {
+            if (bestNext.el.contains(byStart[i].el)) {
+              bestNext = byStart[i];
+            }
+          }
+          chosen = bestNext.el;
+        }
+
+        if (!chosen) {
+          hasTrailingDeletion = true;
+          continue;
+        }
+        const anchor = validMarkerAnchor(chosen);
+        if (!anchor) continue;
+        // When targeting a renderer-collapsed blockquote, place the deletion marker BEFORE
+        // its owned placeholder button so the button stays paired with the quote (W11-01).
+        const collapsedPlaceholder = collapsedPlaceholderForQuote(anchor);
+        const insertTarget = collapsedPlaceholder && collapsedPlaceholder.parentNode === anchor.parentNode
+          ? collapsedPlaceholder
+          : anchor;
+        if (placedBeforeAnchors.has(insertTarget)) continue;
+        placedBeforeAnchors.add(insertTarget);
+        const marker = document.createElement('div');
+        marker.className = 'render-diff-deleted-marker';
+        marker.setAttribute('data-deleted-label', rendererLabels().diffDeleted);
+        markRendererOwned(marker, 'diff-marker');
+        insertTarget.parentNode?.insertBefore(marker, insertTarget);
       }
-      const chosen = bestEl ?? nextEl;
-      if (!chosen) {
-        hasTrailingDeletion = true;
-        continue;
-      }
-      const anchor = validMarkerAnchor(chosen);
-      if (!anchor) continue;
-      // When targeting a renderer-collapsed blockquote, place the deletion marker BEFORE
-      // its owned placeholder button so the button stays paired with the quote (W11-01).
-      const collapsedPlaceholder = collapsedPlaceholderForQuote(anchor);
-      const insertTarget = collapsedPlaceholder && collapsedPlaceholder.parentNode === anchor.parentNode
-        ? collapsedPlaceholder
-        : anchor;
-      if (placedBeforeAnchors.has(insertTarget)) continue;
-      placedBeforeAnchors.add(insertTarget);
-      const marker = document.createElement('div');
-      marker.className = 'render-diff-deleted-marker';
-      marker.setAttribute('data-deleted-label', rendererLabels().diffDeleted);
-      markRendererOwned(marker, 'diff-marker');
-      insertTarget.parentNode?.insertBefore(marker, insertTarget);
     }
 
     if (hasTrailingDeletion) {
@@ -406,24 +501,37 @@ export class DiffAnimator {
       container.appendChild(marker);
     }
 
+    const addedLines: number[] = [];
+    const modifiedLines: number[] = [];
+    for (const [ln, kind] of changedNewLines.entries()) {
+      if (kind === 'added') addedLines.push(ln);
+      else modifiedLines.push(ln);
+    }
+    addedLines.sort((a, b) => a - b);
+    modifiedLines.sort((a, b) => a - b);
+    const hasLineInRange = (sorted: number[], start: number, end: number): boolean => {
+      if (sorted.length === 0) return false;
+      let lo = 0;
+      let hi = sorted.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const val = sorted[mid];
+        if (val < start) lo = mid + 1;
+        else if (val > end) hi = mid - 1;
+        else return true;
+      }
+      return false;
+    };
+
     let staggerIdx = 0;
 
-    for (const el of elements) {
-      const startAttr = el.getAttribute('data-source-line');
-      if (!startAttr) continue;
-      const startLine = parseInt(startAttr, 10);
-      if (isNaN(startLine)) continue;
-
-      const endAttr = el.getAttribute('data-source-line-end');
-      // token.map[1] is the exclusive end line in markdown-it, stored as data-source-line-end.
-      const endLine = endAttr ? parseInt(endAttr, 10) : startLine;
-
-      let blockType: 'added' | 'modified' | null = null;
-      for (let ln = startLine; ln <= endLine; ln++) {
-        const t = changedNewLines.get(ln);
-        if (t === 'added') { blockType = 'added'; break; }
-        if (t === 'modified') blockType = 'modified';
-      }
+    for (const block of mappedBlocks) {
+      const { el, start: startLine, end: endLine } = block;
+      const blockType: 'added' | 'modified' | null = hasLineInRange(addedLines, startLine, endLine)
+        ? 'added'
+        : hasLineInRange(modifiedLines, startLine, endLine)
+          ? 'modified'
+          : null;
 
       if (!blockType) continue;
 

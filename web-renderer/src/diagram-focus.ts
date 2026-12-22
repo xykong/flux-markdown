@@ -63,21 +63,44 @@ export function openDiagramFocus(host: HTMLElement): boolean {
     const hidden=Array.from(document.body.children).filter(el=>el!==dialog && el.id!=='zoom-feedback').map(el=>({el,value:el.getAttribute('aria-hidden')}));
     hidden.forEach(({el})=>el.setAttribute('aria-hidden','true'));
     const overflow=document.body.style.overflow;document.body.style.overflow='hidden';
+    const isSequentiallyFocusable = (el: HTMLElement): boolean => {
+        if (el.hasAttribute('hidden') || el.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
+        if (el.hasAttribute('disabled') || (el as HTMLButtonElement).disabled === true) return false;
+        const disabledFieldset = el.closest('fieldset[disabled]');
+        if (disabledFieldset) {
+            const firstLegend = disabledFieldset.querySelector(':scope > legend');
+            if (!firstLegend || !firstLegend.contains(el)) return false;
+        }
+        // Explicitly reject negative tabindex on ALL elements, including `<a href tabindex="-1">` (W12-10).
+        if (el.hasAttribute('tabindex')) {
+            const rawTabIndex = el.getAttribute('tabindex')?.trim() ?? '';
+            if (/^-?\d+$/.test(rawTabIndex) && parseInt(rawTabIndex, 10) < 0) return false;
+        }
+        if (el.tabIndex < 0) return false;
+        if (el.getClientRects().length === 0) return false;
+        const style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+        return style?.display !== 'none' && style?.visibility !== 'hidden' && style?.visibility !== 'collapse';
+    };
     const key=(event:KeyboardEvent)=>{
         if(event.key==='Escape' && document.documentElement.dataset.context==='app'){event.preventDefault();event.stopImmediatePropagation();closeCurrent?.();}
         if(isPlainTab(event)){
-            // Include naturally tabbable HTML/SVG links alongside buttons and explicit tabbable elements (W7-16).
+            // Include naturally tabbable HTML/SVG links alongside buttons and explicit tabbable elements (W7-16),
+            // filtering every candidate for true sequential tabbability (W12-10).
             const focusables = Array.from(dialog.querySelectorAll<HTMLElement>(
-                'a[href],area[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),summary,[tabindex]:not([tabindex="-1"])'
-            )).filter(el => {
-                if (el.hasAttribute('hidden') || el.closest('[hidden], [aria-hidden="true"]')) return false;
-                if (el.getClientRects().length === 0) return false;
-                const style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
-                return style?.display !== 'none' && style?.visibility !== 'hidden';
-            });
+                'a[href],area[href],button,input:not([type="hidden"]),select,textarea,summary,[tabindex]'
+            )).filter(isSequentiallyFocusable);
+            if (focusables.length === 0) {
+                event.preventDefault();
+                return;
+            }
             const first = focusables[0], last = focusables[focusables.length - 1];
-            if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
-            else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+            const active = document.activeElement as HTMLElement | null;
+            const activeIndex = active ? focusables.indexOf(active) : -1;
+            if (event.shiftKey) {
+                if (activeIndex <= 0) { event.preventDefault(); last.focus(); }
+            } else {
+                if (activeIndex < 0 || activeIndex === focusables.length - 1) { event.preventDefault(); first.focus(); }
+            }
         }
     };
     document.addEventListener('keydown',key,true);

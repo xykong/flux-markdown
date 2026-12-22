@@ -100,15 +100,24 @@ const REPORT_DISCLOSURES: Record<string, string> = {
     es: 'Abre GitHub Issues solo con diagnósticos técnicos seguros (sin contenido ni rutas del documento).',
     ar: 'يفتح GitHub Issues ببيانات تشخيصية تقنية آمنة فقط (دون محتوى المستند أو المسارات).',
 };
-const REVIEW_LABELS: Record<string, string> = { en: 'Review…', zh: '检查…', de: 'Prüfen…', fr: 'Vérifier…', es: 'Revisar…', ar: 'مراجعة…' };
-const FALLBACK_GUIDANCE: Record<string, string> = {
-    en: 'Open FluxMarkdown → Help → Report an Issue.',
-    zh: '请打开 FluxMarkdown → 帮助 → 报告问题。',
-    de: 'Öffne FluxMarkdown → Hilfe → Problem melden.',
-    fr: 'Ouvrez FluxMarkdown → Aide → Signaler un problème.',
-    es: 'Abre FluxMarkdown → Ayuda → Informar de un problema.',
-    ar: 'افتح FluxMarkdown ← مساعدة ← الإبلاغ عن مشكلة.',
+/** Quick Look file-backed feedback hands off to FluxMarkdown's local review before GitHub confirmation (Q12-21). */
+const QUICKLOOK_REPORT_DISCLOSURES: Record<string, string> = {
+    en: 'Opens FluxMarkdown to review this error and system information before you confirm on GitHub.',
+    zh: '将打开 FluxMarkdown 以检查此错误和系统信息，随后在 GitHub 上由您确认提交。',
+    de: 'Öffnet FluxMarkdown, damit Sie diesen Fehler und Systeminformationen prüfen können, bevor Sie auf GitHub bestätigen.',
+    fr: 'Ouvre FluxMarkdown pour vérifier cette erreur et les informations système avant confirmation sur GitHub.',
+    es: 'Abre FluxMarkdown para revisar este error y la información del sistema antes de confirmar en GitHub.',
+    ar: 'يفتح FluxMarkdown لمراجعة هذا الخطأ ومعلومات النظام قبل التأكيد على GitHub.',
 };
+
+function reportDisclosureForCurrentContext(language: string): string {
+    const ctx = document.documentElement.getAttribute('data-context') || window.__fluxContext || 'app';
+    if (ctx === 'quicklook' || ctx === 'finder') {
+        return QUICKLOOK_REPORT_DISCLOSURES[language] || QUICKLOOK_REPORT_DISCLOSURES.en;
+    }
+    return REPORT_DISCLOSURES[language] || REPORT_DISCLOSURES.en;
+}
+const REVIEW_LABELS: Record<string, string> = { en: 'Review…', zh: '检查…', de: 'Prüfen…', fr: 'Vérifier…', es: 'Revisar…', ar: 'مراجعة…' };
 const RETRY_TITLES: Record<string, string> = {
     en: 'Try Again',
     zh: '重试',
@@ -117,6 +126,226 @@ const RETRY_TITLES: Record<string, string> = {
     es: 'Reintentar',
     ar: 'إعادة المحاولة',
 };
+
+interface FallbackStrings {
+    unavailable: string;
+    copy: string;
+    copied: string;
+    copyFailed: string;
+    summaryLabel: string;
+}
+
+const FALLBACK_STRINGS: Record<string, FallbackStrings> = {
+    en: {
+        unavailable: 'Could not reach the feedback dialog. Try again or copy this safe incident summary.',
+        copy: 'Copy Summary',
+        copied: 'Summary copied.',
+        copyFailed: 'Copy failed. Select the summary below to copy it manually.',
+        summaryLabel: 'Safe incident summary',
+    },
+    zh: {
+        unavailable: '暂时无法打开反馈窗口。请重试，或复制下方安全问题摘要。',
+        copy: '复制摘要',
+        copied: '已复制摘要。',
+        copyFailed: '复制失败。请在下方选择摘要手动复制。',
+        summaryLabel: '安全问题摘要',
+    },
+    de: {
+        unavailable: 'Der Feedback-Dialog konnte nicht erreicht werden. Versuche es erneut oder kopiere diese sichere Zusammenfassung.',
+        copy: 'Zusammenfassung kopieren',
+        copied: 'Zusammenfassung kopiert.',
+        copyFailed: 'Kopieren fehlgeschlagen. Wähle die Zusammenfassung unten zum manuellen Kopieren aus.',
+        summaryLabel: 'Sichere Problemzusammenfassung',
+    },
+    fr: {
+        unavailable: 'Impossible d’ouvrir la fenêtre de signalement. Réessayez ou copiez ce résumé sécurisé.',
+        copy: 'Copier le résumé',
+        copied: 'Résumé copié.',
+        copyFailed: 'Échec de la copie. Sélectionnez le résumé ci-dessous pour le copier manuellement.',
+        summaryLabel: 'Résumé sécurisé de l’incident',
+    },
+    es: {
+        unavailable: 'No se pudo abrir el diálogo de informes. Vuelve a intentarlo o copia este resumen seguro.',
+        copy: 'Copiar resumen',
+        copied: 'Resumen copiado.',
+        copyFailed: 'No se pudo copiar. Selecciona el resumen abajo para copiarlo manualmente.',
+        summaryLabel: 'Resumen seguro del incidente',
+    },
+    ar: {
+        unavailable: 'تعذر الوصول إلى نافذة الإبلاغ. أعد المحاولة أو انسخ هذا الملخص الآمن.',
+        copy: 'نسخ الملخص',
+        copied: 'تم نسخ الملخص.',
+        copyFailed: 'تعذر النسخ. حدد الملخص أدناه لنسخه يدويًا.',
+        summaryLabel: 'ملخص آمن للمشكلة',
+    },
+};
+
+interface FallbackIncidentSnapshot {
+    id: string;
+    kind: ErrorKind;
+    reason: string;
+    lineStart?: number;
+    lineEnd?: number;
+}
+
+function buildAllowlistedIncidentSummary(snapshot: FallbackIncidentSnapshot): string {
+    const context = document.documentElement.getAttribute('data-context') || 'app';
+    const lines = [
+        'FluxMarkdown Incident Summary',
+        `Incident ID: ${snapshot.id || 'unassigned'}`,
+        `Component: ${snapshot.kind}`,
+        `Reason: ${snapshot.reason}`,
+        `Context: ${context}`,
+    ];
+    if (snapshot.lineStart !== undefined && snapshot.lineEnd !== undefined) {
+        lines.push(`Lines: ${snapshot.lineStart}-${snapshot.lineEnd}`);
+    }
+    return lines.join('\n');
+}
+
+interface FeedbackBridgeFallback {
+    show: (failedAction: 'report' | 'inspect') => void;
+    clear: () => void;
+    syncLanguage: () => void;
+    isShown: () => boolean;
+}
+
+/**
+ * Shared actionable fallback when the native `errorFeedback` bridge is unavailable or throws (W12-08).
+ * Retains the original incident identity, exposes retry against that same incident ID, and provides
+ * a selectable, copyable summary limited strictly to allowlisted fields.
+ */
+function createFeedbackBridgeFallback(
+    controls: HTMLElement,
+    primaryButton: HTMLButtonElement,
+    getIncident: () => FallbackIncidentSnapshot,
+    onRetry: (action: 'report' | 'inspect') => void
+): FeedbackBridgeFallback {
+    let shown = false;
+    let lastFailedAction: 'report' | 'inspect' = 'report';
+    let lastCopyState: 'idle' | 'copied' | 'failed' = 'idle';
+    let panel: HTMLElement | null = null;
+    let statusEl: HTMLElement | null = null;
+    let retryBtn: HTMLButtonElement | null = null;
+    let copyBtn: HTMLButtonElement | null = null;
+    let summaryEl: HTMLTextAreaElement | null = null;
+
+    const getStrings = (lang: string): FallbackStrings => FALLBACK_STRINGS[lang] || FALLBACK_STRINGS.en;
+
+    const updateTexts = (): void => {
+        const lang = currentRendererLanguage();
+        const strings = getStrings(lang);
+        if (!shown) {
+            const disclosureText = reportDisclosureForCurrentContext(lang);
+            primaryButton.title = disclosureText;
+            primaryButton.setAttribute('aria-description', disclosureText);
+            return;
+        }
+        primaryButton.title = strings.unavailable;
+        primaryButton.setAttribute('aria-description', strings.unavailable);
+        if (statusEl) {
+            statusEl.textContent = lastCopyState === 'copied'
+                ? strings.copied
+                : lastCopyState === 'failed'
+                    ? strings.copyFailed
+                    : strings.unavailable;
+        }
+        if (retryBtn) retryBtn.textContent = RETRY_TITLES[lang] || RETRY_TITLES.en;
+        if (copyBtn) copyBtn.textContent = strings.copy;
+        if (summaryEl) {
+            summaryEl.setAttribute('aria-label', strings.summaryLabel);
+            summaryEl.value = buildAllowlistedIncidentSummary(getIncident());
+        }
+    };
+
+    const ensurePanel = (): void => {
+        if (panel && panel.isConnected) return;
+        panel = document.createElement('div');
+        panel.className = 'error-feedback-fallback';
+        panel.setAttribute('role', 'region');
+
+        statusEl = document.createElement('span');
+        statusEl.className = 'error-feedback-fallback-status';
+        statusEl.setAttribute('role', 'status');
+        statusEl.setAttribute('aria-live', 'polite');
+
+        const actions = document.createElement('span');
+        actions.className = 'error-feedback-fallback-actions';
+
+        retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'error-feedback-fallback-retry';
+        retryBtn.addEventListener('click', event => {
+            event.preventDefault();
+            event.stopPropagation();
+            lastCopyState = 'idle';
+            onRetry(lastFailedAction);
+        });
+
+        copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'error-feedback-fallback-copy';
+        copyBtn.addEventListener('click', async event => {
+            event.preventDefault();
+            event.stopPropagation();
+            const text = buildAllowlistedIncidentSummary(getIncident());
+            if (summaryEl) summaryEl.value = text;
+            let copied = false;
+            try {
+                if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                    await navigator.clipboard.writeText(text);
+                    copied = true;
+                }
+            } catch {
+                copied = false;
+            }
+            if (!panel?.isConnected) return;
+            lastCopyState = copied ? 'copied' : 'failed';
+            updateTexts();
+            if (!copied && summaryEl) {
+                summaryEl.focus();
+                summaryEl.select();
+            }
+        });
+
+        actions.append(retryBtn, copyBtn);
+
+        summaryEl = document.createElement('textarea');
+        summaryEl.className = 'error-feedback-fallback-summary';
+        summaryEl.readOnly = true;
+        summaryEl.rows = 4;
+
+        panel.append(statusEl, actions, summaryEl);
+        controls.append(panel);
+    };
+
+    return {
+        show(failedAction) {
+            lastFailedAction = failedAction;
+            lastCopyState = 'idle';
+            shown = true;
+            ensurePanel();
+            updateTexts();
+        },
+        clear() {
+            shown = false;
+            lastCopyState = 'idle';
+            panel?.remove();
+            panel = null;
+            statusEl = null;
+            retryBtn = null;
+            copyBtn = null;
+            summaryEl = null;
+            updateTexts();
+        },
+        syncLanguage() {
+            updateTexts();
+        },
+        isShown() {
+            return shown;
+        },
+    };
+}
 
 function allocateIncidentID(kind: ErrorKind, reason: string, allowDistinct: boolean): { id: string; isFirstAllocationForID: boolean; shareIncident: boolean } {
     const group = kind + ':' + reason;
@@ -166,53 +395,17 @@ export function createLinkFailureFeedbackControls(): {
     inspectButton.dataset.feedbackAction = 'inspect';
     inspectButton.setAttribute('aria-haspopup', 'dialog');
 
-    let fallbackShown = false;
     let disposed = false;
-
-    const showAccessibleFallback = (): void => {
-        const lang = currentRendererLanguage();
-        const text = FALLBACK_GUIDANCE[lang] || FALLBACK_GUIDANCE.en;
-        fallbackShown = true;
-        reportButton.title = text;
-        reportButton.setAttribute('aria-description', text);
-        let status = controls.querySelector<HTMLElement>('.error-feedback-fallback');
-        if (!status) {
-            status = document.createElement('span');
-            status.className = 'error-feedback-fallback';
-            status.setAttribute('role', 'status');
-            status.setAttribute('aria-live', 'polite');
-            controls.append(status);
-        }
-        status.textContent = text;
-    };
-
-    const syncLanguage = (): void => {
-        if (disposed) return;
-        const lang = currentRendererLanguage();
-        reportButton.textContent = rendererLabels().reportProblem;
-        inspectButton.textContent = REVIEW_LABELS[lang] || REVIEW_LABELS.en;
-        if (fallbackShown) {
-            const text = FALLBACK_GUIDANCE[lang] || FALLBACK_GUIDANCE.en;
-            reportButton.title = text;
-            reportButton.setAttribute('aria-description', text);
-            const status = controls.querySelector<HTMLElement>('.error-feedback-fallback');
-            if (status) status.textContent = text;
-        } else {
-            const disclosureText = REPORT_DISCLOSURES[lang] || REPORT_DISCLOSURES.en;
-            reportButton.title = disclosureText;
-            reportButton.setAttribute('aria-description', disclosureText);
-        }
-    };
 
     const post = (action: 'record' | 'report' | 'inspect'): void => {
         if (disposed) return;
         if (!eventGeneration || !id || generation !== eventGeneration || renderCommitPending) {
-            if (action !== 'record') showAccessibleFallback();
+            if (action !== 'record') fallback.show(action);
             return;
         }
         const bridge = window.webkit?.messageHandlers.errorFeedback;
         if (!bridge) {
-            if (action !== 'record') showAccessibleFallback();
+            if (action !== 'record') fallback.show(action);
             return;
         }
         if (action !== 'record' && !deliveredRecordIDsInGeneration.has(id)) {
@@ -220,7 +413,7 @@ export function createLinkFailureFeedbackControls(): {
                 bridge.postMessage({ action: 'record', kind, generation: eventGeneration, id, reason });
                 deliveredRecordIDsInGeneration.add(id);
             } catch {
-                showAccessibleFallback();
+                fallback.show(action);
                 return;
             }
         }
@@ -228,10 +421,27 @@ export function createLinkFailureFeedbackControls(): {
             bridge.postMessage({ action, kind, generation: eventGeneration, id, reason });
             if (action === 'record') {
                 deliveredRecordIDsInGeneration.add(id);
+            } else if (fallback.isShown()) {
+                fallback.clear();
             }
         } catch {
-            if (action !== 'record') showAccessibleFallback();
+            if (action !== 'record') fallback.show(action);
         }
+    };
+
+    const fallback = createFeedbackBridgeFallback(
+        controls,
+        reportButton,
+        () => ({ id, kind, reason }),
+        action => post(action)
+    );
+
+    const syncLanguage = (): void => {
+        if (disposed) return;
+        const lang = currentRendererLanguage();
+        reportButton.textContent = rendererLabels().reportProblem;
+        inspectButton.textContent = REVIEW_LABELS[lang] || REVIEW_LABELS.en;
+        fallback.syncLanguage();
     };
 
     reportButton.addEventListener('click', ev => {
@@ -338,7 +548,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         reason: string;
         eventGeneration: string;
         language: string;
-        fallbackShown: boolean;
+        fallback: FeedbackBridgeFallback;
         post: (action: 'record' | 'report' | 'inspect' | 'recover') => void;
     }
     const externalControls = new Map<Element, ControlEntry>();
@@ -411,7 +621,8 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                 };
                 return titles[language] || titles.en;
             }
-            if (element.getAttribute('data-image-provenance') === 'local') {
+            const provenance = element.getAttribute('data-image-provenance');
+            if (provenance === 'local' || provenance === 'embedded') {
                 const ctx = document.documentElement.getAttribute('data-context');
                 if (ctx === 'quicklook' || ctx === 'finder') {
                     return quickLookRecoveryTitle(language);
@@ -452,11 +663,19 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         return null;
     }
 
-    function syncUnsupportedHint(element: Element, entry: ControlEntry): void {
-        const needsHint = entry.kind === 'math' && element.classList.contains('math-resource-unsupported');
+    function syncMathHint(element: Element, entry: ControlEntry): void {
+        let hintText: string | null = null;
+        if (entry.kind === 'math') {
+            if (element.classList.contains('math-resource-unsupported')) {
+                hintText = rendererLabels().mathUnsupportedResource;
+            } else if (element.classList.contains('math-input-limit')) {
+                hintText = element.getAttribute('data-math-limit-kind') === 'document'
+                    ? rendererLabels().mathDocumentLimit
+                    : rendererLabels().mathExpressionLimit;
+            }
+        }
         const existingHint = entry.controls.querySelector<HTMLElement>('.error-feedback-hint');
-        if (needsHint) {
-            const hintText = rendererLabels().mathUnsupportedResource;
+        if (hintText) {
             if (existingHint) {
                 existingHint.textContent = hintText;
             } else {
@@ -506,18 +725,8 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         entry.language = language;
         entry.triggerLabel.textContent = REPORT_LABELS[language] || REPORT_LABELS.en;
         entry.inspectBtn.textContent = REVIEW_LABELS[language] || REVIEW_LABELS.en;
-        if (entry.fallbackShown) {
-            const text = FALLBACK_GUIDANCE[language] || FALLBACK_GUIDANCE.en;
-            entry.trigger.title = text;
-            entry.trigger.setAttribute('aria-description', text);
-            const status = entry.controls.querySelector<HTMLElement>('.error-feedback-fallback');
-            if (status) status.textContent = text;
-        } else {
-            const disclosureText = REPORT_DISCLOSURES[language] || REPORT_DISCLOSURES.en;
-            entry.trigger.title = disclosureText;
-            entry.trigger.setAttribute('aria-description', disclosureText);
-        }
-        syncUnsupportedHint(element, entry);
+        entry.fallback.syncLanguage();
+        syncMathHint(element, entry);
         syncRecoverButton(element, entry);
     }
 
@@ -570,13 +779,16 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         };
         const mathFailureAttr = element.getAttribute('data-math-failure') || '';
         const mathReason = kind === 'math' ? mathReasons[mathFailureAttr] : undefined;
+        const isEmbeddedImageFailure = kind === 'images' && element.getAttribute('data-image-provenance') === 'embedded';
         const reason = element.classList.contains('module-load-error')
             ? 'moduleUnavailable'
-            : kind === 'images' || element.classList.contains('math-resource-unsupported')
-                ? 'resourceUnavailable'
-                : kind === 'search'
-                    ? 'invalidInput'
-                    : mathReason || 'operationFailed';
+            : isEmbeddedImageFailure
+                ? 'invalidInput'
+                : kind === 'images' || element.classList.contains('math-resource-unsupported')
+                    ? 'resourceUnavailable'
+                    : kind === 'search'
+                        ? 'invalidInput'
+                        : mathReason || 'operationFailed';
 
         const relativeLineNumbers = document.documentElement.getAttribute('data-line-numbers-relative') === 'true';
         const sourceBlock = element.closest('[data-source-line]');
@@ -610,7 +822,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         trigger.type = 'button';
         trigger.className = 'error-feedback-trigger';
         trigger.dataset.feedbackAction = 'report';
-        const disclosureText = REPORT_DISCLOSURES[language] || REPORT_DISCLOSURES.en;
+        const disclosureText = reportDisclosureForCurrentContext(language);
         trigger.title = disclosureText;
         trigger.setAttribute('aria-description', disclosureText);
         const icon = document.createElement('span');
@@ -628,29 +840,11 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         inspectBtn.setAttribute('aria-haspopup', 'dialog');
         inspectBtn.textContent = REVIEW_LABELS[language] || REVIEW_LABELS.en;
 
-        let entryRef: ControlEntry | null = null;
-        const showAccessibleFallback = (): void => {
-            const activeLang = entryRef?.language || currentRendererLanguage();
-            const text = FALLBACK_GUIDANCE[activeLang] || FALLBACK_GUIDANCE.en;
-            if (entryRef) entryRef.fallbackShown = true;
-            trigger.title = text;
-            trigger.setAttribute('aria-description', text);
-            let status = controls.querySelector<HTMLElement>('.error-feedback-fallback');
-            if (!status) {
-                status = document.createElement('span');
-                status.className = 'error-feedback-fallback';
-                status.setAttribute('role', 'status');
-                status.setAttribute('aria-live', 'polite');
-                controls.append(status);
-            }
-            status.textContent = text;
-        };
-
         const post = (action: 'record' | 'report' | 'inspect' | 'recover'): void => {
             if (generation !== eventGeneration || renderCommitPending || !root.contains(element)) return;
             const bridge = window.webkit?.messageHandlers.errorFeedback;
             if (!bridge) {
-                if (action !== 'record') showAccessibleFallback();
+                if (action !== 'record') fallback.show(action === 'inspect' ? 'inspect' : 'report');
                 return;
             }
             // Retry initial 'record' registration on click if the earlier record post failed (W5-14).
@@ -659,7 +853,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                     bridge.postMessage({ action: 'record', kind, generation: eventGeneration, id, reason, ...effectiveRange });
                     deliveredRecordIDsInGeneration.add(id);
                 } catch {
-                    showAccessibleFallback();
+                    fallback.show(action === 'inspect' ? 'inspect' : 'report');
                     return;
                 }
             }
@@ -667,11 +861,20 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                 bridge.postMessage({ action, kind, generation: eventGeneration, id, reason, ...effectiveRange });
                 if (action === 'record') {
                     deliveredRecordIDsInGeneration.add(id);
+                } else if (fallback.isShown()) {
+                    fallback.clear();
                 }
             } catch {
-                if (action !== 'record') showAccessibleFallback();
+                if (action !== 'record') fallback.show(action === 'inspect' ? 'inspect' : 'report');
             }
         };
+
+        const fallback = createFeedbackBridgeFallback(
+            controls,
+            trigger,
+            () => ({ id, kind, reason, ...effectiveRange }),
+            action => post(action)
+        );
 
         trigger.addEventListener('click', event => {
             event.preventDefault();
@@ -711,11 +914,10 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             reason,
             eventGeneration,
             language,
-            fallbackShown: false,
+            fallback,
             post,
         };
-        entryRef = entry;
-        syncUnsupportedHint(element, entry);
+        syncMathHint(element, entry);
         syncRecoverButton(element, entry);
         externalControls.set(element, entry);
         syncRegionLayout(region);
@@ -781,7 +983,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
     }
 
     const observer = new MutationObserver(handleMutations);
-    observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'data-choose-image-folder', 'data-image-provenance'] });
+    observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'data-choose-image-folder', 'data-image-provenance', 'data-math-limit-kind'] });
     activeScanners.add(fullScan);
     activeInvalidators.add(invalidateStaleControls);
     fullScan();
