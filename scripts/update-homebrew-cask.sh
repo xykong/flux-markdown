@@ -760,13 +760,12 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
     fi
 fi
 
-# Verify BOTH remote origin/master blobs match our EXACT rendered SHA-256 digests (B7-03),
-# checking ALL outgoing commits on resumed local push (B10-13) and distinguishing local unpushed
-# commits (exit 3) from remote divergence/conflict (exit 4) (B9-17).
+# Verify BOTH remote origin/master blobs from the SAME captured REMOTE_MASTER_NOW OID (never
+# mutable FETCH_HEAD) and reconfirm origin's advertised master OID before reporting success (B7-03, B12-19).
 git fetch origin master
 REMOTE_MASTER_NOW=$(git rev-parse --verify FETCH_HEAD)
-REMOTE_TAP_SHA=$(git show "FETCH_HEAD:$CASK_REL" | shasum -a 256 | awk '{print $1}')
-REMOTE_OFF_SHA=$(git show "FETCH_HEAD:$OFFICIAL_REL" | shasum -a 256 | awk '{print $1}')
+REMOTE_TAP_SHA=$(git show "${REMOTE_MASTER_NOW}:$CASK_REL" | shasum -a 256 | awk '{print $1}')
+REMOTE_OFF_SHA=$(git show "${REMOTE_MASTER_NOW}:$OFFICIAL_REL" | shasum -a 256 | awk '{print $1}')
 if [ "$REMOTE_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$REMOTE_OFF_SHA" != "$RENDERED_OFFICIAL_SHA256" ]; then
     LOCAL_HEAD_OID=$(git rev-parse --verify HEAD)
     LOCAL_HEAD_TAP_SHA=$(git show "${LOCAL_HEAD_OID}:$CASK_REL" 2>/dev/null | shasum -a 256 | awk '{print $1}' || true)
@@ -779,7 +778,12 @@ if [ "$REMOTE_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$REMOTE_OFF_SHA" != "$R
             exit 3
         fi
     fi
-    echo "❌ Remote published tap cask blobs on origin/master diverge from rendered v$VERSION digests (remote tap=$REMOTE_TAP_SHA official=$REMOTE_OFF_SHA, expected tap=$RENDERED_TAP_SHA256 official=$RENDERED_OFFICIAL_SHA256). Inspect 'git diff FETCH_HEAD -- $CASK_REL $OFFICIAL_REL' before pushing." >&2
+    echo "❌ Remote published tap cask blobs on origin/master (${REMOTE_MASTER_NOW}) diverge from rendered v$VERSION digests (remote tap=$REMOTE_TAP_SHA official=$REMOTE_OFF_SHA, expected tap=$RENDERED_TAP_SHA256 official=$RENDERED_OFFICIAL_SHA256). Inspect 'git diff ${REMOTE_MASTER_NOW} -- $CASK_REL $OFFICIAL_REL' before pushing." >&2
+    exit 4
+fi
+ADVERTISED_MASTER_OID=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
+if [ -z "$ADVERTISED_MASTER_OID" ] || [ "$ADVERTISED_MASTER_OID" != "$REMOTE_MASTER_NOW" ]; then
+    echo "❌ Remote origin/master advertised OID (${ADVERTISED_MASTER_OID:-<empty>}) moved away from verified commit (${REMOTE_MASTER_NOW}); refusing completion." >&2
     exit 4
 fi
 echo "✅ Both cask files match the published tap."

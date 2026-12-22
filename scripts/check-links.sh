@@ -87,24 +87,36 @@ function collectTargets(text) {
 }
 
 let files = [];
-if (explicitFiles.length > 0) {
+const trackedMode = explicitFiles.length === 0;
+const trackedFiles = new Set();
+const trackedDirs = new Set(['']);
+if (!trackedMode) {
   for (const item of explicitFiles) {
     files.push(path.isAbsolute(item) ? item : path.join(root, item));
   }
 } else {
-  let raw;
+  let rawAll;
   try {
-    raw = execFileSync('git', ['ls-files', '-z', '*.md'], { cwd: root });
+    rawAll = execFileSync('git', ['ls-files', '-z'], { cwd: root });
   } catch (err) {
     process.stderr.write(`[link-check] ERROR: git ls-files failed: ${err.message}\n`);
     process.exit(2);
   }
-  const entries = raw.toString('utf8').split('\0').filter(Boolean);
-  for (const rel of entries) {
-    if (rel.startsWith('Tests/') || rel.startsWith('benchmark/') || rel.startsWith('web-renderer/test/')) {
-      continue;
+  const allEntries = rawAll.toString('utf8').split('\0').filter(Boolean);
+  for (const rel of allEntries) {
+    const normRel = rel.split(path.sep).join('/');
+    trackedFiles.add(normRel);
+    let dir = path.posix.dirname(normRel);
+    while (dir && dir !== '.' && !trackedDirs.has(dir)) {
+      trackedDirs.add(dir);
+      dir = path.posix.dirname(dir);
     }
-    files.push(path.join(root, rel));
+    if (normRel.endsWith('.md')) {
+      if (normRel.startsWith('Tests/') || normRel.startsWith('benchmark/') || normRel.startsWith('web-renderer/test/')) {
+        continue;
+      }
+      files.push(path.join(root, normRel));
+    }
   }
 }
 
@@ -150,14 +162,37 @@ for (const filePath of files) {
     const candidate = decoded.startsWith('/')
       ? path.resolve(root, decoded.slice(1))
       : path.resolve(baseDir, decoded);
-    if (!fs.existsSync(candidate)) {
+    if (trackedMode) {
+      // B12-40: Default tracked-document mode requires normalized relative targets to remain inside
+      // the repository AND exist in the tracked file/directory inventory (never accepting sibling
+      // checkouts or ignored generated build artifacts).
+      const relTarget = path.relative(root, candidate).split(path.sep).join('/');
+      const escapesRepo = relTarget === '..' || relTarget.startsWith('../') || path.isAbsolute(relTarget);
+      const normTarget = relTarget === '.' ? '' : relTarget;
       const loc = line ? `${relDisplay}:${line}` : relDisplay;
-      process.stderr.write(`[link-check] MISSING: ${loc} -> ${href}\n`);
-      failures++;
-    } else if (requiresDir && !fs.statSync(candidate).isDirectory()) {
-      const loc = line ? `${relDisplay}:${line}` : relDisplay;
-      process.stderr.write(`[link-check] NOT A DIRECTORY: ${loc} -> ${href}\n`);
-      failures++;
+      if (escapesRepo) {
+        process.stderr.write(`[link-check] OUTSIDE REPO: ${loc} -> ${href}\n`);
+        failures++;
+      } else if (requiresDir) {
+        if (!trackedDirs.has(normTarget)) {
+          const kind = trackedFiles.has(normTarget) ? 'NOT A DIRECTORY' : 'MISSING (UNTRACKED)';
+          process.stderr.write(`[link-check] ${kind}: ${loc} -> ${href}\n`);
+          failures++;
+        }
+      } else if (!trackedFiles.has(normTarget) && !trackedDirs.has(normTarget)) {
+        process.stderr.write(`[link-check] MISSING (UNTRACKED): ${loc} -> ${href}\n`);
+        failures++;
+      }
+    } else {
+      if (!fs.existsSync(candidate)) {
+        const loc = line ? `${relDisplay}:${line}` : relDisplay;
+        process.stderr.write(`[link-check] MISSING: ${loc} -> ${href}\n`);
+        failures++;
+      } else if (requiresDir && !fs.statSync(candidate).isDirectory()) {
+        const loc = line ? `${relDisplay}:${line}` : relDisplay;
+        process.stderr.write(`[link-check] NOT A DIRECTORY: ${loc} -> ${href}\n`);
+        failures++;
+      }
     }
   }
 }

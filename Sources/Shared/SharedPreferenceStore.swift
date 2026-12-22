@@ -77,6 +77,7 @@ public class SharedPreferenceStore {
     private let alwaysReload: Bool
 
     /// Test hooks to deterministically exercise simultaneous two-writer merge ordering, I/O errors, and reader races.
+    var beforeLockAcquireInSynchronize: (() -> Void)?
     var beforeDiskReadInSynchronize: (() -> Void)?
     var afterDiskReadBeforeWriteInSynchronize: (() -> Void)?
     var afterDiskReadBeforeFingerprintCapture: (() -> Void)?
@@ -657,6 +658,7 @@ public class SharedPreferenceStore {
             return true
         }
 
+        beforeLockAcquireInSynchronize?()
         return withFileWriteLock {
             beforeDiskReadInSynchronize?()
             // Re-read the latest on-disk plist under the cross-process lock using a throwing read so

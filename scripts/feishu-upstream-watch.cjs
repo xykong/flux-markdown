@@ -103,37 +103,72 @@ function writeFileAtomic(file, content) {
  *   'cleared'  - pending record was resolved and removed
  *   'replay'   - structured pending record is preserved intact for verbatim retry delivery
  */
-function hasValidCursorTransition(pending) {
-  if (!pending || typeof pending !== 'object') return false;
+// B12-39: Validate and canonicalize structured pending transitions as strictly as legacy cursors:
+// require EXACTLY ONE complete transition (metadata OR commentId+valid ISO-8601 updatedAt) before
+// sending, replaying, or clearing, and retain malformed pending evidence for recovery.
+function parseCanonicalCursorTransition(pending) {
+  if (!pending || typeof pending !== 'object') return null;
   const ns = pending.nextState;
-  if (!ns || typeof ns !== 'object') return false;
-  const hasMeta = typeof ns.metadata === 'string' && ns.metadata.length > 0;
-  const hasComment =
-    (typeof ns.commentId === 'string' || typeof ns.commentId === 'number') &&
-    String(ns.commentId).trim().length > 0 &&
-    typeof ns.updatedAt === 'string' &&
-    ns.updatedAt.trim().length > 0;
-  return hasMeta || hasComment;
+  if (!ns || typeof ns !== 'object') return null;
+  const hasMetaKey = ns.metadata !== undefined;
+  const hasCommentKey = ns.commentId !== undefined || ns.updatedAt !== undefined;
+  if (hasMetaKey === hasCommentKey) return null; // must have exactly one transition type
+  const target = pending.url || 'pending';
+  if (hasMetaKey) {
+    if (typeof ns.metadata !== 'string' || !ns.metadata.trim()) return null;
+    try {
+      const canonicalMeta = parseCanonicalMetadataCursor(ns.metadata);
+      return { kind: 'metadata', metadata: canonicalMeta };
+    } catch {
+      return null;
+    }
+  }
+  const rawCommentId = (typeof ns.commentId === 'string' || typeof ns.commentId === 'number')
+    ? String(ns.commentId).trim()
+    : '';
+  if (!/^\d+$/.test(rawCommentId)) return null;
+  if (typeof ns.updatedAt !== 'string' || !ns.updatedAt.trim()) return null;
+  try {
+    const canonicalUpdatedAt = normalizeIsoTimestamp(ns.updatedAt.trim(), target);
+    return { kind: 'comment', commentId: rawCommentId, updatedAt: canonicalUpdatedAt };
+  } catch {
+    return null;
+  }
+}
+
+function hasValidCursorTransition(pending) {
+  return parseCanonicalCursorTransition(pending) !== null;
 }
 
 function resolvePendingIfRequested(state, issue, comments, save, resolvePending, legacyCursor = '') {
   if (!state.pending) return 'none';
   const action = String(resolvePending || '').trim().toLowerCase();
   const isStructured = typeof state.pending === 'object' && typeof state.pending.text === 'string' && state.pending.text.length > 0;
-  const hasNextState = hasValidCursorTransition(state.pending);
+  const canonicalTransition = parseCanonicalCursorTransition(state.pending);
+  const hasNextState = canonicalTransition !== null;
+  const hasRawNextState = typeof state.pending === 'object' && state.pending !== null && state.pending.nextState !== undefined;
   const target = typeof state.pending === 'string' ? state.pending : (state.pending?.url || 'unknown');
   if (!action || action === 'none') {
     throw new Error(`Delivery pending manual verification: ${target}`);
   }
   if (action === 'delivered') {
     if (hasNextState) {
-      if (state.pending.nextState.metadata !== undefined) state.metadata = state.pending.nextState.metadata;
-      if (state.pending.nextState.commentId !== undefined) {
-        state.comments[state.pending.nextState.commentId] = state.pending.nextState.updatedAt;
+      if (canonicalTransition.kind === 'metadata') {
+        state.metadata = canonicalTransition.metadata;
+      } else {
+        if (!state.comments || typeof state.comments !== 'object') state.comments = {};
+        state.comments[canonicalTransition.commentId] = canonicalTransition.updatedAt;
       }
       delete state.pending;
       save();
       return 'cleared';
+    }
+    if (hasRawNextState && !String(legacyCursor || '').trim()) {
+      throw new Error(
+        `Structured pending record (${target}) has a malformed cursor transition (nextState); ` +
+        `retaining pending record for recovery. Supply an explicit legacy_cursor with resolve_pending=delivered ` +
+        `or use resolve_pending=reprepare after manual verification.`
+      );
     }
     // Legacy URL-only pending record (lacking nextState): require explicit cursor confirmation
     // so marking delivered can NEVER silently clear and re-send the same item (P2-13).
@@ -272,6 +307,9 @@ async function queryAuthoritativeMaxGeneration({ github, context }) {
   }
   try {
     let maxGeneration = 0;
+    let expiredMaxGeneration = 0;
+    let activeCount = 0;
+    let expiredCount = 0;
     let latestArtifact = null;
     const listFn = github.rest.actions.listArtifactsForRepo;
     let artifacts = [];
@@ -290,18 +328,32 @@ async function queryAuthoritativeMaxGeneration({ github, context }) {
       artifacts = resp?.data?.artifacts || [];
     }
     for (const art of artifacts) {
-      if (!art || art.expired) continue;
+      if (!art) continue;
       const m = String(art.name || '').match(GENERATION_ARTIFACT_RE);
       if (!m) continue;
       const gen = Number.parseInt(m[1], 10);
-      if (Number.isInteger(gen) && gen > maxGeneration) {
+      if (!Number.isInteger(gen) || gen <= 0) continue;
+      if (art.expired) {
+        expiredCount += 1;
+        if (gen > expiredMaxGeneration) expiredMaxGeneration = gen;
+        continue;
+      }
+      activeCount += 1;
+      if (gen > maxGeneration) {
         maxGeneration = gen;
         latestArtifact = art.name;
       }
     }
-    return { known: true, maxGeneration, latestArtifact };
+    return {
+      known: true,
+      maxGeneration,
+      expiredMaxGeneration,
+      activeCount,
+      expiredCount,
+      latestArtifact,
+    };
   } catch (err) {
-    return { known: false, maxGeneration: 0, reason: err?.message || String(err) };
+    return { known: false, maxGeneration: 0, expiredMaxGeneration: 0, activeCount: 0, expiredCount: 0, reason: err?.message || String(err) };
   }
 }
 
@@ -323,6 +375,10 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   const restoredFromV1 = Boolean(options.restoredFromV1);
   const authGen = options.authoritativeGeneration || null;
   const authMax = (authGen && authGen.known && Number.isInteger(authGen.maxGeneration)) ? authGen.maxGeneration : 0;
+  const authExpiredMax = (authGen && authGen.known && Number.isInteger(authGen.expiredMaxGeneration)) ? authGen.expiredMaxGeneration : 0;
+  const authExpiredCount = (authGen && authGen.known && Number.isInteger(authGen.expiredCount)) ? authGen.expiredCount : 0;
+  const restoredGen = Number.isInteger(state.generation) && state.generation >= 0 ? state.generation : 0;
+  const isEstablishedWatcher = Boolean(state.version) || restoredGen > 0 || restoredFromV1 || authExpiredCount > 0 || authExpiredMax > 0;
 
   if (authGen) {
     if (!authGen.known && (!allowBaselineInit || Boolean(state.version))) {
@@ -333,8 +389,17 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
           : `refusing automatic delivery to prevent replay. Re-run with initialize_baseline=true after manual verification.`)
       );
     }
+    // B12-24: Distinguish an empty/all-expired generation inventory for an established watcher
+    // from an initial bootstrap! If no active generation artifact exists while state was restored
+    // or prior artifacts expired, refuse automatic delivery until explicit reconciliation.
+    if (authGen.known && authMax === 0 && isEstablishedWatcher && !allowBaselineInit) {
+      throw new Error(
+        `Authoritative generation inventory is empty or all-expired (expiredCount=${authExpiredCount}, restoredGeneration=${restoredGen}) ` +
+        `for an established watcher; refusing automatic delivery without a verified authoritative generation floor. ` +
+        `Re-run with initialize_baseline=true after verifying Feishu.`
+      );
+    }
     if (authGen.known && authMax > 0) {
-      const restoredGen = Number.isInteger(state.generation) && state.generation >= 0 ? state.generation : 0;
       if (restoredGen < authMax && !allowBaselineInit) {
         throw new Error(
           `Restored cache snapshot generation (${restoredGen}) is behind authoritative latest generation (${authMax}); ` +
@@ -345,6 +410,7 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     }
   }
 
+  const effectiveFloor = Math.max(authMax, authExpiredMax);
   const pendingAction = resolvePendingIfRequested(
     state,
     issue,
@@ -355,19 +421,23 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   );
 
   if (pendingAction === 'replay') {
-    advanceGeneration(state, authMax);
+    advanceGeneration(state, effectiveFloor);
     save();
     return { status: 'pending-retrying', hasPending: true, url: state.pending.url, generation: state.generation };
   }
 
-  if (!state.version || (allowBaselineInit && authMax > 0 && (Number.isInteger(state.generation) ? state.generation : 0) < authMax)) {
+  const needsReconcileBaseline = allowBaselineInit && (
+    (authMax > 0 && restoredGen < authMax)
+    || (authGen && authGen.known && authMax === 0 && isEstablishedWatcher)
+  );
+  if (!state.version || needsReconcileBaseline) {
     if (!allowBaselineInit) {
       throw new Error('Upstream watch state missing (possible cache eviction); refusing silent baseline reset. Re-run with initialize_baseline=true after manual verification.');
     }
     delete state.pending;
     Object.assign(state, {
       version: 1,
-      generation: advanceGeneration(state, authMax),
+      generation: advanceGeneration(state, effectiveFloor),
       metadata: metadata(issue),
       comments: Object.fromEntries(comments.map(c => [c.id, c.updated_at])),
     });
@@ -431,7 +501,8 @@ async function deliverPending(state, send, save) {
   if (!state.pending || typeof state.pending !== 'object' || !state.pending.text) {
     throw new Error('No prepared pending delivery found');
   }
-  if (!hasValidCursorTransition(state.pending)) {
+  const canonicalTransition = parseCanonicalCursorTransition(state.pending);
+  if (!canonicalTransition) {
     throw new Error(
       `Pending delivery (${state.pending.url || 'unknown'}) lacks a valid cursor transition (nextState); ` +
       `refusing to send without advancing cursor. Use resolve_pending=reprepare or resolve_pending=delivered with legacy_cursor.`
@@ -439,9 +510,11 @@ async function deliverPending(state, send, save) {
   }
   const pending = state.pending;
   await send(pending.text, pending);
-  if (pending.nextState.metadata !== undefined) state.metadata = pending.nextState.metadata;
-  if (pending.nextState.commentId !== undefined) {
-    state.comments[String(pending.nextState.commentId)] = pending.nextState.updatedAt;
+  if (canonicalTransition.kind === 'metadata') {
+    state.metadata = canonicalTransition.metadata;
+  } else {
+    if (!state.comments || typeof state.comments !== 'object') state.comments = {};
+    state.comments[canonicalTransition.commentId] = canonicalTransition.updatedAt;
   }
   delete state.pending;
   advanceGeneration(state);

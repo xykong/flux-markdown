@@ -152,6 +152,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     var onClose: (() -> Void)?
     /// Test hook invoked on the background verification queue before returning to MainActor (H03).
     var beforeVerifyCompleteForTesting: (() -> Void)?
+    /// Test hook invoked when the terminal MainActor continuation of `verifyReviewedPackageAndUpload` finishes (B12-51).
+    var onVerifyMainPathCompletedForTesting: (() -> Void)?
     /// Test hook observing whether `FeedbackAttachmentJob.prepare` ran off the main thread (S5-28/H5-12).
     var onPrepareThreadForTesting: ((Bool) -> Void)?
     /// Test hook observing whether persisted attachment job/ZIP reads ran off the main thread (Q9-17).
@@ -1154,6 +1156,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         activeVerifyToken = verifyToken
         let capturedRevGen = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: draft.incident.id)
         let beforeCompleteHook = beforeVerifyCompleteForTesting
+        let onMainCompletedHook = onVerifyMainPathCompletedForTesting
 
         let snapshot = IncidentDraft(draft.incident)
         snapshot.notes = consent.notes
@@ -1222,6 +1225,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     if !adoptedRebuiltURL, let tempURL = rebuiltTempURL {
                         IncidentDraft.retireTemporaryAttachment(at: tempURL)
                     }
+                    onMainCompletedHook?()
                 }
                 guard let self, !self.isClosed else { return }
                 guard self.activeVerifyToken == verifyToken else { return }

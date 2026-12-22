@@ -41,7 +41,7 @@ test('status, labels and edited comments trigger updates', async () => {
   await reconcile(
     state,
     { ...issue, state: 'closed', labels: [] },
-    [{ ...comment, updated_at: 'later', body: 'edited' }],
+    [{ ...comment, updated_at: '2026-11-12T00:05:00Z', body: 'edited' }],
     send,
     () => {}
   );
@@ -545,4 +545,99 @@ test('stale prefix-cache restore behind authoritative generation blocks replay u
     /refusing delivery or recovery on restored cursor/i
   );
   assert.equal(outageRetry.pending, undefined, 'Outage + stale cursor + initialize_baseline must never queue a pending webhook');
+});
+
+test('B12-24: established watcher rejects empty or all-expired authoritative generation inventory until explicit reconciliation', async () => {
+  const { queryAuthoritativeMaxGeneration } = require('../feishu-upstream-watch.cjs');
+  // 1. All-expired inventory query distinguishes expiredCount > 0 from fresh bootstrap.
+  const expiredAuth = await queryAuthoritativeMaxGeneration({
+    github: {
+      rest: {
+        actions: {
+          listArtifactsForRepo: async () => ({
+            data: {
+              artifacts: [
+                { name: 'upstream-5412-gen-2-pending-1-1', expired: true },
+                { name: 'upstream-5412-gen-3-committed-1-1', expired: true },
+              ],
+            },
+          }),
+        },
+      },
+    },
+    context: { repo: { owner: 'xykong', repo: 'flux-markdown' } },
+  });
+  assert.equal(expiredAuth.known, true);
+  assert.equal(expiredAuth.maxGeneration, 0);
+  assert.equal(expiredAuth.expiredCount, 2);
+  assert.equal(expiredAuth.expiredMaxGeneration, 3);
+
+  // 2. Established watcher with restored generation 1 and EMPTY generation inventory MUST fail closed!
+  const staleState = { version: 1, generation: 1, metadata: JSON.stringify({ state: 'open', labels: ['hosting-request'], title: 'Hosting request' }), comments: {} };
+  assert.throws(
+    () => prepareNextDelivery(structuredClone(staleState), issue, [comment], () => {}, {
+      allowBaselineInit: false,
+      authoritativeGeneration: { known: true, maxGeneration: 0, activeCount: 0, expiredCount: 0, expiredMaxGeneration: 0 },
+    }),
+    /empty or all-expired/i
+  );
+
+  // 3. Established watcher with all-expired artifacts also fails closed!
+  assert.throws(
+    () => prepareNextDelivery(structuredClone(staleState), issue, [comment], () => {}, {
+      allowBaselineInit: false,
+      authoritativeGeneration: expiredAuth,
+    }),
+    /empty or all-expired/i
+  );
+
+  // 4. Explicit initialize_baseline=true reconciles above expiredMaxGeneration without re-queuing!
+  const reconciled = structuredClone(staleState);
+  const res = prepareNextDelivery(reconciled, issue, [comment], () => {}, {
+    allowBaselineInit: true,
+    authoritativeGeneration: expiredAuth,
+  });
+  assert.equal(res.status, 'baseline-initialized');
+  assert.equal(res.hasPending, false);
+  assert.equal(reconciled.generation, 4);
+  assert.equal(reconciled.comments['1'], comment.updated_at);
+});
+
+test('B12-39: malformed structured pending updatedAt is rejected without clearing pending or advancing cursor', async () => {
+  const malformedState = {
+    version: 1,
+    generation: 2,
+    metadata: JSON.stringify({ state: 'open', labels: ['hosting-request'], title: 'Hosting request' }),
+    comments: {},
+    pending: {
+      url: comment.html_url,
+      text: 'Comment pending',
+      nextState: { commentId: '1', updatedAt: 'unknown' },
+    },
+  };
+  assert.throws(
+    () => prepareNextDelivery(malformedState, issue, [comment], () => {}, { resolvePending: 'delivered' }),
+    /malformed cursor transition/i
+  );
+  assert.ok(malformedState.pending, 'Malformed structured pending must be retained for recovery');
+  assert.equal(malformedState.comments['1'], undefined);
+
+  await assert.rejects(
+    deliverPending(malformedState, async () => { throw new Error('must not send'); }, () => {}),
+    /lacks a valid cursor transition/i
+  );
+  assert.ok(malformedState.pending);
+
+  // Valid non-Z ISO timestamp is canonicalized to UTC Z on delivered clear!
+  const tzState = {};
+  prepareNextDelivery(tzState, issue, [], () => {}, { allowBaselineInit: true });
+  tzState.pending = {
+    url: comment.html_url,
+    text: 'Comment pending',
+    nextState: { commentId: '1', updatedAt: '2026-11-12T08:00:00+08:00' },
+  };
+  const res = prepareNextDelivery(tzState, issue, [comment], () => {}, { resolvePending: 'delivered' });
+  assert.equal(res.status, 'up-to-date');
+  assert.equal(tzState.pending, undefined);
+  assert.equal(tzState.comments['1'], '2026-11-12T00:00:00Z');
 });

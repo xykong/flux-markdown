@@ -104,6 +104,40 @@ def _run_openssl_verify(openssl_bin: str, payload_path: Path, sig: bytes, pub: b
         return res.returncode, (res.stdout + "\n" + res.stderr).strip()
 
 
+def _classify_openssl_failure(rc: int, detail: str) -> str:
+    """Distinguish confirmed Ed25519 signature mismatch ('invalid') from backend/I/O/tool errors ('error') (B12-48)."""
+    detail_lower = detail.lower()
+    io_or_tool_error = (
+        rc != 1
+        or any(
+            tok in detail_lower
+            for tok in (
+                "unknown option",
+                "unsupported",
+                "could not allocate",
+                "no such file",
+                "permission denied",
+                "error reading",
+                "cannot open",
+                "unable to load",
+                "i/o error",
+                "input/output error",
+                "is a directory",
+                "usage:",
+            )
+        )
+    )
+    confirmed_mismatch = (
+        rc == 1
+        and not io_or_tool_error
+        and (
+            "signature verification failure" in detail_lower
+            or "verification failure" in detail_lower
+        )
+    )
+    return "invalid" if confirmed_mismatch else "error"
+
+
 def _preflight_openssl(openssl_bin: str) -> bool:
     if not openssl_bin or not Path(openssl_bin).is_file() or not os.access(openssl_bin, os.X_OK):
         return False
@@ -121,10 +155,11 @@ def _preflight_openssl(openssl_bin: str) -> bool:
             rc, _ = _run_openssl_verify(openssl_bin, probe_payload, RFC8032_SIG, RFC8032_PUB)
             if rc != 0:
                 return False
-            # Negative control: mutated signature must fail.
+            # B12-48: Require an explicit signature verification failure (NOT a generic tool/I/O error)
+            # on the mutated RFC 8032 negative-control vector!
             bad_sig = bytes([RFC8032_SIG[0] ^ 0xFF]) + RFC8032_SIG[1:]
-            bad_rc, _ = _run_openssl_verify(openssl_bin, probe_payload, bad_sig, RFC8032_PUB)
-            return bad_rc != 0
+            bad_rc, bad_detail = _run_openssl_verify(openssl_bin, probe_payload, bad_sig, RFC8032_PUB)
+            return bad_rc != 0 and _classify_openssl_failure(bad_rc, bad_detail) == "invalid"
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -199,36 +234,7 @@ def verify(payload_path: Path, sig_b64: str, pub_b64: str, backend: str = "auto"
                     return 2
                 if rc == 0:
                     return 0
-                detail_lower = detail.lower()
-                io_or_tool_error = (
-                    rc != 1
-                    or any(
-                        tok in detail_lower
-                        for tok in (
-                            "unknown option",
-                            "unsupported",
-                            "could not allocate",
-                            "no such file",
-                            "permission denied",
-                            "error reading",
-                            "cannot open",
-                            "unable to load",
-                            "i/o error",
-                            "input/output error",
-                            "is a directory",
-                            "usage:",
-                        )
-                    )
-                )
-                confirmed_mismatch = (
-                    rc == 1
-                    and not io_or_tool_error
-                    and (
-                        "signature verification failure" in detail_lower
-                        or "verification failure" in detail_lower
-                    )
-                )
-                if confirmed_mismatch:
+                if _classify_openssl_failure(rc, detail) == "invalid":
                     sys.stderr.write("VERIFICATION_RESULT=INVALID\n")
                     return 1
                 sys.stderr.write(f"OpenSSL backend error ({candidate}, rc={rc}): {detail}\n")

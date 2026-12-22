@@ -893,6 +893,35 @@ test('B7-22: label-merged-pr excludes lazy blockquotes, >=5-space list code, HTM
   assert.deepEqual(await runBody('![Fixes #13][]\n\n[fixes #13]: image.png'), []);
   assert.deepEqual(await runBody('[Fixes #14]\n\n[fixes #14]: https://example.org'), [14]);
 
+  // B12-22: Multiline double-quoted, single-quoted, and parenthesized reference titles are metadata
+  // and must NOT emit prose, while a real positive reference in the same PR body IS labeled.
+  assert.deepEqual(
+    await runBody(
+      '[g1]: manual.md "Example\nFixes #42\ncontinued"\n\n' +
+      "[g2]: manual.md 'Example\nFixes #43\ncontinued'\n\n" +
+      '[g3]: manual.md (Example\nFixes #44\ncontinued)\n\n' +
+      'Fixes #91'
+    ),
+    [91]
+  );
+
+  // B12-23: Clause-local negation with common intervening adverbs ("does not currently fix #42")
+  // skips #42 while still labeling a later affirmative reference in the same sentence!
+  assert.deepEqual(
+    await runBody('This does not currently fix #42, but it resolves #92.'),
+    [92]
+  );
+  assert.deepEqual(
+    await runBody('Does not properly fix #45; still tracks #93.'),
+    [93]
+  );
+
+  // B12-38: Undefined full/collapsed reference labels keep literal visible text (so #94 IS labeled),
+  // whereas defined full reference labels suppress image/ref metadata.
+  assert.deepEqual(await runBody('[context][Fixes #94]'), [94]);
+  assert.deepEqual(await runBody('![alt][Fixes #95]'), [95]);
+  assert.deepEqual(await runBody('![alt][defined-img]\n\n[defined-img]: img.png'), []);
+
   // B10-21: Defined shortcut reference links strip their brackets through visible-label extraction
   // so `Does [not] fix #42` preserves negation and `Fixes [#42]` extracts `#42`.
   assert.deepEqual(await runBody('Does [not] fix #42\n\n[not]: guide.md'), []);

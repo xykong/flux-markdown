@@ -35,6 +35,9 @@ staged_object_id=""
 repair_started=false
 install_completed=false
 signal_exit=0
+keep_work_on_exit=false
+unresolved_child_ownership=false
+lock_unresolved_file="$app_dir/.flux-install.unresolved-owner"
 ql_domain="com.apple.preferences.extensions.QuickLook"
 ql_snap_plist=""
 ql_snapshot_state="failed"
@@ -47,9 +50,20 @@ ql_election_snap=""
 initial_target_state="absent"
 initial_target_id=""
 
-# Verify an existing destination path is a genuine FluxMarkdown bundle before moving it to
-# previous.app and record its exact absence or dev:ino identity so an unrelated directory or
-# replacement arriving during staging is NEVER moved or discarded (B10-01, B11-01).
+validate_flux_bundle_at_path() {
+    local bundle_path="$1"
+    if [ -L "$bundle_path" ] || [ ! -d "$bundle_path" ]; then
+        return 1
+    fi
+    if [ ! -f "$bundle_path/Contents/Info.plist" ] || [ ! -x "$bundle_path/Contents/MacOS/FluxMarkdown" ]; then
+        return 1
+    fi
+    local bid=""
+    bid=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle_path/Contents/Info.plist" 2>/dev/null || true)
+    [ "$bid" = 'com.xykong.Markdown' ]
+}
+
+# Capture directory dev:ino BEFORE validation and require it to match AFTER validation (B10-01, B11-01, B12-03).
 verify_replaceable_target() {
     local dst="$1"
     initial_target_state="absent"
@@ -65,6 +79,12 @@ verify_replaceable_target() {
         printf 'Refusing to replace existing non-bundle file at %s; move or remove it manually and retry.\n' "$dst" >&2
         return 1
     fi
+    local pre_id="" post_id=""
+    pre_id=$(/usr/bin/stat -f '%d:%i' "$dst" 2>/dev/null || true)
+    if [ -z "$pre_id" ]; then
+        printf 'Refusing to replace %s because its file identity could not be read.\n' "$dst" >&2
+        return 1
+    fi
     if [ ! -f "$dst/Contents/Info.plist" ] || [ ! -x "$dst/Contents/MacOS/FluxMarkdown" ]; then
         printf 'Refusing to replace unrelated directory at %s (missing FluxMarkdown bundle contents); move or remove it manually and retry.\n' "$dst" >&2
         return 1
@@ -75,39 +95,66 @@ verify_replaceable_target() {
         printf 'Refusing to replace unrelated bundle at %s (CFBundleIdentifier=%s); move or remove it manually and retry.\n' "$dst" "${existing_id:-unknown}" >&2
         return 1
     fi
-    initial_target_id=$(/usr/bin/stat -f '%d:%i' "$dst" 2>/dev/null || true)
-    if [ -z "$initial_target_id" ]; then
-        printf 'Refusing to replace %s because its file identity could not be read.\n' "$dst" >&2
+    post_id=$(/usr/bin/stat -f '%d:%i' "$dst" 2>/dev/null || true)
+    if [ -z "$post_id" ] || [ "$post_id" != "$pre_id" ]; then
+        printf 'Refusing to replace %s because its directory identity changed during validation (%s -> %s).\n' "$dst" "$pre_id" "${post_id:-absent}" >&2
         return 1
     fi
+    initial_target_id="$pre_id"
     initial_target_state="present"
     return 0
 }
 
-# Bounded command helper using CLOCK_MONOTONIC: enforces timeout, escalates SIGTERM -> SIGKILL
-# strictly against the owned child PID, reaps before returning, and exits 125 if child ownership
-# remains unresolved so callers stop further writes before releasing the lock (B10-17, B11-05, B11-06).
-run_bounded_cmd() {
+# Bounded command helper using CLOCK_MONOTONIC: tracks BOTH leader PID reaping AND full
+# process-group quiescence through SIGTERM -> SIGKILL escalation, returning 125 and persisting
+# unresolved-ownership state whenever any process-group member survives (B10-17, B11-05, B11-06, B12-08, B12-09).
+run_bounded_cmd_streams() {
     local timeout_sec="${FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS:-15}"
     local out_file="$1"
-    shift
-    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
-        my ($timeout, $out_path, @cmd) = @ARGV;
+    local err_file="$2"
+    shift 2
+    local rc=0
+    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h,:errno_h -e '
+        my ($timeout, $out_path, $err_path, $unresolved_path, @cmd) = @ARGV;
         $timeout = 15 unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout > 0 && $timeout <= 120;
+        my $orig_ppid = getppid();
         my $pid = fork();
         die "fork failed: $!\n" unless defined $pid;
         if ($pid == 0) {
+            POSIX::close(9);
             POSIX::setpgid(0, 0);
             open(STDOUT, ">", $out_path) or exit 127;
-            open(STDERR, ">&STDOUT") or exit 127;
+            if (defined $err_path && length($err_path) && $err_path ne $out_path) {
+                open(STDERR, ">", $err_path) or exit 127;
+            } else {
+                open(STDERR, ">&STDOUT") or exit 127;
+            }
             exec { $cmd[0] } @cmd;
             exit 127;
         }
+        POSIX::setpgid($pid, $pid);
         my $now = sub { clock_gettime(CLOCK_MONOTONIC) };
+        my $group_alive = sub {
+            $! = 0;
+            my $res = kill(0, -$pid);
+            return 1 if $res > 0;
+            return 1 if $! == POSIX::EPERM;
+            return 0;
+        };
+        my $record_unresolved = sub {
+            if (defined $unresolved_path && length($unresolved_path)) {
+                if (open(my $uf, ">", "$unresolved_path.tmp.$$")) {
+                    print $uf "$pid\n";
+                    close($uf);
+                    rename("$unresolved_path.tmp.$$", $unresolved_path);
+                }
+            }
+        };
         my $deadline = $now->() + $timeout;
         my $reaped = 0;
         my $status = 0;
         while ($now->() < $deadline) {
+            if (getppid() != $orig_ppid) { last; }
             my $w = waitpid($pid, WNOHANG);
             if ($w == $pid) { $status = $?; $reaped = 1; last; }
             if ($w < 0) { $reaped = 1; $status = 1 << 8; last; }
@@ -118,52 +165,102 @@ run_bounded_cmd() {
             kill "TERM", $pid;
             my $term_deadline = $now->() + 1.0;
             while ($now->() < $term_deadline) {
-                my $w = waitpid($pid, WNOHANG);
-                if ($w == $pid) { $status = $?; $reaped = 1; last; }
-                if ($w < 0) { $reaped = 1; last; }
+                if (!$reaped) {
+                    my $w = waitpid($pid, WNOHANG);
+                    if ($w == $pid) { $status = $?; $reaped = 1; }
+                    elsif ($w < 0) { $reaped = 1; }
+                }
+                last if $reaped && !$group_alive->();
                 sleep 0.05;
             }
-            if (!$reaped) {
+            if (!$reaped || $group_alive->()) {
                 kill "KILL", -$pid;
-                kill "KILL", $pid;
+                kill "KILL", $pid if !$reaped;
                 my $kill_deadline = $now->() + 5.0;
                 while ($now->() < $kill_deadline) {
-                    my $w = waitpid($pid, WNOHANG);
-                    if ($w == $pid) { $status = $?; $reaped = 1; last; }
-                    if ($w < 0) { $reaped = 1; last; }
+                    if (!$reaped) {
+                        my $w = waitpid($pid, WNOHANG);
+                        if ($w == $pid) { $status = $?; $reaped = 1; }
+                        elsif ($w < 0) { $reaped = 1; }
+                    }
+                    last if $reaped && !$group_alive->();
                     sleep 0.05;
                 }
             }
-            exit($reaped ? 124 : 125);
+            if (!$reaped || $group_alive->()) {
+                $record_unresolved->();
+                exit 125;
+            }
+            exit 124;
+        }
+        if ($group_alive->()) {
+            my $grace = $now->() + 0.5;
+            while ($now->() < $grace && $group_alive->()) { sleep 0.02; }
+            if ($group_alive->()) {
+                kill "TERM", -$pid;
+                my $td = $now->() + 1.0;
+                while ($now->() < $td && $group_alive->()) { sleep 0.05; }
+                if ($group_alive->()) {
+                    kill "KILL", -$pid;
+                    my $kd = $now->() + 5.0;
+                    while ($now->() < $kd && $group_alive->()) { sleep 0.05; }
+                }
+                if ($group_alive->()) {
+                    $record_unresolved->();
+                    exit 125;
+                }
+            }
         }
         if (($status & 127) != 0) {
             exit(128 + ($status & 127));
         }
         exit($status >> 8);
-    ' "$timeout_sec" "$out_file" "$@"
+    ' "$timeout_sec" "$out_file" "$err_file" "$lock_unresolved_file" "$@" || rc=$?
+    if [ "$rc" -eq 125 ]; then
+        unresolved_child_ownership=true
+        keep_work_on_exit=true
+    fi
+    return "$rc"
 }
 
+run_bounded_cmd() {
+    local out_file="$1"
+    shift
+    run_bounded_cmd_streams "$out_file" "$out_file" "$@"
+}
+
+# Parse complete identifier and exact canonical path fields without substring or all-row fallback (B12-06).
 parse_ql_election_output() {
     local output="$1"
     local expected_ext="${2:-}"
-    /usr/bin/perl -e '
+    /usr/bin/perl -MCwd=abs_path -MFile::Spec -e '
         my ($out, $ext) = @ARGV;
-        my @lines = grep { index($_, "com.xykong.Markdown.QuickLook") >= 0 } split(/\r?\n/, $out);
+        my $tid = "com.xykong.Markdown.QuickLook";
+        my @lines = grep { /^\s*(?:[+\-!?]\s*)?\Q$tid\E(?:$|\(|\s)/ } split(/\r?\n/, $out);
         if (!@lines) { print "absent"; exit 0; }
+        my $exp_norm = (defined $ext && length $ext) ? File::Spec->canonpath($ext) : "";
+        my $exp_canon = (defined $ext && length $ext) ? (abs_path($ext) // $exp_norm) : "";
         my @chosen = ();
-        if (defined $ext && length $ext) {
-            @chosen = grep { index($_, $ext) >= 0 } @lines;
+        for my $line (@lines) {
+            next unless $line =~ /(?:^|\s)(\/.*)$/;
+            my $raw_p = $1;
+            $raw_p =~ s/\s+$//;
+            my $p_norm = File::Spec->canonpath($raw_p);
+            my $p_canon = abs_path($raw_p) // $p_norm;
+            if ($p_norm eq $exp_norm || $p_canon eq $exp_canon) {
+                push @chosen, $line;
+            }
         }
-        @chosen = @lines unless @chosen;
-        my ($has_disabled, $has_enabled) = (0, 0);
+        if (!@chosen) { print "unmatched"; exit 0; }
+        my %states = ();
         for my $line (@chosen) {
-            if ($line =~ /^\s*-/) { $has_disabled = 1; }
-            elsif ($line =~ /^\s*\+/) { $has_enabled = 1; }
+            if ($line =~ /^\s*-/) { $states{disabled} = 1; }
+            elsif ($line =~ /^\s*\+/) { $states{enabled} = 1; }
+            else { $states{default} = 1; }
         }
-        if ($has_disabled && !$has_enabled) { print "disabled"; }
-        elsif ($has_enabled && !$has_disabled) { print "enabled"; }
-        elsif ($has_disabled) { print "disabled"; }
-        else { print "default"; }
+        my @keys = keys %states;
+        if (@keys > 1) { print "ambiguous"; exit 0; }
+        print $keys[0];
     ' "$output" "$expected_ext"
 }
 
@@ -180,12 +277,15 @@ snapshot_ql_election() {
     fi
     rm -f "$pk_out_file" || true
     printf '{"priorElection":"%s"}\n' "$ql_prior_election" > "$ql_election_snap"
+    if [ "$pk_rc" -eq 125 ]; then
+        return 125
+    fi
 }
 
 restore_ql_election_if_changed() {
     local ledger_file="$work/ql-changes.json"
-    # Require explicit ledger evidence before reversing Quick Look election so an independent user
-    # enable during staging is NEVER undone when repair fails before writing election (B11-03, H11-28).
+    # Require explicit, typed ledger evidence before reversing Quick Look election so an independent
+    # user enable or incomplete legacy record never silently flips election (B11-03, H11-28, B12-07, B12-34).
     if [ ! -f "$ledger_file" ]; then
         return 0
     fi
@@ -196,13 +296,24 @@ function run(argv) {
     var d = $.NSData.dataWithContentsOfFile(argv[0]);
     if (!d || d.isNil()) return 'corrupt';
     var j = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding)));
-    if (typeof j.pluginElectionRollbackState === 'string') {
-        if (j.pluginElectionRollbackState === 'retired' || j.pluginElectionRollbackState === 'not-needed') return 'retired';
-        if (j.pluginElectionRollbackState === 'pending') return 'wrote:' + (typeof j.priorPluginElection === 'string' ? j.priorPluginElection : 'disabled');
-        if (j.pluginElectionRollbackState === 'unknown') return 'unknown';
+    if (!j || typeof j !== 'object') return 'corrupt';
+    var validPrior = (j.priorPluginElection === 'disabled' || j.priorPluginElection === 'default');
+    var st = j.pluginElectionRollbackState;
+    if (typeof st === 'string') {
+        if (st === 'retired' || st === 'not-needed') {
+            if (j.wrotePluginElection === true && st === 'not-needed') return 'unknown';
+            return 'retired';
+        }
+        if (st === 'pending') {
+            if (j.wrotePluginElection === true && validPrior) return 'wrote:' + j.priorPluginElection;
+            return 'unknown';
+        }
+        if (st === 'unknown') return 'unknown';
+        return 'unknown';
     }
+    if (typeof st === 'undefined' && typeof j.wrotePluginElection === 'undefined') return 'retired';
     if (j.wrotePluginElection === false) return 'retired';
-    if (j.wrotePluginElection === true && typeof j.priorPluginElection === 'string') return 'wrote:' + j.priorPluginElection;
+    if (j.wrotePluginElection === true && validPrior) return 'wrote:' + j.priorPluginElection;
     return 'unknown';
 }
 JXA_ELEC
@@ -212,9 +323,21 @@ JXA_ELEC
     elif [ "$ledger_election" = "corrupt" ] || [ "$ledger_election" = "unknown" ]; then
         printf 'Warning: Quick Look election rollback state is %s; preserving evidence without blindly changing user election.\n' "$ledger_election" >&2
         return 1
-    elif [[ "$ledger_election" != wrote:disabled ]]; then
-        return 0
     fi
+    local expected_prior="" undo_flag=""
+    case "$ledger_election" in
+        wrote:disabled)
+            expected_prior="disabled"
+            undo_flag="ignore"
+            ;;
+        wrote:default)
+            expected_prior="default"
+            undo_flag="default"
+            ;;
+        *)
+            return 0
+            ;;
+    esac
     local live_file="$work/ql-election-live.out"
     local live_rc=0
     run_bounded_cmd "$live_file" "$pluginkit_bin" -m -A -D -v -i com.xykong.Markdown.QuickLook || live_rc=$?
@@ -228,16 +351,20 @@ JXA_ELEC
     rm -f "$live_file" || true
     local live_state
     live_state=$(parse_ql_election_output "$live_out" "$target/Contents/PlugIns/MarkdownPreview.appex")
-    if [ "$live_state" = "disabled" ] || [ "$live_state" != "enabled" ]; then
+    if [ "$live_state" = "unmatched" ] || [ "$live_state" = "ambiguous" ]; then
+        printf 'Warning: live Quick Look extension election for %s is %s; preserving evidence without blind rollback.\n' "$target" "$live_state" >&2
+        return 1
+    fi
+    if [ "$live_state" = "$expected_prior" ] || { [ "$expected_prior" = "default" ] && [ "$live_state" = "absent" ]; } || [ "$live_state" != "enabled" ]; then
         return 0
     fi
-    local ignore_file="$work/ql-election-ignore.out"
-    local ignore_rc=0
-    run_bounded_cmd "$ignore_file" "$pluginkit_bin" -e ignore -i com.xykong.Markdown.QuickLook || ignore_rc=$?
-    rm -f "$ignore_file" || true
-    if [ "$ignore_rc" -ne 0 ]; then
-        printf 'Warning: failed to restore disabled Quick Look extension election (rc=%s).\n' "$ignore_rc" >&2
-        return "$ignore_rc"
+    local undo_file="$work/ql-election-undo.out"
+    local undo_rc=0
+    run_bounded_cmd "$undo_file" "$pluginkit_bin" -e "$undo_flag" -i com.xykong.Markdown.QuickLook || undo_rc=$?
+    rm -f "$undo_file" || true
+    if [ "$undo_rc" -ne 0 ]; then
+        printf 'Warning: failed to restore Quick Look extension election via -e %s (rc=%s).\n' "$undo_flag" "$undo_rc" >&2
+        return "$undo_rc"
     fi
     local verify_file="$work/ql-election-verify.out"
     local verify_rc=0
@@ -251,8 +378,8 @@ JXA_ELEC
     fi
     local verified_state
     verified_state=$(parse_ql_election_output "$verify_out" "$target/Contents/PlugIns/MarkdownPreview.appex")
-    if [ "$verified_state" != "disabled" ]; then
-        printf 'Warning: Quick Look extension election readback mismatch after rollback (expected disabled, got %s).\n' "$verified_state" >&2
+    if [ "$verified_state" != "$expected_prior" ] && ! { [ "$expected_prior" = "default" ] && [ "$verified_state" = "absent" ]; }; then
+        printf 'Warning: Quick Look extension election readback mismatch after rollback (expected %s, got %s).\n' "$expected_prior" "$verified_state" >&2
         return 1
     fi
     return 0
@@ -291,12 +418,35 @@ acquire_lock() {
         return 1
     fi
     lock_acquired=true
+    if [ -f "$lock_unresolved_file" ]; then
+        if ! /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:errno_h -e '
+            my ($path, $timeout) = @ARGV;
+            open(my $fh, "<", $path) or exit 0;
+            my $pgid = <$fh>; close($fh);
+            $pgid =~ s/^\s+|\s+$//g if defined $pgid;
+            exit 0 unless defined $pgid && $pgid =~ /^\d+$/ && $pgid > 0;
+            my $dl = clock_gettime(CLOCK_MONOTONIC) + $timeout;
+            while (1) {
+                $! = 0;
+                my $alive = kill(0, -$pgid) > 0 || $! == POSIX::EPERM;
+                if (!$alive) { unlink($path); exit 0; }
+                exit 1 if clock_gettime(CLOCK_MONOTONIC) >= $dl;
+                sleep 0.05;
+            }
+        ' "$lock_unresolved_file" "$lock_timeout"; then
+            printf 'Previous installer helper process group is still active; refusing overlapping install.\n' >&2
+            release_lock
+            return 1
+        fi
+    fi
     return 0
 }
 
 release_lock() {
     if [ "$lock_acquired" = true ]; then
-        /usr/bin/perl -MFcntl=:flock -e 'open(my $fh, "+<&=", 9) && flock($fh, LOCK_UN);' 2>/dev/null || true
+        if [ "$unresolved_child_ownership" != true ]; then
+            /usr/bin/perl -MFcntl=:flock -e 'open(my $fh, "+<&=", 9) && flock($fh, LOCK_UN);' 2>/dev/null || true
+        fi
         { exec 9>&-; } 2>/dev/null || true
         lock_acquired=false
     fi
@@ -422,11 +572,13 @@ restore_ql_keys_if_changed() {
     #   ledger means zero proven preference writes; skip heuristic rollback unless legacy mode is
     #   explicitly requested via FLUX_QL_ALLOW_LEGACY_NO_LEDGER_ROLLBACK=1 (B8-10).
     if [ -f "$ledger_file" ]; then
-        /usr/bin/osascript -l JavaScript - "$defaults_bin" "$ql_domain" "$ledger_file" "$work/ql-ledger-live.plist" "$work/ql-ledger-verify.plist" <<'JXA_LEDGER'
+        local unresolved_marker="$work/.unresolved-child-ownership"
+        rm -f "$unresolved_marker" || true
+        local jxa_rc=0
+        /usr/bin/osascript -l JavaScript - "$defaults_bin" "$ql_domain" "$ledger_file" "$work/ql-ledger-live.plist" "$work/ql-ledger-verify.plist" "$unresolved_marker" "$lock_unresolved_file" <<'JXA_LEDGER' || jxa_rc=$?
 ObjC.import('Foundation');
-ObjC.bindFunction('kill', ['int', ['int', 'int']]);
 function run(argv) {
-    var defaultsBin = argv[0], domain = argv[1], ledgerPath = argv[2], livePath = argv[3], verifyPath = argv[4];
+    var defaultsBin = argv[0], domain = argv[1], ledgerPath = argv[2], livePath = argv[3], verifyPath = argv[4], unresolvedMarker = argv[5], lockUnresolvedPath = argv[6];
     var fm = $.NSFileManager.defaultManager;
     var ledgerData = $.NSData.dataWithContentsOfFile(ledgerPath);
     if (!ledgerData || ledgerData.isNil()) throw Error('Could not read change ledger');
@@ -446,10 +598,30 @@ function run(argv) {
             cmdTimeoutSec = parsedTimeout;
         }
     }
+    // Delegate execution to Perl process-group supervisor so non-leader group members are tracked
+    // through TERM -> KILL escalation and unresolved ownership always maps to shell exit 125 (B12-08, B12-09).
+    var perlSupervisor = [
+        'use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);',
+        'use POSIX qw(:sys_wait_h :errno_h);',
+        'my ($timeout, $out_path, $err_path, $marker_path, $lock_unres, @cmd) = @ARGV;',
+        'my $pid = fork(); die "fork failed: $!\n" unless defined $pid;',
+        'if ($pid == 0) { POSIX::setpgid(0, 0); open(STDOUT, ">", $out_path) or exit 127; open(STDERR, ">", $err_path) or exit 127; exec { $cmd[0] } @cmd; exit 127; }',
+        'POSIX::setpgid($pid, $pid);',
+        'my $now = sub { clock_gettime(CLOCK_MONOTONIC) };',
+        'my $ga = sub { $! = 0; my $r = kill(0, -$pid); return 1 if $r > 0 || $! == POSIX::EPERM; return 0; };',
+        'my $mark = sub { for my $p ($marker_path, $lock_unres) { next unless defined $p && length($p); if (open(my $f, ">", "$p.tmp.$$")) { print $f "$pid\n"; close($f); rename("$p.tmp.$$", $p); } } };',
+        'my $dl = $now->() + $timeout; my ($reaped, $st) = (0, 0);',
+        'while ($now->() < $dl) { my $w = waitpid($pid, WNOHANG); if ($w == $pid) { $st = $?; $reaped = 1; last; } if ($w < 0) { $reaped = 1; $st = 1<<8; last; } sleep 0.05; }',
+        'if (!$reaped) {',
+        '  kill "TERM", -$pid; kill "TERM", $pid; my $td = $now->() + 1.0;',
+        '  while ($now->() < $td) { if (!$reaped) { my $w = waitpid($pid, WNOHANG); if ($w == $pid) { $st = $?; $reaped = 1; } elsif ($w < 0) { $reaped = 1; } } last if $reaped && !$ga->(); sleep 0.05; }',
+        '  if (!$reaped || $ga->()) { kill "KILL", -$pid; kill "KILL", $pid if !$reaped; my $kd = $now->() + 5.0; while ($now->() < $kd) { if (!$reaped) { my $w = waitpid($pid, WNOHANG); if ($w == $pid) { $st = $?; $reaped = 1; } elsif ($w < 0) { $reaped = 1; } } last if $reaped && !$ga->(); sleep 0.05; } }',
+        '  if (!$reaped || $ga->()) { $mark->(); exit 125; } exit 124;',
+        '}',
+        'if ($ga->()) { my $g = $now->() + 0.5; while ($now->() < $g && $ga->()) { sleep 0.02; } if ($ga->()) { kill "TERM", -$pid; my $td = $now->() + 1.0; while ($now->() < $td && $ga->()) { sleep 0.05; } if ($ga->()) { kill "KILL", -$pid; my $kd = $now->() + 5.0; while ($now->() < $kd && $ga->()) { sleep 0.05; } } if ($ga->()) { $mark->(); exit 125; } } }',
+        'exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));'
+    ].join('\n');
     function runCmd(args) {
-        // Redirect stdout/stderr to private temp files inside the staging work directory instead
-        // of NSPipe so large output (e.g. `defaults domains`) can NEVER deadlock waitUntilExit,
-        // and bound runtime so the installer lock is always released (B9-23).
         cmdSeq += 1;
         var outFile = livePath + '.cmd-' + cmdSeq + '.out';
         var errFile = livePath + '.cmd-' + cmdSeq + '.err';
@@ -457,18 +629,10 @@ function run(argv) {
         if (fm.fileExistsAtPath(errFile)) fm.removeItemAtPathError(errFile, null);
         fm.createFileAtPathContentsAttributes(outFile, $.NSData.data, $({ NSFilePosixPermissions: 0o600 }));
         fm.createFileAtPathContentsAttributes(errFile, $.NSData.data, $({ NSFilePosixPermissions: 0o600 }));
-        var outHandle = $.NSFileHandle.fileHandleForWritingAtPath(outFile);
-        var errHandle = $.NSFileHandle.fileHandleForWritingAtPath(errFile);
-        if (!outHandle || outHandle.isNil() || !errHandle || errHandle.isNil()) {
-            if (fm.fileExistsAtPath(outFile)) fm.removeItemAtPathError(outFile, null);
-            if (fm.fileExistsAtPath(errFile)) fm.removeItemAtPathError(errFile, null);
-            return { status: 127, output: 'failed to open rollback command temp files', timedOut: false };
-        }
         var task = $.NSTask.alloc.init;
-        task.executableURL = $.NSURL.fileURLWithPath(defaultsBin);
-        task.arguments = $(args);
-        task.standardOutput = outHandle;
-        task.standardError = errHandle;
+        task.executableURL = $.NSURL.fileURLWithPath('/usr/bin/perl');
+        var fullArgs = ['-e', perlSupervisor, String(cmdTimeoutSec), outFile, errFile, unresolvedMarker, lockUnresolvedPath, defaultsBin].concat(args);
+        task.arguments = $(fullArgs);
         var launched = false;
         try {
             launched = Boolean(task.launchAndReturnError(null));
@@ -476,59 +640,22 @@ function run(argv) {
             launched = false;
         }
         if (!launched) {
-            try { outHandle.closeFile; } catch (e) {}
-            try { errHandle.closeFile; } catch (e) {}
             if (fm.fileExistsAtPath(outFile)) fm.removeItemAtPathError(outFile, null);
             if (fm.fileExistsAtPath(errFile)) fm.removeItemAtPathError(errFile, null);
             return { status: 127, output: 'failed to launch defaults command', timedOut: false };
         }
-        var monoNow = function() { return Number($.NSProcessInfo.processInfo.systemUptime); };
-        var deadline = monoNow() + cmdTimeoutSec;
-        var timedOut = false;
-        var unreaped = false;
-        while (task.isRunning) {
-            if (monoNow() >= deadline) {
-                timedOut = true;
-                var childPid = Number(task.processIdentifier);
-                try { task.terminate; } catch (e) {}
-                var termDeadline = monoNow() + 1.0;
-                while (task.isRunning && monoNow() < termDeadline) {
-                    $.NSThread.sleepForTimeInterval(0.05);
-                }
-                // Escalate strictly against the owned unreaped NSTask child PID using monotonic time
-                // and abort further writes if child exit cannot be confirmed (B10-17, B11-06).
-                if (task.isRunning && childPid > 0) {
-                    try { $.kill(childPid, 9); } catch (e) {}
-                    var killDeadline = monoNow() + 5.0;
-                    while (task.isRunning && monoNow() < killDeadline) {
-                        $.NSThread.sleepForTimeInterval(0.05);
-                    }
-                }
-                if (!task.isRunning) {
-                    try { task.waitUntilExit; } catch (e) {}
-                } else {
-                    unreaped = true;
-                }
-                break;
-            }
-            $.NSThread.sleepForTimeInterval(0.05);
-        }
-        try { outHandle.closeFile; } catch (e) {}
-        try { errHandle.closeFile; } catch (e) {}
+        task.waitUntilExit;
+        var st = Number(task.terminationStatus);
         var outData = $.NSData.dataWithContentsOfFile(outFile);
         var errData = $.NSData.dataWithContentsOfFile(errFile);
         var outStr = (outData && !outData.isNil()) ? (ObjC.unwrap($.NSString.alloc.initWithDataEncoding(outData, $.NSUTF8StringEncoding)) || '') : '';
         var errStr = (errData && !errData.isNil()) ? (ObjC.unwrap($.NSString.alloc.initWithDataEncoding(errData, $.NSUTF8StringEncoding)) || '') : '';
         if (fm.fileExistsAtPath(outFile)) fm.removeItemAtPathError(outFile, null);
         if (fm.fileExistsAtPath(errFile)) fm.removeItemAtPathError(errFile, null);
-        if (timedOut) {
-            var msg = 'command timed out after ' + cmdTimeoutSec + 's' + (unreaped ? ' (child still running)' : '');
-            if (unreaped) {
-                throw Error('UNRESOLVED_CHILD_OWNERSHIP: ' + msg);
-            }
-            return { status: 124, output: msg + '\n' + outStr + '\n' + errStr, timedOut: true };
+        if (st === 125 || fm.fileExistsAtPath(unresolvedMarker)) {
+            throw Error('UNRESOLVED_CHILD_OWNERSHIP: rollback child group still running');
         }
-        return { status: Number(task.terminationStatus), output: outStr + '\n' + errStr, timedOut: false };
+        return { status: st, output: outStr + '\n' + errStr, timedOut: st === 124 };
     }
     function readLivePlist(outPath) {
         if (fm.fileExistsAtPath(outPath)) fm.removeItemAtPathError(outPath, null);
@@ -626,7 +753,12 @@ function run(argv) {
     if (errors.length > 0) throw Error(errors.join('; '));
 }
 JXA_LEDGER
-        return $?
+        if [ -f "$unresolved_marker" ]; then
+            unresolved_child_ownership=true
+            keep_work_on_exit=true
+            return 125
+        fi
+        return "$jxa_rc"
     fi
 
     # Bounded post-repair inspection only when no change ledger exists (B10-17).
@@ -845,24 +977,60 @@ cleanup() {
     elif [ "$install_completed" != true ] && [ "$status" -eq 0 ]; then
         status=1
     fi
-    local keep_work=false
+    local keep_work="$keep_work_on_exit"
+    if [ "$unresolved_child_ownership" = true ] || { [ -n "$work" ] && [ -f "$work/.unresolved-child-ownership" ]; }; then
+        unresolved_child_ownership=true
+        keep_work=true
+    fi
     if { [ "$status" -ne 0 ] || [ "$install_completed" != true ]; } && [ -n "$work" ] && [ -d "$work" ]; then
+        local can_restore_previous=true
         if { [ -e "$target" ] || [ -L "$target" ]; } && [ -n "$staged_object_id" ]; then
-            local current_id
-            current_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
-            if [ "$current_id" = "$staged_object_id" ]; then
-                if rm -rf "$target"; then
-                    placed=true
+            # B12-04: Atomically move current public path to a private rollback slot via RENAME_EXCL
+            # and verify moved object identity against staged_object_id BEFORE any recursive deletion!
+            local rollback_slot="$work/rollback-target.app"
+            if /usr/bin/osascript -l JavaScript - "$target" "$rollback_slot" <<'JXA_STAGE_ROLLBACK'
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function run(argv) {
+    var rc = $.renameatx_np(-2, argv[0], -2, argv[1], 4);
+    if (rc !== 0) throw Error('rollback isolation RENAME_EXCL failed rc=' + rc);
+}
+JXA_STAGE_ROLLBACK
+            then
+                local moved_id
+                moved_id=$(/usr/bin/stat -f '%d:%i' "$rollback_slot" 2>/dev/null || true)
+                if [ "$moved_id" = "$staged_object_id" ]; then
+                    if rm -rf "$rollback_slot"; then
+                        placed=true
+                    else
+                        keep_work=true
+                        can_restore_previous=false
+                        printf 'Failed to remove staged rollback bundle %s; backup preserved at %s/previous.app\n' "$rollback_slot" "$work" >&2
+                    fi
                 else
                     keep_work=true
-                    printf 'Failed to remove staged %s during rollback; backup preserved at %s/previous.app\n' "$target" "$work" >&2
+                    can_restore_previous=false
+                    if /usr/bin/osascript -l JavaScript - "$rollback_slot" "$target" <<'JXA_RESTORE_INTERVENING'
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function run(argv) {
+    var rc = $.renameatx_np(-2, argv[0], -2, argv[1], 4);
+    if (rc !== 0) throw Error('restore intervening RENAME_EXCL failed rc=' + rc);
+}
+JXA_RESTORE_INTERVENING
+                    then
+                        printf 'Target %s ownership changed before rollback deletion (%s != %s); restored intervening installation untouched and preserving backup at %s/previous.app\n' "$target" "$moved_id" "$staged_object_id" "$work" >&2
+                    else
+                        printf 'Target %s ownership changed before rollback deletion (%s != %s); preserved intervening installation at %s and backup at %s/previous.app\n' "$target" "$moved_id" "$staged_object_id" "$rollback_slot" "$work" >&2
+                    fi
                 fi
             elif [ "$placed" = true ]; then
                 keep_work=true
-                printf 'Target %s ownership changed during rollback; leaving current installation untouched and preserving backup at %s/previous.app\n' "$target" "$work" >&2
+                can_restore_previous=false
+                printf 'Could not isolate %s into private rollback slot; leaving current installation untouched and preserving backup at %s/previous.app\n' "$target" "$work" >&2
             fi
         fi
-        if [ "$keep_work" = false ]; then
+        if [ "$can_restore_previous" = true ]; then
             if [ -e "$work/previous.app" ] || [ -L "$work/previous.app" ]; then
                 if [ ! -e "$target" ] && [ ! -L "$target" ]; then
                     local prev_id restored_id
@@ -882,24 +1050,48 @@ JXA_RESTORE_EXCL
                     then
                         restored_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
                         if [ -n "$prev_id" ] && [ "$restored_id" = "$prev_id" ]; then
-                            if [ -d "$target/Contents/PlugIns/MarkdownPreview.appex" ]; then
+                            local rereg_ok=true
+                            if [ "$unresolved_child_ownership" = true ]; then
+                                rereg_ok=false
+                                keep_work=true
+                                printf 'Warning: skipped LaunchServices/Quick Look re-registration because a previous helper still has unresolved child ownership.\n' >&2
+                            elif [ -d "$target/Contents/PlugIns/MarkdownPreview.appex" ]; then
                                 local rereg_ls_out="$work/rereg-ls.out" rereg_pk_out="$work/rereg-pk.out"
                                 local rereg_ls_rc=0 rereg_pk_rc=0
                                 run_bounded_cmd "$rereg_ls_out" "$lsregister_bin" -f "$target" || rereg_ls_rc=$?
-                                rm -f "$rereg_ls_out" || true
-                                if [ "$rereg_ls_rc" -eq 125 ]; then
+                                if [ "$rereg_ls_rc" -eq 0 ]; then
+                                    rm -f "$rereg_ls_out" || true
+                                elif [ "$rereg_ls_rc" -eq 125 ]; then
+                                    rereg_ok=false
+                                    unresolved_child_ownership=true
                                     keep_work=true
-                                    printf 'Warning: restored LaunchServices registration timed out with unresolved child ownership.\n' >&2
+                                    printf 'Warning: restored LaunchServices registration timed out with unresolved child ownership (log preserved at %s).\n' "$rereg_ls_out" >&2
                                 else
+                                    # B12-11: Surface ALL nonzero lsregister failures, retain failure log, and
+                                    # distinguish filesystem restoration from registration recovery.
+                                    rereg_ok=false
+                                    keep_work=true
+                                    printf 'Warning: restored LaunchServices registration failed (rc=%s); failure log preserved at %s\n' "$rereg_ls_rc" "$rereg_ls_out" >&2
+                                fi
+                                if [ "$unresolved_child_ownership" != true ]; then
                                     run_bounded_cmd "$rereg_pk_out" "$pluginkit_bin" -a "$target/Contents/PlugIns/MarkdownPreview.appex" || rereg_pk_rc=$?
-                                    rm -f "$rereg_pk_out" || true
-                                    if [ "$rereg_pk_rc" -ne 0 ]; then
+                                    if [ "$rereg_pk_rc" -eq 0 ]; then
+                                        rm -f "$rereg_pk_out" || true
+                                    else
+                                        rereg_ok=false
                                         keep_work=true
-                                        printf 'Warning: restored Quick Look plugin re-registration failed (rc=%s).\n' "$rereg_pk_rc" >&2
+                                        if [ "$rereg_pk_rc" -eq 125 ]; then
+                                            unresolved_child_ownership=true
+                                        fi
+                                        printf 'Warning: restored Quick Look plugin re-registration failed (rc=%s); failure log preserved at %s\n' "$rereg_pk_rc" "$rereg_pk_out" >&2
                                     fi
                                 fi
                             fi
-                            printf '%s\n' 'Registration failed; previous application restored.' >&2
+                            if [ "$rereg_ok" = true ]; then
+                                printf '%s\n' 'Registration failed; previous application restored.' >&2
+                            else
+                                printf '%s\n' 'Registration failed; previous application bundle restored on disk, but re-registration recovery failed (see warnings above).' >&2
+                            fi
                         else
                             keep_work=true
                             printf 'Restored %s identity mismatch (%s != %s).\n' "$target" "$restored_id" "$prev_id" >&2
@@ -917,19 +1109,37 @@ JXA_RESTORE_EXCL
             fi
         fi
         if [ "$repair_started" = true ]; then
-            local ql_keys_rc=0
-            restore_ql_keys_if_changed || ql_keys_rc=$?
-            if [ "$ql_keys_rc" -ne 0 ]; then
+            if [ "$unresolved_child_ownership" = true ]; then
                 keep_work=true
-                printf 'Quick Look preference recovery failed; original snapshot preserved at %s\n' "$ql_snap_plist" >&2
-            fi
-            if [ "$ql_keys_rc" -ne 125 ]; then
-                if ! restore_ql_election_if_changed; then
+                printf 'Warning: skipping Quick Look preference and election recovery due to unresolved child process ownership; preserving evidence in %s\n' "$work" >&2
+            else
+                local ql_keys_rc=0
+                restore_ql_keys_if_changed || ql_keys_rc=$?
+                if [ "$ql_keys_rc" -eq 125 ]; then
+                    unresolved_child_ownership=true
                     keep_work=true
-                    printf 'Quick Look extension election recovery failed; original snapshot preserved at %s\n' "$ql_election_snap" >&2
+                    printf 'Quick Look preference recovery left unresolved child ownership; skipping further writes and preserving evidence in %s\n' "$work" >&2
+                elif [ "$ql_keys_rc" -ne 0 ]; then
+                    keep_work=true
+                    printf 'Quick Look preference recovery failed; original snapshot preserved at %s\n' "$ql_snap_plist" >&2
+                fi
+                if [ "$unresolved_child_ownership" != true ] && [ "$ql_keys_rc" -ne 125 ]; then
+                    local ql_elec_rc=0
+                    restore_ql_election_if_changed || ql_elec_rc=$?
+                    if [ "$ql_elec_rc" -eq 125 ]; then
+                        unresolved_child_ownership=true
+                        keep_work=true
+                        printf 'Quick Look extension election recovery left unresolved child ownership; original snapshot preserved at %s\n' "$ql_election_snap" >&2
+                    elif [ "$ql_elec_rc" -ne 0 ]; then
+                        keep_work=true
+                        printf 'Quick Look extension election recovery failed; original snapshot preserved at %s\n' "$ql_election_snap" >&2
+                    fi
                 fi
             fi
         fi
+    fi
+    if [ "$unresolved_child_ownership" = true ]; then
+        keep_work=true
     fi
     if [ "$keep_work" = false ] && [ -n "$work" ] && [ -d "$work" ]; then
         rm -rf "$work" || true
@@ -955,11 +1165,24 @@ snapshot_ql_election
 /usr/bin/xattr -dr com.apple.quarantine "$work/FluxMarkdown.app"
 /usr/bin/codesign --verify --deep --strict "$work/FluxMarkdown.app"
 staged_object_id=$(/usr/bin/stat -f '%d:%i' "$work/FluxMarkdown.app")
-# Snapshot default Markdown editor state AFTER acquiring the installer lock using the private staged copy (B5-05, B8-11).
-editor_state=$("$work/FluxMarkdown.app/Contents/MacOS/FluxMarkdown" --default-md-state)
+# Snapshot default Markdown editor state AFTER acquiring the installer lock using the private staged copy,
+# bounded with the monotonic process-group supervisor preserving stdout/stderr separately (B5-05, B8-11, B12-10).
+editor_state_out="$work/default-md-state.out"
+editor_state_err="$work/default-md-state.err"
+editor_state_rc=0
+run_bounded_cmd_streams "$editor_state_out" "$editor_state_err" "$work/FluxMarkdown.app/Contents/MacOS/FluxMarkdown" --default-md-state || editor_state_rc=$?
+if [ -s "$editor_state_err" ]; then
+    cat "$editor_state_err" >&2
+fi
+if [ "$editor_state_rc" -ne 0 ]; then
+    printf 'Failed to capture default Markdown editor state (rc=%s).\n' "$editor_state_rc" >&2
+    exit "$editor_state_rc"
+fi
+editor_state=$(cat "$editor_state_out")
+rm -f "$editor_state_out" "$editor_state_err" || true
 
 # Only move a previously verified FluxMarkdown bundle; if destination was initially absent,
-# go straight to RENAME_EXCL so an unrelated directory created during staging is NEVER discarded (B11-01).
+# go straight to RENAME_EXCL so an unrelated directory created during staging is NEVER discarded (B11-01, B12-03).
 if [ "$initial_target_state" = "present" ]; then
     pre_move_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
     if [ "$pre_move_id" != "$initial_target_id" ]; then
@@ -968,7 +1191,7 @@ if [ "$initial_target_state" = "present" ]; then
     fi
     mv "$target" "$work/previous.app"
     moved_prev_id=$(/usr/bin/stat -f '%d:%i' "$work/previous.app" 2>/dev/null || true)
-    if [ "$moved_prev_id" != "$initial_target_id" ]; then
+    if [ "$moved_prev_id" != "$initial_target_id" ] || ! validate_flux_bundle_at_path "$work/previous.app"; then
         if /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" <<'JXA_RESTORE_RACE'
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
@@ -978,10 +1201,10 @@ function run(argv) {
 }
 JXA_RESTORE_RACE
         then
-            printf 'Target %s changed during backup move (%s != %s); restored untouched and aborting.\n' "$target" "$moved_prev_id" "$initial_target_id" >&2
+            printf 'Target %s changed or failed bundle validation after backup move (%s != %s); restored untouched and aborting.\n' "$target" "$moved_prev_id" "$initial_target_id" >&2
         else
-            keep_work=true
-            printf 'Target %s changed during backup move (%s != %s); preserved moved directory at %s/previous.app.\n' "$target" "$moved_prev_id" "$initial_target_id" "$work" >&2
+            keep_work_on_exit=true
+            printf 'Target %s changed or failed bundle validation after backup move (%s != %s); preserved moved directory at %s/previous.app.\n' "$target" "$moved_prev_id" "$initial_target_id" "$work" >&2
         fi
         exit 1
     fi
@@ -1010,7 +1233,23 @@ if [ "$placed_object_id" != "$staged_object_id" ]; then
 fi
 
 repair_started=true
-repair_output=$(FLUX_QL_CHANGE_LEDGER="$work/ql-changes.json" "$target/Contents/MacOS/FluxMarkdown" --repair-quicklook --editor-state "$editor_state")
+repair_out_file="$work/repair-quicklook.out"
+repair_err_file="$work/repair-quicklook.err"
+repair_rc=0
+FLUX_QL_CHANGE_LEDGER="$work/ql-changes.json" run_bounded_cmd_streams "$repair_out_file" "$repair_err_file" "$target/Contents/MacOS/FluxMarkdown" --repair-quicklook --editor-state "$editor_state" || repair_rc=$?
+if [ -s "$repair_err_file" ]; then
+    cat "$repair_err_file" >&2
+fi
+repair_output=""
+[ -f "$repair_out_file" ] && repair_output=$(cat "$repair_out_file")
+if [ "$repair_rc" -ne 0 ]; then
+    if [ -n "$repair_output" ]; then
+        printf '%s\n' "$repair_output"
+    fi
+    printf 'Quick Look repair helper failed (rc=%s).\n' "$repair_rc" >&2
+    exit "$repair_rc"
+fi
+rm -f "$repair_out_file" "$repair_err_file" || true
 if [ -n "$repair_output" ]; then
     printf '%s\n' "$repair_output"
 fi

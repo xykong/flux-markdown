@@ -24,6 +24,12 @@ RUN_START_EPOCH=$(/bin/date +%s)
 
 LOG_BIN="${FLUX_LOG_BIN:-/usr/bin/log}"
 QLMANAGE_BIN="${FLUX_QLMANAGE_BIN:-qlmanage}"
+# B12-41: Validate FLUX_LOG_WAIT_TICKS up front as a bounded positive integer before starting helpers!
+LOG_WAIT_TICKS="${FLUX_LOG_WAIT_TICKS:-75}"
+if ! [[ "$LOG_WAIT_TICKS" =~ ^[1-9][0-9]*$ ]] || [ "$LOG_WAIT_TICKS" -gt 3600 ]; then
+    echo "❌ Invalid FLUX_LOG_WAIT_TICKS ('$LOG_WAIT_TICKS'): must be a positive integer between 1 and 3600." >&2
+    exit 2
+fi
 WORK_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-truncation-verify.XXXXXX")
 PROBE_FILE="$WORK_DIR/flux-quicklook-probe-${PROBE_TOKEN}.${PROBE_EXT}"
 LOG_FILE="$WORK_DIR/stream.log"
@@ -50,13 +56,23 @@ pid_lstart_retry() {
 pid_ppid() {
     /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' ' || true
 }
+mono_now_ms() {
+    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC) * 1000)'
+}
 WAIT_TIMED_OUT=0
 WAIT_EXIT_CODE=0
 wait_bounded() {
-    local pid=$1 max_ticks=$2 ticks=0 stat=""
+    local pid=$1 max_ticks=$2 stat=""
     WAIT_TIMED_OUT=0
     WAIT_EXIT_CODE=0
     [ -n "$pid" ] || return 0
+    if ! [[ "$max_ticks" =~ ^[0-9]+$ ]]; then
+        max_ticks=25
+    fi
+    # B12-41: Enforce an absolute CLOCK_MONOTONIC deadline (200ms per tick) self-contained inside wait_bounded.
+    local start_ms deadline_ms now_ms
+    start_ms=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC) * 1000)')
+    deadline_ms=$((start_ms + max_ticks * 200))
     while kill -0 "$pid" 2>/dev/null; do
         # Only break early when ps explicitly confirms zombie state; treat empty/unavailable
         # ps output as unknown and keep enforcing the bounded deadline (B8-13).
@@ -64,13 +80,13 @@ wait_bounded() {
         if [ -n "$stat" ] && [ "${stat#Z}" != "$stat" ]; then
             break
         fi
-        if [ "$ticks" -ge "$max_ticks" ]; then
+        now_ms=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC) * 1000)')
+        if [ "$now_ms" -ge "$deadline_ms" ]; then
             WAIT_TIMED_OUT=1
             WAIT_EXIT_CODE=124
             return 124
         fi
         sleep 0.2
-        ticks=$((ticks+1))
     done
     local rc=0
     wait "$pid" 2>/dev/null || rc=$?
@@ -184,7 +200,6 @@ if [ "$QL_RC" -ne 0 ]; then
 fi
 
 echo "Waiting for log stream to finish..."
-LOG_WAIT_TICKS="${FLUX_LOG_WAIT_TICKS:-75}"
 wait_bounded "$LOG_PID" "$LOG_WAIT_TICKS" || true
 if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
     safe_stop_owned "$LOG_PID" "$LOG_LSTART" || true

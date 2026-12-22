@@ -348,6 +348,16 @@ if existing is not None:
         or (prev_lt_commit is not None and cur_local_commit is not None and prev_lt_commit != cur_local_commit)
     )
     if new_incarnation:
+        # B12-17: Preserve any unresolved GitHub release_id from the prior incarnation across rotation
+        # so consecutive retries after a tag change NEVER lose reconciliation of an unknown/pending DELETE!
+        prior_unresolved_ids = [
+            int(x) for x in (existing.get("unresolved_release_ids") or [])
+            if isinstance(x, int) and x > 0
+        ]
+        prior_gh_st = (existing.get("steps") or {}).get("github_release")
+        if prior_gh_st in ("pending", "unknown", "still-present"):
+            if isinstance(prev_id, int) and prev_id > 0 and prev_id not in prior_unresolved_ids:
+                prior_unresolved_ids.append(prev_id)
         label = f"id{prev_id}" if prev_id is not None else "tagonly"
         archive_path = target.parent / f"delete-recovery-{safe_repo}-v{version}-{label}-{attempt_id}.json"
         if not archive_path.exists():
@@ -355,6 +365,13 @@ if existing is not None:
             if src_to_archive.is_file():
                 shutil.copyfile(src_to_archive, archive_path)
         existing = None
+    else:
+        prior_unresolved_ids = [
+            int(x) for x in (existing.get("unresolved_release_ids") or [])
+            if isinstance(x, int) and x > 0
+        ]
+else:
+    prior_unresolved_ids = []
 
 # Preserve immutable pre-deletion snapshot for this incarnation and merge last-known non-null
 # fields across partial retries so a tag-only retry NEVER resets release_id/body/assets to null/empty (B8-02, B10-10).
@@ -428,11 +445,32 @@ if note:
     entry["note"] = note
 transitions.append(entry)
 
+reconciled_ids = [
+    int(x) for x in (existing.get("reconciled_release_ids") or [])
+    if isinstance(x, int) and x > 0
+] if existing is not None else []
+if note == "reconcile-confirmed-404" or note == "readback-confirmed-404":
+    reconciled_target = os.environ.get("FLUX_RECONCILED_RELEASE_ID", "").strip()
+    if reconciled_target.isdigit() and int(reconciled_target) > 0:
+        rid_int = int(reconciled_target)
+        prior_unresolved_ids = [x for x in prior_unresolved_ids if x != rid_int]
+        if rid_int not in reconciled_ids:
+            reconciled_ids.append(rid_int)
+    elif isinstance(final_release_id, int) and final_release_id > 0:
+        prior_unresolved_ids = [x for x in prior_unresolved_ids if x != final_release_id]
+        if final_release_id not in reconciled_ids:
+            reconciled_ids.append(final_release_id)
+elif effective_gh_st in ("pending", "unknown", "still-present") and isinstance(final_release_id, int) and final_release_id > 0:
+    if final_release_id not in prior_unresolved_ids and final_release_id not in reconciled_ids:
+        prior_unresolved_ids.append(final_release_id)
+
 payload = json.dumps({
     "version": version,
     "tag": tag,
     "repo": repo,
     "release_id": final_release_id,
+    "unresolved_release_ids": prior_unresolved_ids,
+    "reconciled_release_ids": reconciled_ids,
     "release_draft": final_release_draft,
     "release_body": final_release_body,
     "release_assets": final_release_assets,
@@ -531,36 +569,85 @@ PY_RB_STATUS
     return 0
 }
 
-# B11-20: Before assuming a missing tag lookup means "skipped", check if a prior journal for this
-# incarnation left an unresolved (pending/unknown/still-present) GitHub release_id that must be
-# reconciled by immutable ID before allowing tag cleanup.
-PRIOR_UNRESOLVED_RELEASE_ID=""
+# B11-20 & B12-17: Inspect active, legacy, AND archived incarnation journals for ANY unresolved
+# GitHub release_id (or an unresolved state without an ID) before allowing tag cleanup!
+PRIOR_UNRESOLVED_RELEASE_IDS=()
+PRIOR_UNRESOLVED_MISSING_ID=false
 if [ "$HAS_GH_RELEASE" = false ]; then
-    PRIOR_UNRESOLVED_RELEASE_ID=$(python3 - "$DELETE_RECOVERY_FILE" "$LEGACY_RECOVERY_FILE" "$TARGET_REPO" "$VERSION" <<'PY_PRIOR_UNRES'
+    PRIOR_SCAN_OUT=$(python3 - "$DELETE_RECOVERY_FILE" "$LEGACY_RECOVERY_FILE" "$TARGET_REPO" "$VERSION" "$SAFE_DELETE_REPO" <<'PY_PRIOR_UNRES'
 import json, sys
 from pathlib import Path
-rec_p, leg_p, repo, ver = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3].lower(), sys.argv[4]
-for cand in (rec_p, leg_p):
+rec_p, leg_p, repo, ver, safe_repo = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3].lower(), sys.argv[4], sys.argv[5]
+candidates = [rec_p, leg_p]
+if rec_p.parent.is_dir():
+    candidates.extend(sorted(rec_p.parent.glob(f"delete-recovery-{safe_repo}-v{ver}-*.json")))
+
+reconciled = set()
+unresolved_ids = []
+missing_id_unresolved = False
+
+for cand in candidates:
     if not cand.is_file():
         continue
     try:
         data = json.loads(cand.read_text(encoding="utf-8"))
     except Exception:
-        break
+        continue
     if not isinstance(data, dict):
-        break
+        continue
     if str(data.get("repo") or "").strip().lower() != repo or data.get("version") != ver:
-        break
+        continue
+    for rid in (data.get("reconciled_release_ids") or []):
+        if isinstance(rid, int) and rid > 0:
+            reconciled.add(rid)
     st = (data.get("steps") or {}).get("github_release")
     rid = data.get("release_id")
-    if st in ("pending", "unknown", "still-present") and isinstance(rid, int) and rid > 0:
-        print(rid)
-    break
+    if st == "deleted" and isinstance(rid, int) and rid > 0:
+        reconciled.add(rid)
+
+for cand in candidates:
+    if not cand.is_file():
+        continue
+    try:
+        data = json.loads(cand.read_text(encoding="utf-8"))
+    except Exception:
+        continue
+    if not isinstance(data, dict):
+        continue
+    if str(data.get("repo") or "").strip().lower() != repo or data.get("version") != ver:
+        continue
+    for uid in (data.get("unresolved_release_ids") or []):
+        if isinstance(uid, int) and uid > 0 and uid not in reconciled and uid not in unresolved_ids:
+            unresolved_ids.append(uid)
+    st = (data.get("steps") or {}).get("github_release")
+    rid = data.get("release_id")
+    if st in ("pending", "unknown", "still-present"):
+        if isinstance(rid, int) and rid > 0:
+            if rid not in reconciled and rid not in unresolved_ids:
+                unresolved_ids.append(rid)
+        elif not unresolved_ids:
+            missing_id_unresolved = True
+
+for uid in unresolved_ids:
+    print(f"ID:{uid}")
+if missing_id_unresolved and not unresolved_ids:
+    print("MISSING_ID")
 PY_PRIOR_UNRES
     )
+    while IFS= read -r line; do
+        case "$line" in
+            ID:*) PRIOR_UNRESOLVED_RELEASE_IDS+=("${line#ID:}") ;;
+            MISSING_ID) PRIOR_UNRESOLVED_MISSING_ID=true ;;
+        esac
+    done <<< "$PRIOR_SCAN_OUT"
 fi
 
-GH_STEP_STATUS=$([ "$HAS_GH_RELEASE" = true ] && echo "pending" || { [ -n "$PRIOR_UNRESOLVED_RELEASE_ID" ] && echo "unknown" || echo "skipped"; })
+if [ "$PRIOR_UNRESOLVED_MISSING_ID" = true ]; then
+    echo "❌ Prior delete recovery journal has an unresolved GitHub release state without a positive release_id; refusing automatic tag deletion (manual recovery required). Inspect $DELETE_RECOVERY_FILE" >&2
+    exit 1
+fi
+
+GH_STEP_STATUS=$([ "$HAS_GH_RELEASE" = true ] && echo "pending" || { [ "${#PRIOR_UNRESOLVED_RELEASE_IDS[@]}" -gt 0 ] && echo "unknown" || echo "skipped"; })
 REMOTE_TAG_STEP_STATUS=$([ "$HAS_REMOTE_TAG" = true ] && echo "pending" || echo "skipped")
 LOCAL_TAG_STEP_STATUS=$([ "$HAS_LOCAL_TAG" = true ] && echo "pending" || echo "skipped")
 update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "initial-plan"
@@ -594,25 +681,28 @@ if [ "$HAS_GH_RELEASE" = true ]; then
         exit 1
     fi
     GH_STEP_STATUS="deleted"
-    update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "$READBACK_DETAIL"
+    FLUX_RECONCILED_RELEASE_ID="$RELEASE_ID" update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "$READBACK_DETAIL"
     echo "   ✅ GitHub Release id=$RELEASE_ID deleted."
-elif [ -n "$PRIOR_UNRESOLVED_RELEASE_ID" ]; then
-    echo "🔍 Reconciling unresolved prior GitHub Release id=$PRIOR_UNRESOLVED_RELEASE_ID from recovery journal..."
-    verify_release_id_deleted_readback "$PRIOR_UNRESOLVED_RELEASE_ID"
-    if [ "$READBACK_VERDICT" = "still-present" ]; then
-        GH_STEP_STATUS="still-present"
-        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "reconcile-still-present"
-        echo "❌ Prior GitHub Release id=$PRIOR_UNRESOLVED_RELEASE_ID is still present; refusing tag deletion. Inspect $DELETE_RECOVERY_FILE" >&2
-        exit 1
-    elif [ "$READBACK_VERDICT" != "deleted" ]; then
-        GH_STEP_STATUS="unknown"
-        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "reconcile-$READBACK_DETAIL"
-        echo "❌ Could not confirm deletion of prior GitHub Release id=$PRIOR_UNRESOLVED_RELEASE_ID ($READBACK_DETAIL); refusing tag deletion. Inspect $DELETE_RECOVERY_FILE" >&2
-        exit 1
-    fi
+elif [ "${#PRIOR_UNRESOLVED_RELEASE_IDS[@]}" -gt 0 ]; then
+    for PRIOR_UNRESOLVED_RELEASE_ID in "${PRIOR_UNRESOLVED_RELEASE_IDS[@]}"; do
+        echo "🔍 Reconciling unresolved prior GitHub Release id=$PRIOR_UNRESOLVED_RELEASE_ID from recovery journal..."
+        verify_release_id_deleted_readback "$PRIOR_UNRESOLVED_RELEASE_ID"
+        if [ "$READBACK_VERDICT" = "still-present" ]; then
+            GH_STEP_STATUS="still-present"
+            update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "reconcile-still-present"
+            echo "❌ Prior GitHub Release id=$PRIOR_UNRESOLVED_RELEASE_ID is still present; refusing tag deletion. Inspect $DELETE_RECOVERY_FILE" >&2
+            exit 1
+        elif [ "$READBACK_VERDICT" != "deleted" ]; then
+            GH_STEP_STATUS="unknown"
+            update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "reconcile-$READBACK_DETAIL"
+            echo "❌ Could not confirm deletion of prior GitHub Release id=$PRIOR_UNRESOLVED_RELEASE_ID ($READBACK_DETAIL); refusing tag deletion. Inspect $DELETE_RECOVERY_FILE" >&2
+            exit 1
+        fi
+        FLUX_RECONCILED_RELEASE_ID="$PRIOR_UNRESOLVED_RELEASE_ID" update_delete_recovery "unknown" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "reconcile-confirmed-404"
+        echo "   ✅ Prior GitHub Release id=$PRIOR_UNRESOLVED_RELEASE_ID confirmed deleted (HTTP 404)."
+    done
     GH_STEP_STATUS="deleted"
-    update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "reconcile-confirmed-404"
-    echo "   ✅ Prior GitHub Release id=$PRIOR_UNRESOLVED_RELEASE_ID confirmed deleted (HTTP 404)."
+    update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "reconcile-all-confirmed-404"
 else
     echo "   ⚠️  GitHub Release not found (skipping)."
 fi

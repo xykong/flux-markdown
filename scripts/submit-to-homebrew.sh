@@ -310,18 +310,24 @@ fi
 
 KEEP_WORK_ON_EXIT=1
 REUSE_REMOTE_BRANCH=0
+VERIFIED_PR_OID=""
+UPSTREAM_MASTER_OID=$(git rev-parse --verify upstream/master)
 if [ -n "$(git ls-remote --heads origin "$BRANCH")" ]; then
     echo "ℹ️  Found existing fork branch origin/$BRANCH; verifying whether it matches the checked cask..."
     git fetch origin "$BRANCH"
     REMOTE_BRANCH_OID=$(git rev-parse --verify FETCH_HEAD)
-    if ! git merge-base --is-ancestor upstream/master "$REMOTE_BRANCH_OID" 2>/dev/null; then
+    if ! git merge-base --is-ancestor "$UPSTREAM_MASTER_OID" "$REMOTE_BRANCH_OID" 2>/dev/null; then
         echo "❌ Existing fork branch origin/$BRANCH ($REMOTE_BRANCH_OID) is not based on upstream/master; inspect or delete it manually before retrying." >&2
         exit 1
     fi
-    REMOTE_MERGES=$(git rev-list --merges "upstream/master..${REMOTE_BRANCH_OID}")
-    REMOTE_DIFF_FILES=$(git diff --name-only "upstream/master..${REMOTE_BRANCH_OID}")
-    if [ -n "$REMOTE_MERGES" ] || [ "$REMOTE_DIFF_FILES" != "Casks/f/flux-markdown.rb" ]; then
-        echo "❌ Existing fork branch origin/$BRANCH has divergent commits/files (files='$REMOTE_DIFF_FILES'); inspect or delete it manually before retrying." >&2
+    # B12-20: Enforce the exact same single-commit, sole-parent, and single-file diff invariants on
+    # reused fork branches as on fresh branches so multi-commit change+revert history can never slip into a PR!
+    REMOTE_COMMIT_COUNT=$(git rev-list --count "${UPSTREAM_MASTER_OID}..${REMOTE_BRANCH_OID}")
+    REMOTE_PARENTS=$(git rev-list --parents -n 1 "$REMOTE_BRANCH_OID")
+    REMOTE_MERGES=$(git rev-list --merges "${UPSTREAM_MASTER_OID}..${REMOTE_BRANCH_OID}")
+    REMOTE_DIFF_FILES=$(git diff --name-only "${UPSTREAM_MASTER_OID}..${REMOTE_BRANCH_OID}")
+    if [ "$REMOTE_COMMIT_COUNT" != "1" ] || [ "$REMOTE_PARENTS" != "${REMOTE_BRANCH_OID} ${UPSTREAM_MASTER_OID}" ] || [ -n "$REMOTE_MERGES" ] || [ "$REMOTE_DIFF_FILES" != "Casks/f/flux-markdown.rb" ]; then
+        echo "❌ Existing fork branch origin/$BRANCH has divergent commits/parents/files (commits=$REMOTE_COMMIT_COUNT, files='$REMOTE_DIFF_FILES'); inspect or delete it manually before retrying." >&2
         exit 1
     fi
     REMOTE_CASK_TMP="$WORK_DIR/remote-branch-cask.rb"
@@ -342,6 +348,7 @@ if [ -n "$(git ls-remote --heads origin "$BRANCH")" ]; then
     brew audit --cask --new --online Casks/f/flux-markdown.rb
     echo "✅ Online cask audit passed (reused branch)"
     REUSE_REMOTE_BRANCH=1
+    VERIFIED_PR_OID="$REMOTE_BRANCH_OID"
     echo "✅ Reusing verified fork branch origin/$BRANCH ($REMOTE_BRANCH_OID); proceeding to PR creation."
 fi
 
@@ -390,6 +397,14 @@ if [ "$REUSE_REMOTE_BRANCH" -eq 0 ]; then
     fi
 
     git push origin "${COMMIT_OID}:refs/heads/${BRANCH}"
+    VERIFIED_PR_OID="$COMMIT_OID"
+fi
+
+# B12-20: Reconfirm remote origin/$BRANCH still points at the exact verified OID immediately before creating the PR.
+LIVE_REMOTE_BRANCH_OID=$(git ls-remote --heads origin "refs/heads/${BRANCH}" | awk -v ref="refs/heads/${BRANCH}" '$2 == ref {print $1}' | head -n 1)
+if [ -z "$LIVE_REMOTE_BRANCH_OID" ] || [ "$LIVE_REMOTE_BRANCH_OID" != "$VERIFIED_PR_OID" ]; then
+    echo "❌ Remote fork branch origin/$BRANCH (${LIVE_REMOTE_BRANCH_OID:-<empty>}) moved away from verified commit (${VERIFIED_PR_OID}); refusing PR creation." >&2
+    exit 1
 fi
 
 INSTALL_CHECK_MARK=" "

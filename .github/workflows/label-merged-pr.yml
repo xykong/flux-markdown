@@ -231,20 +231,45 @@ jobs:
                 }
               }
               const normalizedLabel = normalizeRefLabel(combined.slice(1, closeBracket));
-              if (afterDest) {
-                // Must be a valid title on the same line (quotes or parens), else not a link ref def.
-                if (!/^(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\))$/.test(afterDest)) {
-                  return -1;
+              // B12-22: Consume escape-aware single- or multi-line CommonMark §4.7 titles delimited by
+              // "...", '...', or (...) across non-blank lines (never crossing blank lines) before emitting prose.
+              const consumeTitleStartingAt = (firstLineText, lineIdx) => {
+                const open = firstLineText[0];
+                const close = open === '(' ? ')' : open;
+                if (open !== '"' && open !== "'" && open !== '(') return -1;
+                let curLine = lineIdx;
+                let s = firstLineText;
+                let pos = 1;
+                while (true) {
+                  while (pos < s.length) {
+                    const ch = s[pos];
+                    if (ch === '\\' && pos + 1 < s.length) { pos += 2; continue; }
+                    if (open === '(' && ch === '(') return -1;
+                    if (ch === close) {
+                      return s.slice(pos + 1).trim() === '' ? curLine + 1 : -1;
+                    }
+                    pos++;
+                  }
+                  if (curLine + 1 >= lines.length) return -1;
+                  if (!lines[curLine + 1].trim()) return -1;
+                  curLine++;
+                  s = lines[curLine];
+                  pos = 0;
                 }
+              };
+              if (afterDest) {
+                const titleEnd = consumeTitleStartingAt(afterDest, endLine);
+                if (titleEnd === -1) return -1;
                 definedRefLabels.add(normalizedLabel);
-                return endLine + 1;
+                return titleEnd;
               }
-              // Optional title on the following line.
-              if (endLine + 1 < lines.length) {
+              // Optional single- or multi-line title starting on the following non-blank line.
+              if (endLine + 1 < lines.length && lines[endLine + 1].trim()) {
                 const nxt = lines[endLine + 1].trim();
-                if (/^(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\))$/.test(nxt)) {
+                const titleEnd = consumeTitleStartingAt(nxt, endLine + 1);
+                if (titleEnd !== -1) {
                   definedRefLabels.add(normalizedLabel);
-                  return endLine + 2;
+                  return titleEnd;
                 }
               }
               definedRefLabels.add(normalizedLabel);
@@ -368,7 +393,7 @@ jobs:
                   continue;
                 }
                 // Images `![alt](dest "title")`, `![alt][ref]`, `![alt][]`, and shortcut `![alt]`
-                // when `[alt]: ...` is a defined reference link: omit alt, dest, and title (B9-34).
+                // when reference label is defined: omit alt, dest, and title; fall back to literal text on miss (B9-34, B12-38).
                 if (ch === '!' && i + 1 < n && paragraph[i + 1] === '[') {
                   const closeBracket = findMatchingBracket(paragraph, i + 1);
                   if (closeBracket !== -1) {
@@ -377,7 +402,15 @@ jobs:
                       if (tailEnd !== -1) { out += ' '; i = tailEnd; continue; }
                     } else if (paragraph[closeBracket + 1] === '[') {
                       const refEnd = findMatchingBracket(paragraph, closeBracket + 1);
-                      if (refEnd !== -1) { out += ' '; i = refEnd + 1; continue; }
+                      if (refEnd !== -1) {
+                        const rawRef = paragraph.slice(closeBracket + 2, refEnd);
+                        const refLabel = normalizeRefLabel(rawRef.trim() ? rawRef : paragraph.slice(i + 2, closeBracket));
+                        if (refLabel && definedRefLabels.has(refLabel)) {
+                          out += ' ';
+                          i = refEnd + 1;
+                          continue;
+                        }
+                      }
                     } else {
                       const shortcutLabel = normalizeRefLabel(paragraph.slice(i + 2, closeBracket));
                       if (shortcutLabel && definedRefLabels.has(shortcutLabel)) {
@@ -388,8 +421,8 @@ jobs:
                     }
                   }
                 }
-                // Links `[label](dest "title")`, `[label][ref]`, and defined shortcut `[label]`
-                // (with `[label]: dest`): keep ONLY parsed visible label text (B10-21).
+                // Links `[label](dest "title")`, `[label][ref]`, `[label][]`, and defined shortcut `[label]`
+                // (with `[ref]: dest`): keep ONLY parsed visible label text; require defined label for references (B10-21, B12-38).
                 if (ch === '[') {
                   const closeBracket = findMatchingBracket(paragraph, i);
                   if (closeBracket !== -1) {
@@ -403,9 +436,13 @@ jobs:
                     } else if (paragraph[closeBracket + 1] === '[') {
                       const refEnd = findMatchingBracket(paragraph, closeBracket + 1);
                       if (refEnd !== -1) {
-                        out += extractInlineProse(paragraph.slice(i + 1, closeBracket));
-                        i = refEnd + 1;
-                        continue;
+                        const rawRef = paragraph.slice(closeBracket + 2, refEnd);
+                        const refLabel = normalizeRefLabel(rawRef.trim() ? rawRef : paragraph.slice(i + 1, closeBracket));
+                        if (refLabel && definedRefLabels.has(refLabel)) {
+                          out += extractInlineProse(paragraph.slice(i + 1, closeBracket));
+                          i = refEnd + 1;
+                          continue;
+                        }
                       }
                     } else {
                       const shortcutLabel = normalizeRefLabel(paragraph.slice(i + 1, closeBracket));
@@ -636,15 +673,25 @@ jobs:
             const proseParagraphs = extractProseParagraphs(prBody.split('\n')).map(extractInlineProse);
 
             // Match explicit word-bounded keywords PER PARAGRAPH (never bridging across paragraph boundaries)
-            // while rejecting preceding negations including intervening qualifiers (e.g., "does not yet fix #42",
-            // "not fully resolve #14", "won't actually close #13") (B11-22).
-            const negationRe = /\b(?:not|no\s+longer|no|never|without|doesn['’]t|does\s+not|don['’]t|do\s+not|didn['’]t|did\s+not|won['’]t|will\s+not|cannot|can['’]t)\s+(?:(?:yet|fully|completely|entirely|actually|really|directly|necessarily|alone|automatically|quite|even)\s+){0,2}$/i;
+            // while rejecting preceding clause-local negations including common intervening adverbs
+            // (e.g., "does not currently fix #42", "not fully resolve #14", "won't actually close #13") (B11-22, B12-23).
+            const negationRe = /\b(?:not|no\s+longer|no|never|without|doesn['’]t|does\s+not|don['’]t|do\s+not|didn['’]t|did\s+not|won['’]t|will\s+not|cannot|can['’]t)\s+(?:(?:currently|presently|still|now|yet|fully|completely|entirely|actually|really|directly|necessarily|alone|automatically|quite|even|properly|reliably|consistently|strictly|truly|intentionally|ever|always|immediately|merely|simply|only|here|itself)\s+){0,3}$/i;
             const pattern = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\s+(?:(?:https:\/\/github\.com\/xykong\/flux-markdown\/issues\/|xykong\/flux-markdown#)|#)(\d+)\b/gi;
             const issueSet = new Set();
             for (const paragraph of proseParagraphs) {
               pattern.lastIndex = 0;
               for (const match of paragraph.matchAll(pattern)) {
-                const prefix = paragraph.slice(Math.max(0, match.index - 48), match.index);
+                const rawPrefix = paragraph.slice(Math.max(0, match.index - 80), match.index);
+                // Restrict negation check to the current clause (after sentence/clause punctuation,
+                // keeping soft line breaks within the same paragraph in the same clause — B9-33, B12-23).
+                const clauseSep = Math.max(
+                  rawPrefix.lastIndexOf('.'),
+                  rawPrefix.lastIndexOf(','),
+                  rawPrefix.lastIndexOf(';'),
+                  rawPrefix.lastIndexOf('!'),
+                  rawPrefix.lastIndexOf('?')
+                );
+                const prefix = clauseSep >= 0 ? rawPrefix.slice(clauseSep + 1) : rawPrefix;
                 if (negationRe.test(prefix)) continue;
                 const num = parseInt(match[1], 10);
                 if (num > 0) issueSet.add(num);

@@ -167,13 +167,49 @@ PY
 # Start a loopback-only (127.0.0.1) ephemeral HTTP server FIRST so BOTH the new and old app copies
 # receive the exact loopback SUFeedURL and ephemeral SUPublicEDKey before signing/archiving (P2-07, B9-28).
 SERVE_DIR="$WORK_DIR/www"
+mkdir -p "$SERVE_DIR"
 FEED_SUBDIR="${FLUX_LOCAL_UPDATE_SUBDIR:-}"
 ZIP_BASENAME="FluxMarkdown-update.zip"
 if [ -n "$FEED_SUBDIR" ]; then
+    # B12-28: Validate FLUX_LOCAL_UPDATE_SUBDIR strictly as a safe relative subdirectory inside
+    # SERVE_DIR (rejecting absolute paths, `..` parent traversal, backslashes, or symlinks escaping
+    # SERVE_DIR) while preserving spaces and punctuation.
+    VALIDATED_SUBDIR=$(python3 - "$SERVE_DIR" "$FEED_SUBDIR" <<'PY_SUBDIR'
+import os, sys
+from pathlib import Path, PurePosixPath
+
+serve_root = Path(sys.argv[1]).resolve()
+raw = sys.argv[2]
+if "\0" in raw or "\\" in raw or raw.startswith("/"):
+    sys.exit(f"❌ FLUX_LOCAL_UPDATE_SUBDIR must be a relative POSIX subdirectory inside server root (got: {raw!r})")
+parts = [p for p in raw.split("/") if p != ""]
+if not parts or any(p in (".", "..") for p in parts):
+    sys.exit(f"❌ FLUX_LOCAL_UPDATE_SUBDIR must not contain '.' or '..' traversal components (got: {raw!r})")
+rel = PurePosixPath(*parts)
+candidate = (serve_root / Path(*parts)).resolve()
+try:
+    candidate.relative_to(serve_root)
+except ValueError:
+    sys.exit(f"❌ FLUX_LOCAL_UPDATE_SUBDIR escapes disposable server root: {raw!r}")
+if candidate == serve_root:
+    sys.exit(f"❌ FLUX_LOCAL_UPDATE_SUBDIR must point to a subdirectory inside server root: {raw!r}")
+print(rel.as_posix())
+PY_SUBDIR
+    )
+    FEED_SUBDIR="$VALIDATED_SUBDIR"
     mkdir -p "$SERVE_DIR/$FEED_SUBDIR"
+    python3 - "$SERVE_DIR" "$SERVE_DIR/$FEED_SUBDIR" <<'PY_SUBDIR_POST'
+import sys
+from pathlib import Path
+root = Path(sys.argv[1]).resolve()
+dest = Path(sys.argv[2]).resolve()
+try:
+    dest.relative_to(root)
+except ValueError:
+    sys.exit(f"❌ Resolved FLUX_LOCAL_UPDATE_SUBDIR destination escapes server root: {dest}")
+PY_SUBDIR_POST
     ZIP_REL_PATH="$FEED_SUBDIR/$ZIP_BASENAME"
 else
-    mkdir -p "$SERVE_DIR"
     ZIP_REL_PATH="$ZIP_BASENAME"
 fi
 APPCAST_PATH="$SERVE_DIR/appcast.xml"

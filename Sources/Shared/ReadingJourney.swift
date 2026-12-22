@@ -66,7 +66,8 @@ final class ReadingJourneyStore:ObservableObject {
     var cursor: Int { pendingTargetCursor ?? committedCursor }
     private var pending: [String: (token: UInt64, state: ReadingSnapshot)]=[:]
     private var navigationToken: UInt64 = 0
-    /// Test hook invoked under the serialized save path just before writing to defaults (S2-24).
+    /// Test hooks invoked around serialized save lock acquisition and defaults persistence (S2-24, B12-52).
+    var beforeLockAcquireForTesting: (() -> Void)?
     var beforePersistForTesting: (() -> Void)?
     /// Test hook intercepting modal error presentation on failed history navigation (H21).
     var presentFailureForTesting: ((ErrorIncident, String?) -> Void)?
@@ -85,6 +86,7 @@ final class ReadingJourneyStore:ObservableObject {
     var canBack:Bool {cursor>0}
     var canForward:Bool {cursor>=0 && cursor<history.count-1}
     func state(canonicalPath: String) -> ReadingSnapshot? {
+        beforeLockAcquireForTesting?()
         recordsLock.lock()
         defer { recordsLock.unlock() }
         return records.first { $0.path == canonicalPath }?.state
@@ -97,6 +99,7 @@ final class ReadingJourneyStore:ObservableObject {
         let path = canonicalPath ?? Self.path(url)
         // Serialize mutation, defaults publication, and committed history update under one lock
         // so concurrent saves can never persist an older snapshot last (S2-24).
+        beforeLockAcquireForTesting?()
         recordsLock.lock()
         defer { recordsLock.unlock() }
         records.removeAll{$0.path==path};records.insert(Entry(path:path,state:state),at:0)

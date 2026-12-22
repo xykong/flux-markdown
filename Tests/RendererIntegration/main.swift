@@ -1395,15 +1395,23 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         }
         let sizingSVG: Data
         if let fixture = ProcessInfo.processInfo.environment["FLUX_SVG_SIZING_FIXTURE"] {
-            sizingSVG = try! BoundedFileReader.read(URL(fileURLWithPath: fixture), maxBytes: 8 * 1024 * 1024)
+            do {
+                sizingSVG = try BoundedFileReader.read(URL(fileURLWithPath: fixture), maxBytes: 8 * 1024 * 1024)
+            } catch {
+                failProbe("Could not read FLUX_SVG_SIZING_FIXTURE (\(fixture)): \(error)")
+            }
         } else {
             sizingSVG = Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="100%" style="max-width:586.5px" viewBox="4 4 586.5 1088"><style>text {font-size:16px}</style><rect x="4" y="4" width="586.5" height="1088" fill="lightgray"/><text x="20" y="40">Diagram label</text></svg>"#.utf8)
         }
         let sizingDirectory = URL(fileURLWithPath: CommandLine.arguments[2])
-        try! sizingSVG.write(to: sizingDirectory.appendingPathComponent("diagram.svg"))
+        do {
+            try sizingSVG.write(to: sizingDirectory.appendingPathComponent("diagram.svg"))
+        } catch {
+            failProbe("Failed to write sizing diagram.svg: \(error)")
+        }
         let sizingImages = MarkdownImageDataCollector.collectImageData(
             from: sizingDirectory.appendingPathComponent("sizing.md"), content: "![Diagram](diagram.svg)", fileExtensions: ["svg"])
-        guard let sizingData = sizingImages["diagram.svg"] else { fatalError("SVG sizing collector failed") }
+        guard let sizingData = sizingImages["diagram.svg"] else { failProbe("SVG sizing collector failed") }
         sizingSVGData = sizingData
         let config = WKWebViewConfiguration()
         config.userContentController.add(self, name: "logger")
@@ -1422,26 +1430,42 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         let png2x1 = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEElEQVR4nGNg+A+EDP//AwAO+gP9Tfzk5AAAAABJRU5ErkJggg==")!
         expectedPNG1x1 = png1x1
         expectedPNG2x1 = png2x1
-        try! png1x1.write(to: imageURL)
+        do {
+            try png1x1.write(to: imageURL)
+        } catch {
+            failProbe("Failed to write pixel.png: \(error)")
+        }
         let images = LocalSchemeHandler()
         imageScheme = images
         images.baseDirectory = imageDirectory
         let svgURL = imageDirectory.appendingPathComponent("plugin/assets/plugin.svg")
-        try! FileManager.default.createDirectory(at: svgURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try! #"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><rect width="96" height="96" fill="green"/></svg>"#.write(to: svgURL, atomically: true, encoding: .utf8)
+        do {
+            try FileManager.default.createDirectory(at: svgURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try #"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><rect width="96" height="96" fill="green"/></svg>"#.write(to: svgURL, atomically: true, encoding: .utf8)
+        } catch {
+            failProbe("Failed to write plugin.svg fixture: \(error)")
+        }
         let markdownURL = imageDirectory.appendingPathComponent("issue63.md")
         svgImageData = MarkdownImageDataCollector.collectImageData(from: markdownURL, content: svgMarkdown)
-        guard svgImageData["plugin/assets/plugin.svg"] != nil else { fatalError("SVG collector failed") }
+        guard svgImageData["plugin/assets/plugin.svg"] != nil else { failProbe("SVG collector failed") }
         var allowed = MarkdownImageDataCollector.referencedLocalImageURLs(from: markdownURL, content: svgMarkdown).union([imageURL])
-        for index in 1...36 {
-            try! png1x1.write(to: imageDirectory.appendingPathComponent("boundary-\(index).png"))
+        do {
+            for index in 1...36 {
+                try png1x1.write(to: imageDirectory.appendingPathComponent("boundary-\(index).png"))
+            }
+        } catch {
+            failProbe("Failed to write boundary PNG fixtures: \(error)")
         }
         let boundaryMarkdown33 = (1...33).map { "![Image \($0)](boundary-\($0).png)" }.joined(separator: "\n")
         quickLookBoundaryAllowedURLs = MarkdownImageDataCollector.referencedLocalImageURLs(from: markdownURL, content: boundaryMarkdown33, limits: .default)
         let boundaryMarkdown36 = (1...36).map { "![App Image \($0)](boundary-\($0).png)" }.joined(separator: "\n")
         appBoundaryAllowedURLs = MarkdownImageDataCollector.referencedLocalImageURLs(from: markdownURL, content: boundaryMarkdown36, limits: .hostApp)
         let absolutePNG = imageDirectory.resolvingSymlinksInPath().appendingPathComponent("issue81.png")
-        try! png1x1.write(to: absolutePNG)
+        do {
+            try png1x1.write(to: absolutePNG)
+        } catch {
+            failProbe("Failed to write issue81.png: \(error)")
+        }
         allowed.formUnion(MarkdownImageDataCollector.referencedLocalImageURLs(
             from: markdownURL, content: "![ok](<\(absolutePNG.path)>)", absoluteImageFolders: [imageDirectory]))
         let invalidImage = imageDirectory.appendingPathComponent("invalid.png")
@@ -1532,17 +1556,25 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard RendererBridgePolicy.accepts(message) else { print("FAIL bridge origin"); exitProbe(1) }
         if message.name == "diagramAction" {
-            guard let request=DiagramExportRequest.decode(message.body,generation:"workflow-probe") else{print("FAIL diagram request validation");exitProbe(1)}
+            guard let request=DiagramExportRequest.decode(message.body,generation:"workflow-probe") else{failProbe("diagram request validation")}
             let directory=ProcessInfo.processInfo.environment["FLUX_WORKFLOW_ARTIFACT_DIR"] ?? CommandLine.arguments[2]
-            try! FileManager.default.createDirectory(atPath:directory,withIntermediateDirectories:true)
+            do {
+                try FileManager.default.createDirectory(atPath:directory,withIntermediateDirectories:true)
+            } catch {
+                failProbe("create diagram artifact dir: \(error)")
+            }
             let destination=URL(fileURLWithPath:directory).appendingPathComponent("diagram-"+request.id+"."+(request.action=="svg" ? "svg":"png"))
             diagramExport.perform(request,destination:destination,pasteboard:diagramPasteboard){result in
                 switch result {
-                case .failure(let error):print("FAIL diagram export service: \(error)");self.exitProbe(1)
+                case .failure(let error):self.failProbe("diagram export service: \(error)")
                 case .success(let status):
                     if request.action=="copy" {
-                        guard let data=self.diagramPasteboard.data(forType:.png),NSBitmapImageRep(data:data) != nil else{print("FAIL PNG clipboard readback");self.exitProbe(1)}
-                        try! data.write(to:destination)
+                        guard let data=self.diagramPasteboard.data(forType:.png),NSBitmapImageRep(data:data) != nil else{self.failProbe("PNG clipboard readback")}
+                        do {
+                            try data.write(to:destination)
+                        } catch {
+                            self.failProbe("write PNG clipboard artifact: \(error)")
+                        }
                     }
                     self.workflowDiagramArtifacts.append((id: request.id, action: request.action, status: status, destination: destination))
                     self.webView.callAsyncJavaScript("window.diagramActionResult(id,generation,status);window.__workflowResults=(window.__workflowResults||[]).concat({id,action,status});",arguments:["id":request.id,"action":request.action,"generation":request.generation,"status":status],in:nil,in:.page,completionHandler:nil)
@@ -1553,15 +1585,15 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         if message.name == "blockCopy" {
             if index < cases.count, cases[index].0 == "native production clipboard byte boundaries" {
                 let sentinel = "BOUNDARY-SENTINEL-\(boundaryRequestCount)"
-                guard BlockCopyBridge.write(sentinel, to: mathPasteboard) else { fatalError("Boundary sentinel write failed") }
+                guard BlockCopyBridge.write(sentinel, to: mathPasteboard) else { failProbe("Boundary sentinel write failed") }
                 boundaryCopyBridge.handle(message, generation: "boundary", enabled: true, pasteboard: mathPasteboard)
                 if boundaryRequestCount < 6 {
                     let delta = [-1, 0, 1][boundaryRequestCount % 3]
                     let prefix = boundaryRequestCount < 3 ? "" : "中文 😀\t\n"
                     let expected = delta > 0 ? sentinel : prefix + String(repeating: "x", count: 4 * 1024 * 1024 + delta - prefix.utf8.count)
-                    guard mathPasteboard.string(forType: .string) == expected else { fatalError("Native boundary pasteboard mismatch") }
+                    guard mathPasteboard.string(forType: .string) == expected else { failProbe("Native boundary pasteboard mismatch") }
                 } else {
-                    guard mathPasteboard.string(forType: .string) == sentinel else { fatalError("Stale request changed clipboard") }
+                    guard mathPasteboard.string(forType: .string) == sentinel else { failProbe("Stale request changed clipboard") }
                 }
                 boundaryRequestCount += 1
                 return
@@ -1578,7 +1610,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         if message.name == "selectionCopy" {
             sourceCopyBridge.handle(message, generation: "source-copy-probe", enabled: true, pasteboard: mathPasteboard)
             let expected = "lpha" + String(repeating: "\n", count: sourceCopyRequestCount < 2 ? 2 : 3) + "bet"
-            guard mathPasteboard.string(forType: .string) == expected else { fatalError("Source selection pasteboard mismatch") }
+            guard mathPasteboard.string(forType: .string) == expected else { failProbe("Source selection pasteboard mismatch") }
             sourceCopyRequestCount += 1
             return
         }
@@ -1616,6 +1648,11 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
     private var expectedPNG1x1 = Data()
     private var expectedPNG2x1 = Data()
     private var pasteboardsReleased = false
+
+    private func failProbe(_ message: String) -> Never {
+        fputs("FAIL \(message)\n", stderr)
+        exitProbe(1)
+    }
 
     private func exitProbe(_ code: Int32) -> Never {
         // Centralize window/focus restoration AND global pasteboard cleanup across every exit path (B11-34).

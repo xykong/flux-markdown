@@ -473,12 +473,19 @@ elif cmd == "delete":
                             mv_shim.chmod(0o755)
                         elif boundary == 'after-place-new' and installer == 'dev':
                             # Atomic renameatx_np replaces mv for placement (P2-01), so fire immediately after placement at lsregister.
+                            # Target the actual saved installer PID (NOT $PPID, which is the Perl command supervisor — B12-45).
                             ls_shim = sig_dir / 'lsregister-sig'
                             ls_shim.write_text(
                                 f'#!/bin/bash\n'
                                 f'if [ ! -f "{fired_flag}" ]; then\n'
-                                f'  touch "{fired_flag}"\n'
-                                f'  kill -{sig_name} "$PPID"\n'
+                                f'  i=0\n'
+                                f'  while [ ! -s "{pid_file}" ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i+1)); done\n'
+                                f'  target_pid=$(cat "{pid_file}" 2>/dev/null || true)\n'
+                                f'  if [ -n "$target_pid" ]; then\n'
+                                f'    touch "{fired_flag}"\n'
+                                f'    kill -{sig_name} "$target_pid"\n'
+                                f'    sleep 0.2\n'
+                                f'  fi\n'
                                 f'fi\n'
                                 f'exit 0\n'
                             )
@@ -513,7 +520,7 @@ elif cmd == "delete":
                             with_nested_bundle=(installer == 'dev'),
                         )
                         if boundary == 'after-place-new' and installer == 'vendor':
-                            # Fire signal immediately after atomic renameatx_np placement when --repair-quicklook enters.
+                            # Fire signal against the actual saved installer PID (not the Perl command supervisor $PPID — B12-10, B12-45).
                             bin_path = src / 'Contents/MacOS/FluxMarkdown'
                             bin_path.write_text(
                                 f'#!/bin/bash\n'
@@ -521,10 +528,15 @@ elif cmd == "delete":
                                 f'--default-md-state) printf \'%s\' \'{{"net.daringfireball.markdown":"com.example.Editor"}}\';;\n'
                                 f'--repair-quicklook)\n'
                                 f'  if [ ! -f "{fired_flag}" ]; then\n'
-                                f'    touch "{fired_flag}"\n'
-                                f'    kill -{sig_name} "$PPID"\n'
+                                f'    i=0\n'
+                                f'    while [ ! -s "{pid_file}" ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i+1)); done\n'
+                                f'    target_pid=$(cat "{pid_file}" 2>/dev/null || true)\n'
+                                f'    if [ -n "$target_pid" ]; then\n'
+                                f'      touch "{fired_flag}"\n'
+                                f'      kill -{sig_name} "$target_pid"\n'
+                                f'    fi\n'
                                 f'  fi\n'
-                                f'  sleep 5\n'
+                                f'  sleep 0.2\n'
                                 f'  exit 0;;\n'
                                 f'*) exit 2;;\n'
                                 f'esac\n'
@@ -547,8 +559,9 @@ elif cmd == "delete":
                         )
                         proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                         try:
-                            if boundary == 'during-prefs':
-                                (sig_dir / 'installer.pid').write_text(str(proc.pid))
+                            pid_tmp = sig_dir / 'installer.pid.tmp'
+                            pid_tmp.write_text(str(proc.pid))
+                            pid_tmp.replace(pid_file)
                             out, err = proc.communicate(timeout=15)
                         finally:
                             if proc.poll() is None:
@@ -744,7 +757,7 @@ elif cmd == "delete":
                 rm_shim.write_text(
                     f'#!/bin/bash\n'
                     f'for arg in "$@"; do\n'
-                    f'  if [ "$arg" = "{target}" ]; then\n'
+                    f'  if [ "$arg" = "{target}" ] || [[ "$arg" == */rollback-target.app ]]; then\n'
                     f'    printf "Simulated rm failure\\n" >&2\n'
                     f'    exit 17\n'
                     f'  fi\n'

@@ -348,8 +348,9 @@ if len(matches) > 1:
     raise SystemExit(0)
 
 item = matches[0]
-# Enforce cardinality == 1 for EVERY managed scalar field AND validate title + enclosure MIME type
-# so duplicate conflicting elements (e.g., two minimumSystemVersion tags) never compare identical (B7-10).
+# Enforce exact full generated schema: cardinality == 1 for EVERY managed field, NO unexpected
+# delivery-restricting elements (sparkle:channel, maximumSystemVersion, phasedRolloutInterval, etc.),
+# and NO unexpected attributes on <item>, scalar children, or <enclosure> (B7-10, B12-18).
 required_single_tags = [
     ('title', None),
     ('link', None),
@@ -360,12 +361,29 @@ required_single_tags = [
     ('s:minimumSystemVersion', NS),
     ('enclosure', None),
 ]
-cardinality_ok = all(
+allowed_child_tags = {
+    'title',
+    'link',
+    'pubDate',
+    'description',
+    f'{{{NS["s"]}}}version',
+    f'{{{NS["s"]}}}shortVersionString',
+    f'{{{NS["s"]}}}minimumSystemVersion',
+    'enclosure',
+}
+allowed_enc_attrs = {'url', 'length', 'type', f'{{{NS["s"]}}}edSignature'}
+schema_ok = (
+    not item.attrib
+    and all(child.tag in allowed_child_tags for child in list(item))
+    and all((child.tag == 'enclosure') or not child.attrib for child in list(item))
+)
+cardinality_ok = schema_ok and all(
     len(item.findall(tag, namespaces=ns) if ns else item.findall(tag)) == 1
     for tag, ns in required_single_tags
 )
 enclosures = item.findall('enclosure')
 enc = enclosures[0] if len(enclosures) == 1 else None
+enc_attrs_ok = enc is not None and set(enc.attrib.keys()) == allowed_enc_attrs
 # Compare CDATA HTML verbatim after trimming ONLY outer CDATA wrapper whitespace/line endings so
 # whitespace, double spaces, newlines, and indentation inside `<pre><code>` are never collapsed (B9-15).
 def normalize_cdata_wrapper(raw: str) -> str:
@@ -383,6 +401,7 @@ if valid_pub_date:
 
 if (
     cardinality_ok
+    and enc_attrs_ok
     and valid_pub_date
     and (item.findtext('title') or '').strip() == f'Version {version}'
     and item.findtext('s:version', namespaces=NS) == build

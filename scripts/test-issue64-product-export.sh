@@ -121,11 +121,14 @@ for prov_path in provenance_candidates:
     except Exception:
         continue
     prov_sha = str(prov.get('executableSha256') or '').strip().lower()
-    prov_commit = str(prov.get('commit') or prov.get('candidateCommit') or '').strip()
-    if prov_sha == executable_sha and re.fullmatch(r'[0-9a-fA-F]{40}', prov_commit):
-        candidate_commit = prov_commit
-        candidate_provenance = f'verified-build-record:{prov_path.name}'
-        break
+    prov_commit = str(prov.get('commit') or prov.get('candidateCommit') or '').strip().lower()
+    if prov_sha == executable_sha and re.fullmatch(r'[0-9a-f]{40}', prov_commit):
+        import urllib.parse
+        encoded_name = urllib.parse.quote(prov_path.name, safe='A-Za-z0-9._-')
+        if encoded_name and re.fullmatch(r'(?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2})+', encoded_name):
+            candidate_commit = prov_commit
+            candidate_provenance = f'verified-build-record:{encoded_name}'
+            break
 
 valid_pdf_sha = digest(out / 'valid.pdf')
 r = {

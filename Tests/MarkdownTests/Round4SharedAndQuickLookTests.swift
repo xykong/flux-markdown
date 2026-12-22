@@ -1178,17 +1178,39 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
 
         let aPaused = DispatchSemaphore(value: 0)
         let releaseA = DispatchSemaphore(value: 0)
+        let bAttemptingLock = DispatchSemaphore(value: 0)
         var hookCount = 0
+        var acquireCount = 0
+        var aInsideLock = false
+        var overlapDetected = false
+        var aWaitResult: DispatchTimeoutResult = .timedOut
         let hookLock = NSLock()
 
+        store.beforeLockAcquireForTesting = {
+            hookLock.lock()
+            acquireCount += 1
+            let n = acquireCount
+            hookLock.unlock()
+            if n == 2 {
+                bAttemptingLock.signal()
+            }
+        }
         store.beforePersistForTesting = {
             hookLock.lock()
             hookCount += 1
             let n = hookCount
+            if n == 1 {
+                aInsideLock = true
+            } else if aInsideLock {
+                overlapDetected = true
+            }
             hookLock.unlock()
             if n == 1 {
                 aPaused.signal()
-                _ = releaseA.wait(timeout: .now() + 5)
+                aWaitResult = releaseA.wait(timeout: .now() + 5)
+                hookLock.lock()
+                aInsideLock = false
+                hookLock.unlock()
             }
         }
 
@@ -1204,9 +1226,18 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
             store.save(ReadingSnapshot(id: "h2", hash: "def", index: 2, top: 20, scrollY: 240, zoom: 1.0), for: docB)
             doneB.fulfill()
         }
-        Thread.sleep(forTimeInterval: 0.05)
+        // B12-52: Wait until B explicitly reaches recordsLock.lock(), observe A still inside, then release A!
+        XCTAssertEqual(bAttemptingLock.wait(timeout: .now() + 5), .success)
+        hookLock.lock()
+        let aOccupiedAtBAttempt = aInsideLock
+        let overlappedNow = overlapDetected
+        hookLock.unlock()
+        XCTAssertTrue(aOccupiedAtBAttempt, "Writer A must still occupy recordsLock when Writer B attempts acquisition")
+        XCTAssertFalse(overlappedNow, "Writer B must not enter critical section while Writer A holds recordsLock")
         releaseA.signal()
         wait(for: [doneA, doneB], timeout: 5)
+        XCTAssertEqual(aWaitResult, .success, "Writer A release barrier wait must succeed without timing out")
+        XCTAssertFalse(overlapDetected)
 
         let reloaded = ReadingJourneyStore(defaults: defaults)
         XCTAssertEqual(reloaded.state(for: docA)?.scrollY, 120)

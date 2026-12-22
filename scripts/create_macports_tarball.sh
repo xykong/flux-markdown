@@ -520,6 +520,27 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
         if deferred_sig:
             raise SystemExit(128 + deferred_sig[0])
 
+        # B12-14: Freeze exact verified rendered Portfile digest when requested by scripts/release.sh
+        # so the committed Portfile Git blob is verified against it before pushing.
+        digest_out = os.environ.get("FLUX_PORTFILE_DIGEST_OUT", "").strip()
+        if digest_out:
+            rendered_pf_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            dp = Path(digest_out)
+            dp.parent.mkdir(parents=True, exist_ok=True)
+            dfd, dtmp = tempfile.mkstemp(prefix=".pf-sha.", suffix=".tmp", dir=str(dp.parent))
+            try:
+                with os.fdopen(dfd, "w", encoding="utf-8") as dh:
+                    dh.write(rendered_pf_sha + "\n")
+                    dh.flush()
+                    os.fsync(dh.fileno())
+                os.replace(dtmp, dp)
+            except BaseException:
+                try:
+                    os.unlink(dtmp)
+                except OSError:
+                    pass
+                raise
+
         print("")
         print(f"✅ Created: {final_tarball}")
         print(f"   Size: {size} bytes")

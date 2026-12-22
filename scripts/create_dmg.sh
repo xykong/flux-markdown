@@ -82,6 +82,12 @@ if [ -n "${LOCAL_DEPLOYMENT_TARGET:-}" ]; then
     exit 1
 fi
 
+# B12-35: Reject directory destinations up front before building or staging.
+if [ -d "$DMG_OUTPUT" ]; then
+    echo "❌ --output must be a file path, not an existing directory: $DMG_OUTPUT" >&2
+    exit 2
+fi
+
 # Coordinate standalone DMG packaging with release preparation/publication via the shared checkout
 # lock and refuse overwriting a DMG path already bound by a frozen release manifest (B10-04).
 if [ "$HOLDING_LOCK" != "1" ]; then
@@ -250,13 +256,13 @@ create-dmg \
   "$TMP_DMG" \
   "$TMP_DIR/"
 
-echo "🔐 Verifying release entitlements on staged DMG..."
-./scripts/verify-release-entitlements.sh --expected-version "$EXPECTED_VERSION" "$TMP_DMG"
+echo "🔐 Verifying release entitlements and packaged contents on staged DMG (single mount)..."
+VERIFY_MOUNT=$(mktemp -d)
+hdiutil attach "$TMP_DMG" -mountpoint "$VERIFY_MOUNT" -nobrowse -readonly -quiet
+./scripts/verify-release-entitlements.sh --expected-version "$EXPECTED_VERSION" "$VERIFY_MOUNT/$APP_BUNDLE"
 
 if [ -n "$PACKAGE_COMMIT" ]; then
     echo "🔐 Verifying packaged installer bytes against pinned commit ${PINNED_OID:0:12}..."
-    VERIFY_MOUNT=$(mktemp -d)
-    hdiutil attach "$TMP_DMG" -mountpoint "$VERIFY_MOUNT" -nobrowse -readonly -quiet
     if [ ! -x "$VERIFY_MOUNT/install-flux-markdown.sh" ]; then
         echo "❌ Staged DMG is missing executable install-flux-markdown.sh" >&2
         exit 1
@@ -267,11 +273,24 @@ if [ -n "$PACKAGE_COMMIT" ]; then
         echo "❌ Staged DMG installer bytes ($ACTUAL_INSTALLER_SHA) differ from pinned commit ${PINNED_OID:0:12} ($EXPECTED_INSTALLER_SHA)" >&2
         exit 1
     fi
-    detach_dmg_mount_verified "$VERIFY_MOUNT" || exit 1
-    VERIFY_MOUNT=""
 fi
+detach_dmg_mount_verified "$VERIFY_MOUNT" || exit 1
+VERIFY_MOUNT=""
 
-mv -f "$TMP_DMG" "$DMG_OUTPUT"
+# B12-35: Atomic file-replacement semantics (os.replace refuses overwriting a directory) + staged dev:ino check.
+python3 - "$TMP_DMG" "$DMG_OUTPUT" <<'PY_PUB_DMG'
+import os, stat, sys
+src, dst = sys.argv[1], sys.argv[2]
+st_src = os.lstat(src)
+if not stat.S_ISREG(st_src.st_mode):
+    sys.exit(f"❌ Staged DMG is not a regular file: {src}")
+if os.path.isdir(dst) and not os.path.islink(dst):
+    sys.exit(f"❌ Refusing to publish DMG onto directory destination: {dst}")
+os.replace(src, dst)
+st_dst = os.lstat(dst)
+if not stat.S_ISREG(st_dst.st_mode) or (st_dst.st_dev, st_dst.st_ino) != (st_src.st_dev, st_src.st_ino):
+    sys.exit(f"❌ Published DMG at {dst} does not match staged file identity")
+PY_PUB_DMG
 TMP_DMG=""
 
 echo ""

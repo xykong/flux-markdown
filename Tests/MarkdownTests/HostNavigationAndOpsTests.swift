@@ -231,12 +231,28 @@ final class HostNavigationAndOpsTests: XCTestCase {
         writerA.set("dark", forKey: "preferredAppearanceMode")
         writerB.set(22.0, forKey: "baseFontSize")
 
-        // Synchronize both writers concurrently right at the disk-read boundary.
+        // B12-52: Synchronize both writers with explicit lock-attempt barrier signaling and checked waits!
         let aEnteredLock = expectation(description: "writer A acquired file lock")
+        let bAttemptingLock = expectation(description: "writer B reached file lock acquisition")
         let releaseA = DispatchSemaphore(value: 0)
+        let stateLock = NSLock()
+        var aStillInsideLock = false
+        var bEnteredCriticalSectionWhileAHeldLock = false
+        var aWaitResult: DispatchTimeoutResult = .timedOut
+
         writerA.afterDiskReadBeforeWriteInSynchronize = {
+            stateLock.lock(); aStillInsideLock = true; stateLock.unlock()
             aEnteredLock.fulfill()
-            _ = releaseA.wait(timeout: .now() + 2)
+            aWaitResult = releaseA.wait(timeout: .now() + 5)
+            stateLock.lock(); aStillInsideLock = false; stateLock.unlock()
+        }
+        writerB.beforeLockAcquireInSynchronize = {
+            bAttemptingLock.fulfill()
+        }
+        writerB.beforeDiskReadInSynchronize = {
+            stateLock.lock()
+            if aStillInsideLock { bEnteredCriticalSectionWhileAHeldLock = true }
+            stateLock.unlock()
         }
 
         let doneA = expectation(description: "writer A done")
@@ -248,20 +264,28 @@ final class HostNavigationAndOpsTests: XCTestCase {
             okA = writerA.synchronize()
             doneA.fulfill()
         }
-        wait(for: [aEnteredLock], timeout: 2)
+        wait(for: [aEnteredLock], timeout: 3)
 
         // Start writer B while writer A holds the file lock between read and write.
         DispatchQueue.global(qos: .userInitiated).async {
             okB = writerB.synchronize()
             doneB.fulfill()
         }
-        // Let B queue behind the lock, then release A.
-        Thread.sleep(forTimeInterval: 0.05)
+        wait(for: [bAttemptingLock], timeout: 3)
+        // Confirm A still holds the protected section right as B contends on the lock, then release A!
+        stateLock.lock()
+        let aHeldWhenBContended = aStillInsideLock
+        let overlapDetected = bEnteredCriticalSectionWhileAHeldLock
+        stateLock.unlock()
+        XCTAssertTrue(aHeldWhenBContended, "Writer A must still occupy the protected section when B attempts lock acquisition")
+        XCTAssertFalse(overlapDetected, "Writer B must not enter protected section while Writer A holds lock")
         releaseA.signal()
 
-        wait(for: [doneA, doneB], timeout: 3)
+        wait(for: [doneA, doneB], timeout: 5)
+        XCTAssertEqual(aWaitResult, .success, "Writer A barrier wait must succeed without timing out")
         XCTAssertTrue(okA)
         XCTAssertTrue(okB)
+        XCTAssertFalse(bEnteredCriticalSectionWhileAHeldLock)
 
         // A third fresh store MUST observe BOTH writers' keys (neither clobbered!).
         let verify = SharedPreferenceStore(fileURL: plist, alwaysReload: true)

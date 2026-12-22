@@ -10,7 +10,8 @@ import re
 
 _COMMIT_HEX_RE = re.compile(r'^[0-9a-f]{40}$')
 _SHA256_HEX_RE = re.compile(r'^[0-9a-f]{64}$')
-_VERIFIED_PROVENANCE_RE = re.compile(r'^verified-build-record:[A-Za-z0-9._-]+$')
+# B12-42: Match percent-encoded or plain record identifiers emitted by test-issue64-product-export.sh.
+_VERIFIED_PROVENANCE_RE = re.compile(r'^verified-build-record:(?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2})+$')
 
 
 def validate_export_evidence(export_evidence: dict, actual_candidate_sha: str) -> dict:
@@ -121,20 +122,34 @@ def validate_export_evidence(export_evidence: dict, actual_candidate_sha: str) -
 
 def main() -> int:
     import fitz
+    import os
+    import tempfile
 
     root = Path(__file__).resolve().parents[2]
     out = root / 'output/pdf/issue64-review'
     items = out / 'items'; items.mkdir(exist_ok=True)
     cases = json.loads((root / 'docs/research/issue64/math-cases.json').read_text())
     reference_path = root / 'output/pdf/issue64-independent-reference.pdf'
-    reference = fitz.open(reference_path)
-    candidate = fitz.open(out / 'candidate.pdf')
-    export_evidence = json.loads((out / 'app-export-evidence.json').read_text())
-    actual_candidate_sha = hashlib.sha256((out / 'candidate.pdf').read_bytes()).hexdigest()
+    candidate_path = out / 'candidate.pdf'
+    numbering_path = out / 'numbering-contracts.pdf'
+    evidence_path = out / 'app-export-evidence.json'
+
+    # B12-30: Read each PDF and evidence file ONCE into memory so crops, validation, embedded
+    # downloads, and manifest digests all bind to the EXACT same validated byte buffers!
+    reference_bytes = reference_path.read_bytes()
+    candidate_bytes = candidate_path.read_bytes()
+    numbering_bytes = numbering_path.read_bytes()
+    evidence_bytes = evidence_path.read_bytes()
+
+    export_evidence = json.loads(evidence_bytes.decode('utf-8'))
+    actual_candidate_sha = hashlib.sha256(candidate_bytes).hexdigest()
     try:
         validated = validate_export_evidence(export_evidence, actual_candidate_sha)
     except ValueError as exc:
         raise SystemExit(str(exc))
+
+    reference = fitz.open(stream=reference_bytes, filetype='pdf')
+    candidate = fitz.open(stream=candidate_bytes, filetype='pdf')
 
     candidate_commit = '' if validated['candidateCommit'] == 'unknown' else validated['candidateCommit']
     candidate_provenance = validated['candidateProvenance']
@@ -156,12 +171,27 @@ def main() -> int:
     'M10': (1,(170.5,476,193.2,503)), 'M11': (1,(247,558,348,605)), 'M13': (0,(53,200,163,229))}
     names = ['能量公式','不等式','根号与上标','勾股公式','积分','求和','三行对齐与分式','矩阵与分段函数','公式编号','编号引用','数学代码块','故意错误的公式','MathML 公式']
     hints = ['核对 c 的平方。','核对大于号方向。','根号应覆盖 x²。','三个平方均为上标。','核对上下限、负指数和根号。','核对上下限与分母 2。','应有三行；分式和“条件概率”完整。','矩阵两行两列，分段函数两行。','右侧编号应为 (1)。','显示为 (1)，并对应上一条公式。','E 为粗体，ε 的下标为 0。','故意写错的命令不应成功导出。','三个变量的指数均为 2。']
-    def uri(path, mime):
-        return 'data:' + mime + ';base64,' + base64.b64encode(path.read_bytes()).decode()
+    def uri_bytes(data: bytes, mime: str) -> str:
+        return 'data:' + mime + ';base64,' + base64.b64encode(data).decode()
+    crop_buffers: dict[Path, bytes] = {}
     def crop(document, page_number, box, filename, scale):
-        path=items/filename
-        document[page_number].get_pixmap(matrix=fitz.Matrix(3,3),clip=fitz.Rect(box),alpha=False).save(path)
-        return f'<button type="button" class="formula-image" aria-label="放大公式"><img alt="公式图像" style="width:{(box[2]-box[0])*scale}px" src="{uri(path,"image/png")}"></button>'
+        path = items / filename
+        pix = document[page_number].get_pixmap(matrix=fitz.Matrix(3,3),clip=fitz.Rect(box),alpha=False)
+        png_bytes = pix.tobytes('png')
+        fd, tmp = tempfile.mkstemp(prefix=f'.{filename}.', suffix='.tmp', dir=str(items))
+        try:
+            with os.fdopen(fd, 'wb') as fh:
+                fh.write(png_bytes)
+                fh.flush()
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        crop_buffers[path] = png_bytes
+        return f'<button type="button" class="formula-image" aria-label="放大公式"><img alt="公式图像" style="width:{(box[2]-box[0])*scale}px" src="{uri_bytes(png_bytes,"image/png")}"></button>'
     rows=[]
     for index,case in enumerate(cases):
         ident=case['id']
@@ -186,11 +216,33 @@ def main() -> int:
 <dialog id="zoom"><button type="button" id="closeZoom">关闭</button><img id="zoomImage" alt="放大的公式"></dialog>
 <script>const rows=[...document.querySelectorAll('tr[data-case]')],dialog=document.getElementById('zoom');function update(){const n=rows.filter(r=>r.querySelector('input:checked')).length;document.getElementById('progress').textContent='已判断 '+n+' / 13 项';rows.forEach(r=>r.classList.toggle('done',!!r.querySelector('input:checked')));}document.querySelectorAll('input[type=radio]').forEach(i=>i.onchange=update);document.querySelectorAll('.formula-image').forEach(b=>b.onclick=()=>{document.getElementById('zoomImage').src=b.querySelector('img').src;dialog.showModal();});document.getElementById('closeZoom').onclick=()=>dialog.close();document.getElementById('generate').onclick=()=>{const lines=rows.map(r=>{const selected=r.querySelector('input:checked');const note=r.querySelector('textarea').value.trim();return r.dataset.case+'：'+(selected?selected.value:'未核对')+(note?'；'+note:'');});const report=document.getElementById('report');report.value='Issue 64 公式复核\n'+lines.join('\n');report.hidden=false;report.focus();report.select();};</script></html>'''
     links=[]
-    for path,label,name in [(reference_path,'独立参照 PDF','reference.pdf'),(out/'candidate.pdf','App 输出 PDF','candidate.pdf'),(out/'numbering-contracts.pdf','补充编号案例 PDF','numbering-contracts.pdf')]:
-        links.append(f'<a download="{name}" href="{uri(path,"application/pdf")}">{label}</a>')
+    for buf,label,name in [(reference_bytes,'独立参照 PDF','reference.pdf'),(candidate_bytes,'App 输出 PDF','candidate.pdf'),(numbering_bytes,'补充编号案例 PDF','numbering-contracts.pdf')]:
+        links.append(f'<a download="{name}" href="{uri_bytes(buf,"application/pdf")}">{label}</a>')
     page=page.replace('__ROWS__',''.join(rows)).replace('__LINKS__',''.join(links)).replace('__CANDIDATE_COMMIT__',html.escape(candidate_display))
-    (out/'index.html').write_text(page)
-    manifest={'layout':'one item per row; reference / actual output / feedback','candidateCommit':candidate_commit or 'unknown','candidateProvenance':candidate_provenance,'candidateExecutableSha256':executable_sha or None,'legacyUnverifiedSourceCommit':(legacy_source_commit if (legacy_source_commit and not candidate_commit) else None),'runnerCommit':runner_commit or None,'reviewerSignOff':False,'originalCases':len(cases),'referencePDF':str(reference_path.relative_to(root)),'referenceCropBoxes':reference_boxes,'candidateCropBoxes':candidate_boxes,'files':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in [reference_path,out/'candidate.pdf',out/'app-export-evidence.json',out/'index.html',*sorted(items.glob('*.png'))]}}
+    page_bytes = page.encode('utf-8')
+    expected_page_sha = hashlib.sha256(page_bytes).hexdigest()
+    index_path = out / 'index.html'
+    fd_idx, tmp_idx = tempfile.mkstemp(prefix='.index.html.', suffix='.tmp', dir=str(out))
+    try:
+        with os.fdopen(fd_idx, 'wb') as fh:
+            fh.write(page_bytes)
+            fh.flush()
+        os.replace(tmp_idx, index_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_idx)
+        except OSError:
+            pass
+        raise
+    manifest_files = {
+        str(reference_path.relative_to(root)): hashlib.sha256(reference_bytes).hexdigest(),
+        str(candidate_path.relative_to(root)): actual_candidate_sha,
+        str(evidence_path.relative_to(root)): hashlib.sha256(evidence_bytes).hexdigest(),
+        str(index_path.relative_to(root)): expected_page_sha,
+    }
+    for crop_path in sorted(crop_buffers.keys()):
+        manifest_files[str(crop_path.relative_to(root))] = hashlib.sha256(crop_buffers[crop_path]).hexdigest()
+    manifest={'layout':'one item per row; reference / actual output / feedback','candidateCommit':candidate_commit or 'unknown','candidateProvenance':candidate_provenance,'candidateExecutableSha256':executable_sha or None,'legacyUnverifiedSourceCommit':(legacy_source_commit if (legacy_source_commit and not candidate_commit) else None),'runnerCommit':runner_commit or None,'reviewerSignOff':False,'originalCases':len(cases),'referencePDF':str(reference_path.relative_to(root)),'referenceCropBoxes':reference_boxes,'candidateCropBoxes':candidate_boxes,'files':manifest_files}
     receipt_path = out / 'human-review.json'
     manifest['reviewStatus'] = 'pending'
     if receipt_path.exists():
@@ -202,7 +254,6 @@ def main() -> int:
             receipt = json.loads(receipt_bytes.decode('utf-8'))
         except Exception:
             receipt = None
-        expected_page_sha = hashlib.sha256((out / 'index.html').read_bytes()).hexdigest()
         expected_case_ids = {case['id'] for case in cases}
 
         def _scope_covers_all(raw_scope) -> bool:

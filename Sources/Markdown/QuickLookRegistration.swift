@@ -1063,7 +1063,7 @@ enum QuickLookRegistration {
                         result.errors.append("extension-election-read:\(priorPluginElection)")
                     } else {
                         var intentOK = true
-                        if priorPluginElection == "disabled" {
+                        if priorPluginElection == "disabled" || priorPluginElection == "default" {
                             ledgerPluginElectionWritten = true
                             pluginElectionRollbackState = "pending"
                             if !writeUnifiedChangeLedger() {
@@ -1285,9 +1285,17 @@ enum QuickLookRegistration {
             }
         }
 
-        // If repair failed AFTER we enabled a previously disabled Quick Look extension, conditionally
-        // restore the disabled election and verify readback so failed upgrades never leave previews enabled (B10-16).
-        if !result.errors.isEmpty && ledgerPluginElectionWritten && priorPluginElection == "disabled" {
+        // If repair failed AFTER we transitioned an implicit default or disabled Quick Look extension
+        // to an explicit `+` election, conditionally undo that transition and verify readback (B10-16, B12-07).
+        if !result.errors.isEmpty && ledgerPluginElectionWritten && (priorPluginElection == "disabled" || priorPluginElection == "default") {
+            let targetState = priorPluginElection
+            let undoFlag = (targetState == "disabled") ? "ignore" : "default"
+            func matchesTarget(_ state: String) -> Bool {
+                if targetState == "default" {
+                    return state == "default" || state == "absent"
+                }
+                return state == targetState
+            }
             let liveCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
             if liveCmd.status != 0 {
                 pluginElectionRollbackState = "pending"
@@ -1295,14 +1303,14 @@ enum QuickLookRegistration {
                 result.errors.append("extension-election-rollback-failed")
             } else {
                 let liveState = parsePluginElection(liveCmd.output)
-                if liveState == "disabled" {
+                if matchesTarget(liveState) {
                     ledgerPluginElectionWritten = false
                     pluginElectionRollbackState = "retired"
                     _ = writeUnifiedChangeLedger()
                 } else if liveState == "enabled" {
-                    let ignoreCmd = runner("/usr/bin/pluginkit", ["-e", "ignore", "-i", identifier])
+                    let undoCmd = runner("/usr/bin/pluginkit", ["-e", undoFlag, "-i", identifier])
                     let verifyCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
-                    if ignoreCmd.status == 0 && verifyCmd.status == 0 && parsePluginElection(verifyCmd.output) == "disabled" {
+                    if undoCmd.status == 0 && verifyCmd.status == 0 && matchesTarget(parsePluginElection(verifyCmd.output)) {
                         ledgerPluginElectionWritten = false
                         pluginElectionRollbackState = "retired"
                         _ = writeUnifiedChangeLedger()

@@ -120,9 +120,30 @@ def _extract_item_blocks(xml_text: str):
 
 
 def _validate_managed_target_item(raw_item: str, target_version: str) -> None:
-    """Reject duplicate/conflicting managed fields on a target appcast <item> (B7-10)."""
+    """Reject duplicate, missing, or delivery-restricting fields/attributes on a target appcast <item> (B7-10, B12-18)."""
     node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw_item}</rss>')[0]
     ns = {'s': SPARKLE}
+    if node.attrib:
+        raise ValueError(f'Target appcast <item> for {target_version} contains unexpected attributes: {sorted(node.attrib.keys())!r}')
+    allowed_child_tags = {
+        'title',
+        'link',
+        'pubDate',
+        'description',
+        f'{{{SPARKLE}}}version',
+        f'{{{SPARKLE}}}shortVersionString',
+        f'{{{SPARKLE}}}minimumSystemVersion',
+        'enclosure',
+    }
+    for child in list(node):
+        if child.tag not in allowed_child_tags:
+            raise ValueError(
+                f'Target appcast item for {target_version} contains unexpected/delivery-restricting element <{child.tag}>'
+            )
+        if child.tag != 'enclosure' and child.attrib:
+            raise ValueError(
+                f'Target appcast item <{child.tag}> for {target_version} contains unexpected attributes: {sorted(child.attrib.keys())!r}'
+            )
     for tag, use_ns in (
         ('title', False),
         ('link', False),
@@ -147,6 +168,10 @@ def _validate_managed_target_item(raw_item: str, target_version: str) -> None:
         raise ValueError(f'Target appcast item minimumSystemVersion must be 11.0 (got {(min_sys[0].text or "")!r})')
     enclosures = node.findall('enclosure')
     if enclosures:
+        allowed_enc_attrs = {'url', 'length', 'type', f'{{{SPARKLE}}}edSignature'}
+        extra_enc_attrs = sorted(set(enclosures[0].attrib.keys()) - allowed_enc_attrs)
+        if extra_enc_attrs:
+            raise ValueError(f'Target appcast item <enclosure> for {target_version} contains unexpected attributes: {extra_enc_attrs!r}')
         enc_type = enclosures[0].get('type')
         if enc_type is not None and enc_type != 'application/octet-stream':
             raise ValueError(f'Target appcast item enclosure MIME type must be application/octet-stream (got {enc_type!r})')

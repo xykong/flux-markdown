@@ -890,13 +890,19 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
             chk_syntax = subprocess.run(['/bin/bash', '-n'], input=r_ci.stdout[manual_idx:], text=True, capture_output=True)
             self.assertEqual(chk_syntax.returncode, 0, f'Printed manual commands have shell syntax error: {chk_syntax.stderr}')
 
-            # Reset worktree and test B11-17: pre-commit hook mutating cask MUST abort BEFORE push!
+            # Reset worktree and test B11-17 & B12-01: pre-commit hook mutating cask MUST abort BEFORE push!
+            # Remove CI ONLY in the interactive PTY driver env so GitHub Actions (CI=true) exercises the real prompt!
             git_run(tap, 'checkout', '--', '.')
+            hook_ran = tmp / 'hook-ran.marker'
             hook = tap / '.git/hooks/pre-commit'
-            hook.write_text('#!/bin/bash\necho "# hook formatted" >> Casks/flux-markdown.rb\ngit add Casks/flux-markdown.rb\n', encoding='utf-8')
+            hook.write_text(
+                f'#!/bin/bash\n'
+                f'touch "{hook_ran}"\n'
+                f'echo "# hook formatted" >> Casks/flux-markdown.rb\n'
+                f'git add Casks/flux-markdown.rb\n',
+                encoding='utf-8',
+            )
             hook.chmod(0o755)
-            # Run interactive commit path using a pty-like wrapper (script) or check direct commit hook block!
-            # Use python pty to supply 'y' to the interactive TTY prompt!
             pty_driver = (
                 'import os, pty, select, subprocess, sys\n'
                 'master, slave = pty.openpty()\n'
@@ -924,8 +930,11 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
                 'sys.stdout.buffer.write(buf)\n'
                 'sys.exit(p.wait())\n'
             )
-            r_hook = subprocess.run([sys.executable, '-c', pty_driver], cwd=repo, env=base_env, capture_output=True, text=True, timeout=30)
+            interactive_env = {k: v for k, v in base_env.items() if k != 'CI'}
+            r_hook = subprocess.run([sys.executable, '-c', pty_driver], cwd=repo, env=interactive_env, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(r_hook.returncode, 0, 'Pre-commit hook mutating cask must abort before push')
+            self.assertIn('Commit and push changes?', r_hook.stdout + r_hook.stderr, 'Interactive TTY prompt must have been reached even under CI=true')
+            self.assertTrue(hook_ran.is_file(), 'Pre-commit hook must have executed')
             self.assertIn('Committed tap blobs', r_hook.stdout + r_hook.stderr)
             self.assertEqual(git_run(origin_bare, 'rev-parse', 'refs/heads/master'), base_oid, 'Origin must remain untouched when hook alters cask')
 
@@ -1177,35 +1186,55 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='flux-b11-23-') as d:
             tmp = Path(d)
             app = make_disposable_app(tmp / 'FluxMarkdown.app', with_nested=False)
-            # 1. B11-23: Hanging pluginkit inside `registrations=$(run_bounded_output ...)` completes bounded!
+            # 1. B11-23 & B12-31: Hanging pluginkit inside `registrations=$(run_bounded_output ...)`
+            #    injected through FLUX_DIAG_PLUGINKIT_BIN; verify shim started, timed out, and exited!
+            shim_started = tmp / 'pk-shim-started'
+            shim_pid_file = tmp / 'pk-shim.pid'
             hung_pk = tmp / 'hung-pluginkit'
-            hung_pk.write_text('#!/bin/bash\nsleep 30\n', encoding='utf-8')
+            hung_pk.write_text(
+                f'#!/bin/bash\n'
+                f'echo $$ > "{shim_pid_file}.tmp" && mv "{shim_pid_file}.tmp" "{shim_pid_file}"\n'
+                f'touch "{shim_started}"\n'
+                f'sleep 30\n',
+                encoding='utf-8',
+            )
             hung_pk.chmod(0o755)
-            # Create a temp copy of diagnose-quicklook.sh pointing pluginkit to hung_pk
-            diag_copy = tmp / 'diagnose-quicklook.sh'
-            diag_src = (ROOT / 'scripts/diagnose-quicklook.sh').read_text(encoding='utf-8')
-            diag_copy.write_text(diag_src.replace('pluginkit -m -D -A -v -i', f'{shlex.quote(str(hung_pk))} -m -D -A -v -i'), encoding='utf-8')
-            diag_copy.chmod(0o755)
             t0 = time.monotonic()
             r_diag = subprocess.run(
-                ['/bin/bash', str(diag_copy), '--app', str(app)],
-                env=clean_git_env(FLUX_DIAG_CMD_TIMEOUT='1'),
+                ['/bin/bash', str(ROOT / 'scripts/diagnose-quicklook.sh'), '--app', str(app)],
+                env=clean_git_env(FLUX_DIAG_CMD_TIMEOUT='1', FLUX_DIAG_PLUGINKIT_BIN=str(hung_pk)),
                 capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(r_diag.returncode, 0, r_diag.stdout + r_diag.stderr)
             self.assertLess(time.monotonic() - t0, 8.0, 'Captured hanging pluginkit query must not hang past timeout')
+            self.assertTrue(shim_started.is_file(), 'Hanging pluginkit shim must actually have been invoked')
+            self.assertIn('extension_registrations=unavailable', r_diag.stdout, 'Timed-out pluginkit query must report unavailable')
+            shim_pid = int(shim_pid_file.read_text(encoding='utf-8').strip())
+            # Confirm timed-out pluginkit child actually exited (not orphaned).
+            dead_dl = time.monotonic() + 3.0
+            while time.monotonic() < dead_dl:
+                try:
+                    os.kill(shim_pid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    break
+            with self.assertRaises(ProcessLookupError, msg='Hanging pluginkit child must have exited after timeout'):
+                os.kill(shim_pid, 0)
 
-            # 2. B11-24: Changed parent PID with unchanged start time must NOT kill the target process
-            #    and MUST record unresolved ownership / identity mismatch in BOTH diagnostic scripts!
+            # 2. B11-24 & B12-46: Changed parent PID with canonicalized whitespace & LC_ALL=C start time
+            #    must NOT kill target and MUST record unresolved ownership / PPID mismatch!
             sleeper = subprocess.Popen(['/bin/sleep', '30'])
             try:
-                lstart = subprocess.check_output(['/bin/ps', '-p', str(sleeper.pid), '-o', 'lstart='], env=dict(os.environ, LC_ALL='C'), text=True).strip()
+                lstart = ' '.join(
+                    subprocess.check_output(['/bin/ps', '-p', str(sleeper.pid), '-o', 'lstart='], env=dict(os.environ, LC_ALL='C'), text=True).split()
+                )
                 safe_u = tmp / 'safe-u'
                 safe_u.mkdir()
                 u_src = (ROOT / 'scripts/diagnose-update.sh').read_text(encoding='utf-8')
                 u_helper = u_src[u_src.index('pid_lstart()'):u_src.index('process_snapshot()')]
                 subprocess.run(
                     ['/bin/bash', '-c', f'safe={shlex.quote(str(safe_u))}\n{u_helper}\nstop_tree {sleeper.pid} {shlex.quote(lstart)} 1'],
+                    env=clean_git_env(LC_ALL='C'),
                     check=True, capture_output=True, text=True, timeout=10,
                 )
                 self.assertIsNone(sleeper.poll(), 'diagnose-update.sh stop_tree must NOT signal a process whose PPID mismatches')
@@ -1219,6 +1248,7 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
                 q_helper = q_src[q_funcs_start:q_funcs_end]
                 subprocess.run(
                     ['/bin/bash', '-c', f'finished=0\nsafe={shlex.quote(str(safe_q))}\n{q_helper}\nstop_tree {sleeper.pid} {shlex.quote(lstart)} 1'],
+                    env=clean_git_env(LC_ALL='C'),
                     check=True, capture_output=True, text=True, timeout=10,
                 )
                 self.assertIsNone(sleeper.poll(), 'diagnose-quicklook-session.sh stop_tree must NOT signal a process whose PPID mismatches')
@@ -1285,67 +1315,100 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
         discovered = {p.relative_to(ROOT).as_posix() for p in (ROOT / 'scripts/tests').glob('*.test.py')}
         self.assertEqual(registered, discovered, f'CI registered suites mismatch: missing={discovered - registered}, extra={registered - discovered}')
 
-        # Negative control: simulating commenting out one suite causes the CI check logic to exit non-zero!
+        # B12-47: Extract and execute the ACTUAL guard block embedded in .github/workflows/ci.yml
+        # against both the complete list (pass) and an omitted list (fail naming the missing file)!
+        m_guard = re.search(r"python3 - \"\$\{executed_suites\[@\]\}\" <<'PY'\n(.*?)\n\s*PY\b", ci_text, re.S)
+        self.assertIsNotNone(m_guard, 'Could not locate actual Python registration guard in .github/workflows/ci.yml')
+        import textwrap
+        actual_guard = textwrap.dedent(m_guard.group(1))
+        ok_chk = subprocess.run([sys.executable, '-c', actual_guard, *sorted(discovered)], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(ok_chk.returncode, 0, f'Actual CI guard rejected complete list: {ok_chk.stderr}')
+        missing_suite = sorted(discovered)[-1]
         omitted = sorted(discovered)[:-1]
-        chk = subprocess.run(
-            [
-                sys.executable, '-c',
-                'from pathlib import Path; import sys\n'
-                'executed = sorted(set(sys.argv[1:]))\n'
-                'discovered = sorted(p.as_posix() for p in Path("scripts/tests").glob("*.test.py"))\n'
-                'missing = sorted(set(discovered) - set(executed))\n'
-                'if missing: sys.exit(f"missing={missing}")\n',
-                *omitted,
-            ],
-            cwd=ROOT, capture_output=True, text=True,
-        )
-        self.assertNotEqual(chk.returncode, 0)
+        bad_chk = subprocess.run([sys.executable, '-c', actual_guard, *omitted], cwd=ROOT, capture_output=True, text=True)
+        self.assertNotEqual(bad_chk.returncode, 0, 'Actual CI guard must reject omitted suite')
+        self.assertIn(missing_suite, bad_chk.stderr, f'Actual CI guard failure must name missing suite {missing_suite}: {bad_chk.stderr}')
 
-    # MARK: - B11-39: monitor-memory.py respects short remaining timeouts and rechecks post-exit deadline
+    # MARK: - B11-39 & B12-32: monitor-memory.py post-exit lookup deadline overrun + positive control
 
     def test_b11_39_monitor_memory_respects_short_remaining_timeout_and_post_exit_overrun(self):
         src = (ROOT / 'scripts/research/issue64-math/monitor-memory.py').read_text(encoding='utf-8')
         self.assertNotIn('max(0.5, float(timeout))', src, 'processes() must not inflate sub-500ms remaining intervals to 500ms')
-        # Verify post-exit ps overrun past monitor_deadline produces monitorStatus=error (never ok)!
+        # B12-32: Emit real `PROBE_WEB_CONTENT_PID <pid>`, synchronize live sample + probe exit,
+        # observe entry into post-exit lookup, require deadline-specific error, and run fast positive control!
         with tempfile.TemporaryDirectory(prefix='flux-b11-39-') as d:
             tmp = Path(d)
             fake_bin = tmp / 'bin'
             fake_bin.mkdir()
-            ps_count = tmp / 'ps-count'
             real_ps = '/bin/ps'
-            # First ps (process_lstart) and second ps (live loop) succeed fast; third ps (post-exit) sleeps 1.6s past deadline!
-            (fake_bin / 'ps').write_text(
-                f'#!/usr/bin/env python3\n'
-                f'import os, pathlib, subprocess, sys, time\n'
-                f'cnt = pathlib.Path({str(ps_count)!r})\n'
-                f'n = int(cnt.read_text()) + 1 if cnt.exists() else 1\n'
-                f'cnt.write_text(str(n))\n'
-                f'if n >= 3 and "-eo" in sys.argv:\n'
-                f'    time.sleep(1.5)\n'
-                f'if "-eo" in sys.argv:\n'
-                f'    print(f"{{os.getpid()}} 1024 S Mon Dec 22 10:00:00 2026 /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent")\n'
-                f'    print("999999 4096 S Mon Dec 22 10:00:00 2026 /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent")\n'
-                f'    sys.exit(0)\n'
-                f'sys.exit(subprocess.run([{real_ps!r}] + sys.argv[1:]).returncode)\n',
-                encoding='utf-8',
+
+            def run_case(label: str, post_exit_delay: float):
+                out_dir = tmp / f'out-{label}'
+                release_probe = tmp / f'release-probe-{label}'
+                post_exit_entered = tmp / f'post-exit-entered-{label}'
+                eo_count = tmp / f'eo-count-{label}'
+                (fake_bin / 'ps').write_text(
+                    f'#!/usr/bin/env python3\n'
+                    f'import os, pathlib, subprocess, sys, time\n'
+                    f'if "-eo" in sys.argv:\n'
+                    f'    cnt_p = pathlib.Path({str(eo_count)!r})\n'
+                    f'    n = int(cnt_p.read_text()) + 1 if cnt_p.exists() else 1\n'
+                    f'    cnt_p.write_text(str(n))\n'
+                    f'    rel = pathlib.Path({str(release_probe)!r})\n'
+                    f'    if n == 1:\n'
+                    f'        rel.write_text("go")\n'
+                    f'    elif rel.exists():\n'
+                    f'        pathlib.Path({str(post_exit_entered)!r}).write_text("1")\n'
+                    f'        if {post_exit_delay!r} > 0:\n'
+                    f'            time.sleep({post_exit_delay!r})\n'
+                    f'    print(f"{{os.getpid()}} 1024 S Mon Dec 22 10:00:00 2026 /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent")\n'
+                    f'    print("999999 4096 S Mon Dec 22 10:00:00 2026 /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent")\n'
+                    f'    sys.exit(0)\n'
+                    f'sys.exit(subprocess.run([{real_ps!r}] + sys.argv[1:]).returncode)\n',
+                    encoding='utf-8',
+                )
+                (fake_bin / 'ps').chmod(0o755)
+                probe = tmp / f'probe-{label}.sh'
+                probe.write_text(
+                    f'#!/bin/bash\n'
+                    f'echo "PROBE_WEB_CONTENT_PID 999999" >&2\n'
+                    f'echo "MEMPHASE live-0" >&2\n'
+                    f'i=0\n'
+                    f'while [ ! -f "{release_probe}" ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i+1)); done\n'
+                    f'sleep 0.15\n'
+                    f'exit 0\n',
+                    encoding='utf-8',
+                )
+                probe.chmod(0o755)
+                res = subprocess.run(
+                    [sys.executable, str(ROOT / 'scripts/research/issue64-math/monitor-memory.py'), str(probe), str(out_dir)],
+                    env=clean_git_env(
+                        PATH=f'{fake_bin}:/usr/bin:/bin',
+                        FLUX_MONITOR_MAX_SECONDS='1',
+                        FLUX_MONITOR_GRACE_SECONDS='0.3',
+                    ),
+                    capture_output=True, text=True, timeout=15,
+                )
+                samples = json.loads((out_dir / 'samples.json').read_text(encoding='utf-8'))
+                return res, samples, post_exit_entered.is_file()
+
+            # 1. Negative case: post-exit ps overruns monitor deadline -> must hit post-exit lookup AND fail with deadline/timeout error!
+            r_over, samples_over, entered_over = run_case('overrun', post_exit_delay=1.6)
+            self.assertTrue(entered_over, 'Monitor must have entered the post-exit ps lookup')
+            self.assertNotEqual(r_over.returncode, 0, 'Post-exit ps overrun past deadline must fail monitor-memory.py')
+            self.assertEqual(samples_over['monitorStatus'], 'error')
+            err_blob = str(samples_over.get('monitorError') or '') + r_over.stderr
+            self.assertTrue(
+                ('exceeded overall deadline' in err_blob) or ('timed out' in err_blob.lower()),
+                f'Expected deadline/timeout error on post-exit overrun, got: {err_blob!r}',
             )
-            (fake_bin / 'ps').chmod(0o755)
-            probe = tmp / 'probe.sh'
-            probe.write_text('#!/bin/bash\necho "WEBCONTENT_PID=999999" >&2\nsleep 0.4\nexit 0\n', encoding='utf-8')
-            probe.chmod(0o755)
-            out_dir = tmp / 'out'
-            r = subprocess.run(
-                [sys.executable, str(ROOT / 'scripts/research/issue64-math/monitor-memory.py'), str(probe), str(out_dir)],
-                env=clean_git_env(
-                    PATH=f'{fake_bin}:/usr/bin:/bin',
-                    FLUX_MONITOR_MAX_SECONDS='1',
-                    FLUX_MONITOR_GRACE_SECONDS='0.2',
-                ),
-                capture_output=True, text=True, timeout=15,
-            )
-            self.assertNotEqual(r.returncode, 0, 'Post-exit ps overrun past deadline must fail monitor-memory.py')
-            samples = json.loads((out_dir / 'samples.json').read_text(encoding='utf-8'))
-            self.assertEqual(samples['monitorStatus'], 'error')
+
+            # 2. Fast positive control with the exact same probe -> must succeed with monitorStatus=ok!
+            r_ok, samples_ok, entered_ok = run_case('positive', post_exit_delay=0.0)
+            self.assertTrue(entered_ok, 'Positive control must also exercise post-exit ps lookup')
+            self.assertEqual(r_ok.returncode, 0, f'Fast positive control failed: {r_ok.stdout}{r_ok.stderr}')
+            self.assertEqual(samples_ok['monitorStatus'], 'ok')
+            self.assertGreaterEqual(samples_ok.get('liveSampleCount', 0), 1)
 
     # MARK: - B11-40 & B11-41: build-review-packet.py rejects malformed imported identifiers
 

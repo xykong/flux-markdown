@@ -104,6 +104,19 @@ pid_lstart_retry() {
 pid_ppid() {
   /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' '
 }
+pid_ppid_retry() {
+  local pid=$1 val i=0
+  while [ "$i" -lt 4 ]; do
+    val=$(pid_ppid "$pid")
+    if [ -n "$val" ]; then printf '%s' "$val"; return 0; fi
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.05
+    i=$((i+1))
+  done
+}
+mono_now_ms() {
+  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC) * 1000)'
+}
 WAIT_TIMED_OUT=0
 WAIT_EXIT_CODE=0
 wait_bounded() {
@@ -158,52 +171,57 @@ stop_tree() {
     child_lstart=$(pid_lstart "$child")
     [ -n "$child_lstart" ] && stop_tree "$child" "$child_lstart" "$pid"
   done
-  # Always revalidate BOTH lstart and expected parent PID right before SIGKILL (even for $$)
-  # and unfreeze/record unresolved ownership on mismatch or lookup failure (B10-19, B11-24).
+  # B12-25: Separate confirmed identity mismatch from temporarily unavailable metadata.
+  # NEVER send SIGKILL or SIGCONT to a confirmed replacement process or unconfirmed PPID!
   cur_lstart=$(pid_lstart_retry "$pid")
-  if [ -z "$cur_lstart" ] || [ "$cur_lstart" != "$expected_lstart" ]; then
+  if [ -n "$cur_lstart" ] && [ "$cur_lstart" != "$expected_lstart" ]; then
+    [ -n "${safe:-}" ] && [ -d "${safe:-}" ] && echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
+    return 0
+  fi
+  if [ -z "$cur_lstart" ]; then
     if [ "$stopped" -eq 1 ] && kill -0 "$pid" 2>/dev/null; then
-      kill -CONT "$pid" 2>/dev/null || :
       [ -n "${safe:-}" ] && [ -d "${safe:-}" ] && echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
     fi
     return 0
   fi
   if [ -n "$expected_ppid" ]; then
-    cur_ppid=$(pid_ppid "$pid")
+    cur_ppid=$(pid_ppid_retry "$pid")
     if [ -z "$cur_ppid" ] || [ "$cur_ppid" != "$expected_ppid" ]; then
-      if [ "$stopped" -eq 1 ] && kill -0 "$pid" 2>/dev/null; then
-        kill -CONT "$pid" 2>/dev/null || :
-        [ -n "${safe:-}" ] && [ -d "${safe:-}" ] && echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
-      fi
+      [ -n "${safe:-}" ] && [ -d "${safe:-}" ] && echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
       return 0
     fi
   fi
   kill -KILL "$pid" 2>/dev/null || :
 }
-# Each capture has its own five-second watchdog and 32 KiB output cap.
-# Both success and absence/denial are retained; exit 124 means a deadline fired.
+# Each capture has a bounded watchdog (default 5s, capped by remaining observation budget via
+# CAPTURE_BUDGET_SEC — B12-27) and 32 KiB output cap.
 process_snapshot() {
   /bin/ps -axo pid=,ppid=,etime=,comm= | /usr/bin/awk -v app="$app/Contents/" -v cache="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/" 'index($0,app) || index($0,cache)'
 }
 capture() {
   local label=$1 pid pid_start guard guard_start self_pid status=0 began=$SECONDS
+  local budget_sec="${CAPTURE_BUDGET_SEC:-5}"
   shift
   self_pid=$(exec /bin/sh -c 'echo $PPID')
+  local wait_ticks
+  wait_ticks=$(/usr/bin/perl -e 'my $b = shift; $b = 5 unless defined $b && $b =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $b > 0; $b = 5 if $b > 5; my $t = int(($b + 1.5) / 0.2) + 1; print($t < 2 ? 2 : $t);' "$budget_sec")
+  local unverified_ticks
+  unverified_ticks=$(/usr/bin/perl -e 'my $b = shift; $b = 5 unless defined $b && $b =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $b > 0; $b = 5 if $b > 5; my $t = int($b / 0.2) + 1; print($t < 2 ? 2 : $t);' "$budget_sec")
   printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
   (ulimit -f 32; "$@") <&0 > "$raw/$label.txt" 2>&1 & pid=$!
   pid_start=$(pid_lstart_retry "$pid")
   if [ -n "$pid_start" ]; then
-    (trap - INT TERM; sleep 5; if [ "$(pid_lstart "$pid")" = "$pid_start" ] && [ "$(pid_ppid "$pid")" = "$self_pid" ]; then
+    (trap - INT TERM; /usr/bin/perl -MTime::HiRes=sleep -e 'my $b = shift; $b = 5 unless defined $b && $b =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $b > 0; $b = 5 if $b > 5; sleep($b);' "$budget_sec"; if [ "$(pid_lstart "$pid")" = "$pid_start" ] && [ "$(pid_ppid "$pid")" = "$self_pid" ]; then
        : > "$raw/$label.timeout"
        stop_tree "$pid" "$pid_start" "$self_pid"
      fi) </dev/null >/dev/null 2>&1 & guard=$!
     guard_start=$(pid_lstart_retry "$guard")
-    wait_bounded "$pid" 35 || :
+    wait_bounded "$pid" "$wait_ticks" || :
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then status=124; else status="$WAIT_EXIT_CODE"; fi
     stop_tree "$guard" "$guard_start" "$self_pid"; wait_bounded "$guard" 10 || :
   else
     # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29).
-    wait_bounded "$pid" 25 || :
+    wait_bounded "$pid" "$unverified_ticks" || :
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
       status=124
       : > "$raw/$label.timeout"
@@ -342,6 +360,10 @@ finalize() {
   [ "$finished" = 0 ] || return
   finished=1
   trap '' INT TERM
+  # Record observation end before cleanup so observationElapsed excludes stream/baseline teardown (B12-27).
+  if [ -n "${observe_start_ms:-}" ] && [ -z "${observe_end_ms:-}" ]; then
+    observe_end_ms=$(mono_now_ms)
+  fi
   if [ -n "$stream_pid" ] && [ "$stream_dead" = 0 ]; then
     stop_tree "$stream_pid" "$stream_lstart" "$$"
     wait_bounded "$stream_pid" 15 || :
@@ -360,7 +382,9 @@ finalize() {
   fi
   baseline_pid=; baseline_lstart=
   local obs_elapsed=0
-  if [ -n "${observe_start:-}" ]; then
+  if [ -n "${observe_start_ms:-}" ] && [ -n "${observe_end_ms:-}" ]; then
+    obs_elapsed=$(( (observe_end_ms - observe_start_ms + 500) / 1000 ))
+  elif [ -n "${observe_start:-}" ]; then
     obs_elapsed=$((SECONDS - observe_start))
   fi
   printf 'stop=%s\nelapsed=%s\nobservationElapsed=%s\nobservationSamples=%s\nendUTC=%s\nbaselineComplete=%s\n' "$stop_reason" "$((SECONDS-start))" "$obs_elapsed" "${sample:-0}" "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$([ -f "$raw/baseline.complete" ] && echo yes || echo no)" >> "$safe/session.txt"
@@ -528,17 +552,33 @@ else
 fi
 uid=$(/usr/bin/id -u)
 sample=0
-# Start the --duration observation timer AFTER setup/initial sleep when the user is prompted so
-# short captures (e.g. --duration 1) or slow initialization never skip the entire sampling loop (B9-54).
+# B12-27: Enforce a single CLOCK_MONOTONIC observation deadline capping EVERY sample capture
+# watchdog and inter-sample sleep, stopping new samples immediately when the budget expires,
+# and recording observe_end_ms before cleanup begins.
 observe_start=$SECONDS
-while [ "$((SECONDS-observe_start))" -lt "$duration" ]; do
+observe_start_ms=$(mono_now_ms)
+observe_deadline_ms=$((observe_start_ms + duration * 1000))
+observe_end_ms=""
+remaining_budget_sec() {
+  local now_ms rem_ms
+  now_ms=$(mono_now_ms)
+  rem_ms=$((observe_deadline_ms - now_ms))
+  if [ "$rem_ms" -le 0 ]; then
+    printf '0'
+    return 1
+  fi
+  /usr/bin/perl -e 'my $ms = shift; my $s = $ms / 1000.0; $s = 5.0 if $s > 5.0; printf "%.3f", $s;' "$rem_ms"
+  return 0
+}
+while true; do
+  rem_sec=$(remaining_budget_sec) || break
   # Reap completed baseline handle promptly so its PID can never be reused and later signaled.
   if [ -n "$baseline_pid" ] && ! kill -0 "$baseline_pid" 2>/dev/null; then
     wait "$baseline_pid" 2>/dev/null || :
     baseline_pid=; baseline_lstart=
   fi
   sample=$((sample+1))
-  capture "sample-$sample-processes" process_snapshot
+  CAPTURE_BUDGET_SEC="$rem_sec" capture "sample-$sample-processes" process_snapshot
   # Match exact executable locations; unrelated Sparkle processes stay private.
   /usr/bin/awk -v sample="$sample" -v app="$app" -v cache="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/" '
     { line=$0; sub(/^[ ]*[0-9]+[ ]+[0-9]+[ ]+[^ ]+[ ]+/,"",line)
@@ -549,17 +589,21 @@ while [ "$((SECONDS-observe_start))" -lt "$duration" ]; do
         print "sample=" sample " pid=" $1 " ppid=" $2 " elapsed=" $3 " component=" (line ~ /Autoupdate$/ ? "installer" : line ~ /Updater$/ ? "agent" : "host")
       }
     }' pids="$raw/pids.txt" "$raw/sample-$sample-processes.txt" >> "$safe/processes.txt"
+  budget_exhausted=0
   for domain in gui user; do
     for job in updater progress; do
-      capture "sample-$sample-$domain-$job" /bin/launchctl print "$domain/$uid/com.xykong.Markdown-sparkle-$job"
+      rem_sec=$(remaining_budget_sec) || { budget_exhausted=1; break; }
+      CAPTURE_BUDGET_SEC="$rem_sec" capture "sample-$sample-$domain-$job" /bin/launchctl print "$domain/$uid/com.xykong.Markdown-sparkle-$job"
       /usr/bin/awk -v sample="$sample" -v domain="$domain" -v job="$job" '
         $1 == "state" && $2 == "=" && $3 ~ /^(running|waiting|exited|spawn|not|pending)$/ { print "sample=" sample " domain=" domain " job=" job " state=" $3 }
         $1 == "pid" && $2 == "=" && $3 ~ /^[0-9]+$/ { print $3 >> pids; print "sample=" sample " domain=" domain " job=" job " pid=" $3 }
         $1 == "last" && $2 == "exit" && $3 == "code" && $4 == "=" && $5 ~ /^-?[0-9]+$/ { print "sample=" sample " domain=" domain " job=" job " lastExit=" $5 }
       ' pids="$raw/pids.txt" "$raw/sample-$sample-$domain-$job.txt" >> "$safe/jobs.txt"
     done
+    [ "$budget_exhausted" -eq 0 ] || break
   done
   printf 'sample=%s elapsed=%s\n' "$sample" "$((SECONDS-start))" >> "$safe/session.txt"
+  [ "$budget_exhausted" -eq 0 ] || break
   kb=$(/usr/bin/du -sk "$raw" | /usr/bin/awk '{print $1}')
   if [ "$kb" -ge 18000 ]; then stop_reason=sizeLimit; break; fi
   if [ "$stream_dead" = 0 ] && [ -n "$stream_pid" ] && ! kill -0 "$stream_pid" 2>/dev/null; then
@@ -569,5 +613,11 @@ while [ "$((SECONDS-observe_start))" -lt "$duration" ]; do
     echo 'stream=exited-early-or-output-limit' >> "$safe/session.txt"
     # Keep sampling jobs even if the log stream failed.
   fi
-  sleep 1
+  now_ms=$(mono_now_ms)
+  rem_ms=$((observe_deadline_ms - now_ms))
+  if [ "$rem_ms" -le 0 ]; then
+    break
+  fi
+  /usr/bin/perl -MTime::HiRes=sleep -e 'my $ms = shift; my $s = $ms / 1000.0; $s = 1.0 if $s > 1.0; sleep($s) if $s > 0;' "$rem_ms"
 done
+observe_end_ms=$(mono_now_ms)

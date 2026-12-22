@@ -369,6 +369,10 @@ struct WindowAccessor: NSViewRepresentable {
         applyFrameApplications(to: window, targetFrame: frame, visibleFrames: [screen.visibleFrame])
     }
 
+    /// Optional test scheduler replacing `DispatchQueue.main.asyncAfter` in `applyFrameApplications`
+    /// so delayed 0.20s / 0.80s frame applications and newer-owner preservation can be driven deterministically (B12-50).
+    static var delayedFrameSchedulerForTesting: ((TimeInterval, @escaping () -> Void) -> Void)?
+
     static func applyFrameApplications(
         to window: NSWindow,
         targetFrame: CGRect,
@@ -392,7 +396,7 @@ struct WindowAccessor: NSViewRepresentable {
             if application.delay == 0 {
                 applyFrame(application.frame, to: window)
             } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + application.delay) { [weak window] in
+                let work: () -> Void = { [weak window] in
                     guard let window else { return }
                     guard frameVersions.object(forKey: window) == version else { return }
                     guard !window.inLiveResize else { return }
@@ -406,6 +410,11 @@ struct WindowAccessor: NSViewRepresentable {
                     }
                     guard !framesApproximatelyEqual(window.frame, application.frame) else { return }
                     applyFrame(application.frame, to: window)
+                }
+                if let scheduler = delayedFrameSchedulerForTesting {
+                    scheduler(application.delay, work)
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + application.delay, execute: work)
                 }
             }
         }

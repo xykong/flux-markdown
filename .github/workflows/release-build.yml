@@ -28,6 +28,7 @@ jobs:
           npm ci
           npm run typecheck
           npm run build
+          npm run test:bundle
           npm test -- --runInBand
           cd ..
           python3 scripts/issue64/asset-closure.py

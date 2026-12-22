@@ -38,10 +38,14 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         process.standardError = pipe
         try process.run()
 
-        var data = Data()
+        let dataLock = NSLock()
+        var capturedData = Data()
         let readDone = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .userInitiated).async {
-            data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
+            dataLock.lock()
+            capturedData = bytes
+            dataLock.unlock()
             readDone.signal()
         }
         let exited = DispatchSemaphore(value: 0)
@@ -49,13 +53,26 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
             process.waitUntilExit()
             exited.signal()
         }
+        // B12-26: Require BOTH child termination AND pipe EOF completion; escalate to SIGKILL
+        // with bounded reap on timeout and NEVER read shared output buffer if either timed out.
         if exited.wait(timeout: .now() + 10.0) == .timedOut {
             process.terminate()
-            _ = exited.wait(timeout: .now() + 2.0)
+            if exited.wait(timeout: .now() + 1.5) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+                _ = exited.wait(timeout: .now() + 2.0)
+            }
+            try? pipe.fileHandleForReading.close()
             XCTFail("diagnose-quicklook.sh exceeded 10s deadline")
             return
         }
-        _ = readDone.wait(timeout: .now() + 2.0)
+        if readDone.wait(timeout: .now() + 3.0) == .timedOut {
+            try? pipe.fileHandleForReading.close()
+            XCTFail("diagnose-quicklook.sh output pipe did not reach EOF within 3s of exit")
+            return
+        }
+        dataLock.lock()
+        let data = capturedData
+        dataLock.unlock()
 
         let output = String(decoding: data, as: UTF8.self)
         XCTAssertEqual(process.terminationStatus, 0)
@@ -69,5 +86,82 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         XCTAssertFalse(output.contains("private-person"))
         XCTAssertFalse(output.contains(app.path))
         XCTAssertEqual(try Data(contentsOf: info), bytes)
+    }
+
+    func testCollectorExitsWithSignalStatusAndDoesNotResumeOnSIGTERM() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ql-sigterm-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let app = directory.appendingPathComponent("FluxMarkdown.app")
+        try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        let info = app.appendingPathComponent("Contents/Info.plist")
+        let metadata: [String: Any] = ["CFBundleShortVersionString": "1.0.0", "CFBundleVersion": "1"]
+        try PropertyListSerialization.data(fromPropertyList: metadata, format: .xml, options: 0).write(to: info)
+
+        let startedMarker = directory.appendingPathComponent("pluginkit-started")
+        let hungPK = directory.appendingPathComponent("hung-pk")
+        try """
+        #!/bin/bash
+        touch "\(startedMarker.path)"
+        sleep 30
+        """.write(to: hungPK, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hungPK.path)
+
+        let root = URL(fileURLWithPath: #file).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = [root.appendingPathComponent("scripts/diagnose-quicklook.sh").path, "--app", app.path]
+        var env = ProcessInfo.processInfo.environment
+        env["FLUX_DIAG_MOCK_MODE"] = "0"
+        env["FLUX_DIAG_CMD_TIMEOUT"] = "20"
+        env["FLUX_DIAG_PLUGINKIT_BIN"] = hungPK.path
+        process.environment = env
+
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+
+        let dataLock = NSLock()
+        var captured = Data()
+        let readDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
+            dataLock.lock(); captured = bytes; dataLock.unlock()
+            readDone.signal()
+        }
+        let exited = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            process.waitUntilExit()
+            exited.signal()
+        }
+
+        // Wait until the slow pluginkit step starts, then send SIGTERM!
+        let deadline = Date().addingTimeInterval(10.0)
+        while Date() < deadline && !FileManager.default.fileExists(atPath: startedMarker.path) {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: startedMarker.path), "Slow pluginkit step should have started")
+        kill(process.processIdentifier, SIGTERM)
+
+        if exited.wait(timeout: .now() + 6.0) == .timedOut {
+            kill(process.processIdentifier, SIGKILL)
+            _ = exited.wait(timeout: .now() + 2.0)
+            try? pipe.fileHandleForReading.close()
+            XCTFail("diagnose-quicklook.sh resumed collection instead of terminating promptly on SIGTERM")
+            return
+        }
+        guard readDone.wait(timeout: .now() + 3.0) == .success else {
+            try? pipe.fileHandleForReading.close()
+            XCTFail("diagnose-quicklook.sh output pipe did not close after SIGTERM")
+            return
+        }
+        dataLock.lock()
+        let output = String(decoding: captured, as: UTF8.self)
+        dataLock.unlock()
+        XCTAssertTrue(
+            process.terminationStatus == 143 || (process.terminationReason == .uncaughtSignal && process.terminationStatus == SIGTERM),
+            "Expected SIGTERM termination status (143 or signal 15), got status=\(process.terminationStatus) reason=\(process.terminationReason.rawValue)"
+        )
+        XCTAssertFalse(output.contains("selected_preview_provider="), "SIGTERM must terminate without resuming later diagnostic checks")
     }
 }

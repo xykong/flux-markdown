@@ -264,10 +264,14 @@ final class Round4HostAppTests: XCTestCase {
 
         // Pause resource verification in background, then trigger Delete to completion BEFORE releasing verification!
         let verifyPaused = expectation(description: "verification paused")
+        let verifyMainCompleted = expectation(description: "resumed verification terminal main path completed")
         let releaseVerify = DispatchSemaphore(value: 0)
         controller.beforeVerifyCompleteForTesting = {
             verifyPaused.fulfill()
-            _ = releaseVerify.wait(timeout: .now() + 5)
+            XCTAssertEqual(releaseVerify.wait(timeout: .now() + 5), .success)
+        }
+        controller.onVerifyMainPathCompletedForTesting = {
+            verifyMainCompleted.fulfill()
         }
 
         controller.clickSubmitForTesting()
@@ -281,9 +285,9 @@ final class Round4HostAppTests: XCTestCase {
         }
         XCTAssertNil(try FeedbackAttachmentJob.loadMetadataIfPresent(draft.incident.id))
 
-        // Release paused verification -> MUST abort with ZERO new journal, ZERO POSTs, ZERO form opens!
+        // B12-51: Release paused verification and deterministically await its terminal MainActor continuation!
         releaseVerify.signal()
-        try await Task.sleep(nanoseconds: 150_000_000)
+        await fulfillment(of: [verifyMainCompleted], timeout: 5)
 
         XCTAssertNil(try FeedbackAttachmentJob.loadMetadataIfPresent(draft.incident.id), "Stale verification must NOT recreate a deleted journal")
         XCTAssertEqual(R4HostAttachmentProtocol.postCount, 0)
@@ -440,7 +444,7 @@ final class Round4HostAppTests: XCTestCase {
     // MARK: - H10: Inline Save fallback evaluates latest draft.report lazily & refreshes selectable text
 
     @MainActor
-    func testH10InlineSaveFallbackEvaluatesLatestDraftAndRefreshesSelectableText() throws {
+    func testH10InlineSaveFallbackEvaluatesLatestDraftAndRefreshesSelectableText() async throws {
         let dir = try makeTempDir("h10-inline-save")
         let saveURL = dir.appendingPathComponent("saved-report.txt")
 
@@ -470,6 +474,10 @@ final class Round4HostAppTests: XCTestCase {
         let saveBtn = try XCTUnwrap(findButton(in: container, titled: ErrorFeedback.text("Save Report…")))
         saveBtn.performClick(nil)
 
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline && !FileManager.default.fileExists(atPath: saveURL.path) {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
         let savedText = try String(contentsOf: saveURL, encoding: .utf8)
         XCTAssertFalse(savedText.contains("SECRET-TOKEN-123"), "Save Report must evaluate latest draft.report lazily")
         XCTAssertTrue(savedText.contains("redacted note"))

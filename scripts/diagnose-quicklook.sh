@@ -38,9 +38,11 @@ safe_stop_owned() {
         cur_lstart=$(pid_lstart "$pid")
         cur_ppid=$(pid_ppid "$pid")
         if [ "$cur_lstart" = "$expected_lstart" ] && [ "$cur_ppid" = "$expected_ppid" ]; then
+            /usr/bin/pkill -TERM -P "$pid" 2>/dev/null || true
             kill -TERM "$pid" 2>/dev/null || true
             sleep 0.1
             if [ "$(pid_lstart "$pid")" = "$expected_lstart" ] && [ "$(pid_ppid "$pid")" = "$expected_ppid" ]; then
+                /usr/bin/pkill -KILL -P "$pid" 2>/dev/null || true
                 kill -KILL "$pid" 2>/dev/null || true
             fi
         fi
@@ -58,32 +60,55 @@ wait_bounded_diag() {
     wait "$pid" 2>/dev/null || true
     return 0
 }
+SIGNAL_EXIT=0
+CLEANUP_DONE=0
 cleanup_diag() {
+    local code=$?
     set +e
-    if [ -n "$ACTIVE_CHILD_PID" ]; then
-        safe_stop_owned "$ACTIVE_CHILD_PID" "$ACTIVE_CHILD_LSTART" "${ACTIVE_CHILD_PPID:-$$}"
-        wait_bounded_diag "$ACTIVE_CHILD_PID" 20 || true
-        ACTIVE_CHILD_PID=""
-        ACTIVE_CHILD_LSTART=""
-        ACTIVE_CHILD_PPID=""
+    trap '' HUP INT TERM
+    trap - EXIT
+    if [ "$CLEANUP_DONE" -eq 0 ]; then
+        CLEANUP_DONE=1
+        if [ -n "$ACTIVE_CHILD_PID" ]; then
+            safe_stop_owned "$ACTIVE_CHILD_PID" "$ACTIVE_CHILD_LSTART" "${ACTIVE_CHILD_PPID:-$$}"
+            wait_bounded_diag "$ACTIVE_CHILD_PID" 20 || true
+            ACTIVE_CHILD_PID=""
+            ACTIVE_CHILD_LSTART=""
+            ACTIVE_CHILD_PPID=""
+        fi
+        [ -n "$ACTIVE_TMP_OUT" ] && rm -f "$ACTIVE_TMP_OUT"
+        [ -n "$ACTIVE_TMP_ERR" ] && rm -f "$ACTIVE_TMP_ERR"
+        ACTIVE_TMP_OUT=""
+        ACTIVE_TMP_ERR=""
     fi
-    [ -n "$ACTIVE_TMP_OUT" ] && rm -f "$ACTIVE_TMP_OUT"
-    [ -n "$ACTIVE_TMP_ERR" ] && rm -f "$ACTIVE_TMP_ERR"
-    ACTIVE_TMP_OUT=""
-    ACTIVE_TMP_ERR=""
+    if [ "$SIGNAL_EXIT" -ne 0 ]; then
+        exit "$SIGNAL_EXIT"
+    fi
+    exit "$code"
 }
-trap cleanup_diag EXIT INT TERM HUP
+on_signal_diag() {
+    SIGNAL_EXIT=$((128 + $1))
+    exit "$SIGNAL_EXIT"
+}
+trap cleanup_diag EXIT
+trap 'on_signal_diag 1' HUP
+trap 'on_signal_diag 2' INT
+trap 'on_signal_diag 15' TERM
 
-run_bounded_output() {
-    local out_file err_file pid lstart self_pid ticks=0 max_ticks=$((CMD_TIMEOUT * 10)) rc=0
-    # Resolve actual spawning shell PID (works inside $(...) command substitutions where $$ is parent shell, B11-23).
-    self_pid=$(exec /bin/sh -c 'echo $PPID')
+# Run a command directly in the current shell (no $(...) subshell) and store stdout into $1.
+# Sleeping via background sleep + `wait $!` ensures SIGTERM/SIGINT/SIGHUP traps fire immediately
+# rather than deferring until CMD_TIMEOUT expires (B12-26).
+run_bounded_into() {
+    local out_var="$1"
+    shift
+    local out_file err_file pid lstart self_pid ticks=0 max_ticks=$((CMD_TIMEOUT * 10)) rc=0 sleep_pid=""
+    printf -v "$out_var" '%s' ''
+    self_pid="$$"
     out_file=$(mktemp) || return 1
     err_file=$(mktemp) || { rm -f "$out_file"; return 1; }
     ACTIVE_TMP_OUT="$out_file"
     ACTIVE_TMP_ERR="$err_file"
-    trap cleanup_diag EXIT INT TERM HUP
-    "$@" >"$out_file" 2>"$err_file" &
+    "$@" </dev/null >"$out_file" 2>"$err_file" &
     pid=$!
     lstart=$(pid_lstart "$pid")
     ACTIVE_CHILD_PID="$pid"
@@ -101,14 +126,18 @@ run_bounded_output() {
             ACTIVE_TMP_ERR=""
             return 124
         fi
-        sleep 0.1
+        sleep 0.1 &
+        sleep_pid=$!
+        wait "$sleep_pid" 2>/dev/null || true
         ticks=$((ticks + 1))
     done
     wait "$pid" 2>/dev/null || rc=$?
     ACTIVE_CHILD_PID=""
     ACTIVE_CHILD_LSTART=""
     ACTIVE_CHILD_PPID=""
-    cat "$out_file"
+    local captured=""
+    captured=$(/bin/cat "$out_file" 2>/dev/null || true)
+    printf -v "$out_var" '%s' "$captured"
     rm -f "$out_file" "$err_file"
     ACTIVE_TMP_OUT=""
     ACTIVE_TMP_ERR=""
@@ -116,9 +145,9 @@ run_bounded_output() {
 }
 
 run_bounded_status() {
-    local pid lstart self_pid ticks=0 max_ticks=$((CMD_TIMEOUT * 10)) rc=0
-    self_pid=$(exec /bin/sh -c 'echo $PPID')
-    "$@" >/dev/null 2>&1 &
+    local pid lstart self_pid ticks=0 max_ticks=$((CMD_TIMEOUT * 10)) rc=0 sleep_pid=""
+    self_pid="$$"
+    "$@" </dev/null >/dev/null 2>&1 &
     pid=$!
     lstart=$(pid_lstart "$pid")
     ACTIVE_CHILD_PID="$pid"
@@ -133,7 +162,9 @@ run_bounded_status() {
             ACTIVE_CHILD_PPID=""
             return 124
         fi
-        sleep 0.1
+        sleep 0.1 &
+        sleep_pid=$!
+        wait "$sleep_pid" 2>/dev/null || true
         ticks=$((ticks + 1))
     done
     wait "$pid" 2>/dev/null || rc=$?
@@ -150,8 +181,8 @@ scalar() {
     else printf '%s' invalid
     fi
 }
-plist() {
-    run_bounded_output /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist" || true
+plist_into() {
+    run_bounded_into "$1" /usr/libexec/PlistBuddy -c "Print :$3" "$2/Contents/Info.plist" || true
 }
 field() { printf '%s=%s\n' "$1" "$(scalar "$2")"; }
 
@@ -163,17 +194,29 @@ if [ "$MOCK_MODE" = "1" ]; then
     field macos_build "${FLUX_DIAG_MOCK_MACOS_BUILD:-24A335}"
     field architecture "${FLUX_DIAG_MOCK_ARCH:-arm64}"
 else
-    field macos_version "$(run_bounded_output /usr/bin/sw_vers -productVersion || true)"
-    field macos_build "$(run_bounded_output /usr/bin/sw_vers -buildVersion || true)"
-    field architecture "$(run_bounded_output /usr/bin/uname -m || true)"
+    macos_version_val=""
+    macos_build_val=""
+    arch_val=""
+    run_bounded_into macos_version_val /usr/bin/sw_vers -productVersion || true
+    run_bounded_into macos_build_val /usr/bin/sw_vers -buildVersion || true
+    run_bounded_into arch_val /usr/bin/uname -m || true
+    field macos_version "$macos_version_val"
+    field macos_build "$macos_build_val"
+    field architecture "$arch_val"
 fi
-field app_version "$(plist "$app_path" CFBundleShortVersionString)"
-field app_build "$(plist "$app_path" CFBundleVersion)"
-field app_display_version "$(plist "$app_path" FMDisplayVersion)"
-field app_document_rank "$(run_bounded_output /usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:LSHandlerRank' "$app_path/Contents/Info.plist" || true)"
+app_ver_val=""; plist_into app_ver_val "$app_path" CFBundleShortVersionString
+app_bld_val=""; plist_into app_bld_val "$app_path" CFBundleVersion
+app_disp_val=""; plist_into app_disp_val "$app_path" FMDisplayVersion
+app_rank_val=""; run_bounded_into app_rank_val /usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:LSHandlerRank' "$app_path/Contents/Info.plist" || true
+field app_version "$app_ver_val"
+field app_build "$app_bld_val"
+field app_display_version "$app_disp_val"
+field app_document_rank "$app_rank_val"
 extension_path="$app_path/Contents/PlugIns/MarkdownPreview.appex"
-field extension_version "$(plist "$extension_path" CFBundleShortVersionString)"
-field extension_point "$(plist "$extension_path" NSExtension:NSExtensionPointIdentifier)"
+ext_ver_val=""; plist_into ext_ver_val "$extension_path" CFBundleShortVersionString
+ext_pt_val=""; plist_into ext_pt_val "$extension_path" NSExtension:NSExtensionPointIdentifier
+field extension_version "$ext_ver_val"
+field extension_point "$ext_pt_val"
 
 if [ "$MOCK_MODE" = "1" ]; then
     app_sig_rc="${FLUX_DIAG_MOCK_APP_SIG_RC:-1}"
@@ -211,8 +254,10 @@ if [ "$MOCK_MODE" = "1" ]; then
     registrations="${FLUX_DIAG_MOCK_PLUGINKIT_OUT:-}"
     registration_status="${FLUX_DIAG_MOCK_PLUGINKIT_RC:-0}"
 else
-    registrations=$(run_bounded_output /usr/bin/pluginkit -m -A -D -i com.xykong.Markdown.QuickLook)
-    registration_status=$?
+    PLUGINKIT_BIN="${FLUX_DIAG_PLUGINKIT_BIN:-/usr/bin/pluginkit}"
+    registrations=""
+    registration_status=0
+    run_bounded_into registrations "$PLUGINKIT_BIN" -m -A -D -i com.xykong.Markdown.QuickLook || registration_status=$?
 fi
 if [ "$registration_status" -eq 0 ]; then
     printf '%s\n' "$registrations" | /usr/bin/awk '
@@ -325,7 +370,9 @@ if [ "$MOCK_MODE" = "1" ]; then
         printf '%s\n' 'default_md_handler=unavailable'
     fi
 elif command -v duti >/dev/null 2>&1; then
-    field default_md_handler "$(run_bounded_output duti -x md | /usr/bin/tail -n 1 || true)"
+    duti_raw=""
+    run_bounded_into duti_raw duti -x md || true
+    field default_md_handler "$(printf '%s\n' "$duti_raw" | /usr/bin/tail -n 1)"
 else
     printf '%s\n' 'default_md_handler=unavailable'
 fi
@@ -338,10 +385,13 @@ if [ -n "$probe_file" ]; then
         else
             printf '%s\n' 'probe_file_uti=unavailable'
         fi
-    elif uti=$(run_bounded_output /usr/bin/mdls -name kMDItemContentType -raw "$probe_file") && [ "$uti" != "(null)" ]; then
-        field probe_file_uti "$uti"
     else
-        printf '%s\n' 'probe_file_uti=unavailable'
+        uti=""
+        if run_bounded_into uti /usr/bin/mdls -name kMDItemContentType -raw "$probe_file" && [ "$uti" != "(null)" ]; then
+            field probe_file_uti "$uti"
+        else
+            printf '%s\n' 'probe_file_uti=unavailable'
+        fi
     fi
 fi
 printf '%s\n' 'selected_preview_provider=unknown' \

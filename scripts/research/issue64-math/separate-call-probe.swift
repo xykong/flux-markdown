@@ -1,7 +1,19 @@
 import AppKit
 import WebKit
-let app = NSApplication.shared
-app.setActivationPolicy(.prohibited)
+
+@main
+struct SeparateCallProbeMain {
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        let probe = Probe()
+        probe.start()
+        withExtendedLifetime(probe) {
+            app.run()
+        }
+    }
+}
+
 final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     var view: WKWebView!
     var hostWindow: NSWindow?
@@ -19,10 +31,23 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         view = WKWebView(frame: NSRect(x: 0, y: 0, width: 960, height: 900), configuration: config)
         view.navigationDelegate = self
         if ProcessInfo.processInfo.environment["FLUX_MATH_PROBE_WINDOW"] == "1" {
+            // B12-43: Enforce shared TestWindowPolicy display & focus rules (identical to main.swift).
             let window = NSWindow(contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: false)
+            guard let policy = TestWindowPolicy(environment: ProcessInfo.processInfo.environment),
+                  let frame = policy.frame(size: window.frame.size, screens: NSScreen.screens.map({ $0.visibleFrame })) else {
+                fputs("Probe required test display is unavailable or too small\n", stderr); exit(2)
+            }
+            window.setFrame(frame, display: false)
             window.title = "FluxMarkdown mathematical memory probe"
             window.contentView = view
-            window.orderBack(nil)
+            if policy.allowsFocus {
+                NSApplication.shared.setActivationPolicy(.regular)
+                window.makeKeyAndOrderFront(nil)
+                window.makeFirstResponder(view)
+                NSApplication.shared.activate(ignoringOtherApps: true)
+            } else {
+                window.orderBack(nil)
+            }
             hostWindow = window
         }
         view.load(URLRequest(url: URL(string: CommandLine.arguments[1])!))
@@ -86,6 +111,3 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { fputs("\(error)\n",stderr); exit(1) }
 }
-let probe = Probe()
-probe.start()
-app.run()

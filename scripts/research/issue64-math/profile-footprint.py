@@ -4,14 +4,39 @@ Usage: python3 profile-footprint.py PROBE_EXECUTABLE OUTPUT_DIRECTORY BUNDLE [WO
 The output directory must be new. Only the monitor's WKWebView-reported WebContent
 process is inspected, with its start time checked before each diagnostic. Raw diagnostics omit allocation content and stack traces.
 """
+from __future__ import annotations
+
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
 from diagnostic_summary import leak_summary
 from process_identity import normalize_lstart, process_lstart, process_ppid
+
+
+class _DriverTerminationSignal(BaseException):
+    def __init__(self, signum: int):
+        super().__init__(f'Received signal {signum}')
+        self.signum = signum
+
+
+_TERMINATION_SIGNAL: int | None = None
+_LAUNCHING_MONITOR = False
+
+
+def _handle_driver_signal(signum, _frame):
+    global _TERMINATION_SIGNAL
+    if _TERMINATION_SIGNAL is None:
+        _TERMINATION_SIGNAL = signum
+    if not _LAUNCHING_MONITOR:
+        raise _DriverTerminationSignal(signum)
+
+
+signal.signal(signal.SIGTERM, _handle_driver_signal)
+signal.signal(signal.SIGINT, _handle_driver_signal)
 
 
 def read_memphases(trace_path: Path):
@@ -39,6 +64,8 @@ def read_memphases(trace_path: Path):
 here = Path(__file__).resolve().parent
 out = Path(sys.argv[2]).resolve()
 out.mkdir(parents=True, exist_ok=False)
+monitor = None
+terminated_signum: int | None = None
 with (out / 'monitor.log').open('w') as log:
     workload = sys.argv[4] if len(sys.argv) > 4 else str(here / 'memory-footprint.js')
     try:
@@ -47,13 +74,27 @@ with (out / 'monitor.log').open('w') as log:
             settle_seconds = 10.0
     except ValueError:
         settle_seconds = 10.0
-    monitor = subprocess.Popen([sys.executable, str(here / 'monitor-memory.py'), sys.argv[1], str(out), sys.argv[3], workload], stdout=log, stderr=log)
     try:
+        if _TERMINATION_SIGNAL is not None:
+            raise _DriverTerminationSignal(_TERMINATION_SIGNAL)
+        _LAUNCHING_MONITOR = True
+        try:
+            monitor = subprocess.Popen(
+                [sys.executable, str(here / 'monitor-memory.py'), sys.argv[1], str(out), sys.argv[3], workload],
+                stdout=log,
+                stderr=log,
+            )
+        finally:
+            _LAUNCHING_MONITOR = False
+        if _TERMINATION_SIGNAL is not None:
+            raise _DriverTerminationSignal(_TERMINATION_SIGNAL)
         deadline = time.monotonic() + 120
         cleared_payload = None
         cleared_phase_seq = None
         trace_path = out / 'stderr.log'
         while time.monotonic() < deadline:
+            if _TERMINATION_SIGNAL is not None:
+                raise _DriverTerminationSignal(_TERMINATION_SIGNAL)
             phases = read_memphases(trace_path)
             for idx, (phase_name, parsed, raw_json) in enumerate(phases):
                 if phase_name == 'cleared-0':
@@ -92,7 +133,13 @@ with (out / 'monitor.log').open('w') as log:
                     f'discarding measurement (use a single-cycle cleared-hold workload such as memory-footprint.js)'
                 )
 
-        time.sleep(settle_seconds)
+        settle_deadline = time.monotonic() + settle_seconds
+        while time.monotonic() < settle_deadline:
+            if _TERMINATION_SIGNAL is not None:
+                raise _DriverTerminationSignal(_TERMINATION_SIGNAL)
+            if monitor.poll() is not None:
+                raise RuntimeError('Workload ended during settle interval')
+            time.sleep(min(0.2, max(0.0, settle_deadline - time.monotonic())))
         assert_still_in_cleared_phase('post-settle')
         identity = json.loads((out / 'process-identity.json').read_text())
         if identity.get('identityVerified') is False:
@@ -138,8 +185,13 @@ with (out / 'monitor.log').open('w') as log:
         if monitor.returncode != 0 or samples['exit'] != 0 or samples['webpid'] != pid:
             raise RuntimeError('Workload failed or selected process changed')
         print(out)
+    except _DriverTerminationSignal as sig_exc:
+        terminated_signum = sig_exc.signum
     finally:
-        if monitor.poll() is None:
+        # Ignore secondary signals during single bounded descendant cleanup (B12-29).
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if monitor is not None and monitor.poll() is None:
             # Signal monitor-memory.py with SIGTERM first; its signal handler cleanly terminates,
             # waits, and reaps the child probe even when process-identity.json was never written (B5-31).
             monitor.terminate()
@@ -148,8 +200,6 @@ with (out / 'monitor.log').open('w') as log:
             except subprocess.TimeoutExpired:
                 identity_file = out / 'process-identity.json'
                 if identity_file.exists():
-                    import os
-                    import signal
                     try:
                         saved = json.loads(identity_file.read_text())
                         probe_pid = int(saved['probePid'])
@@ -161,3 +211,5 @@ with (out / 'monitor.log').open('w') as log:
                         pass
                 monitor.kill()
                 monitor.wait(timeout=5)
+if terminated_signum is not None:
+    raise SystemExit(128 + terminated_signum)

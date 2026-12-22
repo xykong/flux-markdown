@@ -104,13 +104,13 @@ class Round2ScriptsHardeningTests(unittest.TestCase):
                 ],
             }
 
-            def build_bundle(name, *, arm_minos='11.0', x86_minos='11.0', pubkey=VALID_PUBKEY, feed=CANONICAL_FEED, bad_role=None, bad_arch=None):
+            def build_bundle(name, *, arm_minos='11.0', x86_minos='11.0', app_ls_min='11.0', appex_ls_min='11.0', pubkey=VALID_PUBKEY, feed=CANONICAL_FEED, bad_role=None, bad_arch=None):
                 app = tmp / name / 'FluxMarkdown.app'
                 appex = app / 'Contents/PlugIns/MarkdownPreview.appex'
                 xpc = appex / 'Contents/XPCServices/FluxMarkdownSearchLauncher.xpc'
                 for bundle, exe_name, bid, extra in [
-                    (app, 'FluxMarkdown', 'com.xykong.Markdown', {'SUPublicEDKey': pubkey, 'SUFeedURL': feed}),
-                    (appex, 'MarkdownPreview', 'com.xykong.Markdown.QuickLook', {}),
+                    (app, 'FluxMarkdown', 'com.xykong.Markdown', {'SUPublicEDKey': pubkey, 'SUFeedURL': feed, 'LSMinimumSystemVersion': app_ls_min}),
+                    (appex, 'MarkdownPreview', 'com.xykong.Markdown.QuickLook', {'LSMinimumSystemVersion': appex_ls_min}),
                     (xpc, 'FluxMarkdownSearchLauncher', 'com.xykong.Markdown.SearchLauncher', {}),
                 ]:
                     (bundle / 'Contents/MacOS').mkdir(parents=True, exist_ok=True)
@@ -201,6 +201,12 @@ class Round2ScriptsHardeningTests(unittest.TestCase):
             res_minos = run_gate(wrong_minos)
             self.assertNotEqual(res_minos.returncode, 0)
             self.assertIn('is not macOS 11.0', res_minos.stderr)
+
+            # 3b. Plist LSMinimumSystemVersion drift (12.0 despite 11.0 Mach-O minos) fails (B12-16)!
+            wrong_ls_min = build_bundle('wrong-ls-min', app_ls_min='12.0')
+            res_ls_min = run_gate(wrong_ls_min)
+            self.assertNotEqual(res_ls_min.returncode, 0)
+            self.assertIn('LSMinimumSystemVersion', res_ls_min.stderr)
 
             # 4. Placeholder SUPublicEDKey and wrong SUFeedURL fail!
             bad_key_app = build_bundle('bad-key', pubkey='SPARKLE_PUBLIC_KEY_PLACEHOLDER')

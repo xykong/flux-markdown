@@ -148,8 +148,8 @@ if $RESUME; then
     # Serialize prepare/resume/publish/delete for the same repo + version via shared OS flock (B7-01).
     acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
 
-    # Prevent overwriting shared local DMG/notes while an earlier prepared version still has an
-    # unpublished manifest in build/artifacts/ (B9-08, B10-08, B11-11).
+    # Prevent overwriting frozen evidence for EITHER this exact version OR an earlier unpublished version
+    # BEFORE moving notes, DMG, or tarball inputs (B9-08, B10-08, B11-11, B12-13).
     python3 - "$NEW_FULL_VERSION" <<'PY_UNPUB_GUARD'
 import hashlib, json, os, re, sys
 from pathlib import Path
@@ -158,13 +158,30 @@ new_ver = sys.argv[1]
 art_dir = Path("build/artifacts")
 if not art_dir.is_dir():
     raise SystemExit(0)
+same_mf = art_dir / f"release-manifest-v{new_ver}.json"
+if same_mf.exists() or same_mf.is_symlink():
+    sys.exit(
+        f"❌ Refusing fresh preparation for v{new_ver}: versioned manifest {same_mf} already exists. "
+        f"Preserve or explicitly archive prior release evidence before preparing v{new_ver}."
+    )
+latest_mf = art_dir / "release-manifest.json"
+if latest_mf.is_file():
+    try:
+        latest_data = json.loads(latest_mf.read_text(encoding="utf-8"))
+    except Exception as exc:
+        sys.exit(f"❌ Refusing fresh preparation for v{new_ver}: {latest_mf} is unreadable ({exc}).")
+    if isinstance(latest_data, dict) and latest_data.get("version") == new_ver:
+        sys.exit(
+            f"❌ Refusing fresh preparation for v{new_ver}: {latest_mf} already binds v{new_ver}. "
+            f"Preserve or explicitly archive prior release evidence before preparing v{new_ver}."
+        )
 for mf in sorted(art_dir.glob("release-manifest-v*.json")):
     m = re.fullmatch(r"release-manifest-v(\d+\.\d+\.\d+)\.json", mf.name)
     if not m:
         continue
     other_ver = m.group(1)
     if other_ver == new_ver:
-        continue
+        sys.exit(f"❌ Refusing fresh preparation for v{new_ver}: versioned manifest {mf} already exists.")
     mf_sha = hashlib.sha256(mf.read_bytes()).hexdigest()
     cp_file = art_dir / f"publication-checkpoint-v{other_ver}.json"
     if cp_file.is_file():
@@ -290,9 +307,10 @@ PY_RECOVER_INTENT
         echo "❌ Tag $TAG .version does not match $NEW_FULL_VERSION" >&2
         exit 1
     }
-    # Pin approved commit OID and validate complete post-tag history against that exact OID BEFORE any push (B9-02).
+    # Pin approved commit OID and validate complete post-tag history against that exact OID BEFORE any push (B9-02, B12-05).
+    # Preparation pushes allow ONLY verified Portfile updates and forbid any appcast.xml edits relative to the tag.
     APPROVED_PUSH_COMMIT=$(git rev-parse --verify HEAD)
-    python3 scripts/release-manifest.py verify-history "$TAG_COMMIT" "$APPROVED_PUSH_COMMIT"
+    python3 scripts/release-manifest.py verify-history --prep-only "$TAG_COMMIT" "$APPROVED_PUSH_COMMIT"
 
     [ -f "$PREP_FILE" ] || {
         echo "❌ Missing per-version preparation metadata $PREP_FILE; recover frozen preparation evidence before resuming." >&2
@@ -331,8 +349,8 @@ else
     # Serialize prepare/resume/publish/delete for the same repo + version via shared OS flock (B7-01).
     acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
 
-    # Prevent overwriting shared local DMG/notes while an earlier prepared version still has an
-    # unpublished manifest in build/artifacts/ (B9-08, B10-08, B11-11).
+    # Prevent overwriting frozen evidence for EITHER this exact version OR an earlier unpublished version
+    # BEFORE moving notes, DMG, or tarball inputs (B9-08, B10-08, B11-11, B12-13).
     python3 - "$NEW_FULL_VERSION" <<'PY_UNPUB_GUARD'
 import hashlib, json, os, re, sys
 from pathlib import Path
@@ -341,13 +359,30 @@ new_ver = sys.argv[1]
 art_dir = Path("build/artifacts")
 if not art_dir.is_dir():
     raise SystemExit(0)
+same_mf = art_dir / f"release-manifest-v{new_ver}.json"
+if same_mf.exists() or same_mf.is_symlink():
+    sys.exit(
+        f"❌ Refusing fresh preparation for v{new_ver}: versioned manifest {same_mf} already exists. "
+        f"Preserve or explicitly archive prior release evidence before preparing v{new_ver}."
+    )
+latest_mf = art_dir / "release-manifest.json"
+if latest_mf.is_file():
+    try:
+        latest_data = json.loads(latest_mf.read_text(encoding="utf-8"))
+    except Exception as exc:
+        sys.exit(f"❌ Refusing fresh preparation for v{new_ver}: {latest_mf} is unreadable ({exc}).")
+    if isinstance(latest_data, dict) and latest_data.get("version") == new_ver:
+        sys.exit(
+            f"❌ Refusing fresh preparation for v{new_ver}: {latest_mf} already binds v{new_ver}. "
+            f"Preserve or explicitly archive prior release evidence before preparing v{new_ver}."
+        )
 for mf in sorted(art_dir.glob("release-manifest-v*.json")):
     m = re.fullmatch(r"release-manifest-v(\d+\.\d+\.\d+)\.json", mf.name)
     if not m:
         continue
     other_ver = m.group(1)
     if other_ver == new_ver:
-        continue
+        sys.exit(f"❌ Refusing fresh preparation for v{new_ver}: versioned manifest {mf} already exists.")
     mf_sha = hashlib.sha256(mf.read_bytes()).hexdigest()
     cp_file = art_dir / f"publication-checkpoint-v{other_ver}.json"
     if cp_file.is_file():
@@ -543,16 +578,35 @@ PY_VERIFY_COMMITTED_CL
     git tag "$TAG" "$COMMITTED_HEAD"
     TAG_OBJECT_OID=$(git rev-parse --verify "refs/tags/$TAG")
     TAG_COMMIT=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
-    APPROVED_PUSH_COMMIT="$TAG_COMMIT"
+    # B12-12: Keep verified COMMITTED_HEAD as APPROVED_PUSH_COMMIT and require the new peeled tag,
+    # HEAD, prep metadata, changelog, and notes to match COMMITTED_HEAD and INTENT_FILE BEFORE retiring intent!
+    APPROVED_PUSH_COMMIT="$COMMITTED_HEAD"
+    if [ "$TAG_COMMIT" != "$COMMITTED_HEAD" ]; then
+        echo "❌ Newly created tag $TAG peeled to $TAG_COMMIT instead of verified commit $COMMITTED_HEAD; preserving intent and aborting." >&2
+        exit 1
+    fi
 
     # Persist immutable per-version preparation metadata atomically at tag creation and retire intent file.
-    python3 - "build/artifacts/prep-v${NEW_FULL_VERSION}.json" "$NEW_FULL_VERSION" "$TAG" "$TAG_COMMIT" "$TAG_OBJECT_OID" "$VERSIONED_NOTES" "$INTENT_FILE" <<'PY'
+    python3 - "build/artifacts/prep-v${NEW_FULL_VERSION}.json" "$NEW_FULL_VERSION" "$TAG" "$COMMITTED_HEAD" "$TAG_OBJECT_OID" "$VERSIONED_NOTES" "$INTENT_FILE" <<'PY'
 import hashlib, json, os, subprocess, sys, tempfile
 from pathlib import Path
 
 prep_path, version, tag, commit, tag_oid, notes_path, intent_path = sys.argv[1:8]
+intent = json.loads(Path(intent_path).read_text(encoding='utf-8'))
+head_now = subprocess.check_output(['git', 'rev-parse', '--verify', 'HEAD'], text=True).strip()
+tag_now_commit = subprocess.check_output(['git', 'rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}'], text=True).strip()
+tag_now_oid = subprocess.check_output(['git', 'rev-parse', '--verify', f'refs/tags/{tag}'], text=True).strip()
+if head_now != commit or tag_now_commit != commit or tag_now_oid != tag_oid:
+    sys.exit(
+        f"❌ Ref moved after tagging (expected commit={commit}, tag_oid={tag_oid}; "
+        f"got HEAD={head_now}, tag_commit={tag_now_commit}, tag_oid={tag_now_oid}); preserving {intent_path}"
+    )
 notes_sha = hashlib.sha256(Path(notes_path).read_bytes()).hexdigest()
 changelog_sha = hashlib.sha256(subprocess.check_output(['git', 'show', f'{commit}:CHANGELOG.md'])).hexdigest()
+if notes_sha != intent.get('notes_sha256') or changelog_sha != intent.get('changelog_sha256'):
+    sys.exit(
+        f"❌ Final notes/CHANGELOG digest diverged from pre-bump intent in {intent_path}; aborting before retiring intent"
+    )
 payload = json.dumps({
     'version': version,
     'tag': tag,
@@ -581,7 +635,7 @@ Path(intent_path).unlink(missing_ok=True)
 PY
 fi
 
-# Re-verify tagged version, pinned push OIDs (branch + tag object), post-tag history, and CHANGELOG digest immediately before pushing (B8-03, B9-02, B10-06).
+# Re-verify tagged version, pinned push OIDs (branch + tag object), post-tag history, and CHANGELOG digest immediately before pushing (B8-03, B9-02, B10-06, B12-05).
 python3 - "build/artifacts/prep-v${NEW_FULL_VERSION}.json" "$NEW_FULL_VERSION" "$TAG" "$TAG_COMMIT" "$TAG_OBJECT_OID" "$APPROVED_PUSH_COMMIT" "$RESUME" <<'PY_PREPUSH'
 import hashlib, json, subprocess, sys
 from pathlib import Path
@@ -605,7 +659,7 @@ cl_sha = hashlib.sha256(subprocess.check_output(['git', 'show', f'{tag_commit}:C
 if cl_sha != prep.get('changelog_sha256'):
     sys.exit(f"❌ Pre-push CHANGELOG.md digest mismatch for {tag}")
 PY_PREPUSH
-python3 scripts/release-manifest.py verify-history "$TAG_COMMIT" "$APPROVED_PUSH_COMMIT"
+python3 scripts/release-manifest.py verify-history --prep-only "$TAG_COMMIT" "$APPROVED_PUSH_COMMIT"
 
 # Atomically push the EXACT pinned approved commit OID and EXACT tag object OID (never mutable names) to origin (B9-02, B10-06).
 git push --atomic origin "${APPROVED_PUSH_COMMIT}:refs/heads/master" "${TAG_OBJECT_OID}:refs/tags/$TAG"
@@ -670,8 +724,15 @@ cp -f release_notes_tmp.md "$VERSIONED_ARTIFACT_DIR/release_notes.md"
 
 echo "📦 Building MacPorts source tarball..."
 MACPORTS_TARBALL="build/artifacts/FluxMarkdown-${NEW_FULL_VERSION}-macports-source.tar.gz"
-if ./scripts/create_macports_tarball.sh "$NEW_FULL_VERSION" --commit "$TAG_COMMIT"; then
+PORTFILE_PUSH_COMMIT="$APPROVED_PUSH_COMMIT"
+PORTFILE_DIGEST_FILE="build/artifacts/.portfile-verified-v${NEW_FULL_VERSION}.sha256"
+rm -f "$PORTFILE_DIGEST_FILE" || true
+if FLUX_PORTFILE_DIGEST_OUT="$PORTFILE_DIGEST_FILE" ./scripts/create_macports_tarball.sh "$NEW_FULL_VERSION" --commit "$TAG_COMMIT"; then
     echo "✅ MacPorts tarball created: $MACPORTS_TARBALL"
+    EXPECTED_PORTFILE_SHA=""
+    if [ -f "$PORTFILE_DIGEST_FILE" ]; then
+        EXPECTED_PORTFILE_SHA=$(tr -d '[:space:]' < "$PORTFILE_DIGEST_FILE")
+    fi
     if [ -f "macports/Portfile" ]; then
         STAGED_OTHER=$(git diff --cached --name-only | awk '$0 != "macports/Portfile" && $0 != ""')
         if [ -n "$STAGED_OTHER" ]; then
@@ -683,8 +744,11 @@ if ./scripts/create_macports_tarball.sh "$NEW_FULL_VERSION" --commit "$TAG_COMMI
             git add -- macports/Portfile
             git commit --only -m "chore(macports): update Portfile checksums for $TAG" -- macports/Portfile
             PORTFILE_PUSH_COMMIT=$(git rev-parse --verify HEAD)
-            # Verify post-tag history against pinned Portfile commit OID BEFORE pushing (B9-02).
-            python3 scripts/release-manifest.py verify-history "$TAG_COMMIT" "$PORTFILE_PUSH_COMMIT"
+            # B12-05 & B12-14: Verify prep-only post-tag history (no appcast changes) AND validate
+            # the exact committed Portfile Git blob against both the frozen exporter digest and the
+            # final tarball BEFORE pushing to origin/master!
+            python3 scripts/release-manifest.py verify-history --prep-only "$TAG_COMMIT" "$PORTFILE_PUSH_COMMIT"
+            python3 scripts/release-manifest.py verify-portfile-blob "$PORTFILE_PUSH_COMMIT" "$NEW_FULL_VERSION" "$EXPECTED_PORTFILE_SHA"
             git push origin "${PORTFILE_PUSH_COMMIT}:refs/heads/master"
             REMOTE_AFTER_PF=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
             if [ -z "$REMOTE_AFTER_PF" ] || [ "$REMOTE_AFTER_PF" != "$PORTFILE_PUSH_COMMIT" ]; then
@@ -692,14 +756,18 @@ if ./scripts/create_macports_tarball.sh "$NEW_FULL_VERSION" --commit "$TAG_COMMI
                 exit 1
             fi
             echo "✅ macports/Portfile committed"
+        else
+            python3 scripts/release-manifest.py verify-portfile-blob "$PORTFILE_PUSH_COMMIT" "$NEW_FULL_VERSION" "$EXPECTED_PORTFILE_SHA"
         fi
     fi
+    rm -f "$PORTFILE_DIGEST_FILE" || true
 else
+    rm -f "$PORTFILE_DIGEST_FILE" || true
     echo "❌ MacPorts tarball creation failed; release preparation stopped" >&2
     exit 1
 fi
 
-python3 scripts/release-manifest.py write
+python3 scripts/release-manifest.py write --target-commit "$PORTFILE_PUSH_COMMIT"
 # Default to prepare-only so final artifacts are always verified before public release.
 if [ "${RELEASE_PREPARE_ONLY:-1}" != 0 ]; then
     echo "Release artifacts prepared. Validate installation, then run scripts/publish-release.sh."

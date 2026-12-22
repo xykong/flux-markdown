@@ -13,14 +13,16 @@ esac
 [ ! -e "$output_app" ] && [ ! -L "$output_app" ] || { echo 'Output already exists' >&2; exit 2; }
 output_parent=$(dirname "$output_app")
 mkdir -p "$output_parent"
-stage_dir=$(umask 077 && mktemp -d "$output_parent/.flux-acceptance-stage.XXXXXX")
-staged_app="$stage_dir/$(basename "$output_app")"
-entitlements=$(mktemp)
+stage_dir=""
+entitlements=""
 cleanup() {
-    rm -f "$entitlements"
-    rm -rf "$stage_dir"
+    [ -n "$entitlements" ] && rm -f "$entitlements" || true
+    [ -n "$stage_dir" ] && rm -rf "$stage_dir" || true
 }
 trap cleanup EXIT
+stage_dir=$(umask 077 && mktemp -d "$output_parent/.flux-acceptance-stage.XXXXXX")
+staged_app="$stage_dir/$(basename "$output_app")"
+entitlements=$(umask 077 && mktemp "$stage_dir/preview-entitlements.XXXXXX")
 
 # Stage copy, plist edits, nested bundle checks, signing, and strict deep verification
 # inside a private staging directory before atomically placing at output_app (B9-24).

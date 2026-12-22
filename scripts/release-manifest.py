@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Bind publication to the exact prepared tag, branch, per-commit history, notes, and package bytes."""
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -10,6 +12,7 @@ import sys
 import tempfile
 
 ALLOWED_POST_TAG_FILES = {b'macports/Portfile', b'appcast.xml'}
+ALLOWED_PREP_POST_TAG_FILES = {b'macports/Portfile'}
 
 
 def git_text(*args: str) -> str:
@@ -37,7 +40,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def verify_post_tag_history(tag_commit: str, target_commit=None) -> None:
+def verify_post_tag_history(tag_commit: str, target_commit=None, *, prep_only: bool = False) -> None:
     branch = git_text('branch', '--show-current')
     if branch != 'master':
         sys.exit(f'Release manifest requires master branch (current: {branch or "detached"})')
@@ -54,18 +57,35 @@ def verify_post_tag_history(tag_commit: str, target_commit=None) -> None:
             'refusing publication from diverged branch'
         )
 
+    allowed_files = ALLOWED_PREP_POST_TAG_FILES if prep_only else ALLOWED_POST_TAG_FILES
     # Inspect EVERY individual post-tag commit with exact NUL-delimited byte paths (no .strip() normalization)
     # so change+revert pairs and whitespace-padded filenames cannot bypass checks.
     commits = [c for c in git_text('rev-list', f'{tag_commit}..{head_commit}').splitlines() if c]
     for commit_sha in commits:
         raw_paths = git_bytes('diff-tree', '--no-commit-id', '--name-only', '-r', '-z', commit_sha)
         changed_paths = [p for p in raw_paths.split(b'\0') if p]
-        unexpected = sorted(set(changed_paths) - ALLOWED_POST_TAG_FILES)
+        unexpected = sorted(set(changed_paths) - allowed_files)
         if unexpected:
             rendered = ', '.join(repr(p.decode('utf-8', 'surrogateescape')) for p in unexpected)
             sys.exit(
                 f'Commit {commit_sha[:12]} after tag touches non-release path(s) ({rendered}); '
                 'refusing publication from diverged branch'
+            )
+
+    if prep_only:
+        # B12-05: Preparation pushes must NEVER carry an unverified appcast.xml change; require exact blob match with tag.
+        def maybe_blob(oid: str, path: str):
+            proc = subprocess.run(['git', 'cat-file', '-e', f'{oid}:{path}'], capture_output=True)
+            if proc.returncode != 0:
+                return None
+            return git_bytes('show', f'{oid}:{path}')
+
+        tag_appcast = maybe_blob(tag_commit, 'appcast.xml')
+        head_appcast = maybe_blob(head_commit, 'appcast.xml')
+        if tag_appcast != head_appcast:
+            sys.exit(
+                f'Preparation commit {head_commit[:12]} changes appcast.xml relative to tag {tag_commit[:12]}; '
+                'reserve appcast updates strictly for publication'
             )
 
 
@@ -208,12 +228,58 @@ def build_manifest(version: str, require_prep: bool = False, target_commit=None,
     return manifest
 
 
+def verify_portfile_blob(commit_oid: str, version: str, expected_portfile_sha256: str | None = None) -> None:
+    """Validate committed macports/Portfile blob at commit_oid against the staged tarball and optional frozen digest (B12-14)."""
+    tarball_path = Path(f'build/artifacts/FluxMarkdown-{version}-macports-source.tar.gz')
+    if not tarball_path.is_file():
+        sys.exit(f'Missing MacPorts tarball {tarball_path} while validating committed Portfile')
+    tarball_bytes = tarball_path.read_bytes()
+    tarball_sha256 = hashlib.sha256(tarball_bytes).hexdigest()
+    tarball_rmd160 = compute_rmd160(tarball_bytes)
+    tarball_size = len(tarball_bytes)
+    try:
+        pf_bytes = git_bytes('show', f'{commit_oid}:macports/Portfile')
+    except subprocess.CalledProcessError:
+        sys.exit(f'Missing macports/Portfile at commit {commit_oid[:12]}')
+    actual_pf_sha256 = hashlib.sha256(pf_bytes).hexdigest()
+    if expected_portfile_sha256 and actual_pf_sha256 != expected_portfile_sha256:
+        sys.exit(
+            f'Committed macports/Portfile at {commit_oid[:12]} (sha256={actual_pf_sha256}) differs from '
+            f'verified rendered digest ({expected_portfile_sha256}); refusing push'
+        )
+    pf_active = strip_tcl_comments(pf_bytes.decode('utf-8'))
+    ver_matches = re.findall(r'^\s*github\.setup\s+xykong\s+flux-markdown\s+(\S+)\s+v\b', pf_active, re.M)
+    rmd_matches = re.findall(r'\brmd160\s+([0-9a-f]+)\b', pf_active)
+    sha_matches = re.findall(r'\bsha256\s+([0-9a-f]+)\b', pf_active)
+    size_matches = re.findall(r'\bsize\s+(\d+)\b', pf_active)
+    if ver_matches != [version]:
+        sys.exit(f'Committed macports/Portfile version mismatch: expected [{version!r}], found {ver_matches!r}')
+    if rmd_matches != [tarball_rmd160]:
+        sys.exit(f'Committed macports/Portfile rmd160 mismatch: expected [{tarball_rmd160!r}], found {rmd_matches!r}')
+    if sha_matches != [tarball_sha256]:
+        sys.exit(f'Committed macports/Portfile sha256 mismatch: expected [{tarball_sha256!r}], found {sha_matches!r}')
+    if [int(s) for s in size_matches] != [tarball_size]:
+        sys.exit(f'Committed macports/Portfile size mismatch: expected [{tarball_size}], found {size_matches!r}')
+
+
 def main(argv=None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if len(args) in (2, 3) and args[0] == 'verify-history':
-        tag_commit = git_text('rev-parse', '--verify', args[1])
-        target_commit = git_text('rev-parse', '--verify', args[2]) if len(args) == 3 else None
-        verify_post_tag_history(tag_commit, target_commit)
+    if args and args[0] == 'verify-history':
+        prep_only = False
+        rest = list(args[1:])
+        if '--prep-only' in rest:
+            prep_only = True
+            rest.remove('--prep-only')
+        if len(rest) in (1, 2):
+            tag_commit = git_text('rev-parse', '--verify', rest[0])
+            target_commit = git_text('rev-parse', '--verify', rest[1]) if len(rest) == 2 else None
+            verify_post_tag_history(tag_commit, target_commit, prep_only=prep_only)
+            return 0
+    if args and args[0] == 'verify-portfile-blob' and len(args) in (3, 4):
+        commit_oid = git_text('rev-parse', '--verify', args[1])
+        ver = args[2]
+        expected_sha = args[3] if len(args) == 4 and args[3] else None
+        verify_portfile_blob(commit_oid, ver, expected_sha)
         return 0
 
     version = Path('.version').read_text(encoding='utf-8').strip()
@@ -223,10 +289,11 @@ def main(argv=None) -> int:
     versioned_record = Path(f'build/artifacts/release-manifest-v{version}.json')
     latest_record = Path('build/artifacts/release-manifest.json')
 
-    if args == ['write']:
+    if args == ['write'] or (len(args) == 3 and args[0] == 'write' and args[1] == '--target-commit'):
+        target_commit = git_text('rev-parse', '--verify', args[2]) if len(args) == 3 else None
         # Formal manifest creation MUST bind to a verified prep-v<version>.json record (B7-05)
         # and refuses non-identical overwrite of an existing versioned manifest (B7-01).
-        manifest = build_manifest(version, require_prep=True)
+        manifest = build_manifest(version, require_prep=True, target_commit=target_commit)
         if versioned_record.is_file():
             existing = json.loads(versioned_record.read_text(encoding='utf-8'))
             if existing != manifest:

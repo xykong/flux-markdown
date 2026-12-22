@@ -125,8 +125,8 @@ if [ "$SKIP_SOURCE_KEY_MATCH" -eq 0 ] && [ -f "$PROJECT_ROOT/Sources/Markdown/In
     SOURCE_INFO_PLIST="$PROJECT_ROOT/Sources/Markdown/Info.plist"
 fi
 
-echo "🔐 Verifying bundle identifiers, versions, builds, Sparkle configuration, and release flags..."
-python3 - "$APP_PATH" "$APPEX_PATH" "$LAUNCHER_PATH" "$EXPECTED_VERSION" "$EXPECTED_SPARKLE_KEY" "$EXPECTED_FEED_URL" "$SOURCE_INFO_PLIST" <<'PY'
+echo "🔐 Verifying bundle identifiers, versions, builds, minimum OS plist keys, Sparkle configuration, and release flags..."
+python3 - "$APP_PATH" "$APPEX_PATH" "$LAUNCHER_PATH" "$EXPECTED_VERSION" "$EXPECTED_SPARKLE_KEY" "$EXPECTED_FEED_URL" "$SOURCE_INFO_PLIST" "$ALLOW_HOST_ARCH" <<'PY'
 import base64, plistlib, re, sys
 from pathlib import Path
 
@@ -138,7 +138,9 @@ from pathlib import Path
     expected_sparkle_key,
     expected_feed_url,
     source_info_plist,
-) = sys.argv[1:8]
+    allow_host_arch_raw,
+) = sys.argv[1:9]
+allow_host_arch = allow_host_arch_raw == "1"
 
 bundles = [
     ("FluxMarkdown.app", Path(app_path) / "Contents/Info.plist", "com.xykong.Markdown"),
@@ -166,6 +168,24 @@ for label, plist_path, expected_id in bundles:
     expected_build = short_v.split(".")[2]
     if build_v != expected_build:
         sys.exit(f"{label} CFBundleVersion ({build_v!r}) does not match version build ({expected_build!r})")
+    # B12-16: Validate launch-time LSMinimumSystemVersion (and any per-arch overrides) in packaged
+    # app and extension plists alongside Mach-O minos checks.
+    if not allow_host_arch:
+        if label in ("FluxMarkdown.app", "MarkdownPreview.appex"):
+            ls_min = info.get("LSMinimumSystemVersion")
+            if not isinstance(ls_min, str) or ls_min.strip() != "11.0":
+                sys.exit(f"{label} LSMinimumSystemVersion must be '11.0' (got {ls_min!r})")
+        else:
+            ls_min = info.get("LSMinimumSystemVersion")
+            if ls_min is not None and (not isinstance(ls_min, str) or ls_min.strip() != "11.0"):
+                sys.exit(f"{label} LSMinimumSystemVersion must be '11.0' when present (got {ls_min!r})")
+        by_arch = info.get("LSMinimumSystemVersionByArchitecture")
+        if by_arch is not None:
+            if not isinstance(by_arch, dict):
+                sys.exit(f"{label} LSMinimumSystemVersionByArchitecture must be a dictionary (got {type(by_arch).__name__})")
+            for arch_key, arch_min in by_arch.items():
+                if not isinstance(arch_min, str) or arch_min.strip() != "11.0":
+                    sys.exit(f"{label} LSMinimumSystemVersionByArchitecture[{arch_key!r}] must be '11.0' (got {arch_min!r})")
     versions.add(short_v)
     builds.add(build_v)
 

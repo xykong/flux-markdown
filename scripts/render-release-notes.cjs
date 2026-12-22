@@ -221,7 +221,13 @@ function extractUserFacingFromSection(sectionRaw, fullReferences) {
         }
     }
 
-    const rawJoined = keptBlocks.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+    // B12-36: Join extracted blocks with a single blank line without running a global newline collapse
+    // that would corrupt interior blank lines inside fenced or indented code blocks.
+    const rawJoined = keptBlocks
+        .map((blk) => blk.replace(/^\n+/, '').replace(/\n+$/, ''))
+        .filter(Boolean)
+        .join('\n\n')
+        .trim();
     const markdown = rawJoined ? appendReferencedDefinitions(rawJoined, mergedReferences) : '';
     return { markdown, userItemCount };
 }
@@ -444,26 +450,21 @@ function verifyPublishedReleaseBody(publishedBody, frozenNotesMarkdown, version)
             throw new Error(`Published GitHub release body for v${version} is missing required attribution ${handle}; manual review required.`);
         }
     }
-    // Verify EVERY expected rendered block (inline items, fenced command blocks, indented code blocks,
-    // and non-artwork HTML blocks) appears in exact order with full multiplicity (B10-09).
-    let cursor = 0;
+    // B12-21: After stripping ONLY pure artwork blocks (already excluded by collectNormalizedSemantics),
+    // require the complete remaining ordered block sequence — including exact multiplicity — to match
+    // the frozen release notes so duplicate bullets or extra ordinary prose are always rejected!
+    if (actual.blocks.length !== expected.blocks.length) {
+        throw new Error(
+            `Published GitHub release body for v${version} has ${actual.blocks.length} non-artwork block(s) instead of frozen ${expected.blocks.length}; manual review required.`
+        );
+    }
     for (let idx = 0; idx < expected.blocks.length; idx++) {
-        const expBlock = expected.blocks[idx];
-        const foundAt = actual.blocks.indexOf(expBlock, cursor);
-        if (foundAt === -1) {
+        if (actual.blocks[idx] !== expected.blocks[idx]) {
             throw new Error(
-                `Published GitHub release body for v${version} is missing or altered frozen block #${idx + 1} (${expBlock.slice(0, 80)}); manual review required.`
+                `Published GitHub release body for v${version} diverged at non-artwork block #${idx + 1} ` +
+                `(expected ${expected.blocks[idx].slice(0, 80)}, got ${actual.blocks[idx].slice(0, 80)}); manual review required.`
             );
         }
-        cursor = foundAt + 1;
-    }
-    // Also reject altered/inserted code blocks that were not part of the frozen release notes.
-    const expectedCodeBlocks = expected.blocks.filter((b) => b.startsWith('fence:') || b.startsWith('code_block:'));
-    const actualCodeBlocks = actual.blocks.filter((b) => b.startsWith('fence:') || b.startsWith('code_block:'));
-    if (actualCodeBlocks.length !== expectedCodeBlocks.length) {
-        throw new Error(
-            `Published GitHub release body for v${version} changed code/command blocks (expected ${expectedCodeBlocks.length}, found ${actualCodeBlocks.length}); manual review required.`
-        );
     }
     return true;
 }

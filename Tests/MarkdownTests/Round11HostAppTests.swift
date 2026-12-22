@@ -558,15 +558,17 @@ final class Round11HostAppTests: XCTestCase {
         let (coord, webView, window) = makeCoordinator(for: mdURL, content: "# Export")
         window.orderOut(nil) // Hidden window defers save panel presentation!
 
+        let outURL = dir.appendingPathComponent("exported-b.html")
         var exportCallbacks: [(Result<String, RendererExportFailure>) -> Void] = []
         coord.htmlExportProviderForTesting = { cb in
             exportCallbacks.append(cb)
         }
         var presentedHTML: [String] = []
         coord.htmlSavePanelProviderForTesting = { _, cb in
-            cb(nil)
+            cb(outURL)
         }
-        coord.htmlFileWriterForTesting = { html, _, cb in
+        coord.htmlFileWriterForTesting = { html, dest, cb in
+            XCTAssertEqual(dest, outURL)
             presentedHTML.append(html)
             cb(.success(()))
         }
@@ -582,14 +584,20 @@ final class Round11HostAppTests: XCTestCase {
         let observersAfterB = coord.htmlVisibilityObserverCountForTesting
         XCTAssertGreaterThan(observersAfterB, 0)
 
-        // Now deliver stale A -> MUST be rejected by currentHTMLPrepareID without leaking/doubling observers!
+        // Now deliver stale A -> MUST be rejected by currentHTMLPrepareID without replacing B or leaking observers!
         exportCallbacks[0](.success("<html>A_STALE</html>"))
         try? await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(coord.htmlVisibilityObserverCountForTesting, observersAfterB, "Stale export A must not leak or duplicate observers")
 
+        // B12-49: Make the window eligible for presentation without stealing focus and assert EXACTLY ONE write of B's HTML (never stale A)!
+        window.orderBack(nil)
+        NotificationCenter.default.post(name: NSWindow.didExposeNotification, object: window)
+        let bWritten = await waitUntil(timeout: 2.0) { presentedHTML.count == 1 }
+        XCTAssertTrue(bWritten, "Deferred export B must present save panel and write once window becomes visible")
+        XCTAssertEqual(presentedHTML, ["<html>B_LATEST</html>"], "Must write B's exact HTML and never stale A")
+
         coord.teardown(webView: webView)
         XCTAssertEqual(coord.htmlVisibilityObserverCountForTesting, 0, "Teardown must clean up all visibility observers")
-        XCTAssertTrue(presentedHTML.isEmpty)
     }
 
     // MARK: - H11-14: DestinationPublicationQueue resolves off main and prunes completed entries
@@ -1376,33 +1384,73 @@ final class Round11HostAppTests: XCTestCase {
         XCTAssertFalse(body.contains("Diagnostics:"), "Opting out of diagnostics on frozen draft must omit Diagnostics from Issue URL")
     }
 
-    // MARK: - H11-34: WindowAccessor.stopMonitoring invalidates only its owned frame version
+    // MARK: - H11-34 & B12-50: WindowAccessor.stopMonitoring invalidates only its owned frame version across all delays
 
     @MainActor
     func testH11_34_StopMonitoringInvalidatesOnlyOwnedFrameVersion() async {
+        defer { WindowAccessor.delayedFrameSchedulerForTesting = nil }
+        var scheduled: [(owner: String, delay: TimeInterval, work: () -> Void)] = []
+        var activeOwner = "A"
+        WindowAccessor.delayedFrameSchedulerForTesting = { delay, work in
+            scheduled.append((activeOwner, delay, work))
+        }
+
         let window = NSWindow(
             contentRect: NSRect(x: 100, y: 100, width: 600, height: 500),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
-        let targetFrame = NSRect(x: 120, y: 120, width: 640, height: 520)
+        let visible = [NSRect(x: 0, y: 0, width: 1440, height: 900)]
+        let targetFrameA = NSRect(x: 120, y: 120, width: 640, height: 520)
         WindowAccessor.applyFrameApplications(
             to: window,
-            targetFrame: targetFrame,
-            visibleFrames: [NSRect(x: 0, y: 0, width: 1440, height: 900)],
+            targetFrame: targetFrameA,
+            visibleFrames: visible,
             fullScreenContextProvider: { _ in false },
             multiTabContextProvider: { _ in false }
         )
         let coordA = WindowAccessor.Coordinator()
         coordA.monitor(window: window, startupPhase: .applyingDefault)
+        let delaysA = scheduled.filter { $0.owner == "A" }.map(\.delay)
+        XCTAssertGreaterThanOrEqual(delaysA.count, 2, "Expected both 0.20s and 0.80s delayed callbacks for owner A")
+
+        // Introduce newer owner B BEFORE stopping old coordinator A!
+        activeOwner = "B"
+        let targetFrameB = NSRect(x: 340, y: 260, width: 720, height: 560)
+        WindowAccessor.applyFrameApplications(
+            to: window,
+            targetFrame: targetFrameB,
+            visibleFrames: visible,
+            fullScreenContextProvider: { _ in false },
+            multiTabContextProvider: { _ in false }
+        )
+        let coordB = WindowAccessor.Coordinator()
+        coordB.monitor(window: window, startupPhase: .applyingDefault)
+        defer { coordB.stopMonitoring() }
+        let delaysB = scheduled.filter { $0.owner == "B" }.map(\.delay)
+        XCTAssertGreaterThanOrEqual(delaysB.count, 2, "Expected both 0.20s and 0.80s delayed callbacks for owner B")
+
+        // Stop OLD coordinator A -> must invalidate ONLY A's callbacks, NEVER B's newer frame version!
         coordA.stopMonitoring()
 
-        // Move window after stopMonitoring -> delayed 0.20s/0.80s callbacks from coordA must NOT snap it back!
-        let movedFrame = NSRect(x: 300, y: 260, width: 700, height: 560)
-        window.setFrame(movedFrame, display: false)
-        try? await Task.sleep(nanoseconds: 300_000_000)
-        XCTAssertEqual(window.frame.origin.x, movedFrame.origin.x, accuracy: 2.0)
+        // Perturb window temporarily so B's delayed reapplications must actively restore targetFrameB,
+        // while A's delayed reapplications must be ignored!
+        window.setFrame(NSRect(x: 50, y: 50, width: 500, height: 420), display: false)
+        for item in scheduled where item.owner == "A" {
+            item.work()
+        }
+        XCTAssertNotEqual(window.frame.origin.x, targetFrameA.origin.x, "Cancelled owner A callbacks must not restore targetFrameA")
+        XCTAssertNotEqual(window.frame.width, targetFrameA.width, "Cancelled owner A callbacks must not restore targetFrameA width")
+
+        // Drive BOTH delayed callbacks (0.20s and 0.80s) of newer owner B -> full frame must restore to targetFrameB!
+        for item in scheduled where item.owner == "B" {
+            item.work()
+        }
+        XCTAssertEqual(window.frame.origin.x, targetFrameB.origin.x, accuracy: 2.0)
+        XCTAssertEqual(window.frame.origin.y, targetFrameB.origin.y, accuracy: 2.0)
+        XCTAssertEqual(window.frame.size.width, targetFrameB.size.width, accuracy: 2.0)
+        XCTAssertEqual(window.frame.size.height, targetFrameB.size.height, accuracy: 2.0)
     }
 
     // MARK: - H11-35: Failed explicit position handoff surfaces Find or Retry

@@ -130,12 +130,16 @@ class Round10ScriptsHardeningTests(unittest.TestCase):
     def test_b10_16_failed_upgrade_restores_disabled_quicklook_election(self):
         with tempfile.TemporaryDirectory(prefix='flux-b10-16-') as d:
             tmp = Path(d)
+            apps_v = tmp / 'apps-vendor'
+            apps_v.mkdir()
+            vendor_appex = str(apps_v / 'FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex')
             election_file = tmp / 'election.txt'
             pk_shim = tmp / 'pluginkit'
             pk_shim.write_text(
                 '#!/usr/bin/env python3\n'
                 'import pathlib, sys\n'
                 f'st = pathlib.Path({str(election_file)!r})\n'
+                f'appex = {vendor_appex!r}\n'
                 'args = sys.argv[1:]\n'
                 'if "-e" in args:\n'
                 '    idx = args.index("-e")\n'
@@ -145,7 +149,7 @@ class Round10ScriptsHardeningTests(unittest.TestCase):
                 'if "-m" in args:\n'
                 '    cur = st.read_text(encoding="utf-8").strip()\n'
                 '    prefix = "-" if cur == "disabled" else "+"\n'
-                '    print(f"{prefix}    com.xykong.Markdown.QuickLook(1.0) id date /Applications/FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex")\n'
+                '    print(f"{prefix}    com.xykong.Markdown.QuickLook(1.0) id date {appex}")\n'
                 '    sys.exit(0)\n'
                 'sys.exit(0)\n',
                 encoding='utf-8',
@@ -175,8 +179,6 @@ class Round10ScriptsHardeningTests(unittest.TestCase):
             noop.chmod(0o755)
 
             # 1. Vendor installer: prior extension disabled -> repair enables it then crashes -> rollback disables it again!
-            apps_v = tmp / 'apps-vendor'
-            apps_v.mkdir()
             make_disposable_app(apps_v / 'FluxMarkdown.app', version='1.0.0', build='1', with_nested=True)
             election_file.write_text('disabled', encoding='utf-8')
             fail_src = make_disposable_app(
