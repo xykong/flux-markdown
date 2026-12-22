@@ -242,7 +242,7 @@
 
 "Report copied." = "تم نسخ التقرير.";
 "Could not copy the report. Select the text or save it instead." = "تعذر نسخ التقرير. حدد النص أو احفظه بدلاً من ذلك.";
-"Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing." = "المرفق لا يطابق الملف الذي تمت مراجعته. احذفه أو أعد تحضيره قبل المتابعة.";
+"The attachment package does not match the reviewed file. Delete it or prepare it again before continuing." = "حزمة المرفق لا تطابق الملف الذي تمت مراجعته. احذفها أو أعد تحضيرها قبل المتابعة.";
 
 "Report an Issue" = "الإبلاغ عن مشكلة";
 "Review your report before continuing. The summary will be sent to GitHub; submitted issues are public." = "راجع تقريرك قبل المتابعة. سيُرسل الملخص إلى GitHub، والمشكلات المُرسلة عامة.";

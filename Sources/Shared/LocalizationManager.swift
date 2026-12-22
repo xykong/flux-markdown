@@ -97,6 +97,37 @@ public enum LocalizationManager {
         }
         SwizzleBundleStorage.set(bundle: bundle, language: dir)
     }
+
+    /// Resolves a localized string for an explicit language preference without mutating global
+    /// `Bundle.main` or `UserDefaults.standard` (H9-44). When `fastInMemory` is true (watchdog path),
+    /// avoids disk bundle lookups and reuses only an already-active in-memory sub-bundle.
+    public static func localizedString(
+        _ key: String,
+        languagePreference: String? = nil,
+        bundle: Bundle = .main,
+        fastInMemory: Bool = false
+    ) -> String {
+        if fastInMemory {
+            if let active = SwizzleBundleStorage.activeBundle {
+                return active.localizedString(forKey: key, value: key, table: nil)
+            }
+            return key
+        }
+        if let pref = languagePreference, !pref.isEmpty, pref != "unknown" {
+            if let dir = lprojName(for: pref) {
+                if let path = bundle.path(forResource: dir, ofType: "lproj"),
+                   let subBundle = Bundle(path: path) {
+                    return subBundle.localizedString(forKey: key, value: key, table: nil)
+                }
+            } else {
+                return bundle.localizedString(forKey: key, value: key, table: nil)
+            }
+        }
+        if let active = SwizzleBundleStorage.activeBundle {
+            return active.localizedString(forKey: key, value: key, table: nil)
+        }
+        return bundle.localizedString(forKey: key, value: key, table: nil)
+    }
 }
 
 /// Thread-safe holder for the currently-selected sub-bundle.

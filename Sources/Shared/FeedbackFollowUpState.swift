@@ -36,6 +36,23 @@ struct FeedbackConflictResolution: Equatable {
     /// Explicit Issue number chosen by the user, or `nil` when dismissing a duplicate conflict on an unlinked report.
     let chosenIssueNumber: Int?
 }
+/// Bounded cross-batch Auto-Discovery progress persisted per unlinked report so one stale report
+/// with >2,000 issues in its interval never blocks newer reports and can resume across refreshes (H9-23).
+struct FeedbackDiscoveryProgress: Codable, Equatable {
+    var sinceISO: String
+    var nextPage: Int
+    var matchedIssues: [FeedbackIssue] = []
+    var ambiguous: Bool = false
+    var overLimit: Bool = false
+}
+
+/// Separate pagination progress for comment syncing so >2,000 author-only or same-timestamp
+/// comments advance page-by-page instead of repeating page 1 forever (H9-24).
+struct FeedbackCommentCursor: Codable, Equatable {
+    var sinceISO: String
+    var nextPage: Int
+}
+
 struct FeedbackTrackedReport: Codable, Identifiable {
     var id: UUID { incident }
     let incident: UUID
@@ -48,6 +65,8 @@ struct FeedbackTrackedReport: Codable, Identifiable {
     /// Preserves a conflicting manual association discovered during history recovery instead of
     /// mixing replies or cursors across different GitHub Issues (S2-09, H6-10).
     var conflictingIssue: FeedbackIssue? = nil
+    var discoveryProgress: FeedbackDiscoveryProgress? = nil
+    var commentCursor: FeedbackCommentCursor? = nil
 
     var effectiveLastReplyDate: Date? {
         let maxStored = replies.map(\.createdAt).max()
@@ -79,6 +98,25 @@ enum FeedbackStateError: Error {
 struct FeedbackFollowUpState: Codable {
     static let maxEncodedBytes = 8 * 1024 * 1024
     static let compactTargetBytes = 7 * 1024 * 1024
+    private static let encodeCounterLock = NSLock()
+    private static var _compactEncodeCountForTesting: Int = 0
+    static var compactEncodeCountForTesting: Int {
+        get {
+            encodeCounterLock.lock()
+            defer { encodeCounterLock.unlock() }
+            return _compactEncodeCountForTesting
+        }
+        set {
+            encodeCounterLock.lock()
+            _compactEncodeCountForTesting = newValue
+            encodeCounterLock.unlock()
+        }
+    }
+    private static func recordCompactEncodeForTesting() {
+        encodeCounterLock.lock()
+        _compactEncodeCountForTesting += 1
+        encodeCounterLock.unlock()
+    }
 
     private(set) var reports: [FeedbackTrackedReport] = []
     mutating func register(incident: UUID, date: Date) {
@@ -95,7 +133,10 @@ struct FeedbackFollowUpState: Codable {
     mutating func mergeRecoveredDiskHistory(
         _ disk: FeedbackFollowUpState,
         untrackedIncidents: Set<UUID> = [],
-        clearedUnlinkedConflicts: [UUID: Int] = [:]
+        clearedUnlinkedConflicts: [UUID: Int] = [:],
+        clearedCommentCursors: [UUID: String] = [:],
+        clearedDiscoveryProgress: [UUID: String] = [:],
+        compact: Bool = true
     ) {
         var merged = disk
         for removedID in untrackedIncidents {
@@ -108,6 +149,8 @@ struct FeedbackFollowUpState: Codable {
                 if diskIssue == nil, let sessionIssue {
                     if !merged.reports.contains(where: { $0.incident != sessionReport.incident && $0.issue?.number == sessionIssue.number }) {
                         merged.reports[existingIdx].issue = sessionIssue
+                        merged.reports[existingIdx].discoveryProgress = nil
+                        merged.reports[existingIdx].commentCursor = sessionReport.commentCursor
                         // Clear obsolete unlinked conflict superseded by linking a new Issue while preserving any newer conflict (Q8-11).
                         if let superseded = clearedUnlinkedConflicts[sessionReport.incident],
                            merged.reports[existingIdx].conflictingIssue?.number == superseded {
@@ -124,12 +167,23 @@ struct FeedbackFollowUpState: Codable {
                                 merged.reports[existingIdx].lastReplyDate = sd
                             }
                         }
-                        merged.merge(number: sessionIssue.number, replies: sessionReport.replies, preferIncomingOnTie: false)
+                        merged.merge(number: sessionIssue.number, replies: sessionReport.replies, preferIncomingOnTie: false, compact: false)
                     } else {
                         merged.reports[existingIdx].conflictingIssue = sessionIssue
                     }
                 } else if let diskIssue, let sessionIssue {
                     if diskIssue.number == sessionIssue.number {
+                        merged.reports[existingIdx].discoveryProgress = nil
+                        if let sc = sessionReport.commentCursor {
+                            if let dc = merged.reports[existingIdx].commentCursor, dc.sinceISO == sc.sinceISO {
+                                merged.reports[existingIdx].commentCursor = sc.nextPage >= dc.nextPage ? sc : dc
+                            } else if merged.reports[existingIdx].commentCursor == nil {
+                                merged.reports[existingIdx].commentCursor = sc
+                            }
+                        } else if let clearedSince = clearedCommentCursors[sessionReport.incident],
+                                  merged.reports[existingIdx].commentCursor?.sinceISO == clearedSince {
+                            merged.reports[existingIdx].commentCursor = nil
+                        }
                         merged.reports[existingIdx].acknowledged.formUnion(sessionReport.acknowledged)
                         if let sw = sessionReport.acknowledgedThroughID {
                             merged.reports[existingIdx].acknowledgedThroughID = max(merged.reports[existingIdx].acknowledgedThroughID ?? sw, sw)
@@ -147,7 +201,7 @@ struct FeedbackFollowUpState: Codable {
                            sessionConflict.number != diskIssue.number {
                             merged.reports[existingIdx].conflictingIssue = sessionConflict
                         }
-                        merged.merge(number: diskIssue.number, replies: sessionReport.replies, preferIncomingOnTie: false)
+                        merged.merge(number: diskIssue.number, replies: sessionReport.replies, preferIncomingOnTie: false, compact: false)
                     } else {
                         // Conflicting Issue numbers for the same incident: keep diskIssue intact and record
                         // the conflict without mixing replies, read marks, or lastReplyDate cursors (S2-09, H6-10).
@@ -157,6 +211,16 @@ struct FeedbackFollowUpState: Codable {
                     if merged.reports[existingIdx].conflictingIssue == nil,
                        let sessionConflict = sessionReport.conflictingIssue {
                         merged.reports[existingIdx].conflictingIssue = sessionConflict
+                    }
+                    if let sp = sessionReport.discoveryProgress {
+                        if let dp = merged.reports[existingIdx].discoveryProgress, dp.sinceISO == sp.sinceISO {
+                            merged.reports[existingIdx].discoveryProgress = sp.nextPage >= dp.nextPage ? sp : dp
+                        } else if merged.reports[existingIdx].discoveryProgress == nil {
+                            merged.reports[existingIdx].discoveryProgress = sp
+                        }
+                    } else if let clearedSince = clearedDiscoveryProgress[sessionReport.incident],
+                              merged.reports[existingIdx].discoveryProgress?.sinceISO == clearedSince {
+                        merged.reports[existingIdx].discoveryProgress = nil
                     }
                 }
             } else {
@@ -171,11 +235,14 @@ struct FeedbackFollowUpState: Codable {
                     candidate.acknowledged = []
                     candidate.acknowledgedThroughID = nil
                     candidate.lastReplyDate = nil
+                    candidate.commentCursor = nil
                 }
                 merged.reports.append(candidate)
             }
         }
-        merged.compactForStorage()
+        if compact {
+            merged.compactForStorage()
+        }
         self = merged
     }
 
@@ -237,6 +304,8 @@ struct FeedbackFollowUpState: Codable {
         reports[index].acknowledgedThroughID = nil
         reports[index].lastReplyDate = nil
         reports[index].conflictingIssue = nil
+        reports[index].discoveryProgress = nil
+        reports[index].commentCursor = nil
         compactForStorage()
     }
 
@@ -272,7 +341,10 @@ struct FeedbackFollowUpState: Codable {
         loadedFromDisk: Set<UUID>,
         untracked: Set<UUID>,
         conflictResolutions: [UUID: FeedbackConflictResolution] = [:],
-        clearedUnlinkedConflicts: [UUID: Int] = [:]
+        clearedUnlinkedConflicts: [UUID: Int] = [:],
+        clearedCommentCursors: [UUID: String] = [:],
+        clearedDiscoveryProgress: [UUID: String] = [:],
+        compact: Bool = true
     ) throws {
         let untouchedDisk = self
         var resolvedDisk = self
@@ -302,14 +374,42 @@ struct FeedbackFollowUpState: Codable {
                 }
             }
         }
-        filteredLocal.mergeRecoveredDiskHistory(resolvedDisk, clearedUnlinkedConflicts: clearedUnlinkedConflicts)
+        filteredLocal.mergeRecoveredDiskHistory(
+            resolvedDisk,
+            clearedUnlinkedConflicts: clearedUnlinkedConflicts,
+            clearedCommentCursors: clearedCommentCursors,
+            clearedDiscoveryProgress: clearedDiscoveryProgress,
+            compact: false
+        )
         for removedID in untracked {
             filteredLocal.untrack(incident: removedID)
         }
         self = filteredLocal
-        compactForStorage()
+        if compact {
+            compactForStorage()
+        }
     }
-    mutating func associate(incident: UUID, candidates: [FeedbackIssue], manual: Bool = false) throws {
+    mutating func updateDiscoveryProgress(incident: UUID, progress: FeedbackDiscoveryProgress?) {
+        guard let index = reports.firstIndex(where: { $0.incident == incident && $0.issue == nil }) else { return }
+        if var sanitized = progress {
+            sanitized.matchedIssues = sanitized.matchedIssues.prefix(2).map { item in
+                var copy = item
+                copy.body = ""
+                return copy
+            }
+            reports[index].discoveryProgress = sanitized
+        } else {
+            reports[index].discoveryProgress = nil
+        }
+    }
+    mutating func updateCommentCursor(incident: UUID, issueNumber: Int, cursor: FeedbackCommentCursor?) {
+        guard let index = reports.firstIndex(where: { $0.incident == incident && $0.issue?.number == issueNumber }) else { return }
+        reports[index].commentCursor = cursor
+    }
+    mutating func removeReportForRebase(incident: UUID) {
+        reports.removeAll { $0.incident == incident }
+    }
+    mutating func associate(incident: UUID, candidates: [FeedbackIssue], manual: Bool = false, compact: Bool = true) throws {
         let matches = candidates.filter { issue in
             guard issue.number > 0 else { return false }
             return manual || issue.body.components(separatedBy: .newlines).contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "Incident: \(incident.uuidString)" }
@@ -323,9 +423,12 @@ struct FeedbackFollowUpState: Codable {
         stored.body = ""
         reports[index].issue = stored
         reports[index].conflictingIssue = nil
-        compactForStorage()
+        reports[index].discoveryProgress = nil
+        if compact {
+            compactForStorage()
+        }
     }
-    mutating func merge(number: Int, replies: [FeedbackReply], preferIncomingOnTie: Bool = true) {
+    mutating func merge(number: Int, replies: [FeedbackReply], preferIncomingOnTie: Bool = true, compact: Bool = true) {
         guard let index = reports.firstIndex(where: { $0.issue?.number == number }), let issue = reports[index].issue else { return }
         var known = Dictionary(uniqueKeysWithValues: reports[index].replies.map { ($0.id, $0) })
         var latestDate = reports[index].lastReplyDate
@@ -351,7 +454,9 @@ struct FeedbackFollowUpState: Codable {
         }
         reports[index].lastReplyDate = latestDate
         reports[index].replies = known.values.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
-        compactForStorage()
+        if compact {
+            compactForStorage()
+        }
     }
     var unread: [FeedbackUnreadReply] {
         reports.flatMap { report -> [FeedbackUnreadReply] in
@@ -359,7 +464,7 @@ struct FeedbackFollowUpState: Codable {
             return report.replies.filter { !report.isAcknowledged($0.id) }.map { FeedbackUnreadReply(incident: report.incident, issue: issue, reply: $0) }
         }.sorted { ($0.reply.createdAt, $0.reply.id) < ($1.reply.createdAt, $1.reply.id) }
     }
-    @discardableResult mutating func activate(_ item: FeedbackUnreadReply, open: (URL) -> Bool) -> Bool {
+    @discardableResult mutating func activate(_ item: FeedbackUnreadReply, open: (URL) -> Bool, compact: Bool = true) -> Bool {
         guard let index = reports.firstIndex(where: { $0.incident == item.incident && $0.issue?.number == item.issue.number }),
               let replyIndex = reports[index].replies.firstIndex(where: { $0.id == item.reply.id }),
               open(item.url) else { return false }
@@ -372,13 +477,15 @@ struct FeedbackFollowUpState: Codable {
         }
         // Clear acknowledged reply body immediately so history does not grow unboundedly.
         reports[index].replies[replyIndex].body = ""
-        compactForStorage()
+        if compact {
+            compactForStorage()
+        }
         return true
     }
 
-    /// Bounds stored reply and legacy issue bodies independently of unread identity and compacts
-    /// acknowledged replies into a per-report high-water mark so persistence never gets trapped above 8 MiB.
-    mutating func compactForStorage(maxBytes: Int = FeedbackFollowUpState.compactTargetBytes) {
+    /// Compacts and encodes once when already within budget so saving does not serialize the entire
+    /// history multiple times (H9-54).
+    mutating func compactForStorageAndEncode(maxBytes: Int = FeedbackFollowUpState.compactTargetBytes) throws -> Data {
         // Phase 0: strip any persisted full GitHub Issue bodies (never needed after association).
         for i in reports.indices {
             if let existing = reports[i].issue, !existing.body.isEmpty {
@@ -394,7 +501,9 @@ struct FeedbackFollowUpState: Codable {
             }
         }
         let encoder = JSONEncoder()
-        if let size = try? encoder.encode(self).count, size <= maxBytes { return }
+        Self.recordCompactEncodeForTesting()
+        let initialData = try encoder.encode(self)
+        if initialData.count <= maxBytes { return initialData }
 
         // Phase 2: drop acknowledged reply structs and fold contiguous acknowledged IDs below the oldest unread ID.
         for i in reports.indices {
@@ -422,7 +531,9 @@ struct FeedbackFollowUpState: Codable {
             if watermark > 0 { reports[i].acknowledgedThroughID = watermark }
             reports[i].acknowledged = keptExceptions
         }
-        if let size = try? encoder.encode(self).count, size <= maxBytes { return }
+        Self.recordCompactEncodeForTesting()
+        let phase2Data = try encoder.encode(self)
+        if phase2Data.count <= maxBytes { return phase2Data }
 
         // Phase 3: if strictly unread bodies still exceed budget, progressively shorten stored preview bodies
         // while preserving every unread reply ID and chronological order.
@@ -434,24 +545,35 @@ struct FeedbackFollowUpState: Codable {
                     }
                 }
             }
-            if let size = try? encoder.encode(self).count, size <= maxBytes { return }
+            Self.recordCompactEncodeForTesting()
+            let phase3Data = try encoder.encode(self)
+            if phase3Data.count <= maxBytes { return phase3Data }
         }
 
         // Phase 4: if stored titles across many linked reports still exceed budget, shorten cached titles.
+        var lastEncoded = phase2Data
         for titleLimit in [120, 48, 16] {
             for i in reports.indices {
                 if let title = reports[i].issue?.title, title.count > titleLimit {
                     reports[i].issue?.title = String(title.prefix(titleLimit))
                 }
             }
-            if let size = try? encoder.encode(self).count, size <= maxBytes { return }
+            Self.recordCompactEncodeForTesting()
+            lastEncoded = try encoder.encode(self)
+            if lastEncoded.count <= maxBytes { return lastEncoded }
         }
+        return lastEncoded
+    }
+
+    /// Bounds stored reply and legacy issue bodies independently of unread identity and compacts
+    /// acknowledged replies into a per-report high-water mark so persistence never gets trapped above 8 MiB.
+    mutating func compactForStorage(maxBytes: Int = FeedbackFollowUpState.compactTargetBytes) {
+        _ = try? compactForStorageAndEncode(maxBytes: maxBytes)
     }
 
     func save(to url: URL) throws {
         var copy = self
-        copy.compactForStorage()
-        let data = try JSONEncoder().encode(copy)
+        let data = try copy.compactForStorageAndEncode()
         guard data.count <= Self.maxEncodedBytes else { throw CocoaError(.fileWriteOutOfSpace) }
         try PrivateFileWriter.writeAtomic(data, to: url)
     }
@@ -504,7 +626,9 @@ struct FeedbackFollowUpState: Codable {
         try withFileLock(for: url) {
             var current = try loadIfPresent(from: url) ?? FeedbackFollowUpState()
             try mutate(&current)
-            try current.save(to: url)
+            let data = try current.compactForStorageAndEncode()
+            guard data.count <= Self.maxEncodedBytes else { throw CocoaError(.fileWriteOutOfSpace) }
+            try PrivateFileWriter.writeAtomic(data, to: url)
             return current
         }
     }

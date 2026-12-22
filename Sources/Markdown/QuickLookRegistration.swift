@@ -160,11 +160,12 @@ enum QuickLookSignatureStatus: String, Equatable {
 }
 
 struct QuickLookRepairResult {
-    enum EditorVerificationStatus: Equatable {
-        case notChecked
-        case preserved
-        case noPriorEditor
-        case unconfirmed
+    enum EditorVerificationStatus: String, Equatable {
+        case notChecked = "not-checked"
+        case preserved = "preserved"
+        case noPriorEditor = "no-prior-editor"
+        case thirdPartyChanged = "third-party-changed"
+        case unconfirmed = "unconfirmed"
     }
 
     var errors: [String] = []
@@ -172,11 +173,30 @@ struct QuickLookRepairResult {
     var editorVerificationStatus: EditorVerificationStatus = .notChecked
     var succeeded: Bool { errors.isEmpty }
 
+    var allWarningStages: [String] {
+        var stages: [String] = []
+        if warnings.contains(where: { $0.hasPrefix("cache-reset:") }) { stages.append("qlmanage-reset") }
+        if warnings.contains("editor-preservation-unconfirmed") { stages.append("editor-preservation-unconfirmed") }
+        if warnings.contains("launchservices-spotlight-scan") { stages.append("launchservices-spotlight-scan") }
+        if stages.isEmpty && !warnings.isEmpty { stages.append("repair-warning") }
+        return stages
+    }
+
     var warningStage: String? {
-        if warnings.contains(where: { $0.hasPrefix("cache-reset:") }) { return "qlmanage-reset" }
-        if warnings.contains("editor-preservation-unconfirmed") { return "editor-preservation-unconfirmed" }
-        if warnings.contains("launchservices-spotlight-scan") { return "launchservices-spotlight-scan" }
-        return warnings.isEmpty ? nil : "repair-warning"
+        let stages = allWarningStages
+        guard !stages.isEmpty else { return nil }
+        if stages.count == 1 { return stages[0] }
+        // Encode all distinct safe warning stages into a bounded allowlisted stage token so
+        // simultaneous LaunchServices + cache/editor warnings are never dropped (H9-43).
+        let compact = stages.map { stage -> String in
+            switch stage {
+            case "qlmanage-reset": return "cache"
+            case "editor-preservation-unconfirmed": return "editor"
+            case "launchservices-spotlight-scan": return "spotlight"
+            default: return stage
+            }
+        }.joined(separator: "-")
+        return "repair-warn-\(compact)"
     }
 
     var primaryWarningErrorCode: Error? {
@@ -389,6 +409,10 @@ enum QuickLookRegistration {
         LSSetDefaultRoleHandlerForContentType(type as CFString, .all, editor as CFString)
     }
 
+    static func setRoleHandler(_ type: String, role: LSRolesMask, _ editor: String) -> OSStatus {
+        LSSetDefaultRoleHandlerForContentType(type as CFString, role, editor as CFString)
+    }
+
     static func restoreEditors(_ state: [String: String],
                                expectedCurrent: String? = nil,
                                current: (String) -> String? = currentEditor,
@@ -559,7 +583,7 @@ enum QuickLookRegistration {
         var userHasOrdered: SavedBoolState
     }
 
-    private static func isBenignSpotlightScanWarning(_ command: RegistrationCommandResult) -> Bool {
+    static func isBenignSpotlightScanWarning(_ command: RegistrationCommandResult) -> Bool {
         // Never downgrade a timeout (-15) or launch failure (-1) to a warning (H5-14).
         guard command.status > 0 else { return false }
         let nonEmptyLines = command.output
@@ -567,11 +591,25 @@ enum QuickLookRegistration {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard !nonEmptyLines.isEmpty else { return false }
-        let saw10822 = nonEmptyLines.contains { $0.contains("-10822") }
+        let exactCodePattern = #"(?<![0-9])-10822(?![0-9])"#
+        let fatalTokens = ["permission denied", "operation not permitted", "access denied", "not permitted", "cannot open", "corrupt"]
+        let saw10822 = nonEmptyLines.contains {
+            $0.range(of: exactCodePattern, options: .regularExpression) != nil
+        }
         guard saw10822 else { return false }
-        // Reject mixed failure output where an unrelated error line accompanied -10822.
+        // Reject mixed failure output where an unrelated error line accompanied -10822 (H9-22).
         return nonEmptyLines.allSatisfy { line in
-            line.contains("-10822") || line.localizedCaseInsensitiveContains("spotlight") || line.localizedCaseInsensitiveContains("throttle")
+            let lower = line.lowercased()
+            if fatalTokens.contains(where: { lower.contains($0) }) { return false }
+            if line.range(of: exactCodePattern, options: .regularExpression) != nil {
+                return true
+            }
+            // Only pure informational Spotlight throttle lines without error/failure keywords may accompany -10822.
+            return lower.contains("throttl")
+                && !lower.contains("error")
+                && !lower.contains("failed")
+                && !lower.contains("denied")
+                && !lower.contains("unable")
         }
     }
 
@@ -614,16 +652,17 @@ enum QuickLookRegistration {
                     orderSnapshotProvider: { simulated },
                     runner: wrappedRunner,
                     restore: escapingRestore,
-                    preserveConcurrentExplicitEditors: false
+                    preserveConcurrentExplicitEditors: false,
+                    verifyAmbiguousLSReadback: false
                 )
             }
         }
     }
 
-    /// Full Quick Look registration repair with live pre-write preference reads, conditional
-    /// editor preservation (never overwriting concurrent user changes or running on pre-registration
-    /// signature failures), and readback-verified conditional rollback of both `displayOrder` and
-    /// `userHasOrdered` (H6-02, H6-03, H7-02, H7-03, B7-14, B7-17, B7-19).
+    /// Full Quick Look registration repair with per-role editor preservation, zero mutations on
+    /// pre-registration signature failure, editor restoration BEFORE Quick Look preference writes,
+    /// fresh pre-write read of `userHasOrdered`, positive readback on ambiguous `lsregister` exit,
+    /// and readback-verified conditional rollback (H6-02..H9-02, H9-20..H9-22, B9-21, B9-22).
     static func repair(
         appURL: URL,
         explicitEditors: [String: String]? = nil,
@@ -634,7 +673,9 @@ enum QuickLookRegistration {
         runner: Runner = run,
         restore: (([String: String]) -> [String])? = nil,
         preserveConcurrentExplicitEditors: Bool = true,
-        roleHandlersProvider: ((String) -> EditorRoleHandlers)? = nil
+        roleHandlersProvider: ((String) -> EditorRoleHandlers)? = nil,
+        setRoleHandlerProvider: ((String, LSRolesMask, String) -> OSStatus)? = nil,
+        verifyAmbiguousLSReadback: Bool = true
     ) -> QuickLookRepairResult {
         var result = QuickLookRepairResult()
         let extensionURL = appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
@@ -647,16 +688,59 @@ enum QuickLookRegistration {
             result.errors.append("invalid-app-or-editor-state"); return result
         }
 
-        // Helper performing conditional restoration guarded by `expectedCurrent == FluxMarkdown`
-        // so concurrent user editor switches A -> FluxMarkdown -> B are never reverted (H7-02, B7-17).
-        func performConditionalRestore(_ targets: [String: String]) -> [String] {
+        @inline(__always) func sameApp(_ lhs: String?, _ rhs: String?) -> Bool {
+            switch (lhs, rhs) {
+            case let (a?, b?): return a.caseInsensitiveCompare(b) == .orderedSame
+            case (nil, nil): return true
+            default: return false
+            }
+        }
+        @inline(__always) func isSelfApp(_ value: String?) -> Bool {
+            value?.caseInsensitiveCompare(appIdentifier) == .orderedSame
+        }
+
+        // Step 1: Verify bundle signature BEFORE any LaunchServices/pluginkit/editor mutation.
+        // Because `lsregister` has NOT run yet, return immediately without touching LaunchServices roles (H9-20).
+        let sigCmd = runner("/usr/bin/codesign", ["--verify", "--deep", "--strict", appURL.path])
+        if sigCmd.status != 0 {
+            result.errors.append("signature:\(sigCmd.status)")
+            return result
+        }
+
+        // Capture live editors (and optional role-specific viewer/editor handlers) right BEFORE
+        // `lsregister` so unlisted Markdown UTIs and split roles are tracked accurately (H8-10, H9-02).
+        let preRegisterBaseline = captureEditors()
+        var preRegisterRoles: [String: EditorRoleHandlers] = [:]
+        if let roleHandlersProvider {
+            for type in types {
+                preRegisterRoles[type] = roleHandlersProvider(type)
+            }
+        }
+
+        let lsCmd = runner(
+            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+            ["-f", appURL.path]
+        )
+        var hadAmbiguousLSWarning = false
+        if lsCmd.status != 0 {
+            if isBenignSpotlightScanWarning(lsCmd) {
+                hadAmbiguousLSWarning = true
+                result.warnings.append("launchservices-spotlight-scan")
+            } else {
+                result.errors.append("launchservices:\(lsCmd.status)")
+            }
+        }
+
+        // Helper performing conditional restoration per role so `.all` restoration NEVER overwrites a
+        // distinct `.editor` or `.viewer` handler (H9-02), and concurrent third-party switches are preserved (H7-02).
+        var wroteHandlersByType: [String: Set<String>] = [:]
+        func performConditionalAllRestore(_ targets: [String: String]) -> [String] {
             guard !targets.isEmpty else { return [] }
             if let restore {
-                // Re-check current editor before calling injected restore callback too (H7-02).
                 var stillHijacked: [String: String] = [:]
                 for (type, prior) in targets {
-                    guard prior.caseInsensitiveCompare(appIdentifier) != .orderedSame else { continue }
-                    if currentEditorProvider(type)?.caseInsensitiveCompare(appIdentifier) == .orderedSame {
+                    guard !isSelfApp(prior) else { continue }
+                    if isSelfApp(currentEditorProvider(type)) {
                         stillHijacked[type] = prior
                     }
                 }
@@ -670,57 +754,130 @@ enum QuickLookRegistration {
             )
         }
 
-        // Step 1: Verify bundle signature BEFORE any LaunchServices/pluginkit mutation.
-        // Neither auto-preserve nor concurrent-safe explicit installer snapshots should overwrite
-        // a user's current non-FluxMarkdown editor when signature verification fails before registration (H6-02, B7-17).
-        let sigCmd = runner("/usr/bin/codesign", ["--verify", "--deep", "--strict", appURL.path])
-        if sigCmd.status != 0 {
-            result.errors.append("signature:\(sigCmd.status)")
-            if let explicitEditors {
-                if preserveConcurrentExplicitEditors {
-                    result.errors += performConditionalRestore(explicitEditors)
-                } else if let restore {
-                    result.errors += restore(explicitEditors)
-                } else {
-                    result.errors += restoreEditors(explicitEditors, current: currentEditorProvider, set: setEditorProvider)
+        func performRoleAwareRestore(targets: [String: String]) -> [String] {
+            guard let roleHandlersProvider else {
+                return performConditionalAllRestore(targets)
+            }
+            guard let setRoleHandlerProvider else {
+                // Without an injected role setter (e.g. unit tests mocking `roleHandlersProvider`),
+                // NEVER call the real system LaunchServices setter; only restore `.all` when no
+                // distinct roles would be clobbered, otherwise let verification report unconfirmed.
+                var errors: [String] = []
+                for type in types {
+                    let pre = preRegisterRoles[type] ?? EditorRoleHandlers(all: targets[type], viewer: nil, editor: nil)
+                    let targetAll = targets[type] ?? pre.all
+                    let targetViewer = pre.viewer ?? targetAll
+                    let targetEditor = pre.editor ?? targetAll
+                    let live = roleHandlersProvider(type)
+                    let hasDistinctRoles: Bool = {
+                        if let v = targetViewer, let e = targetEditor, !sameApp(v, e) { return true }
+                        if let liveE = live.editor, !isSelfApp(liveE), let a = targetAll, !sameApp(liveE, a) { return true }
+                        if let liveV = live.viewer, !isSelfApp(liveV), let a = targetAll, !sameApp(liveV, a) { return true }
+                        return false
+                    }()
+                    if !hasDistinctRoles,
+                       let priorAll = targetAll, !isSelfApp(priorAll),
+                       isSelfApp(live.all) {
+                        let st = setEditorProvider(type, priorAll)
+                        wroteHandlersByType[type, default: []].insert(priorAll.lowercased())
+                        if st != noErr {
+                            errors.append("editor-restore:\(st)")
+                        }
+                    }
+                }
+                return errors
+            }
+            var errors: [String] = []
+            for type in types {
+                let pre = preRegisterRoles[type] ?? EditorRoleHandlers(all: targets[type], viewer: nil, editor: nil)
+                let targetAll = targets[type] ?? pre.all
+                let targetViewer = pre.viewer ?? targetAll
+                let targetEditor = pre.editor ?? targetAll
+                let live = roleHandlersProvider(type)
+
+                // Detect distinct viewer/editor roles or a concurrent distinct third-party editor/viewer.
+                let hasDistinctRoles: Bool = {
+                    if let v = targetViewer, let e = targetEditor, !sameApp(v, e) { return true }
+                    if let liveE = live.editor, !isSelfApp(liveE), let a = targetAll, !sameApp(liveE, a) { return true }
+                    if let liveV = live.viewer, !isSelfApp(liveV), let a = targetAll, !sameApp(liveV, a) { return true }
+                    return false
+                }()
+
+                if !hasDistinctRoles,
+                   let priorAll = targetAll, !isSelfApp(priorAll),
+                   isSelfApp(live.all) {
+                    let st = setRoleHandlerProvider(type, .all, priorAll)
+                    wroteHandlersByType[type, default: []].insert(priorAll.lowercased())
+                    if st != noErr {
+                        errors.append("editor-restore:\(st)")
+                    } else {
+                        let verify = roleHandlersProvider(type)
+                        if !sameApp(verify.all, priorAll) {
+                            errors.append("editor-restore-unconfirmed")
+                        }
+                    }
+                    continue
+                }
+
+                // Split roles (e.g., viewer = A, editor = B): restore ONLY hijacked specific roles so
+                // writing `.all = A` can never clobber distinct editor B (H9-02).
+                let rolePairs: [(LSRolesMask, String?, String?)] = [
+                    (.viewer, targetViewer, live.viewer),
+                    (.editor, targetEditor, live.editor),
+                ]
+                for (role, expected, current) in rolePairs {
+                    guard let expected, !isSelfApp(expected) else { continue }
+                    // Restore if this specific role (or `.all` when role lookup fell back) became FluxMarkdown.
+                    let roleHijacked = isSelfApp(current) || (current == nil && isSelfApp(live.all))
+                    guard roleHijacked else { continue }
+                    let st = setRoleHandlerProvider(type, role, expected)
+                    wroteHandlersByType[type, default: []].insert(expected.lowercased())
+                    if st != noErr {
+                        errors.append("editor-restore:\(st)")
+                    } else {
+                        let verify = roleHandlersProvider(type)
+                        let verifiedRole = (role == .viewer) ? verify.viewer : verify.editor
+                        if !sameApp(verifiedRole, expected) {
+                            errors.append("editor-restore-unconfirmed")
+                        }
+                    }
                 }
             }
-            return result
+            return errors
         }
 
-        // Capture live editors (and optional role-specific viewer/editor handlers) right BEFORE
-        // `lsregister` so unlisted Markdown UTIs and split roles are tracked accurately (H8-10, H8-12).
-        let preRegisterBaseline = captureEditors()
-        var preRegisterRoles: [String: EditorRoleHandlers] = [:]
-        if let roleHandlersProvider {
-            for type in types {
-                preRegisterRoles[type] = roleHandlersProvider(type)
-            }
-        }
-
-        let lsCmd = runner(
-            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
-            ["-f", appURL.path]
-        )
-        if lsCmd.status != 0 {
-            if isBenignSpotlightScanWarning(lsCmd) {
-                result.warnings.append("launchservices-spotlight-scan")
+        // Complete conditional editor restoration IMMEDIATELY after `lsregister` and BEFORE starting
+        // Quick Look preference writes so an editor-restore failure never leaves displayOrder /
+        // userHasOrdered modified behind a fatal error (H9-21).
+        if let explicitEditors {
+            if preserveConcurrentExplicitEditors {
+                var effectiveTargets: [String: String] = [:]
+                for (type, preReg) in preRegisterBaseline where !isSelfApp(preReg) {
+                    effectiveTargets[type] = preReg
+                }
+                for (type, savedEditor) in explicitEditors {
+                    if let preReg = preRegisterBaseline[type],
+                       !isSelfApp(preReg),
+                       !sameApp(preReg, savedEditor) {
+                        effectiveTargets[type] = preReg
+                    } else {
+                        effectiveTargets[type] = savedEditor
+                    }
+                }
+                result.errors += performRoleAwareRestore(targets: effectiveTargets)
+            } else if let restore {
+                result.errors += restore(explicitEditors)
             } else {
-                result.errors.append("launchservices:\(lsCmd.status)")
+                result.errors += restoreEditors(explicitEditors, current: currentEditorProvider, set: setEditorProvider)
             }
-        }
-
-        // In GUI auto-preserve mode, restore ONLY UTIs that `lsregister` hijacked to FluxMarkdown,
-        // re-checking FluxMarkdown ownership inside the setter path so A -> FluxMarkdown -> B is preserved (H6-02, H7-02).
-        if explicitEditors == nil {
+        } else {
             var hijackedToRestore: [String: String] = [:]
-            for (type, priorEditor) in preRegisterBaseline {
-                guard priorEditor.caseInsensitiveCompare(appIdentifier) != .orderedSame else { continue }
-                if currentEditorProvider(type)?.caseInsensitiveCompare(appIdentifier) == .orderedSame {
+            for (type, priorEditor) in preRegisterBaseline where !isSelfApp(priorEditor) {
+                if roleHandlersProvider != nil || isSelfApp(currentEditorProvider(type)) {
                     hijackedToRestore[type] = priorEditor
                 }
             }
-            result.errors += performConditionalRestore(hijackedToRestore)
+            result.errors += performRoleAwareRestore(targets: hijackedToRestore)
         }
 
         if result.errors.isEmpty {
@@ -735,26 +892,33 @@ enum QuickLookRegistration {
                     break
                 }
             }
+            // When `lsregister` exited non-zero with an ambiguous Spotlight warning, require positive
+            // `pluginkit` registration readback before declaring registration succeeded (H9-22).
+            if result.errors.isEmpty && hadAmbiguousLSWarning && verifyAmbiguousLSReadback {
+                let verifyCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
+                let summary = registrationSummary(verifyCmd.output, expectedExtension: extensionURL)
+                if verifyCmd.status != 0 || summary["installedCopyRegistered"] != "true" {
+                    result.errors.append("launchservices:\(lsCmd.status)")
+                }
+            }
         }
 
         if result.errors.isEmpty {
             // Re-read LIVE Quick Look preferences right before writing so concurrent user edits
             // made during codesign/lsregister/pluginkit are preserved (H6-02, H6-03).
             let preferences = "com.apple.preferences.extensions.QuickLook"
-            let before = orderSnapshotProvider()
-            switch (before.displayOrder, before.userHasOrdered) {
-            case (.unreadable, _), (_, .unreadable):
+            let beforeOrder = orderSnapshotProvider().displayOrder
+            switch beforeOrder {
+            case .unreadable:
                 result.errors.append("preview-order:unreadable")
             default:
                 let priorOrder: [String]? = {
-                    if case .valid(let items) = before.displayOrder { return items }
+                    if case .valid(let items) = beforeOrder { return items }
                     return nil
                 }()
-                let priorFlag: Bool? = {
-                    if case .valid(let flag) = before.userHasOrdered { return flag }
-                    return nil
-                }()
-                // Move only our target identifier to index 0; preserve every other existing entry verbatim.
+                // Freeze `priorFlag` ONLY immediately before writing `userHasOrdered` so concurrent
+                // updates made during the `displayOrder` write are never overwritten on rollback (B9-22).
+                var priorFlag: Bool? = nil
                 let targetOrder = [identifier] + (priorOrder ?? []).filter { $0 != identifier }
                 let ledgerPath = ProcessInfo.processInfo.environment["FLUX_QL_CHANGE_LEDGER"]
                 var ledgerOrderWritten = false
@@ -801,18 +965,17 @@ enum QuickLookRegistration {
                         let expected: SavedOrderState = priorOrder.map { .valid($0) } ?? .absent
                         return verified == expected ? nil : "preview-order-readback-failed"
                     default:
-                        // Either our write never landed or a user concurrently modified displayOrder; do not overwrite.
                         return nil
                     }
                 }
 
                 func rollbackUserHasOrderedIfStillWritten() -> String? {
+                    guard ledgerFlagWritten else { return nil }
                     let live = orderSnapshotProvider().userHasOrdered
                     switch live {
                     case .unreadable:
                         return "preview-order-readback-failed"
                     case .valid(true):
-                        // If the key was already `true` before we ran, nothing to roll back.
                         if priorFlag == true { return nil }
                         let rb: RegistrationCommandResult
                         if let prior = priorFlag {
@@ -839,35 +1002,53 @@ enum QuickLookRegistration {
                 let writeOrder = runner("/usr/bin/defaults", ["write", preferences, "displayOrder", "-array"] + targetOrder)
                 if writeOrder.status != 0 {
                     result.errors.append("preview-order:\(writeOrder.status)")
-                    // Even when `defaults` timed out (-15) or errored, the plist write may have already landed.
                     if let rbError = rollbackDisplayOrderIfStillWritten() {
                         result.errors.append(rbError)
                     }
                 } else {
-                    ledgerFlagWritten = true
-                    guard writeChangeLedger() else {
-                        result.errors.append("preview-order-ledger-failed")
+                    // Fresh pre-write read of `userHasOrdered` RIGHT BEFORE writing it (B9-22).
+                    let liveFlagBeforeWrite = orderSnapshotProvider().userHasOrdered
+                    var flagStepSucceeded = true
+                    switch liveFlagBeforeWrite {
+                    case .unreadable:
+                        result.errors.append("preview-order:unreadable")
                         if let orderRbError = rollbackDisplayOrderIfStillWritten() {
                             result.errors.append(orderRbError)
                         }
-                        break
+                        flagStepSucceeded = false
+                    case .valid(true):
+                        // Already `true` on disk (including a concurrent user update): skip writing and keep ledgerFlagWritten = false (B9-22).
+                        priorFlag = true
+                        ledgerFlagWritten = false
+                        _ = writeChangeLedger()
+                    case .absent, .valid(false):
+                        if case .valid(let f) = liveFlagBeforeWrite { priorFlag = f } else { priorFlag = nil }
+                        ledgerFlagWritten = true
+                        guard writeChangeLedger() else {
+                            result.errors.append("preview-order-ledger-failed")
+                            if let orderRbError = rollbackDisplayOrderIfStillWritten() {
+                                result.errors.append(orderRbError)
+                            }
+                            flagStepSucceeded = false
+                            break
+                        }
+                        let writeFlag = runner("/usr/bin/defaults", ["write", preferences, "userHasOrdered", "-bool", "true"])
+                        if writeFlag.status != 0 {
+                            result.errors.append("preview-order:\(writeFlag.status)")
+                            if let flagRbError = rollbackUserHasOrderedIfStillWritten() {
+                                result.errors.append(flagRbError)
+                            }
+                            if let orderRbError = rollbackDisplayOrderIfStillWritten() {
+                                result.errors.append(orderRbError)
+                            }
+                            flagStepSucceeded = false
+                        }
                     }
-                    let writeFlag = runner("/usr/bin/defaults", ["write", preferences, "userHasOrdered", "-bool", "true"])
-                    if writeFlag.status != 0 {
-                        result.errors.append("preview-order:\(writeFlag.status)")
-                        // Roll back BOTH keys conditionally if their live values still reflect our writes (H6-03).
-                        if let flagRbError = rollbackUserHasOrderedIfStillWritten() {
-                            result.errors.append(flagRbError)
-                        }
-                        if let orderRbError = rollbackDisplayOrderIfStillWritten() {
-                            result.errors.append(orderRbError)
-                        }
-                    } else {
+
+                    if flagStepSucceeded {
                         let verifiedAfter = orderSnapshotProvider()
                         if verifiedAfter.displayOrder == .unreadable || verifiedAfter.userHasOrdered == .unreadable {
                             result.errors.append("preview-order-readback-failed")
-                            // Even when one preference key is unreadable, independently re-read and
-                            // conditionally roll back the other key if it still matches our write (H8-11).
                             if let flagRbError = rollbackUserHasOrderedIfStillWritten(),
                                flagRbError != "preview-order-readback-failed" {
                                 result.errors.append(flagRbError)
@@ -877,8 +1058,6 @@ enum QuickLookRegistration {
                                 result.errors.append(orderRbError)
                             }
                         } else if verifiedAfter.displayOrder != .valid(targetOrder) || verifiedAfter.userHasOrdered != .valid(true) {
-                            // Readable preferences did not confirm our exact target values (H7-03, B7-19):
-                            // roll back only keys still matching our write (preserving any concurrent edit).
                             result.errors.append("preview-order-unconfirmed")
                             if verifiedAfter.userHasOrdered == .valid(true) {
                                 if let flagRbError = rollbackUserHasOrderedIfStillWritten() {
@@ -899,57 +1078,53 @@ enum QuickLookRegistration {
             }
         }
 
-        // Explicit caller snapshot (e.g. installer `--editor-state`): when `preserveConcurrentExplicitEditors`
-        // is enabled, start from the FULL live pre-registration baseline so an empty (`{}`) or partial
-        // explicit snapshot still protects unlisted Markdown UTIs from hijack, then overlay supplied entries
-        // while preferring any newer non-FluxMarkdown editor captured pre-registration (B7-17, H7-02, H8-10).
-        if let explicitEditors {
-            if preserveConcurrentExplicitEditors {
-                var effectiveTargets: [String: String] = [:]
-                for (type, preReg) in preRegisterBaseline
-                    where preReg.caseInsensitiveCompare(appIdentifier) != .orderedSame {
-                    effectiveTargets[type] = preReg
-                }
-                for (type, savedEditor) in explicitEditors {
-                    if let preReg = preRegisterBaseline[type],
-                       preReg.caseInsensitiveCompare(appIdentifier) != .orderedSame,
-                       preReg.caseInsensitiveCompare(savedEditor) != .orderedSame {
-                        effectiveTargets[type] = preReg
-                    } else {
-                        effectiveTargets[type] = savedEditor
-                    }
-                }
-                result.errors += performConditionalRestore(effectiveTargets)
-            } else if let restore {
-                result.errors += restore(explicitEditors)
-            } else {
-                result.errors += restoreEditors(explicitEditors, current: currentEditorProvider, set: setEditorProvider)
-            }
-        }
-
-        // Verify post-registration editor preservation honestly, including missing/nil lookups and
-        // viewer/editor role divergence, without overwriting a concurrently selected third-party app (H8-12).
+        // Verify post-registration editor preservation honestly per role (case-insensitive comparison
+        // against each expected prior identifier), distinguishing exact preservation from third-party
+        // changes and unconfirmed/clobbered roles (H8-12, H9-02).
         if result.succeeded {
             var checkedPriorNonSelf = 0
             var unconfirmed = false
+            var thirdPartyChanged = false
             for type in types {
                 let priorAll = preRegisterBaseline[type] ?? explicitEditors?[type]
                 let postAll = currentEditorProvider(type)
-                if let priorAll, priorAll.caseInsensitiveCompare(appIdentifier) != .orderedSame {
-                    checkedPriorNonSelf += 1
-                    if postAll == nil || postAll?.caseInsensitiveCompare(appIdentifier) == .orderedSame {
-                        unconfirmed = true
-                    }
-                }
                 if let roleHandlersProvider, let preRole = preRegisterRoles[type] {
                     let postRole = roleHandlersProvider(type)
-                    for (beforeHandler, afterHandler) in [(preRole.viewer, postRole.viewer), (preRole.editor, postRole.editor)] {
-                        if let beforeHandler, beforeHandler.caseInsensitiveCompare(appIdentifier) != .orderedSame {
-                            checkedPriorNonSelf += 1
-                            if afterHandler == nil || afterHandler?.caseInsensitiveCompare(appIdentifier) == .orderedSame {
+                    let roleChecks: [(String?, String?)] = [
+                        (preRole.viewer, postRole.viewer),
+                        (preRole.editor, postRole.editor),
+                    ]
+                    let hasDistinctPrior = (preRole.viewer != nil && preRole.editor != nil && !sameApp(preRole.viewer, preRole.editor))
+                    if !hasDistinctPrior, let priorAll, !isSelfApp(priorAll) {
+                        checkedPriorNonSelf += 1
+                        if postAll == nil || isSelfApp(postAll) {
+                            unconfirmed = true
+                        } else if !sameApp(postAll, priorAll) {
+                            thirdPartyChanged = true
+                        }
+                    }
+                    for (beforeHandler, afterHandler) in roleChecks {
+                        guard let beforeHandler, !isSelfApp(beforeHandler) else { continue }
+                        checkedPriorNonSelf += 1
+                        if afterHandler == nil || isSelfApp(afterHandler) {
+                            unconfirmed = true
+                        } else if !sameApp(afterHandler, beforeHandler) {
+                            // If a distinct role changed to an identifier WE wrote for another role (e.g. B -> A),
+                            // treat that as unconfirmed/clobbered rather than preserved (H9-02).
+                            if let afterLower = afterHandler?.lowercased(),
+                               wroteHandlersByType[type]?.contains(afterLower) == true {
                                 unconfirmed = true
+                            } else {
+                                thirdPartyChanged = true
                             }
                         }
+                    }
+                } else if let priorAll, !isSelfApp(priorAll) {
+                    checkedPriorNonSelf += 1
+                    if postAll == nil || isSelfApp(postAll) {
+                        unconfirmed = true
+                    } else if !sameApp(postAll, priorAll) {
+                        thirdPartyChanged = true
                     }
                 }
             }
@@ -958,6 +1133,8 @@ enum QuickLookRegistration {
                 if !result.warnings.contains("editor-preservation-unconfirmed") {
                     result.warnings.append("editor-preservation-unconfirmed")
                 }
+            } else if thirdPartyChanged {
+                result.editorVerificationStatus = .thirdPartyChanged
             } else if checkedPriorNonSelf > 0 {
                 result.editorVerificationStatus = .preserved
             } else {
@@ -996,8 +1173,14 @@ enum QuickLookRegistration {
                 "otherRegisteredCopies": String(entries.count - matching.count)]
     }
 
-    static func diagnosticSummary(appURL: URL = Bundle.main.bundleURL, fileURL: URL? = nil,
-                                  runner: Runner = run) -> String {
+    static func diagnosticSummary(
+        appURL: URL = Bundle.main.bundleURL,
+        fileURL: URL? = nil,
+        runner: Runner = run,
+        orderProvider: () -> [String] = { currentOrder() },
+        editorProvider: (String) -> String? = currentEditor,
+        defaultsStore: UserDefaults = .standard
+    ) -> String {
         let ext = appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
         let registration = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
         var fields = registrationSummary(registration.output, expectedExtension: ext)
@@ -1007,13 +1190,13 @@ enum QuickLookRegistration {
         )
         fields["signature"] = sigStatus.rawValue
         fields["extensionVersion"] = Bundle(url: ext)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
-        fields["firstInSavedOrder"] = String(currentOrder().first == identifier)
-        fields["defaultMarkdownEditor"] = currentEditor("net.daringfireball.markdown") ?? "unknown"
+        fields["firstInSavedOrder"] = String(orderProvider().first == identifier)
+        fields["defaultMarkdownEditor"] = editorProvider("net.daringfireball.markdown") ?? "unknown"
         fields["diagnosticSessionSchema"] = "2"
         fields["actualFinderProvider"] = "unknown-registration-is-not-runtime-proof"
-        fields["lastExplicitPreviewTest"] = UserDefaults.standard.string(forKey: "quickLookLastProbeResult") ?? "not-run"
-        fields["lastExplicitPreviewTestVersion"] = UserDefaults.standard.string(forKey: "quickLookLastProbeVersion") ?? "unknown"
-        if let date = UserDefaults.standard.object(forKey: "quickLookLastProbeDate") as? Date {
+        fields["lastExplicitPreviewTest"] = defaultsStore.string(forKey: "quickLookLastProbeResult") ?? "not-run"
+        fields["lastExplicitPreviewTestVersion"] = defaultsStore.string(forKey: "quickLookLastProbeVersion") ?? "unknown"
+        if let date = defaultsStore.object(forKey: "quickLookLastProbeDate") as? Date {
             fields["lastExplicitPreviewTestAt"] = ISO8601DateFormatter().string(from: date)
         }
         if let fileURL {
@@ -1072,7 +1255,8 @@ enum QuickLookRegistration {
         repair(
             appURL: Bundle.main.bundleURL,
             explicitEditors: editors,
-            roleHandlersProvider: { currentRoleHandlers($0) }
+            roleHandlersProvider: { currentRoleHandlers($0) },
+            setRoleHandlerProvider: { setRoleHandler($0, role: $1, $2) }
         )
     }
 }
@@ -1130,16 +1314,29 @@ final class QuickLookRepairController {
 
     static func successPresentation(for result: QuickLookRepairResult) -> SuccessPresentation {
         if result.warnings.isEmpty {
-            let messageKey = result.editorVerificationStatus == .preserved
-                ? "Try selecting the file in Finder and pressing Space. Your default editor was preserved."
-                : "Try selecting the file in Finder and pressing Space."
+            let messageKey: String
+            switch result.editorVerificationStatus {
+            case .preserved:
+                messageKey = "Try selecting the file in Finder and pressing Space. Your default editor was preserved."
+            case .thirdPartyChanged:
+                messageKey = "Try selecting the file in Finder and pressing Space. Another Markdown editor was selected while registration ran and was left unchanged."
+            case .notChecked, .noPriorEditor, .unconfirmed:
+                messageKey = "Try selecting the file in Finder and pressing Space."
+            }
             return SuccessPresentation(
                 title: NSLocalizedString("Quick Look registration repaired", comment: "QuickLook repair result"),
                 message: NSLocalizedString(messageKey, comment: "QuickLook repair advice"),
                 warningIncident: nil
             )
         }
+        // Render EVERY distinct warning once (including simultaneous Spotlight + cache + editor warnings; H9-43).
         var parts: [String] = []
+        if result.warnings.contains("launchservices-spotlight-scan") {
+            parts.append(NSLocalizedString(
+                "LaunchServices reported a Spotlight scan warning during registration. Try selecting a Markdown file in Finder and pressing Space, or test Quick Look now.",
+                comment: "QuickLook repair Spotlight scan warning"
+            ))
+        }
         if result.warnings.contains(where: { $0.hasPrefix("cache-reset:") }) {
             parts.append(NSLocalizedString(
                 "Registration completed, but resetting the Quick Look cache did not finish cleanly. Try selecting the file in Finder and pressing Space, or test Quick Look now.",

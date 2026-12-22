@@ -415,7 +415,7 @@ final class PDFPublicationArbiter {
     }
 }
 
-private final class PDFPrintOperationRunner: NSObject {
+final class PDFPrintOperationRunner: NSObject {
     private static var activeRunners: Set<PDFPrintOperationRunner> = []
     private let arbiter: PDFPublicationArbiter
     private let stagingURL: URL
@@ -423,6 +423,7 @@ private final class PDFPrintOperationRunner: NSObject {
     private let protectedInputURLs: [URL]
     private let identityLock = NSLock()
     private var protectedInputIdentity: FileIdentity?
+    private var stagingStarted = false
     private let ioQueue: DispatchQueue
     private let beginCommit: (() -> Bool)?
     private let completion: (Bool) -> Void
@@ -461,6 +462,9 @@ private final class PDFPrintOperationRunner: NSObject {
 
     func start(_ printOperation: NSPrintOperation, for window: NSWindow) {
         dispatchPrecondition(condition: .onQueue(.main))
+        identityLock.lock()
+        stagingStarted = true
+        identityLock.unlock()
         Self.activeRunners.insert(self)
         printOperation.runModal(
             for: window,
@@ -471,9 +475,13 @@ private final class PDFPrintOperationRunner: NSObject {
     }
 
     func cancelAndCleanup() {
-        // Synchronously remove staging whenever this runner is cancelled (whether via this call or
-        // via the shared arbiter's atomic timeout transition) before any exit handler runs (H14).
-        if arbiter.tryCancelBeforeCommit() || arbiter.isCancelled {
+        // Synchronously remove staging ONLY if printing actually began staging on disk so a preflight
+        // timeout before print starts never blocks on an unavailable destination volume (H14, H9-18).
+        guard arbiter.tryCancelBeforeCommit() || arbiter.isCancelled else { return }
+        identityLock.lock()
+        let hadStaging = stagingStarted
+        identityLock.unlock()
+        if hadStaging {
             try? FileManager.default.removeItem(at: stagingURL)
         }
     }

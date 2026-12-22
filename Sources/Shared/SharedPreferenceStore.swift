@@ -493,18 +493,52 @@ public class SharedPreferenceStore {
         ioQueue.sync { _synchronizeOnIOQueue() }
     }
 
+    /// Returns true when in-memory edits are still waiting to be flushed to disk (H9-16).
+    public var hasPendingDirtyWrites: Bool {
+        queue.sync { !dirtyKeyRevisions.isEmpty }
+    }
+
     /// Flushes dirty preferences asynchronously on the dedicated serial I/O worker without
-    /// blocking the main thread on cross-process `flock` contention (H7-12).
-    public func synchronizeAsync(completion: ((Bool) -> Void)? = nil) {
-        ioQueue.async { [weak self] in
-            guard let self else {
-                if let completion { DispatchQueue.main.async { completion(false) } }
-                return
-            }
-            let saved = self._synchronizeOnIOQueue()
+    /// blocking the main thread on cross-process `flock` contention (H7-12, H9-16).
+    /// When `timeout` is provided, invokes `completion(false)` once the deadline expires even
+    /// if another process holds `flock(LOCK_EX)` indefinitely.
+    public func synchronizeAsync(timeout: TimeInterval? = nil, completion: ((Bool) -> Void)? = nil) {
+        let stateLock = NSLock()
+        var settled = false
+        var deadlineTimer: DispatchSourceTimer?
+
+        func finish(_ saved: Bool) {
+            stateLock.lock()
+            guard !settled else { stateLock.unlock(); return }
+            settled = true
+            let timer = deadlineTimer
+            deadlineTimer = nil
+            stateLock.unlock()
+            timer?.cancel()
             if let completion {
                 DispatchQueue.main.async { completion(saved) }
             }
+        }
+
+        if let timeout {
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+            timer.schedule(deadline: .now() + max(0.05, timeout))
+            timer.setEventHandler {
+                finish(false)
+            }
+            stateLock.lock()
+            deadlineTimer = timer
+            stateLock.unlock()
+            timer.resume()
+        }
+
+        ioQueue.async { [weak self] in
+            guard let self else {
+                finish(false)
+                return
+            }
+            let saved = self._synchronizeOnIOQueue()
+            finish(saved)
         }
     }
 

@@ -1262,9 +1262,9 @@ final class Round8HostAppTests: XCTestCase {
         controller.attachmentClientProvider = { FeedbackAttachmentClient(configuration: failConfig) }
 
         controller.deleteAttachmentJob(job)
-        let sawDeleteFailure = await waitUntilAsync(timeout: 5.0) { controller.scopedFailures[.attachmentDelete(attInc.id)] != nil }
+        let sawDeleteFailure = await waitUntilAsync(timeout: 5.0) { controller.scopedFailures[.attachmentDelete(attInc.id, job.key)] != nil }
         XCTAssertTrue(sawDeleteFailure)
-        let failure = try XCTUnwrap(controller.scopedFailures[.attachmentDelete(attInc.id)])
+        let failure = try XCTUnwrap(controller.scopedFailures[.attachmentDelete(attInc.id, job.key)])
         XCTAssertEqual(failure.incident.stage, "attachment-delete")
 
         // Now run an unrelated successful reply refresh -> attachment deletion failure MUST remain intact!
@@ -1273,7 +1273,7 @@ final class Round8HostAppTests: XCTestCase {
             controller.status == ErrorFeedback.text("Replies checked. Unread reminders stay until you click them.")
         }
         XCTAssertTrue(sawRefreshSuccess)
-        XCTAssertNotNil(controller.scopedFailures[.attachmentDelete(attInc.id)],
+        XCTAssertNotNil(controller.scopedFailures[.attachmentDelete(attInc.id, job.key)],
                         "Unrelated successful reply refresh must not wipe an active attachment deletion failure")
 
         var reportedDraft: IncidentDraft?

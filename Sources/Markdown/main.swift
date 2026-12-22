@@ -9,7 +9,8 @@ private final class RegisterOnlyAppDelegate: NSObject, NSApplicationDelegate {
 // Strictly route mutually exclusive CLI modes before any side effects occur.
 switch CLIArgumentRouter.parse(CommandLine.arguments) {
 case .invalid(let message, let mode):
-    fputs(CLIErrorGuidance.formatInvalidInvocation(message: message, mode: mode), stderr)
+    let lang = AppearancePreference.readOnlyUILanguage()
+    fputs(CLIErrorGuidance.formatInvalidInvocation(message: message, mode: mode, languagePreference: lang), stderr)
     exit(2)
 
 case .defaultMDState:
@@ -33,11 +34,17 @@ case .repairQuickLook(let editorStateJSON):
         }
         editors = state
     }
+    let lang = AppearancePreference.readOnlyUILanguage()
+    LocalizationManager.bootstrapInProcess(initialPreference: lang)
     let result = QuickLookRegistration.repairCurrentApp(editors: editors)
+    FileHandle.standardOutput.write(Data("editor_verification=\(result.editorVerificationStatus.rawValue)\n".utf8))
     for error in result.errors { FileHandle.standardError.write(Data((error + "\n").utf8)) }
     for warning in result.warnings { FileHandle.standardError.write(Data((warning + "\n").utf8)) }
     if !result.succeeded {
-        FileHandle.standardError.write(Data(CLIErrorGuidance.formatQuickLookRepairFailure(result: result).utf8))
+        FileHandle.standardError.write(Data(CLIErrorGuidance.formatQuickLookRepairFailure(result: result, languagePreference: lang).utf8))
+    } else if !result.warnings.isEmpty {
+        // Keep exit 0 and machine-readable warning tokens while providing actionable warning guidance and report link (H9-41).
+        FileHandle.standardError.write(Data(CLIErrorGuidance.formatQuickLookRepairWarnings(result: result, languagePreference: lang).utf8))
     }
     exit(result.succeeded ? 0 : 1)
 
@@ -46,12 +53,13 @@ case .quickLookDiagnostics:
     exit(0)
 
 case .quickLookSelfTest(let probeToken):
-    LocalizationManager.bootstrapInProcess(initialPreference: AppearancePreference.readOnlyUILanguage())
+    let lang = AppearancePreference.readOnlyUILanguage()
+    LocalizationManager.bootstrapInProcess(initialPreference: lang)
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
     DispatchQueue.main.async {
         QuickLookSelfTest.shared.startWithOutcome(probeToken: probeToken) { outcome in
-            let formatted = CLIErrorGuidance.formatQuickLookSelfTestResult(outcome: outcome)
+            let formatted = CLIErrorGuidance.formatQuickLookSelfTestResult(outcome: outcome, languagePreference: lang)
             FileHandle.standardOutput.write(Data(formatted.stdout.utf8))
             if !formatted.stderr.isEmpty {
                 FileHandle.standardError.write(Data(formatted.stderr.utf8))

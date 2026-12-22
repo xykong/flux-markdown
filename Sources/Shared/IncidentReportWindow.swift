@@ -142,7 +142,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         set {
             notes.string = newValue
             draft.notes = newValue
-            draft.textEditRevision &+= 1
+            draft.textEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
         }
     }
     func clickSubmitForTesting() { openPage() }
@@ -446,7 +446,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         guard uploadTask == nil else { return }
         pendingConsent = nil
         draft.notes = notes.string
-        draft.textEditRevision &+= 1
+        draft.textEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
         if draft.includeDiagnostics {
             // Editing notes changes `diagnostics.txt` inside the ZIP: invalidate any in-flight restored-ZIP
             // verification or preparation token so old archive bytes can never bind to new text (Q9-02).
@@ -525,7 +525,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         activePrepareToken = nil
         activeVerifyToken = nil
         draft.includeDiagnostics = sender.state == .on
-        draft.diagnosticsEditRevision &+= 1
+        draft.diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
         draft.explicitDiagnosticsChoice = true
         draft.requiresDiagnosticsReview = false
         updateStatus(failed: nil)
@@ -1066,7 +1066,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                         self.draft.restoredUpload = false
                         self.draft.attachmentFingerprint = nil
                     }
-                    self.status.stringValue = ErrorFeedback.text("Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing.")
+                    self.status.stringValue = ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing.")
                     self.prepareAttachment()
                     return
                 }
@@ -1132,8 +1132,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             } catch FeedbackAttachmentError.tampered {
                 guard !self.isClosed else { return }
                 self.deleteAttachment.isHidden = !self.hasPersistedJob()
-                self.refreshAttachmentInfoFromPersistedState(fallback: ErrorFeedback.text("Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing."))
-                self.status.stringValue = ErrorFeedback.text("Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing.")
+                self.refreshAttachmentInfoFromPersistedState(fallback: ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing."))
+                self.status.stringValue = ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing.")
                 return
             } catch {
                 guard !self.isClosed else { return }
@@ -1212,8 +1212,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.openFeedback(self.draft)
             } catch FeedbackAttachmentError.tampered {
                 guard !self.isClosed else { return }
-                self.refreshAttachmentInfoFromPersistedState(fallback: ErrorFeedback.text("Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing."))
-                self.status.stringValue = ErrorFeedback.text("Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing.")
+                self.refreshAttachmentInfoFromPersistedState(fallback: ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing."))
+                self.status.stringValue = ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing.")
             } catch {
                 guard !self.isClosed else { return }
                 // Synchronize attachmentInfo with persisted state (e.g. .uncertain) so it never stays stuck on "Uploading…" (H5-10).
@@ -1295,23 +1295,22 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.invalidateInFlightAttachmentWork()
                     self.deleteAttachment.isHidden = true
                     self.attachmentInfo.stringValue = ErrorFeedback.text("Local attachment draft discarded.")
+                case .keyMismatch:
+                    // Another process replaced the job with a new key; bind and require renewed review (H5-09, H9-32).
+                    self.syncDisplayedDeleteJobBinding()
+                    self.deleteAttachment.isHidden = !self.hasPersistedJob()
+                    self.refreshAttachmentInfoFromPersistedState()
+                    self.status.stringValue = ErrorFeedback.text("Attachment changed since review. Review the updated attachment before deleting.")
                 case .notFound:
-                    // If another process replaced the job with a new key, bind and refresh UI instead of claiming deletion succeeded (H5-09).
-                    if self.hasPersistedJob() {
-                        self.syncDisplayedDeleteJobBinding()
-                        self.deleteAttachment.isHidden = false
-                        self.refreshAttachmentInfoFromPersistedState()
-                        self.status.stringValue = ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing.")
-                    } else {
-                        self.draft.uploadedAttachment = nil
-                        self.draft.uploadedAttachmentReference = nil
-                        self.draft.restoredUpload = false
-                        self.displayedDeleteJobKey = nil
-                        self.displayedDeleteJobCorrupt = false
-                        self.invalidateInFlightAttachmentWork()
-                        self.deleteAttachment.isHidden = true
-                        self.attachmentInfo.stringValue = ErrorFeedback.text("Local attachment draft discarded.")
-                    }
+                    // Genuinely absent on disk (H9-32).
+                    self.draft.uploadedAttachment = nil
+                    self.draft.uploadedAttachmentReference = nil
+                    self.draft.restoredUpload = false
+                    self.displayedDeleteJobKey = nil
+                    self.displayedDeleteJobCorrupt = false
+                    self.invalidateInFlightAttachmentWork()
+                    self.deleteAttachment.isHidden = true
+                    self.attachmentInfo.stringValue = ErrorFeedback.text("Local attachment draft discarded.")
                 case .serverRevoked:
                     self.draft.uploadedAttachment = nil
                     self.draft.uploadedAttachmentReference = nil

@@ -283,6 +283,7 @@ final class IncidentNotice: NSView {
 
     private static func mount(_ notice: IncidentNotice, in view: NSView, preserveOtherKinds: Bool) {
         let existing = view.subviews.compactMap { $0 as? IncidentNotice }
+        var keepNewerOnTop = false
         if notice.isFallbackOverlay {
             for old in existing where old.isFallbackOverlay {
                 old.removeFromSuperview()
@@ -291,23 +292,40 @@ final class IncidentNotice: NSView {
                 prior.isHidden = true
             }
         } else if preserveOtherKinds {
-            for old in existing where !old.isFallbackOverlay && isSameNoticeGroup(old.failureKind, notice.failureKind) {
-                old.removeFromSuperview()
+            let hasNewerSameGroup = notice.attemptSequence > 0 && existing.contains {
+                !$0.isFallbackOverlay
+                    && isSameNoticeGroup($0.failureKind, notice.failureKind)
+                    && $0.attemptSequence > notice.attemptSequence
+            }
+            if hasNewerSameGroup {
+                // An older export attempt failed after a newer same-kind attempt already failed:
+                // keep the newer notice on top while retaining this failed snapshot underneath (H9-12).
+                keepNewerOnTop = true
+            } else {
+                for old in existing where !old.isFallbackOverlay && isSameNoticeGroup(old.failureKind, notice.failureKind) {
+                    old.removeFromSuperview()
+                }
             }
             var remaining = view.subviews.compactMap { $0 as? IncidentNotice }
             while remaining.count >= 4 {
                 let oldest = remaining.removeFirst()
                 oldest.removeFromSuperview()
             }
-            for prior in remaining {
-                prior.isHidden = true
+            if !keepNewerOnTop {
+                for prior in remaining {
+                    prior.isHidden = true
+                }
             }
         } else {
             for old in existing { old.removeFromSuperview() }
         }
-        notice.isHidden = false
+        notice.isHidden = keepNewerOnTop
         notice.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(notice)
+        if keepNewerOnTop, let firstExisting = view.subviews.first(where: { $0 is IncidentNotice }) {
+            view.addSubview(notice, positioned: .below, relativeTo: firstExisting)
+        } else {
+            view.addSubview(notice)
+        }
         let extraInset = bottomInsets[ObjectIdentifier(view)] ?? 0
         let bottom = notice.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -(12 + extraInset))
         notice.bottomConstraint = bottom

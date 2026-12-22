@@ -252,6 +252,9 @@ final class CLIExporter: NSObject {
         return finished
     }
 
+    /// Test hook overriding the bounded pre-commit cleanup wait on timeout (H9-18).
+    var timeoutCleanupGraceSecondsForTesting: TimeInterval?
+
     private func finishOnce(
         exitCode: Int32,
         message: String? = nil,
@@ -261,16 +264,18 @@ final class CLIExporter: NSObject {
         error: Error? = nil,
         reason: IncidentReason? = nil,
         renderingBlocker: FailureKind? = nil,
-        fromTimeout: Bool = false
+        fromTimeout: Bool = false,
+        fromPrintCompletion: Bool = false
     ) {
         stateLock.lock()
         guard !finished else {
             stateLock.unlock()
             return
         }
-        // Arbitrate timeout vs destination commit through the ONE shared PDFPublicationArbiter (H14):
-        // if commit has already claimed ownership, timeout MUST yield so staging cleanup & real result finish.
-        if fromTimeout, let arbiter = activePrintArbiter {
+        // Arbitrate EVERY competing failure (timeout AND late WebKit/navigation errors) through
+        // the shared PDFPublicationArbiter so a claimed or completed PDF commit is never overwritten
+        // by a late WebContent crash or navigation failure (H14, H9-19).
+        if !fromPrintCompletion, let arbiter = activePrintArbiter {
             guard arbiter.tryCancelBeforeCommit() else {
                 stateLock.unlock()
                 return
@@ -283,12 +288,23 @@ final class CLIExporter: NSObject {
         cancelActivePrint = nil
         activePrintArbiter = nil
         let cachedLanguage = loadedRenderingPreferences?.uiLanguage ?? "unknown"
+        let graceSeconds = timeoutCleanupGraceSecondsForTesting ?? min(0.5, max(0.05, timeoutSeconds / 4.0))
         stateLock.unlock()
 
         timer?.cancel()
-        if exitCode != 0 {
-            // Finishes synchronous staging cleanup BEFORE invoking exitHandler (H14).
-            cancelPrint?()
+        if exitCode != 0, let cancelPrint {
+            if fromTimeout {
+                // Bound pre-commit cleanup outside the watchdog so a blocked destination volume
+                // cannot stall the timeout error message and exit indefinitely (H9-18).
+                let done = DispatchSemaphore(value: 0)
+                DispatchQueue.global(qos: .utility).async {
+                    cancelPrint()
+                    done.signal()
+                }
+                _ = done.wait(timeout: .now() + graceSeconds)
+            } else {
+                cancelPrint()
+            }
         }
         if let message {
             fputs(message, toStdout ? stdout : stderr)
@@ -745,25 +761,35 @@ final class CLIExporter: NSObject {
                 self.finishOnce(
                     exitCode: 0,
                     message: "✅ PDF exported to: \(capturedOutputURL.path)\n",
-                    toStdout: true
+                    toStdout: true,
+                    fromPrintCompletion: true
                 )
             } else {
                 self.finishOnce(
                     exitCode: 1,
                     message: "Error: PDF file not created at \(capturedOutputURL.path)\n",
                     reportKind: .exportPDF,
-                    stage: .printPDF
+                    stage: .printPDF,
+                    fromPrintCompletion: true
                 )
             }
         }
     }
 
-    /// Exposed internally for testing unified timeout/commit arbitration with a custom staging cleanup hook (H14).
+    /// Exposed internally for testing unified timeout/commit arbitration with a custom staging cleanup hook (H14, H9-18, H9-19).
     func attachPrintArbiterForTesting(_ arbiter: PDFPublicationArbiter, cancelCleanup: @escaping () -> Void) {
         stateLock.lock()
         activePrintArbiter = arbiter
         cancelActivePrint = cancelCleanup
         stateLock.unlock()
+    }
+
+    func completePrintForTesting(succeeded: Bool) {
+        if succeeded {
+            finishOnce(exitCode: 0, message: "✅ PDF exported\n", toStdout: true, fromPrintCompletion: true)
+        } else {
+            finishOnce(exitCode: 1, message: "Error: PDF file not created\n", reportKind: .exportPDF, stage: .printPDF, fromPrintCompletion: true)
+        }
     }
 
     func triggerTimeoutForTesting() {
@@ -841,26 +867,44 @@ extension CLIExporter: WKScriptMessageHandler {
 }
 
 enum CLIErrorGuidance {
-    static func guidanceLine(kind: FailureKind, stage: CLIExportStage, renderingBlocker: FailureKind? = nil) -> String {
+    private static func localized(_ key: String, languagePreference: String?, fastInMemory: Bool = false) -> String {
+        LocalizationManager.localizedString(
+            key,
+            languagePreference: languagePreference,
+            bundle: Bundle.main,
+            fastInMemory: fastInMemory
+        )
+    }
+
+    static func guidanceLine(
+        kind: FailureKind,
+        stage: CLIExportStage,
+        renderingBlocker: FailureKind? = nil,
+        languagePreference: String? = nil,
+        fastInMemory: Bool = false
+    ) -> String {
+        let key: String
         if renderingBlocker == .math {
-            return "Fix the mathematics syntax error in the Markdown source before exporting to PDF."
+            key = "Fix the mathematics syntax error in the Markdown source before exporting to PDF."
+        } else {
+            switch stage {
+            case .validateArguments:
+                key = "Pass a readable Markdown/TSV input file and a distinct non-directory output PDF path."
+            case .resolveInput, .readInput:
+                key = "Check that the input file exists, is readable UTF-8/supported text within the 32 MiB limit, and you have permission to read it."
+            case .loadRenderer:
+                key = "Reinstall FluxMarkdown from https://github.com/xykong/flux-markdown/releases/latest so bundled renderer assets are intact."
+            case .renderDocument:
+                key = "Verify the document opens in FluxMarkdown without top-level rendering errors, then retry export."
+            case .prepareExport:
+                key = "Verify all local images, diagrams, and formulas render cleanly before exporting."
+            case .timeout:
+                key = "The export exceeded the timeout. Check slow network/external volumes or simplify large diagrams, then retry."
+            case .printPDF:
+                key = "Verify the destination folder exists and is writable, and does not match the input file."
+            }
         }
-        switch stage {
-        case .validateArguments:
-            return "Pass a readable Markdown/TSV input file and a distinct non-directory output PDF path."
-        case .resolveInput, .readInput:
-            return "Check that the input file exists, is readable UTF-8/supported text within the 32 MiB limit, and you have permission to read it."
-        case .loadRenderer:
-            return "Reinstall FluxMarkdown from https://github.com/xykong/flux-markdown/releases/latest so bundled renderer assets are intact."
-        case .renderDocument:
-            return "Verify the document opens in FluxMarkdown without top-level rendering errors, then retry export."
-        case .prepareExport:
-            return "Verify all local images, diagrams, and formulas render cleanly before exporting."
-        case .timeout:
-            return "The export exceeded the timeout. Check slow network/external volumes or simplify large diagrams, then retry."
-        case .printPDF:
-            return "Verify the destination folder exists and is writable, and does not match the input file."
-        }
+        return localized(key, languagePreference: languagePreference, fastInMemory: fastInMemory)
     }
 
     static func summary(
@@ -888,12 +932,21 @@ enum CLIErrorGuidance {
         if let renderingBlocker, (kind == .exportPDF || kind == .exportHTML) {
             incident.renderingBlocker = renderingBlocker
         }
-        let nextStep = guidanceLine(kind: kind, stage: stage, renderingBlocker: renderingBlocker)
+        let nextStep = guidanceLine(
+            kind: kind,
+            stage: stage,
+            renderingBlocker: renderingBlocker,
+            languagePreference: languagePreference,
+            fastInMemory: fastInMemory
+        )
+        let nextLabel = localized("Next step:", languagePreference: languagePreference, fastInMemory: fastInMemory)
+        let reportLabel = localized("Report this problem (review before publishing):", languagePreference: languagePreference, fastInMemory: fastInMemory)
+        let summaryLabel = localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference, fastInMemory: fastInMemory)
         return """
         Stage: \(stage.rawValue)
-        Next step: \(nextStep)
-        Report this problem (review before publishing): \(incident.feedbackURL().absoluteString)
-        Safe diagnostic summary (no document content or paths):
+        \(nextLabel) \(nextStep)
+        \(reportLabel) \(incident.feedbackURL().absoluteString)
+        \(summaryLabel)
         \(incident.report)
         """
     }
@@ -919,111 +972,214 @@ enum CLIErrorGuidance {
     }
 
     /// Formats stderr output for an invalid CLI invocation, attaching the safe validation summary
-    /// and prefilled feedback URL whenever a recognized export mode (`--export-pdf`) failed parsing (H22).
-    static func formatInvalidInvocation(message: String, mode: String?) -> String {
+    /// and prefilled feedback URL whenever a recognized export mode (`--export-pdf`) failed parsing (H22, H9-44).
+    static func formatInvalidInvocation(message: String, mode: String?, languagePreference: String? = nil) -> String {
         var lines = ["Error: \(message)"]
         if mode == "--export-pdf" {
-            lines.append(summary(kind: .exportPDF, stage: .validateArguments, reason: .invalidInput))
+            lines.append(summary(kind: .exportPDF, stage: .validateArguments, reason: .invalidInput, languagePreference: languagePreference))
         }
         return lines.joined(separator: "\n") + "\n"
     }
 
     /// Formats an explicit CLI warning whenever a TSV export produced a limited preview
-    /// due to byte truncation (500 KiB), row limit (1,000 rows), or cell budget limits (H7-22).
-    static func formatTSVPreviewWarning(byteTruncated: Bool, rendererLimited: Bool) -> String? {
+    /// due to byte truncation (500 KiB), row limit (1,000 rows), or cell budget limits (H7-22, H9-44).
+    static func formatTSVPreviewWarning(byteTruncated: Bool, rendererLimited: Bool, languagePreference: String? = nil) -> String? {
         guard byteTruncated || rendererLimited else { return nil }
-        return "Warning: TSV PDF export is a limited preview (row, cell, or 500 KB limit reached); some rows or cells were omitted.\n"
+        return localized(
+            "Warning: TSV PDF export is a limited preview (row, cell, or 500 KB limit reached); some rows or cells were omitted.",
+            languagePreference: languagePreference
+        ) + "\n"
     }
 
-    /// Formats actionable next steps and a prefilled contextual feedback URL for CLI Quick Look repair failures (H6-14, H7-04).
-    static func formatQuickLookRepairFailure(result: QuickLookRepairResult) -> String {
+    /// Formats actionable next steps and a prefilled contextual feedback URL for CLI Quick Look repair failures (H6-14, H7-04, H9-44).
+    static func formatQuickLookRepairFailure(result: QuickLookRepairResult, languagePreference: String? = nil) -> String {
         let stage = result.failureStage ?? "repair-failed"
         var incident = ErrorIncident(
             kind: .quickLook,
             source: .cli,
             error: result.primaryErrorCode,
-            environment: DiagnosticEnvironment.current(),
+            environment: DiagnosticEnvironment.current(languagePreference: languagePreference),
             stage: stage
         )
         incident.reason = result.failureReason
-        let nextStep: String
+        let nextStepKey: String
         if result.isBundleInvalid {
-            nextStep = "Reinstall FluxMarkdown from https://github.com/xykong/flux-markdown/releases/latest so the app bundle and Quick Look extension signature are intact."
+            nextStepKey = "Reinstall FluxMarkdown from https://github.com/xykong/flux-markdown/releases/latest so the app bundle and Quick Look extension signature are intact."
         } else if result.isSignatureInconclusive {
-            nextStep = "Signature verification did not finish cleanly (codesign timed out or could not launch). Retry `FluxMarkdown --repair-quicklook` once system load settles."
+            nextStepKey = "Signature verification did not finish cleanly (codesign timed out or could not launch). Retry `FluxMarkdown --repair-quicklook` once system load settles."
         } else if ["preview-order-rollback", "preview-order-readback", "preview-order-unconfirmed", "preview-order-ledger"].contains(stage) {
-            nextStep = "Quick Look preview-order preferences could not be verified or fully rolled back. Check System Settings > Login Items & Extensions > Quick Look and retry `FluxMarkdown --repair-quicklook`."
+            nextStepKey = "Quick Look preview-order preferences could not be verified or fully rolled back. Check System Settings > Login Items & Extensions > Quick Look and retry `FluxMarkdown --repair-quicklook`."
         } else {
-            nextStep = "Retry `FluxMarkdown --repair-quicklook` or run `FluxMarkdown --quicklook-diagnostics` to see which registration step failed."
+            nextStepKey = "Retry `FluxMarkdown --repair-quicklook` or run `FluxMarkdown --quicklook-diagnostics` to see which registration step failed."
         }
+        let nextStep = localized(nextStepKey, languagePreference: languagePreference)
         let relatedLine = result.relatedErrorSteps.isEmpty
             ? ""
             : "Related earlier errors: \(result.relatedErrorSteps.joined(separator: ", "))\n"
+        let nextLabel = localized("Next step:", languagePreference: languagePreference)
+        let reportLabel = localized("Report this problem (review before publishing):", languagePreference: languagePreference)
+        let summaryLabel = localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference)
         return """
         Stage: \(stage)
-        \(relatedLine)Next step: \(nextStep)
-        Report this problem (review before publishing): \(incident.feedbackURL().absoluteString)
-        Safe diagnostic summary (no document content or paths):
+        \(relatedLine)\(nextLabel) \(nextStep)
+        \(reportLabel) \(incident.feedbackURL().absoluteString)
+        \(summaryLabel)
+        \(incident.report)
+
+        """
+    }
+
+    /// Formats actionable localized next steps and a prefilled incident link for successful CLI
+    /// Quick Look repairs that emitted non-fatal warnings (H9-41, H9-44).
+    static func formatQuickLookRepairWarnings(result: QuickLookRepairResult, languagePreference: String? = nil) -> String {
+        guard !result.warnings.isEmpty else { return "" }
+        let stage = result.warningStage ?? "repair-warning"
+        var incident = ErrorIncident(
+            kind: .quickLook,
+            source: .cli,
+            error: result.primaryWarningErrorCode,
+            environment: DiagnosticEnvironment.current(languagePreference: languagePreference),
+            stage: stage
+        )
+        incident.reason = .operationFailed
+        var steps: [String] = []
+        if result.warnings.contains(where: { $0.hasPrefix("cache-reset:") }) {
+            steps.append(localized(
+                "Registration completed, but resetting the Quick Look cache did not finish cleanly. Try selecting the file in Finder and pressing Space, or test Quick Look now.",
+                languagePreference: languagePreference
+            ))
+        }
+        if result.warnings.contains("editor-preservation-unconfirmed") {
+            steps.append(localized(
+                "Default Markdown editor handlers could not be fully verified after registration. Check Open With in Finder if needed.",
+                languagePreference: languagePreference
+            ))
+        }
+        if result.warnings.contains("launchservices-spotlight-scan") {
+            steps.append(localized(
+                "LaunchServices reported a Spotlight scan warning during registration. Run `FluxMarkdown --quicklook-self-test` or test a Markdown file in Finder to verify Quick Look.",
+                languagePreference: languagePreference
+            ))
+        }
+        if steps.isEmpty {
+            steps.append(localized(
+                "Registration completed with a non-fatal system warning. Try selecting the file in Finder and pressing Space, or test Quick Look now.",
+                languagePreference: languagePreference
+            ))
+        }
+        let nextLabel = localized("Next step:", languagePreference: languagePreference)
+        let reportLabel = localized("Report this problem (review before publishing):", languagePreference: languagePreference)
+        let summaryLabel = localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference)
+        return """
+        Stage: \(stage)
+        \(nextLabel) \(steps.joined(separator: " "))
+        \(reportLabel) \(incident.feedbackURL().absoluteString)
+        \(summaryLabel)
         \(incident.report)
 
         """
     }
 
     /// Formats actionable next steps and a prefilled contextual feedback URL when CLI Quick Look self-test
-    /// returns `quicklook_preview=unconfirmed` without misclassifying it as bundle corruption (H6-14).
-    static func formatQuickLookSelfTestUnconfirmed() -> String {
+    /// returns `quicklook_preview=unconfirmed` without misclassifying it as bundle corruption (H6-14, H9-44).
+    static func formatQuickLookSelfTestUnconfirmed(languagePreference: String? = nil) -> String {
         var incident = ErrorIncident(
             kind: .quickLook,
             source: .cli,
-            environment: DiagnosticEnvironment.current(),
+            environment: DiagnosticEnvironment.current(languagePreference: languagePreference),
             stage: "self-test-unconfirmed"
         )
         incident.reason = .operationFailed
-        let nextStep = "Quick Look did not confirm rendering the probe fixture (another preview extension may have handled it, or Finder's Quick Look cache needs refresh). Run `FluxMarkdown --quicklook-diagnostics` or `FluxMarkdown --repair-quicklook`, then select a Markdown file in Finder and press Space."
+        let nextStep = localized(
+            "Quick Look did not confirm rendering the probe fixture (another preview extension may have handled it, or Finder's Quick Look cache needs refresh). Run `FluxMarkdown --quicklook-diagnostics` or `FluxMarkdown --repair-quicklook`, then select a Markdown file in Finder and press Space.",
+            languagePreference: languagePreference
+        )
+        let nextLabel = localized("Next step:", languagePreference: languagePreference)
+        let reportLabel = localized("Report this problem (review before publishing):", languagePreference: languagePreference)
+        let summaryLabel = localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference)
         return """
         Stage: self-test-unconfirmed
-        Next step: \(nextStep)
-        Report this problem (review before publishing): \(incident.feedbackURL().absoluteString)
-        Safe diagnostic summary (no document content or paths):
+        \(nextLabel) \(nextStep)
+        \(reportLabel) \(incident.feedbackURL().absoluteString)
+        \(summaryLabel)
         \(incident.report)
 
         """
     }
 
-    /// Formats actionable next steps when CLI Quick Look self-test fails before previewing (H8-13).
-    static func formatQuickLookSelfTestSetupFailed() -> String {
+    /// Formats actionable next steps when CLI Quick Look self-test could not query macOS logs (H9-42, H9-44).
+    static func formatQuickLookSelfTestEvidenceUnavailable(languagePreference: String? = nil) -> String {
         var incident = ErrorIncident(
             kind: .quickLook,
             source: .cli,
-            environment: DiagnosticEnvironment.current(),
+            environment: DiagnosticEnvironment.current(languagePreference: languagePreference),
+            stage: "self-test-log-unavailable"
+        )
+        incident.reason = .operationFailed
+        let nextStep = localized(
+            "FluxMarkdown could not query macOS Quick Look logs to verify rendering. Test Quick Look manually by selecting a Markdown file in Finder and pressing Space.",
+            languagePreference: languagePreference
+        )
+        let nextLabel = localized("Next step:", languagePreference: languagePreference)
+        let reportLabel = localized("Report this problem (review before publishing):", languagePreference: languagePreference)
+        let summaryLabel = localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference)
+        return """
+        Stage: self-test-log-unavailable
+        \(nextLabel) \(nextStep)
+        \(reportLabel) \(incident.feedbackURL().absoluteString)
+        \(summaryLabel)
+        \(incident.report)
+
+        """
+    }
+
+    /// Formats actionable next steps when CLI Quick Look self-test fails before previewing (H8-13, H9-44).
+    static func formatQuickLookSelfTestSetupFailed(languagePreference: String? = nil) -> String {
+        var incident = ErrorIncident(
+            kind: .quickLook,
+            source: .cli,
+            environment: DiagnosticEnvironment.current(languagePreference: languagePreference),
             stage: "self-test-setup"
         )
         incident.reason = .resourceUnavailable
-        let nextStep = "The Quick Look self-test could not create its fixture or preview window. Verify the installed FluxMarkdown.app bundle is intact and retry `FluxMarkdown --quicklook-self-test`."
+        let nextStep = localized(
+            "The Quick Look self-test could not create its fixture or preview window. Verify the installed FluxMarkdown.app bundle is intact and retry `FluxMarkdown --quicklook-self-test`.",
+            languagePreference: languagePreference
+        )
+        let nextLabel = localized("Next step:", languagePreference: languagePreference)
+        let reportLabel = localized("Report this problem (review before publishing):", languagePreference: languagePreference)
+        let summaryLabel = localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference)
         return """
         Stage: self-test-setup
-        Next step: \(nextStep)
-        Report this problem (review before publishing): \(incident.feedbackURL().absoluteString)
-        Safe diagnostic summary (no document content or paths):
+        \(nextLabel) \(nextStep)
+        \(reportLabel) \(incident.feedbackURL().absoluteString)
+        \(summaryLabel)
         \(incident.report)
 
         """
     }
 
     /// Maps every `QuickLookSelfTest.Outcome` to distinct CLI machine-readable stdout, stderr guidance,
-    /// and exit code so setup failures and cancellations never masquerade as `unconfirmed` (H8-13).
-    static func formatQuickLookSelfTestResult(outcome: QuickLookSelfTest.Outcome) -> (stdout: String, stderr: String, exitCode: Int32) {
+    /// and exit code so setup failures, log query failures, and cancellations never masquerade as `unconfirmed` (H8-13, H9-42, H9-44).
+    static func formatQuickLookSelfTestResult(
+        outcome: QuickLookSelfTest.Outcome,
+        languagePreference: String? = nil
+    ) -> (stdout: String, stderr: String, exitCode: Int32) {
         switch outcome {
         case .passed:
             return ("quicklook_preview=rendered\n", "", 0)
         case .unconfirmed:
-            return ("quicklook_preview=unconfirmed\n", formatQuickLookSelfTestUnconfirmed(), 1)
+            return ("quicklook_preview=unconfirmed\n", formatQuickLookSelfTestUnconfirmed(languagePreference: languagePreference), 1)
+        case .evidenceUnavailable:
+            return ("quicklook_preview=evidence_unavailable\n", formatQuickLookSelfTestEvidenceUnavailable(languagePreference: languagePreference), 1)
         case .setupFailed:
-            return ("quicklook_preview=setup_failed\n", formatQuickLookSelfTestSetupFailed(), 1)
+            return ("quicklook_preview=setup_failed\n", formatQuickLookSelfTestSetupFailed(languagePreference: languagePreference), 1)
         case .cancelled:
-            return ("quicklook_preview=cancelled\n", "Quick Look self-test was cancelled before confirmation.\n", 1)
+            let msg = localized("Quick Look self-test was cancelled before confirmation.", languagePreference: languagePreference) + "\n"
+            return ("quicklook_preview=cancelled\n", msg, 1)
         case .alreadyRunning:
-            return ("quicklook_preview=already_running\n", "Quick Look self-test is already running.\n", 1)
+            let msg = localized("Quick Look self-test is already running.", languagePreference: languagePreference) + "\n"
+            return ("quicklook_preview=already_running\n", msg, 1)
         }
     }
 }

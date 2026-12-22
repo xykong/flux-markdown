@@ -408,7 +408,7 @@
 "The document could not be revealed in Finder. Open its containing folder or copy its path to locate it." = "无法在访达中显示此文档。请打开所在文件夹或复制其路径来定位文件。";
 
 "Could not copy the report. Select the text or save it instead." = "无法复制报告。请手动选择下方文本或改为保存。";
-"Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing." = "待上传的附件与已审阅文件不一致。请先删除旧附件或重新准备后再继续。";
+"The attachment package does not match the reviewed file. Delete it or prepare it again before continuing." = "附件包与已审阅文件不一致。请先删除该附件或重新准备后再继续。";
 "Could not copy the link. Copy it manually from the text below." = "无法复制链接。请从下方文本中手动复制。";
 "Uploaded Attachments" = "已上传的附件";
 "Review…" = "查看…";
@@ -500,3 +500,47 @@
 "More replies remain; checking will continue shortly." = "仍有更多回复待同步，稍后将继续检查。";
 "Reset Diagnostics" = "重置诊断信息";
 "New Report" = "新建报告";
+
+/* Round 9 Hardening */
+"In Finder, right-click a .md file and choose Open With → FluxMarkdown, or use Open Markdown File above." = "在访达中右键点击 .md 文件并选择“打开方式 → FluxMarkdown”，或点击上方的“打开 Markdown 文件”。";
+"Some changes could not be saved before quitting" = "退出前未能保存部分更改";
+"Your latest preference or feedback tracking changes are still waiting to be written to disk. Cancel quitting to keep trying, or quit now without waiting." = "您最新的偏好设置或反馈追踪更改仍在等待写入磁盘。取消退出以继续等待保存，或立即退出而不等待。";
+"Quit Anyway" = "仍然退出";
+"Try selecting the file in Finder and pressing Space. Another Markdown editor was selected while registration ran and was left unchanged." = "请尝试在访达中选中文件并按空格键。注册期间检测到其他 Markdown 编辑器被设为默认，已保持其不变。";
+"LaunchServices reported a Spotlight scan warning during registration. Try selecting a Markdown file in Finder and pressing Space, or test Quick Look now." = "LaunchServices 在注册期间报告了 Spotlight 扫描警告。请尝试在访达中选中 Markdown 文件并按空格键，或立即测试快速查看。";
+"LaunchServices reported a Spotlight scan warning during registration. Run `FluxMarkdown --quicklook-self-test` or test a Markdown file in Finder to verify Quick Look." = "LaunchServices 在注册期间报告了 Spotlight 扫描警告。请运行 `FluxMarkdown --quicklook-self-test` 或在访达中测试 Markdown 文件以验证快速查看。";
+"FluxMarkdown could not query macOS Quick Look logs to verify rendering. Test Quick Look manually by selecting a Markdown file in Finder and pressing Space." = "FluxMarkdown 无法查询 macOS 快速查看日志以验证渲染结果。请在访达中选中 Markdown 文件并按空格键手动测试快速查看。";
+"The Quick Look self-test could not create its fixture or preview window. Verify FluxMarkdown is installed in Applications and try again." = "快速查看自检未能创建测试文件或预览窗口。请确认 FluxMarkdown 已安装在“应用程序”文件夹中，然后重试。";
+"The Quick Look self-test could not create its fixture or preview window. Verify the installed FluxMarkdown.app bundle is intact and retry `FluxMarkdown --quicklook-self-test`." = "快速查看自检未能创建测试文件或预览窗口。请确认已安装的 FluxMarkdown.app 应用包完整，然后重试 `FluxMarkdown --quicklook-self-test`。";
+"Quick Look did not confirm rendering the probe fixture (another preview extension may have handled it, or Finder's Quick Look cache needs refresh). Run `FluxMarkdown --quicklook-diagnostics` or `FluxMarkdown --repair-quicklook`, then select a Markdown file in Finder and press Space." = "快速查看未能确认渲染了检测文件（可能由其他预览扩展处理，或需要刷新访达的快速查看缓存）。请运行 `FluxMarkdown --quicklook-diagnostics` 或 `FluxMarkdown --repair-quicklook`，然后在访达中选中 Markdown 文件并按空格键。";
+"Quick Look self-test is already running." = "快速查看自检已在运行中。";
+"Quick Look self-test was cancelled before confirmation." = "快速查看自检在确认前已取消。";
+"Warning: TSV PDF export is a limited preview (row, cell, or 500 KB limit reached); some rows or cells were omitted." = "警告：TSV 的 PDF 导出为受限预览（已达到行数、单元格数或 500 KB 上限）；部分行或单元格已省略。";
+"Next step:" = "下一步：";
+"Report this problem (review before publishing):" = "报告此问题（发布前请先检查）：";
+"Safe diagnostic summary (no document content or paths):" = "安全诊断摘要（不含文档内容或路径）：";
+"Fix the mathematics syntax error in the Markdown source before exporting to PDF." = "请先修复 Markdown 源码中的数学公式语法错误，然后再导出 PDF。";
+"Pass a readable Markdown/TSV input file and a distinct non-directory output PDF path." = "请传入可读的 Markdown/TSV 输入文件以及一个不同且非目录的输出 PDF 路径。";
+"Check that the input file exists, is readable UTF-8/supported text within the 32 MiB limit, and you have permission to read it." = "请检查输入文件是否存在、是否为 32 MiB 以内的可读 UTF-8/受支持文本，以及您是否拥有读取权限。";
+"Reinstall FluxMarkdown from https://github.com/xykong/flux-markdown/releases/latest so bundled renderer assets are intact." = "请从 https://github.com/xykong/flux-markdown/releases/latest 重新安装 FluxMarkdown，以确保内置渲染器资源完整。";
+"Verify the document opens in FluxMarkdown without top-level rendering errors, then retry export." = "请确认该文档能在 FluxMarkdown 中正常打开且无顶层渲染错误，然后重试导出。";
+"Verify all local images, diagrams, and formulas render cleanly before exporting." = "导出前请确认所有本地图片、图表和公式均可正常渲染。";
+"The export exceeded the timeout. Check slow network/external volumes or simplify large diagrams, then retry." = "导出已超时。请检查较慢的网络或外置磁盘，或简化大型图表后重试。";
+"Verify the destination folder exists and is writable, and does not match the input file." = "请确认目标文件夹存在且可写入，且输出路径不与输入文件相同。";
+"Reinstall FluxMarkdown from https://github.com/xykong/flux-markdown/releases/latest so the app bundle and Quick Look extension signature are intact." = "请从 https://github.com/xykong/flux-markdown/releases/latest 重新安装 FluxMarkdown，以确保应用包和快速查看扩展签名完整。";
+"Signature verification did not finish cleanly (codesign timed out or could not launch). Retry `FluxMarkdown --repair-quicklook` once system load settles." = "签名校验未能顺利完成（codesign 超时或无法启动）。请待系统负载降低后重试 `FluxMarkdown --repair-quicklook`。";
+"Quick Look preview-order preferences could not be verified or fully rolled back. Check System Settings > Login Items & Extensions > Quick Look and retry `FluxMarkdown --repair-quicklook`." = "无法验证或完全回滚快速查看预览顺序偏好设置。请检查“系统设置 > 通用 > 登录项与扩展 > 快速查看”，然后重试 `FluxMarkdown --repair-quicklook`。";
+"Retry `FluxMarkdown --repair-quicklook` or run `FluxMarkdown --quicklook-diagnostics` to see which registration step failed." = "请重试 `FluxMarkdown --repair-quicklook`，或运行 `FluxMarkdown --quicklook-diagnostics` 查看哪一步注册失败。";
+"Attachment changed since review. Refreshing attachment list." = "附件自上次审阅后已变更，正在刷新附件列表。";
+"Could not open Notification Settings. Open System Settings > Notifications manually." = "无法打开通知设置。请手动打开“系统设置 > 通知”。";
+"Could not read this attachment for review. Retry or refresh the attachment list." = "无法读取此附件以供审阅。请重试或刷新附件列表。";
+"Could not request notification permission. Try again." = "无法请求通知权限，请重试。";
+"Refresh Attachments" = "刷新附件";
+"Retry Review" = "重试审阅";
+"Too many recent Issues to auto-match; paste the Issue link below." = "近期 Issue 数量过多，无法自动匹配；请在下方粘贴 Issue 链接。";
+"Kept your existing fragment separately. Switch to Failed fragment to view it, or Restore Previous Document." = "已单独保留您原有的片段。可切换到“出错片段”查看，或点击“恢复上一个文档”。";
+"Previous draft restored." = "已恢复上一份草稿。";
+"Restore Previous Draft" = "恢复上一份草稿";
+"Start a new report?" = "开始新报告？";
+"Start New Report" = "开始新报告";
+"Your current report has unsaved edits. Save a copy first, or start a new report while keeping your previous draft recoverable." = "当前报告有未保存的编辑。您可以先保存副本，或开始新报告并保留上一份草稿以供随时恢复。";

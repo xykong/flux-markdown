@@ -247,7 +247,7 @@
 
 "Report copied." = "Report copied.";
 "Could not copy the report. Select the text or save it instead." = "Could not copy the report. Select the text or save it instead.";
-"Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing." = "Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing.";
+"The attachment package does not match the reviewed file. Delete it or prepare it again before continuing." = "The attachment package does not match the reviewed file. Delete it or prepare it again before continuing.";
 
 "Report an Issue" = "Report an Issue";
 "Review your report before continuing. The summary will be sent to GitHub; submitted issues are public." = "Review your report before continuing. The summary will be sent to GitHub; submitted issues are public.";

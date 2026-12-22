@@ -247,7 +247,7 @@
 
 "Report copied." = "报告已复制。";
 "Could not copy the report. Select the text or save it instead." = "无法复制报告。请手动选择下方文本或改为保存。";
-"Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing." = "待上传的附件与已审阅文件不一致。请先删除旧附件或重新准备后再继续。";
+"The attachment package does not match the reviewed file. Delete it or prepare it again before continuing." = "附件包与已审阅文件不一致。请先删除该附件或重新准备后再继续。";
 
 "Report an Issue" = "报告问题";
 "Review your report before continuing. The summary will be sent to GitHub; submitted issues are public." = "继续前请检查报告。摘要将发送到 GitHub；提交的问题会公开显示。";

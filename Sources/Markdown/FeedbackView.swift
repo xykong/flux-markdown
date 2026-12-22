@@ -9,59 +9,113 @@ private func feedbackText(_ key: String) -> String {
 /// and tracking incident ID are preserved until explicitly discarded.
 @MainActor
 final class GeneralFeedbackDraftStore: ObservableObject {
+    struct ArchivedDraft: Identifiable {
+        var id: UUID { incident.id }
+        let incident: ErrorIncident
+        let notes: String
+        let diagnostics: String
+        let includeDiagnostics: Bool
+        let notesEditRevision: UInt64
+        let diagnosticsEditRevision: UInt64
+        let explicitDiagnosticsChoice: Bool
+        let userEditedDiagnostics: Bool
+    }
+
     static let shared = GeneralFeedbackDraftStore()
+    private let languagePreferenceProvider: () -> String?
+    private var isRestoringOrResetting = false
+
     @Published var includeDiagnostics = true {
         didSet {
-            if oldValue != includeDiagnostics {
-                diagnosticsEditRevision &+= 1
+            if !isRestoringOrResetting && oldValue != includeDiagnostics {
+                diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
                 explicitDiagnosticsChoice = true
             }
         }
     }
-    @Published var trackingIncident = ErrorIncident(kind: .general, source: .app, phase: .started, environment: DiagnosticEnvironment.current())
-    @Published var notes = ""
+    @Published var trackingIncident: ErrorIncident
+    @Published var notes = "" {
+        didSet {
+            if !isRestoringOrResetting && oldValue != notes {
+                notesEditRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
+            }
+        }
+    }
     @Published var diagnostics = "" {
         didSet {
-            if oldValue != diagnostics {
-                diagnosticsEditRevision &+= 1
+            if !isRestoringOrResetting && oldValue != diagnostics {
                 if !isApplyingGeneratedDiagnostics && hasInitializedDiagnostics {
                     userEditedDiagnostics = true
+                    diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
                 }
             }
         }
     }
     @Published var status = ""
     @Published private(set) var hasInitializedDiagnostics = false
+    @Published private(set) var previousDrafts: [ArchivedDraft] = []
     private var userEditedDiagnostics = false
     private var isApplyingGeneratedDiagnostics = false
+    var notesEditRevision: UInt64 = 0
     var diagnosticsEditRevision: UInt64 = 0
     var explicitDiagnosticsChoice = false
+    private(set) var diagnosticRequestGeneration: UInt64 = 0
     /// Tracks the last auto-generated diagnostic snapshot so Clear Settings History and late async
     /// Quick Look checks never overwrite manual edits—including deleting all text to `""` (H7-15, H8-26).
     var lastGeneratedDiagnostics = ""
+
+    init(languagePreferenceProvider: @escaping () -> String? = { AppearancePreference.shared.uiLanguage }) {
+        self.languagePreferenceProvider = languagePreferenceProvider
+        // Use in-memory language preference so opening or resetting general feedback never reads
+        // the preference file synchronously on the main thread (H9-38).
+        self.trackingIncident = ErrorIncident(
+            kind: .general,
+            source: .app,
+            phase: .started,
+            environment: DiagnosticEnvironment.current(languagePreference: languagePreferenceProvider())
+        )
+    }
 
     var hasUserEditedDiagnostics: Bool {
         userEditedDiagnostics
     }
 
-    func applyGeneratedDiagnostics(_ generated: String) {
+    var hasUnsavedEditableContent: Bool {
+        !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || userEditedDiagnostics
+    }
+
+    @discardableResult
+    func applyGeneratedDiagnostics(_ generated: String) -> (incidentID: UUID, generation: UInt64) {
         isApplyingGeneratedDiagnostics = true
+        diagnosticRequestGeneration &+= 1
         lastGeneratedDiagnostics = generated
         diagnostics = generated
         hasInitializedDiagnostics = true
         userEditedDiagnostics = false
         isApplyingGeneratedDiagnostics = false
+        return (trackingIncident.id, diagnosticRequestGeneration)
     }
 
-    /// Appends late async Quick Look diagnostic summary only if diagnostics have not been edited
-    /// since `expectedBase` was applied (preserving explicit empty edits, H8-26).
-    func appendAsyncDiagnosticsIfUnedited(_ summary: String, expectingBase expectedBase: String) {
+    /// Appends late async Quick Look diagnostic summary only if incident ID, request generation,
+    /// user-edit flag, and base text all match (H8-26, H9-49).
+    func appendAsyncDiagnosticsIfUnedited(
+        _ summary: String,
+        expectingBase expectedBase: String,
+        incidentID: UUID? = nil,
+        generation: UInt64? = nil
+    ) {
+        if let incidentID, trackingIncident.id != incidentID { return }
+        if let generation, diagnosticRequestGeneration != generation { return }
         guard !userEditedDiagnostics, hasInitializedDiagnostics, diagnostics == expectedBase else { return }
-        applyGeneratedDiagnostics(expectedBase + summary)
+        isApplyingGeneratedDiagnostics = true
+        lastGeneratedDiagnostics = expectedBase + summary
+        diagnostics = expectedBase + summary
+        isApplyingGeneratedDiagnostics = false
     }
 
     /// Applies the outcome of Clear Settings History without overwriting user-edited diagnostic notes (H7-15).
-    func applyClearSettingsHistoryResult(cleared: Bool, regenerate: () -> Void) {
+    func applyClearSettingsHistoryResult(cleared: Bool, expectingIncidentID: UUID? = nil, regenerate: () -> Void) {
+        if let expectingIncidentID, trackingIncident.id != expectingIncidentID { return }
         if !cleared {
             status = feedbackText("Could not clear settings history on disk. Try again or check disk permissions.")
             return
@@ -82,6 +136,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     func makeMaterialDraft() -> IncidentDraft {
         let incidentDraft = IncidentDraft(trackingIncident)
         incidentDraft.restoreNotes(notes)
+        incidentDraft.textEditRevision = notesEditRevision
         incidentDraft.includeDiagnostics = includeDiagnostics
         incidentDraft.customDiagnostics = diagnostics
         incidentDraft.diagnosticsEditRevision = diagnosticsEditRevision
@@ -102,25 +157,119 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
     }
 
+    /// Snapshots user input on `@MainActor` and writes the report on a background queue, updating
+    /// `status` only if the originating draft is still active (H9-38).
+    func saveReportAsync(
+        to url: URL,
+        writer: @escaping (String, URL) throws -> Void = { content, dest in
+            try content.write(to: dest, atomically: true, encoding: .utf8)
+        },
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        let snapshot = fullReport
+        let capturedIncidentID = trackingIncident.id
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let ok: Bool
+            do {
+                try writer(snapshot, url)
+                ok = true
+            } catch {
+                ok = false
+            }
+            Task { @MainActor [weak self] in
+                if let self, self.trackingIncident.id == capturedIncidentID {
+                    self.status = feedbackText(ok
+                        ? "Report saved."
+                        : "Could not save the report. You can copy it instead.")
+                }
+                completion?(ok)
+            }
+        }
+    }
+
     func reset() {
+        isRestoringOrResetting = true
         isApplyingGeneratedDiagnostics = true
+        diagnosticRequestGeneration &+= 1
         includeDiagnostics = true
-        trackingIncident = ErrorIncident(kind: .general, source: .app, phase: .started, environment: DiagnosticEnvironment.current())
+        trackingIncident = ErrorIncident(
+            kind: .general,
+            source: .app,
+            phase: .started,
+            environment: DiagnosticEnvironment.current(languagePreference: languagePreferenceProvider())
+        )
         notes = ""
         diagnostics = ""
         lastGeneratedDiagnostics = ""
         status = ""
         hasInitializedDiagnostics = false
         userEditedDiagnostics = false
+        notesEditRevision = 0
         diagnosticsEditRevision = 0
         explicitDiagnosticsChoice = false
         isApplyingGeneratedDiagnostics = false
+        isRestoringOrResetting = false
     }
 
     /// Starts a fresh independent general report with a new incident UUID without untracking
-    /// a previously opened pending report in `My Feedback` (H8-19).
-    func startNewReport() {
+    /// a previously opened pending report in `My Feedback` (H8-19). Retains a recoverable snapshot
+    /// of any unsent edited draft so starting a new report never silently destroys the only copy (H9-53).
+    func startNewReport(preserveCurrent: Bool = true) {
+        if preserveCurrent && hasUnsavedEditableContent {
+            let archived = ArchivedDraft(
+                incident: trackingIncident,
+                notes: notes,
+                diagnostics: diagnostics,
+                includeDiagnostics: includeDiagnostics,
+                notesEditRevision: notesEditRevision,
+                diagnosticsEditRevision: diagnosticsEditRevision,
+                explicitDiagnosticsChoice: explicitDiagnosticsChoice,
+                userEditedDiagnostics: userEditedDiagnostics
+            )
+            previousDrafts.removeAll { $0.id == archived.id }
+            previousDrafts.insert(archived, at: 0)
+            if previousDrafts.count > 10 {
+                previousDrafts.removeLast(previousDrafts.count - 10)
+            }
+        }
         reset()
+    }
+
+    /// Restores a previously archived draft (e.g. after clicking New Report) without losing current edits (H9-53).
+    @discardableResult
+    func restorePreviousDraft(_ id: UUID) -> Bool {
+        guard let idx = previousDrafts.firstIndex(where: { $0.id == id }) else { return false }
+        let target = previousDrafts.remove(at: idx)
+        if hasUnsavedEditableContent {
+            let outgoing = ArchivedDraft(
+                incident: trackingIncident,
+                notes: notes,
+                diagnostics: diagnostics,
+                includeDiagnostics: includeDiagnostics,
+                notesEditRevision: notesEditRevision,
+                diagnosticsEditRevision: diagnosticsEditRevision,
+                explicitDiagnosticsChoice: explicitDiagnosticsChoice,
+                userEditedDiagnostics: userEditedDiagnostics
+            )
+            previousDrafts.insert(outgoing, at: 0)
+        }
+        isRestoringOrResetting = true
+        isApplyingGeneratedDiagnostics = true
+        diagnosticRequestGeneration &+= 1
+        trackingIncident = target.incident
+        notes = target.notes
+        diagnostics = target.diagnostics
+        includeDiagnostics = target.includeDiagnostics
+        notesEditRevision = target.notesEditRevision
+        diagnosticsEditRevision = target.diagnosticsEditRevision
+        explicitDiagnosticsChoice = target.explicitDiagnosticsChoice
+        userEditedDiagnostics = target.userEditedDiagnostics
+        hasInitializedDiagnostics = !target.diagnostics.isEmpty || target.userEditedDiagnostics
+        lastGeneratedDiagnostics = target.userEditedDiagnostics ? "" : target.diagnostics
+        status = feedbackText("Previous draft restored.")
+        isApplyingGeneratedDiagnostics = false
+        isRestoringOrResetting = false
+        return true
     }
 }
 
@@ -129,15 +278,33 @@ final class FeedbackWindowController {
     static let shared = FeedbackWindowController()
     private var window: NSWindow?
 
+    /// Computes initial and minimum window sizes that always fit inside compact displays (e.g. 640pt height)
+    /// while leaving the full form scrollable and primary actions reachable (H9-39).
+    static func fittedWindowGeometry(forVisibleFrame visibleFrame: NSRect) -> (initialSize: NSSize, minSize: NSSize) {
+        let maxW = max(480, floor(visibleFrame.width - 40))
+        let maxH = max(360, floor(visibleFrame.height - 60))
+        let minW = min(560, maxW)
+        let minH = min(420, maxH)
+        let initW = min(780, maxW)
+        let initH = min(740, maxH)
+        return (
+            initialSize: NSSize(width: max(initW, minW), height: max(initH, minH)),
+            minSize: NSSize(width: minW, height: minH)
+        )
+    }
+
     func show() {
         if let window {
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             return
         }
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 740),
+        let visibleFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let geometry = Self.fittedWindowGeometry(forVisibleFrame: visibleFrame)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: geometry.initialSize),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
+        window.minSize = geometry.minSize
         window.title = feedbackText("Report an Issue")
         window.contentView = NSHostingView(rootView: FeedbackView(
             draft: GeneralFeedbackDraftStore.shared,
@@ -208,82 +375,139 @@ struct FeedbackView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(feedbackText("Report an Issue")).font(.title2).bold()
-            Text(feedbackText("Review your report before continuing. The summary will be sent to GitHub; submitted issues are public."))
-                .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Toggle(
-                    feedbackText("Check my submitted Issues for replies"),
-                    isOn: Binding(get: { followUp.followRepliesEnabled }, set: { followUp.enable($0) })
-                )
-                Button(feedbackText("My Feedback")) { followUp.show() }
-                Button(feedbackText("Attach Reproduction Materials…")) {
-                    FeedbackMaterialWindow.show(draft.makeMaterialDraft())
+        VStack(alignment: .leading, spacing: 0) {
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(feedbackText("Report an Issue")).font(.title2).bold()
+                    Text(feedbackText("Review your report before continuing. The summary will be sent to GitHub; submitted issues are public."))
+                        .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Toggle(
+                            feedbackText("Check my submitted Issues for replies"),
+                            isOn: Binding(get: { followUp.followRepliesEnabled }, set: { followUp.enable($0) })
+                        )
+                        Spacer()
+                        Button(feedbackText("My Feedback")) { followUp.show() }
+                    }
+                    HStack {
+                        Button(feedbackText("Attach Reproduction Materials…")) {
+                            FeedbackMaterialWindow.show(draft.makeMaterialDraft())
+                        }
+                        if let prior = draft.previousDrafts.first {
+                            Button(feedbackText("Restore Previous Draft")) {
+                                _ = draft.restorePreviousDraft(prior.id)
+                            }
+                        }
+                    }
+                    Text(feedbackText("What happened? Include steps to reproduce and what you expected."))
+                        .font(.headline)
+                    TextEditor(text: $draft.notes)
+                        .font(.system(size: 13)).frame(minHeight: 85, idealHeight: 95)
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color(NSColor.separatorColor)))
+                        .accessibilityLabel(feedbackText("Problem description"))
+                    Toggle(feedbackText("Include diagnostics and recent settings changes"), isOn: $draft.includeDiagnostics)
+                    Text(feedbackText("Stored locally: the latest 200 settings changes, without time expiration. Document contents and file paths are excluded."))
+                        .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                    TextEditor(text: $draft.diagnostics)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(minHeight: 160, idealHeight: 220)
+                        .disabled(!draft.includeDiagnostics)
+                        .opacity(draft.includeDiagnostics ? 1 : 0.5)
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color(NSColor.separatorColor)))
+                        .accessibilityLabel(feedbackText("Diagnostic report"))
+                    if !draft.status.isEmpty {
+                        Text(draft.status).font(.caption).foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Button(feedbackText("Clear Settings History…")) { clearConfirmation = true }
+                            Button(feedbackText("Reset Diagnostics")) {
+                                refresh()
+                            }
+                            Button(feedbackText("New Report")) {
+                                confirmAndStartNewReport()
+                            }
+                            Button(feedbackText("Discard Draft")) {
+                                followUp.untrack(draft.trackingIncident.id)
+                                draft.reset()
+                                refresh()
+                            }
+                        }
+                        HStack(spacing: 8) {
+                            Button(feedbackText("Copy Report")) {
+                                _ = draft.copyReport()
+                            }
+                            Button(feedbackText("Save Report…"), action: save)
+                        }
+                    }
                 }
-            }
-            Text(feedbackText("What happened? Include steps to reproduce and what you expected."))
-                .font(.headline)
-            TextEditor(text: $draft.notes)
-                .font(.system(size: 13)).frame(height: 95)
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color(NSColor.separatorColor)))
-                .accessibilityLabel(feedbackText("Problem description"))
-            Toggle(feedbackText("Include diagnostics and recent settings changes"), isOn: $draft.includeDiagnostics)
-            Text(feedbackText("Stored locally: the latest 200 settings changes, without time expiration. Document contents and file paths are excluded."))
-                .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-            TextEditor(text: $draft.diagnostics)
-                .font(.system(size: 11, design: .monospaced))
-                .frame(minHeight: 240)
-                .disabled(!draft.includeDiagnostics)
-                .opacity(draft.includeDiagnostics ? 1 : 0.5)
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color(NSColor.separatorColor)))
-                .accessibilityLabel(feedbackText("Diagnostic report"))
-            if !draft.status.isEmpty {
-                Text(draft.status).font(.caption).foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack {
-                Button(feedbackText("Clear Settings History…")) { clearConfirmation = true }
-                Button(feedbackText("Reset Diagnostics")) {
-                    refresh()
-                }
-                Button(feedbackText("New Report")) {
-                    draft.startNewReport()
-                    refresh()
-                }
-                Button(feedbackText("Discard Draft")) {
-                    followUp.untrack(draft.trackingIncident.id)
-                    draft.reset()
-                    refresh()
-                }
-                Spacer()
-                Button(feedbackText("Copy Report")) {
-                    _ = draft.copyReport()
-                }
-                Button(feedbackText("Save Report…"), action: save)
+                .padding(20)
             }
             Divider()
             HStack {
                 Text(feedbackText("You submit the issue on GitHub. A GitHub account is required."))
                     .font(.caption).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button(feedbackText("Cancel"), action: close)
                 Button(feedbackText("Continue on GitHub…"), action: continueOnGitHub)
             }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
         }
-        .padding(24)
-        .frame(minWidth: 740, minHeight: 680)
+        .frame(minWidth: 480, minHeight: 360)
         .onAppear(perform: refreshIfNeeded)
         .alert(isPresented: $clearConfirmation) {
             Alert(title: Text(feedbackText("Clear Settings History?")),
                   message: Text(feedbackText("This removes recorded changes and startup snapshots. Your current settings stay unchanged.")),
                   primaryButton: .destructive(Text(feedbackText("Clear"))) {
                       let preference = AppearancePreference.shared
-                      let cleared = preference.history?.clear(settings: preference.diagnosticSettings) ?? false
-                      draft.applyClearSettingsHistoryResult(cleared: cleared, regenerate: refresh)
+                      let capturedID = draft.trackingIncident.id
+                      if let history = preference.history {
+                          history.clearAsync(settings: preference.diagnosticSettings) { cleared in
+                              Task { @MainActor in
+                                  draft.applyClearSettingsHistoryResult(cleared: cleared, expectingIncidentID: capturedID, regenerate: refresh)
+                              }
+                          }
+                      } else {
+                          draft.applyClearSettingsHistoryResult(cleared: false, expectingIncidentID: capturedID, regenerate: refresh)
+                      }
                   }, secondaryButton: .cancel(Text(feedbackText("Cancel"))))
         }
         .interfaceLayoutDirection(for: AppearancePreference.shared.uiLanguage)
+    }
+
+    private func confirmAndStartNewReport() {
+        guard draft.hasUnsavedEditableContent else {
+            draft.startNewReport(preserveCurrent: false)
+            refresh()
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = feedbackText("Start a new report?")
+        alert.informativeText = feedbackText("Your current report has unsaved edits. Save a copy first, or start a new report while keeping your previous draft recoverable.")
+        alert.addButton(withTitle: feedbackText("Save Report…"))
+        alert.addButton(withTitle: feedbackText("Start New Report"))
+        alert.addButton(withTitle: feedbackText("Cancel"))
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "FluxMarkdown-report.md"
+            panel.allowedFileTypes = ["md"]
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            draft.saveReportAsync(to: url) { ok in
+                if ok {
+                    draft.startNewReport(preserveCurrent: true)
+                    refresh()
+                }
+            }
+        case .alertSecondButtonReturn:
+            draft.startNewReport(preserveCurrent: true)
+            refresh()
+        default:
+            break
+        }
     }
 
     private func refreshIfNeeded() {
@@ -295,20 +519,27 @@ struct FeedbackView: View {
         let preference = AppearancePreference.shared
         preference.observePreferenceChanges()
         // Render base report immediately from in-memory snapshot while optional preference persistence
-        // runs asynchronously off the main thread so lock contention never stalls opening Feedback (H8-21).
+        // runs asynchronously off the main thread so lock contention never stalls opening Feedback (H8-21, H9-38).
         preference.flushSharedPreferencesAsync { _ in }
         var history = preference.history?.snapshot() ?? SettingsHistorySnapshot()
         if preference.history == nil { history.warning = "history-unavailable-or-incomplete" }
-        let base = FeedbackReport.markdown(settings: preference.diagnosticSettings,
-                                           environment: DiagnosticEnvironment.current(), history: history)
-            + UpdateDiagnostics.shared.summary()
-        draft.applyGeneratedDiagnostics(base)
+        let base = FeedbackReport.markdown(
+            settings: preference.diagnosticSettings,
+            environment: DiagnosticEnvironment.current(languagePreference: preference.uiLanguage),
+            history: history
+        ) + UpdateDiagnostics.shared.summary()
+        let requestToken = draft.applyGeneratedDiagnostics(base)
         let fileURL = NSDocumentController.shared.currentDocument?.fileURL
         DispatchQueue.global(qos: .utility).async {
             let summary = QuickLookRegistration.diagnosticSummary(fileURL: fileURL)
             DispatchQueue.main.async {
-                // Do not overwrite user edits (including explicit empty edits) while read-only checks ran (H8-26).
-                draft.appendAsyncDiagnosticsIfUnedited(summary, expectingBase: base)
+                // Require matching incident ID + request generation alongside user-edit guard (H8-26, H9-49).
+                draft.appendAsyncDiagnosticsIfUnedited(
+                    summary,
+                    expectingBase: base,
+                    incidentID: requestToken.incidentID,
+                    generation: requestToken.generation
+                )
             }
         }
     }
@@ -318,12 +549,7 @@ struct FeedbackView: View {
         panel.nameFieldStringValue = "FluxMarkdown-report.md"
         panel.allowedFileTypes = ["md"]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            try draft.fullReport.write(to: url, atomically: true, encoding: .utf8)
-            draft.status = feedbackText("Report saved.")
-        } catch {
-            draft.status = feedbackText("Could not save the report. You can copy it instead.")
-        }
+        draft.saveReportAsync(to: url)
     }
 
     private func continueOnGitHub() {

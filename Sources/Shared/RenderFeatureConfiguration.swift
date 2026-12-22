@@ -58,7 +58,8 @@ enum RenderExecutionPolicy {
     /// images are re-scanned and authorized even when the Markdown text did not change (P3-06).
     static let diskReloadForcesFullRender = true
 
-    /// True ONLY when the latest requested native render has cleanly committed and no render/scan/reload/deferred read is pending (H11).
+    /// True ONLY when the latest requested native render AND theme target have cleanly committed
+    /// and no render/scan/reload/deferred read is pending (H11, H9-09).
     static func canExportCommittedRender(
         isWebViewLoaded: Bool,
         renderingPositionContent: Bool,
@@ -67,7 +68,8 @@ enum RenderExecutionPolicy {
         lastCommittedNativeGeneration: Int,
         isFileReadInFlight: Bool = false,
         hasPendingReloadWhileReading: Bool = false,
-        hasDeferredRenderAfterPDFExport: Bool = false
+        hasDeferredRenderAfterPDFExport: Bool = false,
+        hasPendingThemeUpdate: Bool = false
     ) -> Bool {
         isWebViewLoaded
             && !renderingPositionContent
@@ -75,6 +77,7 @@ enum RenderExecutionPolicy {
             && !isFileReadInFlight
             && !hasPendingReloadWhileReading
             && !hasDeferredRenderAfterPDFExport
+            && !hasPendingThemeUpdate
             && requestedNativeGeneration > 0
             && lastCommittedNativeGeneration == requestedNativeGeneration
     }

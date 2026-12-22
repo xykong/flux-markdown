@@ -7,11 +7,22 @@ class UpdateDelegate: NSObject, SPUUpdaterDelegate {
     private let diagnostics: UpdateDiagnostics
     private(set) var targetVersion: String?
     private let clearPending: () -> Void
+    private let restorationManager: UpdateRestorationManager
+    private let activeDocumentURLProvider: () -> URL?
 
     init(diagnostics: UpdateDiagnostics = .shared,
-         clearPending: @escaping () -> Void = { UpdateRestorationManager.shared.clearUpdatePending() }) {
+         restorationManager: UpdateRestorationManager = .shared,
+         activeDocumentURLProvider: @escaping () -> URL? = {
+             if let current = NSDocumentController.shared.currentDocument?.fileURL, current.isFileURL {
+                 return current
+             }
+             return NSDocumentController.shared.documents.compactMap(\.fileURL).first(where: \.isFileURL)
+         },
+         clearPending: (() -> Void)? = nil) {
         self.diagnostics = diagnostics
-        self.clearPending = clearPending
+        self.restorationManager = restorationManager
+        self.activeDocumentURLProvider = activeDocumentURLProvider
+        self.clearPending = clearPending ?? { restorationManager.clearUpdatePending() }
         super.init()
     }
 
@@ -29,11 +40,20 @@ class UpdateDelegate: NSObject, SPUUpdaterDelegate {
     func updater(_: SPUUpdater, didExtractUpdate item: SUAppcastItem) { diagnostics.event(.extractionCompleted) }
 
     func updater(_: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
+        handleInstallHandoff()
+    }
+
+    internal func handleInstallHandoff() {
         diagnostics.event(.installHandoff)
-        if let activeURL = NSDocumentController.shared.currentDocument?.fileURL, activeURL.isFileURL {
-            UpdateRestorationManager.shared.saveLastOpenedFile(url: activeURL)
+        // Capture one eligible currently open document at install handoff; if no document is open,
+        // clear stale targets and skip pending restoration so a previously failed open is never retried (H9-15).
+        if let activeURL = activeDocumentURLProvider(), activeURL.isFileURL {
+            restorationManager.saveLastOpenedFile(url: activeURL)
+            restorationManager.markUpdatePending()
+        } else {
+            restorationManager.clearLastOpenedFile()
+            restorationManager.clearUpdatePending()
         }
-        UpdateRestorationManager.shared.markUpdatePending()
     }
 
     func updater(_: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {

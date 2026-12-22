@@ -56,6 +56,7 @@ enum FeedbackAttachmentRevokeOutcome: Equatable {
     case absentOnServerDiscarded
     case pendingConfirmation
     case notFound
+    case keyMismatch
 }
 
 /// Streaming delegate that rejects redirects, validates response origin, and aborts oversized
@@ -1474,7 +1475,7 @@ actor FeedbackAttachmentCoordinator {
                 return .notFound
             }
             if let expectedKey, job.key != expectedKey {
-                return .notFound
+                return .keyMismatch
             }
             let key = job.key
             let observedRevision = job.effectiveRevision

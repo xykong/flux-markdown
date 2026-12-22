@@ -78,14 +78,19 @@ final class ReadingJourneyStore:ObservableObject {
         }
     }
     static func path(_ url:URL)->String {url.standardizedFileURL.resolvingSymlinksInPath().path}
-    static func documentID(_ url:URL)->String {SHA256.hash(data:Data(path(url).utf8)).map{String(format:"%02x",$0)}.joined()}
+    static func documentID(canonicalPath: String) -> String {
+        SHA256.hash(data: Data(canonicalPath.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+    static func documentID(_ url:URL)->String { documentID(canonicalPath: path(url)) }
     var canBack:Bool {cursor>0}
     var canForward:Bool {cursor>=0 && cursor<history.count-1}
-    func state(for url:URL)->ReadingSnapshot? {
-        let targetPath = Self.path(url)
+    func state(canonicalPath: String) -> ReadingSnapshot? {
         recordsLock.lock()
         defer { recordsLock.unlock() }
-        return records.first { $0.path == targetPath }?.state
+        return records.first { $0.path == canonicalPath }?.state
+    }
+    func state(for url:URL)->ReadingSnapshot? {
+        state(canonicalPath: Self.path(url))
     }
     func save(_ state:ReadingSnapshot,for url:URL) {
         guard url.isFileURL,state.valid else{return}
@@ -240,10 +245,15 @@ final class ReadingJourneyStore:ObservableObject {
 }
 
 final class ReadingJourneyBridge {
-    static func options(for url:URL)->[String:Any] {
-        var options:[String:Any]=["documentId":ReadingJourneyStore.documentID(url)]
-        if let state=ReadingJourneyStore.shared.state(for:url){options["readingState"]=state.object}
+    static func options(canonicalPath: String) -> [String: Any] {
+        var options: [String: Any] = ["documentId": ReadingJourneyStore.documentID(canonicalPath: canonicalPath)]
+        if let state = ReadingJourneyStore.shared.state(canonicalPath: canonicalPath) {
+            options["readingState"] = state.object
+        }
         return options
+    }
+    static func options(for url:URL)->[String:Any] {
+        options(canonicalPath: ReadingJourneyStore.path(url))
     }
     static func update(_ webView:WKWebView) {
         let store=ReadingJourneyStore.shared

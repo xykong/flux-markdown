@@ -474,15 +474,25 @@ public class AppearancePreference: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + syncDebounceInterval, execute: workItem)
     }
 
-    /// Force-flush any pending shared preference writes to disk asynchronously without blocking
-    /// the main thread on cross-process lock contention (H7-12).
-    public func flushSharedPreferencesAsync(completion: @escaping (Bool) -> Void) {
+    /// Returns true when local preference edits are queued and not yet confirmed on disk (H9-16).
+    public var hasPendingSharedPreferenceWrites: Bool {
+        sharedStore.hasPendingDirtyWrites || pendingSyncWorkItem != nil
+    }
+
+    /// Force-flush any pending shared preference writes and settings history to disk asynchronously
+    /// without blocking the main thread on cross-process lock contention or history I/O (H7-12, H9-16, H9-38).
+    public func flushSharedPreferencesAsync(timeout: TimeInterval? = nil, completion: @escaping (Bool) -> Void) {
         pendingSyncWorkItem?.cancel()
         pendingSyncWorkItem = nil
-        sharedStore.synchronizeAsync { [weak self] saved in
+        sharedStore.synchronizeAsync(timeout: timeout) { [weak self] saved in
             self?.recordSyncOutcome(saved)
-            self?.history?.flush()
-            completion(saved)
+            if let history = self?.history {
+                history.flushAsync {
+                    completion(saved)
+                }
+            } else {
+                completion(saved)
+            }
         }
     }
 

@@ -142,6 +142,8 @@ struct MarkdownWebView: NSViewRepresentable {
     }
 
     class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+        /// Injectable preference store so unit tests never initialize or mutate `AppearancePreference.shared` (B9-06).
+        var appearancePreferences: AppearancePreference = .shared
         var modelIsTruncated = false
         var onDiskReload: ((String, Bool, Data?) -> Void)?
         private var lastRenderedTruncated = false
@@ -182,25 +184,25 @@ struct MarkdownWebView: NSViewRepresentable {
                 present(incident)
             }
         }
-        private func showExportBlockerFailure(_ kind: FailureKind, blocker: FailureKind, stage: String? = nil, scope: UUID) {
+        private func showExportBlockerFailure(_ kind: FailureKind, blocker: FailureKind, stage: String? = nil, scope: UUID, attemptSequence: UInt64 = 0) {
             guard errorRegistry.scope == scope else { return }
             switch blocker {
             case .math, .diagram, .mermaid, .vega, .graphviz, .typst:
                 showFailure(kind, renderingBlocker: blocker, stage: stage, recoveryTitle: "Open in External Editor", recovery: { [weak self] in
                     guard self?.errorRegistry.scope == scope else { return }
                     self?.handleOpenInExternalEditor()
-                })
+                }, attemptSequence: attemptSequence)
             case .images:
                 showFailure(kind, renderingBlocker: .images, stage: stage, recoveryTitle: "Choose Image Folder…", recovery: { [weak self] in
                     guard self?.errorRegistry.scope == scope else { return }
                     self?.chooseImageFolder()
-                })
+                }, attemptSequence: attemptSequence)
             default:
                 let retryTitle = "Export Again"
                 showFailure(kind, renderingBlocker: blocker, stage: stage, recoveryTitle: retryTitle, recovery: { [weak self] in
                     guard self?.errorRegistry.scope == scope else { return }
                     if kind == .exportHTML { self?.handleExportHTML() } else { self?.handleExportPDF() }
-                })
+                }, attemptSequence: attemptSequence)
             }
         }
         private var rendererTimeout: DispatchWorkItem?
@@ -431,6 +433,12 @@ struct MarkdownWebView: NSViewRepresentable {
         private var lastNativeToolbarWidth: Int = 296
         private var lastRenderedContent: String = ""
         private var lastRenderedFileURL: URL?
+        /// Tracks the last SUCCESSFULLY COMMITTED content keyed by document URL so document switches
+        /// and failed intermediate renders never leak an unrelated `prevContent` diff baseline (H9-07).
+        private var lastCommittedContentByURL: (url: URL?, content: String)?
+        /// Cached canonical path resolved off the main thread so position/reading-journey lookups
+        /// never block the UI thread on slow filesystem symlink resolution (H9-14).
+        private var currentCanonicalFilePath: String?
         private struct ResolvedThemeTarget: Equatable {
             let mode: AppearanceMode
             let resolvedTheme: String
@@ -440,6 +448,9 @@ struct MarkdownWebView: NSViewRepresentable {
         private var lastAppliedThemeTarget: ResolvedThemeTarget?
         private var requestedThemeTarget: ResolvedThemeTarget?
         private var inFlightThemeTarget: ResolvedThemeTarget?
+        private var hasPendingThemeUpdate: Bool {
+            inFlightThemeTarget != nil || (requestedThemeTarget != nil && requestedThemeTarget != lastAppliedThemeTarget)
+        }
         private var themeUpdateSequence: UInt64 = 0
         private var pendingThemeReloadCompletions: [(Bool?) -> Void] = []
         /// Test hook intercepting fast-path `window.updateTheme(...)` evaluation (H8-03).
@@ -447,6 +458,12 @@ struct MarkdownWebView: NSViewRepresentable {
         private var activeRenderAnalysisTask: Task<Void, Never>?
         private var activeOverlayWaitSearchID: UUID?
         private var activeOverlayWaitFileURL: URL?
+        private var activeOverlayWaitCanonicalPath: String?
+        /// Tracks a pending search handoff from initial document binding through completion so closing
+        /// before the first render finishes still discards the stale request (H9-05).
+        private var trackedPendingSearchID: UUID?
+        private var trackedPendingSearchURL: URL?
+        private var trackedPendingSearchCanonicalPath: String?
         private var nextExportAttemptSequence: UInt64 = 0
         private struct PendingHTMLSavePresentation {
             let htmlString: String
@@ -546,22 +563,65 @@ struct MarkdownWebView: NSViewRepresentable {
         @objc private func readingForward(){if let webView=currentWebView,webView.window?.isKeyWindow==true{webView.evaluateJavaScript("window.navigateReadingHistory?.(1)",completionHandler:nil)}}
         @objc private func updateReadingJourney() { if let webView=currentWebView{ReadingJourneyBridge.update(webView)} }
         @objc private func restoreReadingJourney(_ notification:Notification) {
-            guard let url=notification.object as? URL,let currentFileURL,
-                  ReadingJourneyStore.path(url)==ReadingJourneyStore.path(currentFileURL),!renderingPositionContent,
-                  let webView=currentWebView else{return}
+            guard let url=notification.object as? URL,let currentFileURL else { return }
+            let incomingPath = (notification.userInfo?["canonicalPath"] as? String) ?? url.standardizedFileURL.path
+            let currentPath = currentCanonicalFilePath ?? currentFileURL.standardizedFileURL.path
+            guard incomingPath == currentPath || url.standardizedFileURL == currentFileURL.standardizedFileURL,
+                  !renderingPositionContent,
+                  let webView=currentWebView else { return }
             ReadingJourneyBridge.restore(webView,url:url)
         }
 
         @objc private func handlePositionRequest(_ notification: Notification) {
-            guard let url = notification.object as? URL, let currentFileURL,
-                  url.standardizedFileURL.resolvingSymlinksInPath() == currentFileURL.standardizedFileURL.resolvingSymlinksInPath(),
-                  isWebViewLoaded, !renderingPositionContent, let webView = currentWebView else { return }
-            applyPendingPosition(in: webView, for: currentFileURL)
+            guard let url = notification.object as? URL, let currentFileURL else { return }
+            let incomingCanonical = notification.userInfo?["canonicalPath"] as? String
+            let matchesCurrent: Bool
+            if let incomingCanonical, let currentCanonical = currentCanonicalFilePath {
+                matchesCurrent = (incomingCanonical == currentCanonical)
+            } else if url.standardizedFileURL == currentFileURL.standardizedFileURL {
+                matchesCurrent = true
+            } else if DocumentPositionStore.shared.hasPendingRequests || DocumentPositionStore.searchRequests.hasPendingRequests {
+                matchesCurrent = (url.standardizedFileURL.resolvingSymlinksInPath() == currentFileURL.standardizedFileURL.resolvingSymlinksInPath())
+            } else {
+                matchesCurrent = false
+            }
+            guard matchesCurrent else { return }
+            let effectiveCanonical = incomingCanonical ?? currentCanonicalFilePath
+            // Track pending search ID even before initial render readiness completes so closing the
+            // window early discards the queued request cleanly (H9-05).
+            if let pendingSearch = DocumentPositionStore.searchRequests.peek(for: currentFileURL, canonicalPath: effectiveCanonical) {
+                trackPendingSearch(id: pendingSearch.id, url: currentFileURL, canonicalPath: effectiveCanonical)
+            }
+            guard isWebViewLoaded, !renderingPositionContent, let webView = currentWebView else { return }
+            applyPendingPosition(in: webView, for: currentFileURL, canonicalPath: effectiveCanonical)
         }
 
-        private func applyPendingPosition(in webView: WKWebView, for fileURL: URL) {
-            if let window = webView.window { WindowAccessor.applyPendingSearchPlacement(to: window, for: fileURL) }
-            let position = DocumentPositionStore.shared.consume(for: fileURL)
+        private func trackPendingSearch(id: UUID, url: URL, canonicalPath: String?) {
+            if let oldID = trackedPendingSearchID, oldID != id, let oldURL = trackedPendingSearchURL {
+                DocumentPositionStore.searchRequests.discard(for: oldURL, id: oldID, canonicalPath: trackedPendingSearchCanonicalPath)
+            }
+            trackedPendingSearchID = id
+            trackedPendingSearchURL = url
+            trackedPendingSearchCanonicalPath = canonicalPath
+        }
+
+        private func clearTrackedPendingSearch(discardPendingRequest: Bool) {
+            if discardPendingRequest,
+               let id = trackedPendingSearchID,
+               let url = trackedPendingSearchURL {
+                DocumentPositionStore.searchRequests.discard(for: url, id: id, canonicalPath: trackedPendingSearchCanonicalPath)
+            }
+            trackedPendingSearchID = nil
+            trackedPendingSearchURL = nil
+            trackedPendingSearchCanonicalPath = nil
+        }
+
+        private func applyPendingPosition(in webView: WKWebView, for fileURL: URL, canonicalPath: String? = nil) {
+            let resolvedCanonical = canonicalPath ?? currentCanonicalFilePath
+            if let window = webView.window {
+                WindowAccessor.applyPendingSearchPlacement(to: window, for: fileURL, canonicalPath: resolvedCanonical)
+            }
+            let position = DocumentPositionStore.shared.consume(for: fileURL, canonicalPath: resolvedCanonical)
                 ?? PendingAnchorStore.shared.consume(for: fileURL.path).map { DocumentPosition.anchor($0) }
             if let position {
                 webView.callAsyncJavaScript("return window.navigateDocumentPosition(target);",
@@ -575,8 +635,9 @@ struct MarkdownWebView: NSViewRepresentable {
                     }
                 }
             }
-            if let pendingSearch = DocumentPositionStore.searchRequests.peek(for: fileURL) {
-                attemptPendingSearch(in: webView, for: fileURL, requestID: pendingSearch.id)
+            if let pendingSearch = DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath: resolvedCanonical) {
+                trackPendingSearch(id: pendingSearch.id, url: fileURL, canonicalPath: resolvedCanonical)
+                attemptPendingSearch(in: webView, for: fileURL, requestID: pendingSearch.id, canonicalPath: resolvedCanonical)
             }
         }
 
@@ -584,10 +645,11 @@ struct MarkdownWebView: NSViewRepresentable {
             if discardPendingRequest,
                let id = activeOverlayWaitSearchID,
                let url = activeOverlayWaitFileURL {
-                DocumentPositionStore.searchRequests.discard(for: url, id: id)
+                DocumentPositionStore.searchRequests.discard(for: url, id: id, canonicalPath: activeOverlayWaitCanonicalPath)
             }
             activeOverlayWaitSearchID = nil
             activeOverlayWaitFileURL = nil
+            activeOverlayWaitCanonicalPath = nil
         }
 
         private func clearPendingHTMLSavePresentation() {
@@ -614,10 +676,12 @@ struct MarkdownWebView: NSViewRepresentable {
             in webView: WKWebView,
             for fileURL: URL,
             requestID: UUID,
+            canonicalPath: String? = nil,
             allowRetry: Bool = true,
             evaluator: ((String, @escaping (Any?, Error?) -> Void) -> Void)? = nil,
             waitEvaluator: ((String, @escaping (Result<Any, Error>) -> Void) -> Void)? = nil
         ) {
+            let resolvedCanonical = canonicalPath ?? currentCanonicalFilePath
             let runEval: (String, @escaping (Any?, Error?) -> Void) -> Void = evaluator ?? { js, cb in
                 webView.evaluateJavaScript(js, completionHandler: cb)
             }
@@ -627,29 +691,59 @@ struct MarkdownWebView: NSViewRepresentable {
                     let nsError = error as NSError
                     os_log("Document search failed (domain=%{public}@ code=%ld)", log: self?.logger ?? .default,
                            type: .error, nsError.domain, nsError.code)
-                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID)
-                    if self?.activeOverlayWaitSearchID == requestID {
-                        self?.clearActiveOverlayWait(discardPendingRequest: false)
+                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical)
+                    if let self {
+                        if self.activeOverlayWaitSearchID == requestID {
+                            self.clearActiveOverlayWait(discardPendingRequest: false)
+                        }
+                        if self.trackedPendingSearchID == requestID {
+                            self.clearTrackedPendingSearch(discardPendingRequest: false)
+                        }
+                        // Surface localized actionable `.search` failure when this document is still active (H9-45).
+                        if (self.currentWebView === webView || evaluator != nil)
+                            && (self.currentFileURL == fileURL || evaluator != nil) {
+                            self.showFailure(.search, error: error, recoveryTitle: "Find...", recovery: { [weak self] in
+                                self?.handleToggleSearch()
+                            })
+                        }
                     }
                     return
                 }
                 if (value as? Bool) == true {
-                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID)
+                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical)
                     if self?.activeOverlayWaitSearchID == requestID {
                         self?.clearActiveOverlayWait(discardPendingRequest: false)
+                    }
+                    if self?.trackedPendingSearchID == requestID {
+                        self?.clearTrackedPendingSearch(discardPendingRequest: false)
                     }
                     return
                 }
                 guard let self, let webView else {
-                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID)
+                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical)
+                    return
+                }
+                // Recheck view, URL, and live request ID BEFORE installing any wait (H9-05).
+                guard (self.currentWebView === webView || evaluator != nil || waitEvaluator != nil),
+                      (self.currentFileURL == fileURL || evaluator != nil || waitEvaluator != nil),
+                      DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath: resolvedCanonical)?.id == requestID else {
+                    if self.activeOverlayWaitSearchID == requestID {
+                        self.clearActiveOverlayWait(discardPendingRequest: false)
+                    }
+                    if self.trackedPendingSearchID == requestID {
+                        self.clearTrackedPendingSearch(discardPendingRequest: false)
+                    }
                     return
                 }
                 // Preserve unit-test compatibility when only `evaluator` is injected without a wait evaluator.
                 if evaluator != nil && waitEvaluator == nil { return }
                 guard allowRetry else {
-                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID)
+                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical)
                     if self.activeOverlayWaitSearchID == requestID {
                         self.clearActiveOverlayWait(discardPendingRequest: false)
+                    }
+                    if self.trackedPendingSearchID == requestID {
+                        self.clearTrackedPendingSearch(discardPendingRequest: false)
                     }
                     return
                 }
@@ -659,6 +753,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 }
                 self.activeOverlayWaitSearchID = requestID
                 self.activeOverlayWaitFileURL = fileURL
+                self.activeOverlayWaitCanonicalPath = resolvedCanonical
 
                 let waitJS = "return typeof window.waitForSearchAvailable === 'function' ? window.waitForSearchAvailable(60000) : false;"
                 let runWait: (String, @escaping (Result<Any, Error>) -> Void) -> Void = waitEvaluator ?? { js, cb in
@@ -666,7 +761,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 }
                 runWait(waitJS) { [weak self, weak webView] outcome in
                     guard let self else {
-                        DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID)
+                        DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical)
                         return
                     }
                     guard self.activeOverlayWaitSearchID == requestID else { return }
@@ -674,19 +769,34 @@ struct MarkdownWebView: NSViewRepresentable {
                     guard let webView,
                           (self.currentWebView === webView || waitEvaluator != nil),
                           (self.currentFileURL == fileURL || waitEvaluator != nil) else {
-                        DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID)
+                        DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical)
                         return
                     }
-                    guard case .success(let closed) = outcome, (closed as? Bool) == true else {
-                        // Timed out or JS error: settle by discarding only this matching request ID (H8-02).
-                        DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID)
+                    switch outcome {
+                    case .failure(let error):
+                        DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical)
+                        if self.trackedPendingSearchID == requestID {
+                            self.clearTrackedPendingSearch(discardPendingRequest: false)
+                        }
+                        self.showFailure(.search, error: error, recoveryTitle: "Find...", recovery: { [weak self] in
+                            self?.handleToggleSearch()
+                        })
+                        return
+                    case .success(let closed) where (closed as? Bool) == true:
+                        break
+                    case .success:
+                        DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical)
+                        if self.trackedPendingSearchID == requestID {
+                            self.clearTrackedPendingSearch(discardPendingRequest: false)
+                        }
                         return
                     }
-                    guard let live = DocumentPositionStore.searchRequests.peek(for: fileURL), live.id == requestID else { return }
+                    guard let live = DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath: resolvedCanonical), live.id == requestID else { return }
                     self.attemptPendingSearch(
                         in: webView,
                         for: fileURL,
                         requestID: requestID,
+                        canonicalPath: resolvedCanonical,
                         allowRetry: false,
                         evaluator: evaluator,
                         waitEvaluator: waitEvaluator
@@ -698,12 +808,29 @@ struct MarkdownWebView: NSViewRepresentable {
         @objc func handleToggleSearch() {
             guard let webView = currentWebView,
                   webView.window?.isKeyWindow == true else { return }
-            let js = "window.toggleSearch();"
-            webView.evaluateJavaScript(js) { [weak self] _, error in
-                if let error = error {
-                    let nsError = error as NSError
-                    os_log("Failed to toggle search (domain=%{public}@ code=%ld)", log: self?.logger ?? .default, type: .error, nsError.domain, nsError.code)
-                }
+            runToggleSearch(in: webView)
+        }
+
+        /// Executes `window.toggleSearch()` and surfaces a localized `.search` recovery notice on JS error (H9-45).
+        internal func runToggleSearch(
+            in webView: WKWebView,
+            evaluator: ((String, @escaping (Any?, Error?) -> Void) -> Void)? = nil
+        ) {
+            let capturedURL = currentFileURL
+            let capturedScope = errorRegistry.scope
+            let runEval: (String, @escaping (Any?, Error?) -> Void) -> Void = evaluator ?? { js, cb in
+                webView.evaluateJavaScript(js, completionHandler: cb)
+            }
+            runEval("window.toggleSearch();") { [weak self, weak webView] _, error in
+                guard let error, let self else { return }
+                let nsError = error as NSError
+                os_log("Failed to toggle search (domain=%{public}@ code=%ld)", log: self.logger, type: .error, nsError.domain, nsError.code)
+                guard (self.currentWebView === webView || evaluator != nil),
+                      self.currentFileURL == capturedURL,
+                      self.errorRegistry.scope == capturedScope else { return }
+                self.showFailure(.search, error: error, recoveryTitle: "Find...", recovery: { [weak self] in
+                    self?.handleToggleSearch()
+                })
             }
         }
 
@@ -798,6 +925,7 @@ struct MarkdownWebView: NSViewRepresentable {
                               self.requestedNativeGeneration == exportNativeGen,
                               self.lastCommittedNativeGeneration == exportNativeGen,
                               self.requestedReadGeneration == exportReadGen,
+                              !self.hasPendingThemeUpdate,
                               !self.isFileReadInFlight,
                               !self.pendingReloadWhileReading,
                               self.deferredRenderAfterPDFExport == nil else {
@@ -806,22 +934,22 @@ struct MarkdownWebView: NSViewRepresentable {
                         }
                         htmlString = html
                     case .failure(.mathematics):
-                        self.showExportBlockerFailure(.exportHTML, blocker: .math, scope: exportScope)
+                        self.showExportBlockerFailure(.exportHTML, blocker: .math, scope: exportScope, attemptSequence: exportAttemptSeq)
                         return
                     case .failure(.diagram(let engine)):
-                        self.showExportBlockerFailure(.exportHTML, blocker: DiagramBlockerEngine.failureKind(for: engine), stage: "export-diagram", scope: exportScope)
+                        self.showExportBlockerFailure(.exportHTML, blocker: DiagramBlockerEngine.failureKind(for: engine), stage: "export-diagram", scope: exportScope, attemptSequence: exportAttemptSeq)
                         return
                     case .failure(.image):
-                        self.showExportBlockerFailure(.exportHTML, blocker: .images, stage: "export-image", scope: exportScope)
+                        self.showExportBlockerFailure(.exportHTML, blocker: .images, stage: "export-image", scope: exportScope, attemptSequence: exportAttemptSeq)
                         return
                     case .failure(.timeout):
-                        self.showExportBlockerFailure(.exportHTML, blocker: .renderer, stage: "export-timeout", scope: exportScope)
+                        self.showExportBlockerFailure(.exportHTML, blocker: .renderer, stage: "export-timeout", scope: exportScope, attemptSequence: exportAttemptSeq)
                         return
                     case .failure(.documentChanged):
                         self.showFailure(.exportHTML, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportHTML() }, attemptSequence: exportAttemptSeq)
                         return
                     case .failure(.renderFailed):
-                        self.showFailure(.renderer, recoveryTitle: "Reload", recovery: { [weak self] in self?.handleReloadFile() })
+                        self.showFailure(.renderer, recoveryTitle: "Reload", recovery: { [weak self] in self?.handleReloadFile() }, attemptSequence: exportAttemptSeq)
                         return
                     case .failure(.budgetExceeded):
                         self.showFailure(
@@ -844,7 +972,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         )
                         return
                     case .failure(.missingResource):
-                        self.showExportBlockerFailure(.exportHTML, blocker: .images, stage: "export-image", scope: exportScope)
+                        self.showExportBlockerFailure(.exportHTML, blocker: .images, stage: "export-image", scope: exportScope, attemptSequence: exportAttemptSeq)
                         return
                     case .failure(.other(let error)):
                         self.showFailure(.exportHTML, error: error, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportHTML() }, attemptSequence: exportAttemptSeq)
@@ -906,6 +1034,7 @@ struct MarkdownWebView: NSViewRepresentable {
                   self.requestedNativeGeneration == presentation.exportNativeGen,
                   self.lastCommittedNativeGeneration == presentation.exportNativeGen,
                   self.requestedReadGeneration == presentation.exportReadGen,
+                  !self.hasPendingThemeUpdate,
                   !self.isFileReadInFlight,
                   !self.pendingReloadWhileReading,
                   self.deferredRenderAfterPDFExport == nil else {
@@ -927,8 +1056,8 @@ struct MarkdownWebView: NSViewRepresentable {
             }
             chooseDestination { [weak self] url in
                 guard let self, let url else { return }
-                // Recheck view, URL, scope, native generation, and read generation after the save panel
-                // closes so a document reload while the sheet was open cannot write stale HTML (H11).
+                // Recheck view, URL, scope, native generation, theme readiness, and read generation after the save panel
+                // closes so a document reload or queued theme change cannot write stale HTML (H11, H9-09).
                 guard let webView = presentation.webView,
                       self.currentWebView === webView,
                       self.currentFileURL == presentation.exportFileURL,
@@ -936,6 +1065,7 @@ struct MarkdownWebView: NSViewRepresentable {
                       self.requestedNativeGeneration == presentation.exportNativeGen,
                       self.lastCommittedNativeGeneration == presentation.exportNativeGen,
                       self.requestedReadGeneration == presentation.exportReadGen,
+                      !self.hasPendingThemeUpdate,
                       !self.isFileReadInFlight,
                       !self.pendingReloadWhileReading,
                       self.deferredRenderAfterPDFExport == nil else {
@@ -955,9 +1085,71 @@ struct MarkdownWebView: NSViewRepresentable {
             }
         }
 
+        /// Standalone retry writer that owns the frozen HTML snapshot independently of coordinator
+        /// lifetime so repeated write failures after teardown NEVER lose the frozen export (H9-13).
+        internal static func writeDetachedFrozenHTMLSnapshot(
+            htmlString: String,
+            to url: URL,
+            defaultFilename: String,
+            frozenScope: UUID,
+            frozenSettings: [String: Any],
+            fileWriter: ((String, URL, @escaping (Result<Void, Error>) -> Void) -> Void)? = nil,
+            savePanelProvider: ((String, @escaping (URL?) -> Void) -> Void)? = nil
+        ) {
+            let runWrite: (String, URL, @escaping (Result<Void, Error>) -> Void) -> Void = fileWriter ?? { html, dest, done in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        try html.write(to: dest, atomically: true, encoding: .utf8)
+                        done(.success(()))
+                    } catch {
+                        done(.failure(error))
+                    }
+                }
+            }
+            runWrite(htmlString, url) { result in
+                DispatchQueue.main.async {
+                    guard case .failure(let error) = result else { return }
+                    let retryIncident = ErrorFeedback.capture(
+                        .exportHTML,
+                        error: error,
+                        scope: frozenScope,
+                        stage: "write-html",
+                        settingsOverrides: frozenSettings
+                    )
+                    ErrorFeedback.present(retryIncident, recoveryTitle: "Choose Another Folder", recovery: {
+                        let chooseRetryURL: (@escaping (URL?) -> Void) -> Void
+                        if let savePanelProvider {
+                            chooseRetryURL = { cb in savePanelProvider(defaultFilename, cb) }
+                        } else {
+                            chooseRetryURL = { cb in
+                                let panel = NSSavePanel()
+                                panel.allowedContentTypes = [.html]
+                                panel.nameFieldStringValue = defaultFilename
+                                panel.begin { response in
+                                    cb(response == .OK ? panel.url : nil)
+                                }
+                            }
+                        }
+                        chooseRetryURL { dest in
+                            guard let dest else { return }
+                            Self.writeDetachedFrozenHTMLSnapshot(
+                                htmlString: htmlString,
+                                to: dest,
+                                defaultFilename: defaultFilename,
+                                frozenScope: frozenScope,
+                                frozenSettings: frozenSettings,
+                                fileWriter: fileWriter,
+                                savePanelProvider: savePanelProvider
+                            )
+                        }
+                    })
+                }
+            }
+        }
+
         /// Writes an already-validated HTML snapshot with frozen scope, settings, and snapshot-bound
         /// retry so a delayed write failure after reload, file switch, or teardown never attributes
-        /// job A's error to a newer render B (H8-07, H8-32).
+        /// job A's error to a newer render B or drops recovery on subsequent failures (H8-07, H8-32, H9-13).
         internal func writeFrozenHTMLSnapshot(
             htmlString: String,
             to url: URL,
@@ -969,7 +1161,9 @@ struct MarkdownWebView: NSViewRepresentable {
             originWebView: WKWebView?
         ) {
             let writeLogger = self.logger
-            let runWrite: (String, URL, @escaping (Result<Void, Error>) -> Void) -> Void = htmlFileWriterForTesting ?? { html, dest, done in
+            let capturedFileWriter = htmlFileWriterForTesting
+            let capturedSavePanel = htmlSavePanelProviderForTesting
+            let runWrite: (String, URL, @escaping (Result<Void, Error>) -> Void) -> Void = capturedFileWriter ?? { html, dest, done in
                 DispatchQueue.global(qos: .userInitiated).async {
                     do {
                         try html.write(to: dest, atomically: true, encoding: .utf8)
@@ -998,10 +1192,10 @@ struct MarkdownWebView: NSViewRepresentable {
                             stage: "write-html",
                             settingsOverrides: frozenSettings
                         )
-                        // Retry explicitly writes the ALREADY-CAPTURED snapshot A rather than re-exporting B (H8-32).
+                        // Retry explicitly writes the ALREADY-CAPTURED snapshot A rather than re-exporting B (H8-32, H9-13).
                         let retrySnapshot: () -> Void = { [weak self, weak originWebView] in
                             let chooseRetryURL: (@escaping (URL?) -> Void) -> Void
-                            if let testProvider = self?.htmlSavePanelProviderForTesting {
+                            if let testProvider = self?.htmlSavePanelProviderForTesting ?? capturedSavePanel {
                                 chooseRetryURL = { cb in testProvider(defaultFilename, cb) }
                             } else {
                                 chooseRetryURL = { cb in
@@ -1027,22 +1221,15 @@ struct MarkdownWebView: NSViewRepresentable {
                                         originWebView: originWebView
                                     )
                                 } else {
-                                    DispatchQueue.global(qos: .userInitiated).async {
-                                        do {
-                                            try htmlString.write(to: dest, atomically: true, encoding: .utf8)
-                                        } catch {
-                                            DispatchQueue.main.async {
-                                                let retryIncident = ErrorFeedback.capture(
-                                                    .exportHTML,
-                                                    error: error,
-                                                    scope: frozenScope,
-                                                    stage: "write-html",
-                                                    settingsOverrides: frozenSettings
-                                                )
-                                                ErrorFeedback.present(retryIncident, recoveryTitle: "Choose Another Folder", recovery: nil)
-                                            }
-                                        }
-                                    }
+                                    Self.writeDetachedFrozenHTMLSnapshot(
+                                        htmlString: htmlString,
+                                        to: dest,
+                                        defaultFilename: defaultFilename,
+                                        frozenScope: frozenScope,
+                                        frozenSettings: frozenSettings,
+                                        fileWriter: capturedFileWriter,
+                                        savePanelProvider: capturedSavePanel
+                                    )
                                 }
                             }
                         }
@@ -1079,7 +1266,7 @@ struct MarkdownWebView: NSViewRepresentable {
                   win.isKeyWindow || win.windowController?.document === NSDocumentController.shared.currentDocument else { return }
 
             starReminder?.cancelOpportunity()
-            let effectiveFontSize = AppearancePreference.shared.baseFontSize * webView.readingZoom
+            let effectiveFontSize = appearancePreferences.baseFontSize * webView.readingZoom
 
             let panel = NSSavePanel()
             panel.allowedContentTypes = [.pdf]
@@ -1135,6 +1322,7 @@ struct MarkdownWebView: NSViewRepresentable {
             activeRenderAnalysisTask?.cancel()
             activeRenderAnalysisTask = nil
             clearActiveOverlayWait(discardPendingRequest: true)
+            clearTrackedPendingSearch(discardPendingRequest: true)
             clearPendingHTMLSavePresentation()
             themeUpdateSequence &+= 1
             inFlightThemeTarget = nil
@@ -1193,10 +1381,14 @@ struct MarkdownWebView: NSViewRepresentable {
 
             if fileURL != currentFileURL {
                 clearActiveOverlayWait(discardPendingRequest: true)
+                clearTrackedPendingSearch(discardPendingRequest: true)
                 clearPendingHTMLSavePresentation()
                 exportInvalidationVersion.next()
                 navigationRenderVersion += 1
                 requestedNativeGeneration += 1
+                lastRenderedContent = ""
+                lastCommittedContentByURL = nil
+                currentCanonicalFilePath = nil
                 diskIsTruncated = nil
                 lastKnownFileRevision = nil
                 lastFailedFileRevision = nil
@@ -1210,8 +1402,14 @@ struct MarkdownWebView: NSViewRepresentable {
                     notice.removeFromSuperview()
                 }
                 currentFileURL = fileURL
+                // Track any queued search handoff from initial binding so closing before the first
+                // render finishes discards it cleanly (H9-05).
+                if let url = fileURL, DocumentPositionStore.searchRequests.hasPendingRequests,
+                   let pending = DocumentPositionStore.searchRequests.peek(for: url) {
+                    trackPendingSearch(id: pending.id, url: url, canonicalPath: nil)
+                }
                 startFileMonitoring()
-                (webView as? NativeMagnifyingWebView)?.readingZoom = NativeMagnifyingWebView.initialReadingZoom(from: .shared)
+                (webView as? NativeMagnifyingWebView)?.readingZoom = NativeMagnifyingWebView.initialReadingZoom(from: appearancePreferences)
             }
 
             let request = PendingRenderRequest(
@@ -1286,7 +1484,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 return
             }
 
-            let currentUILanguage = AppearancePreference.shared.uiLanguage
+            let currentUILanguage = appearancePreferences.uiLanguage
             let features = RenderFeatureConfiguration(fontSize: baseFontSize, mermaid: enableMermaid, katex: enableKatex, emoji: enableEmoji, typst: enableTypst, codeTheme: codeHighlightTheme, uiLanguage: currentUILanguage)
             let onlyThemeChanged = RenderExecutionPolicy.shouldUseThemeOnlyFastPath(
                 forceFullRender: forceFullRender,
@@ -1350,8 +1548,9 @@ struct MarkdownWebView: NSViewRepresentable {
                 }
             }
 
-            // Capture previous content for diff animation before overwriting
-            let previousContent = lastRenderedContent
+            // Only supply a prior diff baseline from a SUCCESSFULLY COMMITTED render of the SAME
+            // document so document switches and failed intermediate renders never leak prevContent (H9-07).
+            let previousContent: String = (lastCommittedContentByURL?.url == fileURL) ? (lastCommittedContentByURL?.content ?? "") : ""
             lastRenderedContent = content
             lastRenderedTruncated = diskIsTruncated ?? modelIsTruncated
             lastRenderedFeatures = features
@@ -1403,8 +1602,8 @@ struct MarkdownWebView: NSViewRepresentable {
             let capturedRequestedGen = requestedNativeGeneration
             let capturedTheme = WebRendererHost.resolvedTheme(for: webView)
             let capturedImageFolders = fileURL.map { [$0.deletingLastPathComponent()] + Array(selectedImageFolders) } ?? []
-            let capturedDefaultCopyFormat = AppearancePreference.shared.defaultCopyFormat.rawValue
-            let capturedContentsSide = AppearancePreference.shared.contentsSide.rawValue
+            let capturedDefaultCopyFormat = appearancePreferences.defaultCopyFormat.rawValue
+            let capturedContentsSide = appearancePreferences.contentsSide.rawValue
             let capturedTruncated = diskIsTruncated ?? modelIsTruncated
             let shouldScanImages = viewMode == .preview && fileURL != nil && fileURL?.pathExtension.lowercased() != "tsv"
 
@@ -1418,6 +1617,9 @@ struct MarkdownWebView: NSViewRepresentable {
                 let isObsolete: () -> Bool = {
                     Task.isCancelled || !renderVersionCounter.isCurrent(capturedRenderVersion)
                 }
+
+                // Resolve canonical path off the main thread so slow volumes never stall UI locks/renders (H9-14).
+                let resolvedCanonicalPath = fileURL.map { ReadingJourneyStore.path($0) }
 
                 let imageAnalysis: MarkdownImageDataCollector.AnalysisResult?
                 if shouldScanImages, let url = fileURL {
@@ -1485,6 +1687,8 @@ struct MarkdownWebView: NSViewRepresentable {
                         return
                     }
 
+                    self.currentCanonicalFilePath = resolvedCanonicalPath
+
                     // Do not mutate the live WebView DOM if PDF printing began while image analysis was running.
                     if self.isExportingPDF {
                         self.renderingPositionContent = false
@@ -1513,18 +1717,32 @@ struct MarkdownWebView: NSViewRepresentable {
                         return
                     }
 
-                    if let url = fileURL {
-                        options.merge(ReadingJourneyBridge.options(for: url)) { _, new in new }
+                    var renderedSnapshotZoom: Double? = nil
+                    if let canonicalPath = resolvedCanonicalPath {
+                        let journeyOptions = ReadingJourneyBridge.options(canonicalPath: canonicalPath)
+                        if let readingState = journeyOptions["readingState"] as? [String: Any],
+                           let z = readingState["zoom"] as? Double {
+                            renderedSnapshotZoom = z
+                        }
+                        options.merge(journeyOptions) { _, new in new }
                     }
 
-                    let feedbackGeneration = self.errorRegistry.beginDocument()
-                    // Retire any stale diagram recovery notices from the previous render scope (H7-07).
-                    self.diagramExportBridge.retireNotices(forScopeChangedTo: feedbackGeneration)
+                    // Stage feedback scope for same-document updates so existing inline error controls stay
+                    // active until the replacement DOM commits via `domCommitted` or completion (H9-10).
+                    let isSameDocumentUpdate = (self.lastCommittedContentByURL != nil && self.lastCommittedContentByURL?.url == fileURL)
+                    let feedbackGeneration: String
+                    if isSameDocumentUpdate {
+                        feedbackGeneration = self.errorRegistry.stageDocument()
+                    } else {
+                        feedbackGeneration = self.errorRegistry.beginDocument()
+                        self.diagramExportBridge.retireNotices(forScopeChangedTo: feedbackGeneration)
+                    }
                     options["documentGeneration"] = feedbackGeneration
 
                     guard let optionsData = try? JSONSerialization.data(withJSONObject: options, options: []),
                           let optionsJson = String(data: optionsData, encoding: .utf8) else {
                         os_log("Failed to encode options", log: self.logger, type: .error)
+                        self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
                         self.renderingPositionContent = false
                         for cb in takeOwnedCompletions() { cb(false) }
                         return
@@ -1544,10 +1762,18 @@ struct MarkdownWebView: NSViewRepresentable {
                         }
                     }
 
-                    self.errorRegistry.sourceContext = { (content, fileURL) }
-                    self.errorRegistry.sourceVirtualWrapperLines = isStandaloneMermaid ? { (leading: 1, trailing: 1) } : nil
-                    ErrorFeedback.capture(.renderer, phase: .started, scope: self.errorRegistry.scope)
-                    webView.evaluateJavaScript("window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)');", completionHandler: nil)
+                    self.errorRegistry.setStagedContext(
+                        forGeneration: feedbackGeneration,
+                        sourceContext: { (content, fileURL) },
+                        sourceLineOffset: nil,
+                        sourceVirtualWrapperLines: isStandaloneMermaid ? { (leading: 1, trailing: 1) } : nil,
+                        captureSettingsOverrides: nil
+                    )
+                    ErrorFeedback.capture(.renderer, phase: .started, scope: self.errorRegistry.scopeUUID(forGeneration: feedbackGeneration))
+                    webView.evaluateJavaScript(
+                        "window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)', { sameDocument: \(isSameDocumentUpdate ? "true" : "false") });",
+                        completionHandler: nil
+                    )
 
                     let callJs: String
                     if viewMode == .source {
@@ -1585,6 +1811,7 @@ struct MarkdownWebView: NSViewRepresentable {
                               generation == self.navigationRenderVersion,
                               self.renderVersion.isCurrent(capturedRenderVersion),
                               self.currentFileURL == fileURL else {
+                            self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
                             for cb in takeOwnedCompletions() { cb(nil) }
                             return
                         }
@@ -1594,34 +1821,51 @@ struct MarkdownWebView: NSViewRepresentable {
                         case .failure(let error):
                             let nsError = error as NSError
                             self.lastRenderedFeatures = nil
+                            // Release visible Star reminder ownership on terminal render failure (H9-47).
+                            self.starReminder?.pauseForRendererLoss()
+                            self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
                             os_log("JS render failed (domain=%{public}@ code=%ld)", log: self.logger, type: .error, nsError.domain, nsError.code)
                             self.showFailure(viewMode == .source ? .source : .renderer, error: error)
                             for cb in ownedCompletions { cb(false) }
                         case .success(let value):
                             let status = (value as? [String: Any])?["status"] as? String
                             if status == "superseded" {
+                                self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
                                 for cb in ownedCompletions { cb(nil) }
                                 return
                             }
                             if status == "failed" {
                                 self.lastRenderedFeatures = nil
+                                // Release visible Star reminder ownership on explicit failed render status (H9-47).
+                                self.starReminder?.pauseForRendererLoss()
                                 os_log("JS renderer reported failed render status", log: self.logger, type: .error)
                                 let hasInlineError = (value as? [String: Any])?["hasInlineError"] as? Bool == true
                                 let failureKind: FailureKind = (viewMode == .source) ? .source : .renderer
-                                // Avoid stacking a duplicate native IncidentNotice with a second incident ID
-                                // when the renderer already mounted its localized, disclosed error surface
-                                // and registered its inline feedback controls for this generation (H8-25).
+                                // Promote staged scope ONLY if the renderer mounted its inline error surface for it;
+                                // otherwise discard staged scope so previous controls stay intact (H9-10).
+                                if hasInlineError {
+                                    self.commitDOMGeneration(feedbackGeneration)
+                                } else {
+                                    self.errorRegistry.discardStagedDocument(generation: feedbackGeneration)
+                                }
                                 if !hasInlineError || !self.errorRegistry.hasRendererIncident(kind: failureKind) {
                                     self.showFailure(failureKind)
                                 }
                                 for cb in ownedCompletions { cb(false) }
                                 return
                             }
+                            self.commitDOMGeneration(feedbackGeneration)
+                            self.lastCommittedContentByURL = (url: fileURL, content: content)
                             self.lastCommittedNativeGeneration = capturedRequestedGen
                             self.themeUpdateSequence &+= 1
                             self.inFlightThemeTarget = nil
                             self.requestedThemeTarget = nil
                             self.lastAppliedThemeTarget = ResolvedThemeTarget(mode: appearanceMode, resolvedTheme: capturedTheme)
+                            // Adopt the exact reading-snapshot zoom passed to this render so native PDF default
+                            // agrees with the restored visual zoom even before a JS save arrives (H9-08).
+                            if let snapshotZoom = renderedSnapshotZoom {
+                                (webView as? NativeMagnifyingWebView)?.adoptReadingZoom(CGFloat(snapshotZoom))
+                            }
                             // Only retire `.reload` notices when this disk reload's read generation supersedes the latest read
                             // so a slow older reload A cannot clear a newer failed reload B's notice or toast success (H12, H5-04).
                             let retiredKinds = RenderExecutionPolicy.retiredNoticeKindsOnRenderCommit(
@@ -1638,7 +1882,7 @@ struct MarkdownWebView: NSViewRepresentable {
                             self.usage.rendered()
                             if let fileURL {
                                 ReadingJourneyBridge.restore(webView, url: fileURL)
-                                self.applyPendingPosition(in: webView, for: fileURL)
+                                self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: resolvedCanonicalPath)
                             }
                             ReadingJourneyBridge.update(webView)
                             let reloadOutcome: Bool? = (effectiveIsDiskReload && effectiveReadGeneration < self.requestedReadGeneration) ? nil : true
@@ -1697,18 +1941,29 @@ struct MarkdownWebView: NSViewRepresentable {
             }
         }
 
-        /// Exposes the theme fast-path state machine for deterministic Light -> Dark -> Light regression tests (H8-03).
+        /// Promotes a staged feedback scope once the replacement DOM commits (H9-10).
+        private func commitDOMGeneration(_ generation: String) {
+            let promoted = errorRegistry.commitStagedDocument(generation: generation)
+            if promoted {
+                diagramExportBridge.retireNotices(forScopeChangedTo: generation)
+            }
+        }
+
+        /// Exposes the theme fast-path state machine for deterministic Light -> Dark -> Light regression tests (H8-03, B9-06).
         internal func seedCommittedRenderForThemeTesting(webView: WKWebView, content: String, fileURL: URL?, appearanceMode: AppearanceMode, resolvedTheme: String) {
             isWebViewLoaded = true
             currentFileURL = fileURL
             lastRenderedContent = content
+            lastCommittedContentByURL = (url: fileURL, content: content)
             lastRenderedFileURL = fileURL
             lastViewMode = .preview
             lastAppearanceMode = appearanceMode
             lastRenderedTruncated = false
             modelIsTruncated = false
             diskIsTruncated = nil
-            let currentUILanguage = AppearancePreference.shared.uiLanguage
+            requestedNativeGeneration = max(1, requestedNativeGeneration)
+            lastCommittedNativeGeneration = requestedNativeGeneration
+            let currentUILanguage = appearancePreferences.uiLanguage
             lastRenderedFeatures = RenderFeatureConfiguration(
                 fontSize: lastBaseFontSize,
                 mermaid: lastEnableMermaid,
@@ -1726,6 +1981,10 @@ struct MarkdownWebView: NSViewRepresentable {
             requestedThemeTarget = nil
             inFlightThemeTarget = nil
         }
+
+        internal var hasPendingThemeUpdateForTesting: Bool { hasPendingThemeUpdate }
+        internal var lastCommittedContentForTesting: (url: URL?, content: String)? { lastCommittedContentByURL }
+        internal func handleDOMCommittedForTesting(generation: String) { commitDOMGeneration(generation) }
 
         internal var appliedThemeForTesting: (mode: AppearanceMode, resolvedTheme: String)? {
             lastAppliedThemeTarget.map { ($0.mode, $0.resolvedTheme) }
@@ -1812,12 +2071,19 @@ struct MarkdownWebView: NSViewRepresentable {
         
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard RendererBridgePolicy.accepts(message) else { return }
+            if message.name == "domCommitted" {
+                if let body = message.body as? [String: Any],
+                   let generation = body["generation"] as? String, !generation.isEmpty {
+                    commitDOMGeneration(generation)
+                }
+                return
+            }
             if message.name == "diagramAction" {
                 let generation=errorRegistry.scope.uuidString
                 diagramExportBridge.handle(message,generation:generation,fileURL:currentFileURL,quickLook:false,isCurrent:{[weak self] in self?.errorRegistry.scope.uuidString==generation},reload:{[weak self] in self?.handleReloadFile()});return
             }
             if message.name == "readingJourney" {ReadingJourneyBridge.handle(message,url:currentFileURL,generation:errorRegistry.scope.uuidString,allowNavigation:true);return}
-            if message.name == "blockCopy" { blockCopyBridge.handle(message, generation: errorRegistry.scope.uuidString, enabled: AppearancePreference.shared.showCopyButtons); return }
+            if message.name == "blockCopy" { blockCopyBridge.handle(message, generation: errorRegistry.scope.uuidString, enabled: appearancePreferences.showCopyButtons); return }
             if message.name == "errorFeedback" { errorRegistry.handle(message.body); return }
             if message.name == "logger", let body = message.body as? String {
                 os_log("JS Log: %{private}@", log: logger, type: .debug, body)
@@ -1830,17 +2096,21 @@ struct MarkdownWebView: NSViewRepresentable {
                     if !isWebViewLoaded {
                         isWebViewLoaded = true
                         if let webView = message.webView as? NativeMagnifyingWebView {
-                            let hasSnapshot = currentFileURL.flatMap { ReadingJourneyStore.shared.state(for: $0) } != nil
+                            let savedSnapshot = currentCanonicalFilePath.flatMap { ReadingJourneyStore.shared.state(canonicalPath: $0) }
+                                ?? currentFileURL.flatMap { ReadingJourneyStore.shared.state(for: $0) }
                             if !hasAppliedInitialZoomReset {
                                 hasAppliedInitialZoomReset = true
-                                let initial = NativeMagnifyingWebView.initialReadingZoom(from: .shared)
-                                if !hasSnapshot {
-                                    webView.readingZoom = initial
+                                let initial = NativeMagnifyingWebView.initialReadingZoom(from: appearancePreferences)
+                                if let savedSnapshot {
+                                    // Adopt the saved reading snapshot's zoom so PDF export defaults match visual zoom (H9-08).
+                                    webView.adoptReadingZoom(CGFloat(savedSnapshot.zoom))
                                 } else {
-                                    webView.adoptReadingZoom(initial)
+                                    webView.readingZoom = initial
                                 }
                                 os_log("🔵 Initial readingZoom restored to %.2f at rendererReady", log: logger, type: .debug, webView.readingZoom)
-                            } else if !hasSnapshot {
+                            } else if let savedSnapshot {
+                                webView.adoptReadingZoom(CGFloat(savedSnapshot.zoom))
+                            } else {
                                 // Re-sync current window zoom into freshly reloaded JS runtime after retryPreview / reload (H5-02).
                                 let currentZoom = webView.readingZoom
                                 webView.readingZoom = currentZoom
@@ -1870,7 +2140,8 @@ struct MarkdownWebView: NSViewRepresentable {
                 lastCommittedNativeGeneration: lastCommittedNativeGeneration,
                 isFileReadInFlight: isFileReadInFlight,
                 hasPendingReloadWhileReading: pendingReloadWhileReading,
-                hasDeferredRenderAfterPDFExport: deferredRenderAfterPDFExport != nil
+                hasDeferredRenderAfterPDFExport: deferredRenderAfterPDFExport != nil,
+                hasPendingThemeUpdate: hasPendingThemeUpdate
             ) else {
                 completion(.failure(.documentChanged))
                 return
@@ -1881,6 +2152,7 @@ struct MarkdownWebView: NSViewRepresentable {
             let capturedURL = currentFileURL
             let capturedGen = requestedNativeGeneration
             let capturedReadGen = requestedReadGeneration
+            let capturedThemeSeq = themeUpdateSequence
             let capturedExportInvalidation = exportInvalidationVersion.current
             let invalidationCounter = exportInvalidationVersion
             webView.callAsyncJavaScript(RendererExportPreparation.htmlPackageScript, arguments: [:], in: nil, in: .page) { [weak self, weak webView] outcome in
@@ -1892,6 +2164,8 @@ struct MarkdownWebView: NSViewRepresentable {
                       self.errorRegistry.scope == capturedScope,
                       self.requestedNativeGeneration == capturedGen,
                       self.lastCommittedNativeGeneration == capturedGen,
+                      self.themeUpdateSequence == capturedThemeSeq,
+                      !self.hasPendingThemeUpdate,
                       !self.isFileReadInFlight,
                       !self.pendingReloadWhileReading,
                       self.deferredRenderAfterPDFExport == nil,
@@ -1953,6 +2227,8 @@ struct MarkdownWebView: NSViewRepresentable {
                                   self.errorRegistry.scope == capturedScope,
                                   self.requestedNativeGeneration == capturedGen,
                                   self.lastCommittedNativeGeneration == capturedGen,
+                                  self.themeUpdateSequence == capturedThemeSeq,
+                                  !self.hasPendingThemeUpdate,
                                   !self.isFileReadInFlight,
                                   !self.pendingReloadWhileReading,
                                   self.deferredRenderAfterPDFExport == nil,
@@ -1983,7 +2259,8 @@ struct MarkdownWebView: NSViewRepresentable {
                 lastCommittedNativeGeneration: lastCommittedNativeGeneration,
                 isFileReadInFlight: isFileReadInFlight,
                 hasPendingReloadWhileReading: pendingReloadWhileReading,
-                hasDeferredRenderAfterPDFExport: deferredRenderAfterPDFExport != nil
+                hasDeferredRenderAfterPDFExport: deferredRenderAfterPDFExport != nil,
+                hasPendingThemeUpdate: hasPendingThemeUpdate
             ) else {
                 showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() })
                 return
@@ -1992,10 +2269,11 @@ struct MarkdownWebView: NSViewRepresentable {
             isExportingPDF = true
             nextExportAttemptSequence &+= 1
             let pdfAttemptSeq = nextExportAttemptSequence
-            let resolvedSize = fontSize ?? (AppearancePreference.shared.baseFontSize * ((webView as? NativeMagnifyingWebView)?.readingZoom ?? 1))
+            let resolvedSize = fontSize ?? (appearancePreferences.baseFontSize * ((webView as? NativeMagnifyingWebView)?.readingZoom ?? 1))
             let exportScope = errorRegistry.scope
             let exportGen = requestedNativeGeneration
             let exportReadGen = requestedReadGeneration
+            let exportThemeSeq = themeUpdateSequence
             let exportFileURL = currentFileURL
             let frozenSettings = ErrorFeedback.preferenceProvider().diagnosticSettings
             webView.callAsyncJavaScript(RendererExportPreparation.pdfScript, arguments: ["fontSize": resolvedSize], in: nil, in: .page) { [weak self, weak webView] result in
@@ -2016,6 +2294,8 @@ struct MarkdownWebView: NSViewRepresentable {
                 guard self.errorRegistry.scope == exportScope,
                       self.requestedNativeGeneration == exportGen,
                       self.lastCommittedNativeGeneration == exportGen,
+                      self.themeUpdateSequence == exportThemeSeq,
+                      !self.hasPendingThemeUpdate,
                       !self.isFileReadInFlight,
                       !self.pendingReloadWhileReading,
                       self.requestedReadGeneration == exportReadGen else {
@@ -2039,19 +2319,19 @@ struct MarkdownWebView: NSViewRepresentable {
                 switch preparation {
                 case .mathematics:
                     self.finishPDFExportLifecycle()
-                    self.showExportBlockerFailure(.exportPDF, blocker: .math, scope: exportScope)
+                    self.showExportBlockerFailure(.exportPDF, blocker: .math, scope: exportScope, attemptSequence: pdfAttemptSeq)
                 case .diagram(let engine):
                     self.finishPDFExportLifecycle()
-                    self.showExportBlockerFailure(.exportPDF, blocker: DiagramBlockerEngine.failureKind(for: engine), stage: "export-diagram", scope: exportScope)
+                    self.showExportBlockerFailure(.exportPDF, blocker: DiagramBlockerEngine.failureKind(for: engine), stage: "export-diagram", scope: exportScope, attemptSequence: pdfAttemptSeq)
                 case .image:
                     self.finishPDFExportLifecycle()
-                    self.showExportBlockerFailure(.exportPDF, blocker: .images, stage: "export-image", scope: exportScope)
+                    self.showExportBlockerFailure(.exportPDF, blocker: .images, stage: "export-image", scope: exportScope, attemptSequence: pdfAttemptSeq)
                 case .timeout:
                     self.finishPDFExportLifecycle()
-                    self.showExportBlockerFailure(.exportPDF, blocker: .renderer, stage: "export-timeout", scope: exportScope)
+                    self.showExportBlockerFailure(.exportPDF, blocker: .renderer, stage: "export-timeout", scope: exportScope, attemptSequence: pdfAttemptSeq)
                 case .renderFailed:
                     self.finishPDFExportLifecycle()
-                    self.showFailure(.renderer, recoveryTitle: "Reload", recovery: { [weak self] in self?.handleReloadFile() })
+                    self.showFailure(.renderer, recoveryTitle: "Reload", recovery: { [weak self] in self?.handleReloadFile() }, attemptSequence: pdfAttemptSeq)
                 case .ready, .readyPackage:
                     self.runPrintOperation(
                         webView: webView,
@@ -2076,6 +2356,78 @@ struct MarkdownWebView: NSViewRepresentable {
             }
         }
 
+        /// Owns terminal PDF failure delivery independently of coordinator lifetime or document switches
+        /// so delayed PDF failures never disappear on close or retry the wrong document B (H9-11).
+        internal static func deliverTerminalPDFOutcome(
+            succeeded: Bool,
+            destinationName: String,
+            expectedFileURL: URL?,
+            exportScope: UUID,
+            frozenSettings: [String: Any],
+            attemptSequence: UInt64,
+            coordinator: Coordinator?,
+            reopenOriginalDocument: ((URL) -> Void)? = nil
+        ) {
+            if let coordinator {
+                coordinator.finishPDFExportLifecycle()
+            }
+            if succeeded {
+                os_log("Exported PDF to: %{private}@", log: OSLog(subsystem: "com.markdownquicklook.app", category: "MarkdownWebView"), type: .default, destinationName)
+                if let coordinator, coordinator.currentFileURL == expectedFileURL {
+                    coordinator.retireExportNotices(kind: .exportPDF, upToAttempt: attemptSequence)
+                }
+                return
+            }
+            os_log("exportPDF: NSPrintOperation failed", log: OSLog(subsystem: "com.markdownquicklook.app", category: "MarkdownWebView"), type: .error)
+            let incident = ErrorFeedback.capture(
+                .exportPDF,
+                scope: exportScope,
+                stage: "print-pdf",
+                settingsOverrides: frozenSettings
+            )
+            if let coordinator,
+               let view = coordinator.currentWebView,
+               coordinator.currentFileURL == expectedFileURL,
+               coordinator.errorRegistry.scope == exportScope {
+                IncidentNotice.attach(
+                    to: view,
+                    incident: incident,
+                    recoveryTitle: "Choose Another Folder",
+                    recovery: { [weak coordinator] in
+                        // Re-verify original document & scope at click time so retry NEVER exports B (H9-11).
+                        guard let coordinator,
+                              coordinator.currentFileURL == expectedFileURL,
+                              coordinator.errorRegistry.scope == exportScope else {
+                            if let expectedFileURL {
+                                if let reopenOriginalDocument {
+                                    reopenOriginalDocument(expectedFileURL)
+                                } else {
+                                    NSDocumentController.shared.openDocument(withContentsOf: expectedFileURL, display: true) { _, _, _ in }
+                                }
+                            }
+                            return
+                        }
+                        coordinator.handleExportPDF()
+                    },
+                    attemptSequence: attemptSequence
+                )
+            } else {
+                // Coordinator was released or switched to another document: surface failure directly
+                // and offer reopening the original document rather than exporting the new active document (H9-11).
+                let recoveryTitle: String? = expectedFileURL != nil ? "Open in FluxMarkdown" : nil
+                let recoveryAction: (() -> Void)? = expectedFileURL.map { url in
+                    {
+                        if let reopenOriginalDocument {
+                            reopenOriginalDocument(url)
+                        } else {
+                            NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, _ in }
+                        }
+                    }
+                }
+                ErrorFeedback.present(incident, recoveryTitle: recoveryTitle, recovery: recoveryAction)
+            }
+        }
+
         private func runPrintOperation(
             webView: WKWebView,
             to destinationURL: URL,
@@ -2091,7 +2443,6 @@ struct MarkdownWebView: NSViewRepresentable {
                 return
             }
 
-            let log = self.logger
             let protectedURLs = expectedFileURL.map { [$0] } ?? []
             // Resolve protected input identity off the main thread inside WebRendererHost.exportPDF (H8-06).
             WebRendererHost.exportPDF(
@@ -2101,33 +2452,15 @@ struct MarkdownWebView: NSViewRepresentable {
                 protectedInputURLs: protectedURLs,
                 protectedInputIdentity: nil
             ) { [weak self] success in
-                guard let self else { return }
-                self.finishPDFExportLifecycle()
-                if success {
-                    os_log("Exported PDF to: %{private}@", log: log, type: .default, destinationURL.lastPathComponent)
-                    if self.currentFileURL == expectedFileURL {
-                        self.retireExportNotices(kind: .exportPDF, upToAttempt: attemptSequence)
-                    }
-                } else {
-                    os_log("exportPDF: NSPrintOperation failed", log: log, type: .error)
-                    let incident = ErrorFeedback.capture(
-                        .exportPDF,
-                        scope: exportScope,
-                        stage: "print-pdf",
-                        settingsOverrides: frozenSettings
-                    )
-                    if let view = self.currentWebView, self.currentFileURL == expectedFileURL, self.errorRegistry.scope == exportScope {
-                        IncidentNotice.attach(
-                            to: view,
-                            incident: incident,
-                            recoveryTitle: "Choose Another Folder",
-                            recovery: { [weak self] in self?.handleExportPDF() },
-                            attemptSequence: attemptSequence
-                        )
-                    } else {
-                        ErrorFeedback.present(incident, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() })
-                    }
-                }
+                Self.deliverTerminalPDFOutcome(
+                    succeeded: success,
+                    destinationName: destinationURL.lastPathComponent,
+                    expectedFileURL: expectedFileURL,
+                    exportScope: exportScope,
+                    frozenSettings: frozenSettings,
+                    attemptSequence: attemptSequence,
+                    coordinator: self
+                )
             }
         }
 
@@ -2294,6 +2627,11 @@ struct MarkdownWebView: NSViewRepresentable {
                             self.lastKnownFileModificationDate = rev.modificationDate
                             self.hostFileMonitor.updateKnownRevision(rev)
                         }
+                        // Always publish the validated document revision (including encoding-only / BOM-only
+                        // changes and deliberately absent `originalData == nil`) BEFORE the no-rerender
+                        // reconciliation shortcut so Save/Duplicate never serialize stale bytes (H8-04, H9-04).
+                        self.diskIsTruncated = truncated
+                        self.onDiskReload?(newContent, truncated, preservedOriginalData)
                         // If a startup reconciliation read confirms disk bytes already match the displayed/pending content
                         // byte-for-byte (preserving NFC vs NFD distinctions, H6-25), record the verified revision without
                         // forcing a redundant full re-render (H13).
@@ -2304,11 +2642,7 @@ struct MarkdownWebView: NSViewRepresentable {
                             completion?(true)
                             return
                         }
-                        self.diskIsTruncated = truncated
                         self.contentState.receivedDiskText(newContent, for: url)
-                        // Synchronize the owning MarkdownDocument revision with validated text, truncation
-                        // state, and original encoding/BOM bytes (H8-04).
-                        self.onDiskReload?(newContent, truncated, preservedOriginalData)
                         guard let webView = self.currentWebView else { completion?(false); return }
                         // Preserve the latest requested presentation (e.g. Source mode queued before handshake
                         // or during PDF export) rather than reverting to `lastViewMode`.

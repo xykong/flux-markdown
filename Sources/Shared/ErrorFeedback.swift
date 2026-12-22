@@ -41,6 +41,9 @@ final class IncidentDraft {
     var attachmentZipVerified = false
     var lastPreparedResourceDigests: [String: String] = [:]
     var preparedAttachmentJobKey: String?
+    /// Preserves prior unsent notes keyed by job key when My Feedback switches a cached incident to
+    /// a replacement persisted attachment job (H9-33).
+    var archivedUnrelatedJobNotes: [String: String] = [:]
     var restoredUpload = false
     /// Non-empty when a Quick Look handoff requested document material that could not be consumed (Q7-19).
     var handoffMaterialUnavailableNotice: String?
@@ -246,13 +249,23 @@ enum ErrorFeedback {
     private static var windows: [UUID: IncidentReportWindow] = [:]
     private static var drafts: [UUID: IncidentDraft] = [:]
     private static var draftOrder: [UUID] = []
+    /// Shared per-incident monotonic edit sequence unifying GeneralFeedbackDraftStore,
+    /// FeedbackMaterialWindow, and IncidentReportWindow so newer edits across any surface win (H9-35, H9-36).
+    private static var editRevisions: [UUID: UInt64] = [:]
+
+    static func nextEditRevision(for incidentID: UUID) -> UInt64 {
+        let next = (editRevisions[incidentID] ?? 0) &+ 1
+        editRevisions[incidentID] = next
+        return next
+    }
+
     private static func remember(_ incoming: IncidentDraft) -> (draft: IncidentDraft, materialChanged: Bool) {
         if let existing = drafts[incoming.incident.id] {
             if existing !== incoming {
                 if incoming.explicitMaterialSelection || incoming.materialRevision > existing.materialRevision {
                     // Explicit new material revision replaces attachment fields and invalidates prior consent & packages.
                     // Track note edits separately from diagnostics inclusion/redaction so explicit diagnostics opt-out
-                    // from the materials window is never lost just because review-panel notes are newer (H02).
+                    // from the materials window is never lost just because review-panel notes are newer (H02, H9-35, H9-36).
                     existing.materialContext = incoming.materialContext
                     existing.attachmentResources = incoming.attachmentResources
                     existing.includeDocument = incoming.includeDocument
@@ -261,13 +274,14 @@ enum ErrorFeedback {
                         existing.textEditRevision = incoming.textEditRevision
                     }
                     let diagnosticsShouldApply: Bool
-                    if incoming.explicitDiagnosticsChoice && !incoming.includeDiagnostics {
-                        // Explicit exclusion in the new handoff always wins over older enabled state.
+                    if incoming.diagnosticsEditRevision > existing.diagnosticsEditRevision {
                         diagnosticsShouldApply = true
-                    } else if incoming.diagnosticsEditRevision > existing.diagnosticsEditRevision {
+                    } else if incoming.diagnosticsEditRevision < existing.diagnosticsEditRevision {
+                        diagnosticsShouldApply = false
+                    } else if incoming.explicitDiagnosticsChoice && !incoming.includeDiagnostics {
+                        // Explicit exclusion in the new handoff always wins on equal revision.
                         diagnosticsShouldApply = true
-                    } else if incoming.diagnosticsEditRevision == existing.diagnosticsEditRevision &&
-                                (incoming.explicitDiagnosticsChoice || !existing.explicitDiagnosticsChoice) {
+                    } else if incoming.explicitDiagnosticsChoice || !existing.explicitDiagnosticsChoice {
                         diagnosticsShouldApply = true
                     } else {
                         diagnosticsShouldApply = false
@@ -286,10 +300,44 @@ enum ErrorFeedback {
                     existing.attachmentURL = nil
                     existing.attachmentFingerprint = nil
                     existing.attachmentZipSHA256 = nil
+                    existing.attachmentZipVerified = false
                     existing.lastPreparedResourceDigests = [:]
                     existing.preparedAttachmentJobKey = nil
                     existing.uploadedAttachment = nil
                     existing.uploadedAttachmentReference = nil
+                    return (existing, true)
+                }
+                // H9-33: Reviewing a replacement attachment job (different verified `preparedAttachmentJobKey`)
+                // must never display stale cached job A; preserve A's prior notes separately, adopt B's
+                // verified material/notes/privacy defaults, and invalidate prior consent.
+                if let incomingKey = incoming.preparedAttachmentJobKey,
+                   incomingKey != existing.preparedAttachmentJobKey {
+                    let priorBucket = existing.preparedAttachmentJobKey ?? "cached"
+                    if !existing.notes.isEmpty && existing.notes != incoming.notes {
+                        existing.archivedUnrelatedJobNotes[priorBucket] = existing.notes
+                    }
+                    existing.materialContext = incoming.materialContext
+                    existing.attachmentResources = incoming.attachmentResources
+                    existing.notes = incoming.notes
+                    existing.textEditRevision = incoming.textEditRevision
+                    existing.includeDiagnostics = incoming.includeDiagnostics
+                    existing.customDiagnostics = incoming.customDiagnostics
+                    existing.diagnosticsEditRevision = incoming.diagnosticsEditRevision
+                    existing.explicitDiagnosticsChoice = incoming.explicitDiagnosticsChoice
+                    existing.requiresDiagnosticsReview = incoming.requiresDiagnosticsReview
+                    existing.includeDocument = incoming.includeDocument
+                    existing.shareAttachment = incoming.shareAttachment
+                    existing.attachmentURL = incoming.attachmentURL
+                    existing.attachmentFingerprint = incoming.attachmentFingerprint
+                    existing.attachmentZipSHA256 = incoming.attachmentZipSHA256
+                    existing.attachmentZipVerified = incoming.attachmentZipVerified
+                    existing.lastPreparedResourceDigests = incoming.lastPreparedResourceDigests
+                    existing.preparedAttachmentJobKey = incomingKey
+                    existing.restoredUpload = incoming.restoredUpload
+                    existing.uploadedAttachment = incoming.uploadedAttachment
+                    existing.uploadedAttachmentReference = incoming.uploadedAttachmentReference
+                    existing.explicitMaterialSelection = false
+                    existing.materialRevision &+= 1
                     return (existing, true)
                 }
                 existing.includeDiagnostics = existing.includeDiagnostics && incoming.includeDiagnostics
@@ -318,11 +366,11 @@ enum ErrorFeedback {
     /// Caches user-edited notes and diagnostics toggle from Review Feedback so closing an outer
     /// alert or taking a recovery action never discards edited notes (H7-17).
     static func rememberEditedDraft(_ incoming: IncidentDraft) {
-        incoming.textEditRevision &+= 1
+        incoming.textEditRevision = max(incoming.textEditRevision, nextEditRevision(for: incoming.incident.id))
         if let existing = drafts[incoming.incident.id] {
             if existing !== incoming {
                 existing.notes = incoming.notes
-                existing.textEditRevision = max(existing.textEditRevision &+ 1, incoming.textEditRevision)
+                existing.textEditRevision = max(existing.textEditRevision, incoming.textEditRevision)
                 existing.includeDiagnostics = incoming.includeDiagnostics
                 existing.explicitDiagnosticsChoice = existing.explicitDiagnosticsChoice || incoming.explicitDiagnosticsChoice
                 existing.diagnosticsEditRevision = max(existing.diagnosticsEditRevision, incoming.diagnosticsEditRevision)

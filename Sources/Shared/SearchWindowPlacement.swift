@@ -50,26 +50,39 @@ final class DocumentWindowPlacementStore {
     private let lock = NSLock()
     private var items: [String: (UUID, SearchWindowPlacement)] = [:]
     private var order: [String] = []
-    private func key(_ url: URL) -> String { url.standardizedFileURL.resolvingSymlinksInPath().path }
-    @discardableResult func set(_ placement: SearchWindowPlacement, for url: URL) -> UUID {
+    private func resolveKey(_ url: URL, canonicalPath: String?) -> String {
+        canonicalPath ?? url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+    var hasPendingPlacements: Bool {
         lock.lock(); defer { lock.unlock() }
-        let path = key(url), id = UUID()
+        return !items.isEmpty
+    }
+    @discardableResult func set(_ placement: SearchWindowPlacement, for url: URL, canonicalPath: String? = nil) -> UUID {
+        // Resolve symlinks outside the lock so slow volumes never stall lock holders (H9-14).
+        let path = resolveKey(url, canonicalPath: canonicalPath)
+        lock.lock(); defer { lock.unlock() }
+        let id = UUID()
         items[path] = (id, placement); order.removeAll { $0 == path }; order.append(path)
         while order.count > 100 { items.removeValue(forKey: order.removeFirst()) }
         return id
     }
-    func peekID(for url: URL) -> UUID? {
+    func peekID(for url: URL, canonicalPath: String? = nil) -> UUID? {
+        guard hasPendingPlacements else { return nil }
+        let path = resolveKey(url, canonicalPath: canonicalPath)
         lock.lock(); defer { lock.unlock() }
-        return items[key(url)]?.0
+        return items[path]?.0
     }
-    func consume(for url: URL) -> SearchWindowPlacement? {
+    func consume(for url: URL, canonicalPath: String? = nil) -> SearchWindowPlacement? {
+        guard hasPendingPlacements else { return nil }
+        let path = resolveKey(url, canonicalPath: canonicalPath)
         lock.lock(); defer { lock.unlock() }
-        let path = key(url); order.removeAll { $0 == path }
+        order.removeAll { $0 == path }
         return items.removeValue(forKey: path)?.1
     }
-    func discard(for url: URL, id: UUID) {
+    func discard(for url: URL, id: UUID, canonicalPath: String? = nil) {
+        guard hasPendingPlacements else { return }
+        let path = resolveKey(url, canonicalPath: canonicalPath)
         lock.lock(); defer { lock.unlock() }
-        let path = key(url)
         guard items[path]?.0 == id else { return }
         items.removeValue(forKey: path); order.removeAll { $0 == path }
     }

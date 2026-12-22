@@ -238,6 +238,20 @@ final class SettingsHistoryStore {
         }
     }
 
+    /// Flushes pending settings history writes off the main thread (H9-38).
+    func flushAsync(completion: (() -> Void)? = nil) {
+        queue.async { [weak self] in
+            guard let self else {
+                if let completion { DispatchQueue.main.async(execute: completion) }
+                return
+            }
+            self.scheduled?.cancel()
+            self.scheduled = nil
+            self.writeUnsafe()
+            if let completion { DispatchQueue.main.async(execute: completion) }
+        }
+    }
+
     /// Returns a consistent in-memory snapshot merging any pending debounced slider edits
     /// without forcing synchronous disk I/O or breaking slider coalescing (H5-13).
     func snapshot() -> SettingsHistorySnapshot {
@@ -249,6 +263,25 @@ final class SettingsHistoryStore {
                 copy.events = Array(copy.events.suffix(200))
             }
             return copy
+        }
+    }
+
+    /// Clears persisted settings history off the main thread so disk I/O never blocks UI interaction (H9-38).
+    func clearAsync(settings: [String: Any], completion: @escaping (Bool) -> Void) {
+        let sanitized = DiagnosticSettings.sanitize(settings)
+        queue.async { [weak self] in
+            guard let self else {
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+            self.scheduled?.cancel()
+            self.scheduled = nil
+            self.pending = [:]
+            self.unreadableExistingFile = false
+            self.state = SettingsHistorySnapshot()
+            self.state.knownSettings = sanitized
+            let ok = self.writeUnsafe(forceReset: true)
+            DispatchQueue.main.async { completion(ok) }
         }
     }
 

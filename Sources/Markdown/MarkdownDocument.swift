@@ -123,10 +123,26 @@ struct MarkdownDocument: FileDocument {
         originalData = loaded.originalData
     }
 
+    /// Test hook invoked immediately after capturing the single atomic overlay snapshot in `serializedData()` (H9-01).
+    var afterOverlaySnapshotForTesting: (() -> Void)?
+
     func serializedData() throws -> Data {
-        let effectiveTruncated = reloadOverlay.current?.isTruncated ?? isTruncated
-        let effectiveOriginalData = reloadOverlay.current != nil ? reloadOverlay.current?.originalData : originalData
-        let effectiveSourceText = reloadOverlay.current?.text ?? text
+        // Read `reloadOverlay.current` ONCE atomically so concurrent disk reloads can never mix
+        // `isTruncated` from one revision with `originalData`/`text` from another (H9-01).
+        let overlay = reloadOverlay.current
+        afterOverlaySnapshotForTesting?()
+        let effectiveTruncated: Bool
+        let effectiveOriginalData: Data?
+        let effectiveSourceText: String
+        if let overlay {
+            effectiveTruncated = overlay.isTruncated
+            effectiveOriginalData = overlay.originalData
+            effectiveSourceText = overlay.text
+        } else {
+            effectiveTruncated = isTruncated
+            effectiveOriginalData = originalData
+            effectiveSourceText = text
+        }
         if effectiveTruncated && effectiveOriginalData == nil {
             throw CocoaError(.fileWriteNoPermission)
         }

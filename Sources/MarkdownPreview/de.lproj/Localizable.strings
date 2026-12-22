@@ -247,7 +247,7 @@
 
 "Report copied." = "Bericht kopiert.";
 "Could not copy the report. Select the text or save it instead." = "Der Bericht konnte nicht kopiert werden. Markieren Sie den Text oder speichern Sie ihn stattdessen.";
-"Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing." = "Der Anhang stimmt nicht mit der geprüften Datei überein. Löschen Sie ihn oder bereiten Sie ihn erneut vor, bevor Sie fortfahren.";
+"The attachment package does not match the reviewed file. Delete it or prepare it again before continuing." = "Das Anhangspaket stimmt nicht mit der geprüften Datei überein. Löschen Sie es oder bereiten Sie es erneut vor, bevor Sie fortfahren.";
 
 "Report an Issue" = "Problem melden";
 "Review your report before continuing. The summary will be sent to GitHub; submitted issues are public." = "Prüfen Sie den Bericht. Die Zusammenfassung wird an GitHub gesendet; eingereichte Meldungen sind öffentlich.";

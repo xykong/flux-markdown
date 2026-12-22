@@ -7,6 +7,7 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
     enum Outcome: Equatable {
         case passed
         case unconfirmed
+        case evidenceUnavailable
         case setupFailed
         case cancelled
         case alreadyRunning
@@ -23,12 +24,18 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
     private var generation = UUID()
     private var completion: ((Outcome) -> Void)?
     private var attempts = 0
+    private var completedQueryCount = 0
+    private var lastQueryFailureStatus: Int32?
     private var isProgrammaticClose = false
 
     /// Test-injectable UserDefaults store so tests never write `quickLookLastProbe*` into `UserDefaults.standard`.
     var defaultsStoreForTesting: UserDefaults?
     /// Test-injectable poll runner `(token, nonce, startDate, completion)` for deterministic cancellation/outcome tests (H7-23).
     var pollRunnerForTesting: ((String, String, Date, @escaping (Bool) -> Void) -> Void)?
+    /// Test-injectable `log show` runner returning `RegistrationCommandResult` to test failed vs empty evidence queries (H9-42).
+    var logQueryRunnerForTesting: (([String]) -> RegistrationCommandResult)?
+    /// Test-injectable poll delay (defaults to 2.0s; lowered in tests for fast deterministic verification).
+    var pollDelayForTesting: TimeInterval?
 
     private var defaultsStore: UserDefaults { defaultsStoreForTesting ?? .standard }
 
@@ -61,6 +68,8 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         runStartDate = Date()
         token = probeToken.uuidString
         attempts = 0
+        completedQueryCount = 0
+        lastQueryFailureStatus = nil
         do {
             // Use an exclusive per-run directory keyed by internal runID so concurrent runs
             // with the same caller-supplied probeToken never share or delete each other's files.
@@ -148,10 +157,16 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         startFormatter.locale = Locale(identifier: "en_US_POSIX")
         startFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
         let startArg = startFormatter.string(from: startDate.addingTimeInterval(-1))
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
-            let result = QuickLookRegistration.run("/usr/bin/log", ["show", "--start", startArg, "--style", "json", "--predicate",
-                "subsystem == 'com.markdownquicklook.app' AND eventMessage CONTAINS '\(token)' AND eventMessage CONTAINS '\(nonce)'"])
-            let success = result.status == 0 && QuickLookProbeEvidence.rendered(
+        let queryRunner = logQueryRunnerForTesting ?? { args in
+            QuickLookRegistration.run("/usr/bin/log", args)
+        }
+        let delay = pollDelayForTesting ?? 2.0
+        let args = ["show", "--start", startArg, "--style", "json", "--predicate",
+                    "subsystem == 'com.markdownquicklook.app' AND eventMessage CONTAINS '\(token)' AND eventMessage CONTAINS '\(nonce)'"]
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
+            let result = queryRunner(args)
+            let queryCompleted = (result.status == 0)
+            let success = queryCompleted && QuickLookProbeEvidence.rendered(
                 in: result.output,
                 token: token,
                 version: version,
@@ -162,10 +177,21 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             )
             DispatchQueue.main.async {
                 guard generation == self.generation, self.completion != nil else { return }
-                if success { self.finish(.passed) }
-                else if self.attempts >= 8 { self.finish(.unconfirmed) }
-                else if self.window?.isVisible != true { self.cancelFromUserClose() }
-                else { self.poll() }
+                if queryCompleted {
+                    self.completedQueryCount += 1
+                } else {
+                    self.lastQueryFailureStatus = result.status
+                }
+                if success {
+                    self.finish(.passed)
+                } else if self.attempts >= 8 {
+                    // Distinguish failed `log show` queries from a completed check with no matching marker (H9-42).
+                    self.finish(self.completedQueryCount > 0 ? .unconfirmed : .evidenceUnavailable)
+                } else if self.window?.isVisible != true {
+                    self.cancelFromUserClose()
+                } else {
+                    self.poll()
+                }
             }
         }
     }
@@ -205,11 +231,31 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             case .alreadyRunning, .cancelled:
                 return
             case .setupFailed:
-                let incident = ErrorFeedback.capture(.quickLook, stage: "self-test-setup")
+                let incident = ErrorFeedback.capture(.quickLook, reason: .resourceUnavailable, stage: "self-test-setup")
+                let guidance = NSLocalizedString(
+                    "The Quick Look self-test could not create its fixture or preview window. Verify FluxMarkdown is installed in Applications and try again.",
+                    comment: "QuickLook self-test setup failure guidance"
+                )
                 if let presentFailure {
                     presentFailure(incident)
                 } else {
-                    ErrorFeedback.present(incident, recoveryTitle: "Try Again", recovery: { self.show() })
+                    ErrorFeedback.present(incident, guidance: guidance, recoveryTitle: "Try Again", recovery: { self.show() })
+                }
+            case .evidenceUnavailable:
+                let queryError: Error? = self.lastQueryFailureStatus.map { code in
+                    if code == -15 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)) }
+                    if code == -1 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT)) }
+                    return NSError(domain: "other", code: Int(code))
+                }
+                let incident = ErrorFeedback.capture(.quickLook, error: queryError, reason: .operationFailed, stage: "self-test-log-unavailable")
+                let guidance = NSLocalizedString(
+                    "FluxMarkdown could not query macOS Quick Look logs to verify rendering. Test Quick Look manually by selecting a Markdown file in Finder and pressing Space.",
+                    comment: "QuickLook self-test evidence unavailable guidance"
+                )
+                if let presentFailure {
+                    presentFailure(incident)
+                } else {
+                    ErrorFeedback.present(incident, guidance: guidance, recoveryTitle: "Try Again", recovery: { self.show() })
                 }
             case .unconfirmed:
                 let incident = ErrorFeedback.capture(.quickLook, stage: "self-test-unconfirmed")

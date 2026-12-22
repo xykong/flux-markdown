@@ -7,10 +7,12 @@ struct WindowAccessor: NSViewRepresentable {
     var onWindowAttached: ((NSWindow) -> Void)? = nil
     private final class DeferredPlacementBinding: NSObject {
         let url: URL
+        let canonicalPath: String?
         let id: UUID
         weak var store: DocumentWindowPlacementStore?
-        init(url: URL, id: UUID, store: DocumentWindowPlacementStore) {
+        init(url: URL, canonicalPath: String?, id: UUID, store: DocumentWindowPlacementStore) {
             self.url = url
+            self.canonicalPath = canonicalPath
             self.id = id
             self.store = store
         }
@@ -22,11 +24,11 @@ struct WindowAccessor: NSViewRepresentable {
     private static let programmaticFrameWindows = NSHashTable<NSWindow>.weakObjects()
     private static let deferredSearchPlacements = NSMapTable<NSWindow, DeferredPlacementBinding>(keyOptions: .weakMemory, valueOptions: .strongMemory)
 
-    /// Discards any unconsumed deferred search placement owned by `window` when it closes (H6-22).
+    /// Discards any unconsumed deferred search placement owned by `window` when it closes or changes document (H6-22, H9-06).
     static func clearDeferredSearchPlacement(for window: NSWindow) {
         guard let binding = deferredSearchPlacements.object(forKey: window) else { return }
         deferredSearchPlacements.removeObject(forKey: window)
-        binding.store?.discard(for: binding.url, id: binding.id)
+        binding.store?.discard(for: binding.url, id: binding.id, canonicalPath: binding.canonicalPath)
     }
 
     static func invalidatePendingFrameApplications(for window: NSWindow) {
@@ -177,13 +179,25 @@ struct WindowAccessor: NSViewRepresentable {
                 Self.applyDefaultFrame(to: window)
             }
             // Start observing changes
+            context.coordinator.currentFileURL = fileURL
             context.coordinator.monitor(window: window, startupPhase: startupPhase)
         }
         return view
     }
     
     func updateNSView(_ nsView: WindowObservingView, context: Context) {
-        if let fileURL, let window = nsView.window { Self.applyPendingSearchPlacement(to: window, for: fileURL) }
+        let previousURL = context.coordinator.currentFileURL
+        context.coordinator.currentFileURL = fileURL
+        if let window = nsView.window {
+            if previousURL != fileURL,
+               let binding = Self.deferredSearchPlacements.object(forKey: window),
+               binding.url != fileURL {
+                Self.clearDeferredSearchPlacement(for: window)
+            }
+            if let fileURL {
+                Self.applyPendingSearchPlacement(to: window, for: fileURL)
+            }
+        }
     }
 
     static func dismantleNSView(_ nsView: WindowObservingView, coordinator: Coordinator) {
@@ -195,20 +209,44 @@ struct WindowAccessor: NSViewRepresentable {
     static func applyPendingSearchPlacement(
         to window: NSWindow,
         for url: URL,
+        canonicalPath: String? = nil,
         store: DocumentWindowPlacementStore = .shared,
         fullScreenContextProvider: ((NSWindow) -> Bool)? = nil,
         multiTabContextProvider: ((NSWindow) -> Bool)? = nil,
         screensProvider: (() -> [SearchWindowPlacement.Screen])? = nil
     ) -> CGRect? {
+        // If this window previously held a deferred placement for a DIFFERENT document (e.g. rename A -> B),
+        // discard A's (URL, ID) conditionally from the global store before dropping or replacing it (H9-06).
+        if let existingBinding = deferredSearchPlacements.object(forKey: window) {
+            let sameTarget: Bool
+            if let existingCanon = existingBinding.canonicalPath, let canonicalPath {
+                sameTarget = (existingCanon == canonicalPath)
+            } else {
+                sameTarget = (existingBinding.url.standardizedFileURL == url.standardizedFileURL)
+            }
+            if !sameTarget {
+                deferredSearchPlacements.removeObject(forKey: window)
+                existingBinding.store?.discard(
+                    for: existingBinding.url,
+                    id: existingBinding.id,
+                    canonicalPath: existingBinding.canonicalPath
+                )
+            }
+        }
+        // Fast O(1) path: avoid any filesystem symlink resolution on the UI thread when no placement is queued (H9-14).
+        guard store.hasPendingPlacements else {
+            clearDeferredSearchPlacement(for: window)
+            return nil
+        }
         let isFullScreen = fullScreenContextProvider ?? isInFullScreenContext
         let isMultiTab = multiTabContextProvider ?? isInMultiTabGroup
         // Do NOT consume or report `.restoring` when the target window cannot be moved
         // (full-screen or part of an existing multi-tab group, H5-17), but bind the pending
-        // request ID to this window's lifecycle so closing it discards the stale placement (H6-22).
+        // request ID to this window's lifecycle so closing or switching documents discards it (H6-22, H9-06).
         guard !isFullScreen(window), !isMultiTab(window) else {
-            if let pendingID = store.peekID(for: url) {
+            if let pendingID = store.peekID(for: url, canonicalPath: canonicalPath) {
                 deferredSearchPlacements.setObject(
-                    DeferredPlacementBinding(url: url, id: pendingID, store: store),
+                    DeferredPlacementBinding(url: url, canonicalPath: canonicalPath, id: pendingID, store: store),
                     forKey: window
                 )
             }
@@ -218,9 +256,9 @@ struct WindowAccessor: NSViewRepresentable {
             guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
             return .init(id: id.uint32Value, visibleFrame: screen.visibleFrame)
         }
-        guard let placement = store.consume(for: url),
+        guard let placement = store.consume(for: url, canonicalPath: canonicalPath),
               let frame = placement.fittedFrame(screens: screens) else {
-            deferredSearchPlacements.removeObject(forKey: window)
+            clearDeferredSearchPlacement(for: window)
             return nil
         }
         deferredSearchPlacements.removeObject(forKey: window)
@@ -371,6 +409,7 @@ struct WindowAccessor: NSViewRepresentable {
         }
 
         weak var window: NSWindow?
+        var currentFileURL: URL?
         var observers: [NSObjectProtocol] = []
         private var startupPhase: StartupPhase = .settled
         private var isFullScreenTransitionInProgress = false
@@ -451,10 +490,27 @@ struct WindowAccessor: NSViewRepresentable {
                 MainActor.assumeIsolated { self?.isFullScreenTransitionInProgress = true }
             })
 
-            observers.append(center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
+            observers.append(center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) { [weak self, weak window] _ in
                 MainActor.assumeIsolated {
                     self?.isFullScreenTransitionInProgress = false
+                    // Reattempt any deferred search placement now that the window left full screen (H9-06).
+                    if let window,
+                       let targetURL = self?.currentFileURL ?? WindowAccessor.deferredSearchPlacements.object(forKey: window)?.url {
+                        let applied = WindowAccessor.applyPendingSearchPlacement(to: window, for: targetURL)
+                        if let applied {
+                            self?.startupPhase = .restoring(targetFrame: applied)
+                        }
+                    }
                     self?.saveFrame()
+                }
+            })
+
+            observers.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self, weak window] _ in
+                MainActor.assumeIsolated {
+                    guard let window,
+                          let binding = WindowAccessor.deferredSearchPlacements.object(forKey: window) else { return }
+                    let targetURL = self?.currentFileURL ?? binding.url
+                    _ = WindowAccessor.applyPendingSearchPlacement(to: window, for: targetURL)
                 }
             })
 

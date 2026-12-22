@@ -128,7 +128,7 @@ struct WelcomeView: View {
             }
             TipRow(icon: "doc.text",
                    title: NSLocalizedString("Open with App", comment: "Tip title"),
-                   subtitle: NSLocalizedString("Double-click a .md file to open it here.", comment: "Open with App tip subtitle"))
+                   subtitle: NSLocalizedString("In Finder, right-click a .md file and choose Open With → FluxMarkdown, or use Open Markdown File above.", comment: "Open with App tip subtitle"))
             TipRow(icon: "arrow.down.doc",
                    title: NSLocalizedString("Drag & Drop", comment: "Tip title"),
                    subtitle: NSLocalizedString("Drop files onto the + area to open.", comment: "Drag and drop tip subtitle"))

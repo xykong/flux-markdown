@@ -78,6 +78,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     var currentResourcesForTesting: [URL] { activeSlot?.resources ?? [] }
     var sampleTextForTesting: String { sampleSlot.text }
+    var editorTextForTesting: String { source.string }
+    var includeDiagnosticsStateForTesting: Bool { include.state == .on }
     var statusTextForTesting: String { status.stringValue }
     var isSaveEnabledForTesting: Bool { saveButton.isEnabled }
     var isShowZIPEnabledForTesting: Bool { showZIPButton.isEnabled }
@@ -249,13 +251,26 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             clearBusyDocumentStatus()
         }
         // After a failed document replacement (documentSlot == nil), pasting or typing into the
-        // editor routes into an editable sample slot so Save/Open immediately work while preserving
-        // Restore Previous Document (H09).
+        // editor must NEVER silently overwrite a non-empty existing sample (H9-37):
+        // - If `sampleSlot.text` is empty, route into sample mode so Save/Open immediately work.
+        // - If `sampleSlot.text` already has user content, create a separate fallback draft in
+        //   `documentSlot` so BOTH `sampleSlot` AND `previousDocumentSlot` stay recoverable!
         if activeModeIndex == 1 && documentSlot == nil && !source.string.isEmpty {
-            sampleSlot.text = source.string
-            activeModeIndex = 0
-            mode.selectItem(at: 0)
-            status.stringValue = ""
+            if sampleSlot.text.isEmpty {
+                sampleSlot.text = source.string
+                activeModeIndex = 0
+                mode.selectItem(at: 0)
+                status.stringValue = ""
+            } else {
+                documentSlot = MaterialSlot(
+                    text: source.string,
+                    originalURL: nil,
+                    provenance: "user-edited-fallback-sample",
+                    displayName: "sample.md",
+                    resources: []
+                )
+                status.stringValue = ErrorFeedback.text("Kept your existing fragment separately. Switch to Failed fragment to view it, or Restore Previous Document.")
+            }
             updateActionAvailability()
             updateFiles()
         } else {
@@ -266,7 +281,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     @objc private func toggleIncludeDiagnostics() {
         draft.includeDiagnostics = include.state == .on
-        draft.diagnosticsEditRevision &+= 1
+        draft.diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
         draft.explicitDiagnosticsChoice = true
         invalidatePendingZIP()
     }
@@ -277,15 +292,44 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         toggleIncludeDiagnostics()
     }
 
-    /// Synchronizes edits and diagnostic privacy selection when re-opening a retained material window.
+    /// Synchronizes edits and diagnostic privacy selection when re-opening a retained material window
+    /// without rewinding newer explicit choices or losing newer general-form notes (H9-35, H9-36).
     func sync(from incoming: IncidentDraft) {
-        draft.notes = incoming.notes
-        draft.includeDiagnostics = incoming.includeDiagnostics
-        draft.customDiagnostics = incoming.customDiagnostics
-        draft.diagnosticsEditRevision = incoming.diagnosticsEditRevision
-        draft.explicitDiagnosticsChoice = incoming.explicitDiagnosticsChoice
-        include.state = incoming.includeDiagnostics ? .on : .off
-        invalidatePendingZIP()
+        var changed = false
+        if incoming.textEditRevision > draft.textEditRevision ||
+            (draft.textEditRevision == 0 && incoming.textEditRevision == 0 && incoming.notes != draft.notes && !incoming.notes.isEmpty) {
+            if draft.notes != incoming.notes || draft.textEditRevision != incoming.textEditRevision {
+                draft.notes = incoming.notes
+                draft.textEditRevision = max(draft.textEditRevision, incoming.textEditRevision)
+                changed = true
+            }
+        }
+        let shouldAdoptDiagnostics: Bool
+        if incoming.diagnosticsEditRevision > draft.diagnosticsEditRevision {
+            shouldAdoptDiagnostics = true
+        } else if incoming.diagnosticsEditRevision < draft.diagnosticsEditRevision {
+            shouldAdoptDiagnostics = false
+        } else if draft.explicitDiagnosticsChoice {
+            // Preserve the materials window's own explicit choice when parent snapshot is no newer (H9-35).
+            shouldAdoptDiagnostics = false
+        } else {
+            shouldAdoptDiagnostics = incoming.explicitDiagnosticsChoice || (incoming.customDiagnostics != draft.customDiagnostics)
+        }
+        if shouldAdoptDiagnostics {
+            if draft.includeDiagnostics != incoming.includeDiagnostics ||
+                draft.customDiagnostics != incoming.customDiagnostics ||
+                draft.diagnosticsEditRevision != incoming.diagnosticsEditRevision {
+                draft.includeDiagnostics = incoming.includeDiagnostics
+                draft.customDiagnostics = incoming.customDiagnostics
+                draft.diagnosticsEditRevision = max(draft.diagnosticsEditRevision, incoming.diagnosticsEditRevision)
+                draft.explicitDiagnosticsChoice = draft.explicitDiagnosticsChoice || incoming.explicitDiagnosticsChoice
+                changed = true
+            }
+        }
+        include.state = draft.includeDiagnostics ? .on : .off
+        if changed {
+            invalidatePendingZIP()
+        }
     }
 
     private func commitCurrentEditorText() {
@@ -601,7 +645,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             status.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
             return
         }
-        let modeName = activeModeIndex == 1 ? "document" : "sample"
+        let modeName = (activeModeIndex == 1 && slot.provenance != "user-edited-fallback-sample") ? "document" : "sample"
         let includeDiag = include.state == .on
         draft.includeDiagnostics = includeDiag
         let diagReport = includeDiag ? draft.report : ""
@@ -691,7 +735,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             status.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
             return
         }
-        let modeName = activeModeIndex == 1 ? "document" : "sample"
+        let modeName = (activeModeIndex == 1 && slot.provenance != "user-edited-fallback-sample") ? "document" : "sample"
         let includeDiag = include.state == .on
         handoffRevision &+= 1
         // Build an explicit immutable revisioned handoff snapshot instead of mutating a shared

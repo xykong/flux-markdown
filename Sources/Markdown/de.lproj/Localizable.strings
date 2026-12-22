@@ -408,7 +408,7 @@
 "The document could not be revealed in Finder. Open its containing folder or copy its path to locate it." = "Das Dokument konnte nicht im Finder angezeigt werden. Öffne den übergeordneten Ordner oder kopiere den Pfad, um es zu finden.";
 
 "Could not copy the report. Select the text or save it instead." = "Der Bericht konnte nicht kopiert werden. Markieren Sie den Text oder speichern Sie ihn stattdessen.";
-"Uploaded attachment does not match the reviewed file. Delete it or re-prepare before continuing." = "Der Anhang stimmt nicht mit der geprüften Datei überein. Löschen Sie ihn oder bereiten Sie ihn erneut vor, bevor Sie fortfahren.";
+"The attachment package does not match the reviewed file. Delete it or prepare it again before continuing." = "Das Anhangspaket stimmt nicht mit der geprüften Datei überein. Löschen Sie es oder bereiten Sie es erneut vor, bevor Sie fortfahren.";
 "Could not copy the link. Copy it manually from the text below." = "Der Link konnte nicht kopiert werden. Kopieren Sie ihn manuell aus dem Text unten.";
 "Uploaded Attachments" = "Hochgeladene Anhänge";
 "Review…" = "Prüfen…";
@@ -500,3 +500,47 @@
 "More replies remain; checking will continue shortly." = "Weitere Antworten sind noch ausstehend; die Prüfung wird in Kürze fortgesetzt.";
 "Reset Diagnostics" = "Diagnose zurücksetzen";
 "New Report" = "Neuer Bericht";
+
+/* Round 9 Hardening */
+"In Finder, right-click a .md file and choose Open With → FluxMarkdown, or use Open Markdown File above." = "Klicken Sie im Finder mit der rechten Maustaste auf eine .md-Datei und wählen Sie „Öffnen mit → FluxMarkdown“, oder verwenden Sie oben „Markdown-Datei öffnen“.";
+"Some changes could not be saved before quitting" = "Einige Änderungen konnten vor dem Beenden nicht gespeichert werden";
+"Your latest preference or feedback tracking changes are still waiting to be written to disk. Cancel quitting to keep trying, or quit now without waiting." = "Ihre letzten Einstellungs- oder Feedback-Tracking-Änderungen warten noch auf das Schreiben auf das Laufwerk. Brechen Sie das Beenden ab, um es weiter zu versuchen, oder beenden Sie jetzt ohne zu warten.";
+"Quit Anyway" = "Trotzdem beenden";
+"Try selecting the file in Finder and pressing Space. Another Markdown editor was selected while registration ran and was left unchanged." = "Wählen Sie die Datei im Finder aus und drücken Sie die Leertaste. Während der Registrierung wurde ein anderer Markdown-Editor gewählt und unverändert belassen.";
+"LaunchServices reported a Spotlight scan warning during registration. Try selecting a Markdown file in Finder and pressing Space, or test Quick Look now." = "LaunchServices hat während der Registrierung eine Spotlight-Scan-Warnung gemeldet. Wählen Sie eine Markdown-Datei im Finder aus und drücken Sie die Leertaste, oder testen Sie Quick Look jetzt.";
+"LaunchServices reported a Spotlight scan warning during registration. Run `FluxMarkdown --quicklook-self-test` or test a Markdown file in Finder to verify Quick Look." = "LaunchServices hat während der Registrierung eine Spotlight-Scan-Warnung gemeldet. Führen Sie `FluxMarkdown --quicklook-self-test` aus oder testen Sie eine Markdown-Datei im Finder, um Quick Look zu prüfen.";
+"FluxMarkdown could not query macOS Quick Look logs to verify rendering. Test Quick Look manually by selecting a Markdown file in Finder and pressing Space." = "FluxMarkdown konnte die macOS-Quick-Look-Protokolle nicht abfragen, um das Rendering zu bestätigen. Testen Sie Quick Look manuell, indem Sie eine Markdown-Datei im Finder auswählen und die Leertaste drücken.";
+"The Quick Look self-test could not create its fixture or preview window. Verify FluxMarkdown is installed in Applications and try again." = "Der Quick-Look-Selbsttest konnte die Testdatei oder das Vorschaufenster nicht erstellen. Prüfen Sie, ob FluxMarkdown im Ordner „Programme“ installiert ist, und versuchen Sie es erneut.";
+"The Quick Look self-test could not create its fixture or preview window. Verify the installed FluxMarkdown.app bundle is intact and retry `FluxMarkdown --quicklook-self-test`." = "Der Quick-Look-Selbsttest konnte die Testdatei oder das Vorschaufenster nicht erstellen. Prüfen Sie, ob das installierte FluxMarkdown.app-Bundle intakt ist, und wiederholen Sie `FluxMarkdown --quicklook-self-test`.";
+"Quick Look did not confirm rendering the probe fixture (another preview extension may have handled it, or Finder's Quick Look cache needs refresh). Run `FluxMarkdown --quicklook-diagnostics` or `FluxMarkdown --repair-quicklook`, then select a Markdown file in Finder and press Space." = "Quick Look hat das Rendering der Testdatei nicht bestätigt (möglicherweise hat eine andere Vorschauerweiterung übernommen oder der Finder-Quick-Look-Cache muss aktualisiert werden). Führen Sie `FluxMarkdown --quicklook-diagnostics` oder `FluxMarkdown --repair-quicklook` aus, wählen Sie dann eine Markdown-Datei im Finder aus und drücken Sie die Leertaste.";
+"Quick Look self-test is already running." = "Der Quick-Look-Selbsttest läuft bereits.";
+"Quick Look self-test was cancelled before confirmation." = "Der Quick-Look-Selbsttest wurde vor der Bestätigung abgebrochen.";
+"Warning: TSV PDF export is a limited preview (row, cell, or 500 KB limit reached); some rows or cells were omitted." = "Warnung: Der TSV-PDF-Export ist eine eingeschränkte Vorschau (Zeilen-, Zellen- oder 500-KB-Limit erreicht); einige Zeilen oder Zellen wurden ausgelassen.";
+"Next step:" = "Nächster Schritt:";
+"Report this problem (review before publishing):" = "Dieses Problem melden (vor dem Veröffentlichen prüfen):";
+"Safe diagnostic summary (no document content or paths):" = "Sichere Diagnosezusammenfassung (ohne Dokumentinhalte oder Pfade):";
+"Fix the mathematics syntax error in the Markdown source before exporting to PDF." = "Beheben Sie den mathematischen Syntaxfehler in der Markdown-Quelle, bevor Sie als PDF exportieren.";
+"Pass a readable Markdown/TSV input file and a distinct non-directory output PDF path." = "Geben Sie eine lesbare Markdown-/TSV-Eingabedatei und einen davon verschiedenen PDF-Ausgabepfad an, der kein Ordner ist.";
+"Check that the input file exists, is readable UTF-8/supported text within the 32 MiB limit, and you have permission to read it." = "Prüfen Sie, ob die Eingabedatei existiert, lesbarer UTF-8-/unterstützter Text innerhalb des 32-MiB-Limits ist und Sie Leserechte besitzen.";
+"Reinstall FluxMarkdown from https://github.com/xykong/flux-markdown/releases/latest so bundled renderer assets are intact." = "Installieren Sie FluxMarkdown von https://github.com/xykong/flux-markdown/releases/latest neu, damit die enthaltenen Renderer-Ressourcen intakt sind.";
+"Verify the document opens in FluxMarkdown without top-level rendering errors, then retry export." = "Prüfen Sie, ob sich das Dokument in FluxMarkdown ohne übergeordnete Rendering-Fehler öffnen lässt, und wiederholen Sie den Export.";
+"Verify all local images, diagrams, and formulas render cleanly before exporting." = "Prüfen Sie vor dem Export, ob alle lokalen Bilder, Diagramme und Formeln sauber gerendert werden.";
+"The export exceeded the timeout. Check slow network/external volumes or simplify large diagrams, then retry." = "Der Export hat das Zeitlimit überschritten. Prüfen Sie langsame Netzwerk-/externe Volumes oder vereinfachen Sie große Diagramme und versuchen Sie es erneut.";
+"Verify the destination folder exists and is writable, and does not match the input file." = "Prüfen Sie, ob der Zielordner existiert, beschreibbar ist und nicht mit der Eingabedatei übereinstimmt.";
+"Reinstall FluxMarkdown from https://github.com/xykong/flux-markdown/releases/latest so the app bundle and Quick Look extension signature are intact." = "Installieren Sie FluxMarkdown von https://github.com/xykong/flux-markdown/releases/latest neu, damit das App-Bundle und die Signatur der Quick-Look-Erweiterung intakt sind.";
+"Signature verification did not finish cleanly (codesign timed out or could not launch). Retry `FluxMarkdown --repair-quicklook` once system load settles." = "Die Signaturprüfung wurde nicht sauber abgeschlossen (codesign-Zeitüberschreitung oder Startfehler). Wiederholen Sie `FluxMarkdown --repair-quicklook`, sobald die Systemlast gesunken ist.";
+"Quick Look preview-order preferences could not be verified or fully rolled back. Check System Settings > Login Items & Extensions > Quick Look and retry `FluxMarkdown --repair-quicklook`." = "Die Einstellungen für die Quick-Look-Vorschaureihenfolge konnten nicht überprüft oder vollständig zurückgesetzt werden. Prüfen Sie „Systemeinstellungen > Anmeldeobjekte & Erweiterungen > Quick Look“ und wiederholen Sie `FluxMarkdown --repair-quicklook`.";
+"Retry `FluxMarkdown --repair-quicklook` or run `FluxMarkdown --quicklook-diagnostics` to see which registration step failed." = "Wiederholen Sie `FluxMarkdown --repair-quicklook` oder führen Sie `FluxMarkdown --quicklook-diagnostics` aus, um zu sehen, welcher Registrierungsschritt fehlgeschlagen ist.";
+"Attachment changed since review. Refreshing attachment list." = "Der Anhang hat sich seit der Prüfung geändert. Anhangsliste wird aktualisiert.";
+"Could not open Notification Settings. Open System Settings > Notifications manually." = "Die Mitteilungseinstellungen konnten nicht geöffnet werden. Öffnen Sie „Systemeinstellungen > Mitteilungen“ manuell.";
+"Could not read this attachment for review. Retry or refresh the attachment list." = "Dieser Anhang konnte zur Prüfung nicht gelesen werden. Versuchen Sie es erneut oder aktualisieren Sie die Anhangsliste.";
+"Could not request notification permission. Try again." = "Die Mitteilungsberechtigung konnte nicht angefordert werden. Versuchen Sie es erneut.";
+"Refresh Attachments" = "Anhänge aktualisieren";
+"Retry Review" = "Prüfung wiederholen";
+"Too many recent Issues to auto-match; paste the Issue link below." = "Zu viele aktuelle Issues für eine automatische Zuordnung; fügen Sie den Issue-Link unten ein.";
+"Kept your existing fragment separately. Switch to Failed fragment to view it, or Restore Previous Document." = "Ihr vorhandenes Fragment wurde separat aufbewahrt. Wechseln Sie zu „Fehlerhaftes Fragment“, um es anzuzeigen, oder wählen Sie „Vorheriges Dokument wiederherstellen“.";
+"Previous draft restored." = "Vorheriger Entwurf wiederhergestellt.";
+"Restore Previous Draft" = "Vorherigen Entwurf wiederherstellen";
+"Start a new report?" = "Neuen Bericht starten?";
+"Start New Report" = "Neuen Bericht starten";
+"Your current report has unsaved edits. Save a copy first, or start a new report while keeping your previous draft recoverable." = "Ihr aktueller Bericht enthält ungespeicherte Änderungen. Speichern Sie zuerst eine Kopie oder starten Sie einen neuen Bericht, während der vorherige Entwurf wiederherstellbar bleibt.";

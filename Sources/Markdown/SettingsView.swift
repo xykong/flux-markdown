@@ -313,6 +313,7 @@ struct AppearanceSettingsView: View {
                         relaunchApp()
                     }
                     .buttonStyle(.bordered)
+                    .disabled(relaunchCoordinator.isRelaunching)
                 }
                 .padding(.top, 6)
             }
@@ -324,70 +325,10 @@ struct AppearanceSettingsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    @ObservedObject private var relaunchCoordinator = AppRelaunchCoordinator.shared
+
     private func relaunchApp() {
-        // Flush shared preferences asynchronously off the main thread before spawning the replacement
-        // process so cross-process `flock` contention never freezes the UI thread (H7-12).
-        AppearancePreference.shared.flushSharedPreferencesAsync { saved in
-            guard saved else {
-                let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "preference-save")
-                ErrorFeedback.present(
-                    incident,
-                    recoveryTitle: "Try Again",
-                    recovery: {
-                        relaunchApp()
-                    }
-                )
-                return
-            }
-            UserDefaults.standard.synchronize()
-
-            let bundleURL = Bundle.main.bundleURL
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            task.arguments = ["-n", "-a", bundleURL.path]
-
-            let lock = NSLock()
-            var completed = false
-            func finish(succeeded: Bool, error: Error?) {
-                lock.lock()
-                guard !completed else { lock.unlock(); return }
-                completed = true
-                lock.unlock()
-                DispatchQueue.main.async {
-                    if succeeded {
-                        NSApp.terminate(nil)
-                    } else {
-                        presentRelaunchFailure(error: error)
-                    }
-                }
-            }
-
-            let timeout = DispatchWorkItem {
-                if task.isRunning {
-                    task.terminate()
-                }
-                finish(succeeded: false, error: nil)
-            }
-            task.terminationHandler = { process in
-                timeout.cancel()
-                finish(succeeded: process.terminationStatus == 0, error: nil)
-            }
-
-            do {
-                try task.run()
-                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 5, execute: timeout)
-            } catch {
-                timeout.cancel()
-                finish(succeeded: false, error: error)
-            }
-        }
-    }
-
-    private func presentRelaunchFailure(error: Error?) {
-        let incident = ErrorFeedback.capture(.relaunch, error: error, stage: "relaunch")
-        ErrorFeedback.present(incident, recoveryTitle: "Quit FluxMarkdown", recovery: {
-            NSApp.terminate(nil)
-        })
+        relaunchCoordinator.requestRelaunch()
     }
 
     static func isLanguageSelected(rowValue: String, currentPreference: String) -> Bool {
@@ -886,6 +827,105 @@ struct UsageTelemetrySetting: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshAvailability()
+        }
+    }
+}
+
+/// Single shared relaunch coordinator preventing duplicate `/usr/bin/open -n -a` spawns across
+/// repeated "Restart Now" clicks while preferences flush asynchronously (H9-17).
+@MainActor
+final class AppRelaunchCoordinator: ObservableObject {
+    static let shared = AppRelaunchCoordinator()
+    @Published private(set) var isRelaunching = false
+
+    private let flushPreferences: (@escaping (Bool) -> Void) -> Void
+    private let launchReplacement: (URL, @escaping (Bool, Error?) -> Void) -> Void
+    private let terminateApp: () -> Void
+    private let presentFailure: (ErrorIncident, String, @escaping () -> Void) -> Void
+
+    init(
+        flushPreferences: @escaping (@escaping (Bool) -> Void) -> Void = { cb in
+            AppearancePreference.shared.flushSharedPreferencesAsync(timeout: 3.0, completion: cb)
+        },
+        launchReplacement: @escaping (URL, @escaping (Bool, Error?) -> Void) -> Void = AppRelaunchCoordinator.defaultLaunchReplacement,
+        terminateApp: @escaping () -> Void = { NSApp.terminate(nil) },
+        presentFailure: @escaping (ErrorIncident, String, @escaping () -> Void) -> Void = { incident, title, recovery in
+            ErrorFeedback.present(incident, recoveryTitle: title, recovery: recovery)
+        }
+    ) {
+        self.flushPreferences = flushPreferences
+        self.launchReplacement = launchReplacement
+        self.terminateApp = terminateApp
+        self.presentFailure = presentFailure
+    }
+
+    func requestRelaunch() {
+        guard !isRelaunching else { return }
+        isRelaunching = true
+        flushPreferences { [weak self] saved in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard saved else {
+                    self.isRelaunching = false
+                    let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "preference-save")
+                    self.presentFailure(incident, "Try Again") { [weak self] in
+                        self?.requestRelaunch()
+                    }
+                    return
+                }
+                UserDefaults.standard.synchronize()
+                let bundleURL = Bundle.main.bundleURL
+                self.launchReplacement(bundleURL) { [weak self] succeeded, error in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if succeeded {
+                            self.terminateApp()
+                            DispatchQueue.main.async { [weak self] in
+                                self?.isRelaunching = false
+                            }
+                        } else {
+                            self.isRelaunching = false
+                            let incident = ErrorFeedback.capture(.relaunch, error: error, stage: "relaunch")
+                            self.presentFailure(incident, "Quit FluxMarkdown") { [weak self] in
+                                self?.terminateApp()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private nonisolated static func defaultLaunchReplacement(bundleURL: URL, completion: @escaping @Sendable (Bool, Error?) -> Void) {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        task.arguments = ["-n", "-a", bundleURL.path]
+
+        let lock = NSLock()
+        var completed = false
+        @Sendable func finish(succeeded: Bool, error: Error?) {
+            lock.lock()
+            guard !completed else { lock.unlock(); return }
+            completed = true
+            lock.unlock()
+            completion(succeeded, error)
+        }
+
+        let timeout = DispatchWorkItem {
+            if task.isRunning { task.terminate() }
+            finish(succeeded: false, error: nil)
+        }
+        task.terminationHandler = { process in
+            timeout.cancel()
+            finish(succeeded: process.terminationStatus == 0, error: nil)
+        }
+
+        do {
+            try task.run()
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 5, execute: timeout)
+        } catch {
+            timeout.cancel()
+            finish(succeeded: false, error: error)
         }
     }
 }

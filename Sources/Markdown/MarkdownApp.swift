@@ -31,6 +31,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        // Install notification delegate synchronously before launch events arrive so clicking a
+        // reply notification during startup is queued instead of silently consumed (H9-29).
+        if !Self.isRegisterOnlyLaunch {
+            MainActor.assumeIsolated {
+                FeedbackFollowUpController.shared.installNotificationDelegateIfNeeded()
+            }
+        }
         // Register before launch events are delivered, including a URL that
         // starts the application rather than targeting an existing process.
         NSAppleEventManager.shared().setEventHandler(
@@ -138,15 +145,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
                 }
             case .success(let resolvedURL):
-                let id = request.position.map { DocumentPositionStore.shared.set($0, for: resolvedURL) }
-                let searchID = request.wantsSearch ? DocumentPositionStore.searchRequests.set(.search, for: resolvedURL) : nil
-                let placementID = request.windowPlacement.map { DocumentWindowPlacementStore.shared.set($0, for: resolvedURL) }
+                let canonicalPath = resolvedURL.path
+                let id = request.position.map { DocumentPositionStore.shared.set($0, for: resolvedURL, canonicalPath: canonicalPath) }
+                let searchID = request.wantsSearch ? DocumentPositionStore.searchRequests.set(.search, for: resolvedURL, canonicalPath: canonicalPath) : nil
+                let placementID = request.windowPlacement.map { DocumentWindowPlacementStore.shared.set($0, for: resolvedURL, canonicalPath: canonicalPath) }
                 NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { document, alreadyOpen, error in
                     DispatchQueue.main.async {
                         if let error {
-                            if let id { DocumentPositionStore.shared.discard(for: resolvedURL, id: id) }
-                            if let searchID { DocumentPositionStore.searchRequests.discard(for: resolvedURL, id: searchID) }
-                            if let placementID { DocumentWindowPlacementStore.shared.discard(for: resolvedURL, id: placementID) }
+                            if let id { DocumentPositionStore.shared.discard(for: resolvedURL, id: id, canonicalPath: canonicalPath) }
+                            if let searchID { DocumentPositionStore.searchRequests.discard(for: resolvedURL, id: searchID, canonicalPath: canonicalPath) }
+                            if let placementID { DocumentWindowPlacementStore.shared.discard(for: resolvedURL, id: placementID, canonicalPath: canonicalPath) }
                             DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { incident in
                                 let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: resolvedURL) {
                                     NSDocumentController.shared.openDocument(nil)
@@ -156,9 +164,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                             return
                         }
                         if alreadyOpen, let window = document?.windowControllers.first?.window {
-                            WindowAccessor.applyPendingSearchPlacement(to: window, for: resolvedURL)
+                            WindowAccessor.applyPendingSearchPlacement(to: window, for: resolvedURL, canonicalPath: canonicalPath)
                         }
-                        NotificationCenter.default.post(name: DocumentPositionStore.notification, object: resolvedURL)
+                        NotificationCenter.default.post(
+                            name: DocumentPositionStore.notification,
+                            object: resolvedURL,
+                            userInfo: ["canonicalPath": canonicalPath]
+                        )
                     }
                 }
             }
@@ -166,13 +178,68 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, openFile filename: String) -> Bool {
-        let fileURL = URL(fileURLWithPath: filename)
-        UpdateRestorationManager.shared.saveLastOpenedFile(url: fileURL)
+        // Do NOT record `lastOpenedFile` before opening succeeds; `DocumentPreviewScene.onAppear`
+        // persists only confirmed open documents so failed opens never become update-restore targets (H9-15).
         return false
     }
 
+    /// Injectable termination hooks for deterministic testing of bounded async shutdown flushes (H9-16, H9-30).
+    static var terminationFlushTimeoutForTesting: TimeInterval?
+    static var terminationFailureDeciderForTesting: ((Bool, Bool) -> Bool)?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if Self.isRegisterOnlyLaunch { return .terminateNow }
+        let needsPrefFlush = AppearancePreference.shared.hasPendingSharedPreferenceWrites
+        let needsFollowUpFlush = MainActor.assumeIsolated {
+            FeedbackFollowUpController.shared.hasPendingTerminationPersistence
+        }
+        guard needsPrefFlush || needsFollowUpFlush else { return .terminateNow }
+
+        let timeout = Self.terminationFlushTimeoutForTesting ?? 2.5
+        let group = DispatchGroup()
+        var prefSaved = !needsPrefFlush
+        var followUpSaved = !needsFollowUpFlush
+
+        if needsPrefFlush {
+            group.enter()
+            AppearancePreference.shared.flushSharedPreferencesAsync(timeout: timeout) { ok in
+                prefSaved = ok
+                group.leave()
+            }
+        }
+        if needsFollowUpFlush {
+            group.enter()
+            MainActor.assumeIsolated {
+                FeedbackFollowUpController.shared.flushPendingPersistenceForTermination(timeout: timeout) { ok in
+                    followUpSaved = ok
+                    group.leave()
+                }
+            }
+        }
+
+        group.notify(queue: .main) {
+            if prefSaved && followUpSaved {
+                sender.reply(toApplicationShouldTerminate: true)
+                return
+            }
+            if let decider = Self.terminationFailureDeciderForTesting {
+                sender.reply(toApplicationShouldTerminate: decider(prefSaved, followUpSaved))
+                return
+            }
+            let alert = NSAlert()
+            alert.messageText = NSLocalizedString("Some changes could not be saved before quitting", comment: "Termination flush warning title")
+            alert.informativeText = NSLocalizedString("Your latest preference or feedback tracking changes are still waiting to be written to disk. Cancel quitting to keep trying, or quit now without waiting.", comment: "Termination flush warning body")
+            alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel"))
+            alert.addButton(withTitle: NSLocalizedString("Quit Anyway", comment: "Quit anyway button"))
+            let shouldQuit = (alert.runModal() == .alertSecondButtonReturn)
+            sender.reply(toApplicationShouldTerminate: shouldQuit)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
-        AppearancePreference.shared.flushSharedPreferences()
+        // Bounded asynchronous persistence now runs in `applicationShouldTerminate(_:)` so quit
+        // never deadlocks on an unbounded interprocess `flock` (H9-16, H9-30).
     }
 }
 

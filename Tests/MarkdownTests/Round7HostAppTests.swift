@@ -295,8 +295,8 @@ final class Round7HostAppTests: XCTestCase {
         // Verify MarkdownWebView uses peek + conditional discard on true return from window.showSearch()
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let src = try String(contentsOf: root.appendingPathComponent("Sources/Markdown/MarkdownWebView.swift"), encoding: .utf8)
-        XCTAssertTrue(src.contains("DocumentPositionStore.searchRequests.peek(for: fileURL)"))
-        XCTAssertTrue(src.contains("DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID)"))
+        XCTAssertTrue(src.contains("DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath:"))
+        XCTAssertTrue(src.contains("DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath:"))
     }
 
     // MARK: - H7-10: MarkdownDocument enforces TSV memory budget and refuses truncated overwrite

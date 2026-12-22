@@ -65,30 +65,41 @@ final class DocumentPositionStore {
     private var requests: [String: (UUID, DocumentPosition)] = [:]
     private var order: [String] = []
     private let lock = NSLock()
-    private func key(_ url: URL) -> String { url.standardizedFileURL.resolvingSymlinksInPath().path }
-    @discardableResult func set(_ position: DocumentPosition, for url: URL) -> UUID {
+    private func resolveKey(_ url: URL, canonicalPath: String?) -> String {
+        canonicalPath ?? url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+    var hasPendingRequests: Bool {
         lock.lock(); defer { lock.unlock() }
-        let path = key(url), id = UUID()
+        return !requests.isEmpty
+    }
+    @discardableResult func set(_ position: DocumentPosition, for url: URL, canonicalPath: String? = nil) -> UUID {
+        // Resolve symlinks OUTSIDE the lock so a slow volume never stalls unrelated callers (H9-14).
+        let path = resolveKey(url, canonicalPath: canonicalPath)
+        lock.lock(); defer { lock.unlock() }
+        let id = UUID()
         requests[path] = (id, position)
         order.removeAll { $0 == path }; order.append(path)
         while order.count > 100 { requests.removeValue(forKey: order.removeFirst()) }
         return id
     }
-    func peek(for url: URL) -> (id: UUID, position: DocumentPosition)? {
+    func peek(for url: URL, canonicalPath: String? = nil) -> (id: UUID, position: DocumentPosition)? {
+        guard hasPendingRequests else { return nil }
+        let path = resolveKey(url, canonicalPath: canonicalPath)
         lock.lock(); defer { lock.unlock() }
-        let path = key(url)
         guard let entry = requests[path] else { return nil }
         return (id: entry.0, position: entry.1)
     }
-    func consume(for url: URL) -> DocumentPosition? {
+    func consume(for url: URL, canonicalPath: String? = nil) -> DocumentPosition? {
+        guard hasPendingRequests else { return nil }
+        let path = resolveKey(url, canonicalPath: canonicalPath)
         lock.lock(); defer { lock.unlock() }
-        let path = key(url)
         order.removeAll { $0 == path }
         return requests.removeValue(forKey: path)?.1
     }
-    func discard(for url: URL, id: UUID) {
+    func discard(for url: URL, id: UUID, canonicalPath: String? = nil) {
+        guard hasPendingRequests else { return }
+        let path = resolveKey(url, canonicalPath: canonicalPath)
         lock.lock(); defer { lock.unlock() }
-        let path = key(url)
         guard requests[path]?.0 == id else { return }
         requests.removeValue(forKey: path); order.removeAll { $0 == path }
     }
