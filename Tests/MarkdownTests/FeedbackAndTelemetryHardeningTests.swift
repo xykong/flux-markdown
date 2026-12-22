@@ -889,9 +889,10 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
             if case .failure(let err) = result { receivedError = err }
             finished.fulfill()
         }
-        // Main thread remains responsive; closing cancels the compressor promptly.
+        // Main thread remains responsive; switching material mode while open cancels the slow compressor promptly
+        // (while closing after Save Panel confirmation intentionally lets confirmed writes finish independently — H14-13).
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            controller.window?.close()
+            controller.selectMode(0)
         }
         wait(for: [finished], timeout: 3)
         XCTAssertTrue(receivedError is CancellationError)
