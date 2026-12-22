@@ -3,32 +3,118 @@ import XCTest
 import Sparkle
 
 final class UpdateErrorPresentationTests: XCTestCase {
+    private var tempRoot: URL!
+    private var suiteName: String!
+    private var isolatedDefaults: UserDefaults!
+    private var isolatedDiagnostics: UpdateDiagnostics!
+    private var isolatedPreferences: AppearancePreference!
+    private var savedPreferenceProvider: (() -> AppearancePreference)!
+    private var savedDiagnosticsProvider: (() -> UpdateDiagnostics)!
+    private var savedAttachmentJobsDir: URL?
+    private var savedAttachmentStagingDir: URL?
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        savedPreferenceProvider = ErrorFeedback.preferenceProvider
+        savedDiagnosticsProvider = ErrorFeedback.updateDiagnosticsProvider
+        savedAttachmentJobsDir = FeedbackAttachmentJob.directoryOverride
+        savedAttachmentStagingDir = IncidentDraft.attachmentDirectoryOverride
+
+        tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("update-error-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+
+        suiteName = "UpdateErrorPresentationTests.\(UUID().uuidString)"
+        isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        isolatedDiagnostics = UpdateDiagnostics(defaults: isolatedDefaults)
+
+        // Fully isolated shared-preference store (never initializes AppearancePreference.shared or
+        // migrates/writes the real ~/Library/Application Support/FluxMarkdown/shared-preferences.plist, P1-02).
+        let store = SharedPreferenceStore(
+            fileURL: tempRoot.appendingPathComponent("shared-preferences.plist")
+        )
+        isolatedPreferences = AppearancePreference(
+            sharedStore: store,
+            localStore: isolatedDefaults,
+            migrateFromAppGroup: false,
+            history: nil,
+            reportSaveFailures: false
+        )
+        isolatedPreferences.applyLocalLanguage = { _ in }
+        isolatedPreferences.applyObservedLanguage = { _ in }
+
+        ErrorFeedback.preferenceProvider = { [unowned self] in self.isolatedPreferences }
+        ErrorFeedback.updateDiagnosticsProvider = { [unowned self] in self.isolatedDiagnostics }
+        FeedbackAttachmentJob.directoryOverride = tempRoot.appendingPathComponent("jobs", isDirectory: true)
+        IncidentDraft.attachmentDirectoryOverride = tempRoot.appendingPathComponent("staging", isDirectory: true)
+    }
+
+    override func tearDownWithError() throws {
+        ErrorFeedback.preferenceProvider = savedPreferenceProvider
+        ErrorFeedback.updateDiagnosticsProvider = savedDiagnosticsProvider
+        FeedbackAttachmentJob.directoryOverride = savedAttachmentJobsDir
+        IncidentDraft.attachmentDirectoryOverride = savedAttachmentStagingDir
+        if let suiteName {
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+        }
+        if let tempRoot {
+            try? FileManager.default.removeItem(at: tempRoot)
+        }
+        try super.tearDownWithError()
+    }
+
+    private func makeDriver(
+        hostBundle: Bundle = .main,
+        presentRecovery: @escaping (UpdateRecoveryPanel) -> NSApplication.ModalResponse = { $0.runModal() },
+        presentAlert: @escaping (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
+        openURL: @escaping (URL) -> Bool = { _ in true },
+        reportIncident: @escaping (IncidentDraft) -> Void = { _ in },
+        copyToPasteboard: @escaping (String) -> Bool = { _ in true },
+        targetVersionProvider: @escaping () -> String? = { nil }
+    ) -> UpdateErrorUserDriver {
+        UpdateErrorUserDriver(
+            hostBundle: hostBundle,
+            presentRecovery: presentRecovery,
+            presentAlert: presentAlert,
+            openURL: openURL,
+            reportIncident: reportIncident,
+            copyToPasteboard: copyToPasteboard,
+            targetVersionProvider: targetVersionProvider
+        )
+    }
+
     func testPublicStageSelectorsAndFrozenPresentationHistory() throws {
-        let delegate = UpdateDelegate.shared
+        let standardBefore = UserDefaults.standard.data(forKey: "updateSessions.v1")
+        let delegate = UpdateDelegate(diagnostics: isolatedDiagnostics, clearPending: {})
         for selector in ["updater:mayPerformUpdateCheck:error:", "updater:didFinishLoadingAppcast:",
                          "updater:willDownloadUpdate:withRequest:", "updater:didDownloadUpdate:",
                          "updater:failedToDownloadUpdate:error:", "userDidCancelDownload:",
                          "updater:willExtractUpdate:", "updater:didExtractUpdate:"] {
             XCTAssertTrue(delegate.responds(to: NSSelectorFromString(selector)), selector)
         }
-        UpdateDiagnostics.shared.beginSession()
-        UpdateDiagnostics.shared.event(.downloadCompleted)
-        let driver = UpdateErrorUserDriver(presentRecovery: { _ in
-            UpdateDiagnostics.shared.event(.cycleFinished)
+        isolatedDiagnostics.beginSession()
+        isolatedDiagnostics.event(.downloadCompleted)
+        let driver = makeDriver(presentRecovery: { _ in
+            self.isolatedDiagnostics.event(.cycleFinished)
             return .alertSecondButtonReturn
         }, reportIncident: { draft in
             XCTAssertEqual(draft.incident.updateSession?.events.map(\.stage), [.checkStarted, .downloadCompleted, .failed])
             XCTAssertTrue(draft.incident.isValid)
-        })
+        }, targetVersionProvider: { delegate.targetVersion })
         driver.showUpdaterError(NSError(domain: "SUSparkleErrorDomain", code: 4005)) {
-            UpdateDiagnostics.shared.beginSession()
+            self.isolatedDiagnostics.beginSession()
         }
+        XCTAssertEqual(
+            UserDefaults.standard.data(forKey: "updateSessions.v1"),
+            standardBefore,
+            "Isolated update tests must NEVER write updateSessions.v1 into UserDefaults.standard (P1-02)"
+        )
     }
 
     func testDownloadActionShowsRecoveryAndAcknowledgesOnce() {
         var opened: URL?
         var acknowledgements = 0
-        let driver = UpdateErrorUserDriver(presentRecovery: { panel in
+        let driver = makeDriver(presentRecovery: { panel in
             XCTAssertEqual(panel.heading.stringValue, "Update could not be completed")
             XCTAssertTrue(panel.guidance.stringValue.contains("download"))
             XCTAssertTrue(panel.guidance.stringValue.contains("manually"))
@@ -49,9 +135,9 @@ final class UpdateErrorPresentationTests: XCTestCase {
 
     func testReportCapturesFailureBeforeHandoffAndAcknowledgesFirst() {
         var actions: [String] = []
-        let driver = UpdateErrorUserDriver(presentRecovery: { _ in .alertSecondButtonReturn },
-                                          openURL: { _ in XCTFail("Reporting must use its own route"); return false },
-                                          reportIncident: { draft in
+        let driver = makeDriver(presentRecovery: { _ in .alertSecondButtonReturn },
+                                openURL: { _ in XCTFail("Reporting must use its own route"); return false },
+                                reportIncident: { draft in
             actions.append("report")
             XCTAssertTrue(draft.incident.report.contains("SUSparkleErrorDomain:4005"))
             XCTAssertFalse(draft.incident.report.contains("private"))
@@ -62,8 +148,8 @@ final class UpdateErrorPresentationTests: XCTestCase {
 
     func testCloseAcknowledgesWithoutOpeningBrowser() {
         var acknowledgements = 0
-        let driver = UpdateErrorUserDriver(presentRecovery: { _ in .alertThirdButtonReturn },
-                                          openURL: { _ in XCTFail("Close must not open a website"); return false })
+        let driver = makeDriver(presentRecovery: { _ in .alertThirdButtonReturn },
+                                openURL: { _ in XCTFail("Close must not open a website"); return false })
         driver.showUpdaterError(NSError(domain: "SUSparkleErrorDomain", code: 4005)) { acknowledgements += 1 }
         XCTAssertEqual(acknowledgements, 1)
     }
@@ -78,7 +164,7 @@ final class UpdateErrorPresentationTests: XCTestCase {
             XCTAssertTrue(draft.incident.report.contains("SUSparkleErrorDomain:4005"))
             presentations += 1
         }
-        let driver = UpdateErrorUserDriver(
+        let driver = makeDriver(
             presentRecovery: { _ in UpdateRecoveryPanel.materialsResponse },
             reportIncident: { _ in XCTFail("Editing an attachment does not open GitHub") }
         )
@@ -88,8 +174,8 @@ final class UpdateErrorPresentationTests: XCTestCase {
 
     func testBrowserFailureOffersCopyableDownloadURL() {
         var alerts = 0
-        let driver = UpdateErrorUserDriver(presentRecovery: { _ in .alertFirstButtonReturn },
-                                          presentAlert: { alert in
+        let driver = makeDriver(presentRecovery: { _ in .alertFirstButtonReturn },
+                                presentAlert: { alert in
             alerts += 1
             XCTAssertEqual(alert.messageText, "Could Not Open Download Page")
             let field = alert.accessoryView as? NSTextField
@@ -104,7 +190,7 @@ final class UpdateErrorPresentationTests: XCTestCase {
     }
 
     func testActualSparkleAbortSelectorRecordsFailureButIgnoresNormalOutcomes() throws {
-        let suite = "UpdateErrorPresentationTests.\(UUID().uuidString)"
+        let suite = "UpdateErrorPresentationTests.abort.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let diagnostics = UpdateDiagnostics(defaults: defaults)
@@ -135,14 +221,16 @@ final class UpdateErrorPresentationTests: XCTestCase {
         try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
             .write(to: contents.appendingPathComponent("Info.plist"))
         let bundle = try XCTUnwrap(Bundle(url: contents.deletingLastPathComponent()))
-        var alerts = 0
-        let driver = UpdateErrorUserDriver(hostBundle: bundle, presentRecovery: { _ in
-            alerts += 1
-            return .alertThirdButtonReturn
-        })
         let defaults = try XCTUnwrap(UserDefaults(suiteName: identifier))
         let diagnostics = UpdateDiagnostics(defaults: defaults)
         let delegate = UpdateDelegate(diagnostics: diagnostics, clearPending: {})
+        ErrorFeedback.updateDiagnosticsProvider = { diagnostics }
+
+        var alerts = 0
+        let driver = makeDriver(hostBundle: bundle, presentRecovery: { _ in
+            alerts += 1
+            return .alertThirdButtonReturn
+        }, targetVersionProvider: { delegate.targetVersion })
         let updater = SPUUpdater(hostBundle: bundle, applicationBundle: bundle, userDriver: driver, delegate: delegate)
         try updater.start()
         for expectedAlerts in 1...2 {

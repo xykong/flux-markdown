@@ -1991,6 +1991,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.logDiagnosticStage(.fileRead)
                         self.pendingMarkdown = snapshot.content
                         self.applyWindow(snapshot, limit: limit)
+                        os_log(
+                            "FluxQuickLookTruncation truncated=%{public}@ readLimit=%llu fileSize=%llu",
+                            log: self.logger,
+                            type: .default,
+                            snapshot.isTruncated ? "true" : "false",
+                            UInt64(limit),
+                            snapshot.size
+                        )
                         self.previewHasUnreadableImages = false
                         self.updateTruncationNotice(snapshot.isTruncated)
                         self.finishPendingPrepare(nil, forVersion: capturedPrepareVersion)

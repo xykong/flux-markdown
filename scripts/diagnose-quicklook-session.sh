@@ -61,8 +61,18 @@ function run(args){
     var re=/^FluxQuickLookStage schema=2 token=([A-F0-9-]{36}) version=([A-Za-z0-9._-]{1,64}) build=([A-Za-z0-9._-]{1,32}) attempt=([A-F0-9-]{36}) context=(compact|quicklook|unknown) stage=([A-Za-z]+) error=(none|NSCocoaErrorDomain|NSPOSIXErrorDomain|NSURLErrorDomain|WKErrorDomain|other) code=(-?\d{1,10})$/;
     records.slice(0,1000).forEach(function(e){
         if(!e||typeof e!=='object')return;
-        var m=typeof e.eventMessage==='string'?e.eventMessage.match(re):null;
-        if(!m){if(typeof e.eventMessage==='string' && e.eventMessage.indexOf('com.xykong.Markdown')>=0 && /\/(pkd|sandboxd|amfid|syspolicyd)$/.test(e.processImagePath||''))out.systemCandidateRecords++;return;}
+        var msg=typeof e.eventMessage==='string'?e.eventMessage:'';
+        var m=msg?msg.match(re):null;
+        if(!m){
+            // Any truncated/malformed FluxQuickLookStage record belonging to this session must
+            // increment invalidRecords so incomplete evidence never produces correlated-mismatch (P3-03).
+            if(msg.indexOf('FluxQuickLookStage')>=0 && (e.subsystem==='com.markdownquicklook.app' || msg.indexOf(cfg.selfToken)>=0 || msg.indexOf(cfg.finderToken)>=0)){
+                out.capture.invalidRecords++;
+                return;
+            }
+            if(msg.indexOf('com.xykong.Markdown')>=0 && /\/(pkd|sandboxd|amfid|syspolicyd)$/.test(e.processImagePath||''))out.systemCandidateRecords++;
+            return;
+        }
         if(e.subsystem!=='com.markdownquicklook.app'||stages.indexOf(m[6])<0||!uuid.test(m[4]))return;
         var target=m[1]===cfg.selfToken?out.selfTest:m[1]===cfg.finderToken?out.finder:null;
         if(!target)return;

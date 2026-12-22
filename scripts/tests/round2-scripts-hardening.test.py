@@ -654,32 +654,52 @@ exit 99
             readme_text = (tmp / '.sparkle-keys/README.md').read_text()
             self.assertNotIn('keep both old and new keys in `SUPublicEDKeyChain`', readme_text)
 
-            # P2-09: Injected failure on the 2nd mv during --rotate MUST roll back the 1st mv so active pair stays matched!
-            shim_bin = tmp / 'mvshim'
-            shim_bin.mkdir()
-            (shim_bin / 'mv').write_text(
-                '#!/bin/bash\n'
-                'for arg in "$@"; do\n'
-                '  case "$arg" in\n'
-                '    */sparkle_public_key.txt) exit 41 ;;\n'
-                '  esac\n'
-                'done\n'
-                'exec /bin/mv "$@"\n',
+            # P2-09 & P2-07: Injected failure on the 2nd os.replace during --rotate MUST roll back the 1st replace
+            # so the active pair stays 100% old; AND SIGTERM right after the 2nd os.replace completes MUST leave
+            # BOTH files 100% consistent (never split private=old / public=new)!
+            hook_dir = tmp / 'pyhook'
+            hook_dir.mkdir()
+            (hook_dir / 'sitecustomize.py').write_text(
+                'import os, signal\n'
+                '_orig = os.replace\n'
+                '_mode = os.environ.get("FLUX_TEST_REPLACE_MODE", "")\n'
+                'def _wrapped(src, dst, *args, **kwargs):\n'
+                '    if str(dst).endswith("sparkle_public_key.txt"):\n'
+                '        if _mode == "fail_second":\n'
+                '            raise OSError("simulated 2nd replace failure")\n'
+                '        if _mode == "term_after_second":\n'
+                '            _orig(src, dst, *args, **kwargs)\n'
+                '            os.kill(os.getpid(), signal.SIGTERM)\n'
+                '            return\n'
+                '    return _orig(src, dst, *args, **kwargs)\n'
+                'os.replace = _wrapped\n',
                 encoding='utf-8',
             )
-            (shim_bin / 'mv').chmod(0o755)
             priv_before = (tmp / '.sparkle-keys/sparkle_private_key.pem').read_text()
             pub_before = (tmp / '.sparkle-keys/sparkle_public_key.txt').read_text()
-            r_mv_fail = subprocess.run(
+            r_replace_fail = subprocess.run(
                 ['/bin/bash', 'scripts/generate-sparkle-keys.sh', '--rotate'],
                 cwd=tmp,
                 input='y\n',
-                env=dict(os.environ, PATH=f"{shim_bin}:{os.environ['PATH']}"),
+                env=dict(os.environ, PYTHONPATH=str(hook_dir), FLUX_TEST_REPLACE_MODE='fail_second'),
                 capture_output=True, text=True,
             )
-            self.assertNotEqual(r_mv_fail.returncode, 0)
-            self.assertEqual((tmp / '.sparkle-keys/sparkle_private_key.pem').read_text(), priv_before, 'First mv must roll back when second mv fails')
+            self.assertNotEqual(r_replace_fail.returncode, 0)
+            self.assertEqual((tmp / '.sparkle-keys/sparkle_private_key.pem').read_text(), priv_before, 'First replace must roll back when second replace fails')
             self.assertEqual((tmp / '.sparkle-keys/sparkle_public_key.txt').read_text(), pub_before)
+
+            r_term_after = subprocess.run(
+                ['/bin/bash', 'scripts/generate-sparkle-keys.sh', '--rotate'],
+                cwd=tmp,
+                input='y\n',
+                env=dict(os.environ, PYTHONPATH=str(hook_dir), FLUX_TEST_REPLACE_MODE='term_after_second'),
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_term_after.returncode, 143)
+            priv_after = (tmp / '.sparkle-keys/sparkle_private_key.pem').read_text()
+            pub_after = (tmp / '.sparkle-keys/sparkle_public_key.txt').read_text()
+            # Pair must be strictly matched (either both old or both new — NEVER split!).
+            self.assertEqual(priv_after == priv_before, pub_after == pub_before, 'Active Sparkle key pair must never be split across generations (P2-07)')
 
     # ------------------------------------------------------------------
     # P2-04, P2-16: Old-version release naming boundary + special-char local update appcast
@@ -1073,14 +1093,15 @@ exit 99
             s30 = json.loads((out30 / 'samples.json').read_text(encoding='utf-8'))
             self.assertFalse(s30['identityVerified'])
 
+            # B5-31 & P3-05: SIGTERM to monitor-memory.py terminates AND reaps the exact child probe PID.
             import signal, time
             out31 = tmp / 'out31'
-            marker31 = tmp / 'probe-started'
+            pid_file = tmp / 'probe.pid'
             orphan_done = tmp / 'orphan-completed'
             slow_probe = tmp / 'slow-probe'
             slow_probe.write_text(
                 f'#!/bin/bash\n'
-                f'touch "{marker31}"\n'
+                f'echo "$$" > "{pid_file}"\n'
                 f'sleep 10\n'
                 f'touch "{orphan_done}"\n',
                 encoding='utf-8',
@@ -1092,16 +1113,28 @@ exit 99
             )
             try:
                 dl = time.time() + 10
-                while not marker31.exists() and time.time() < dl:
+                while (not pid_file.exists() or not pid_file.read_text(encoding='utf-8').strip()) and time.time() < dl:
                     time.sleep(0.05)
-                self.assertTrue(marker31.exists())
+                self.assertTrue(pid_file.exists())
+                probe_pid = int(pid_file.read_text(encoding='utf-8').strip())
                 mon.send_signal(signal.SIGTERM)
                 mon.communicate(timeout=10)
             finally:
                 if mon.poll() is None:
                     mon.kill()
                     mon.wait(timeout=5)
-            time.sleep(0.2)
+            self.assertNotEqual(mon.returncode, 0, 'Monitor terminated by SIGTERM must exit non-zero')
+            # Confirm the exact child probe PID is dead/reaped (ProcessLookupError) within a bounded deadline (P3-05).
+            dead = False
+            dl_dead = time.time() + 3.0
+            while time.time() < dl_dead:
+                try:
+                    os.kill(probe_pid, 0)
+                except ProcessLookupError:
+                    dead = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(dead, f'Child probe PID {probe_pid} was still alive after monitor exited on SIGTERM')
             self.assertFalse(orphan_done.exists(), 'Probe child must be terminated when monitor receives SIGTERM')
 
         # B5-32 & B5-33: No acceptance `assert` statements in build-review-packet.py, benchmark-production.sh, compare.py, compare.sh!

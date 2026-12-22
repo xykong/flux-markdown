@@ -632,6 +632,25 @@ enum QuickLookRegistration {
                 }()
                 // Move only our target identifier to index 0; preserve every other existing entry verbatim.
                 let targetOrder = [identifier] + (priorOrder ?? []).filter { $0 != identifier }
+                let ledgerPath = ProcessInfo.processInfo.environment["FLUX_QL_CHANGE_LEDGER"]
+                var ledgerOrderWritten = false
+                var ledgerFlagWritten = false
+                func writeChangeLedger() {
+                    guard let ledgerPath, !ledgerPath.isEmpty else { return }
+                    var payload: [String: Any] = [
+                        "hasPreDisplayOrder": priorOrder != nil,
+                        "hasPreUserHasOrdered": priorFlag != nil,
+                        "wroteDisplayOrder": ledgerOrderWritten,
+                        "wroteUserHasOrdered": ledgerFlagWritten,
+                    ]
+                    if let priorOrder { payload["preDisplayOrder"] = priorOrder }
+                    if let priorFlag { payload["preUserHasOrdered"] = priorFlag }
+                    if ledgerOrderWritten { payload["writtenDisplayOrder"] = targetOrder }
+                    if ledgerFlagWritten { payload["writtenUserHasOrdered"] = true }
+                    if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
+                        try? data.write(to: URL(fileURLWithPath: ledgerPath), options: .atomic)
+                    }
+                }
 
                 func rollbackDisplayOrderIfStillWritten() -> String? {
                     let live = orderSnapshotProvider().displayOrder
@@ -682,6 +701,8 @@ enum QuickLookRegistration {
                     }
                 }
 
+                ledgerOrderWritten = true
+                writeChangeLedger()
                 let writeOrder = runner("/usr/bin/defaults", ["write", preferences, "displayOrder", "-array"] + targetOrder)
                 if writeOrder.status != 0 {
                     result.errors.append("preview-order:\(writeOrder.status)")
@@ -690,6 +711,8 @@ enum QuickLookRegistration {
                         result.errors.append(rbError)
                     }
                 } else {
+                    ledgerFlagWritten = true
+                    writeChangeLedger()
                     let writeFlag = runner("/usr/bin/defaults", ["write", preferences, "userHasOrdered", "-bool", "true"])
                     if writeFlag.status != 0 {
                         result.errors.append("preview-order:\(writeFlag.status)")

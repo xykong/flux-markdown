@@ -309,6 +309,16 @@ extension FeedbackFollowUpTests {
 
 extension FeedbackFollowUpTests {
     @MainActor func testDialogActuallyShowsAutofilledTextAndCheckedReadyDocument() async throws {
+        let isolatedRoot = FileManager.default.temporaryDirectory.appendingPathComponent("fu-dialog-\(UUID().uuidString)", isDirectory: true)
+        let savedJobs = FeedbackAttachmentJob.directoryOverride
+        let savedStaging = IncidentDraft.attachmentDirectoryOverride
+        FeedbackAttachmentJob.directoryOverride = isolatedRoot.appendingPathComponent("jobs", isDirectory: true)
+        IncidentDraft.attachmentDirectoryOverride = isolatedRoot.appendingPathComponent("staging", isDirectory: true)
+        defer {
+            FeedbackAttachmentJob.directoryOverride = savedJobs
+            IncidentDraft.attachmentDirectoryOverride = savedStaging
+            try? FileManager.default.removeItem(at: isolatedRoot)
+        }
         let draft=IncidentDraft(ErrorIncident(kind:.math,source:.app,environment:["appVersion":"1.51.834"]))
         draft.materialContext = .captured(document:"# Public fixture\n$x$",url:nil,first:2,last:2)
         let controller=IncidentReportWindow(draft:draft)
@@ -322,6 +332,7 @@ extension FeedbackFollowUpTests {
         XCTAssertEqual(checkbox.state,.on)
         for _ in 0..<100 { if draft.attachmentURL != nil { break }; try await Task.sleep(nanoseconds:20_000_000) }
         let zip=try XCTUnwrap(draft.attachmentURL)
+        XCTAssertTrue(zip.path.hasPrefix(isolatedRoot.path), "Prepared ZIP must stay inside isolated test staging directory (P2-16)")
         XCTAssertTrue(FileManager.default.fileExists(atPath:zip.path))
         XCTAssertTrue(views.compactMap{$0 as? NSTextField}.contains{$0.stringValue.contains(ErrorFeedback.text("ZIP ready locally; not uploaded."))})
         checkbox.state = .off
@@ -330,7 +341,6 @@ extension FeedbackFollowUpTests {
         XCTAssertTrue(views.compactMap{$0 as? NSTextField}.contains{$0.stringValue==ErrorFeedback.text("Document excluded.")})
         draft.notes=""; draft.prepareDefaultContent(); XCTAssertEqual(draft.notes,"")
         window.close()
-        try? FileManager.default.removeItem(at:zip.deletingLastPathComponent())
     }
     func testDocumentTransferRejectsNonReviewAndSymlinks() throws {
         let incident=ErrorIncident(kind:.math,source:.quicklook)

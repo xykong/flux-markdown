@@ -503,14 +503,18 @@ raise SystemExit(99)
         self.assertIn('Aborted.', cancel_res.stdout)
         self.assertEqual(git(self.root, 'rev-parse', '--verify', 'refs/tags/v1.0.1'), self.tag_commit)
 
-        # 2. Parse-failure branch (corrupted gh release view payload) fails non-zero cleanly without deleting!
+        # 2. Parse-failure branch (corrupted gh release view payload) passes repo check, invokes
+        # `gh release view`, and fails non-zero cleanly without issuing DELETE/push/update-ref (P3-04)!
         bad_bin = self.root / 'bad-gh-bin'
         bad_bin.mkdir()
+        bad_log = self.root / 'bad-gh.log'
         (bad_bin / 'gh').write_text(
-            '#!/bin/sh\n'
-            'if [ "$1" = "api" ]; then echo \'{"full_name":"xykong/flux-markdown"}\'; exit 0; fi\n'
-            'if [ "$1" = "release" ] && [ "$2" = "view" ]; then echo "{not-json"; exit 0; fi\n'
-            'exit 1\n',
+            f'#!/bin/sh\n'
+            f'echo "$*" >> "{bad_log}"\n'
+            f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown" ]; then echo "xykong/flux-markdown"; exit 0; fi\n'
+            f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown/releases?per_page=1" ]; then echo "[]"; exit 0; fi\n'
+            f'if [ "$1" = "release" ] && [ "$2" = "view" ]; then echo "{{not-json"; exit 0; fi\n'
+            f'exit 1\n',
             encoding='utf-8',
         )
         (bad_bin / 'gh').chmod(0o755)
@@ -520,6 +524,9 @@ raise SystemExit(99)
             cwd=self.root, env=bad_env, input='y\n', text=True, capture_output=True
         )
         self.assertNotEqual(parse_res.returncode, 0, 'Malformed GitHub release JSON must abort delete_release.sh')
+        bad_log_text = bad_log.read_text(encoding='utf-8')
+        self.assertIn('release view v1.0.1', bad_log_text, 'bad_bin must reach gh release view (not stop at repo check)')
+        self.assertNotIn('-X DELETE', bad_log_text)
         self.assertEqual(git(self.root, 'rev-parse', '--verify', 'refs/tags/v1.0.1'), self.tag_commit)
 
         # 3. Confirmed delete branch deletes immutable release ID 888 and remote/local tag!
@@ -598,6 +605,143 @@ raise SystemExit(99)
         log_text = flip_log.read_text(encoding='utf-8')
         self.assertNotIn('-X DELETE', log_text, 'Zero DELETE calls may be sent when draft status changed')
         self.assertEqual(git(self.root, 'rev-parse', '--verify', 'refs/tags/v1.0.1'), self.tag_commit)
+
+    def test_p1_01_delete_release_catches_late_publish_after_ls_remote_and_newly_appeared_release(self):
+        # P1-01 Case A: Draft transitions to published DURING remote tag ls-remote re-check ->
+        # final tag+ID GitHub re-check runs AFTER ls-remote and MUST abort with zero DELETE/push/update-ref!
+        state_flag = self.root / 'published-during-ls-remote'
+        mock_bin = self.root / 'p101a-bin'
+        mock_bin.mkdir()
+        gh_log = self.root / 'p101a-gh.log'
+        git_log = self.root / 'p101a-git.log'
+        real_git = shutil.which('git')
+        (mock_bin / 'git').write_text(
+            f'#!/bin/bash\n'
+            f'echo "$*" >> "{git_log}"\n'
+            f'if [ "$1" = "ls-remote" ]; then\n'
+            f'  if [ -f "{state_flag}.seen1" ]; then touch "{state_flag}"; else touch "{state_flag}.seen1"; fi\n'
+            f'fi\n'
+            f'exec "{real_git}" "$@"\n',
+            encoding='utf-8',
+        )
+        (mock_bin / 'git').chmod(0o755)
+        (mock_bin / 'gh').write_text(
+            f'#!/bin/bash\n'
+            f'echo "$*" >> "{gh_log}"\n'
+            f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown" ]; then echo "xykong/flux-markdown"; exit 0; fi\n'
+            f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown/releases?per_page=1" ]; then echo "[]"; exit 0; fi\n'
+            f'if [ "$1" = "release" ] && [ "$2" = "view" ]; then\n'
+            f'  if [ -f "{state_flag}" ]; then\n'
+            f'    echo \'{{"databaseId":11,"tagName":"v1.0.1","isDraft":false,"targetCommitish":"master"}}\'\n'
+            f'  else\n'
+            f'    echo \'{{"databaseId":11,"tagName":"v1.0.1","isDraft":true,"targetCommitish":"master"}}\'\n'
+            f'  fi\n'
+            f'  exit 0\n'
+            f'fi\n'
+            f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown/releases/11" ]; then\n'
+            f'  if [ -f "{state_flag}" ]; then echo \'{{"id":11,"tag_name":"v1.0.1","draft":false}}\'; else echo \'{{"id":11,"tag_name":"v1.0.1","draft":true}}\'; fi\n'
+            f'  exit 0\n'
+            f'fi\n'
+            f'exit 99\n',
+            encoding='utf-8',
+        )
+        (mock_bin / 'gh').chmod(0o755)
+        env_a = dict(self.env, PATH=f"{mock_bin}:{self.env['PATH']}")
+        res_a = subprocess.run(
+            ['/bin/bash', 'scripts/delete_release.sh', '1.0.1'],
+            cwd=self.root, env=env_a, input='y\n', text=True, capture_output=True
+        )
+        self.assertNotEqual(res_a.returncode, 0, 'Late draft->published flip during ls-remote must abort deletion')
+        self.assertNotIn('-X DELETE', gh_log.read_text(encoding='utf-8'))
+        git_lines = git_log.read_text(encoding='utf-8').splitlines()
+        self.assertFalse(any(line.startswith('push ') for line in git_lines), f'Unexpected git push: {git_lines}')
+        self.assertFalse(any(line.startswith('update-ref -d') for line in git_lines), f'Unexpected update-ref -d: {git_lines}')
+        self.assertEqual(git(self.root, 'rev-parse', '--verify', 'refs/tags/v1.0.1'), self.tag_commit)
+
+        # P1-01 Case B: Release initially missing, then appears before deletion -> MUST abort with zero tag deletes!
+        appear_flag = self.root / 'release-appeared'
+        mock_b = self.root / 'p101b-bin'
+        mock_b.mkdir()
+        gh_b_log = self.root / 'p101b-gh.log'
+        (mock_b / 'gh').write_text(
+            f'#!/bin/bash\n'
+            f'echo "$*" >> "{gh_b_log}"\n'
+            f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown" ]; then echo "xykong/flux-markdown"; exit 0; fi\n'
+            f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown/releases?per_page=1" ]; then echo "[]"; exit 0; fi\n'
+            f'if [ "$1" = "release" ] && [ "$2" = "view" ]; then\n'
+            f'  if [ -f "{appear_flag}" ]; then\n'
+            f'    echo \'{{"databaseId":12,"tagName":"v1.0.1","isDraft":false,"targetCommitish":"master"}}\'\n'
+            f'    exit 0\n'
+            f'  else\n'
+            f'    touch "{appear_flag}"\n'
+            f'    echo "release not found" >&2\n'
+            f'    exit 1\n'
+            f'  fi\n'
+            f'fi\n'
+            f'exit 99\n',
+            encoding='utf-8',
+        )
+        (mock_b / 'gh').chmod(0o755)
+        env_b = dict(self.env, PATH=f"{mock_b}:{self.env['PATH']}")
+        res_b = subprocess.run(
+            ['/bin/bash', 'scripts/delete_release.sh', '1.0.1'],
+            cwd=self.root, env=env_b, input='y\n', text=True, capture_output=True
+        )
+        self.assertNotEqual(res_b.returncode, 0, 'Release appearing after initial check must abort deletion')
+        self.assertIn('appeared after initial check', res_b.stderr)
+        self.assertEqual(git(self.root, 'rev-parse', '--verify', 'refs/tags/v1.0.1'), self.tag_commit)
+
+    def test_p2_03_p2_04_publish_rejects_post_download_draft_mutation_and_appcast_tampering(self):
+        # P2-03: Draft mutated right before PATCH (during final ls-remote after downloads) must abort BEFORE PATCH!
+        self.seed_mock_release(release_id=777, draft=True, assets=['FluxMarkdown.dmg', 'FluxMarkdown-1.0.1-macports-source.tar.gz'])
+        mutated_flag = self.root / 'mutated-after-download'
+        orig_git = self.root / 'bin/git'
+        p203_bin = self.root / 'p203-bin'
+        p203_bin.mkdir()
+        (p203_bin / 'git').write_text(
+            f'#!/bin/bash\n'
+            f'if [ "$1" = "ls-remote" ]; then\n'
+            f'  if [ -f "{mutated_flag}.seen1" ]; then\n'
+            f'    python3 -c "import json,pathlib; p=pathlib.Path({str(self.root / "mock_release_state.json")!r}); d=json.loads(p.read_text()); d[\'tag_name\']=\'v9.9.9\'; d[\'body\']=\'tampered\'; p.write_text(json.dumps(d))"\n'
+            f'  else\n'
+            f'    touch "{mutated_flag}.seen1"\n'
+            f'  fi\n'
+            f'fi\n'
+            f'exec "{orig_git}" "$@"\n',
+            encoding='utf-8',
+        )
+        (p203_bin / 'git').chmod(0o755)
+        env_p203 = dict(self.env, PATH=f"{p203_bin}:{self.env['PATH']}")
+        res_p203 = subprocess.run(
+            ['/bin/bash', 'scripts/publish-release.sh'],
+            cwd=self.root, env=env_p203, text=True, capture_output=True
+        )
+        self.assertNotEqual(res_p203.returncode, 0, 'Post-download draft rename/mutation must abort before PATCH')
+        self.assertIn('tag_name mismatch', res_p203.stderr)
+        self.assertNotIn('-X PATCH', (self.root / 'gh.log').read_text(encoding='utf-8'))
+
+        # P2-04: Mutating target appcast.xml entry between preflight and commit MUST abort before push!
+        self.seed_mock_release(release_id=778, draft=False, assets=['FluxMarkdown.dmg', 'FluxMarkdown-1.0.1-macports-source.tar.gz'])
+        (self.root / 'gh.log').write_text('', encoding='utf-8')
+        p204_bin = self.root / 'p204-bin'
+        p204_bin.mkdir()
+        orig_gh = self.root / 'bin/gh'
+        (p204_bin / 'gh').write_text(
+            f'#!/bin/bash\n'
+            f'if [ "$1" = "release" ] && [ "$2" = "download" ]; then\n'
+            f'  python3 -c "import pathlib; p=pathlib.Path({str(self.root / "appcast.xml")!r}); p.write_text(p.read_text().replace(\'<sparkle:version>1</sparkle:version>\', \'<sparkle:version>0</sparkle:version>\', 1))"\n'
+            f'fi\n'
+            f'exec "{orig_gh}" "$@"\n',
+            encoding='utf-8',
+        )
+        (p204_bin / 'gh').chmod(0o755)
+        env_p204 = dict(self.env, PATH=f"{p204_bin}:{self.env['PATH']}")
+        res_p204 = subprocess.run(
+            ['/bin/bash', 'scripts/publish-release.sh'],
+            cwd=self.root, env=env_p204, text=True, capture_output=True
+        )
+        self.assertNotEqual(res_p204.returncode, 0, 'Mutated target appcast.xml item must abort before commit/push')
+        self.assertIn('appcast.xml changed after preflight validation', res_p204.stderr)
 
 
 if __name__ == '__main__':

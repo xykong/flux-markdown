@@ -30,7 +30,14 @@ if [ -f "appcast.xml" ] && grep -Fq "<sparkle:shortVersionString>$VERSION</spark
 fi
 
 GH_ERR_FILE=$(mktemp)
-trap 'rm -f "$GH_ERR_FILE"' EXIT
+cleanup_delete() {
+    rm -f "$GH_ERR_FILE"
+    release_release_operation_lock
+}
+trap cleanup_delete EXIT
+
+# Coordinate publish and delete for the same repo + version via shared OS flock (P1-01).
+acquire_release_operation_lock "$TARGET_REPO" "$VERSION"
 
 # Capture immutable GitHub release identity (databaseId) BEFORE prompting.
 HAS_GH_RELEASE=false
@@ -131,25 +138,12 @@ if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
     exit 0
 fi
 
-# Re-verify ALL target identities (GitHub Release ID + tag + draft state, remote tag OID,
-# and local tag OID) BEFORE issuing the first destructive delete operation (B5-09).
-if [ "$HAS_GH_RELEASE" = true ]; then
-    RECHECK_JSON=$(gh api "repos/$TARGET_REPO/releases/$RELEASE_ID")
-    python3 - "$RECHECK_JSON" "$RELEASE_ID" "$TAG" "$RELEASE_DRAFT" <<'PY'
-import json, sys
-data = json.loads(sys.argv[1])
-rid, tag, expected_draft = int(sys.argv[2]), sys.argv[3], sys.argv[4]
-actual_draft = bool(data.get('draft', False))
-expected_draft_bool = (expected_draft == 'true')
-if data.get('id') != rid or data.get('tag_name') != tag or actual_draft != expected_draft_bool:
-    sys.exit(
-        f"❌ Release {rid} changed while awaiting confirmation "
-        f"(expected id={rid}, tag={tag}, draft={expected_draft_bool}; "
-        f"got id={data.get('id')!r}, tag={data.get('tag_name')!r}, draft={actual_draft!r}); aborting"
-    )
-PY
-fi
-
+# Re-verify ALL target identities BEFORE issuing the first destructive delete operation (P1-01):
+# 1. Verify remote and local Git tag OIDs FIRST (so no network check runs between final GitHub
+#    release verification and the DELETE call).
+# 2. Immediately BEFORE the first destructive delete, re-verify GitHub release presence/identity
+#    by tag (catching releases that newly appeared after initial check) AND by immutable ID with
+#    strict boolean draft validation.
 if [ "$HAS_REMOTE_TAG" = true ]; then
     RECHECK_REMOTE_OUT=$(git ls-remote --tags origin "refs/tags/$TAG" 2>"$GH_ERR_FILE") || {
         echo "❌ Error: Failed to re-verify remote tag refs/tags/$TAG before deletion:" >&2
@@ -161,6 +155,17 @@ if [ "$HAS_REMOTE_TAG" = true ]; then
         echo "❌ Remote tag refs/tags/$TAG changed while awaiting confirmation (expected $REMOTE_TAG_OID, got ${RECHECK_REMOTE_OID:-<absent>}); aborting." >&2
         exit 1
     fi
+else
+    RECHECK_REMOTE_OUT=$(git ls-remote --tags origin "refs/tags/$TAG" 2>"$GH_ERR_FILE") || {
+        echo "❌ Error: Failed to re-verify absence of remote tag refs/tags/$TAG before deletion:" >&2
+        cat "$GH_ERR_FILE" >&2
+        exit 1
+    }
+    RECHECK_REMOTE_OID=$(printf '%s\n' "$RECHECK_REMOTE_OUT" | awk -v ref="refs/tags/$TAG" '$2 == ref {print $1}' | head -n 1)
+    if [ -n "$RECHECK_REMOTE_OID" ]; then
+        echo "❌ Remote tag refs/tags/$TAG appeared while awaiting confirmation ($RECHECK_REMOTE_OID); aborting." >&2
+        exit 1
+    fi
 fi
 
 if [ "$HAS_LOCAL_TAG" = true ]; then
@@ -169,6 +174,67 @@ if [ "$HAS_LOCAL_TAG" = true ]; then
         echo "❌ Local tag refs/tags/$TAG changed while awaiting confirmation (expected $LOCAL_TAG_OID, got ${RECHECK_LOCAL_OID:-<absent>}); aborting." >&2
         exit 1
     fi
+else
+    if git rev-parse --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+        echo "❌ Local tag refs/tags/$TAG appeared while awaiting confirmation; aborting." >&2
+        exit 1
+    fi
+fi
+
+RECHECK_VIEW_RC=0
+RECHECK_VIEW_JSON=$(gh release view "$TAG" --repo "$TARGET_REPO" --json databaseId,tagName,isDraft,targetCommitish 2>"$GH_ERR_FILE") || RECHECK_VIEW_RC=$?
+if [ "$HAS_GH_RELEASE" = false ]; then
+    if [ "$RECHECK_VIEW_RC" -eq 0 ]; then
+        echo "❌ GitHub Release for $TAG appeared after initial check while awaiting confirmation; aborting deletion." >&2
+        exit 1
+    elif ! grep -qiE 'release not found' "$GH_ERR_FILE"; then
+        echo "❌ Error: Could not re-verify absence of GitHub release $TAG before deletion:" >&2
+        cat "$GH_ERR_FILE" >&2
+        exit 1
+    fi
+else
+    if [ "$RECHECK_VIEW_RC" -ne 0 ]; then
+        echo "❌ GitHub Release $TAG changed or could not be re-verified by tag before deletion:" >&2
+        cat "$GH_ERR_FILE" >&2
+        exit 1
+    fi
+    python3 - "$RECHECK_VIEW_JSON" "$RELEASE_ID" "$TAG" "$RELEASE_DRAFT" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+rid, tag, expected_draft = int(sys.argv[2]), sys.argv[3], sys.argv[4]
+raw_draft = data.get('isDraft')
+expected_draft_bool = (expected_draft == 'true')
+if (
+    type(raw_draft) is not bool
+    or data.get('databaseId') != rid
+    or data.get('tagName') != tag
+    or raw_draft is not expected_draft_bool
+):
+    sys.exit(
+        f"❌ Release {tag} changed before deletion "
+        f"(expected id={rid}, tag={tag}, draft={expected_draft_bool}; "
+        f"got id={data.get('databaseId')!r}, tag={data.get('tagName')!r}, draft={raw_draft!r}); aborting"
+    )
+PY
+    RECHECK_JSON=$(gh api "repos/$TARGET_REPO/releases/$RELEASE_ID")
+    python3 - "$RECHECK_JSON" "$RELEASE_ID" "$TAG" "$RELEASE_DRAFT" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+rid, tag, expected_draft = int(sys.argv[2]), sys.argv[3], sys.argv[4]
+raw_draft = data.get('draft')
+expected_draft_bool = (expected_draft == 'true')
+if (
+    type(raw_draft) is not bool
+    or data.get('id') != rid
+    or data.get('tag_name') != tag
+    or raw_draft is not expected_draft_bool
+):
+    sys.exit(
+        f"❌ Release {rid} changed while awaiting confirmation "
+        f"(expected id={rid}, tag={tag}, draft={expected_draft_bool}; "
+        f"got id={data.get('id')!r}, tag={data.get('tag_name')!r}, draft={raw_draft!r}); aborting"
+    )
+PY
 fi
 
 if [ "$HAS_GH_RELEASE" = true ]; then

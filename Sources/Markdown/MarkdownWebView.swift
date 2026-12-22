@@ -952,14 +952,9 @@ struct MarkdownWebView: NSViewRepresentable {
             )
             if onlyThemeChanged {
                 os_log("🔵 FAST PATH: only theme changed, viewMode=%{public}@ lastViewMode=%{public}@", log: logger, type: .debug, String(describing: viewMode), String(describing: lastViewMode))
-                let theme: String
-                switch appearanceMode {
-                case .dark:   theme = "dark"
-                case .light:  theme = "light"
-                case .system: theme = "system"
-                }
                 lastAppearanceMode = appearanceMode
-                webView.evaluateJavaScript("window.updateTheme('\(theme)');") { [weak self] _, error in
+                let themeJS = RenderExecutionPolicy.updateThemeJavaScript(for: appearanceMode)
+                webView.evaluateJavaScript(themeJS) { [weak self] _, error in
                     if let error = error {
                         let nsError = error as NSError
                         os_log("JS updateTheme error (domain=%{public}@ code=%ld)", log: self?.logger ?? .default, type: .error, nsError.domain, nsError.code)
@@ -1815,7 +1810,7 @@ struct MarkdownWebView: NSViewRepresentable {
                             showLineNumbers: self.requestedShowLineNumbers,
                             showCopyButtons: self.requestedShowCopyButtons,
                             nativeToolbarWidth: self.requestedNativeToolbarWidth,
-                            forceFullRender: true,
+                            forceFullRender: RenderExecutionPolicy.diskReloadForcesFullRender,
                             isDiskReload: true,
                             readGeneration: capturedReadGen,
                             reloadCompletions: completion.map { [$0] } ?? []

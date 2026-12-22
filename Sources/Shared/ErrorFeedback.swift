@@ -228,6 +228,8 @@ enum ErrorFeedback {
 
     /// Test-injectable preference provider so error-capture tests never touch live user preferences (P2-03).
     static var preferenceProvider: () -> AppearancePreference = { .shared }
+    /// Test-injectable update diagnostics provider so update tests never touch UserDefaults.standard (P1-02).
+    static var updateDiagnosticsProvider: () -> UpdateDiagnostics = { .shared }
 
     @discardableResult static func capture(_ kind: FailureKind, error: Error? = nil,
                                           phase: IncidentPhase = .failed, scope: UUID? = nil, reason: IncidentReason? = nil, targetVersion: String? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil, settingsOverrides: [String: Any] = [:]) -> ErrorIncident {
@@ -246,7 +248,7 @@ enum ErrorFeedback {
         var incident = ErrorIncident(kind: kind, source: source, phase: phase, scope: scope, error: error,
                                      environment: environment, settings: settings, stage: stage)
         if kind == .update, let error {
-            incident.updateSession = UpdateDiagnostics.shared.freeze(error: error)
+            incident.updateSession = updateDiagnosticsProvider().freeze(error: error)
         }
         incident.reason = reason
         incident.renderingBlocker = renderingBlocker

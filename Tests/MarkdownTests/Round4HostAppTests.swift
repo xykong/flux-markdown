@@ -87,6 +87,25 @@ private final class R4HostAttachmentProtocol: URLProtocol {
 }
 
 final class Round4HostAppTests: XCTestCase {
+    private var savedJobsDir: URL?
+    private var savedStagingDir: URL?
+    private var defaultIsolatedRoot: URL?
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        savedJobsDir = FeedbackAttachmentJob.directoryOverride
+        savedStagingDir = IncidentDraft.attachmentDirectoryOverride
+        let root = try makeTempDir("isolation")
+        defaultIsolatedRoot = root
+        FeedbackAttachmentJob.directoryOverride = root.appendingPathComponent("jobs", isDirectory: true)
+        IncidentDraft.attachmentDirectoryOverride = root.appendingPathComponent("staging", isDirectory: true)
+    }
+
+    override func tearDownWithError() throws {
+        FeedbackAttachmentJob.directoryOverride = savedJobsDir
+        IncidentDraft.attachmentDirectoryOverride = savedStagingDir
+        try super.tearDownWithError()
+    }
 
     private func makeTempDir(_ label: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory

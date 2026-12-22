@@ -406,20 +406,34 @@ elif cmd == "delete":
                         sig_dir = self.base / f'sig-{sig_name}-{installer}-{boundary}'
                         sig_dir.mkdir(exist_ok=True)
                         fired_flag = sig_dir / ('fired-prefs' if boundary == 'during-prefs' else 'fired')
-                        if boundary in ('after-move-old', 'after-place-new'):
+                        lsregister_used = self.noop_shim
+                        pid_file = sig_dir / 'installer.pid'
+                        if boundary == 'after-move-old':
                             mv_shim = sig_dir / 'mv'
-                            match_pattern = 'previous.app' if boundary == 'after-move-old' else '/FluxMarkdown.app'
                             mv_shim.write_text(
                                 f'#!/bin/bash\n'
                                 f'/bin/mv "$@"\n'
                                 f'rc=$?\n'
-                                f'if [ "$rc" -eq 0 ] && [ ! -f "{fired_flag}" ] && printf "%s" "$2" | grep -Fq "{match_pattern}"; then\n'
+                                f'if [ "$rc" -eq 0 ] && [ ! -f "{fired_flag}" ] && printf "%s" "$2" | grep -Fq "previous.app"; then\n'
                                 f'  touch "{fired_flag}"\n'
                                 f'  kill -{sig_name} "$PPID"\n'
                                 f'fi\n'
                                 f'exit "$rc"\n'
                             )
                             mv_shim.chmod(0o755)
+                        elif boundary == 'after-place-new' and installer == 'dev':
+                            # Atomic renameatx_np replaces mv for placement (P2-01), so fire immediately after placement at lsregister.
+                            ls_shim = sig_dir / 'lsregister-sig'
+                            ls_shim.write_text(
+                                f'#!/bin/bash\n'
+                                f'if [ ! -f "{fired_flag}" ]; then\n'
+                                f'  touch "{fired_flag}"\n'
+                                f'  kill -{sig_name} "$PPID"\n'
+                                f'fi\n'
+                                f'exit 0\n'
+                            )
+                            ls_shim.chmod(0o755)
+                            lsregister_used = ls_shim
 
                         for tool in ('qlmanage', 'open', 'duti'):
                             t = sig_dir / tool
@@ -429,7 +443,6 @@ elif cmd == "delete":
                         defaults_used = self.defaults_shim
                         if boundary == 'during-prefs':
                             term_defaults = sig_dir / 'defaults'
-                            pid_file = sig_dir / 'installer.pid'
                             term_defaults.write_text(
                                 f'#!/usr/bin/env python3\n'
                                 f'import os, pathlib, signal, subprocess, sys\n'
@@ -446,16 +459,35 @@ elif cmd == "delete":
                         src = self.app(
                             self.base / f'src-{sig_name}-{installer}-{boundary}',
                             'new',
-                            mutate_prefs=True,
+                            mutate_prefs=(boundary != 'after-place-new'),
                             with_nested_bundle=(installer == 'dev'),
                         )
+                        if boundary == 'after-place-new' and installer == 'vendor':
+                            # Fire signal immediately after atomic renameatx_np placement when --repair-quicklook enters.
+                            bin_path = src / 'Contents/MacOS/FluxMarkdown'
+                            bin_path.write_text(
+                                f'#!/bin/bash\n'
+                                f'case "$1" in\n'
+                                f'--default-md-state) printf \'%s\' \'{{"net.daringfireball.markdown":"com.example.Editor"}}\';;\n'
+                                f'--repair-quicklook)\n'
+                                f'  if [ ! -f "{fired_flag}" ]; then\n'
+                                f'    touch "{fired_flag}"\n'
+                                f'    kill -{sig_name} "$PPID"\n'
+                                f'  fi\n'
+                                f'  sleep 5\n'
+                                f'  exit 0;;\n'
+                                f'*) exit 2;;\n'
+                                f'esac\n'
+                            )
+                            bin_path.chmod(0o755)
+                            subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(src)], check=True, capture_output=True)
                         env = dict(
                             os.environ,
                             PATH=f'{sig_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
                             FLUX_TEST_RECEIPT=str(sig_dir / 'receipt'),
                             FLUX_INSTALL_APPDIR=str(self.apps),
                             FLUX_DEFAULTS_BIN=str(defaults_used),
-                            FLUX_LSREGISTER_BIN=str(self.noop_shim),
+                            FLUX_LSREGISTER_BIN=str(lsregister_used),
                             FLUX_PLUGINKIT_BIN=str(self.noop_shim),
                         )
                         cmd = (
@@ -480,6 +512,58 @@ elif cmd == "delete":
                         prefs = plistlib.loads(self.prefs_file.read_bytes())
                         self.assertEqual(prefs['displayOrder'], ['com.other.QuickLook'])
                         self.assertIs(prefs['userHasOrdered'], False)
+
+    # MARK: - P2-01: Concurrent non-locked writer recreating target fails atomically without nesting
+
+    def test_p2_01_concurrent_target_recreation_fails_without_nesting_for_both_installers(self):
+        for installer in ('vendor', 'dev'):
+            with self.subTest(installer=installer):
+                target = self.apps / 'FluxMarkdown.app'
+                if target.exists():
+                    subprocess.run(['/bin/rm', '-rf', str(target)], check=True)
+                self.app(self.apps, 'old', with_nested_bundle=(installer == 'dev'))
+                concurrent_src = self.app(self.base / f'concurrent-{installer}', 'concurrent', with_nested_bundle=(installer == 'dev'))
+                intended_src = self.app(self.base / f'intended-{installer}', 'intended', with_nested_bundle=(installer == 'dev'))
+
+                shim_dir = self.base / f'p201-shims-{installer}'
+                shim_dir.mkdir(exist_ok=True)
+                mv_shim = shim_dir / 'mv'
+                # Right after moving old FluxMarkdown.app -> previous.app, simulate an external
+                # non-locked writer recreating FluxMarkdown.app with the `concurrent` bundle!
+                mv_shim.write_text(
+                    f'#!/bin/bash\n'
+                    f'/bin/mv "$@"\n'
+                    f'rc=$?\n'
+                    f'if [ "$rc" -eq 0 ] && printf "%s" "$2" | grep -Fq "previous.app"; then\n'
+                    f'  /usr/bin/ditto "{concurrent_src}" "{target}"\n'
+                    f'fi\n'
+                    f'exit "$rc"\n'
+                )
+                mv_shim.chmod(0o755)
+                for tool in ('qlmanage', 'open', 'duti'):
+                    t = shim_dir / tool
+                    t.write_text('#!/bin/bash\nexit 0\n')
+                    t.chmod(0o755)
+
+                env = dict(
+                    os.environ,
+                    PATH=f'{shim_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
+                    FLUX_TEST_RECEIPT=str(shim_dir / 'receipt'),
+                    FLUX_INSTALL_APPDIR=str(self.apps),
+                    FLUX_DEFAULTS_BIN=str(self.defaults_shim),
+                    FLUX_LSREGISTER_BIN=str(self.noop_shim),
+                    FLUX_PLUGINKIT_BIN=str(self.noop_shim),
+                )
+                cmd = (
+                    ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(intended_src), '--appdir', str(self.apps)]
+                    if installer == 'vendor'
+                    else ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(intended_src)]
+                )
+                res = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(res.returncode, 0, f'{installer} must fail atomically when target is recreated')
+                self.assertEqual((target / 'Contents/Resources/marker').read_text(), 'concurrent')
+                self.assertFalse((target / 'FluxMarkdown.app').exists(), f'{installer} must NEVER nest FluxMarkdown.app/FluxMarkdown.app')
+                self.assertFalse((shim_dir / 'receipt').exists(), f'{installer} must NOT invoke repair on concurrent bundle')
 
     # MARK: - P2-01: Dev installer partial Quick Look write failure rolls back immediately
 

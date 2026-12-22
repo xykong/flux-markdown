@@ -149,79 +149,129 @@ PY
 
 restore_ql_keys() {
     local snap_json="$1"
-    python3 - "$DEFAULTS_BIN" "$snap_json" <<'PY'
+    local journal_json="${2:-}"
+    python3 - "$DEFAULTS_BIN" "$snap_json" "$journal_json" <<'PY'
 from __future__ import annotations
 
 import json, plistlib, subprocess, sys
 from pathlib import Path
 
-defaults_bin, snap_path = sys.argv[1:3]
+defaults_bin, snap_path, journal_path = sys.argv[1:4]
 domain = "com.apple.preferences.extensions.QuickLook"
 snap = json.loads(Path(snap_path).read_text(encoding="utf-8"))
-if snap.get("state") not in ("ok", "absent"):
+journal = None
+if journal_path and Path(journal_path).is_file():
+    try:
+        journal = json.loads(Path(journal_path).read_text(encoding="utf-8"))
+    except Exception:
+        journal = None
+
+if journal is None and snap.get("state") not in ("ok", "absent"):
     sys.stderr.write("⚠️  Quick Look preference rollback refused: initial snapshot was incomplete.\n")
     raise SystemExit(1)
 
-errors = []
-
-if snap.get("hasDisplayOrder"):
-    raw = snap.get("displayOrder")
-    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
-        errors.append("snapshot displayOrder is not a strict string list")
-    else:
-        r = subprocess.run([defaults_bin, "write", domain, "displayOrder", "-array", *raw], capture_output=True, text=True)
-        if r.returncode != 0:
-            errors.append(f"displayOrder restore failed: {r.stderr.strip()}")
-else:
-    r = subprocess.run([defaults_bin, "delete", domain, "displayOrder"], capture_output=True, text=True)
-    if r.returncode != 0 and "does not exist" not in (r.stderr + r.stdout).lower():
-        errors.append(f"displayOrder delete failed: {r.stderr.strip()}")
-
-if snap.get("hasUserHasOrdered"):
-    raw_flag = snap.get("userHasOrdered")
-    if type(raw_flag) is not bool:
-        errors.append("snapshot userHasOrdered is not a bool")
-    else:
-        val = "true" if raw_flag else "false"
-        r = subprocess.run([defaults_bin, "write", domain, "userHasOrdered", "-bool", val], capture_output=True, text=True)
-        if r.returncode != 0:
-            errors.append(f"userHasOrdered restore failed: {r.stderr.strip()}")
-else:
-    r = subprocess.run([defaults_bin, "delete", domain, "userHasOrdered"], capture_output=True, text=True)
-    if r.returncode != 0 and "does not exist" not in (r.stderr + r.stdout).lower():
-        errors.append(f"userHasOrdered delete failed: {r.stderr.strip()}")
-
-# Verify round-trip readback after restoration (P2-01, P2-02).
-if not errors:
-    verify = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True)
-    if verify.returncode == 0 and verify.stdout:
+def export_live() -> tuple[str, dict | None]:
+    res = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True)
+    if res.returncode == 0 and res.stdout:
         try:
-            after = plistlib.loads(verify.stdout)
-        except Exception as exc:
-            errors.append(f"verify parse failed: {exc}")
-            after = None
-        if isinstance(after, dict):
-            if snap.get("hasDisplayOrder"):
-                if after.get("displayOrder") != snap.get("displayOrder"):
+            d = plistlib.loads(res.stdout)
+            return ("ok", d) if isinstance(d, dict) else ("failed", None)
+        except Exception:
+            return ("failed", None)
+    err_text = (res.stderr.decode("utf-8", "replace") + res.stdout.decode("utf-8", "replace")).lower()
+    dom = subprocess.run([defaults_bin, "domains"], capture_output=True, text=True)
+    listed = {item.strip() for item in dom.stdout.split(",") if item.strip()} if dom.returncode == 0 else None
+    if "does not exist" in err_text and listed is not None and domain not in listed:
+        return ("absent", {})
+    return ("failed", None)
+
+live_state, live_data = export_live()
+if live_state == "failed" or live_data is None:
+    sys.stderr.write("⚠️  Quick Look preference rollback warning: could not read live preferences before rollback.\n")
+    raise SystemExit(1)
+
+errors = []
+check_order = False
+check_flag = False
+
+# Use the exact pre-write snapshot and written values recorded immediately before writing so
+# concurrent external user edits made before OR after our write are NEVER overwritten (P2-02).
+if isinstance(journal, dict):
+    has_pre_order = bool(journal.get("hasPreDisplayOrder", False))
+    pre_order = journal.get("preDisplayOrder")
+    has_pre_flag = bool(journal.get("hasPreUserHasOrdered", False))
+    pre_flag = journal.get("preUserHasOrdered")
+    wrote_order = bool(journal.get("wroteDisplayOrder", False))
+    written_order = journal.get("writtenDisplayOrder")
+    wrote_flag = bool(journal.get("wroteUserHasOrdered", False))
+    written_flag = journal.get("writtenUserHasOrdered")
+else:
+    has_pre_order = bool(snap.get("hasDisplayOrder", False))
+    pre_order = snap.get("displayOrder")
+    has_pre_flag = bool(snap.get("hasUserHasOrdered", False))
+    pre_flag = snap.get("userHasOrdered")
+    wrote_order = True
+    written_order = None
+    wrote_flag = True
+    written_flag = None
+
+if wrote_order:
+    live_order = live_data.get("displayOrder")
+    if written_order is not None and live_order != written_order:
+        sys.stderr.write("ℹ️  Quick Look displayOrder was changed externally since installer write; preserving external value.\n")
+    else:
+        check_order = True
+        if has_pre_order:
+            if not isinstance(pre_order, list) or not all(isinstance(x, str) for x in pre_order):
+                errors.append("snapshot displayOrder is not a strict string list")
+            else:
+                r = subprocess.run([defaults_bin, "write", domain, "displayOrder", "-array", *pre_order], capture_output=True, text=True)
+                if r.returncode != 0:
+                    errors.append(f"displayOrder restore failed: {r.stderr.strip()}")
+        else:
+            r = subprocess.run([defaults_bin, "delete", domain, "displayOrder"], capture_output=True, text=True)
+            if r.returncode != 0 and "does not exist" not in (r.stderr + r.stdout).lower():
+                errors.append(f"displayOrder delete failed: {r.stderr.strip()}")
+
+if wrote_flag:
+    live_flag = live_data.get("userHasOrdered")
+    if written_flag is not None and (type(live_flag) is not bool or live_flag != written_flag):
+        sys.stderr.write("ℹ️  Quick Look userHasOrdered was changed externally since installer write; preserving external value.\n")
+    elif has_pre_flag and type(pre_flag) is bool and pre_flag == written_flag:
+        pass
+    else:
+        check_flag = True
+        if has_pre_flag:
+            if type(pre_flag) is not bool:
+                errors.append("snapshot userHasOrdered is not a bool")
+            else:
+                val = "true" if pre_flag else "false"
+                r = subprocess.run([defaults_bin, "write", domain, "userHasOrdered", "-bool", val], capture_output=True, text=True)
+                if r.returncode != 0:
+                    errors.append(f"userHasOrdered restore failed: {r.stderr.strip()}")
+        else:
+            r = subprocess.run([defaults_bin, "delete", domain, "userHasOrdered"], capture_output=True, text=True)
+            if r.returncode != 0 and "does not exist" not in (r.stderr + r.stdout).lower():
+                errors.append(f"userHasOrdered delete failed: {r.stderr.strip()}")
+
+# Verify round-trip readback for every key we actually rolled back (P2-01, P2-02).
+if not errors and (check_order or check_flag):
+    after_state, after = export_live()
+    if after_state == "failed" or after is None:
+        errors.append("verify export failed")
+    else:
+        if check_order:
+            if has_pre_order:
+                if after.get("displayOrder") != pre_order:
                     errors.append("displayOrder readback mismatch")
             elif "displayOrder" in after:
                 errors.append("displayOrder still present after delete")
-            if snap.get("hasUserHasOrdered"):
-                if type(after.get("userHasOrdered")) is not bool or after.get("userHasOrdered") != snap.get("userHasOrdered"):
+        if check_flag:
+            if has_pre_flag:
+                if type(after.get("userHasOrdered")) is not bool or after.get("userHasOrdered") != pre_flag:
                     errors.append("userHasOrdered readback mismatch")
             elif "userHasOrdered" in after:
                 errors.append("userHasOrdered still present after delete")
-        elif after is not None:
-            errors.append("verify root is not a dictionary")
-    else:
-        err_text = (verify.stderr.decode("utf-8", "replace") + verify.stdout.decode("utf-8", "replace")).lower()
-        dom = subprocess.run([defaults_bin, "domains"], capture_output=True, text=True)
-        listed = {item.strip() for item in dom.stdout.split(",") if item.strip()} if dom.returncode == 0 else None
-        if "does not exist" in err_text and listed is not None and domain not in listed:
-            if snap.get("hasDisplayOrder") or snap.get("hasUserHasOrdered"):
-                errors.append("domain unexpectedly absent after restore")
-        else:
-            errors.append("verify export failed")
 
 if errors:
     sys.stderr.write("⚠️  Quick Look preference rollback warning: " + "; ".join(errors) + "\n")
@@ -280,7 +330,7 @@ cleanup() {
                 fi
             fi
             if [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ] && [ -n "$QL_PREFS_SNAPSHOT" ] && [ -f "$QL_PREFS_SNAPSHOT" ]; then
-                if ! restore_ql_keys "$QL_PREFS_SNAPSHOT"; then
+                if ! restore_ql_keys "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER"; then
                     keep_stage=true
                     echo "⚠️  Quick Look preference rollback failed; snapshot preserved at $QL_PREFS_SNAPSHOT" >&2
                 fi
@@ -388,12 +438,30 @@ STAGED_OBJECT_ID=$(/usr/bin/stat -f '%d:%i' "$INSTALLED_APP_PATH")
 if [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; then
     mv "$TARGET_APP" "$STAGE_DIR/previous.app"
 fi
-if [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; then
-    echo "❌ Target $TARGET_APP unexpectedly reappeared before placement; aborting." >&2
+# Atomic exclusive placement via macOS renameatx_np(RENAME_EXCL) so a concurrent non-locked
+# writer recreating FluxMarkdown.app fails cleanly instead of nesting FluxMarkdown.app/FluxMarkdown.app (P2-01).
+if ! python3 - "$INSTALLED_APP_PATH" "$TARGET_APP" <<'PY'
+import ctypes, os, sys
+AT_FDCWD = -2
+RENAME_EXCL = 0x00000004
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+libc.renameatx_np.restype = ctypes.c_int
+rc = libc.renameatx_np(AT_FDCWD, os.fsencode(sys.argv[1]), AT_FDCWD, os.fsencode(sys.argv[2]), RENAME_EXCL)
+if rc != 0:
+    err = ctypes.get_errno()
+    sys.stderr.write(f"❌ Atomic exclusive placement of {sys.argv[2]} failed ({os.strerror(err)}, errno={err}); aborting.\n")
+    raise SystemExit(1)
+PY
+then
     exit 1
 fi
-mv "$INSTALLED_APP_PATH" "$TARGET_APP"
 PLACED=true
+PLACED_OBJECT_ID=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
+if [ "$PLACED_OBJECT_ID" != "$STAGED_OBJECT_ID" ]; then
+    echo "❌ Placed $TARGET_APP identity ($PLACED_OBJECT_ID) does not match staged bundle ($STAGED_OBJECT_ID); aborting." >&2
+    exit 1
+fi
 
 # 4. Register with LaunchServices
 echo "🔧 Registering with system..."
@@ -447,12 +515,28 @@ else:
 current = data.get("displayOrder")
 if current is not None and (not isinstance(current, list) or not all(isinstance(x, str) for x in current)):
     sys.exit("Current Quick Look displayOrder is not a strict string list")
+current_flag = data.get("userHasOrdered")
+if current_flag is not None and type(current_flag) is not bool:
+    sys.exit("Current Quick Look userHasOrdered is not a boolean")
 order = [item for item in (current or []) if item != target]
 new_order = [target] + order
-# Record modification intent ONLY immediately before the first actual write so a failed
-# pre-write read never overwrites concurrent system changes with an older snapshot (B5-03).
-Path(write_marker).write_text("1\n", encoding="utf-8")
+# Record exact pre-write values and write ownership immediately before each actual write so
+# rollback restores ONLY keys written by this installer and preserves concurrent edits (B5-03, P2-02).
+journal = {
+    "hasPreDisplayOrder": "displayOrder" in data,
+    "preDisplayOrder": current if "displayOrder" in data else None,
+    "hasPreUserHasOrdered": "userHasOrdered" in data,
+    "preUserHasOrdered": current_flag if "userHasOrdered" in data else None,
+    "wroteDisplayOrder": True,
+    "writtenDisplayOrder": new_order,
+    "wroteUserHasOrdered": False,
+    "writtenUserHasOrdered": None,
+}
+Path(write_marker).write_text(json.dumps(journal), encoding="utf-8")
 subprocess.run([defaults_bin, "write", domain, "displayOrder", "-array", *new_order], check=True)
+journal["wroteUserHasOrdered"] = True
+journal["writtenUserHasOrdered"] = True
+Path(write_marker).write_text(json.dumps(journal), encoding="utf-8")
 subprocess.run([defaults_bin, "write", domain, "userHasOrdered", "-bool", "true"], check=True)
 verify = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True, check=True)
 updated_data = plistlib.loads(verify.stdout)
@@ -470,7 +554,7 @@ then
 else
     if [ -f "$QL_PREFS_WRITE_MARKER" ]; then
         echo "   ⚠️  Failed to verify QuickLook displayOrder priority; restoring prior Quick Look preference keys..." >&2
-        if restore_ql_keys "$QL_PREFS_SNAPSHOT"; then
+        if restore_ql_keys "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER"; then
             rm -f "$QL_PREFS_WRITE_MARKER"
         else
             KEEP_STAGE_ON_EXIT=true
@@ -487,6 +571,13 @@ qlmanage -r cache
 echo "🚀 Launching application to complete registration..."
 open -g "$TARGET_APP" --args --register-only
 sleep 2
+
+# Re-verify target object identity before committing and discarding backup (P2-01).
+FINAL_OBJECT_ID=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
+if [ "$FINAL_OBJECT_ID" != "$STAGED_OBJECT_ID" ]; then
+    echo "❌ Target $TARGET_APP identity changed during registration ($FINAL_OBJECT_ID != $STAGED_OBJECT_ID); aborting." >&2
+    exit 1
+fi
 
 # Commit the installed application and Quick Look registration BEFORE modifying optional default
 # file associations so interrupting Step 7 can never roll back/remove the installed app while

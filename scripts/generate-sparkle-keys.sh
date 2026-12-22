@@ -164,59 +164,122 @@ if [ "$HAVE_EXISTING" -eq 1 ]; then
     echo "📦 Previous keys backed up to: $BACKUP_DIR"
 fi
 
-# Switch active key pair cleanly with deferred HUP/INT/TERM handling and verified rollback
-# so the active pair can never be split across two generations on error or signal (P2-09, B5-10).
-rollback_private_key() {
-    if [ -n "$BACKUP_DIR" ] && [ -e "$BACKUP_DIR/sparkle_private_key.pem" ]; then
-        if ! cp -p "$BACKUP_DIR/sparkle_private_key.pem" "$PRIVATE_KEY_FILE"; then
-            echo "❌ Failed to restore previous private key; manual recovery required from backup: $BACKUP_DIR" >&2
-            return 1
-        fi
-        chmod 600 "$PRIVATE_KEY_FILE" || true
-    else
-        if ! rm -f "$PRIVATE_KEY_FILE"; then
-            echo "❌ Failed to remove partial new private key: $PRIVATE_KEY_FILE" >&2
-            return 1
-        fi
-    fi
-    return 0
-}
+# Switch active key pair cleanly inside a single signal-shielded Python transaction that
+# verifies actual disk contents of BOTH files on any error or interruption so the active pair
+# is strictly 100% old or 100% new (P2-07, P2-09, B5-10).
+python3 - "$STAGE_PRIV" "$STAGE_PUB" "$PRIVATE_KEY_FILE" "$PUBLIC_KEY_FILE" "$BACKUP_DIR" <<'PY'
+from __future__ import annotations
 
-DEFERRED_SIG=0
-trap 'DEFERRED_SIG=1' HUP
-trap 'DEFERRED_SIG=2' INT
-trap 'DEFERRED_SIG=15' TERM
+import os
+from pathlib import Path
+import signal
+import sys
+import tempfile
 
-if [ "$DEFERRED_SIG" -ne 0 ]; then
-    echo "❌ Interrupted before activating candidate key pair; existing keys preserved." >&2
-    exit $((128 + DEFERRED_SIG))
-fi
+stage_priv = Path(sys.argv[1])
+stage_pub = Path(sys.argv[2])
+priv_target = Path(sys.argv[3])
+pub_target = Path(sys.argv[4])
+backup_dir = Path(sys.argv[5]) if sys.argv[5] else None
 
-if ! mv "$STAGE_PRIV" "$PRIVATE_KEY_FILE"; then
-    echo "❌ Failed to activate new private key; existing key pair preserved." >&2
-    exit 1
-fi
+new_priv_bytes = stage_priv.read_bytes()
+new_pub_bytes = stage_pub.read_bytes()
+old_priv_bytes = priv_target.read_bytes() if priv_target.exists() else None
+old_pub_bytes = pub_target.read_bytes() if pub_target.exists() else None
 
-if [ "$DEFERRED_SIG" -ne 0 ]; then
-    echo "⚠️  Interrupted between private and public key activation; rolling back private key..." >&2
-    rollback_private_key || true
-    exit $((128 + DEFERRED_SIG))
-fi
 
-if ! mv "$STAGE_PUB" "$PUBLIC_KEY_FILE"; then
-    echo "❌ Failed to activate new public key; restoring previous key pair..." >&2
-    if ! rollback_private_key; then
-        echo "❌ Key pair rollback incomplete; recover both keys from: ${BACKUP_DIR:-<no backup>}" >&2
-    fi
-    exit 1
-fi
+def atomic_write(target: Path, payload: bytes, mode: int) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
-chmod 600 "$PRIVATE_KEY_FILE"
-chmod 644 "$PUBLIC_KEY_FILE"
-trap - HUP INT TERM
-if [ "$DEFERRED_SIG" -ne 0 ]; then
-    exit $((128 + DEFERRED_SIG))
-fi
+
+def restore_both() -> bool:
+    ok = True
+    for target, old_bytes, mode in (
+        (priv_target, old_priv_bytes, 0o600),
+        (pub_target, old_pub_bytes, 0o644),
+    ):
+        try:
+            if old_bytes is not None:
+                if not target.exists() or target.read_bytes() != old_bytes:
+                    atomic_write(target, old_bytes, mode)
+            else:
+                if target.exists():
+                    target.unlink()
+        except OSError as exc:
+            ok = False
+            sys.stderr.write(f"❌ Failed to restore {target}: {exc}\n")
+    # Verify final disk state matches exact pre-transaction state on both files.
+    for target, old_bytes in ((priv_target, old_priv_bytes), (pub_target, old_pub_bytes)):
+        try:
+            if old_bytes is None:
+                if target.exists():
+                    ok = False
+            elif not target.exists() or target.read_bytes() != old_bytes:
+                ok = False
+        except OSError:
+            ok = False
+    return ok
+
+
+deferred_sig: list[int] = []
+prev_handlers: dict[int, object] = {}
+
+
+def _defer(signum: int, _frame: object) -> None:
+    if not deferred_sig:
+        deferred_sig.append(signum)
+
+
+for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    prev_handlers[sig] = signal.getsignal(sig)
+    signal.signal(sig, _defer)
+
+try:
+    if deferred_sig:
+        sys.stderr.write("❌ Interrupted before activating candidate key pair; existing keys preserved.\n")
+        raise SystemExit(128 + deferred_sig[0])
+
+    os.replace(stage_priv, priv_target)
+    if deferred_sig:
+        sys.stderr.write("⚠️  Interrupted between private and public key activation; rolling back both keys...\n")
+        restore_both()
+        raise SystemExit(128 + deferred_sig[0])
+
+    os.replace(stage_pub, pub_target)
+    os.chmod(priv_target, 0o600)
+    os.chmod(pub_target, 0o644)
+
+    # Confirm actual disk bytes of BOTH active files belong to the exact new generation.
+    if priv_target.read_bytes() != new_priv_bytes or pub_target.read_bytes() != new_pub_bytes:
+        raise RuntimeError("Post-activation disk verification failed for candidate key pair")
+except SystemExit:
+    raise
+except BaseException as exc:
+    sys.stderr.write(f"❌ Failed to activate candidate key pair ({exc}); restoring previous key pair...\n")
+    if not restore_both():
+        sys.stderr.write(f"❌ Key pair rollback incomplete; recover both keys from: {backup_dir or '<no backup>'}\n")
+    raise SystemExit(1)
+finally:
+    for sig, handler in prev_handlers.items():
+        signal.signal(sig, handler)
+
+if deferred_sig:
+    # Both files are verified active as the complete new generation; honor signal after consistent commit.
+    raise SystemExit(128 + deferred_sig[0])
+PY
 
 echo "✅ Candidate keys generated and verified successfully!"
 echo ""

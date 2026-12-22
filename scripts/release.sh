@@ -224,22 +224,28 @@ import re, sys
 from pathlib import Path
 
 changelog_path, new_version, date_str, out_changelog_path = sys.argv[1:5]
-BLACKLIST = ['架构', 'Architecture', '内部', 'Internal', '构建', 'Build', '测试', 'Test', 'CI', 'Refactor']
+INTERNAL_CATEGORIES = {
+    '架构', 'architecture', '内部', 'internal', '构建', 'build',
+    '测试', 'test', 'tests', 'ci', 'refactor', 'chore', 'infra',
+}
 PLACEHOLDERS = {'_无待发布的变更_', '_No unreleased changes_', '无待发布的变更'}
 
-def is_user_facing(line):
-    match = re.search(r'\*\*(.*?)\*\*:', line)
-    if match:
-        scope = match.group(1)
-        for b in BLACKLIST:
-            if b in scope:
-                return False
-    return True
+def is_user_facing(line: str) -> bool:
+    # Parse ONLY explicit leading bullet category markers with ASCII `:` or full-width `：`
+    # so normal words like `ASCII` are never falsely matched by substring `CI` (P2-06).
+    m = re.match(r'^-[ \t]+\*\*([^*\r\n]+?)\*\*[ \t]*[:：]', line)
+    if not m:
+        m = re.match(r'^-[ \t]+([^:\r\n：]{1,40})[ \t]*[:：]', line)
+    if not m:
+        return True
+    raw_scope = m.group(1).strip()
+    tokens = [tok.strip().lower() for tok in re.split(r'[/&+,、|·]+', raw_scope) if tok.strip()]
+    return not any(tok in INTERNAL_CATEGORIES for tok in tokens)
 
 content = Path(changelog_path).read_text(encoding='utf-8')
 
 # Reject missing/duplicate ## [Unreleased] headings and pre-existing target version sections
-# BEFORE modifying .version, CHANGELOG.md, committing, or tagging (B5-17).
+# BEFORE modifying .version, CHANGELOG.md, committing, or tagging (B5-17, P2-05).
 unreleased_matches = list(re.finditer(r'^## \[Unreleased\][ \t]*$', content, re.MULTILINE))
 if len(unreleased_matches) != 1:
     sys.exit(
@@ -248,17 +254,24 @@ if len(unreleased_matches) != 1:
     )
 
 existing_version_matches = list(
-    re.finditer(rf'^## \[{re.escape(new_version)}\](?:\b|$)', content, re.MULTILINE)
+    re.finditer(rf'^## \[{re.escape(new_version)}\](?:[ \t]|$)', content, re.MULTILINE)
 )
 if existing_version_matches:
     sys.exit(f'❌ Error: CHANGELOG.md already contains a section for [{new_version}].')
 
-pattern = r'^## \[Unreleased\][ \t]*\r?\n(.*?)(?=\n## \[|\Z)'
-match = re.search(pattern, content, re.DOTALL | re.MULTILINE)
-if not match:
-    sys.exit('❌ Error: Missing ## [Unreleased] section in CHANGELOG.md.')
-
-raw_notes = match.group(1).strip()
+u = unreleased_matches[0]
+after_u = content[u.end():]
+# Strip only the single line break immediately following `## [Unreleased]`, then slice up to
+# the very next `^## [` heading so an immediately adjacent `## [1.0.1]` yields an empty section
+# instead of borrowing the previous release's entries (P2-05).
+if after_u.startswith('\r\n'):
+    body_slice = after_u[2:]
+elif after_u.startswith('\n'):
+    body_slice = after_u[1:]
+else:
+    body_slice = after_u
+next_heading = re.search(r'^## \[', body_slice, re.MULTILINE)
+raw_notes = (body_slice[:next_heading.start()] if next_heading else body_slice).strip()
 
 # Filter bullet items as whole blocks: when a top-level bullet (`- ...`) is excluded as internal,
 # also drop all immediately following indented continuation lines and nested child bullets (B5-18).
@@ -290,7 +303,6 @@ if not final_notes or not any(re.match(r'^-[ \t]+', l) for l in final_notes.spli
     sys.exit('❌ Error: CHANGELOG.md [Unreleased] section has no top-level user-facing entries. Document changes before releasing.')
 
 # Prepare updated CHANGELOG in a temp file so we can pre-render it BEFORE committing or tagging (B5-17).
-u = unreleased_matches[0]
 updated_changelog = (
     content[:u.start()]
     + f"## [Unreleased]\n_无待发布的变更_\n\n## [{new_version}] - {date_str}"
@@ -304,13 +316,17 @@ PY
         exit 1
     fi
 
-    # Dry-run the actual Sparkle release notes renderer against the staged CHANGELOG BEFORE writing .version or tagging (B5-17).
-    if [ -f "scripts/render-release-notes.cjs" ] && [ -d "web-renderer/node_modules/markdown-it" ]; then
-        if ! node scripts/render-release-notes.cjs "$TEMP_CHANGELOG" "$NEW_FULL_VERSION" >/dev/null; then
-            echo "❌ Error: Staged CHANGELOG.md failed render-release-notes.cjs preflight; aborting before touching .version or git." >&2
-            rm -f "$TMP_NOTES" "$TEMP_CHANGELOG"
-            exit 1
-        fi
+    # Dry-run the actual Sparkle release notes renderer against the staged CHANGELOG BEFORE writing
+    # .version or tagging; fail closed if the renderer script or markdown-it dependency is missing (P2-05).
+    if [ ! -f "scripts/render-release-notes.cjs" ] || [ ! -d "web-renderer/node_modules/markdown-it" ]; then
+        echo "❌ Error: Required Sparkle release-notes preflight dependency missing (scripts/render-release-notes.cjs or web-renderer/node_modules/markdown-it); run 'cd web-renderer && npm ci' before releasing." >&2
+        rm -f "$TMP_NOTES" "$TEMP_CHANGELOG"
+        exit 1
+    fi
+    if ! node scripts/render-release-notes.cjs "$TEMP_CHANGELOG" "$NEW_FULL_VERSION" >/dev/null; then
+        echo "❌ Error: Staged CHANGELOG.md failed render-release-notes.cjs preflight; aborting before touching .version or git." >&2
+        rm -f "$TMP_NOTES" "$TEMP_CHANGELOG"
+        exit 1
     fi
 
     VERSIONED_NOTES="build/artifacts/release-notes-v${NEW_FULL_VERSION}.md"

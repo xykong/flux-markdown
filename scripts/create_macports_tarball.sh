@@ -194,6 +194,8 @@ PORTFILE="$PROJECT_ROOT/macports/Portfile"
 TARBALL_PATH="$OUTPUT_DIR/$TARBALL_NAME"
 
 python3 - "$STAGED_TARBALL" "$TARBALL_PATH" "$VERSION" "$PORTFILE" <<'PYEOF'
+from __future__ import annotations
+
 import fcntl
 import hashlib
 import os
@@ -249,43 +251,74 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
         size = len(data)
         rmd160 = compute_rmd160(data)
 
-        # Prepare and verify updated Portfile in memory + temp file BEFORE replacing final tarball (P2-11).
-        ptmp = None
-        if portfile.is_file():
-            orig_pf_mode = stat.S_IMODE(portfile.stat().st_mode)
-            orig_pf = portfile.read_text(encoding="utf-8")
-            text = orig_pf
-            checks = [
-                ("github.setup", r"^([ \t]*github\.setup[ \t]+xykong[ \t]+flux-markdown[ \t]+)\S+([ \t]+v\b)", rf"\g<1>{version}\g<2>"),
-                ("rmd160", r"(\brmd160[ \t]+)[0-9a-f]+", rf"\g<1>{rmd160}"),
-                ("sha256", r"(\bsha256[ \t]+)[0-9a-f]+", rf"\g<1>{sha256}"),
-                ("size", r"(\bsize[ \t]+)[0-9]+", rf"\g<1>{size}"),
-            ]
-            for field_name, pattern, repl in checks:
-                text, count = re.subn(pattern, repl, text, flags=re.M)
-                if count != 1:
-                    sys.exit(f"❌ macports/Portfile expected exactly 1 replacement for {field_name} (got {count}); aborting before replacing tarball")
-            # Readback check on rendered Portfile text.
-            if not (
-                re.search(rf"^\s*github\.setup\s+xykong\s+flux-markdown\s+{re.escape(version)}\s+v\b", text, re.M)
-                and re.search(rf"\brmd160\s+{rmd160}\b", text)
-                and re.search(rf"\bsha256\s+{sha256}\b", text)
-                and re.search(rf"\bsize\s+{size}\b", text)
-            ):
-                sys.exit("❌ Rendered macports/Portfile failed post-substitution verification")
-            pfd, ptmp = tempfile.mkstemp(prefix=".Portfile.", suffix=".tmp", dir=str(portfile.parent))
+        # Require macports/Portfile to exist BEFORE replacing final_tarball, perform comment-aware
+        # Tcl substitution, and validate rendered Portfile using comment-stripped checks identical
+        # to release-manifest.py so `# sha256 ...` comments can never satisfy substitution (P2-09).
+        if not portfile.is_file():
+            sys.exit(f"❌ Missing required macports/Portfile at {portfile}; aborting before replacing tarball")
+
+        def strip_tcl_comments(raw: str) -> str:
+            cleaned_lines = []
+            for ln in raw.splitlines():
+                if re.match(r"^\s*#", ln):
+                    continue
+                cleaned_lines.append(re.sub(r";\s*#.*$", ";", ln))
+            return "\n".join(cleaned_lines)
+
+        def sub_non_comment_lines(raw: str, pattern: str, repl: str) -> tuple[str, int]:
+            total = 0
+            out_lines = []
+            for ln in raw.splitlines(keepends=True):
+                if re.match(r"^[ \t]*#", ln):
+                    out_lines.append(ln)
+                    continue
+                m_inline = re.search(r";[ \t]*#.*$", ln)
+                if m_inline:
+                    code_part = ln[:m_inline.start()]
+                    comment_part = ln[m_inline.start():]
+                else:
+                    code_part = ln
+                    comment_part = ""
+                updated_code, count = re.subn(pattern, repl, code_part)
+                total += count
+                out_lines.append(updated_code + comment_part)
+            return "".join(out_lines), total
+
+        orig_pf_mode = stat.S_IMODE(portfile.stat().st_mode)
+        orig_pf = portfile.read_text(encoding="utf-8")
+        text = orig_pf
+        checks = [
+            ("github.setup", r"^([ \t]*github\.setup[ \t]+xykong[ \t]+flux-markdown[ \t]+)\S+([ \t]+v\b)", rf"\g<1>{version}\g<2>"),
+            ("rmd160", r"(\brmd160[ \t]+)[0-9a-f]+", rf"\g<1>{rmd160}"),
+            ("sha256", r"(\bsha256[ \t]+)[0-9a-f]+", rf"\g<1>{sha256}"),
+            ("size", r"(\bsize[ \t]+)[0-9]+", rf"\g<1>{size}"),
+        ]
+        for field_name, pattern, repl in checks:
+            text, count = sub_non_comment_lines(text, pattern, repl)
+            if count != 1:
+                sys.exit(f"❌ macports/Portfile expected exactly 1 non-comment replacement for {field_name} (got {count}); aborting before replacing tarball")
+
+        active_text = strip_tcl_comments(text)
+        ver_matches = re.findall(r"^\s*github\.setup\s+xykong\s+flux-markdown\s+(\S+)\s+v\b", active_text, re.M)
+        rmd_matches = re.findall(r"\brmd160\s+([0-9a-f]+)\b", active_text)
+        sha_matches = re.findall(r"\bsha256\s+([0-9a-f]+)\b", active_text)
+        size_matches = re.findall(r"\bsize\s+(\d+)\b", active_text)
+        if ver_matches != [version] or rmd_matches != [rmd160] or sha_matches != [sha256] or [int(s) for s in size_matches] != [size]:
+            sys.exit("❌ Rendered macports/Portfile failed comment-stripped post-substitution verification")
+
+        pfd, ptmp = tempfile.mkstemp(prefix=".Portfile.", suffix=".tmp", dir=str(portfile.parent))
+        try:
+            os.fchmod(pfd, orig_pf_mode)
+            with os.fdopen(pfd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
             try:
-                os.fchmod(pfd, orig_pf_mode)
-                with os.fdopen(pfd, "w", encoding="utf-8") as handle:
-                    handle.write(text)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-            except BaseException:
-                try:
-                    os.unlink(ptmp)
-                except OSError:
-                    pass
-                raise
+                os.unlink(ptmp)
+            except OSError:
+                pass
+            raise
 
         # Stage final tarball copy in destination directory, distinguish fresh vs pre-existing tarball,
         # defer HUP/INT/TERM across the two-file swap, remove newly created tar on second-step failure,

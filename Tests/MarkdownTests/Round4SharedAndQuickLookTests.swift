@@ -110,6 +110,23 @@ private final class R4RecordingWebView: InteractiveWebView {
 }
 
 final class Round4SharedAndQuickLookTests: XCTestCase {
+    private var savedJobsDir: URL?
+    private var savedStagingDir: URL?
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        savedJobsDir = FeedbackAttachmentJob.directoryOverride
+        savedStagingDir = IncidentDraft.attachmentDirectoryOverride
+        let root = try makeTempDir("isolation")
+        FeedbackAttachmentJob.directoryOverride = root.appendingPathComponent("jobs", isDirectory: true)
+        IncidentDraft.attachmentDirectoryOverride = root.appendingPathComponent("staging", isDirectory: true)
+    }
+
+    override func tearDownWithError() throws {
+        FeedbackAttachmentJob.directoryOverride = savedJobsDir
+        IncidentDraft.attachmentDirectoryOverride = savedStagingDir
+        try super.tearDownWithError()
+    }
 
     private func makeTempDir(_ label: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
@@ -1323,20 +1340,16 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
     }
 
     private func extractJSONOptions(from script: String) throws -> [String: Any] {
-        guard let callRange = script.range(of: "window.renderMarkdown("),
-              let commaRange = script.range(of: ", {", range: callRange.upperBound..<script.endIndex),
-              let endRange = script.range(of: "); const status", range: commaRange.upperBound..<script.endIndex) else {
-            throw XCTSkip("Could not locate options JSON in script: \(script)")
-        }
+        let callRange = try XCTUnwrap(script.range(of: "window.renderMarkdown("), "Missing renderMarkdown call in script: \(script)")
+        let commaRange = try XCTUnwrap(script.range(of: ", {", range: callRange.upperBound..<script.endIndex), "Missing options JSON start in script: \(script)")
+        let endRange = try XCTUnwrap(script.range(of: "); const status", range: commaRange.upperBound..<script.endIndex), "Missing options JSON end in script: \(script)")
         let jsonStr = "{" + script[commaRange.upperBound..<endRange.lowerBound]
         return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any])
     }
 
     private func extractRenderSourceOptions(from script: String) throws -> [String: Any] {
-        guard let start = script.range(of: ", {"),
-              let end = script.range(of: ");", range: start.upperBound..<script.endIndex) else {
-            throw XCTSkip("Could not locate renderSource options JSON in script: \(script)")
-        }
+        let start = try XCTUnwrap(script.range(of: ", {"), "Missing renderSource options JSON start in script: \(script)")
+        let end = try XCTUnwrap(script.range(of: ");", range: start.upperBound..<script.endIndex), "Missing renderSource options JSON end in script: \(script)")
         let jsonStr = "{" + script[start.upperBound..<end.lowerBound]
         return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any])
     }

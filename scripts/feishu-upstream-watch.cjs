@@ -4,7 +4,7 @@ const path = require('node:path');
 
 const clean = value => String(value || '').replace(/</g, '＜').replace(/>/g, '＞');
 const metadata = issue => JSON.stringify([issue.title, issue.state, issue.state_reason, issue.labels.map(l => l.name).sort()]);
-const ISO8601_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const ISO8601_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):(\d{2}))$/;
 
 function parseCanonicalMetadataCursor(rawJson) {
   let parsed;
@@ -29,11 +29,58 @@ function parseCanonicalMetadataCursor(rawJson) {
   return JSON.stringify([title, issueState, stateReason, [...labels].sort()]);
 }
 
-function validateIsoTimestamp(value, target) {
-  if (!ISO8601_RE.test(value) || Number.isNaN(Date.parse(value))) {
+function normalizeIsoTimestamp(value, target) {
+  const raw = String(value || '').trim();
+  const m = raw.match(ISO8601_RE);
+  if (!m) {
     throw new Error(`Invalid ISO-8601 updated_at timestamp (${value}) in legacy_cursor for ${target}.`);
   }
-  return value;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  const tzSign = m[9];
+  const tzHour = m[10] ? Number(m[10]) : 0;
+  const tzMinute = m[11] ? Number(m[11]) : 0;
+
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    throw new Error(`Invalid calendar date/time in ISO-8601 timestamp (${value}) for ${target}.`);
+  }
+  if (tzSign && (tzHour > 23 || tzMinute > 59)) {
+    throw new Error(`Invalid timezone offset in ISO-8601 timestamp (${value}) for ${target}.`);
+  }
+  // Verify exact Gregorian calendar date (rejects impossible dates such as 2026-02-30, P3-01).
+  const checkDate = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    checkDate.getUTCFullYear() !== year
+    || checkDate.getUTCMonth() + 1 !== month
+    || checkDate.getUTCDate() !== day
+  ) {
+    throw new Error(`Non-existent calendar date in ISO-8601 timestamp (${value}) for ${target}.`);
+  }
+  const parsedMs = Date.parse(raw);
+  if (Number.isNaN(parsedMs)) {
+    throw new Error(`Invalid ISO-8601 updated_at timestamp (${value}) in legacy_cursor for ${target}.`);
+  }
+  // Canonicalize to UTC ISO-8601 (second precision without trailing .000 when whole second) so
+  // equivalent instants (+08:00, .000Z, Z) compare equal and never re-queue delivered comments (P3-01).
+  return new Date(parsedMs).toISOString().replace(/\.000Z$/, 'Z');
+}
+
+function validateIsoTimestamp(value, target) {
+  return normalizeIsoTimestamp(value, target);
+}
+
+function sameTimestampInstant(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  try {
+    return normalizeIsoTimestamp(a, 'compare') === normalizeIsoTimestamp(b, 'compare');
+  } catch {
+    return false;
+  }
 }
 
 function writeFileAtomic(file, content) {
@@ -249,7 +296,7 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   }
 
   for (const c of comments) {
-    if (state.comments[c.id] === c.updated_at) continue;
+    if (sameTimestampInstant(state.comments[c.id], c.updated_at)) continue;
     state.pending = {
       url: c.html_url,
       text: clean(`Parameter Foundry 上游申请 · ${state.comments[c.id] ? '评论已编辑' : '新评论'}\n${c.user?.login || 'GitHub'}\n${String(c.body || '').slice(0, 700)}\n${c.html_url}`),

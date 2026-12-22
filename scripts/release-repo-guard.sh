@@ -108,3 +108,48 @@ verify_github_repo_access() {
     fi
     rm -f "$err_file"
 }
+
+RELEASE_OP_LOCK_ACQUIRED=false
+RELEASE_OP_LOCK_FILE=""
+
+# OS-managed exclusive flock(2) on FD 8 coordinating release publication and deletion
+# for the same repository + version so concurrent publish/delete cannot race (P1-01).
+acquire_release_operation_lock() {
+    local repo="$1"
+    local version="$2"
+    local timeout="${FLUX_RELEASE_LOCK_TIMEOUT:-60}"
+    local git_common_dir safe_repo
+    git_common_dir=$(git rev-parse --git-common-dir 2>/dev/null || printf '.git')
+    safe_repo=$(printf '%s' "$repo" | tr -c 'A-Za-z0-9._-' '_')
+    mkdir -p "$git_common_dir"
+    RELEASE_OP_LOCK_FILE="${git_common_dir}/flux-release-${safe_repo}-${version}.flock"
+    if [ -L "$RELEASE_OP_LOCK_FILE" ] || [ -d "$RELEASE_OP_LOCK_FILE" ]; then
+        echo "❌ Refusing unsafe release operation lock path: $RELEASE_OP_LOCK_FILE" >&2
+        return 1
+    fi
+    exec 8<>"$RELEASE_OP_LOCK_FILE"
+    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=time,sleep -e '
+        my $timeout = shift @ARGV;
+        open(my $fh, "+<&=", 8) or die "fdopen 8 failed: $!\n";
+        my $deadline = time() + $timeout;
+        while (1) {
+            exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+            exit 11 if time() >= $deadline;
+            sleep 0.05;
+        }
+    ' "$timeout"; then
+        { exec 8>&-; } 2>/dev/null || true
+        echo "❌ Timed out waiting for concurrent release lock: $RELEASE_OP_LOCK_FILE" >&2
+        return 1
+    fi
+    RELEASE_OP_LOCK_ACQUIRED=true
+    return 0
+}
+
+release_release_operation_lock() {
+    if [ "${RELEASE_OP_LOCK_ACQUIRED:-false}" = true ]; then
+        /usr/bin/perl -MFcntl=:flock -e 'open(my $fh, "+<&=", 8) && flock($fh, LOCK_UN);' 2>/dev/null || true
+        { exec 8>&-; } 2>/dev/null || true
+        RELEASE_OP_LOCK_ACQUIRED=false
+    fi
+}

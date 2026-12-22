@@ -29,6 +29,7 @@ cleanup() {
     if [ -n "$TMP_BASELINE" ] && [ -f "$TMP_BASELINE" ]; then
         rm -f "$TMP_BASELINE"
     fi
+    release_release_operation_lock
 }
 
 on_exit() {
@@ -65,6 +66,8 @@ record "in-progress: $STAGE (v$NEW_FULL_VERSION)"
 
 resolve_canonical_release_repo
 verify_origin_matches_target_repo
+# Serialize publish and delete for the same repo + version via shared OS flock (P1-01).
+acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
 
 # Verify branch, staged cleanliness, and unstaged cleanliness before any remote mutation.
 CURRENT_BRANCH=$(git branch --show-current)
@@ -145,33 +148,42 @@ verify_github_repo_access
 APPCAST_REQUIRE_PACKAGED_KEY=1 APPCAST_REQUIRE_TAG_CHANGELOG=1 \
     ./scripts/generate-appcast.sh --from-tag --require-packaged-key "$DMG_PATH"
 python3 "$SCRIPT_DIR/write-appcast-item.py" --verify-baseline "$TMP_BASELINE" --require-target appcast.xml "$NEW_FULL_VERSION"
+# Freeze the exact generated appcast.xml SHA-256 right after signature & baseline validation so
+# any post-preflight modification to the target item is caught before commit/push (P2-04).
+FROZEN_APPCAST_SHA256=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' appcast.xml)
 
 STAGE=github
 ASSETS=("$DMG_PATH" "$MACPORTS_TARBALL")
 VERIFY_DIR=$(mktemp -d)
 
-verify_release_by_id_and_downloads() {
+verify_release_metadata_by_id() {
     local release_id="$1"
     local expected_mode="$2" # draft | published
     local rel_json
     rel_json=$(gh api "repos/$TARGET_REPO/releases/$release_id")
-    python3 - "$rel_json" "$TAG" "$expected_mode" "$RELEASE_NOTES_FILE" "$FROZEN_NOTES_SHA256" "${ASSETS[@]}" <<'PY'
+    python3 - "$rel_json" "$release_id" "$TAG" "$expected_mode" "$RELEASE_NOTES_FILE" "$FROZEN_NOTES_SHA256" "${ASSETS[@]}" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
 
 data = json.loads(sys.argv[1])
-tag, expected_mode, notes_path, frozen_notes_sha = sys.argv[2:6]
-expected_assets = [os.path.basename(p) for p in sys.argv[6:]]
+expected_id = int(sys.argv[2])
+tag, expected_mode, notes_path, frozen_notes_sha = sys.argv[3:7]
+expected_assets = [os.path.basename(p) for p in sys.argv[7:]]
 expected_set = set(expected_assets)
 
+if data.get("id") != expected_id:
+    sys.exit(f"❌ Release ID mismatch: expected {expected_id}, got {data.get('id')!r}")
 if data.get("tag_name") != tag:
-    sys.exit(f"❌ Release ID {data.get('id')} tag_name mismatch: expected {tag}, got {data.get('tag_name')!r}")
-if bool(data.get("prerelease", False)):
-    sys.exit("❌ Release is marked prerelease; refusing publication")
-is_draft = bool(data.get("draft", False))
-if expected_mode == "draft" and not is_draft:
+    sys.exit(f"❌ Release ID {expected_id} tag_name mismatch: expected {tag}, got {data.get('tag_name')!r}")
+raw_pre = data.get("prerelease", False)
+if type(raw_pre) is not bool or raw_pre:
+    sys.exit(f"❌ Release prerelease flag invalid or true: {raw_pre!r}")
+raw_draft = data.get("draft")
+if type(raw_draft) is not bool:
+    sys.exit(f"❌ Release draft flag is not a strict boolean: {raw_draft!r}")
+if expected_mode == "draft" and not raw_draft:
     sys.exit("❌ Expected draft release before promotion, but release is no longer a draft")
-if expected_mode == "published" and is_draft:
+if expected_mode == "published" and raw_draft:
     sys.exit("❌ Expected published release, but release is still a draft")
 
 notes_bytes = Path(notes_path).read_bytes()
@@ -186,6 +198,12 @@ remote_assets = [a["name"] for a in (data.get("assets") or []) if isinstance(a, 
 if set(remote_assets) != expected_set or len(remote_assets) != len(expected_assets):
     sys.exit(f"❌ Remote release assets ({sorted(remote_assets)}) do not match exact expected set ({sorted(expected_assets)})")
 PY
+}
+
+verify_release_by_id_and_downloads() {
+    local release_id="$1"
+    local expected_mode="$2" # draft | published
+    verify_release_metadata_by_id "$release_id" "$expected_mode"
 
     # Download each remote asset and verify SHA-256 against the FROZEN manifest digest (not mutable disk bytes).
     for asset in "${ASSETS[@]}"; do
@@ -203,6 +221,10 @@ PY
             exit 1
         fi
     done
+
+    # Re-read the immutable release ID AFTER asset downloads complete so any concurrent rename/edit
+    # between metadata check and promotion is rejected (P2-03).
+    verify_release_metadata_by_id "$release_id" "$expected_mode"
 }
 
 GH_VIEW_ERR=$(mktemp)
@@ -294,18 +316,49 @@ fi
 verify_release_by_id_and_downloads "$RELEASE_ID" "$MODE"
 
 if [ "$MODE" = "draft" ]; then
-    # Recheck remote tag immediately before promoting the immutable draft ID.
+    # Recheck remote tag and re-read immutable draft ID immediately before promotion (P2-03).
     verify_remote_tag_matches_commit
-    gh api -X PATCH "repos/$TARGET_REPO/releases/$RELEASE_ID" -F draft=false >/dev/null
+    verify_release_metadata_by_id "$RELEASE_ID" "draft"
+    PATCH_RESP=$(gh api -X PATCH "repos/$TARGET_REPO/releases/$RELEASE_ID" -F draft=false)
+    python3 - "$PATCH_RESP" "$RELEASE_ID" "$TAG" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+expected_id, expected_tag = int(sys.argv[2]), sys.argv[3]
+if (
+    data.get("id") != expected_id
+    or data.get("tag_name") != expected_tag
+    or data.get("draft") is not False
+    or data.get("prerelease") is True
+):
+    sys.exit(f"❌ GitHub PATCH response did not confirm published release {expected_tag} (id={expected_id}): {data!r}")
+PY
+    # Read back published release state before recording GitHub channel complete (P2-03).
+    verify_release_metadata_by_id "$RELEASE_ID" "published"
 fi
 record "github complete; sparkle and homebrew pending (v$NEW_FULL_VERSION)"
 
 STAGE=sparkle
+CURRENT_APPCAST_SHA256=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' appcast.xml)
+if [ "$CURRENT_APPCAST_SHA256" != "$FROZEN_APPCAST_SHA256" ]; then
+    echo "❌ appcast.xml changed after preflight validation (expected $FROZEN_APPCAST_SHA256, got $CURRENT_APPCAST_SHA256); refusing commit/push." >&2
+    exit 1
+fi
 python3 "$SCRIPT_DIR/write-appcast-item.py" --verify-baseline "$TMP_BASELINE" --require-target appcast.xml "$NEW_FULL_VERSION"
 # Commit only appcast.xml whether modified in worktree or already staged.
 if ! git diff --quiet -- appcast.xml || ! git diff --cached --quiet -- appcast.xml; then
     git add -- appcast.xml
+    STAGED_APPCAST_SHA256=$(git show :appcast.xml | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+    if [ "$STAGED_APPCAST_SHA256" != "$FROZEN_APPCAST_SHA256" ]; then
+        echo "❌ Staged appcast.xml blob differs from frozen preflight digest; refusing commit." >&2
+        exit 1
+    fi
     git commit --only -m "chore(sparkle): update appcast.xml for $TAG" -- appcast.xml
+fi
+# Verify committed HEAD:appcast.xml blob matches frozen preflight digest and baseline BEFORE push (P2-04).
+HEAD_APPCAST_SHA256=$(git show HEAD:appcast.xml | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+if [ "$HEAD_APPCAST_SHA256" != "$FROZEN_APPCAST_SHA256" ]; then
+    echo "❌ Committed HEAD:appcast.xml ($HEAD_APPCAST_SHA256) differs from frozen preflight digest ($FROZEN_APPCAST_SHA256); refusing push." >&2
+    exit 1
 fi
 # Re-verify no non-release commits sit on master before pushing.
 python3 "$SCRIPT_DIR/release-manifest.py" verify

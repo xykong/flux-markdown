@@ -71,11 +71,56 @@ if [ ! -f "$DMG_PATH" ]; then
     exit 1
 fi
 
-# 1. Preflight tap repository, branch, tracked target files, and clean working state BEFORE modifying any file.
+# 1. Preflight tap repository and acquire an exclusive cross-process flock BEFORE checking
+# dirty state, rendering, replacing, or committing so concurrent updaters can never leave
+# mismatched versions across the two cask files (P2-08).
 if [ ! -d "$TAP_DIR/.git" ] && ! git -C "$TAP_DIR" rev-parse --git-dir >/dev/null 2>&1; then
     echo "❌ Error: homebrew-tap git repository not found at $TAP_DIR" >&2
     exit 1
 fi
+
+TAP_LOCK_FILE="$TAP_DIR/.flux-cask-update.flock"
+TAP_LOCK_ACQUIRED=false
+TAP_LOCK_TIMEOUT="${FLUX_HOMEBREW_LOCK_TIMEOUT:-60}"
+verify_mount=""
+
+release_tap_lock() {
+    if [ "$TAP_LOCK_ACQUIRED" = true ]; then
+        /usr/bin/perl -MFcntl=:flock -e 'open(my $fh, "+<&=", 7) && flock($fh, LOCK_UN);' 2>/dev/null || true
+        { exec 7>&-; } 2>/dev/null || true
+        TAP_LOCK_ACQUIRED=false
+    fi
+}
+
+cleanup_mount() {
+    if [ -n "${verify_mount:-}" ] && [ -d "$verify_mount" ]; then
+        hdiutil detach "$verify_mount" -quiet >/dev/null 2>&1 || true
+        rmdir "$verify_mount" 2>/dev/null || true
+    fi
+    release_tap_lock
+}
+trap cleanup_mount EXIT
+
+if [ -L "$TAP_LOCK_FILE" ] || [ -d "$TAP_LOCK_FILE" ]; then
+    echo "❌ Refusing unsafe Homebrew tap lock path: $TAP_LOCK_FILE" >&2
+    exit 1
+fi
+exec 7<>"$TAP_LOCK_FILE"
+if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=time,sleep -e '
+    my $timeout = shift @ARGV;
+    open(my $fh, "+<&=", 7) or die "fdopen 7 failed: $!\n";
+    my $deadline = time() + $timeout;
+    while (1) {
+        exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+        exit 11 if time() >= $deadline;
+        sleep 0.05;
+    }
+' "$TAP_LOCK_TIMEOUT"; then
+    { exec 7>&-; } 2>/dev/null || true
+    echo "❌ Timed out waiting for concurrent Homebrew tap update lock: $TAP_LOCK_FILE" >&2
+    exit 1
+fi
+TAP_LOCK_ACQUIRED=true
 
 TAP_BRANCH=$(git -C "$TAP_DIR" branch --show-current)
 if [ "$TAP_BRANCH" != "master" ]; then
@@ -151,13 +196,6 @@ if ! hdiutil imageinfo "$DMG_PATH" >/dev/null 2>&1; then
 fi
 
 verify_mount=$(mktemp -d)
-cleanup_mount() {
-    if [ -n "${verify_mount:-}" ] && [ -d "$verify_mount" ]; then
-        hdiutil detach "$verify_mount" -quiet >/dev/null 2>&1 || true
-        rmdir "$verify_mount" 2>/dev/null || true
-    fi
-}
-trap cleanup_mount EXIT
 hdiutil attach "$DMG_PATH" -mountpoint "$verify_mount" -nobrowse -readonly -quiet
 if [ ! -x "$verify_mount/install-flux-markdown.sh" ]; then
     echo "❌ DMG lacks the executable vendor installer; refusing migration" >&2
@@ -464,6 +502,10 @@ finally:
 
 if deferred_sig:
     raise SystemExit(128 + deferred_sig[0])
+
+# Verify BOTH cask files on disk match the exact expected version & SHA-256 after swap (P2-08).
+validate_rendered_cask(str(tap_path), tap_path.read_text(encoding="utf-8"), role="tap")
+validate_rendered_cask(str(official_path), official_path.read_text(encoding="utf-8"), role="official")
 
 if need_tap:
     print(f"✅ Tap cask updated: {tap_path}")

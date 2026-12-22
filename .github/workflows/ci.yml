@@ -26,6 +26,10 @@ jobs:
           cache: npm
           cache-dependency-path: web-renderer/package-lock.json
 
+      - name: Install renderer dependencies
+        working-directory: web-renderer
+        run: npm ci
+
       - name: Check internal Markdown links
         run: bash scripts/check-links.sh
 
@@ -37,10 +41,6 @@ jobs:
 
       - name: Test release failure and retry behavior
         run: python3 scripts/tests/release-publication.test.py
-
-      - name: Install renderer dependencies
-        working-directory: web-renderer
-        run: npm ci
 
       - name: Build and test web renderer (build before Jest so dist assertions execute)
         working-directory: web-renderer

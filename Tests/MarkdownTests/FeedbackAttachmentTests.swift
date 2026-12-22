@@ -61,8 +61,13 @@ final class FeedbackAttachmentTests: XCTestCase {
 extension FeedbackAttachmentTests {
     @MainActor func testNativeContinueOpensOnlyAfterVerifiedUploadAndKeepsFailedDraft() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        FeedbackAttachmentJob.directoryOverride = root
-        defer { FeedbackAttachmentJob.directoryOverride = nil; try? FileManager.default.removeItem(at: root) }
+        FeedbackAttachmentJob.directoryOverride = root.appendingPathComponent("jobs", isDirectory: true)
+        IncidentDraft.attachmentDirectoryOverride = root.appendingPathComponent("staging", isDirectory: true)
+        defer {
+            FeedbackAttachmentJob.directoryOverride = nil
+            IncidentDraft.attachmentDirectoryOverride = nil
+            try? FileManager.default.removeItem(at: root)
+        }
         AttachmentFixture.paths = []; AttachmentFixture.failUpload = true; AttachmentFixture.stored = false; AttachmentFixture.isPublic = false
         let draft = IncidentDraft(ErrorIncident(kind: .math, source: .app))
         draft.materialContext = FeedbackMaterialContext(document: "# Public fixture\n", sample: nil, originalURL: nil, provenance: "test", displayName: "document.md")
@@ -177,8 +182,13 @@ extension FeedbackAttachmentTests {
 extension FeedbackAttachmentTests {
     func testRestorationKeepsExplicitScopeAndNeverPublishesLegacyLinkByDefault() throws {
         let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        FeedbackAttachmentJob.directoryOverride=root
-        defer {FeedbackAttachmentJob.directoryOverride=nil;try? FileManager.default.removeItem(at:root)}
+        FeedbackAttachmentJob.directoryOverride=root.appendingPathComponent("jobs", isDirectory: true)
+        IncidentDraft.attachmentDirectoryOverride=root.appendingPathComponent("staging", isDirectory: true)
+        defer {
+            FeedbackAttachmentJob.directoryOverride=nil
+            IncidentDraft.attachmentDirectoryOverride=nil
+            try? FileManager.default.removeItem(at:root)
+        }
         let draft=IncidentDraft(ErrorIncident(kind:.math,source:.app));draft.materialContext=FeedbackMaterialContext(document:"# fixture",sample:nil,originalURL:nil,provenance:"test")
         let zip=try draft.prepareDocumentAttachment();var job=try FeedbackAttachmentJob.prepare(draft,zip:zip)
         XCTAssertFalse(try FeedbackAttachmentJob.load(draft.incident.id).draft().shareAttachment)

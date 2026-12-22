@@ -43,19 +43,29 @@ signal.signal(signal.SIGINT, _handle_signal)
 
 
 def processes():
-    rows = subprocess.check_output(['ps', '-eo', 'pid=,rss=,stat=,comm='], text=True).splitlines()
-    return {int(parts[0]): {'rssKiB': int(parts[1]), 'state': parts[2], 'executable': parts[3]}
-            for row in rows if len(parts := row.split(None, 3)) == 4}
-
-
-def query_started_at(pid: int) -> tuple[str | None, str | None]:
-    try:
-        out_str = subprocess.check_output(['ps', '-p', str(pid), '-o', 'lstart='], text=True, stderr=subprocess.PIPE).strip()
-        if out_str:
-            return out_str, None
-        return None, 'empty lstart output (process likely exited before inspection)'
-    except (subprocess.CalledProcessError, OSError) as exc:
-        return None, f'ps lstart lookup failed: {exc}'
+    # Fetch pid, rss, stat, lstart (5 whitespace tokens: Day Mon DD HH:MM:SS YYYY), and comm
+    # in ONE atomic ps snapshot on every sample so PID reuse is caught immediately (P2-13).
+    rows = subprocess.check_output(['ps', '-eo', 'pid=,rss=,stat=,lstart=,comm='], text=True).splitlines()
+    table = {}
+    for row in rows:
+        parts = row.split(None, 8)
+        if len(parts) != 9:
+            continue
+        try:
+            pid = int(parts[0])
+            rss = int(parts[1])
+        except ValueError:
+            continue
+        started_at = ' '.join(parts[3:8]).strip()
+        if not started_at:
+            continue
+        table[pid] = {
+            'rssKiB': rss,
+            'state': parts[2],
+            'startedAt': started_at,
+            'executable': parts[8],
+        }
+    return table
 
 
 def write_json_atomic(path: Path, payload: dict) -> None:
@@ -74,8 +84,10 @@ try:
     samples = []
     reported_pid = None
     verified_pid = None
+    verified_started_at = None
     identity_verified = False
     identity_failure_reason = None
+    pid_reused = False
     exit_code = None
     process_error = None
 
@@ -88,7 +100,7 @@ try:
         start = time.monotonic()
         try:
             def inspect_reported(reported: int, procs: dict) -> None:
-                global reported_pid, verified_pid, identity_verified, identity_failure_reason
+                global reported_pid, verified_pid, verified_started_at, identity_verified, identity_failure_reason, pid_reused
                 if reported_pid is not None and reported != reported_pid:
                     raise RuntimeError('WebContent process changed')
                 reported_pid = reported
@@ -99,10 +111,20 @@ try:
                     return
                 if not proc_info['state'].startswith('Z') and 'com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent' not in proc_info['executable']:
                     raise RuntimeError('Reported PID is not a WebContent executable')
-                if not identity_verified and not proc_info['state'].startswith('Z'):
-                    started_at, reason = query_started_at(reported)
+                if identity_verified:
+                    if not proc_info['state'].startswith('Z') and proc_info['startedAt'] != verified_started_at:
+                        pid_reused = True
+                        identity_verified = False
+                        identity_failure_reason = (
+                            f"WebContent PID {reported} reused (startedAt changed from "
+                            f"{verified_started_at!r} to {proc_info['startedAt']!r})"
+                        )
+                        raise RuntimeError(identity_failure_reason)
+                elif not proc_info['state'].startswith('Z'):
+                    started_at = proc_info.get('startedAt')
                     if started_at:
                         verified_pid = reported
+                        verified_started_at = started_at
                         identity_verified = True
                         identity_failure_reason = None
                         if not (out / 'process-identity.json').exists():
@@ -115,7 +137,7 @@ try:
                                 'selectedFromNewProcesses': False,
                             })
                     else:
-                        identity_failure_reason = reason
+                        identity_failure_reason = 'missing lstart in ps snapshot'
 
             while p.poll() is None:
                 trace = (out / 'stderr.log').read_text(encoding='utf-8', errors='replace')
@@ -127,9 +149,15 @@ try:
                     inspect_reported(reported, procs)
                 phases = [line for line in trace.splitlines() if 'MEMPHASE' in line]
                 if identity_verified and verified_pid is not None:
-                    alive = verified_pid in procs and not procs[verified_pid]['state'].startswith('Z')
+                    proc_info = procs.get(verified_pid)
+                    alive = (
+                        proc_info is not None
+                        and not proc_info['state'].startswith('Z')
+                        and proc_info['startedAt'] == verified_started_at
+                        and 'com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent' in proc_info['executable']
+                    )
                     samples.append({'seconds': round(time.monotonic() - start, 2),
-                                    'rssKiB': procs[verified_pid]['rssKiB'] if alive else 0,
+                                    'rssKiB': proc_info['rssKiB'] if alive else 0,
                                     'processExists': alive, 'phase': phases[-1] if phases else 'startup'})
                 time.sleep(1)
 
@@ -166,15 +194,17 @@ try:
 
             live_samples = [s for s in samples if s.get('processExists')]
             # Always persist samples.json before exiting so fast-failing/interrupted runs leave
-            # complete structured evidence without hiding workload exit codes (B5-29, B5-30).
+            # complete structured evidence without hiding workload exit codes (B5-29, B5-30, P2-13).
             write_json_atomic(out / 'samples.json', {
                 'runId': run_id,
                 'exit': exit_code,
                 'webpid': verified_pid if identity_verified else reported_pid,
                 'reportedPid': reported_pid,
-                'identityVerified': identity_verified,
-                'identityEstablished': identity_verified,
+                'startedAt': verified_started_at,
+                'identityVerified': identity_verified and not pid_reused,
+                'identityEstablished': identity_verified and not pid_reused,
                 'identityFailureReason': identity_failure_reason,
+                'pidReused': pid_reused,
                 'liveSampleCount': len(live_samples),
                 'terminatedBySignal': terminated_by_signal,
                 'bundle': str(bundle),
@@ -185,7 +215,7 @@ try:
     print('exit', exit_code, 'webpid', verified_pid if identity_verified else (reported_pid if reported_pid is not None else 'unknown'))
     if exit_code is not None and exit_code != 0:
         raise SystemExit(exit_code if exit_code > 0 else 1)
-    if not identity_verified:
+    if pid_reused or not identity_verified:
         raise SystemExit(f'Owned WebContent identity was not verified ({identity_failure_reason or "no live WebContent process observed"})')
     if not any(s.get('processExists') for s in samples):
         raise SystemExit('No live WebContent memory sample was captured during workload execution')

@@ -17,15 +17,23 @@ export_evidence = json.loads((out / 'app-export-evidence.json').read_text())
 invalid_export = export_evidence.get('invalidExport')
 if not isinstance(invalid_export, dict):
     raise SystemExit('Missing invalidExport object in app-export-evidence.json')
-if invalid_export.get('exitCode') != 1 or invalid_export.get('outputCreated') is not False:
+if type(invalid_export.get('exitCode')) is not int or invalid_export.get('exitCode') != 1 or invalid_export.get('outputCreated') is not False:
     raise SystemExit(
         f"Invalid export must exit cleanly with code 1 and create no output file "
         f"(got exitCode={invalid_export.get('exitCode')!r}, outputCreated={invalid_export.get('outputCreated')!r})"
     )
-# Require explicit mathematics-blocker evidence so crashes or unrelated CLI failures are never presented as math rejection (B5-32).
-reason_text = str(invalid_export.get('reason') or invalid_export.get('stage') or invalid_export.get('stderr') or '').lower()
-if 'math' not in reason_text and 'prepare-export' not in reason_text:
-    raise SystemExit(f"Invalid export evidence lacks mathematics rejection proof: {invalid_export!r}")
+# Require strict structured mathematics-blocker evidence (exact reason + prepare-export stage if present)
+# so image failures, missing reasons, or unrelated CLI errors can never pass as M12 math proof (B5-32, P2-14).
+raw_reason = invalid_export.get('reason')
+raw_stage = invalid_export.get('stage')
+if raw_reason != 'mathematics-blocker-prepare-export':
+    raise SystemExit(
+        f"Invalid export evidence lacks exact 'mathematics-blocker-prepare-export' reason: {invalid_export!r}"
+    )
+if raw_stage is not None and raw_stage != 'prepare-export':
+    raise SystemExit(
+        f"Invalid export evidence stage must be 'prepare-export' when present (got {raw_stage!r})"
+    )
 actual_candidate_sha = hashlib.sha256((out / 'candidate.pdf').read_bytes()).hexdigest()
 if export_evidence.get('candidatePDFSha256') != actual_candidate_sha:
     raise SystemExit(
@@ -84,11 +92,57 @@ page=page.replace('__ROWS__',''.join(rows)).replace('__LINKS__',''.join(links)).
 (out/'index.html').write_text(page)
 manifest={'layout':'one item per row; reference / actual output / feedback','candidateCommit':source_commit,'reviewerSignOff':False,'originalCases':len(cases),'referencePDF':str(reference_path.relative_to(root)),'referenceCropBoxes':reference_boxes,'candidateCropBoxes':candidate_boxes,'files':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in [reference_path,out/'candidate.pdf',out/'app-export-evidence.json',out/'index.html',*sorted(items.glob('*.png'))]}}
 receipt_path = out / 'human-review.json'
+manifest['reviewStatus'] = 'pending'
 if receipt_path.exists():
-    receipt = json.loads(receipt_path.read_text())
-    if receipt.get('reviewedPageSha256') == hashlib.sha256((out / 'index.html').read_bytes()).hexdigest():
-        manifest['reviewerSignOff'] = True
-        manifest['reviewScope'] = receipt['scope']
-        manifest['reviewReceipt'] = str(receipt_path.relative_to(root))
+    receipt_bytes = receipt_path.read_bytes()
+    receipt_sha = hashlib.sha256(receipt_bytes).hexdigest()
+    manifest['reviewReceipt'] = str(receipt_path.relative_to(root))
+    manifest['reviewReceiptSha256'] = receipt_sha
+    try:
+        receipt = json.loads(receipt_bytes.decode('utf-8'))
+    except Exception:
+        receipt = None
+    expected_page_sha = hashlib.sha256((out / 'index.html').read_bytes()).hexdigest()
+    expected_case_ids = {case['id'] for case in cases}
+
+    def _scope_covers_all(raw_scope) -> bool:
+        if isinstance(raw_scope, str):
+            norm = raw_scope.strip()
+            if norm in ('all', f'M01-M{len(cases):02d}', f'M01–M{len(cases):02d}'):
+                return True
+            tokens = {tok.strip() for tok in norm.replace(',', ' ').split() if tok.strip()}
+            return expected_case_ids.issubset(tokens)
+        if isinstance(raw_scope, list) and all(isinstance(x, str) for x in raw_scope):
+            return expected_case_ids.issubset(set(raw_scope))
+        return False
+
+    if not isinstance(receipt, dict):
+        manifest['reviewStatus'] = 'invalid'
+    elif receipt.get('reviewedPageSha256') != expected_page_sha:
+        manifest['reviewStatus'] = 'stale'
+    else:
+        approved = receipt.get('approved')
+        decision = receipt.get('decision')
+        scope = receipt.get('scope')
+        reviewer = receipt.get('reviewer')
+        reviewed_at = receipt.get('reviewedAt')
+        manifest['reviewScope'] = scope
+        if approved is False or decision == 'rejected':
+            manifest['reviewStatus'] = 'rejected'
+        elif (
+            approved is True
+            and decision == 'approved'
+            and isinstance(reviewer, str)
+            and bool(reviewer.strip())
+            and isinstance(reviewed_at, str)
+            and bool(reviewed_at.strip())
+        ):
+            if _scope_covers_all(scope):
+                manifest['reviewerSignOff'] = True
+                manifest['reviewStatus'] = 'approved'
+            else:
+                manifest['reviewStatus'] = 'partial'
+        else:
+            manifest['reviewStatus'] = 'invalid'
 (out/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
 print(out/'index.html')

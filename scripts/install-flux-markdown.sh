@@ -210,9 +210,109 @@ restore_ql_keys_if_changed() {
     fi
 
     local restore_rc=0
+    local ledger_file="$work/ql-changes.json"
+    local should_restore_order=false
+    local should_restore_flag=false
+    local target_ql_id="com.xykong.Markdown.QuickLook"
 
-    # Only touch displayOrder if it actually changed during repair.
-    if [ "$ql_has_display_order" != "$after_has_order" ] || [ "$ql_orig_display_order_xml" != "$after_order_xml" ]; then
+    # Attribute preference changes strictly to THIS installer's repair step (P2-02):
+    # - When FluxMarkdown emits a per-key change ledger (`ql-changes.json`), restore ONLY keys
+    #   marked written whose live value still matches what repair wrote, to their exact pre-write values.
+    # - When running an external/legacy binary without a ledger, ONLY treat displayOrder (and
+    #   userHasOrdered) as repair-written if the live displayOrder equals the exact expected
+    #   `[target_ql_id] + prior_others` result, so zero-write failures never overwrite concurrent
+    #   external user edits!
+    if [ -f "$ledger_file" ]; then
+        /usr/bin/osascript -l JavaScript - "$defaults_bin" "$ql_domain" "$ledger_file" "$after_plist" "$after_state" <<'JXA_LEDGER'
+ObjC.import('Foundation');
+function run(argv) {
+    var defaultsBin = argv[0], domain = argv[1], ledgerPath = argv[2], afterPath = argv[3], afterState = argv[4];
+    var fm = $.NSFileManager.defaultManager;
+    var ledgerData = $.NSData.dataWithContentsOfFile(ledgerPath);
+    if (!ledgerData || ledgerData.isNil()) throw Error('Could not read change ledger');
+    var ledger = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(ledgerData, $.NSUTF8StringEncoding)));
+    var live = {};
+    if (afterState === 'ok' && fm.fileExistsAtPath(afterPath)) {
+        var plist = $.NSDictionary.dictionaryWithContentsOfFile(afterPath);
+        if (plist && !plist.isNil()) live = ObjC.deepUnwrap(plist) || {};
+    }
+    function arraysEq(a, b) {
+        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+        for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+        return true;
+    }
+    function runCmd(args) {
+        var task = $.NSTask.alloc.init;
+        task.executableURL = $.NSURL.fileURLWithPath(defaultsBin);
+        task.arguments = $(args);
+        task.launchAndReturnError(null);
+        task.waitUntilExit();
+        return Number(task.terminationStatus);
+    }
+    var errors = [];
+    if (ledger.wroteDisplayOrder && arraysEq(live.displayOrder, ledger.writtenDisplayOrder)) {
+        if (ledger.hasPreDisplayOrder && Array.isArray(ledger.preDisplayOrder)) {
+            var args = ['write', domain, 'displayOrder', '-array'].concat(ledger.preDisplayOrder);
+            if (runCmd(args) !== 0) errors.push('displayOrder restore failed');
+        } else {
+            runCmd(['delete', domain, 'displayOrder']);
+        }
+    }
+    if (ledger.wroteUserHasOrdered && live.userHasOrdered === true) {
+        if (ledger.hasPreUserHasOrdered && typeof ledger.preUserHasOrdered === 'boolean') {
+            if (ledger.preUserHasOrdered !== true) {
+                if (runCmd(['write', domain, 'userHasOrdered', '-bool', ledger.preUserHasOrdered ? 'true' : 'false']) !== 0) {
+                    errors.push('userHasOrdered restore failed');
+                }
+            }
+        } else {
+            runCmd(['delete', domain, 'userHasOrdered']);
+        }
+    }
+    if (errors.length > 0) throw Error(errors.join('; '));
+}
+JXA_LEDGER
+        return $?
+    fi
+
+    # Fallback without ledger (e.g. test stub): verify live displayOrder actually promoted
+    # target_ql_id to index 0 (when it was not already at index 0) before touching either key,
+    # so zero-write failures never overwrite concurrent external user edits (P2-02).
+    if [ "$after_has_order" = true ] && { [ "$ql_has_display_order" != "$after_has_order" ] || [ "$ql_orig_display_order_xml" != "$after_order_xml" ]; }; then
+        if /usr/bin/osascript -l JavaScript - "$ql_snap_plist" "$ql_has_display_order" "$after_plist" "$target_ql_id" <<'JXA_MATCH'
+ObjC.import('Foundation');
+function run(argv) {
+    var snapPath = argv[0], hasOrig = (argv[1] === 'true'), afterPath = argv[2], targetId = argv[3];
+    var origOrder = [];
+    if (hasOrig) {
+        var snap = $.NSDictionary.dictionaryWithContentsOfFile(snapPath);
+        if (snap && !snap.isNil()) {
+            var unwrapped = ObjC.deepUnwrap(snap);
+            if (Array.isArray(unwrapped.displayOrder)) origOrder = unwrapped.displayOrder;
+        }
+    }
+    var after = $.NSDictionary.dictionaryWithContentsOfFile(afterPath);
+    if (!after || after.isNil()) throw Error('no-after');
+    var actual = (ObjC.deepUnwrap(after) || {}).displayOrder;
+    if (!Array.isArray(actual) || actual.length === 0 || actual[0] !== targetId || origOrder[0] === targetId) {
+        throw Error('not-repair-promoted');
+    }
+}
+JXA_MATCH
+        then
+            should_restore_order=true
+            if [ "$after_has_flag" = true ] && [ "$after_flag" = "true" ] && { [ "$ql_has_user_has_ordered" != "true" ] || [ "$ql_orig_user_has_ordered" != "true" ]; }; then
+                should_restore_flag=true
+            fi
+        fi
+    fi
+
+    if [ "$should_restore_order" = false ] && [ "$should_restore_flag" = false ]; then
+        return 0
+    fi
+
+    # Only touch displayOrder when confirmed written by repair.
+    if [ "$should_restore_order" = true ]; then
         if [ "$ql_has_display_order" = true ]; then
             local expected_count=0 count=0 idx=0 item
             expected_count=$(/usr/bin/perl -0777 -ne 'my $n = 0; $n++ while m{<string>[^<]*</string>}gs; print $n;' <<<"$ql_orig_display_order_xml")
@@ -258,8 +358,8 @@ restore_ql_keys_if_changed() {
         fi
     fi
 
-    # Only touch userHasOrdered if it actually changed during repair.
-    if [ "$ql_has_user_has_ordered" != "$after_has_flag" ] || [ "$ql_orig_user_has_ordered" != "$after_flag" ]; then
+    # Only touch userHasOrdered when confirmed written by repair.
+    if [ "$should_restore_flag" = true ]; then
         if [ "$ql_has_user_has_ordered" = true ]; then
             "$defaults_bin" write "$ql_domain" userHasOrdered -bool "$ql_orig_user_has_ordered" || {
                 printf '%s\n' 'Warning: failed to restore Quick Look userHasOrdered preference.' >&2
@@ -398,14 +498,35 @@ staged_object_id=$(/usr/bin/stat -f '%d:%i' "$work/FluxMarkdown.app")
 if [ -e "$target" ] || [ -L "$target" ]; then
     mv "$target" "$work/previous.app"
 fi
-if [ -e "$target" ] || [ -L "$target" ]; then
-    printf 'Target %s unexpectedly exists before placement; aborting.\n' "$target" >&2
+# Atomic exclusive placement via macOS renameatx_np(RENAME_EXCL) so a concurrent non-locked
+# writer recreating FluxMarkdown.app fails cleanly instead of nesting FluxMarkdown.app/FluxMarkdown.app (P2-01).
+if ! /usr/bin/osascript -l JavaScript - "$work/FluxMarkdown.app" "$target" <<'JXA_PLACE'
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function run(argv) {
+    var rc = $.renameatx_np(-2, argv[0], -2, argv[1], 4);
+    if (rc !== 0) {
+        throw Error('renameatx_np RENAME_EXCL failed for ' + argv[1] + ' (rc=' + rc + ')');
+    }
+}
+JXA_PLACE
+then
+    printf 'Atomic exclusive placement of %s failed (target may have been recreated concurrently); aborting.\n' "$target" >&2
     exit 1
 fi
-mv "$work/FluxMarkdown.app" "$target"
 placed=true
+placed_object_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
+if [ "$placed_object_id" != "$staged_object_id" ]; then
+    printf 'Placed %s identity (%s) does not match staged bundle (%s); aborting.\n' "$target" "$placed_object_id" "$staged_object_id" >&2
+    exit 1
+fi
 
 repair_started=true
-"$target/Contents/MacOS/FluxMarkdown" --repair-quicklook --editor-state "$editor_state"
+FLUX_QL_CHANGE_LEDGER="$work/ql-changes.json" "$target/Contents/MacOS/FluxMarkdown" --repair-quicklook --editor-state "$editor_state"
+final_object_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
+if [ "$final_object_id" != "$staged_object_id" ]; then
+    printf 'Target %s identity changed during repair (%s != %s); aborting.\n' "$target" "$final_object_id" "$staged_object_id" >&2
+    exit 1
+fi
 install_completed=true
 printf '%s\n' 'FluxMarkdown installed and Quick Look registered. Existing editor preferences preserved.'

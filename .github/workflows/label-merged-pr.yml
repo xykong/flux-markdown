@@ -32,28 +32,31 @@ jobs:
             const prBody = (pr.body || '').replace(/\r\n?/g, '\n');
             const prNumber = pr.number;
 
-            // Strip Markdown blocks in CommonMark block-lexical order (HTML comments, fenced code blocks,
-            // 4-space/tab indented code blocks, blockquotes, and balanced inline code spans) so fences
-            // inside HTML comments or indented code examples never corrupt block state or mislabel issues (B5-20).
-            const stripInlineCodeSpans = (line) => {
+            // Strip Markdown non-prose (fenced code blocks including those nested in list items,
+            // 4-space/tab indented code blocks, blockquotes, HTML comments, and single-/multi-line
+            // balanced inline code spans) in CommonMark left-to-right lexical order so examples inside
+            // list fences, multiline backticks, or inline code containing `<!--` never mislabel issues (P2-10).
+            const stripInlineProseInParagraph = (paragraph) => {
               let out = '';
               let i = 0;
-              while (i < line.length) {
-                if (line[i] === '\\' && i + 1 < line.length) {
-                  out += line.slice(i, i + 2);
+              const n = paragraph.length;
+              while (i < n) {
+                if (paragraph[i] === '\\' && i + 1 < n) {
+                  out += paragraph.slice(i, i + 2);
                   i += 2;
                   continue;
                 }
-                if (line[i] === '`') {
+                // Consume inline code spans BEFORE HTML comments so `` `<!--` `` never opens a comment!
+                if (paragraph[i] === '`') {
                   let end = i;
-                  while (end < line.length && line[end] === '`') end++;
+                  while (end < n && paragraph[end] === '`') end++;
                   const len = end - i;
                   let j = end;
                   let matched = -1;
-                  while (j < line.length) {
-                    if (line[j] === '`') {
+                  while (j < n) {
+                    if (paragraph[j] === '`') {
                       let k = j;
-                      while (k < line.length && line[k] === '`') k++;
+                      while (k < n && paragraph[k] === '`') k++;
                       if (k - j === len) {
                         matched = k;
                         break;
@@ -68,107 +71,138 @@ jobs:
                     i = matched;
                     continue;
                   }
-                  out += line.slice(i, end);
+                  out += paragraph.slice(i, end);
                   i = end;
                   continue;
                 }
-                out += line[i++];
+                if (paragraph.startsWith('<!--', i)) {
+                  const closeIdx = paragraph.indexOf('-->', i + 4);
+                  if (closeIdx === -1) {
+                    break;
+                  }
+                  out += ' ';
+                  i = closeIdx + 3;
+                  continue;
+                }
+                out += paragraph[i++];
               }
               return out;
             };
 
-            const stripMarkdownNonProse = (text) => {
-              const out = [];
-              let inFence = false;
-              let fenceChar = '';
-              let fenceLen = 0;
-              let inHtmlComment = false;
-              let canStartIndentedCode = true;
-              let inIndentedCode = false;
-
-              for (const rawLine of text.split('\n')) {
-                if (inFence) {
-                  const closeRe = new RegExp(`^[ ]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
-                  if (closeRe.test(rawLine)) {
-                    inFence = false;
-                    fenceChar = '';
-                    fenceLen = 0;
-                    canStartIndentedCode = true;
-                  }
-                  out.push('');
+            const extractProseParagraphs = (lines) => {
+              const paragraphs = [];
+              let current = [];
+              const flush = () => {
+                if (current.length > 0) {
+                  paragraphs.push(current.join('\n'));
+                  current = [];
+                }
+              };
+              let i = 0;
+              const n = lines.length;
+              while (i < n) {
+                const rawLine = lines[i];
+                if (!rawLine.trim()) {
+                  flush();
+                  i++;
                   continue;
                 }
-
-                let line = rawLine;
-                if (inHtmlComment) {
-                  const endIdx = line.indexOf('-->');
-                  if (endIdx === -1) {
-                    out.push('');
+                // Blockquotes are quoted context, not direct PR linking prose.
+                if (/^[ ]{0,3}>/.test(rawLine)) {
+                  flush();
+                  i++;
+                  continue;
+                }
+                // Indented code block (only outside an active paragraph).
+                if (current.length === 0 && /^(?: {4}|\t)/.test(rawLine)) {
+                  i++;
+                  while (i < n && (!lines[i].trim() || /^(?: {4}|\t)/.test(lines[i]))) i++;
+                  continue;
+                }
+                // Block-level HTML comment starting on its own line.
+                if (current.length === 0 && /^[ ]{0,3}<!--/.test(rawLine)) {
+                  const closeOnSame = rawLine.indexOf('-->', rawLine.indexOf('<!--') + 4);
+                  if (closeOnSame !== -1) {
+                    const tail = rawLine.slice(closeOnSame + 3).trim();
+                    if (tail) paragraphs.push(tail);
+                    i++;
                     continue;
                   }
-                  inHtmlComment = false;
-                  line = line.slice(endIdx + 3);
-                  canStartIndentedCode = true;
-                  if (!line.trim()) {
-                    out.push('');
-                    continue;
+                  i++;
+                  while (i < n) {
+                    const endIdx = lines[i].indexOf('-->');
+                    if (endIdx !== -1) {
+                      const tail = lines[i].slice(endIdx + 3).trim();
+                      if (tail) paragraphs.push(tail);
+                      i++;
+                      break;
+                    }
+                    i++;
                   }
-                }
-
-                if (!line.trim()) {
-                  inIndentedCode = false;
-                  canStartIndentedCode = true;
-                  out.push('');
                   continue;
                 }
-
-                if ((canStartIndentedCode || inIndentedCode) && /^(?: {4}|\t)/.test(line)) {
-                  inIndentedCode = true;
-                  canStartIndentedCode = false;
-                  out.push('');
-                  continue;
-                }
-                inIndentedCode = false;
-
-                if (/^[ ]{0,3}>/.test(line)) {
-                  canStartIndentedCode = true;
-                  out.push('');
-                  continue;
-                }
-
-                const openFence = line.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
+                // Top-level fenced code block.
+                const openFence = rawLine.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
                 if (openFence && (openFence[1][0] === '~' || !openFence[2].includes('`'))) {
-                  inFence = true;
-                  fenceChar = openFence[1][0];
-                  fenceLen = openFence[1].length;
-                  canStartIndentedCode = true;
-                  out.push('');
+                  flush();
+                  const fc = openFence[1][0];
+                  const fl = openFence[1].length;
+                  const closeRe = new RegExp(`^[ ]{0,3}${fc}{${fl},}[ \\t]*$`);
+                  i++;
+                  while (i < n) {
+                    if (closeRe.test(lines[i])) {
+                      i++;
+                      break;
+                    }
+                    i++;
+                  }
                   continue;
                 }
-
-                // Strip inline and multiline HTML comments before scanning inline code/links.
-                let cleaned = '';
-                let pos = 0;
-                while (pos < line.length) {
-                  const startIdx = line.indexOf('<!--', pos);
-                  if (startIdx === -1) {
-                    cleaned += line.slice(pos);
-                    break;
+                // List item container: strip list marker + content indent and recurse so fenced/indented
+                // code blocks inside list items (e.g. `- ~~~text\n  Fixes #43\n  ~~~`) are properly stripped!
+                const listMatch = rawLine.match(/^([ ]{0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)(.*)$/);
+                if (listMatch) {
+                  flush();
+                  const contentIndent = listMatch[1].length;
+                  const itemLines = [listMatch[2]];
+                  i++;
+                  const stripIndentRe = new RegExp(`^(?:[ ]{1,${contentIndent}}|\\t)`);
+                  while (i < n) {
+                    const nextLine = lines[i];
+                    if (!nextLine.trim()) {
+                      itemLines.push('');
+                      i++;
+                      continue;
+                    }
+                    // Stop if another top-level block starts with indent < contentIndent.
+                    const leadingSpaces = nextLine.match(/^ */)[0].length;
+                    if (leadingSpaces < contentIndent && !nextLine.startsWith('\t')) {
+                      break;
+                    }
+                    itemLines.push(nextLine.replace(stripIndentRe, ''));
+                    i++;
                   }
-                  cleaned += line.slice(pos, startIdx);
-                  const closeIdx = line.indexOf('-->', startIdx + 4);
-                  if (closeIdx === -1) {
-                    inHtmlComment = true;
-                    break;
-                  }
-                  cleaned += ' ';
-                  pos = closeIdx + 3;
+                  paragraphs.push(...extractProseParagraphs(itemLines));
+                  continue;
                 }
-
-                canStartIndentedCode = !cleaned.trim();
-                out.push(stripInlineCodeSpans(cleaned));
+                // ATX heading isolates its own prose block.
+                if (/^[ ]{0,3}#{1,6}(?:[ \t]|$)/.test(rawLine)) {
+                  flush();
+                  paragraphs.push(rawLine);
+                  i++;
+                  continue;
+                }
+                current.push(rawLine);
+                i++;
               }
-              return out.join('\n');
+              flush();
+              return paragraphs;
+            };
+
+            const stripMarkdownNonProse = (text) => {
+              return extractProseParagraphs(text.split('\n'))
+                .map(stripInlineProseInParagraph)
+                .join('\n');
             };
 
             const strippedBody = stripMarkdownNonProse(prBody);

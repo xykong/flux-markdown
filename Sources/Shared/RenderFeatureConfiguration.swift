@@ -38,6 +38,21 @@ enum RenderExecutionPolicy {
             && presentationUnchanged
     }
 
+    /// Production theme-only fast-path JS builder shared by host rendering and tests (P3-06).
+    static func updateThemeJavaScript(for appearanceMode: AppearanceMode) -> String {
+        let theme: String
+        switch appearanceMode {
+        case .dark:   theme = "dark"
+        case .light:  theme = "light"
+        case .system: theme = "system"
+        }
+        return "window.updateTheme('\(theme)');"
+    }
+
+    /// Disk reloads always bypass the theme-only fast path so updated or newly added local
+    /// images are re-scanned and authorized even when the Markdown text did not change (P3-06).
+    static let diskReloadForcesFullRender = true
+
     /// True ONLY when the latest requested native render has cleanly committed and no render/scan/reload/deferred read is pending (H11).
     static func canExportCommittedRender(
         isWebViewLoaded: Bool,

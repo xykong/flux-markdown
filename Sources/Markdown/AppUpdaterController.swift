@@ -10,25 +10,28 @@ final class UpdateErrorUserDriver: SPUStandardUserDriver {
     private let openURL: (URL) -> Bool
     private let reportIncident: (IncidentDraft) -> Void
     private let copyToPasteboard: (String) -> Bool
+    private let targetVersionProvider: () -> String?
 
     init(hostBundle: Bundle = .main,
          presentRecovery: @escaping (UpdateRecoveryPanel) -> NSApplication.ModalResponse = { $0.runModal() },
          presentAlert: @escaping (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
          openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
          reportIncident: @escaping (IncidentDraft) -> Void = { ErrorFeedback.report($0) },
-         copyToPasteboard: @escaping (String) -> Bool = { SafePasteboard.write($0) }) {
+         copyToPasteboard: @escaping (String) -> Bool = { SafePasteboard.write($0) },
+         targetVersionProvider: @escaping () -> String? = { UpdateDelegate.shared.targetVersion }) {
         self.presentRecovery = presentRecovery
         self.presentAlert = presentAlert
         self.openURL = openURL
         self.reportIncident = reportIncident
         self.copyToPasteboard = copyToPasteboard
+        self.targetVersionProvider = targetVersionProvider
         super.init(hostBundle: hostBundle, delegate: nil)
     }
 
     override func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) {
         // Close Sparkle's checking/progress windows before presenting recovery.
         dismissUpdateInstallation()
-        let draft = IncidentDraft(ErrorFeedback.capture(.update, error: error, targetVersion: UpdateDelegate.shared.targetVersion))
+        let draft = IncidentDraft(ErrorFeedback.capture(.update, error: error, targetVersion: targetVersionProvider()))
         let response = presentRecovery(UpdateRecoveryPanel(draft: draft))
         var shouldReportAfterAcknowledgement = (response == .alertSecondButtonReturn)
         let shouldPrepareMaterialsAfterAcknowledgement = (response == UpdateRecoveryPanel.materialsResponse)

@@ -47,8 +47,20 @@ with (out / 'monitor.log').open('w') as log:
             if tool == 'leaks':
                 summary = leak_summary(captured)
                 if summary is None or summary['pid'] != pid:
+                    (out / 'diagnostic-status.json').write_text(json.dumps(results, indent=2) + '\n')
                     raise RuntimeError('Leak diagnostic did not identify the selected process')
                 results['leakSummary'] = summary
+                # leaks returns 0 (no leaks) or 1 (leaks reported); any other code (e.g. 2) or
+                # exit-code/summary contradiction is a tool failure and must fail non-zero (P3-02).
+                if run.returncode not in (0, 1):
+                    (out / 'diagnostic-status.json').write_text(json.dumps(results, indent=2) + '\n')
+                    raise RuntimeError(f'Leak diagnostic exited with tool error code {run.returncode}')
+                reported_leaks = summary.get('count', 0)
+                if (run.returncode == 0 and reported_leaks > 0) or (run.returncode == 1 and reported_leaks == 0):
+                    (out / 'diagnostic-status.json').write_text(json.dumps(results, indent=2) + '\n')
+                    raise RuntimeError(
+                        f'Leak diagnostic exit code ({run.returncode}) contradicted summary count ({reported_leaks})'
+                    )
         # leaks returns 1 for reported leaks; preserve that result, never label it a pass.
         (out / 'diagnostic-status.json').write_text(json.dumps(results, indent=2) + '\n')
         monitor.wait(timeout=120)

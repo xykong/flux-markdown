@@ -154,7 +154,7 @@ digraph architecture {
 > - Theme (Light / Dark / System)
 > - Base font size
 > - Code highlight theme
-> - Enable/disable Mermaid, KaTeX, Emoji
+> - Enable/disable Mermaid, Math (MathJax; legacy KaTeX mode available for compatibility), Emoji
 
 ## 8. File Format Support
 
@@ -165,7 +165,9 @@ The extension now supports these additional formats:
 - `.mdoc` — Markdoc
 - `.mkd` / `.mkdn` / `.mkdown` — Alternate Markdown extensions
 
-## 9. Math (KaTeX)
+## 9. Math Rendering (MathJax default; legacy KaTeX fallback)
+
+Expected visible result: inline equation $E = mc^2$ renders cleanly inline with superscript `2`, and the display integral below centers with upper/lower limits (`-∞` to `∞`) and square root of `π`.
 
 Inline math: $E = mc^2$
 

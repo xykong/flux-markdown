@@ -24,41 +24,39 @@ final class ThemeSwitchRenderModeTests: XCTestCase {
             isPreviewMode: viewMode == .preview,
             wasPreviewMode: viewMode == .preview,
             renderingPositionContent: false,
-            contentUnchanged: currentContent == previousContent && !previousContent.isEmpty,
+            contentUnchanged: currentContent.utf8.elementsEqual(previousContent.utf8) && !previousContent.isEmpty,
             fileURLUnchanged: true,
             truncatedUnchanged: true,
             featuresUnchanged: true,
             presentationUnchanged: true
         )
         if onlyThemeChanged {
-            let theme: String
-            switch appearanceMode {
-            case .dark:   theme = "dark"
-            case .light:  theme = "light"
-            case .system: theme = "system"
-            }
-            return "window.updateTheme('\(theme)');"
+            // Exercise the real production theme JS builder used by MarkdownWebView (P3-06).
+            return RenderExecutionPolicy.updateThemeJavaScript(for: appearanceMode)
         } else {
             return "window.renderMarkdown(...);"
         }
     }
 
+    func testProductionUpdateThemeJavaScriptMatchesAllAppearanceModes() {
+        XCTAssertEqual(RenderExecutionPolicy.updateThemeJavaScript(for: .dark), "window.updateTheme('dark');")
+        XCTAssertEqual(RenderExecutionPolicy.updateThemeJavaScript(for: .light), "window.updateTheme('light');")
+        XCTAssertEqual(RenderExecutionPolicy.updateThemeJavaScript(for: .system), "window.updateTheme('system');")
+    }
+
     func testThemeOnlyChange_callsUpdateTheme_lightToDark() {
         let js = resolveThemeJS(currentContent: "# Hello", previousContent: "# Hello", appearanceMode: .dark)
-        XCTAssertTrue(js.contains("updateTheme"))
-        XCTAssertFalse(js.contains("renderMarkdown"))
+        XCTAssertEqual(js, "window.updateTheme('dark');")
     }
 
     func testThemeOnlyChange_callsUpdateTheme_darkToLight() {
         let js = resolveThemeJS(currentContent: "# Hello", previousContent: "# Hello", appearanceMode: .light)
-        XCTAssertTrue(js.contains("updateTheme"))
-        XCTAssertFalse(js.contains("renderMarkdown"))
+        XCTAssertEqual(js, "window.updateTheme('light');")
     }
 
     func testThemeOnlyChange_callsUpdateTheme_system() {
         let js = resolveThemeJS(currentContent: "# Hello", previousContent: "# Hello", appearanceMode: .system)
-        XCTAssertTrue(js.contains("updateTheme"))
-        XCTAssertFalse(js.contains("renderMarkdown"))
+        XCTAssertEqual(js, "window.updateTheme('system');")
     }
 
     func testContentChange_callsFullRenderMarkdown() {
@@ -72,30 +70,16 @@ final class ThemeSwitchRenderModeTests: XCTestCase {
         XCTAssertFalse(js.contains("updateTheme"))
     }
 
-    func testUpdateTheme_passesDarkTheme() {
-        let js = resolveThemeJS(currentContent: "# Hello", previousContent: "# Hello", appearanceMode: .dark)
-        XCTAssertTrue(js.contains("'dark'"))
-    }
-
-    func testUpdateTheme_passesLightTheme() {
-        let js = resolveThemeJS(currentContent: "# Hello", previousContent: "# Hello", appearanceMode: .light)
-        XCTAssertTrue(js.contains("'light'"))
-    }
-
-    func testUpdateTheme_passesSystemTheme() {
-        let js = resolveThemeJS(currentContent: "# Hello", previousContent: "# Hello", appearanceMode: .system)
-        XCTAssertTrue(js.contains("'system'"))
-    }
-
     func testFirstLoad_noHistory_callsFullRender() {
         let js = resolveThemeJS(currentContent: "# Hello", previousContent: "", appearanceMode: .dark)
         XCTAssertTrue(js.contains("renderMarkdown"))
     }
 
-    func testForceFullRender_bypassesThemeOnlyFastPathEvenWhenMarkdownTextIsUnchanged() {
+    func testDiskReloadPolicyBypassesThemeOnlyFastPathEvenWhenMarkdownTextIsUnchanged() {
+        XCTAssertTrue(RenderExecutionPolicy.diskReloadForcesFullRender)
         XCTAssertFalse(
             RenderExecutionPolicy.shouldUseThemeOnlyFastPath(
-                forceFullRender: true,
+                forceFullRender: RenderExecutionPolicy.diskReloadForcesFullRender,
                 isPreviewMode: true,
                 wasPreviewMode: true,
                 renderingPositionContent: false,
@@ -111,7 +95,7 @@ final class ThemeSwitchRenderModeTests: XCTestCase {
             currentContent: "# Hello",
             previousContent: "# Hello",
             appearanceMode: .light,
-            forceFullRender: true
+            forceFullRender: RenderExecutionPolicy.diskReloadForcesFullRender
         )
         XCTAssertTrue(js.contains("renderMarkdown"))
         XCTAssertFalse(js.contains("updateTheme"))
@@ -158,7 +142,7 @@ final class ThemeSwitchRenderModeTests: XCTestCase {
         try pngHeader.write(to: img3URL)
 
         let useFastPath = RenderExecutionPolicy.shouldUseThemeOnlyFastPath(
-            forceFullRender: true,
+            forceFullRender: RenderExecutionPolicy.diskReloadForcesFullRender,
             isPreviewMode: true,
             wasPreviewMode: true,
             renderingPositionContent: false,
@@ -180,7 +164,7 @@ final class ThemeSwitchRenderModeTests: XCTestCase {
         XCTAssertNotNil(handler.resolveContainedFileURL(from: URL(string: "local-md://\(img3URL.path)?v=2")!))
     }
 
-    func testMarkdownWebViewReloadFromDiskForcesFullRender() throws {
+    func testMarkdownWebViewReloadFromDiskBindsRealProductionReloadPolicyAndThemeBuilder() throws {
         var root = URL(fileURLWithPath: #filePath)
         while root.path != "/" && !FileManager.default.fileExists(atPath: root.appendingPathComponent("project.yml").path) {
             root.deleteLastPathComponent()
@@ -191,11 +175,15 @@ final class ThemeSwitchRenderModeTests: XCTestCase {
         )
         XCTAssertTrue(
             source.contains("RenderExecutionPolicy.shouldUseThemeOnlyFastPath("),
-            "MarkdownWebView.executeRender must delegate its theme-only fast-path check to RenderExecutionPolicy."
+            "MarkdownWebView must delegate theme-only fast-path check to RenderExecutionPolicy."
         )
         XCTAssertTrue(
-            source.contains("forceFullRender: true"),
-            "MarkdownWebView.reloadFromDisk must force a full render so manual/disk reloads re-scan local images."
+            source.contains("RenderExecutionPolicy.updateThemeJavaScript(for: appearanceMode)"),
+            "MarkdownWebView must call the shared production updateThemeJavaScript builder (P3-06)."
+        )
+        XCTAssertTrue(
+            source.contains("forceFullRender: RenderExecutionPolicy.diskReloadForcesFullRender"),
+            "MarkdownWebView.reloadFromDisk must bind directly to diskReloadForcesFullRender (P3-06)."
         )
     }
 }
