@@ -1763,10 +1763,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                     guard self.mathPasteboard.string(forType: .string) == #"\(\frac{x}{2}\)"# else { print("FAIL mathematical clipboard source"); exit(1) }
                     self.mathPasteboard.releaseGlobally()
                 }
-                if name == "Reading workflow diagram native artifacts" {
-            workflowDiagramArtifacts.removeAll()
-        }
-        if name == "editor-style line references" {
+                if name == "editor-style line references" {
                     guard self.receivedLinks == ["notes.md:12", "src/Foo.java:57:4"] else {
                         print("FAIL real native linkClicked bridge mismatch: \(self.receivedLinks)"); exit(1)
                     }
