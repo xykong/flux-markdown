@@ -10,6 +10,7 @@ final class PromotionAttributionController {
     private lazy var client = PromotionClaimClient(
         installation: Self.currentInstallation,
         availabilityLookup: { UsageTelemetry.shared.availabilityState },
+        finalAvailabilityLookup: { UsageTelemetry.shared.readLockedAvailabilityState(lockTimeout: 2.0) },
         authorizeResume: { installationID, resume in
             UsageTelemetry.shared.authorizeAndResume(installationID: installationID, timeout: 2.0, resume: resume)
         },

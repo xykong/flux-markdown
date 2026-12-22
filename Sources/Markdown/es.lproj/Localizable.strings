@@ -571,3 +571,10 @@
 "feedback tracking" = "seguimiento de comentarios";
 "preferences" = "preferencias";
 "usage statistics preference" = "preferencia de estadísticas de uso";
+
+/* Round 11 Shared & Quick Look */
+"Could not list attachment folder. Showing last known attachments; check permissions and retry." = "No se pudo listar la carpeta de archivos adjuntos. Se muestran los últimos adjuntos conocidos; compruebe los permisos e inténtelo de nuevo.";
+"Preferences saved, but diagnostic history could not be updated" = "Se guardaron las preferencias, pero no se pudo actualizar el historial de diagnóstico";
+"Retry Reading Attachments" = "Reintentar lectura de adjuntos";
+"Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem." = "Se guardaron sus preferencias y se conservó intacto el archivo existente del historial de diagnóstico. Puede reiniciar ahora o informar de este problema.";
+"diagnostic history" = "historial de diagnóstico";

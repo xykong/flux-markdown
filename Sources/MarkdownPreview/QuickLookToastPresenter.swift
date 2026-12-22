@@ -5,6 +5,7 @@ final class QuickLookToastPresenter {
     private weak var toastView: NSView?
     private var dismissWorkItem: DispatchWorkItem?
     private var generation: UInt64 = 0
+    internal private(set) var currentHintForTesting: String?
 
     func dismiss() {
         generation &+= 1
@@ -12,6 +13,7 @@ final class QuickLookToastPresenter {
         dismissWorkItem = nil
         toastView?.removeFromSuperview()
         toastView = nil
+        currentHintForTesting = nil
     }
 
     func show(in containerView: NSView, message: String, hint: String?, iconName: String, duration: TimeInterval = 3, isStillValid: (() -> Bool)? = nil) {
@@ -85,6 +87,7 @@ final class QuickLookToastPresenter {
 
             NSLayoutConstraint.activate(constraints)
             self.toastView = toastContainer
+            self.currentHintForTesting = hint
 
             toastContainer.alphaValue = 0
             NSAnimationContext.runAnimationGroup { context in

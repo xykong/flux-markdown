@@ -134,9 +134,21 @@ struct FeedbackFollowUpState: Codable {
     /// Merges recovered on-disk history with in-memory reports/associations collected during a temporary outage (H5-18, S2-09, H6-10).
     /// Only merges replies, read marks, watermarks, and reply cursors when BOTH incident ID AND Issue number match!
     /// `clearedUnlinkedConflicts` carries obsolete conflicts superseded by manually linking a fresh Issue (Q8-11).
+    private mutating func resetPerIssueScanState(at index: Int) {
+        reports[index].replies = []
+        reports[index].acknowledged = []
+        reports[index].acknowledgedThroughID = nil
+        reports[index].lastReplyDate = nil
+        reports[index].lastScannedCommentDate = nil
+        reports[index].lastScannedCommentID = nil
+        reports[index].discoveryProgress = nil
+        reports[index].commentCursor = nil
+    }
+
     mutating func mergeRecoveredDiskHistory(
         _ disk: FeedbackFollowUpState,
         untrackedIncidents: Set<UUID> = [],
+        loadedConflictsFromDisk: [UUID: Int] = [:],
         clearedUnlinkedConflicts: [UUID: Int] = [:],
         clearedCommentCursors: [UUID: String] = [:],
         clearedDiscoveryProgress: [UUID: String] = [:],
@@ -225,10 +237,13 @@ struct FeedbackFollowUpState: Codable {
                                 merged.reports[existingIdx].lastScannedCommentID = sessionReport.lastScannedCommentID
                             }
                         }
-                        // Preserve an unresolved conflict across equal-primary recovery saves until explicit resolution (Q7-24).
+                        // Preserve an unresolved conflict newly discovered in this session across equal-primary
+                        // recovery saves, without resurrecting a stale disk-loaded conflict already resolved by
+                        // another session (Q7-24, Q11-13).
                         if merged.reports[existingIdx].conflictingIssue == nil,
                            let sessionConflict = sessionReport.conflictingIssue,
-                           sessionConflict.number != diskIssue.number {
+                           sessionConflict.number != diskIssue.number,
+                           loadedConflictsFromDisk[sessionReport.incident] != sessionConflict.number {
                             merged.reports[existingIdx].conflictingIssue = sessionConflict
                         }
                         merged.merge(number: diskIssue.number, replies: sessionReport.replies, preferIncomingOnTie: false, compact: false)
@@ -239,7 +254,8 @@ struct FeedbackFollowUpState: Codable {
                     }
                 } else if diskIssue == nil, sessionIssue == nil {
                     if merged.reports[existingIdx].conflictingIssue == nil,
-                       let sessionConflict = sessionReport.conflictingIssue {
+                       let sessionConflict = sessionReport.conflictingIssue,
+                       loadedConflictsFromDisk[sessionReport.incident] != sessionConflict.number {
                         merged.reports[existingIdx].conflictingIssue = sessionConflict
                     }
                     if let sp = sessionReport.discoveryProgress {
@@ -331,13 +347,10 @@ struct FeedbackFollowUpState: Codable {
         var stored = currentConflict
         stored.body = ""
         reports[index].issue = stored
-        reports[index].replies = []
-        reports[index].acknowledged = []
-        reports[index].acknowledgedThroughID = nil
-        reports[index].lastReplyDate = nil
+        // Reset ALL per-Issue scan watermarks (including lastScannedCommentDate/ID) when switching
+        // to a different Issue so older replies on the newly adopted Issue are never skipped (Q11-12, H11-21).
+        resetPerIssueScanState(at: index)
         reports[index].conflictingIssue = nil
-        reports[index].discoveryProgress = nil
-        reports[index].commentCursor = nil
         compactForStorage()
     }
 
@@ -372,6 +385,7 @@ struct FeedbackFollowUpState: Codable {
         from local: FeedbackFollowUpState,
         loadedFromDisk: Set<UUID>,
         untracked: Set<UUID>,
+        loadedConflictsFromDisk: [UUID: Int] = [:],
         conflictResolutions: [UUID: FeedbackConflictResolution] = [:],
         clearedUnlinkedConflicts: [UUID: Int] = [:],
         clearedCommentCursors: [UUID: String] = [:],
@@ -408,6 +422,7 @@ struct FeedbackFollowUpState: Codable {
         }
         filteredLocal.mergeRecoveredDiskHistory(
             resolvedDisk,
+            loadedConflictsFromDisk: loadedConflictsFromDisk,
             clearedUnlinkedConflicts: clearedUnlinkedConflicts,
             clearedCommentCursors: clearedCommentCursors,
             clearedDiscoveryProgress: clearedDiscoveryProgress,

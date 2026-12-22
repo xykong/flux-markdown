@@ -82,6 +82,8 @@ public class SharedPreferenceStore {
     var afterDiskReadBeforeFingerprintCapture: (() -> Void)?
     var diskDataReaderForTesting: ((URL) throws -> Data)?
     var beforeMigrationLockForTesting: (() -> Void)?
+    var migrationRetryDelayForTesting: TimeInterval = 1.0
+    private static let maxAutomaticMigrationRetries = 5
 
     private static let processLockTableLock = NSLock()
     private static var processLocksByPath: [String: NSLock] = [:]
@@ -305,6 +307,20 @@ public class SharedPreferenceStore {
         lockTimeout: TimeInterval? = 0.25,
         onMigration: ((String, Any) -> Void)? = nil
     ) {
+        migrateFromAppGroupInternal(
+            legacyDefaults: legacyDefaults,
+            lockTimeout: lockTimeout,
+            attempt: 0,
+            onMigration: onMigration
+        )
+    }
+
+    private func migrateFromAppGroupInternal(
+        legacyDefaults: UserDefaults?,
+        lockTimeout: TimeInterval?,
+        attempt: Int,
+        onMigration: ((String, Any) -> Void)?
+    ) {
         let shouldRun: Bool = queue.sync {
             guard ensureWritableLocked() else { return false }
             reloadIfNeeded()
@@ -336,110 +352,127 @@ public class SharedPreferenceStore {
         beforeMigrationLockForTesting?()
 
         // Run locked disk merge through `ioQueue` with strict lock order: ioQueue -> withFileWriteLock -> queue.sync.
-        var deferredDueToLockContention = false
-        let committedMigrations: [(String, Any)] = ioQueue.sync {
-            let canProceed: Bool = queue.sync {
-                guard ensureWritableLocked() else { return false }
-                return cache[Self.migrationDoneKey] == nil
-            }
-            guard canProceed else { return [] }
-
-            guard let result: [(String, Any)] = withFileWriteLock(timeout: lockTimeout, {
-                let outcome: DiskReadOutcome
-                do {
-                    outcome = try readDiskDictionaryThrowing()
-                } catch {
-                    os_log("Skipping preference migration due to transient disk read failure", log: logger, type: .error)
-                    return []
-                }
-
-                // Snapshot dirty state in a short critical section under the path lock (same order as synchronize).
-                let snapshot: (values: [String: Any], removals: Set<String>, revisions: [String: UInt64], cacheFallback: [String: Any]) = queue.sync {
-                    (dirtyValues, dirtyRemovals, dirtyKeyRevisions, cache)
-                }
-
-                var merged: [String: Any]
-                switch outcome {
-                case .loaded(let dict):
-                    merged = dict
-                case .absent:
-                    merged = [:]
-                case .corruptPlist:
-                    merged = snapshot.cacheFallback
-                }
-
-                if merged[Self.migrationDoneKey] != nil {
-                    let fp = Self.fileFingerprint(of: fileURL)
-                    queue.sync {
-                        var refreshed = merged
-                        for key in dirtyRemovals { refreshed.removeValue(forKey: key) }
-                        for (key, value) in dirtyValues { refreshed[key] = value }
-                        cache = refreshed
-                        if let fp { snapshotState = .valid(fp) }
-                    }
-                    return []
-                }
-
-                var applied: [(String, Any)] = []
-                for (key, value) in candidateLegacyValues {
-                    if merged[key] == nil && snapshot.values[key] == nil && !snapshot.removals.contains(key) {
-                        merged[key] = value
-                        applied.append((key, value))
-                    }
-                }
-                for key in snapshot.removals {
-                    merged.removeValue(forKey: key)
-                }
-                for (key, value) in snapshot.values {
-                    merged[key] = value
-                }
-                merged[Self.migrationDoneKey] = true
-
-                guard PropertyListSerialization.propertyList(merged, isValidFor: .xml) else {
-                    return []
-                }
-                let success = (merged as NSDictionary).write(to: fileURL, atomically: true)
-                let newFingerprint = success ? Self.fileFingerprint(of: fileURL) : nil
-                if success {
-                    queue.sync {
-                        // Clear ONLY keys whose dirty revision did not advance during migration,
-                        // preserving any newer edits written concurrently (Q9-06).
-                        for (key, snappedRev) in snapshot.revisions where dirtyKeyRevisions[key] == snappedRev {
-                            dirtyValues.removeValue(forKey: key)
-                            dirtyRemovals.remove(key)
-                            dirtyKeyRevisions.removeValue(forKey: key)
-                        }
-                        var updatedCache = merged
-                        for key in dirtyRemovals { updatedCache.removeValue(forKey: key) }
-                        for (key, value) in dirtyValues { updatedCache[key] = value }
-                        cache = updatedCache
-                        snapshotState = newFingerprint.map { .valid($0) } ?? .uninitialized
-                    }
-                    return applied
-                }
-                return []
-            }) else {
-                deferredDueToLockContention = true
-                return []
-            }
-            return result
+        let outcome = ioQueue.sync {
+            runMigrationOnIOQueue(candidateLegacyValues: candidateLegacyValues, lockTimeout: lockTimeout)
         }
 
-        if deferredDueToLockContention {
-            // Retry migration asynchronously after startup contention clears without blocking GUI bootstrap (H10-17).
-            ioQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                self?.migrateFromAppGroupIfNeeded(legacyDefaults: resolvedLegacy, lockTimeout: 2.0, onMigration: onMigration)
+        if outcome.deferred {
+            guard attempt < Self.maxAutomaticMigrationRetries else {
+                os_log("Deferred preference migration reached retry limit without completing", log: logger, type: .error)
+                return
+            }
+            // Dispatch the delayed retry from a separate utility queue (never from inside `ioQueue`)
+            // so calling `ioQueue.sync` on retry cannot deadlock on the same serial queue (Q11-01).
+            let delay = max(0.01, migrationRetryDelayForTesting)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.migrateFromAppGroupInternal(
+                    legacyDefaults: resolvedLegacy,
+                    lockTimeout: 2.0,
+                    attempt: attempt + 1,
+                    onMigration: onMigration
+                )
             }
             return
         }
 
-        // Invoke caller callback completely outside all store locks.
-        if !committedMigrations.isEmpty {
-            for (key, value) in committedMigrations {
+        // Invoke caller callback completely outside all store locks and off `ioQueue`.
+        if !outcome.committed.isEmpty {
+            for (key, value) in outcome.committed {
                 onMigration?(key, value)
             }
-            os_log("Migrated %{public}d preference(s) from App Group UserDefaults", log: logger, type: .info, committedMigrations.count)
+            os_log("Migrated %{public}d preference(s) from App Group UserDefaults", log: logger, type: .info, outcome.committed.count)
         }
+    }
+
+    /// Executes strictly on `ioQueue` (never re-entering `ioQueue.sync`).
+    private func runMigrationOnIOQueue(
+        candidateLegacyValues: [(String, Any)],
+        lockTimeout: TimeInterval?
+    ) -> (committed: [(String, Any)], deferred: Bool) {
+        let canProceed: Bool = queue.sync {
+            guard ensureWritableLocked() else { return false }
+            return cache[Self.migrationDoneKey] == nil
+        }
+        guard canProceed else { return ([], false) }
+
+        guard let result: [(String, Any)] = withFileWriteLock(timeout: lockTimeout, {
+            let outcome: DiskReadOutcome
+            do {
+                outcome = try readDiskDictionaryThrowing()
+            } catch {
+                os_log("Skipping preference migration due to transient disk read failure", log: logger, type: .error)
+                return []
+            }
+
+            // Snapshot dirty state in a short critical section under the path lock (same order as synchronize).
+            let snapshot: (values: [String: Any], removals: Set<String>, revisions: [String: UInt64], cacheFallback: [String: Any]) = queue.sync {
+                (dirtyValues, dirtyRemovals, dirtyKeyRevisions, cache)
+            }
+
+            var merged: [String: Any]
+            switch outcome {
+            case .loaded(let dict):
+                merged = dict
+            case .absent:
+                merged = [:]
+            case .corruptPlist:
+                merged = snapshot.cacheFallback
+            }
+
+            if merged[Self.migrationDoneKey] != nil {
+                let fp = Self.fileFingerprint(of: fileURL)
+                queue.sync {
+                    var refreshed = merged
+                    for key in dirtyRemovals { refreshed.removeValue(forKey: key) }
+                    for (key, value) in dirtyValues { refreshed[key] = value }
+                    cache = refreshed
+                    if let fp { snapshotState = .valid(fp) }
+                }
+                return []
+            }
+
+            var applied: [(String, Any)] = []
+            for (key, value) in candidateLegacyValues {
+                if merged[key] == nil && snapshot.values[key] == nil && !snapshot.removals.contains(key) {
+                    merged[key] = value
+                    applied.append((key, value))
+                }
+            }
+            for key in snapshot.removals {
+                merged.removeValue(forKey: key)
+            }
+            for (key, value) in snapshot.values {
+                merged[key] = value
+            }
+            merged[Self.migrationDoneKey] = true
+
+            guard PropertyListSerialization.propertyList(merged, isValidFor: .xml) else {
+                return []
+            }
+            let success = (merged as NSDictionary).write(to: fileURL, atomically: true)
+            let newFingerprint = success ? Self.fileFingerprint(of: fileURL) : nil
+            if success {
+                queue.sync {
+                    // Clear ONLY keys whose dirty revision did not advance during migration,
+                    // preserving any newer edits written concurrently (Q9-06).
+                    for (key, snappedRev) in snapshot.revisions where dirtyKeyRevisions[key] == snappedRev {
+                        dirtyValues.removeValue(forKey: key)
+                        dirtyRemovals.remove(key)
+                        dirtyKeyRevisions.removeValue(forKey: key)
+                    }
+                    var updatedCache = merged
+                    for key in dirtyRemovals { updatedCache.removeValue(forKey: key) }
+                    for (key, value) in dirtyValues { updatedCache[key] = value }
+                    cache = updatedCache
+                    snapshotState = newFingerprint.map { .valid($0) } ?? .uninitialized
+                }
+                return applied
+            }
+            return []
+        }) else {
+            return ([], true)
+        }
+        return (result, false)
     }
 
     // MARK: - Reading

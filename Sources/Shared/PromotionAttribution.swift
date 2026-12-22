@@ -44,6 +44,7 @@ final class PromotionClaimClient {
     private let configuration: URLSessionConfiguration
     private let installation: () -> String?
     private let availabilityLookup: (() -> UsageTelemetry.AvailabilityState)?
+    private let finalAvailabilityLookup: (() -> UsageTelemetry.AvailabilityState)?
     private let authorizeResume: ((String, () -> Void) -> Bool)?
     private let authorizeResumeDetailed: ((String, () -> Void) -> UsageTelemetry.AuthorizeResumeOutcome)?
     private let clientVersion: String
@@ -55,6 +56,7 @@ final class PromotionClaimClient {
     init(configuration: URLSessionConfiguration = .ephemeral,
          installation: @escaping () -> String?,
          availabilityLookup: (() -> UsageTelemetry.AvailabilityState)? = nil,
+         finalAvailabilityLookup: (() -> UsageTelemetry.AvailabilityState)? = nil,
          authorizeResume: ((String, () -> Void) -> Bool)? = nil,
          authorizeResumeDetailed: ((String, () -> Void) -> UsageTelemetry.AuthorizeResumeOutcome)? = nil,
          clientVersion: String) {
@@ -64,6 +66,7 @@ final class PromotionClaimClient {
         self.configuration = config
         self.installation = installation
         self.availabilityLookup = availabilityLookup
+        self.finalAvailabilityLookup = finalAvailabilityLookup
         self.authorizeResume = authorizeResume
         self.authorizeResumeDetailed = authorizeResumeDetailed
         self.clientVersion = clientVersion
@@ -86,6 +89,7 @@ final class PromotionClaimClient {
         let id = UUID(); operationID = id
         let exchange = ClaimExchange(configuration: configuration, wire: wire, claim: request, installationID: installationID,
                                      currentInstallation: installation, availabilityLookup: availabilityLookup,
+                                     finalAvailabilityLookup: finalAvailabilityLookup,
                                      authorizeResume: authorizeResume, authorizeResumeDetailed: authorizeResumeDetailed,
                                      beforeResumeHook: beforeResumeHook) { [weak self] result in
             if self?.operationID == id { self?.operation = nil; self?.operationID = nil }
@@ -108,6 +112,7 @@ private final class ClaimExchange: NSObject, URLSessionDataDelegate, @unchecked 
     private let installationID: String
     private let currentInstallation: () -> String?
     private let availabilityLookup: (() -> UsageTelemetry.AvailabilityState)?
+    private let finalAvailabilityLookup: (() -> UsageTelemetry.AvailabilityState)?
     private let authorizeResume: ((String, () -> Void) -> Bool)?
     private let authorizeResumeDetailed: ((String, () -> Void) -> UsageTelemetry.AuthorizeResumeOutcome)?
     private let beforeResumeHook: (() -> Void)?
@@ -121,21 +126,23 @@ private final class ClaimExchange: NSObject, URLSessionDataDelegate, @unchecked 
     init(configuration: URLSessionConfiguration, wire: URLRequest, claim: PromotionClaimRequest,
          installationID: String, currentInstallation: @escaping () -> String?,
          availabilityLookup: (() -> UsageTelemetry.AvailabilityState)?,
+         finalAvailabilityLookup: (() -> UsageTelemetry.AvailabilityState)?,
          authorizeResume: ((String, () -> Void) -> Bool)?,
          authorizeResumeDetailed: ((String, () -> Void) -> UsageTelemetry.AuthorizeResumeOutcome)?,
          beforeResumeHook: (() -> Void)?,
          completion: @escaping (Result<PromotionClaimAcknowledgement, PromotionClaimError>) -> Void) {
         self.configuration = configuration; self.wire = wire; self.claim = claim; self.installationID = installationID
         self.currentInstallation = currentInstallation; self.availabilityLookup = availabilityLookup
+        self.finalAvailabilityLookup = finalAvailabilityLookup
         self.authorizeResume = authorizeResume; self.authorizeResumeDetailed = authorizeResumeDetailed
         self.beforeResumeHook = beforeResumeHook
         self.completion = completion
     }
     private static let startQueue = DispatchQueue(label: "FluxMarkdown.promotion.start", qos: .userInitiated)
 
-    private func evaluateCurrentInstallation() -> Result<String, PromotionClaimError> {
-        if let availabilityLookup {
-            switch availabilityLookup() {
+    private func evaluateAvailability(using lookup: (() -> UsageTelemetry.AvailabilityState)?) -> Result<String, PromotionClaimError> {
+        if let lookup {
+            switch lookup() {
             case .enabled(let id, _):
                 guard id == installationID, UUID(uuidString: id)?.uuidString.lowercased() == id else {
                     return .failure(.identityChanged)
@@ -149,6 +156,23 @@ private final class ClaimExchange: NSObject, URLSessionDataDelegate, @unchecked 
         }
         guard let current = currentInstallation() else { return .failure(.disabled) }
         guard current == installationID, UUID(uuidString: current)?.uuidString.lowercased() == current else {
+            return .failure(.identityChanged)
+        }
+        return .success(current)
+    }
+
+    private func evaluateCurrentInstallation() -> Result<String, PromotionClaimError> {
+        evaluateAvailability(using: availabilityLookup)
+    }
+
+    private func evaluateFinalInstallation() -> Result<String, PromotionClaimError> {
+        if let finalAvailabilityLookup {
+            return evaluateAvailability(using: finalAvailabilityLookup)
+        }
+        if let availabilityLookup {
+            return evaluateAvailability(using: availabilityLookup)
+        }
+        guard let current = currentInstallation(), current == installationID else {
             return .failure(.identityChanged)
         }
         return .success(current)
@@ -251,7 +275,15 @@ private final class ClaimExchange: NSObject, URLSessionDataDelegate, @unchecked 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard !isFinished else{return}
         if error != nil {finish(.failure(.network));return}
-        guard currentInstallation()==installationID else {finish(.failure(.identityChanged));return}
+        // Use a typed post-response availability check so telemetry lock timeouts return `.unavailable`
+        // (preserving recoverable retry with the same claim ID) instead of silently dropping as `.identityChanged` (Q11-11, H11-32).
+        switch evaluateFinalInstallation() {
+        case .success:
+            break
+        case .failure(let stateError):
+            finish(.failure(stateError))
+            return
+        }
         if status==410 {finish(.failure(.expired));return}
         if status==409 {finish(.failure(.conflict));return}
         guard status==200 || status==201 else {finish(.failure(.service));return}

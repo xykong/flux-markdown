@@ -131,6 +131,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         if case .keyed(let key) = displayedDeleteJobState { return key }
         return nil
     }
+    private var cachedMetadataInspection: FeedbackAttachmentMetadataInspection?
+    private var metadataRefreshInFlight = false
+    private var metadataRefreshQueued = false
+    private var metadataRefreshQueuedForceRebind = false
+    private var metadataRefreshGeneration: UInt64 = 0
+    private var activeMetadataRefreshCompletions: [(FeedbackAttachmentMetadataInspection) -> Void] = []
+    private var queuedMetadataRefreshCompletions: [(FeedbackAttachmentMetadataInspection) -> Void] = []
     private var lastRestoredArchivedBucket: String?
     private var pendingRefreshState: (invalidateConsent: Bool, failed: Bool)?
     /// Test hook for explicit local-discard confirmation on confirmed-corrupt attachment metadata (H10-01).
@@ -146,6 +153,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     var onPrepareThreadForTesting: ((Bool) -> Void)?
     /// Test hook observing whether persisted attachment job/ZIP reads ran off the main thread (Q9-17).
     static var onPersistedJobReadForTesting: ((Bool) -> Void)?
+    /// Test hook replacing off-main persisted metadata inspection for deterministic coalescing/delay tests (Q11-15).
+    var metadataInspectorForTesting: ((UUID) -> FeedbackAttachmentMetadataInspection)?
+    /// Global test hook replacing off-main persisted metadata inspection including initial `init(draft:)` fetch (Q11-15).
+    static var defaultMetadataInspectorForTesting: ((UUID) -> FeedbackAttachmentMetadataInspection)?
+    /// Test hook observing whether persisted metadata inspection ran off the main thread (Q11-15).
+    static var onMetadataInspectThreadForTesting: ((Bool) -> Void)?
     /// Test hook to delay or mock reading a user-chosen replacement document (S2-01, H6-04).
     var documentReaderForTesting: ((URL) throws -> FeedbackReproduction.Snapshot)?
 
@@ -245,7 +258,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         chooseFileButton.target = self; chooseFileButton.action = #selector(chooseDocument)
         attachmentActions.addArrangedSubview(chooseFileButton)
         deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment"); deleteAttachment.target = self; deleteAttachment.action = #selector(revokeAttachment)
-        syncDisplayedDeleteJobBinding()
+        if let existingKey = draft.preparedAttachmentJobKey {
+            displayedDeleteJobState = .keyed(existingKey)
+            deleteAttachment.isHidden = false
+        } else {
+            displayedDeleteJobState = .none
+            deleteAttachment.isHidden = true
+        }
         content.addArrangedSubview(attachmentActions)
         content.addArrangedSubview(deleteAttachment)
         let sharing = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Attachments go to FluxMarkdown (t.xykong.cc), privately by default. Only maintainers can retrieve private files; GitHub shows a reference only. Enable public sharing to publish a download link. Unlinked files expire in 7 days; private files within 30 days. You can delete uploaded files here.")); sharing.font = .systemFont(ofSize: 11); sharing.textColor = .secondaryLabelColor
@@ -306,15 +325,20 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             forName: FeedbackAttachmentJob.jobsDidChange,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] notification in
             guard let self, !self.isClosed else { return }
+            if let changedID = notification.userInfo?["incidentID"] as? UUID,
+               changedID != self.draft.incident.id {
+                return
+            }
             let currentRevGen = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: self.draft.incident.id)
             if currentRevGen != self.lastObservedRevocationGeneration {
                 self.lastObservedRevocationGeneration = currentRevGen
                 self.invalidateInFlightAttachmentWork()
             }
-            self.updateSubmitAvailability()
+            self.scheduleMetadataRefresh(forceRebindDeleteTarget: false)
         }
+        scheduleMetadataRefresh(forceRebindDeleteTarget: true)
         prepareAttachment()
         updateStatus(failed: false)
     }
@@ -345,7 +369,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         includeDiagnosticsCheckbox.state = draft.includeDiagnostics ? .on : .off
         shareFile.state = draft.shareAttachment ? .on : .off
         shareFile.isEnabled = draft.includeDocument
-        syncDisplayedDeleteJobBinding()
+        scheduleMetadataRefresh(forceRebindDeleteTarget: true)
         submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
         if invalidateConsent {
             // Retire any in-flight file-picker read and restore controls when a newer material revision arrives (Q9-03).
@@ -424,31 +448,123 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         status.stringValue = ErrorFeedback.text("Restored previous draft notes.")
     }
 
-    private func syncDisplayedDeleteJobBinding() {
-        switch FeedbackAttachmentJob.inspectMetadata(draft.incident.id) {
+    private func currentMetadataInspector() -> (UUID) -> FeedbackAttachmentMetadataInspection {
+        metadataInspectorForTesting ?? Self.defaultMetadataInspectorForTesting ?? FeedbackAttachmentJob.inspectMetadata
+    }
+
+    /// Inspects persisted attachment metadata off the main thread, coalescing concurrent notifications
+    /// and applying only matching incident results on the main actor (Q11-15).
+    private func scheduleMetadataRefresh(
+        forceRebindDeleteTarget: Bool = false,
+        completion: ((FeedbackAttachmentMetadataInspection) -> Void)? = nil
+    ) {
+        guard !isClosed else {
+            completion?(.absent)
+            return
+        }
+        if metadataRefreshInFlight {
+            metadataRefreshQueued = true
+            if forceRebindDeleteTarget {
+                metadataRefreshQueuedForceRebind = true
+            }
+            if let completion {
+                queuedMetadataRefreshCompletions.append(completion)
+            }
+            return
+        }
+        metadataRefreshInFlight = true
+        metadataRefreshGeneration &+= 1
+        let capturedRefreshGen = metadataRefreshGeneration
+        let incidentID = draft.incident.id
+        if let completion {
+            activeMetadataRefreshCompletions.append(completion)
+        }
+        let inspector = currentMetadataInspector()
+        let threadHook = Self.onMetadataInspectThreadForTesting
+        Self.attachmentIOQueue.async { [weak self] in
+            threadHook?(Thread.isMainThread)
+            let inspection = inspector(incidentID)
+            DispatchQueue.main.async {
+                guard let self else {
+                    completion?(inspection)
+                    return
+                }
+                self.metadataRefreshInFlight = false
+                let callbacks = self.activeMetadataRefreshCompletions
+                self.activeMetadataRefreshCompletions.removeAll()
+                let shouldRunAgain = self.metadataRefreshQueued
+                let queuedForceRebind = self.metadataRefreshQueuedForceRebind
+                let queuedCallbacks = self.queuedMetadataRefreshCompletions
+                self.metadataRefreshQueued = false
+                self.metadataRefreshQueuedForceRebind = false
+                self.queuedMetadataRefreshCompletions.removeAll()
+
+                if !self.isClosed && self.draft.incident.id == incidentID && self.metadataRefreshGeneration == capturedRefreshGen {
+                    self.cachedMetadataInspection = inspection
+                    self.applyDeleteJobBinding(from: inspection, forceRebind: forceRebindDeleteTarget)
+                    self.updateSubmitAvailability()
+                }
+                for cb in callbacks { cb(inspection) }
+                if shouldRunAgain && !self.isClosed {
+                    self.scheduleMetadataRefresh(forceRebindDeleteTarget: queuedForceRebind) { fresh in
+                        for cb in queuedCallbacks { cb(fresh) }
+                    }
+                } else {
+                    for cb in queuedCallbacks { cb(inspection) }
+                }
+            }
+        }
+    }
+
+    private func inspectMetadataOffMain(_ incidentID: UUID) async -> FeedbackAttachmentMetadataInspection {
+        let inspector = currentMetadataInspector()
+        let threadHook = Self.onMetadataInspectThreadForTesting
+        return await withCheckedContinuation { continuation in
+            Self.attachmentIOQueue.async {
+                threadHook?(Thread.isMainThread)
+                continuation.resume(returning: inspector(incidentID))
+            }
+        }
+    }
+
+    private func applyDeleteJobBinding(from inspection: FeedbackAttachmentMetadataInspection, forceRebind: Bool) {
+        switch inspection {
         case .absent:
             displayedDeleteJobState = .none
             deleteAttachment.isHidden = true
             deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
         case .loaded(let meta):
-            displayedDeleteJobState = .keyed(meta.key)
+            if forceRebind {
+                displayedDeleteJobState = .keyed(meta.key)
+            } else if case .none = displayedDeleteJobState {
+                displayedDeleteJobState = .keyed(meta.key)
+            }
             deleteAttachment.isHidden = false
-            deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
+            if case .keyed = displayedDeleteJobState {
+                deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
+            }
         case .transientIOError:
             // Preserve the local deletion record on transient I/O/permission failures and offer Retry (H10-01).
-            displayedDeleteJobState = .transientReadFailure
+            if forceRebind || displayedDeleteJobState == .none {
+                displayedDeleteJobState = .transientReadFailure
+                deleteAttachment.title = ErrorFeedback.text("Retry Reading Attachment")
+            }
             deleteAttachment.isHidden = false
-            deleteAttachment.title = ErrorFeedback.text("Retry Reading Attachment")
         case .corruptJournal:
             // Confirmed corruption: separate explicit local-discard action with remote-retention warning (H10-01).
-            displayedDeleteJobState = .corruptJournal
+            if forceRebind || displayedDeleteJobState == .none {
+                displayedDeleteJobState = .corruptJournal
+                deleteAttachment.title = ErrorFeedback.text("Discard Damaged Local Record…")
+            }
             deleteAttachment.isHidden = false
-            deleteAttachment.title = ErrorFeedback.text("Discard Damaged Local Record…")
         }
     }
 
     private func hasPersistedJob() -> Bool {
-        switch FeedbackAttachmentJob.inspectMetadata(draft.incident.id) {
+        guard let cachedMetadataInspection else {
+            return displayedDeleteJobState != .none
+        }
+        switch cachedMetadataInspection {
         case .absent:
             return false
         case .loaded, .transientIOError, .corruptJournal:
@@ -497,7 +613,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
 
     private func persistedBlockingMessage() -> String? {
-        guard let job = try? FeedbackAttachmentJob.loadMetadataIfPresent(draft.incident.id) else {
+        guard case .loaded(let job) = cachedMetadataInspection else {
             return nil
         }
         let info = Self.restoredStatusMessage(for: job)
@@ -505,7 +621,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
 
     private func refreshAttachmentInfoFromPersistedState(fallback: String? = nil) {
-        if let job = try? FeedbackAttachmentJob.loadMetadataIfPresent(draft.incident.id) {
+        if case .loaded(let job) = cachedMetadataInspection {
             let info = Self.restoredStatusMessage(for: job)
             attachmentInfo.stringValue = draft.documentName + " · " + info.text
         } else if let fallback {
@@ -517,11 +633,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
     private func updateSubmitAvailability() {
         let hasJob = hasPersistedJob()
-        // Bind displayedDeleteJobState when a persisted job first appears in a window that had no
-        // prior delete target, without silently rebinding an already-displayed key if another
-        // process or window swaps the job underneath this window (H5-09, H03, H10-01).
-        if hasJob, case .none = displayedDeleteJobState {
-            syncDisplayedDeleteJobBinding()
+        if let cachedMetadataInspection {
+            applyDeleteJobBinding(from: cachedMetadataInspection, forceRebind: false)
         } else if !hasJob {
             displayedDeleteJobState = .none
             deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
@@ -685,19 +798,15 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             if let consent, !consent.includeDocument { openFeedback(draft) }
             return
         }
-        // Fast non-blocking adoption of an already-hydrated restored upload (Q7-22) without
-        // re-reading 20 MB document.txt or re-hashing 25 MB reproduction.zip on the main thread.
-        // Direct fingerprint-less reuse is STRICTLY restricted to unmodified restored uploads (H7-01):
-        // any fresh handoff (including Remove Resources or edited custom diagnostics) MUST rebuild
-        // and verify its full package fingerprint before adopting a persisted archive.
-        if let jobMeta = try? FeedbackAttachmentJob.loadMetadataIfPresent(draft.incident.id),
+        // Fast non-blocking adoption of an already-hydrated restored upload (Q7-22, Q11-15) using
+        // cached off-main metadata projection with ZERO main-thread disk I/O.
+        if case .loaded(let jobMeta) = cachedMetadataInspection,
            jobMeta.includeDiagnostics == draft.includeDiagnostics,
            (jobMeta.sharePublic ?? false) == draft.shareAttachment,
            (!draft.includeDiagnostics || jobMeta.notes == notes.string),
            !draft.requiresDiagnosticsReview,
            jobMeta.customDiagnosticsSHA256 == draft.customDiagnosticsDigest,
-           let jobSHA = jobMeta.zipSHA256,
-           FileManager.default.fileExists(atPath: jobMeta.zip.path) {
+           let jobSHA = jobMeta.zipSHA256 {
             let fingerprintMatches: Bool
             if let existingFP = draft.attachmentFingerprint {
                 fingerprintMatches = (jobMeta.fingerprint == existingFP)
@@ -728,90 +837,6 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 revealFile.isEnabled = true
                 if let consent, !restoredStatus.blocksUpload, matchesSelection(consent, live) {
                     uploadAttachment(jobMeta.zip, expectedZipSHA256: jobSHA, consent: live)
-                }
-                return
-            }
-            if fingerprintMatches {
-                // Verify persisted document & ZIP off the main thread before adopting (Q7-22).
-                // Capture full package inputs upfront and require exact match on return so mid-check
-                // note/settings edits can never pair new text with an old ZIP (Q9-02).
-                let token = UUID()
-                activePrepareCancel?.cancel()
-                let cancel = AttachmentPrepareCancellationToken()
-                activePrepareCancel = cancel
-                activePrepareToken = token
-                pendingConsent = consent
-                reviewedPackage = nil
-                revealFile.isEnabled = false
-                let provisionalStatus = Self.restoredStatusMessage(for: jobMeta)
-                if provisionalStatus.blocksUpload {
-                    submit.isEnabled = false
-                }
-                attachmentInfo.stringValue = ErrorFeedback.text("Preparing current document…")
-                let capturedSelection = currentConsentSnapshot(fingerprint: jobMeta.fingerprint, zipSHA256: jobSHA)
-                let expectedDocument = draft.materialContext?.document
-                let incidentID = draft.incident.id
-                let expectedKey = jobMeta.key
-                let expectedSharePublic = draft.shareAttachment
-                let expectedIncludeDiagnostics = draft.includeDiagnostics
-                let expectedNotes = notes.string
-                let persistedProbeHook = Self.onPersistedJobReadForTesting
-                Self.attachmentPrepareQueue.async { [weak self] in
-                    guard !cancel.isCancelled else { return }
-                    persistedProbeHook?(Thread.isMainThread)
-                    let loaded = try? FeedbackAttachmentJob.load(incidentID)
-                    let verifiedOK: FeedbackAttachmentJob?
-                    if let loaded,
-                       loaded.key == expectedKey,
-                       loaded.document == expectedDocument,
-                       (loaded.sharePublic ?? false) == expectedSharePublic,
-                       loaded.includeDiagnostics == expectedIncludeDiagnostics,
-                       (!expectedIncludeDiagnostics || loaded.notes == expectedNotes),
-                       loaded.zipSHA256 == jobSHA,
-                       (try? loaded.readVerifiedZIP()) != nil {
-                        verifiedOK = loaded
-                    } else {
-                        verifiedOK = nil
-                    }
-                    DispatchQueue.main.async {
-                        guard let self, !self.isClosed, self.activePrepareToken == token, !cancel.isCancelled else { return }
-                        self.activePrepareToken = nil
-                        self.activePrepareCancel = nil
-                        let requestedConsent = self.pendingConsent
-                        self.pendingConsent = nil
-                        guard self.uploadTask == nil, !self.isReplacingDocument else { return }
-                        let live = self.currentConsentSnapshot(fingerprint: verifiedOK?.fingerprint, zipSHA256: verifiedOK?.zipSHA256)
-                        let inputsStillMatch = self.matchesPackageInputs(capturedSelection, live)
-                            && live.shareAttachment == expectedSharePublic
-                        if inputsStillMatch, let verifiedJob = verifiedOK, let verifiedSHA = verifiedJob.zipSHA256 {
-                            self.retireSupersededTemporaryAttachments(keeping: nil)
-                            self.draft.attachmentURL = verifiedJob.zip
-                            self.draft.attachmentFingerprint = verifiedJob.fingerprint
-                            self.draft.attachmentZipSHA256 = verifiedSHA
-                            self.draft.attachmentZipVerified = true
-                            self.draft.preparedAttachmentJobKey = verifiedJob.key
-                            self.displayedDeleteJobState = .keyed(verifiedJob.key)
-                            self.deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
-                            self.reviewedPackage = ReviewedPackage(url: verifiedJob.zip, fingerprint: verifiedJob.fingerprint, zipSHA256: verifiedSHA, selection: live)
-                            let restoredStatus = Self.restoredStatusMessage(for: verifiedJob)
-                            self.attachmentInfo.stringValue = self.draft.documentName + " · " + restoredStatus.text
-                            self.submit.isEnabled = !restoredStatus.blocksUpload
-                            self.deleteAttachment.isHidden = false
-                            self.revealFile.isEnabled = true
-                            if let requestedConsent, !restoredStatus.blocksUpload, self.matchesSelection(requestedConsent, live) {
-                                self.uploadAttachment(verifiedJob.zip, expectedZipSHA256: verifiedSHA, consent: live)
-                            }
-                        } else {
-                            // Persisted ZIP/document or live notes/settings no longer matched; rebuild cleanly (Q8-08, Q9-02).
-                            self.draft.restoredUpload = false
-                            self.draft.attachmentURL = nil
-                            self.draft.attachmentFingerprint = nil
-                            self.draft.attachmentZipSHA256 = nil
-                            self.draft.attachmentZipVerified = false
-                            let safeConsent = requestedConsent.flatMap { self.matchesSelection($0, live) ? $0 : nil }
-                            self.prepareAttachment(consent: safeConsent)
-                        }
-                    }
                 }
                 return
             }
@@ -859,87 +884,138 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let snapshotIncludeDiagnostics = draft.includeDiagnostics
         let snapshotNotes = draft.notes
         let snapshotDocument = draft.materialContext?.document
+        let snapshotExistingFP = draft.attachmentFingerprint
+        let snapshotRestoredUpload = draft.restoredUpload
+        let snapshotExplicitMaterial = draft.explicitMaterialSelection
+        let snapshotRequiresDiagReview = draft.requiresDiagnosticsReview
+        let snapshotCustomDiagDigest = draft.customDiagnosticsDigest
         let incidentID = draft.incident.id
         let persistedProbeHook = Self.onPersistedJobReadForTesting
+        let metadataInspector = currentMetadataInspector()
+        let metadataThreadHook = Self.onMetadataInspectThreadForTesting
         Self.attachmentPrepareQueue.async { [weak self] in
             if prepareCancel.isCancelled { return }
-            let result = Result { try snapshot.prepareDocumentAttachment(shouldCancel: { prepareCancel.isCancelled }) }
-            if prepareCancel.isCancelled {
-                if case .success(let builtURL) = result {
-                    try? FileManager.default.removeItem(at: builtURL.deletingLastPathComponent())
-                }
-                return
-            }
-            // Perform candidate job lookup, full document read, and ZIP digest verification OFF the main thread
-            // so 20 MB document.txt / 25 MB ZIP reads never block AppKit UI (Q9-17).
+            // Inspect persisted metadata off-main FIRST so restored/blocked jobs never touch job.json
+            // on the main actor or build redundant temporary ZIPs (Q7-22, Q9-17, Q11-15).
+            metadataThreadHook?(Thread.isMainThread)
+            let latestInspection = metadataInspector(incidentID)
+            if prepareCancel.isCancelled { return }
             struct PreparedAttachmentOutput {
                 let url: URL
                 let fingerprint: String
                 let zipSHA256: String
-                let adoptedPersistedKey: String?
+                let adoptedPersistedJob: FeedbackAttachmentJob?
                 let isTemporaryFile: Bool
             }
-            let finalizedResult: Result<PreparedAttachmentOutput, Error>
-            switch result {
-            case .failure(let error):
-                finalizedResult = .failure(error)
-            case .success(let builtURL):
-                guard let fp = snapshot.attachmentFingerprint, let sha = snapshot.attachmentZipSHA256 else {
-                    IncidentDraft.retireTemporaryAttachment(at: builtURL)
-                    finalizedResult = .failure(FeedbackAttachmentError.invalid)
-                    break
-                }
-                var adopted: PreparedAttachmentOutput? = nil
-                if !prepareCancel.isCancelled,
-                   let meta = try? FeedbackAttachmentJob.loadMetadataIfPresent(incidentID),
-                   meta.fingerprint == fp,
-                   (meta.sharePublic ?? false) == snapshotSharePublic,
-                   meta.includeDiagnostics == snapshotIncludeDiagnostics,
-                   (!snapshotIncludeDiagnostics || meta.notes == snapshotNotes),
-                   meta.uncertainDeletionRequestedAt == nil,
-                   let persistedSHA = meta.zipSHA256,
-                   FileManager.default.fileExists(atPath: meta.zip.path) {
+            enum PrepareOutcome {
+                case blocked(FeedbackAttachmentJob)
+                case ready(PreparedAttachmentOutput)
+                case failed(Error)
+            }
+            var outcome: PrepareOutcome? = nil
+            if case .loaded(let jobMeta) = latestInspection {
+                let metaStatus = Self.restoredStatusMessage(for: jobMeta)
+                let metaMatchesInputs = jobMeta.includeDiagnostics == snapshotIncludeDiagnostics
+                    && (jobMeta.sharePublic ?? false) == snapshotSharePublic
+                    && (!snapshotIncludeDiagnostics || jobMeta.notes == snapshotNotes)
+                    && !snapshotRequiresDiagReview
+                    && jobMeta.customDiagnosticsSHA256 == snapshotCustomDiagDigest
+                let fpMatches = snapshotExistingFP.map { jobMeta.fingerprint == $0 }
+                    ?? (snapshotRestoredUpload && !snapshotExplicitMaterial)
+                if metaMatchesInputs, fpMatches, let jobSHA = jobMeta.zipSHA256,
+                   FileManager.default.fileExists(atPath: jobMeta.zip.path) {
                     persistedProbeHook?(Thread.isMainThread)
-                    if let persisted = try? FeedbackAttachmentJob.load(incidentID),
-                       persisted.key == meta.key,
-                       persisted.fingerprint == fp,
-                       (persisted.sharePublic ?? false) == snapshotSharePublic,
-                       persisted.includeDiagnostics == snapshotIncludeDiagnostics,
-                       (!snapshotIncludeDiagnostics || persisted.notes == snapshotNotes),
-                       persisted.document == snapshotDocument,
-                       persisted.zipSHA256 == persistedSHA,
-                       (try? persisted.readVerifiedZIP()) != nil {
-                        IncidentDraft.retireTemporaryAttachment(at: builtURL)
-                        adopted = PreparedAttachmentOutput(
-                            url: persisted.zip,
-                            fingerprint: fp,
-                            zipSHA256: persistedSHA,
-                            adoptedPersistedKey: persisted.key,
+                    if let loaded = try? FeedbackAttachmentJob.load(incidentID),
+                       loaded.key == jobMeta.key,
+                       loaded.document == snapshotDocument,
+                       (loaded.sharePublic ?? false) == snapshotSharePublic,
+                       loaded.includeDiagnostics == snapshotIncludeDiagnostics,
+                       (!snapshotIncludeDiagnostics || loaded.notes == snapshotNotes),
+                       loaded.zipSHA256 == jobSHA,
+                       (try? loaded.readVerifiedZIP()) != nil {
+                        outcome = .ready(PreparedAttachmentOutput(
+                            url: loaded.zip,
+                            fingerprint: loaded.fingerprint,
+                            zipSHA256: jobSHA,
+                            adoptedPersistedJob: loaded,
                             isTemporaryFile: false
-                        )
+                        ))
                     }
                 }
-                if let adopted {
-                    finalizedResult = .success(adopted)
-                } else {
-                    finalizedResult = .success(PreparedAttachmentOutput(
-                        url: builtURL,
-                        fingerprint: fp,
-                        zipSHA256: sha,
-                        adoptedPersistedKey: nil,
-                        isTemporaryFile: true
-                    ))
+                if outcome == nil && metaStatus.blocksUpload {
+                    outcome = .blocked(jobMeta)
                 }
             }
+            if outcome == nil {
+                let result = Result { try snapshot.prepareDocumentAttachment(shouldCancel: { prepareCancel.isCancelled }) }
+                if prepareCancel.isCancelled {
+                    if case .success(let builtURL) = result {
+                        try? FileManager.default.removeItem(at: builtURL.deletingLastPathComponent())
+                    }
+                    return
+                }
+                switch result {
+                case .failure(let error):
+                    outcome = .failed(error)
+                case .success(let builtURL):
+                    guard let fp = snapshot.attachmentFingerprint, let sha = snapshot.attachmentZipSHA256 else {
+                        IncidentDraft.retireTemporaryAttachment(at: builtURL)
+                        outcome = .failed(FeedbackAttachmentError.invalid)
+                        break
+                    }
+                    var adopted: PreparedAttachmentOutput? = nil
+                    if !prepareCancel.isCancelled,
+                       case .loaded(let meta) = latestInspection,
+                       meta.fingerprint == fp,
+                       (meta.sharePublic ?? false) == snapshotSharePublic,
+                       meta.includeDiagnostics == snapshotIncludeDiagnostics,
+                       (!snapshotIncludeDiagnostics || meta.notes == snapshotNotes),
+                       meta.uncertainDeletionRequestedAt == nil,
+                       let persistedSHA = meta.zipSHA256,
+                       FileManager.default.fileExists(atPath: meta.zip.path) {
+                        persistedProbeHook?(Thread.isMainThread)
+                        if let persisted = try? FeedbackAttachmentJob.load(incidentID),
+                           persisted.key == meta.key,
+                           persisted.fingerprint == fp,
+                           (persisted.sharePublic ?? false) == snapshotSharePublic,
+                           persisted.includeDiagnostics == snapshotIncludeDiagnostics,
+                           (!snapshotIncludeDiagnostics || persisted.notes == snapshotNotes),
+                           persisted.document == snapshotDocument,
+                           persisted.zipSHA256 == persistedSHA,
+                           (try? persisted.readVerifiedZIP()) != nil {
+                            IncidentDraft.retireTemporaryAttachment(at: builtURL)
+                            adopted = PreparedAttachmentOutput(
+                                url: persisted.zip,
+                                fingerprint: fp,
+                                zipSHA256: persistedSHA,
+                                adoptedPersistedJob: persisted,
+                                isTemporaryFile: false
+                            )
+                        }
+                    }
+                    if let adopted {
+                        outcome = .ready(adopted)
+                    } else {
+                        outcome = .ready(PreparedAttachmentOutput(
+                            url: builtURL,
+                            fingerprint: fp,
+                            zipSHA256: sha,
+                            adoptedPersistedJob: nil,
+                            isTemporaryFile: true
+                        ))
+                    }
+                }
+            }
+            guard let finalizedOutcome = outcome else { return }
             if prepareCancel.isCancelled {
-                if case .success(let out) = finalizedResult, out.isTemporaryFile {
+                if case .ready(let out) = finalizedOutcome, out.isTemporaryFile {
                     IncidentDraft.retireTemporaryAttachment(at: out.url)
                 }
                 return
             }
             DispatchQueue.main.async {
                 let retireIfTemp: () -> Void = {
-                    if case .success(let out) = finalizedResult, out.isTemporaryFile {
+                    if case .ready(let out) = finalizedOutcome, out.isTemporaryFile {
                         IncidentDraft.retireTemporaryAttachment(at: out.url)
                     }
                 }
@@ -959,49 +1035,68 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     retireIfTemp()
                     return
                 }
+                self.cachedMetadataInspection = latestInspection
+                self.applyDeleteJobBinding(from: latestInspection, forceRebind: false)
                 guard self.draft.includeDocument else {
                     retireIfTemp()
                     self.attachmentInfo.stringValue = ErrorFeedback.text("Document excluded."); self.revealFile.isEnabled = false
                     return
                 }
-                let outFP: String? = (try? finalizedResult.get())?.fingerprint
-                let outSHA: String? = (try? finalizedResult.get())?.zipSHA256
-                let liveConsent = self.currentConsentSnapshot(
-                    fingerprint: outFP,
-                    zipSHA256: outSHA
-                )
-                let contentChanged = !self.matchesPackageInputs(snapshotConsent, liveConsent)
-                if contentChanged {
-                    retireIfTemp()
-                    let unchangedConsent: ConsentSnapshot? = requestedConsent.flatMap {
-                        self.matchesSelection($0, liveConsent) ? $0 : nil
+                switch finalizedOutcome {
+                case .blocked(let blockedJob):
+                    let blockedStatus = Self.restoredStatusMessage(for: blockedJob)
+                    self.attachmentInfo.stringValue = self.draft.documentName + " · " + blockedStatus.text
+                    self.submit.isEnabled = false
+                    self.deleteAttachment.isHidden = false
+                case .ready(let output):
+                    let liveConsent = self.currentConsentSnapshot(
+                        fingerprint: output.fingerprint,
+                        zipSHA256: output.zipSHA256
+                    )
+                    let contentChanged = !self.matchesPackageInputs(snapshotConsent, liveConsent)
+                    if contentChanged {
+                        retireIfTemp()
+                        let unchangedConsent: ConsentSnapshot? = requestedConsent.flatMap {
+                            self.matchesSelection($0, liveConsent) ? $0 : nil
+                        }
+                        self.prepareAttachment(consent: unchangedConsent)
+                        return
                     }
-                    self.prepareAttachment(consent: unchangedConsent)
-                    return
-                }
-                switch finalizedResult {
-                case .success(let output):
                     let finalURL = output.url
                     let finalSHA = output.zipSHA256
                     let fp = output.fingerprint
-                    if let adoptedKey = output.adoptedPersistedKey {
-                        // Recheck current persisted key & sharing flag cleanly via metadata-only check (no bulk reads on main).
-                        let liveMeta = try? FeedbackAttachmentJob.loadMetadataIfPresent(self.draft.incident.id)
-                        guard liveMeta?.key == adoptedKey,
-                              self.draft.shareAttachment == snapshotSharePublic else {
+                    if let adoptedJob = output.adoptedPersistedJob {
+                        guard self.draft.shareAttachment == snapshotSharePublic else {
                             let unchangedConsent: ConsentSnapshot? = requestedConsent.flatMap {
                                 self.matchesSelection($0, liveConsent) ? $0 : nil
                             }
                             self.prepareAttachment(consent: unchangedConsent)
                             return
                         }
-                        self.draft.preparedAttachmentJobKey = adoptedKey
-                        self.displayedDeleteJobState = .keyed(adoptedKey)
+                        self.draft.preparedAttachmentJobKey = adoptedJob.key
+                        self.displayedDeleteJobState = .keyed(adoptedJob.key)
                         self.deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
+                        self.deleteAttachment.isHidden = false
                         self.retireSupersededTemporaryAttachments(keeping: nil)
-                    } else {
-                        self.adoptOwnedTemporaryAttachment(finalURL)
+                        let boundLiveConsent = self.currentConsentSnapshot(fingerprint: fp, zipSHA256: finalSHA)
+                        self.draft.attachmentURL = finalURL
+                        self.draft.attachmentFingerprint = fp
+                        self.draft.attachmentZipSHA256 = finalSHA
+                        self.draft.attachmentZipVerified = true
+                        self.reviewedPackage = ReviewedPackage(url: finalURL, fingerprint: fp, zipSHA256: finalSHA, selection: boundLiveConsent)
+                        let restoredStatus = Self.restoredStatusMessage(for: adoptedJob)
+                        self.attachmentInfo.stringValue = self.draft.documentName + " · " + restoredStatus.text
+                        self.submit.isEnabled = !restoredStatus.blocksUpload
+                        self.revealFile.isEnabled = true
+                        if let requestedConsent,
+                           !restoredStatus.blocksUpload,
+                           self.matchesSelection(requestedConsent, boundLiveConsent),
+                           self.matchesPackageInputs(snapshotConsent, boundLiveConsent) {
+                            self.uploadAttachment(finalURL, expectedZipSHA256: finalSHA, consent: boundLiveConsent, expectedRevocationGeneration: capturedRevGen)
+                        }
+                        return
                     }
+                    self.adoptOwnedTemporaryAttachment(finalURL)
                     let boundLiveConsent = self.currentConsentSnapshot(fingerprint: fp, zipSHA256: finalSHA)
                     let newDigests = snapshot.lastPreparedResourceDigests
                     let resourceBytesChanged = !snapshot.attachmentResources.isEmpty &&
@@ -1029,7 +1124,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                        self.matchesPackageInputs(snapshotConsent, boundLiveConsent) {
                         self.uploadAttachment(finalURL, expectedZipSHA256: finalSHA, consent: boundLiveConsent, expectedRevocationGeneration: capturedRevGen)
                     }
-                case .failure:
+                case .failed:
                     self.draft.attachmentURL = nil
                     self.draft.attachmentFingerprint = nil
                     self.draft.attachmentZipSHA256 = nil
@@ -1061,6 +1156,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         snapshot.materialRevision = consent.materialRevision
 
         let hasExternalResources = !consent.resources.isEmpty
+        let incidentID = draft.incident.id
+        let metadataInspector = currentMetadataInspector()
+        let metadataThreadHook = Self.onMetadataInspectThreadForTesting
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             // 1. Verify the exact reviewed immutable ZIP bytes on disk still match their captured SHA-256.
             let reviewedBytesMatch: Bool = {
@@ -1069,6 +1167,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 }
                 return FeedbackAttachmentClient.digest(data) == reviewed.zipSHA256
             }()
+            var persistedIsStaged = false
+            if !reviewedBytesMatch {
+                metadataThreadHook?(Thread.isMainThread)
+                if case .loaded(let meta) = metadataInspector(incidentID), meta.displayUploadState == .staged {
+                    persistedIsStaged = true
+                }
+            }
 
             // 2. If referenced disk resources were attached, verify their current on-disk contents match the reviewed fingerprint.
             var rebuiltDraft: IncidentDraft? = nil
@@ -1175,8 +1280,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.draft.attachmentURL = nil
                     self.draft.attachmentZipSHA256 = nil
                     self.draft.attachmentZipVerified = false
-                    if let meta = try? FeedbackAttachmentJob.loadMetadataIfPresent(self.draft.incident.id),
-                       meta.displayUploadState == .staged {
+                    if persistedIsStaged {
                         self.draft.restoredUpload = false
                         self.draft.attachmentFingerprint = nil
                     }
@@ -1294,14 +1398,24 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     client: client
                 )
                 guard !self.isClosed, !Task.isCancelled else { return }
-                // Re-verify incident identity, key, revocation generation, and persisted metadata AFTER
-                // awaiting upload so a concurrent Delete from My Feedback can never open the browser or
-                // copy/save a revoked receipt reference (S2-03).
+                // Re-verify incident identity, key, revocation generation, and persisted metadata OFF MainActor
+                // after awaiting upload so a concurrent Delete from My Feedback can never open the browser
+                // or copy/save a revoked receipt reference (S2-03, Q11-15).
+                let postUploadInspection = await self.inspectMetadataOffMain(incidentID)
+                guard !self.isClosed, !Task.isCancelled else { return }
+                self.cachedMetadataInspection = postUploadInspection
+                self.applyDeleteJobBinding(from: postUploadInspection, forceRebind: false)
+                let persistedKeyMatches: Bool
+                if case .loaded(let liveMeta) = postUploadInspection {
+                    persistedKeyMatches = (liveMeta.key == key)
+                } else {
+                    persistedKeyMatches = false
+                }
                 guard self.displayedMaterialRevision == capturedMaterialRevision,
                       self.draft.materialRevision == capturedMaterialRevision,
                       self.draft.preparedAttachmentJobKey == key,
                       FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incidentID) == capturedRevGen,
-                      (try? FeedbackAttachmentJob.loadMetadataIfPresent(incidentID))?.key == key else {
+                      persistedKeyMatches else {
                     self.draft.uploadedAttachment = nil
                     self.draft.uploadedAttachmentReference = nil
                     self.refreshAttachmentInfoFromPersistedState()
@@ -1327,11 +1441,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.openFeedback(self.draft)
             } catch FeedbackAttachmentError.tampered {
                 guard !self.isClosed else { return }
+                self.scheduleMetadataRefresh(forceRebindDeleteTarget: false)
                 self.refreshAttachmentInfoFromPersistedState(fallback: ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing."))
                 self.status.stringValue = ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing.")
             } catch {
                 guard !self.isClosed else { return }
                 // Synchronize attachmentInfo with persisted state (e.g. .uncertain) so it never stays stuck on "Uploading…" (H5-10).
+                self.scheduleMetadataRefresh(forceRebindDeleteTarget: false)
                 self.refreshAttachmentInfoFromPersistedState(fallback: ErrorFeedback.text("Attachment upload or verification failed. Your draft is saved. Retry, or uncheck the attachment to continue."))
                 self.status.stringValue = ErrorFeedback.text("Attachment upload or verification failed. Your draft is saved. Retry, or uncheck the attachment to continue.")
             }
@@ -1355,59 +1471,60 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         // Capture the exact job key displayed by this window BEFORE clearing prepared state
         // so a stale window can never delete a replacement job created in another process (H5-09, H6-06).
         let targetKey = displayedDeleteJobKey ?? draft.preparedAttachmentJobKey
-        var discardCorruptOnly = false
         if targetKey == nil {
             switch displayedDeleteJobState {
             case .none:
-                updateSubmitAvailability()
-                refreshAttachmentInfoFromPersistedState()
+                scheduleMetadataRefresh(forceRebindDeleteTarget: true)
                 return
             case .transientReadFailure:
-                // Re-read metadata cleanly WITHOUT deleting the folder so transient permission/I/O
-                // outages never destroy the only server deletion capability (H10-01).
-                syncDisplayedDeleteJobBinding()
-                refreshAttachmentInfoFromPersistedState()
-                switch displayedDeleteJobState {
-                case .keyed:
-                    status.stringValue = ErrorFeedback.text("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it.")
-                case .transientReadFailure:
-                    status.stringValue = ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry.")
-                case .corruptJournal:
-                    status.stringValue = ErrorFeedback.text("Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally.")
-                case .none:
-                    status.stringValue = ""
+                // Re-read metadata off-main WITHOUT deleting the folder so transient permission/I/O
+                // outages never destroy the only server deletion capability (H10-01, Q11-15).
+                setEditingEnabled(false)
+                scheduleMetadataRefresh(forceRebindDeleteTarget: true) { [weak self] _ in
+                    guard let self, !self.isClosed else { return }
+                    self.setEditingEnabled(true)
+                    self.refreshAttachmentInfoFromPersistedState()
+                    switch self.displayedDeleteJobState {
+                    case .keyed:
+                        self.status.stringValue = ErrorFeedback.text("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it.")
+                    case .transientReadFailure:
+                        self.status.stringValue = ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry.")
+                    case .corruptJournal:
+                        self.status.stringValue = ErrorFeedback.text("Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally.")
+                    case .none:
+                        self.status.stringValue = ""
+                    }
+                    self.updateSubmitAvailability()
                 }
-                updateSubmitAvailability()
                 return
             case .corruptJournal:
-                // Re-inspect right before discarding: if readable or transiently unreadable, never delete blindly!
-                switch FeedbackAttachmentJob.inspectMetadata(incidentID) {
-                case .loaded(let liveMeta):
-                    displayedDeleteJobState = .keyed(liveMeta.key)
-                    deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
-                    deleteAttachment.isHidden = false
-                    refreshAttachmentInfoFromPersistedState()
-                    status.stringValue = ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing.")
-                    return
-                case .absent:
-                    displayedDeleteJobState = .none
-                    deleteAttachment.isHidden = true
-                    refreshAttachmentInfoFromPersistedState()
-                    return
-                case .transientIOError:
-                    displayedDeleteJobState = .transientReadFailure
-                    deleteAttachment.title = ErrorFeedback.text("Retry Reading Attachment")
-                    deleteAttachment.isHidden = false
-                    status.stringValue = ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry.")
-                    return
-                case .corruptJournal:
-                    guard confirmLocalDiscardOfCorruptJournal() else { return }
-                    discardCorruptOnly = true
+                // Re-inspect off-main right before discarding: if readable or transiently unreadable, never delete blindly!
+                setEditingEnabled(false)
+                scheduleMetadataRefresh(forceRebindDeleteTarget: true) { [weak self] inspection in
+                    guard let self, !self.isClosed else { return }
+                    self.setEditingEnabled(true)
+                    switch inspection {
+                    case .loaded:
+                        self.refreshAttachmentInfoFromPersistedState()
+                        self.status.stringValue = ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing.")
+                    case .absent:
+                        self.refreshAttachmentInfoFromPersistedState()
+                    case .transientIOError:
+                        self.status.stringValue = ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry.")
+                    case .corruptJournal:
+                        guard self.confirmLocalDiscardOfCorruptJournal() else { return }
+                        self.startRevokeTask(incidentID: incidentID, targetKey: nil, discardCorruptOnly: true)
+                    }
                 }
+                return
             case .keyed:
                 break
             }
         }
+        startRevokeTask(incidentID: incidentID, targetKey: targetKey, discardCorruptOnly: false)
+    }
+
+    private func startRevokeTask(incidentID: UUID, targetKey: String?, discardCorruptOnly: Bool) {
         // Invalidate any in-flight preparation/verification AND retire any active document replacement
         // BEFORE Delete begins so an in-flight replacement reader cannot leave the editor disabled (H03, Q7-20).
         activeDocumentReplaceToken = nil
@@ -1439,13 +1556,17 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.draft.uploadedAttachment = nil
                     self.draft.uploadedAttachmentReference = nil
                     self.draft.restoredUpload = false
+                    self.cachedMetadataInspection = .absent
                     self.displayedDeleteJobState = .none
                     self.invalidateInFlightAttachmentWork()
                     self.deleteAttachment.isHidden = true
                     self.attachmentInfo.stringValue = ErrorFeedback.text("Local attachment draft discarded.")
                 case .keyMismatch:
-                    // Another process replaced the job with a new key; bind and require renewed review (H5-09, H9-32).
-                    self.syncDisplayedDeleteJobBinding()
+                    // Another process replaced the job with a new key; rebind off-main and require renewed review (H5-09, H9-32, Q11-15).
+                    let fresh = await self.inspectMetadataOffMain(incidentID)
+                    guard !self.isClosed else { return }
+                    self.cachedMetadataInspection = fresh
+                    self.applyDeleteJobBinding(from: fresh, forceRebind: true)
                     self.refreshAttachmentInfoFromPersistedState()
                     self.status.stringValue = ErrorFeedback.text("Attachment changed since review. Review the updated attachment before deleting.")
                 case .notFound:
@@ -1453,6 +1574,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.draft.uploadedAttachment = nil
                     self.draft.uploadedAttachmentReference = nil
                     self.draft.restoredUpload = false
+                    self.cachedMetadataInspection = .absent
                     self.displayedDeleteJobState = .none
                     self.invalidateInFlightAttachmentWork()
                     self.deleteAttachment.isHidden = true
@@ -1461,6 +1583,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.draft.uploadedAttachment = nil
                     self.draft.uploadedAttachmentReference = nil
                     self.draft.restoredUpload = false
+                    self.cachedMetadataInspection = .absent
                     self.displayedDeleteJobState = .none
                     self.invalidateInFlightAttachmentWork()
                     self.deleteAttachment.isHidden = true
@@ -1469,21 +1592,32 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.draft.uploadedAttachment = nil
                     self.draft.uploadedAttachmentReference = nil
                     self.draft.restoredUpload = false
+                    self.cachedMetadataInspection = .absent
                     self.displayedDeleteJobState = .none
                     self.invalidateInFlightAttachmentWork()
                     self.deleteAttachment.isHidden = true
                     self.attachmentInfo.stringValue = ErrorFeedback.text("No server upload was found; local draft removed.")
                 case .pendingConfirmation:
+                    let fresh = await self.inspectMetadataOffMain(incidentID)
+                    guard !self.isClosed else { return }
+                    self.cachedMetadataInspection = fresh
+                    self.applyDeleteJobBinding(from: fresh, forceRebind: false)
                     self.deleteAttachment.isHidden = false
                     self.status.stringValue = ErrorFeedback.text("Deletion pending confirmation. Keep this entry and retry Delete shortly.")
                     self.updateSubmitAvailability()
                 }
             } catch FeedbackAttachmentError.transientReadError {
-                self.syncDisplayedDeleteJobBinding()
+                let fresh = await self.inspectMetadataOffMain(incidentID)
+                guard !self.isClosed else { return }
+                self.cachedMetadataInspection = fresh
+                self.applyDeleteJobBinding(from: fresh, forceRebind: true)
                 self.refreshAttachmentInfoFromPersistedState()
                 self.status.stringValue = ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry.")
             } catch {
-                self.syncDisplayedDeleteJobBinding()
+                let fresh = await self.inspectMetadataOffMain(incidentID)
+                guard !self.isClosed else { return }
+                self.cachedMetadataInspection = fresh
+                self.applyDeleteJobBinding(from: fresh, forceRebind: true)
                 self.refreshAttachmentInfoFromPersistedState()
                 self.status.stringValue = ErrorFeedback.text("Could not delete attachment. Keep this window and retry.")
             }

@@ -1,5 +1,6 @@
 import Foundation
 import CoreFoundation
+import Darwin
 
 /// The only settings allowed into diagnostic history. Values are validated both
 /// when recording and when exporting (including records loaded from disk).
@@ -109,51 +110,149 @@ struct SettingsHistorySnapshot: Codable {
     var warning: String?
 }
 
-/// One writer (the host app). Its serial queue keeps disk I/O off the UI thread;
-/// flush/snapshot are explicit barriers for shutdown and report generation.
+/// Cross-process + in-process advisory file lock for diagnostic JSON stores (`SettingsHistoryStore`, `ErrorIncidentStore`) (Q11-08).
+private enum DiagnosticHistoryFileLock {
+    private static let tableLock = NSLock()
+    private static var locksByPath: [String: NSLock] = [:]
+
+    private static func processLock(for path: String) -> NSLock {
+        tableLock.lock()
+        defer { tableLock.unlock() }
+        if let existing = locksByPath[path] { return existing }
+        let lock = NSLock()
+        locksByPath[path] = lock
+        return lock
+    }
+
+    static func withLock<T>(for fileURL: URL, _ body: () throws -> T) throws -> T {
+        let dir = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let lockURL = dir.appendingPathComponent(".\(fileURL.lastPathComponent).lock")
+        let localLock = processLock(for: lockURL.standardizedFileURL.path)
+        localLock.lock()
+        defer { localLock.unlock() }
+
+        let fd: Int32 = lockURL.withUnsafeFileSystemRepresentation { path in
+            guard let path else { errno = EINVAL; return -1 }
+            return Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        }
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { Darwin.close(fd) }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { _ = flock(fd, LOCK_UN) }
+        return try body()
+    }
+}
+
+/// Host diagnostic settings history. Serializes disk I/O off the UI thread, publishes an
+/// independently locked immutable snapshot so `ErrorFeedback.capture` never blocks on disk writes
+/// (Q11-16 / H11-05), and merges concurrent host instances under a cross-process file lock (Q11-08).
 final class SettingsHistoryStore {
+    private enum DiskReadOutcome {
+        case loaded(SettingsHistorySnapshot)
+        case absent
+        case unreadable
+    }
+
     private let fileURL: URL
     private let queue = DispatchQueue(label: "com.xykong.Markdown.SettingsHistory", qos: .utility)
     private var state = SettingsHistorySnapshot()
     private var session = UUID()
     private let appVersion: String
     private var pending: [String: SettingChange] = [:]
+    private var uncommittedEvents: [SettingChange] = []
+    private var uncommittedStartups: [DiagnosticStartup] = []
+    private var uncommittedKnownSettings: [String: String] = [:]
     private var scheduled: DispatchWorkItem?
     private let pendingLock = NSLock()
     private var queuedMutationCount = 0
     private var hasDirtyState = false
+    private var unreadableFlag = false
+    /// Independently locked snapshot so `snapshot()` never calls `queue.sync` behind slow disk writes (Q11-16, H11-05).
+    private let snapshotLock = NSLock()
+    private var publishedSnapshot = SettingsHistorySnapshot()
     /// Optional test hook invoked on the serial history queue right before atomic disk persistence (Q10-05).
     var beforeWriteForTesting: (() -> Void)?
-    /// Tracks when an existing settings-history file failed to read/decode on init so routine
+    /// Tracks when an existing settings-history file failed to read/decode so routine
     /// startup/setting writes never silently overwrite a temporarily unreadable or future-schema file (H8-23).
-    private var unreadableExistingFile = false
+    private var unreadableExistingFile = false {
+        didSet {
+            pendingLock.lock()
+            unreadableFlag = unreadableExistingFile
+            pendingLock.unlock()
+        }
+    }
     private static let byteLimit = 256 * 1024
 
-    private static func decodeValidatedHistory(from fileURL: URL) throws -> SettingsHistorySnapshot {
-        let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
-        guard (attributes[.size] as? NSNumber)?.intValue ?? 0 <= Self.byteLimit else {
-            throw CocoaError(.fileReadCorruptFile)
+    var isUnreadableExistingFile: Bool {
+        pendingLock.lock()
+        defer { pendingLock.unlock() }
+        return unreadableFlag
+    }
+
+    private static func readValidatedHistory(from fileURL: URL) -> DiskReadOutcome {
+        var st = stat()
+        let exists = fileURL.withUnsafeFileSystemRepresentation { path -> Bool in
+            guard let path else { return false }
+            return lstat(path, &st) == 0
         }
-        var decoded = try JSONDecoder().decode(SettingsHistorySnapshot.self, from: Data(contentsOf: fileURL))
-        guard decoded.schemaVersion == 1 else { throw CocoaError(.fileReadCorruptFile) }
-        decoded.events = Array(decoded.events.filter { DiagnosticSettings.defaults[$0.key] != nil }.suffix(200))
-        decoded.startups = Array(decoded.startups.suffix(20))
-        return decoded
+        if !exists {
+            return errno == ENOENT ? .absent : .unreadable
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG, st.st_size <= Self.byteLimit else {
+            return .unreadable
+        }
+        do {
+            let data = try Data(contentsOf: fileURL)
+            guard data.count <= Self.byteLimit else { return .unreadable }
+            var decoded = try JSONDecoder().decode(SettingsHistorySnapshot.self, from: data)
+            guard decoded.schemaVersion == 1 else { return .unreadable }
+            decoded.events = Array(decoded.events.filter { DiagnosticSettings.defaults[$0.key] != nil }.suffix(200))
+            decoded.startups = Array(decoded.startups.suffix(20))
+            return .loaded(decoded)
+        } catch {
+            return .unreadable
+        }
+    }
+
+    private func publishSnapshotLocked() {
+        var copy = state
+        if !pending.isEmpty {
+            let existingIDs = Set(copy.events.map(\.id))
+            for event in pending.values where event.oldValue != event.newValue && !existingIDs.contains(event.id) {
+                copy.events.append(event)
+            }
+            copy.events.sort { $0.date < $1.date }
+            copy.events = Array(copy.events.suffix(200))
+        }
+        snapshotLock.lock()
+        publishedSnapshot = copy
+        snapshotLock.unlock()
     }
 
     init(fileURL: URL, appVersion: String = "unknown") {
         self.fileURL = fileURL
         self.appVersion = DiagnosticEnvironment.version(appVersion)
-        if FileManager.default.fileExists(atPath: fileURL.path) {
-            do {
-                state = try Self.decodeValidatedHistory(from: fileURL)
-                unreadableExistingFile = false
-            } catch {
-                state = SettingsHistorySnapshot()
-                state.warning = "history-unavailable-or-incomplete"
-                unreadableExistingFile = true
-            }
+        switch Self.readValidatedHistory(from: fileURL) {
+        case .loaded(let decoded):
+            state = decoded
+            unreadableExistingFile = false
+        case .absent:
+            state = SettingsHistorySnapshot()
+            unreadableExistingFile = false
+        case .unreadable:
+            state = SettingsHistorySnapshot()
+            state.warning = "history-unavailable-or-incomplete"
+            unreadableExistingFile = true
         }
+        // Swift `didSet` does not fire during `init`; synchronize the lock-guarded mirror explicitly (Q11-06, Q11-07).
+        unreadableFlag = unreadableExistingFile
+        publishSnapshotLocked()
     }
 
     static func production() -> SettingsHistoryStore? {
@@ -174,6 +273,7 @@ final class SettingsHistoryStore {
         queue.async {
             self.recordUnsafe(key: key, old: old, new: new, source: source,
                               oldWasDefault: oldWasDefault, date: date)
+            self.publishSnapshotLocked()
             self.scheduleWrite()
             self.pendingLock.lock()
             self.queuedMutationCount = max(0, self.queuedMutationCount - 1)
@@ -184,6 +284,7 @@ final class SettingsHistoryStore {
     private func recordUnsafe(key: String, old: String, new: String, source: SettingChangeSource,
                               oldWasDefault: Bool, date: Date) {
         state.knownSettings[key] = new
+        uncommittedKnownSettings[key] = new
         guard old != new else { return }
         if DiagnosticSettings.sliders.contains(key), var event = pending[key], event.source == source {
             event.newValue = new
@@ -195,10 +296,12 @@ final class SettingsHistoryStore {
             if DiagnosticSettings.sliders.contains(key) {
                 if let earlier = pending.removeValue(forKey: key), earlier.oldValue != earlier.newValue {
                     state.events.append(earlier)
+                    uncommittedEvents.append(earlier)
                 }
                 pending[key] = event
             } else {
                 state.events.append(event)
+                uncommittedEvents.append(event)
             }
         }
     }
@@ -209,7 +312,10 @@ final class SettingsHistoryStore {
         queuedMutationCount += 1
         pendingLock.unlock()
         queue.async {
-            if self.observeUnsafe(safe) { self.scheduleWrite() }
+            if self.observeUnsafe(safe) {
+                self.publishSnapshotLocked()
+                self.scheduleWrite()
+            }
             self.pendingLock.lock()
             self.queuedMutationCount = max(0, self.queuedMutationCount - 1)
             self.pendingLock.unlock()
@@ -223,6 +329,8 @@ final class SettingsHistoryStore {
             if let previous = state.knownSettings[key], previous != settings[key]! {
                 recordUnsafe(key: key, old: previous, new: settings[key]!, source: .externalObserved,
                              oldWasDefault: false, date: Date())
+            } else if state.knownSettings[key] == nil {
+                uncommittedKnownSettings[key] = settings[key]!
             }
         }
         state.knownSettings = settings
@@ -237,8 +345,11 @@ final class SettingsHistoryStore {
         pendingLock.unlock()
         queue.async {
             self.observeUnsafe(safe)
-            self.state.startups.append(DiagnosticStartup(session: self.session, date: Date(),
-                                                         environment: env, settings: safe))
+            let startup = DiagnosticStartup(session: self.session, date: Date(),
+                                            environment: env, settings: safe)
+            self.state.startups.append(startup)
+            self.uncommittedStartups.append(startup)
+            self.publishSnapshotLocked()
             self.scheduleWrite()
             self.pendingLock.lock()
             self.queuedMutationCount = max(0, self.queuedMutationCount - 1)
@@ -323,21 +434,17 @@ final class SettingsHistoryStore {
         }
     }
 
-    /// Returns a consistent in-memory snapshot merging any pending debounced slider edits
-    /// without forcing synchronous disk I/O or breaking slider coalescing (H5-13).
+    /// Returns a consistent in-memory snapshot immediately without waiting on disk persistence
+    /// on `queue`, preventing `ErrorFeedback.capture` and UI opening from stalling on I/O (H5-13, Q11-16, H11-05).
     func snapshot() -> SettingsHistorySnapshot {
-        queue.sync {
-            var copy = state
-            if !pending.isEmpty {
-                copy.events.append(contentsOf: pending.values.filter { $0.oldValue != $0.newValue })
-                copy.events.sort { $0.date < $1.date }
-                copy.events = Array(copy.events.suffix(200))
-            }
-            return copy
-        }
+        snapshotLock.lock()
+        let copy = publishedSnapshot
+        snapshotLock.unlock()
+        return copy
     }
 
-    /// Clears persisted settings history off the main thread so disk I/O never blocks UI interaction (H9-38).
+    /// Clears persisted settings history off the main thread without discarding prior in-memory
+    /// history, pending events, or the unreadable-file guard until atomic replacement succeeds (H9-38, Q11-06).
     func clearAsync(settings: [String: Any], completion: @escaping (Bool) -> Void) {
         let sanitized = DiagnosticSettings.sanitize(settings)
         pendingLock.lock()
@@ -348,13 +455,7 @@ final class SettingsHistoryStore {
                 DispatchQueue.main.async { completion(false) }
                 return
             }
-            self.scheduled?.cancel()
-            self.scheduled = nil
-            self.pending = [:]
-            self.unreadableExistingFile = false
-            self.state = SettingsHistorySnapshot()
-            self.state.knownSettings = sanitized
-            let ok = self.writeUnsafe(forceReset: true)
+            let ok = self.clearCandidateUnsafe(sanitizedSettings: sanitized)
             self.pendingLock.lock()
             self.queuedMutationCount = max(0, self.queuedMutationCount - 1)
             self.pendingLock.unlock()
@@ -364,85 +465,156 @@ final class SettingsHistoryStore {
 
     @discardableResult
     func clear(settings: [String: Any]) -> Bool {
-        queue.sync {
+        let sanitized = DiagnosticSettings.sanitize(settings)
+        return queue.sync {
+            clearCandidateUnsafe(sanitizedSettings: sanitized)
+        }
+    }
+
+    private static func sanitizeAndEncode(_ snapshot: inout SettingsHistorySnapshot) throws -> Data {
+        snapshot.events.sort { $0.date < $1.date }
+        snapshot.events = Array(snapshot.events.suffix(200))
+        snapshot.startups.sort { $0.date < $1.date }
+        snapshot.startups = Array(snapshot.startups.suffix(20))
+        snapshot.knownSettings = snapshot.knownSettings.filter { DiagnosticSettings.defaults[$0.key] != nil }
+        for key in snapshot.knownSettings.keys {
+            snapshot.knownSettings[key] = DiagnosticSettings.storedValue(snapshot.knownSettings[key]!, key: key)
+        }
+        for index in snapshot.events.indices {
+            let key = snapshot.events[index].key
+            snapshot.events[index].oldValue = DiagnosticSettings.storedValue(snapshot.events[index].oldValue, key: key)
+            snapshot.events[index].newValue = DiagnosticSettings.storedValue(snapshot.events[index].newValue, key: key)
+            snapshot.events[index].appVersion = DiagnosticEnvironment.version(snapshot.events[index].appVersion)
+        }
+        for index in snapshot.startups.indices {
+            snapshot.startups[index].environment = DiagnosticEnvironment.sanitize(snapshot.startups[index].environment)
+            snapshot.startups[index].settings = snapshot.startups[index].settings.filter { DiagnosticSettings.defaults[$0.key] != nil }
+            for key in snapshot.startups[index].settings.keys {
+                snapshot.startups[index].settings[key] = DiagnosticSettings.storedValue(snapshot.startups[index].settings[key]!, key: key)
+            }
+        }
+        if snapshot.warning != nil { snapshot.warning = "history-unavailable-or-incomplete" }
+        let encoder = JSONEncoder()
+        var data = try encoder.encode(snapshot)
+        while data.count > Self.byteLimit, !snapshot.events.isEmpty || !snapshot.startups.isEmpty {
+            if let event = snapshot.events.first, let startup = snapshot.startups.first {
+                if event.date <= startup.date { snapshot.events.removeFirst() } else { snapshot.startups.removeFirst() }
+            } else if !snapshot.events.isEmpty { snapshot.events.removeFirst() } else { snapshot.startups.removeFirst() }
+            data = try encoder.encode(snapshot)
+        }
+        return data
+    }
+
+    /// Writes a separate reset candidate under the cross-process file lock and publishes cleared state
+    /// ONLY if replacement succeeds, keeping prior state, `pending` events, scheduled write, and
+    /// `unreadableExistingFile` intact on failure (Q11-06).
+    @discardableResult
+    private func clearCandidateUnsafe(sanitizedSettings: [String: String]) -> Bool {
+        var candidate = SettingsHistorySnapshot()
+        candidate.knownSettings = sanitizedSettings
+        do {
+            let data = try Self.sanitizeAndEncode(&candidate)
+            try DiagnosticHistoryFileLock.withLock(for: fileURL) {
+                beforeWriteForTesting?()
+                try PrivateFileWriter.writeAtomic(data, to: fileURL)
+            }
             scheduled?.cancel()
             scheduled = nil
             pending = [:]
+            uncommittedEvents.removeAll()
+            uncommittedStartups.removeAll()
+            uncommittedKnownSettings.removeAll()
             unreadableExistingFile = false
-            state = SettingsHistorySnapshot()
-            state.knownSettings = DiagnosticSettings.sanitize(settings)
-            return writeUnsafe(forceReset: true)
+            state = candidate
+            pendingLock.lock()
+            hasDirtyState = false
+            pendingLock.unlock()
+            publishSnapshotLocked()
+            return true
+        } catch {
+            return false
         }
     }
 
     @discardableResult
-    private func writeUnsafe(forceReset: Bool = false) -> Bool {
-        // Never overwrite an existing unreadable or newer-schema history file during automatic
-        // startup/change persistence. Try reloading and merging first (recovering transient I/O errors);
-        // if still unreadable, keep new events in memory until the user explicitly clears history (H8-23).
-        if unreadableExistingFile && !forceReset {
-            if FileManager.default.fileExists(atPath: fileURL.path) {
-                do {
-                    var recovered = try Self.decodeValidatedHistory(from: fileURL)
-                    recovered.events.append(contentsOf: state.events)
-                    recovered.startups.append(contentsOf: state.startups)
-                    for (k, v) in state.knownSettings {
-                        recovered.knownSettings[k] = v
-                    }
-                    recovered.warning = nil
-                    state = recovered
-                    unreadableExistingFile = false
-                } catch {
-                    state.warning = "history-unavailable-or-incomplete"
-                    return false
-                }
-            } else {
-                unreadableExistingFile = false
-            }
-        }
-        state.events.append(contentsOf: pending.values.filter { $0.oldValue != $0.newValue })
-        pending = [:]
-        state.events.sort { $0.date < $1.date }
-        state.events = Array(state.events.suffix(200))
-        state.startups = Array(state.startups.suffix(20))
-        // Sanitize decoded state as well as newly recorded values.
-        state.knownSettings = state.knownSettings.filter { DiagnosticSettings.defaults[$0.key] != nil }
-        for key in state.knownSettings.keys {
-            state.knownSettings[key] = DiagnosticSettings.storedValue(state.knownSettings[key]!, key: key)
-        }
-        for index in state.events.indices {
-            let key = state.events[index].key
-            state.events[index].oldValue = DiagnosticSettings.storedValue(state.events[index].oldValue, key: key)
-            state.events[index].newValue = DiagnosticSettings.storedValue(state.events[index].newValue, key: key)
-            state.events[index].appVersion = DiagnosticEnvironment.version(state.events[index].appVersion)
-        }
-        for index in state.startups.indices {
-            state.startups[index].environment = DiagnosticEnvironment.sanitize(state.startups[index].environment)
-            state.startups[index].settings = state.startups[index].settings.filter { DiagnosticSettings.defaults[$0.key] != nil }
-            for key in state.startups[index].settings.keys {
-                state.startups[index].settings[key] = DiagnosticSettings.storedValue(state.startups[index].settings[key]!, key: key)
-            }
-        }
-        if state.warning != nil { state.warning = "history-unavailable-or-incomplete" }
+    private func writeUnsafe() -> Bool {
         do {
-            let encoder = JSONEncoder()
-            var data = try encoder.encode(state)
-            while data.count > Self.byteLimit, !state.events.isEmpty || !state.startups.isEmpty {
-                if let event = state.events.first, let startup = state.startups.first {
-                    if event.date <= startup.date { state.events.removeFirst() } else { state.startups.removeFirst() }
-                } else if !state.events.isEmpty { state.events.removeFirst() } else { state.startups.removeFirst() }
-                data = try encoder.encode(state)
+            let flushedPendingEvents = pending.values.filter { $0.oldValue != $0.newValue }
+            let localEventsToMerge = uncommittedEvents + flushedPendingEvents
+            let localStartupsToMerge = uncommittedStartups
+            let localKnownToMerge = uncommittedKnownSettings
+
+            let writtenSnapshot: SettingsHistorySnapshot? = try DiagnosticHistoryFileLock.withLock(for: fileURL) {
+                var merged: SettingsHistorySnapshot
+                switch Self.readValidatedHistory(from: fileURL) {
+                case .loaded(let diskSnapshot):
+                    // Merge ONLY this instance's uncommitted additions onto the latest disk snapshot
+                    // so concurrent host instances never clobber one another or resurrect cleared history (Q11-08).
+                    merged = diskSnapshot
+                    var seenEventIDs = Set(merged.events.map(\.id))
+                    for event in localEventsToMerge where seenEventIDs.insert(event.id).inserted {
+                        merged.events.append(event)
+                    }
+                    var seenStartups = Set(merged.startups.map { "\($0.session.uuidString):\($0.date.timeIntervalSince1970)" })
+                    for startup in localStartupsToMerge {
+                        let key = "\(startup.session.uuidString):\(startup.date.timeIntervalSince1970)"
+                        if seenStartups.insert(key).inserted {
+                            merged.startups.append(startup)
+                        }
+                    }
+                    for (k, v) in localKnownToMerge {
+                        merged.knownSettings[k] = v
+                    }
+                    merged.warning = nil
+                case .absent:
+                    if unreadableExistingFile {
+                        // Previously unreadable file was removed externally; start fresh with local additions.
+                        merged = SettingsHistorySnapshot()
+                        merged.events = localEventsToMerge
+                        merged.startups = localStartupsToMerge
+                        merged.knownSettings = state.knownSettings
+                    } else {
+                        merged = state
+                        var seenEventIDs = Set(merged.events.map(\.id))
+                        for event in flushedPendingEvents where seenEventIDs.insert(event.id).inserted {
+                            merged.events.append(event)
+                        }
+                    }
+                    merged.warning = nil
+                case .unreadable:
+                    // Preserve unreadable or newer-schema files untouched until explicit Clear (H8-23).
+                    return nil
+                }
+
+                let data = try Self.sanitizeAndEncode(&merged)
+                beforeWriteForTesting?()
+                try PrivateFileWriter.writeAtomic(data, to: fileURL)
+                return merged
             }
-            beforeWriteForTesting?()
-            try PrivateFileWriter.writeAtomic(data, to: fileURL)
+
+            guard let committed = writtenSnapshot else {
+                unreadableExistingFile = true
+                state.warning = "history-unavailable-or-incomplete"
+                publishSnapshotLocked()
+                return false
+            }
+
+            unreadableExistingFile = false
+            state = committed
+            pending = [:]
+            uncommittedEvents.removeAll()
+            uncommittedStartups.removeAll()
+            uncommittedKnownSettings.removeAll()
             if scheduled == nil && pending.isEmpty {
                 pendingLock.lock()
                 hasDirtyState = false
                 pendingLock.unlock()
             }
+            publishSnapshotLocked()
             return true
         } catch {
             state.warning = "history-unavailable-or-incomplete"
+            publishSnapshotLocked()
             return false
         }
     }

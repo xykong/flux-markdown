@@ -481,22 +481,46 @@ public class AppearancePreference: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + syncDebounceInterval, execute: workItem)
     }
 
-    /// Returns true when local preference edits or settings history writes are queued and not yet confirmed on disk (H9-16, Q10-11).
-    public var hasPendingSharedPreferenceWrites: Bool {
-        sharedStore.hasPendingDirtyWrites || pendingSyncWorkItem != nil || (history?.hasPendingWrites == true)
+    /// Separate persistence outcome for the shared preference plist vs diagnostic settings history (Q11-07).
+    public struct SharedPreferenceFlushResult: Equatable {
+        public let preferencesSaved: Bool
+        public let historySaved: Bool
+        public let historyUnreadableOnDisk: Bool
     }
 
-    /// Force-flush any pending shared preference writes and settings history to disk asynchronously
-    /// under ONE shared deadline so slow history I/O can never hang quit or restart (Q10-05, H10-19).
-    public func flushSharedPreferencesAsync(timeout: TimeInterval? = nil, completion: @escaping (Bool) -> Void) {
+    /// True when the preference plist itself has queued/unflushed edits.
+    public var hasPendingPreferencePlistWrites: Bool {
+        sharedStore.hasPendingDirtyWrites || pendingSyncWorkItem != nil
+    }
+
+    /// True when writable diagnostic history has pending writes (excluding intentionally preserved
+    /// unreadable/future-schema history files that ordinary flushes cannot overwrite, Q11-07).
+    public var hasPendingDiagnosticHistoryWrites: Bool {
+        guard let history else { return false }
+        return history.hasPendingWrites && !history.isUnreadableExistingFile
+    }
+
+    /// Returns true when local preference edits or writable settings history writes are queued and not yet confirmed on disk (H9-16, Q10-11, Q11-07).
+    public var hasPendingSharedPreferenceWrites: Bool {
+        hasPendingPreferencePlistWrites || hasPendingDiagnosticHistoryWrites
+    }
+
+    /// Force-flush shared preferences and diagnostic history under ONE shared deadline,
+    /// returning separate outcomes so an unreadable future-schema history file never falsely fails
+    /// a successful preference save on relaunch or quit (Q10-05, H10-19, Q11-07).
+    public func flushSharedPreferencesDetailedAsync(
+        timeout: TimeInterval? = nil,
+        completion: @escaping (SharedPreferenceFlushResult) -> Void
+    ) {
         pendingSyncWorkItem?.cancel()
         pendingSyncWorkItem = nil
         let deadlineUptime = timeout.map { ProcessInfo.processInfo.systemUptime + max(0.05, $0) }
         let settleLock = NSLock()
         var settled = false
         var outerTimer: DispatchSourceTimer?
+        let historyUnreadableAtStart = history?.isUnreadableExistingFile ?? false
 
-        func finishOnce(_ ok: Bool) {
+        func finishOnce(_ result: SharedPreferenceFlushResult) {
             settleLock.lock()
             guard !settled else { settleLock.unlock(); return }
             settled = true
@@ -505,16 +529,19 @@ public class AppearancePreference: ObservableObject {
             settleLock.unlock()
             t?.cancel()
             if Thread.isMainThread {
-                completion(ok)
+                completion(result)
             } else {
-                DispatchQueue.main.async { completion(ok) }
+                DispatchQueue.main.async { completion(result) }
             }
         }
 
         if let timeout {
             let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
             timer.schedule(deadline: .now() + max(0.05, timeout))
-            timer.setEventHandler { finishOnce(false) }
+            timer.setEventHandler { [weak self] in
+                let unreadable = self?.history?.isUnreadableExistingFile ?? historyUnreadableAtStart
+                finishOnce(SharedPreferenceFlushResult(preferencesSaved: false, historySaved: false, historyUnreadableOnDisk: unreadable))
+            }
             settleLock.lock()
             outerTimer = timer
             settleLock.unlock()
@@ -524,14 +551,14 @@ public class AppearancePreference: ObservableObject {
         sharedStore.synchronizeAsync(timeout: timeout) { [weak self] saved in
             self?.recordSyncOutcome(saved)
             guard let history = self?.history else {
-                finishOnce(saved)
+                finishOnce(SharedPreferenceFlushResult(preferencesSaved: saved, historySaved: true, historyUnreadableOnDisk: false))
                 return
             }
             let remaining: TimeInterval?
             if let deadlineUptime {
                 let left = deadlineUptime - ProcessInfo.processInfo.systemUptime
                 if left <= 0 {
-                    finishOnce(false)
+                    finishOnce(SharedPreferenceFlushResult(preferencesSaved: saved, historySaved: false, historyUnreadableOnDisk: history.isUnreadableExistingFile))
                     return
                 }
                 remaining = left
@@ -539,8 +566,20 @@ public class AppearancePreference: ObservableObject {
                 remaining = nil
             }
             history.flushAsync(timeout: remaining) { historyOK in
-                finishOnce(saved && historyOK)
+                finishOnce(SharedPreferenceFlushResult(
+                    preferencesSaved: saved,
+                    historySaved: historyOK,
+                    historyUnreadableOnDisk: history.isUnreadableExistingFile
+                ))
             }
+        }
+    }
+
+    /// Force-flush any pending shared preference writes and settings history to disk asynchronously
+    /// under ONE shared deadline so slow history I/O can never hang quit or restart (Q10-05, H10-19).
+    public func flushSharedPreferencesAsync(timeout: TimeInterval? = nil, completion: @escaping (Bool) -> Void) {
+        flushSharedPreferencesDetailedAsync(timeout: timeout) { result in
+            completion(result.preferencesSaved && result.historySaved)
         }
     }
 

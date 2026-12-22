@@ -201,11 +201,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    /// Injectable termination hooks for deterministic testing of bounded async shutdown flushes (H9-16, H9-30, H10-03, H10-19, H10-21, H10-23).
+    /// Injectable termination hooks for deterministic testing of bounded async shutdown flushes (H9-16, H9-30, H10-03, H10-19, H10-21, H10-23, Q11-07, Q11-09).
     static var terminationFlushTimeoutForTesting: TimeInterval?
     static var terminationFailureDeciderForTesting: ((Bool, Bool) -> Bool)?
     static var terminationFailureDeciderDetailedForTesting: ((Bool, Bool, Bool) -> Bool)?
+    static var terminationFailureDeciderFullForTesting: ((AppearancePreference.SharedPreferenceFlushResult, Bool, Bool) -> Bool)?
     static var terminationPrefFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
+    static var terminationPrefDetailedFlusherForTesting: ((TimeInterval, @escaping (AppearancePreference.SharedPreferenceFlushResult) -> Void) -> Void)?
     static var terminationFollowUpFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationTelemetryFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationNeedsFlushOverrideForTesting: (prefs: Bool, followUp: Bool, telemetry: Bool)?
@@ -216,7 +218,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let needsFollowUpFlush = Self.terminationNeedsFlushOverrideForTesting?.followUp ?? MainActor.assumeIsolated {
             FeedbackFollowUpController.shared.hasPendingTerminationPersistence
         }
-        let needsTelemetryFlush = Self.terminationNeedsFlushOverrideForTesting?.telemetry ?? UsageTelemetry.shared.hasPendingPreferenceWrites
+        // Capture the active telemetry write batch ID atomically so a failing write finishing
+        // before waiter registration still reports false to termination (Q11-09, H11-06).
+        let capturedTelemetryBatchID = UsageTelemetry.shared.capturePendingPreferenceWriteBatchID()
+        let needsTelemetryFlush = Self.terminationNeedsFlushOverrideForTesting?.telemetry ?? (capturedTelemetryBatchID != nil)
         let hasPendingRelaunch = MainActor.assumeIsolated {
             AppRelaunchCoordinator.shared.hasPendingConfirmedRelaunch
         }
@@ -227,7 +232,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let timeout = Self.terminationFlushTimeoutForTesting ?? 2.5
         let settleLock = NSLock()
         var settled = false
-        var prefSaved = !needsPrefFlush
+        var prefResult = AppearancePreference.SharedPreferenceFlushResult(
+            preferencesSaved: !needsPrefFlush,
+            historySaved: !needsPrefFlush,
+            historyUnreadableOnDisk: false
+        )
         var followUpSaved = !needsFollowUpFlush
         var telemetrySaved = !needsTelemetryFlush
         var remainingTasks = (needsPrefFlush ? 1 : 0) + (needsFollowUpFlush ? 1 : 0) + (needsTelemetryFlush ? 1 : 0)
@@ -237,7 +246,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             settleLock.lock()
             guard !settled else { settleLock.unlock(); return }
             settled = true
-            let pSaved = prefSaved
+            let pResult = prefResult
             let fSaved = followUpSaved
             let tSaved = telemetrySaved
             let timer = outerTimer
@@ -265,33 +274,46 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
 
-                if pSaved && fSaved && tSaved {
+                let pSaved = pResult.preferencesSaved
+                let hSaved = pResult.historySaved
+                if pSaved && hSaved && fSaved && tSaved {
                     finishReply(true)
                     return
                 }
+                if let fullDecider = Self.terminationFailureDeciderFullForTesting {
+                    finishReply(fullDecider(pResult, fSaved, tSaved))
+                    return
+                }
                 if let detailedDecider = Self.terminationFailureDeciderDetailedForTesting {
-                    finishReply(detailedDecider(pSaved, fSaved, tSaved))
+                    finishReply(detailedDecider(pSaved && hSaved, fSaved, tSaved))
                     return
                 }
                 if let decider = Self.terminationFailureDeciderForTesting {
-                    finishReply(decider(pSaved, fSaved && tSaved))
+                    finishReply(decider(pSaved && hSaved, fSaved && tSaved))
                     return
                 }
 
-                // Name the specific failing subsystem(s) and offer contextual Report This Problem
-                // after cancelling termination so pending edits survive (H10-23).
+                // Name the specific failing subsystem(s) cleanly (separating preferences from
+                // diagnostic history so unreadable future-schema history never blames preferences, Q11-07)
+                // and offer contextual Report This Problem after cancelling termination (H10-23).
                 var failedNames: [String] = []
                 if !pSaved { failedNames.append(NSLocalizedString("preferences", comment: "Failed quit subsystem: preferences")) }
+                if !hSaved { failedNames.append(NSLocalizedString("diagnostic history", comment: "Failed quit subsystem: diagnostic history")) }
                 if !fSaved { failedNames.append(NSLocalizedString("feedback tracking", comment: "Failed quit subsystem: feedback tracking")) }
                 if !tSaved { failedNames.append(NSLocalizedString("usage statistics preference", comment: "Failed quit subsystem: usage statistics")) }
                 let failingSummary = failedNames.joined(separator: ", ")
 
                 let alert = NSAlert()
-                alert.messageText = NSLocalizedString("Some changes could not be saved before quitting", comment: "Termination flush warning title")
-                alert.informativeText = String(
-                    format: NSLocalizedString("Still waiting to save: %@. Cancel quitting to keep trying, report this problem, or quit now without waiting.", comment: "Termination flush warning body with subsystem details"),
-                    failingSummary
-                )
+                if pSaved && fSaved && tSaved && !hSaved && pResult.historyUnreadableOnDisk {
+                    alert.messageText = NSLocalizedString("Preferences saved, but diagnostic history could not be updated", comment: "Termination warning when only unreadable history failed")
+                    alert.informativeText = NSLocalizedString("Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem.", comment: "Termination detail when unreadable history preserved")
+                } else {
+                    alert.messageText = NSLocalizedString("Some changes could not be saved before quitting", comment: "Termination flush warning title")
+                    alert.informativeText = String(
+                        format: NSLocalizedString("Still waiting to save: %@. Cancel quitting to keep trying, report this problem, or quit now without waiting.", comment: "Termination flush warning body with subsystem details"),
+                        failingSummary
+                    )
+                }
                 alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel"))
                 alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
                 alert.addButton(withTitle: NSLocalizedString("Quit Anyway", comment: "Quit anyway button"))
@@ -332,11 +354,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if needsPrefFlush {
-            let flush = Self.terminationPrefFlusherForTesting ?? { t, cb in
-                AppearancePreference.shared.flushSharedPreferencesAsync(timeout: t, completion: cb)
-            }
-            flush(timeout) { ok in
-                completeSubtask { prefSaved = ok }
+            if let detailedFlush = Self.terminationPrefDetailedFlusherForTesting {
+                detailedFlush(timeout) { res in
+                    completeSubtask { prefResult = res }
+                }
+            } else if let legacyFlush = Self.terminationPrefFlusherForTesting {
+                legacyFlush(timeout) { ok in
+                    completeSubtask {
+                        prefResult = AppearancePreference.SharedPreferenceFlushResult(
+                            preferencesSaved: ok,
+                            historySaved: ok,
+                            historyUnreadableOnDisk: false
+                        )
+                    }
+                }
+            } else {
+                AppearancePreference.shared.flushSharedPreferencesDetailedAsync(timeout: timeout) { res in
+                    completeSubtask { prefResult = res }
+                }
             }
         }
         if needsFollowUpFlush {
@@ -351,7 +386,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if needsTelemetryFlush {
             let flush = Self.terminationTelemetryFlusherForTesting ?? { t, cb in
-                UsageTelemetry.shared.flushPendingPreferenceWritesAsync(timeout: t, completion: cb)
+                UsageTelemetry.shared.flushPendingPreferenceWritesAsync(forBatchID: capturedTelemetryBatchID, timeout: t, completion: cb)
             }
             flush(timeout) { ok in
                 completeSubtask { telemetrySaved = ok }

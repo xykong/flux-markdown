@@ -342,6 +342,7 @@ enum FollowUpOperationKey: Hashable {
     case replySync
     case notificationAuthorization
     case notificationSettings
+    case attachmentScan
     case replyOpen(String)
     case manualLink(UUID)
     case attachmentDelete(UUID, String)
@@ -374,6 +375,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     @Published private(set) var attachmentJobs: [FeedbackAttachmentJob] = []
     @Published private(set) var unavailableAttachmentIncidentIDs: [UUID] = []
     @Published private(set) var corruptAttachmentIncidentIDs: [UUID] = []
+    @Published private(set) var attachmentRootUnavailable = false
     @Published private(set) var scopedFailures: [FollowUpOperationKey: FollowUpFailure] = [:]
 
     private let now: () -> Date
@@ -395,6 +397,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var pendingRefreshAfterInitialLoad = false
     private var pendingForcedRefreshAfterInitialLoad = false
     private var loadedFromDiskIncidents = Set<UUID>()
+    /// Conflicting Issue numbers loaded from disk so stale sessions never resurrect conflicts
+    /// resolved externally by another window or process (Q11-13).
+    private var loadedConflictsFromDisk: [UUID: Int] = [:]
     /// Authoritative durable `(incident -> issueNumber)` mapping confirmed from disk loads/commits (H10-30).
     private var persistedLinkedIssueByIncident: [UUID: Int] = [:]
     /// Authoritative durable `(issueNumber -> Set<replyID>)` mapping confirmed from disk loads/commits (H10-37).
@@ -450,16 +455,45 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
 
     private func recordDurableSnapshotBaseline(_ persisted: FeedbackFollowUpState) {
         loadedFromDiskIncidents = Set(persisted.reports.map(\.incident))
+        var conflicts: [UUID: Int] = [:]
         var linked: [UUID: Int] = [:]
         var replies: [Int: Set<Int64>] = [:]
         for report in persisted.reports {
+            if let conflict = report.conflictingIssue {
+                conflicts[report.incident] = conflict.number
+            }
             if let issue = report.issue {
                 linked[report.incident] = issue.number
                 replies[issue.number, default: []].formUnion(report.replies.map(\.id))
             }
         }
+        loadedConflictsFromDisk = conflicts
         persistedLinkedIssueByIncident = linked
         persistedReplyIDsByIssue = replies
+    }
+
+    /// Applies an attachment directory scan result while preserving last known rows and exposing
+    /// stale-state warning + retry + contextual reporting on directory listing errors (Q11-14, H11-18).
+    private func applyAttachmentScanResult(_ scan: FeedbackAttachmentMetadataScanResult) {
+        if let rootError = scan.rootError {
+            attachmentRootUnavailable = true
+            let msg = ErrorFeedback.text("Could not list attachment folder. Showing last known attachments; check permissions and retry.")
+            status = msg
+            recordFailure(
+                key: .attachmentScan,
+                stage: "attachment-scan",
+                error: rootError,
+                message: msg,
+                recoveryTitle: "Retry Reading Attachments"
+            )
+            return
+        }
+        attachmentRootUnavailable = false
+        clearFailure(for: .attachmentScan)
+        attachmentJobs = scan.jobs
+        unavailableAttachmentIncidentIDs = scan.unreadableIncidentIDs
+        corruptAttachmentIncidentIDs = scan.corruptIncidentIDs
+        pruneObsoleteAttachmentFailures(for: scan.jobs)
     }
 
     /// Computes initial and minimum window sizes that always fit compact displays (e.g. 640pt height) (H9-39).
@@ -544,9 +578,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 recordFailure(key: .historyLoad, stage: "follow-up-load", error: error, message: msg, recoveryTitle: "Reload Feedback History")
             }
             let scan = self.attachmentScanProvider()
-            attachmentJobs = scan.jobs
-            unavailableAttachmentIncidentIDs = scan.unreadableIncidentIDs
-            corruptAttachmentIncidentIDs = scan.corruptIncidentIDs
+            applyAttachmentScanResult(scan)
         }
         jobsObserver = NotificationCenter.default.addObserver(
             forName: FeedbackAttachmentJob.jobsDidChange,
@@ -618,9 +650,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             .replySync,
             .notificationAuthorization,
             .notificationSettings,
+            .attachmentScan,
         ]
         var list = keys.compactMap { scopedFailures[$0] }
-        let activeJobByIncident = Dictionary(uniqueKeysWithValues: attachmentJobs.map { ($0.incident.id, $0.key) })
+        let activeJobByIncident = Dictionary(attachmentJobs.map { ($0.incident.id, $0.key) }, uniquingKeysWith: { first, _ in first })
         for (key, failure) in scopedFailures {
             switch key {
             case .attachmentDelete(let incidentID, _), .attachmentReview(let incidentID, _):
@@ -643,7 +676,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
 
     /// Retires obsolete attachment-scoped failures when a replacement job with a different key takes over (H9-31).
     private func pruneObsoleteAttachmentFailures(for jobs: [FeedbackAttachmentJob]) {
-        let liveKeyByIncident = Dictionary(uniqueKeysWithValues: jobs.map { ($0.incident.id, $0.key) })
+        let liveKeyByIncident = Dictionary(jobs.map { ($0.incident.id, $0.key) }, uniquingKeysWith: { first, _ in first })
         let obsoleteKeys = scopedFailures.keys.filter { key in
             switch key {
             case .attachmentDelete(let incidentID, let jobKey),
@@ -680,10 +713,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 defer { self.finishPersistWaiterTick() }
                 self.initialLoadInFlight = false
                 if self.attachmentJobsScanRevision == capturedJobsRev {
-                    self.attachmentJobs = scan.jobs
-                    self.unavailableAttachmentIncidentIDs = scan.unreadableIncidentIDs
-                    self.corruptAttachmentIncidentIDs = scan.corruptIncidentIDs
-                    self.pruneObsoleteAttachmentFailures(for: scan.jobs)
+                    self.applyAttachmentScanResult(scan)
                 }
                 switch loadResult {
                 case .failure(let error):
@@ -696,6 +726,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         self.state.mergeRecoveredDiskHistory(
                             loaded,
                             untrackedIncidents: self.pendingUntrackedIncidents,
+                            loadedConflictsFromDisk: self.loadedConflictsFromDisk,
                             clearedUnlinkedConflicts: self.pendingClearedUnlinkedConflicts,
                             compact: false
                         )
@@ -752,10 +783,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 }
                 defer { self.finishPersistWaiterTick() }
                 guard self.attachmentJobsScanRevision == capturedRev else { return }
-                self.attachmentJobs = scan.jobs
-                self.unavailableAttachmentIncidentIDs = scan.unreadableIncidentIDs
-                self.corruptAttachmentIncidentIDs = scan.corruptIncidentIDs
-                self.pruneObsoleteAttachmentFailures(for: scan.jobs)
+                self.applyAttachmentScanResult(scan)
                 let callbacks = self.attachmentJobsReloadCompletions
                 self.attachmentJobsReloadCompletions.removeAll()
                 for cb in callbacks { cb() }
@@ -961,10 +989,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     completion?(false)
                 case .success(let recovered):
                     if let recovered {
-                        self.state.mergeRecoveredDiskHistory(recovered)
+                        self.state.mergeRecoveredDiskHistory(recovered, loadedConflictsFromDisk: self.loadedConflictsFromDisk)
                         self.recordDurableSnapshotBaseline(recovered)
                     } else {
                         self.loadedFromDiskIncidents = []
+                        self.loadedConflictsFromDisk = [:]
                         self.persistedLinkedIssueByIncident = [:]
                         self.persistedReplyIDsByIssue = [:]
                     }
@@ -985,10 +1014,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         guard historyUnavailable else { return true }
         do {
             if let recovered = try FeedbackFollowUpState.loadIfPresent(from: file) {
-                state.mergeRecoveredDiskHistory(recovered)
+                state.mergeRecoveredDiskHistory(recovered, loadedConflictsFromDisk: loadedConflictsFromDisk)
                 recordDurableSnapshotBaseline(recovered)
             } else {
                 loadedFromDiskIncidents = []
+                loadedConflictsFromDisk = [:]
                 persistedLinkedIssueByIncident = [:]
                 persistedReplyIDsByIssue = [:]
             }
@@ -1133,6 +1163,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         filteredLocal.mergeRecoveredDiskHistory(
             disk,
             untrackedIncidents: pendingUntrackedIncidents,
+            loadedConflictsFromDisk: loadedConflictsFromDisk,
             clearedUnlinkedConflicts: pendingClearedUnlinkedConflicts,
             clearedCommentCursors: pendingClearedCommentCursors,
             clearedDiscoveryProgress: pendingClearedDiscoveryProgress,
@@ -1154,6 +1185,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
         let localSnapshot = state
         let loadedIDs = loadedFromDiskIncidents
+        let loadedConflicts = loadedConflictsFromDisk
         let untrackedIDs = pendingUntrackedIncidents
         let resolutions = pendingConflictResolutions
         let clearedConflicts = pendingClearedUnlinkedConflicts
@@ -1172,6 +1204,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         from: localSnapshot,
                         loadedFromDisk: loadedIDs,
                         untracked: untrackedIDs,
+                        loadedConflictsFromDisk: loadedConflicts,
                         conflictResolutions: resolutions,
                         clearedUnlinkedConflicts: clearedConflicts,
                         clearedCommentCursors: clearedComments,
@@ -1251,6 +1284,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
         let localSnapshot = state
         let loadedIDs = loadedFromDiskIncidents
+        let loadedConflicts = loadedConflictsFromDisk
         let untrackedIDs = pendingUntrackedIncidents
         let resolutions = pendingConflictResolutions
         let clearedConflicts = pendingClearedUnlinkedConflicts
@@ -1262,6 +1296,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         from: localSnapshot,
                         loadedFromDisk: loadedIDs,
                         untracked: untrackedIDs,
+                        loadedConflictsFromDisk: loadedConflicts,
                         conflictResolutions: resolutions,
                         clearedUnlinkedConflicts: clearedConflicts,
                         compact: false
@@ -2424,7 +2459,7 @@ private struct FeedbackFollowUpView: View {
                                 controller.askNotifications()
                             case .notificationSettings:
                                 controller.openNotificationSettings()
-                            case .attachmentDelete, .attachmentReview:
+                            case .attachmentScan, .attachmentDelete, .attachmentReview:
                                 controller.reloadAttachmentJobs()
                             case .replyOpen, .manualLink:
                                 break
@@ -2536,9 +2571,22 @@ private struct FeedbackFollowUpView: View {
                     }
                 }
 
-                if !controller.attachmentJobs.isEmpty || !controller.unavailableAttachmentIncidentIDs.isEmpty || !controller.corruptAttachmentIncidentIDs.isEmpty {
+                if !controller.attachmentJobs.isEmpty || !controller.unavailableAttachmentIncidentIDs.isEmpty || !controller.corruptAttachmentIncidentIDs.isEmpty || controller.attachmentRootUnavailable {
                     Divider()
                     Text(ErrorFeedback.text("Feedback Attachments")).font(.headline)
+                    if controller.attachmentRootUnavailable {
+                        HStack {
+                            Text(ErrorFeedback.text("Could not list attachment folder. Showing last known attachments; check permissions and retry."))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                            Button(ErrorFeedback.text("Retry Reading Attachments")) {
+                                controller.reloadAttachmentJobs()
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
                     ForEach(controller.unavailableAttachmentIncidentIDs, id: \.self) { unreadableID in
                         HStack {
                             VStack(alignment: .leading) {
@@ -2566,6 +2614,7 @@ private struct FeedbackFollowUpView: View {
                             Button(ErrorFeedback.text("Discard Damaged Local Record…")) {
                                 controller.discardCorruptAttachmentFolder(corruptID)
                             }
+                            .disabled(controller.attachmentRootUnavailable)
                         }
                         .padding(.vertical, 4)
                     }
@@ -2579,7 +2628,9 @@ private struct FeedbackFollowUpView: View {
                                 }
                                 Spacer()
                                 Button(ErrorFeedback.text("Review…")) { controller.reviewAttachmentJobWithOutcome(job) }
+                                    .disabled(controller.attachmentRootUnavailable)
                                 Button(ErrorFeedback.text("Delete")) { controller.deleteAttachmentJob(job) }
+                                    .disabled(controller.attachmentRootUnavailable)
                             }
                             if let deleteFailure = controller.scopedFailures[.attachmentDelete(job.incident.id, job.key)] {
                                 FollowUpFailureBannerView(

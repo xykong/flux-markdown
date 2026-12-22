@@ -858,37 +858,93 @@ final class AppRelaunchCoordinator: ObservableObject {
     private(set) var pendingConfirmedBundleURL: URL?
     var hasPendingConfirmedRelaunch: Bool { pendingConfirmedBundleURL != nil }
 
-    private let flushPreferences: (@escaping (Bool) -> Void) -> Void
+    private let flushPreferencesDetailed: (@escaping (AppearancePreference.SharedPreferenceFlushResult) -> Void) -> Void
     private let launchReplacement: (URL, @escaping (Bool, Error?) -> Void) -> Void
     private let terminateApp: () -> Void
     private let presentFailure: (ErrorIncident, String, @escaping () -> Void) -> Void
+    private let presentHistoryWarning: (ErrorIncident, Bool, @escaping () -> Void) -> Void
     private let deferLaunchUntilTerminationConfirmed: Bool
 
     init(
-        flushPreferences: @escaping (@escaping (Bool) -> Void) -> Void = { cb in
-            AppearancePreference.shared.flushSharedPreferencesAsync(timeout: 3.0, completion: cb)
-        },
+        flushPreferences: ((@escaping (Bool) -> Void) -> Void)? = nil,
+        flushPreferencesDetailed: ((@escaping (AppearancePreference.SharedPreferenceFlushResult) -> Void) -> Void)? = nil,
         launchReplacement: @escaping (URL, @escaping (Bool, Error?) -> Void) -> Void = AppRelaunchCoordinator.defaultLaunchReplacement,
         terminateApp: @escaping () -> Void = { NSApp.terminate(nil) },
         presentFailure: @escaping (ErrorIncident, String, @escaping () -> Void) -> Void = { incident, title, recovery in
             ErrorFeedback.present(incident, recoveryTitle: title, recovery: recovery)
         },
+        presentHistoryWarning: @escaping (ErrorIncident, Bool, @escaping () -> Void) -> Void = { incident, _, proceed in
+            ErrorFeedback.present(
+                incident,
+                title: "Preferences saved, but diagnostic history could not be updated",
+                guidance: "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem.",
+                recoveryTitle: "Restart Now",
+                recovery: proceed
+            )
+        },
         deferLaunchUntilTerminationConfirmed: Bool = false
     ) {
-        self.flushPreferences = flushPreferences
+        if let flushPreferencesDetailed {
+            self.flushPreferencesDetailed = flushPreferencesDetailed
+        } else if let flushPreferences {
+            self.flushPreferencesDetailed = { cb in
+                flushPreferences { ok in
+                    cb(AppearancePreference.SharedPreferenceFlushResult(
+                        preferencesSaved: ok,
+                        historySaved: ok,
+                        historyUnreadableOnDisk: false
+                    ))
+                }
+            }
+        } else {
+            self.flushPreferencesDetailed = { cb in
+                AppearancePreference.shared.flushSharedPreferencesDetailedAsync(timeout: 3.0, completion: cb)
+            }
+        }
         self.launchReplacement = launchReplacement
         self.terminateApp = terminateApp
         self.presentFailure = presentFailure
+        self.presentHistoryWarning = presentHistoryWarning
         self.deferLaunchUntilTerminationConfirmed = deferLaunchUntilTerminationConfirmed
+    }
+
+    private func continueRelaunchAfterPreferencesSaved() {
+        isRelaunching = true
+        UserDefaults.standard.synchronize()
+        let bundleURL = Bundle.main.bundleURL
+        if deferLaunchUntilTerminationConfirmed {
+            // Defer launching the replacement instance until `applicationShouldTerminate`
+            // confirms termination, so cancelling quit never leaves two live host apps (H10-21).
+            pendingConfirmedBundleURL = bundleURL
+            terminateApp()
+            return
+        }
+        launchReplacement(bundleURL) { [weak self] succeeded, error in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if succeeded {
+                    self.terminateApp()
+                    DispatchQueue.main.async { [weak self] in
+                        self?.isRelaunching = false
+                    }
+                } else {
+                    self.isRelaunching = false
+                    let incident = ErrorFeedback.capture(.relaunch, error: error, stage: "relaunch")
+                    self.presentFailure(incident, "Quit FluxMarkdown") { [weak self] in
+                        self?.terminateApp()
+                    }
+                }
+            }
+        }
     }
 
     func requestRelaunch() {
         guard !isRelaunching else { return }
         isRelaunching = true
-        flushPreferences { [weak self] saved in
+        flushPreferencesDetailed { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                guard saved else {
+                guard result.preferencesSaved else {
                     self.isRelaunching = false
                     self.pendingConfirmedBundleURL = nil
                     let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "preference-save")
@@ -897,32 +953,18 @@ final class AppRelaunchCoordinator: ObservableObject {
                     }
                     return
                 }
-                UserDefaults.standard.synchronize()
-                let bundleURL = Bundle.main.bundleURL
-                if self.deferLaunchUntilTerminationConfirmed {
-                    // Defer launching the replacement instance until `applicationShouldTerminate`
-                    // confirms termination, so cancelling quit never leaves two live host apps (H10-21).
-                    self.pendingConfirmedBundleURL = bundleURL
-                    self.terminateApp()
+                if !result.historySaved {
+                    // Preferences saved, while diagnostic history (e.g. preserved future-schema file) could not update.
+                    // Identify diagnostic history explicitly and offer to proceed with Restart Now (Q11-07).
+                    self.isRelaunching = false
+                    self.pendingConfirmedBundleURL = nil
+                    let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "diagnostic-history-save")
+                    self.presentHistoryWarning(incident, result.historyUnreadableOnDisk) { [weak self] in
+                        self?.continueRelaunchAfterPreferencesSaved()
+                    }
                     return
                 }
-                self.launchReplacement(bundleURL) { [weak self] succeeded, error in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        if succeeded {
-                            self.terminateApp()
-                            DispatchQueue.main.async { [weak self] in
-                                self?.isRelaunching = false
-                            }
-                        } else {
-                            self.isRelaunching = false
-                            let incident = ErrorFeedback.capture(.relaunch, error: error, stage: "relaunch")
-                            self.presentFailure(incident, "Quit FluxMarkdown") { [weak self] in
-                                self?.terminateApp()
-                            }
-                        }
-                    }
-                }
+                self.continueRelaunchAfterPreferencesSaved()
             }
         }
     }

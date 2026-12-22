@@ -571,3 +571,10 @@
 "feedback tracking" = "feedback tracking";
 "preferences" = "preferences";
 "usage statistics preference" = "usage statistics preference";
+
+/* Round 11 Shared & Quick Look */
+"Could not list attachment folder. Showing last known attachments; check permissions and retry." = "Could not list attachment folder. Showing last known attachments; check permissions and retry.";
+"Preferences saved, but diagnostic history could not be updated" = "Preferences saved, but diagnostic history could not be updated";
+"Retry Reading Attachments" = "Retry Reading Attachments";
+"Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem." = "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem.";
+"diagnostic history" = "diagnostic history";

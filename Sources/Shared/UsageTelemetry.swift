@@ -247,6 +247,15 @@ final class UsageTelemetry {
         }
     }
 
+    private static func isRecoverableMalformedOrOversizedCountersError(_ error: Error) -> Bool {
+        if error is DecodingError { return true }
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain && ns.code == CocoaError.fileReadTooLarge.rawValue {
+            return true
+        }
+        return false
+    }
+
     @discardableResult
     func transaction<T>(
         wait: Bool = true,
@@ -267,13 +276,13 @@ final class UsageTelemetry {
             var recoveredCorrupt = false
             let existed = FileManager.default.fileExists(atPath: file.path)
             if existed {
-                let data = try BoundedFileReader.read(file, maxBytes: 1024 * 1024)
                 do {
+                    let data = try BoundedFileReader.read(file, maxBytes: 1024 * 1024)
                     state = try JSONDecoder().decode(UsageTelemetryState.self, from: data)
-                } catch where recoverMalformedAsDisabled {
-                    // Explicit Turn Off recovers from malformed counters.json under the lock by
-                    // atomically initializing a fresh disabled state (H8-22). Lock contention and
-                    // unwritable directories still fail cleanly above/below.
+                } catch where recoverMalformedAsDisabled && Self.isRecoverableMalformedOrOversizedCountersError(error) {
+                    // Explicit Turn Off recovers from malformed or oversized (>1 MiB) counters.json under
+                    // the exclusive lock by atomically initializing a fresh disabled state, while preserving
+                    // transient I/O errors, symlink rejections, and lock failures (H8-22, Q11-10).
                     state = UsageTelemetryState()
                     state.setEnabled(false)
                     state.disclosed = true
@@ -312,6 +321,19 @@ final class UsageTelemetry {
         return .disabled
     }
 
+    /// Reads the latest enabled/disabled/unavailable state under the cross-process lock with a bounded
+    /// timeout so post-response checks never collapse lock timeouts into identity rotation (Q11-11, H11-32).
+    func readLockedAvailabilityState(lockTimeout: TimeInterval = 2.0) -> AvailabilityState {
+        guard let state: AvailabilityState = transaction(wait: true, lockTimeout: lockTimeout, { persisted in
+            persisted.enabled
+                ? .enabled(installationID: persisted.installationID, disclosed: persisted.disclosed)
+                : .disabled
+        }) else {
+            return .unavailable
+        }
+        return state
+    }
+
     var enabled: Bool { readSnapshot()?.enabled ?? false }
 
     /// Dedicated background queue for UI-initiated telemetry preference reads/writes so cross-process
@@ -319,8 +341,12 @@ final class UsageTelemetry {
     private static let interactivePreferenceQueue = DispatchQueue(label: "com.xykong.Markdown.UsageTelemetry.PreferenceIO", qos: .userInitiated)
     private let preferenceWriteStateLock = NSLock()
     private var pendingPreferenceWriteCount = 0
+    private var currentPreferenceWriteBatchID: UInt64 = 0
     private var pendingPreferenceWriteAllSucceeded = true
-    private var pendingPreferenceWriteWaiters: [(id: UUID, timer: DispatchSourceTimer?, completion: (Bool) -> Void)] = []
+    private var unconsumedFailedBatch = false
+    private var completedBatchOutcomes: [UInt64: Bool] = [:]
+    private var completedBatchOrder: [UInt64] = []
+    private var pendingPreferenceWriteWaiters: [(id: UUID, batchID: UInt64?, timer: DispatchSourceTimer?, completion: (Bool) -> Void)] = []
     /// Test hook executed on `interactivePreferenceQueue` before `setEnabled` runs (for deterministic quit-flush testing, H10-03).
     var beforeInteractivePreferenceWriteHook: (() -> Void)?
 
@@ -331,14 +357,38 @@ final class UsageTelemetry {
         return pendingPreferenceWriteCount > 0
     }
 
+    /// Atomically captures the active preference-write batch identifier if any write is in flight,
+    /// so quit flushing stays bound to that exact batch even if it fails before waiter registration (Q11-09, H11-06).
+    func capturePendingPreferenceWriteBatchID() -> UInt64? {
+        preferenceWriteStateLock.lock()
+        defer { preferenceWriteStateLock.unlock() }
+        return pendingPreferenceWriteCount > 0 ? currentPreferenceWriteBatchID : nil
+    }
+
     /// Waits up to `timeout` seconds for all queued telemetry preference writes (including opt-out)
-    /// to finish persisting so immediate quit never silently drops an explicit disable (H10-03).
-    func flushPendingPreferenceWritesAsync(timeout: TimeInterval = 2.5, completion: @escaping (Bool) -> Void) {
+    /// to finish persisting so immediate quit never silently drops an explicit disable or misses
+    /// a failure that finished between the pending check and waiter registration (H10-03, Q11-09, H11-06).
+    func flushPendingPreferenceWritesAsync(
+        forBatchID targetBatchID: UInt64? = nil,
+        timeout: TimeInterval = 2.5,
+        completion: @escaping (Bool) -> Void
+    ) {
         let waiterID = UUID()
         preferenceWriteStateLock.lock()
+        if let targetBatchID, let knownOutcome = completedBatchOutcomes[targetBatchID] {
+            if !knownOutcome { unconsumedFailedBatch = false }
+            preferenceWriteStateLock.unlock()
+            DispatchQueue.main.async { completion(knownOutcome) }
+            return
+        }
         if pendingPreferenceWriteCount == 0 {
-            let ok = pendingPreferenceWriteAllSucceeded
-            pendingPreferenceWriteAllSucceeded = true
+            let ok: Bool
+            if let targetBatchID {
+                ok = completedBatchOutcomes[targetBatchID] ?? !unconsumedFailedBatch
+            } else {
+                ok = !unconsumedFailedBatch
+            }
+            unconsumedFailedBatch = false
             preferenceWriteStateLock.unlock()
             DispatchQueue.main.async { completion(ok) }
             return
@@ -357,7 +407,7 @@ final class UsageTelemetry {
             entry.timer?.cancel()
             DispatchQueue.main.async { entry.completion(false) }
         }
-        pendingPreferenceWriteWaiters.append((id: waiterID, timer: timer, completion: completion))
+        pendingPreferenceWriteWaiters.append((id: waiterID, batchID: targetBatchID, timer: timer, completion: completion))
         preferenceWriteStateLock.unlock()
         timer.resume()
     }
@@ -372,15 +422,17 @@ final class UsageTelemetry {
     func setEnabledAsync(_ enabled: Bool, timeout: TimeInterval = 2.0, completion: @escaping (Bool) -> Void) {
         preferenceWriteStateLock.lock()
         if pendingPreferenceWriteCount == 0 {
+            currentPreferenceWriteBatchID &+= 1
             pendingPreferenceWriteAllSucceeded = true
         }
+        let batchID = currentPreferenceWriteBatchID
         pendingPreferenceWriteCount += 1
         preferenceWriteStateLock.unlock()
 
         Self.interactivePreferenceQueue.async {
             self.beforeInteractivePreferenceWriteHook?()
             let saved = self.setEnabled(enabled, wait: true, lockTimeout: timeout)
-            var waitersToNotify: [(id: UUID, timer: DispatchSourceTimer?, completion: (Bool) -> Void)] = []
+            var waitersToNotify: [(id: UUID, batchID: UInt64?, timer: DispatchSourceTimer?, completion: (Bool) -> Void)] = []
             var batchSucceeded = true
             self.preferenceWriteStateLock.lock()
             self.pendingPreferenceWriteCount = max(0, self.pendingPreferenceWriteCount - 1)
@@ -388,13 +440,27 @@ final class UsageTelemetry {
             if self.pendingPreferenceWriteCount == 0 {
                 batchSucceeded = self.pendingPreferenceWriteAllSucceeded
                 self.pendingPreferenceWriteAllSucceeded = true
+                self.completedBatchOutcomes[batchID] = batchSucceeded
+                self.completedBatchOrder.append(batchID)
+                if self.completedBatchOrder.count > 16 {
+                    let evicted = self.completedBatchOrder.removeFirst()
+                    self.completedBatchOutcomes.removeValue(forKey: evicted)
+                }
                 waitersToNotify = self.pendingPreferenceWriteWaiters
                 self.pendingPreferenceWriteWaiters.removeAll()
+                // Preserve an unobserved batch failure until consumed by a flush waiter or cleared by
+                // a later successful batch (Q11-09, H11-06).
+                if waitersToNotify.isEmpty {
+                    self.unconsumedFailedBatch = !batchSucceeded
+                } else {
+                    self.unconsumedFailedBatch = false
+                }
             }
             self.preferenceWriteStateLock.unlock()
             for waiter in waitersToNotify {
                 waiter.timer?.cancel()
-                DispatchQueue.main.async { waiter.completion(batchSucceeded) }
+                let outcome = waiter.batchID.flatMap { self.completedBatchOutcomes[$0] } ?? batchSucceeded
+                DispatchQueue.main.async { waiter.completion(outcome) }
             }
             DispatchQueue.main.async { completion(saved) }
         }

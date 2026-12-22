@@ -631,22 +631,38 @@ final class Round10SharedAndQuickLookTests: XCTestCase {
 
         // IncidentReportWindow offers Retry Reading Attachment and restores Delete Uploaded Attachment once readable.
         let unreadableWindow = IncidentReportWindow(draft: unreadableDraft)
-        XCTAssertFalse(unreadableWindow.isDeleteAttachmentHiddenForTesting)
-        XCTAssertEqual(unreadableWindow.deleteAttachmentTitleForTesting, ErrorFeedback.text("Retry Reading Attachment"))
+        XCTAssertTrue(
+            pumpMainRunLoop(timeout: 2.0) {
+                !unreadableWindow.isDeleteAttachmentHiddenForTesting &&
+                unreadableWindow.deleteAttachmentTitleForTesting == ErrorFeedback.text("Retry Reading Attachment")
+            }
+        )
         unreadableWindow.clickDeleteForTesting()
+        XCTAssertTrue(pumpMainRunLoop(timeout: 1.0) {
+            unreadableWindow.statusTextForTesting == ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry.")
+        })
         XCTAssertTrue(FileManager.default.fileExists(atPath: unreadableDir.path), "Clicking retry while unreadable must NOT delete folder")
 
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: unreadableMeta.path)
         unreadableWindow.clickDeleteForTesting()
-        XCTAssertEqual(unreadableWindow.deleteAttachmentTitleForTesting, ErrorFeedback.text("Delete Uploaded Attachment"))
+        XCTAssertTrue(
+            pumpMainRunLoop(timeout: 2.0) {
+                unreadableWindow.deleteAttachmentTitleForTesting == ErrorFeedback.text("Delete Uploaded Attachment")
+            }
+        )
         XCTAssertTrue(FileManager.default.fileExists(atPath: unreadableDir.path), "First retry recovery re-binds without immediate deletion")
 
         // Confirmed corrupt journal requires explicit confirmation before local discard.
         let corruptDraft = IncidentDraft(corruptIncident)
         let corruptWindow = IncidentReportWindow(draft: corruptDraft)
-        XCTAssertEqual(corruptWindow.deleteAttachmentTitleForTesting, ErrorFeedback.text("Discard Damaged Local Record…"))
+        XCTAssertTrue(
+            pumpMainRunLoop(timeout: 2.0) {
+                corruptWindow.deleteAttachmentTitleForTesting == ErrorFeedback.text("Discard Damaged Local Record…")
+            }
+        )
         corruptWindow.confirmCorruptLocalDiscardForTesting = { false }
         corruptWindow.clickDeleteForTesting()
+        _ = pumpMainRunLoop(timeout: 0.3) { false }
         XCTAssertTrue(FileManager.default.fileExists(atPath: corruptDir.path), "Declining confirmation must preserve corrupt directory")
 
         corruptWindow.confirmCorruptLocalDiscardForTesting = { true }

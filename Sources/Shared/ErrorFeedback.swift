@@ -237,7 +237,10 @@ final class IncidentDraft {
 enum ErrorFeedback {
     static let store: ErrorIncidentStore = {
         guard Bundle.main.bundleIdentifier == "com.xykong.Markdown" else { return ErrorIncidentStore() }
-        return ErrorIncidentStore(fileURL: SharedPreferenceStore.applicationSupportDirectory().appendingPathComponent("error-incidents.json"))
+        return ErrorIncidentStore(
+            fileURL: SharedPreferenceStore.applicationSupportDirectory().appendingPathComponent("error-incidents.json"),
+            asyncPersistence: true
+        )
     }()
     static var materialPresenter: ((IncidentDraft) -> Void)?
     static var reportPrepared: ((ErrorIncident) -> Void)?
@@ -743,16 +746,16 @@ enum ErrorFeedback {
     /// Test hook allowing non-blocking verification of modal error presentations.
     static var alertPresenterForTesting: ((ErrorIncident, String?, String?, (() -> Void)?) -> Void)?
 
-    static func present(_ incident: ErrorIncident, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil) {
+    static func present(_ incident: ErrorIncident, title: String? = nil, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil) {
         guard Thread.isMainThread else {
-            DispatchQueue.main.async { present(incident, guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery) }; return
+            DispatchQueue.main.async { present(incident, title: title, guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery) }; return
         }
         if let hook = alertPresenterForTesting {
             hook(incident, guidance, recoveryTitle, recovery)
             return
         }
         let draft = cachedDraft(for: incident.id) ?? IncidentDraft(incident), alert = NSAlert()
-        alert.messageText = text(incident.displayTitle)
+        alert.messageText = text(title ?? incident.displayTitle)
         alert.informativeText = text(guidance ?? incident.guidance)
         if let recoveryTitle, recovery != nil { alert.addButton(withTitle: text(recoveryTitle)) }
         alert.addButton(withTitle: text("Report This Problem"))

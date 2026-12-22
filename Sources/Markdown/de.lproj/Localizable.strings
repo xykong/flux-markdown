@@ -571,3 +571,10 @@
 "feedback tracking" = "Feedback-Verfolgung";
 "preferences" = "Einstellungen";
 "usage statistics preference" = "Einstellung für Nutzungsstatistiken";
+
+/* Round 11 Shared & Quick Look */
+"Could not list attachment folder. Showing last known attachments; check permissions and retry." = "Der Anhangsordner konnte nicht aufgelistet werden. Die zuletzt bekannten Anhänge werden angezeigt; prüfen Sie die Zugriffsrechte und versuchen Sie es erneut.";
+"Preferences saved, but diagnostic history could not be updated" = "Einstellungen gespeichert, aber Diagnoseverlauf konnte nicht aktualisiert werden";
+"Retry Reading Attachments" = "Anhänge erneut lesen";
+"Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem." = "Ihre Einstellungen wurden gespeichert und die vorhandene Diagnoseverlaufsdatei unverändert beibehalten. Sie können jetzt neu starten oder dieses Problem melden.";
+"diagnostic history" = "Diagnoseverlauf";

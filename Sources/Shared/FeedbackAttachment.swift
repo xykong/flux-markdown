@@ -61,6 +61,20 @@ struct FeedbackAttachmentMetadataScanResult {
     let jobs: [FeedbackAttachmentJob]
     let unreadableIncidentIDs: [UUID]
     let corruptIncidentIDs: [UUID]
+    /// Non-nil when listing the attachment root directory itself failed (distinct from ENOENT/empty root, Q11-14/H11-18).
+    let rootError: Error?
+
+    init(
+        jobs: [FeedbackAttachmentJob],
+        unreadableIncidentIDs: [UUID],
+        corruptIncidentIDs: [UUID],
+        rootError: Error? = nil
+    ) {
+        self.jobs = jobs
+        self.unreadableIncidentIDs = unreadableIncidentIDs
+        self.corruptIncidentIDs = corruptIncidentIDs
+        self.rootError = rootError
+    }
 }
 
 enum FeedbackAttachmentRevokeOutcome: Equatable {
@@ -886,7 +900,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             guard encoded.count <= Self.maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
             try PrivateFileWriter.writeAtomic(encoded, to: metadataFile)
         }
-        Self.postJobsDidChange()
+        Self.postJobsDidChange(incidentID: incident.id)
     }
 
     /// Atomic compare-and-swap metadata update that NEVER recreates a deleted job folder
@@ -941,7 +955,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             try PrivateFileWriter.writeAtomic(encoded, to: current.metadataFile)
             return current
         }
-        if updated != nil { Self.postJobsDidChange() }
+        if updated != nil { Self.postJobsDidChange(incidentID: id) }
         return updated
     }
 
@@ -1111,7 +1125,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             committed = true
             return try load(draft.incident.id)
         }
-        Self.postJobsDidChange()
+        Self.postJobsDidChange(incidentID: draft.incident.id)
         return prepared
     }
 
@@ -1163,15 +1177,47 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     }
 
     /// Full per-folder metadata scan distinguishing loaded jobs, temporarily unreadable folders,
-    /// and confirmed corrupt folders so unreadable folders never silently vanish while still
-    /// occupying the 100-job slot limit (H10-41).
+    /// confirmed corrupt folders, and a root directory listing failure (distinct from an absent/empty root) (H10-41, Q11-14, H11-17, H11-18).
     static func scanAllMetadata() -> FeedbackAttachmentMetadataScanResult {
-        let children = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        var st = stat()
+        let rootExists = root.withUnsafeFileSystemRepresentation { path -> Bool in
+            guard let path else { return false }
+            return lstat(path, &st) == 0
+        }
+        if !rootExists {
+            let err = errno
+            if err == ENOENT {
+                return FeedbackAttachmentMetadataScanResult(jobs: [], unreadableIncidentIDs: [], corruptIncidentIDs: [], rootError: nil)
+            }
+            return FeedbackAttachmentMetadataScanResult(
+                jobs: [],
+                unreadableIncidentIDs: [],
+                corruptIncidentIDs: [],
+                rootError: NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+            )
+        }
+        let children: [URL]
+        do {
+            children = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        } catch {
+            let ns = error as NSError
+            let isAbsent = (ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoSuchFileError)
+                || (ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOENT))
+                || ((ns.userInfo[NSUnderlyingErrorKey] as? NSError).map { $0.domain == NSPOSIXErrorDomain && $0.code == Int(ENOENT) } ?? false)
+            return FeedbackAttachmentMetadataScanResult(
+                jobs: [],
+                unreadableIncidentIDs: [],
+                corruptIncidentIDs: [],
+                rootError: isAbsent ? nil : error
+            )
+        }
+        var seenIDs = Set<UUID>()
         var jobs: [Self] = []
         var unreadable: [UUID] = []
         var corrupt: [UUID] = []
         for child in children {
-            guard let id = UUID(uuidString: child.lastPathComponent) else { continue }
+            guard let id = UUID(uuidString: child.lastPathComponent),
+                  seenIDs.insert(id).inserted else { continue }
             switch inspectMetadata(id) {
             case .loaded(let job):
                 jobs.append(job)
@@ -1186,7 +1232,8 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         return FeedbackAttachmentMetadataScanResult(
             jobs: jobs.sorted { $0.created > $1.created },
             unreadableIncidentIDs: unreadable.sorted { $0.uuidString < $1.uuidString },
-            corruptIncidentIDs: corrupt.sorted { $0.uuidString < $1.uuidString }
+            corruptIncidentIDs: corrupt.sorted { $0.uuidString < $1.uuidString },
+            rootError: nil
         )
     }
 
@@ -1275,7 +1322,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             try FileManager.default.removeItem(at: current.folder)
             return true
         }
-        if removed { Self.postJobsDidChange() }
+        if removed { Self.postJobsDidChange(incidentID: id) }
         return removed
     }
 
@@ -1291,16 +1338,17 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             try FileManager.default.removeItem(at: current.folder)
             return true
         }
-        if removed { Self.postJobsDidChange() }
+        if removed { Self.postJobsDidChange(incidentID: id) }
         return removed
     }
 
-    fileprivate static func postJobsDidChange() {
+    fileprivate static func postJobsDidChange(incidentID: UUID? = nil) {
+        let userInfo: [AnyHashable: Any]? = incidentID.map { ["incidentID": $0] }
         if Thread.isMainThread {
-            NotificationCenter.default.post(name: jobsDidChange, object: nil)
+            NotificationCenter.default.post(name: jobsDidChange, object: nil, userInfo: userInfo)
         } else {
             DispatchQueue.main.async {
-                NotificationCenter.default.post(name: jobsDidChange, object: nil)
+                NotificationCenter.default.post(name: jobsDidChange, object: nil, userInfo: userInfo)
             }
         }
     }
@@ -1454,7 +1502,7 @@ actor FeedbackAttachmentCoordinator {
             }
         }
         if removed {
-            FeedbackAttachmentJob.postJobsDidChange()
+            FeedbackAttachmentJob.postJobsDidChange(incidentID: incident)
             advanceRevocationGeneration(for: incident)
             return .localDiscarded
         }

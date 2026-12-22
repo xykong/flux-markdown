@@ -571,3 +571,10 @@
 "feedback tracking" = "suivi des retours";
 "preferences" = "préférences";
 "usage statistics preference" = "préférence des statistiques d’utilisation";
+
+/* Round 11 Shared & Quick Look */
+"Could not list attachment folder. Showing last known attachments; check permissions and retry." = "Impossible de lister le dossier des pièces jointes. Affichage des dernières pièces jointes connues ; vérifiez les autorisations et réessayez.";
+"Preferences saved, but diagnostic history could not be updated" = "Préférences enregistrées, mais l’historique de diagnostic n’a pas pu être mis à jour";
+"Retry Reading Attachments" = "Réessayer la lecture des pièces jointes";
+"Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem." = "Vos préférences ont été enregistrées et le fichier d’historique de diagnostic existant a été conservé tel quel. Vous pouvez redémarrer maintenant ou signaler ce problème.";
+"diagnostic history" = "historique de diagnostic";

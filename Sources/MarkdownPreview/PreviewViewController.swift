@@ -277,6 +277,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal var evalScriptRunnerForTesting: ((String, @escaping (Any?, Error?) -> Void) -> Void)?
     /// Test-injectable opener for GitHub repository link clicks (Q7-16).
     internal var githubRepositoryOpenerForTesting: ((@escaping (Bool) -> Void) -> Void)?
+    /// Test-injectable opener for external HTTP/HTTPS URL clicks (Q11-21).
+    internal var externalURLOpenerForTesting: ((URL) -> Bool)?
     private var activeRenderOwner: RenderSubmissionOwner?
     private var stagedCommittedSnapshot: (generation: String, content: String, windowStartByte: UInt64)?
     private var activePrepareReadCancellation: ReadCancellationToken?
@@ -439,7 +441,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }, dismissesOnRecovery: false, onDismiss: onDismiss)
         case .revealInFinder:
             weak var mountedNotice: IncidentNotice?
-            let revealGuidance = (kind == .previewLimit || kind == .previewLimitBeyondApp)
+            let revealGuidance = (kind == .previewLimit || kind == .previewLimitBeyondApp || kind == .search)
                 ? PreviewLimitNotice.revealGuidance
                 : nil
             mountedNotice = IncidentNotice.attach(to: view, incident: incident, guidance: revealGuidance, recoveryTitle: PreviewLimitNotice.revealTitle, recovery: { [weak self] in
@@ -1976,7 +1978,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         completePendingSearchRequest()
     }
 
-    func completePendingSearchRequest() {
+    func completePendingSearchRequest(allowWhilePreparing: Bool = false) {
+        // Hold early Command-F until initial preparation supplies the file size in `applyWindow`
+        // so oversized (>32 MiB) files stay in Quick Look instead of launching the host app (Q11-03).
+        guard allowWhilePreparing || !initialPreparationInFlight else { return }
         let placement: SearchWindowPlacement?
         if let window = view.window, let screen = window.screen,
            let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
@@ -1987,12 +1992,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         pendingSearchRequest = false
         pendingSearchRequestBoundToDocument = false
         // Apply the known host size limit BEFORE launching FluxMarkdown so oversized (>32 MiB) files
-        // never switch focus to a guaranteed file-too-large error; keep early requests working while size is unknown (Q10-03).
+        // never switch focus to a guaranteed file-too-large error (Q10-03, Q11-03, Q11-19).
         if hasLoadedPreviewFileSize && previewFileSize > UInt64(BoundedFileReader.documentLimit) {
             showFailure(.search)
             showToast(
                 message: NSLocalizedString("Search in FluxMarkdown", comment: "Search guidance title"),
-                hint: PreviewLimitNotice.revealGuidance,
+                hint: ErrorFeedback.text(PreviewLimitNotice.revealGuidance),
                 iconName: "info.circle.fill",
                 duration: 6
             )
@@ -2154,6 +2159,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         // Bind currentURL BEFORE creating any notice (such as missing rendererResources) so
         // recovery buttons always capture the active document URL (S5-05).
         self.currentURL = url
+        if pendingSearchRequest {
+            pendingSearchRequestBoundToDocument = true
+        }
         // Pause active usage telemetry BEFORE hiding/clearing the surface so a failed re-prepare
         // of the same URL never keeps accumulating reading seconds on an error screen (S5-34).
         usage.rendering()
@@ -2193,7 +2201,6 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         stopSecurityScopedAccessIfNeeded()
         securityScopedURL = url
         isSecurityScopedAccessActive = url.startAccessingSecurityScopedResource()
-        completePendingSearchRequest()
         os_log("Security-scope activation: %{public}@ (actual file read determines access)", log: logger, type: .debug, isSecurityScopedAccessActive ? "activated" : "not-activated")
         
         logScreenEnvironment(context: "preparePreviewOfFile-ENTRY")
@@ -2204,6 +2211,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                   self.prepareVersion.isCurrent(capturedPrepareVersion),
                   self.currentURL == url,
                   let activeWebView = self.webView else {
+                if self.prepareVersion.isCurrent(capturedPrepareVersion) {
+                    self.pendingSearchRequest = false
+                    self.pendingSearchRequestBoundToDocument = false
+                }
                 self.finishPendingPrepare(CocoaError(.userCancelled), forVersion: capturedPrepareVersion)
                 return
             }
@@ -2267,6 +2278,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                           self.prepareVersion.isCurrent(capturedPrepareVersion),
                           self.currentURL == url,
                           self.webView != nil else {
+                        if self.prepareVersion.isCurrent(capturedPrepareVersion) {
+                            self.pendingSearchRequest = false
+                            self.pendingSearchRequestBoundToDocument = false
+                        }
                         self.finishPendingPrepare(CocoaError(.userCancelled), forVersion: capturedPrepareVersion)
                         return
                     }
@@ -2287,6 +2302,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         )
                         self.previewHasUnreadableImages = false
                         self.updateTruncationNotice(snapshot.isTruncated)
+                        // Drain any early Command-F once file size is known and before external prepare completion (Q11-03).
+                        self.completePendingSearchRequest(allowWhilePreparing: true)
                         self.finishPendingPrepare(nil, forVersion: capturedPrepareVersion)
                         // Recheck ownership after external completion callback returns in case Quick Look
                         // immediately switched documents or dismissed the preview (Q7-07).
@@ -2317,6 +2334,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         let nsError = error as NSError
                         self.logDiagnosticStage(.fileReadFailed, error: error)
                         os_log("Failed to read preview (domain=%{public}@ code=%ld)", log: self.logger, type: .error, nsError.domain, nsError.code)
+                        self.pendingSearchRequest = false
+                        self.pendingSearchRequestBoundToDocument = false
                         // Stop early Follow queued during initial preparation so button & JS never stay stuck following (S5-11).
                         self.stopFollowing()
                         self.finishPendingManualReloads(outcome: .failed)
@@ -3086,10 +3105,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }
             return
         }
-        if href.starts(with: "http://") || href.starts(with: "https://") {
-            if let url = URL(string: href) {
-                os_log("🔵 Opening external URL: %{private}@", log: logger, type: .debug, href)
-                let success = NSWorkspace.shared.open(url)
+        let trimmedHref = href.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerHref = trimmedHref.lowercased()
+        if lowerHref.hasPrefix("http://") || lowerHref.hasPrefix("https://") {
+            if let url = URL(string: trimmedHref) {
+                os_log("🔵 Opening external URL: %{private}@", log: logger, type: .debug, trimmedHref)
+                let opener = externalURLOpenerForTesting ?? { NSWorkspace.shared.open($0) }
+                let success = opener(url)
                 os_log("🔵 NSWorkspace.open result: %{public}@", log: logger, type: .debug, success ? "SUCCESS" : "FAILED")
                 
                 if !success {
@@ -3571,8 +3593,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     guard let snapshot = try result.get() else {
                         self.followState.succeeded()
                         if self.pollingTimer == nil { self.startFileMonitoring() }
-                        for notice in self.view.subviews.compactMap({ $0 as? IncidentNotice }) where !notice.isFallbackOverlay && notice.failureKind == .reload {
-                            notice.removeFromSuperview()
+                        // Only let an unchanged poll clear a reload failure after a usable render is visible (Q11-02).
+                        if self.lastCommittedPreviewContent != nil && self.webView?.isHidden == false {
+                            for notice in self.view.subviews.compactMap({ $0 as? IncidentNotice }) where !notice.isFallbackOverlay && notice.failureKind == .reload {
+                                notice.removeFromSuperview()
+                            }
                         }
                         completion?(.succeeded)
                         return
@@ -3625,6 +3650,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     completion?(.cancelled)
                 } catch {
                     self.handleRefreshFailure(error, manual: force)
+                    // If an early Follow refresh failed before any render committed for this document,
+                    // submit the already-read head so the preview is never left blank/hidden (Q11-02).
+                    if self.lastCommittedPreviewContent == nil,
+                       self.pendingMarkdown != nil,
+                       self.isWebViewLoaded {
+                        self.renderCurrentMode()
+                    }
                     completion?(.failed)
                 }
             }
@@ -3656,6 +3688,24 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     internal func triggerManualReloadForTesting(completion: ((QuickLookReloadOutcome) -> Void)? = nil) {
         reloadFromDisk(force: true, completion: completion)
+    }
+
+    internal func triggerPollUnchangedCheckForTesting(completion: ((QuickLookReloadOutcome) -> Void)? = nil) {
+        reloadFromDisk(force: false, onlyIfChanged: true, completion: completion)
+    }
+
+    internal func triggerLinkClickForTesting(_ href: String) {
+        handleLinkClick(href: href)
+    }
+
+    internal func triggerSearchRequestForTesting() {
+        requestSearch()
+    }
+
+    internal var isWebViewHiddenForTesting: Bool { webView?.isHidden ?? true }
+    internal var hasCommittedPreviewForTesting: Bool { lastCommittedPreviewContent != nil }
+    internal var lastToastHintForTesting: String? {
+        toastPresenter.currentHintForTesting
     }
 
     internal func triggerAutoPollReloadForTesting(completion: ((QuickLookReloadOutcome) -> Void)? = nil) {

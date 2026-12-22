@@ -184,6 +184,18 @@ final class IncidentNotice: NSView {
         if dismissesOnRecovery { removeFromSuperview() }
         recovery?()
     }
+    internal func triggerRecoveryForTesting() {
+        recover()
+    }
+    internal var allTextFieldStringsForTesting: [String] {
+        func collect(_ view: NSView) -> [String] {
+            var res: [String] = []
+            if let tf = view as? NSTextField { res.append(tf.stringValue) }
+            for sub in view.subviews { res.append(contentsOf: collect(sub)) }
+            return res
+        }
+        return collect(self)
+    }
     @objc private func report() { ErrorFeedback.report(draft, failure: { [weak self] draft in self?.showFallback(draft) }) }
     @objc private func review() { ErrorFeedback.report(draft, review: true, failure: { [weak self] draft in self?.showFallback(draft) }) }
     @objc private func prepareMaterials() { ErrorFeedback.prepareMaterials(draft) }

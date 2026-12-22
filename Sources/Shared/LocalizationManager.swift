@@ -36,6 +36,9 @@ public enum LocalizationManager {
     /// Injectable defaults backing store so tests can verify `bootstrap` / `bootstrapInProcess`
     /// without mutating `UserDefaults.standard` (B7-35).
     static var defaultsStore: UserDefaults = .standard
+    /// Injectable resource bundle provider so standalone unit-test bundles (where `Bundle.main` is `xctest`)
+    /// can test live non-English `.lproj` resolution cleanly (Q11-19).
+    static var resourceBundleProvider: () -> Bundle = { .main }
 
     /// Resets bootstrap state in tests so isolated suites can exercise both `bootstrap` and
     /// `bootstrapInProcess` deterministically without polluting process state (B7-35).
@@ -43,6 +46,7 @@ public enum LocalizationManager {
         didBootstrap = false
         launchPreference = "system"
         defaultsStore = defaults
+        resourceBundleProvider = { .main }
         SwizzleBundleStorage.set(bundle: nil, language: nil)
     }
 
@@ -90,7 +94,7 @@ public enum LocalizationManager {
     /// OS-resolved localization.
     public static func apply(languageCode preference: String) {
         guard let dir = lprojName(for: preference),
-              let path = Bundle.main.path(forResource: dir, ofType: "lproj"),
+              let path = resourceBundleProvider().path(forResource: dir, ofType: "lproj"),
               let bundle = Bundle(path: path) else {
             SwizzleBundleStorage.set(bundle: nil, language: nil)
             return

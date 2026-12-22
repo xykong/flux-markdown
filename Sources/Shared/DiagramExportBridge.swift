@@ -13,6 +13,8 @@ final class DiagramExportBridge {
     private let fileWriteQueue = DispatchQueue(label: "com.xykong.Markdown.DiagramExportWriteIO", qos: .userInitiated)
     /// Optional test override bypassing NSSavePanel so off-main file writing can be tested deterministically (H8-06).
     var saveDestinationProviderForTesting: ((String) -> URL?)?
+    /// Optional test hook capturing detached late-write recovery presentation after navigation/close (Q11-17).
+    var detachedFailurePresenterForTesting: ((ErrorIncident, String, @escaping () -> Void) -> Void)?
     /// Monotonic counter tracking ONLY incoming JS-allocated request IDs so native retries never consume future JS IDs.
     private var lastExternalRequestID: UInt64 = 0
     /// Separate monotonic counter for local copy attempts (initial requests + native Try Again retries).
@@ -183,9 +185,17 @@ final class DiagramExportBridge {
                                 }
                             }
                         case .failure(let error):
+                            guard self.latestCopyAttemptToken == attempt else { return }
                             if let view = currentWebView {
+                                let nsError = error as NSError
+                                let invalid = nsError.domain == "DiagramExport" && nsError.code == 1
                                 let errInc = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), stage: "export-diagram")
-                                IncidentNotice.attach(to: view, incident: errInc, recoveryTitle: Self.failureRecoveryTitle(for: error, action: "copy"), recovery: reload)
+                                IncidentNotice.attach(
+                                    to: view,
+                                    incident: errInc,
+                                    recoveryTitle: Self.failureRecoveryTitle(for: error, action: "copy"),
+                                    recovery: invalid ? reload : copyLocalPNG
+                                )
                                 self.trackNotice(view.subviews.compactMap { $0 as? IncidentNotice }.last)
                             }
                         }
@@ -279,11 +289,48 @@ final class DiagramExportBridge {
                     } else if let destination {
                         // Perform blocking file write + readback verification off the main thread (H8-06).
                         // Share a cancellation/claim state with `fileWriteQueue` so retired queued writes
-                        // never overwrite destination, while already-claimed writes report their true outcome (Q9-05).
+                        // never overwrite destination, while already-claimed writes retain an operation-scoped
+                        // native recovery path even after navigation or view close (Q9-05, Q11-17).
                         let writer = self.fileWriter
+                        let writeQueue = self.fileWriteQueue
+                        let destProvider = self.saveDestinationProviderForTesting
+                        let detachedPresenter = self.detachedFailurePresenterForTesting
+                        let exportAction = request.action
+                        let originalScope = UUID(uuidString: generation)
                         let writeToken = PendingFileWrite()
                         self.pendingFileWrites.append(writeToken)
-                        self.fileWriteQueue.async { [weak self, weak webView] in
+
+                        func presentDetachedWriteFailure(_ writeError: Error, preparedData: Data) {
+                            let incident = ErrorFeedback.capture(.diagramExport, error: writeError, scope: originalScope, stage: "export-diagram")
+                            let retryTitle = "Choose Another Folder"
+                            let retryDetachedSave: () -> Void = {
+                                let chosenDestination: URL?
+                                if let destProvider {
+                                    chosenDestination = destProvider("Diagram." + exportAction)
+                                } else {
+                                    let panel = NSSavePanel()
+                                    panel.nameFieldStringValue = "Diagram." + exportAction
+                                    panel.allowedFileTypes = [exportAction]
+                                    chosenDestination = (panel.runModal() == .OK) ? panel.url : nil
+                                }
+                                guard let retryDestination = chosenDestination else { return }
+                                writeQueue.async {
+                                    let retryResult = Result { try writer(preparedData, retryDestination) }
+                                    if case .failure(let retryError) = retryResult {
+                                        DispatchQueue.main.async {
+                                            presentDetachedWriteFailure(retryError, preparedData: preparedData)
+                                        }
+                                    }
+                                }
+                            }
+                            if let detachedPresenter {
+                                detachedPresenter(incident, retryTitle, retryDetachedSave)
+                            } else {
+                                ErrorFeedback.present(incident, recoveryTitle: retryTitle, recovery: retryDetachedSave)
+                            }
+                        }
+
+                        writeQueue.async { [weak self, weak webView] in
                             guard writeToken.tryClaimForWrite() else {
                                 DispatchQueue.main.async {
                                     self?.pendingFileWrites.removeAll { $0 === writeToken }
@@ -293,12 +340,8 @@ final class DiagramExportBridge {
                             }
                             let writeResult = Result { try writer(data, destination) }
                             DispatchQueue.main.async {
-                                guard let self else {
-                                    if case .success = writeResult { reply("saved") } else { reply("failed") }
-                                    return
-                                }
-                                self.pendingFileWrites.removeAll { $0 === writeToken }
-                                let currentAfterWrite = isCurrent() && self.scope == generation
+                                self?.pendingFileWrites.removeAll { $0 === writeToken }
+                                let currentAfterWrite = (self != nil) && isCurrent() && self?.scope == generation
                                 switch writeResult {
                                 case .success:
                                     if currentAfterWrite {
@@ -306,10 +349,11 @@ final class DiagramExportBridge {
                                     }
                                     reply("saved")
                                 case .failure(let error):
-                                    if currentAfterWrite {
-                                        presentFailure(error, in: webView, attemptToken: attemptToken)
+                                    if let self, currentAfterWrite, let view = webView {
+                                        presentFailure(error, in: view, attemptToken: attemptToken)
                                     } else {
                                         reply("failed")
+                                        presentDetachedWriteFailure(error, preparedData: data)
                                     }
                                 }
                             }

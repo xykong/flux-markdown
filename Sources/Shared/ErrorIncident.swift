@@ -138,7 +138,7 @@ struct ErrorIncident: Codable {
     var updateSession: UpdateSessionSnapshot?
 
     static let allowedStages: Set<String> = [
-        "preference-save", "relaunch", "quit-save", "history-clear", "help-open", "promotion-claim",
+        "preference-save", "diagnostic-history-save", "relaunch", "quit-save", "history-clear", "help-open", "promotion-claim",
         "usage-enable", "usage-disable", "usage-read",
         "signature-launch", "signature-timeout", "signature-invalid",
         "launchservices", "launchservices-launch", "launchservices-timeout",
@@ -428,11 +428,59 @@ final class ErrorIncidentStore {
         case unreadableOrInvalid
     }
 
+    private static let fileLockTableLock = NSLock()
+    private static var processLocksByPath: [String: NSLock] = [:]
+
+    private static func withCrossProcessFileLock<T>(for fileURL: URL, _ body: () throws -> T) throws -> T {
+        let dir = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let lockURL = dir.appendingPathComponent(".\(fileURL.lastPathComponent).lock")
+        let key = lockURL.standardizedFileURL.path
+        fileLockTableLock.lock()
+        let localLock: NSLock
+        if let existing = processLocksByPath[key] {
+            localLock = existing
+        } else {
+            let created = NSLock()
+            processLocksByPath[key] = created
+            localLock = created
+        }
+        fileLockTableLock.unlock()
+        localLock.lock()
+        defer { localLock.unlock() }
+
+        let fd: Int32 = lockURL.withUnsafeFileSystemRepresentation { path in
+            guard let path else { errno = EINVAL; return -1 }
+            return Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        }
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { Darwin.close(fd) }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { _ = flock(fd, LOCK_UN) }
+        return try body()
+    }
+
     private let fileURL: URL?
+    private let asyncPersistence: Bool
     private let lock = NSRecursiveLock()
+    private let persistQueue = DispatchQueue(label: "com.xykong.Markdown.ErrorIncidentStore.IO", qos: .utility)
     private var values: [ErrorIncident] = []
+    private var uncommittedAdditions: [ErrorIncident] = []
     private var needsHistoryRecovery = false
-    private(set) var unavailable = false
+    private var _unavailable = false
+    var beforeWriteForTesting: (() -> Void)?
+
+    var unavailable: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _unavailable
+    }
+
     var incidents: [ErrorIncident] { lock.lock(); defer { lock.unlock() }; return values }
 
     private static func loadHistory(from fileURL: URL) -> HistoryLoadOutcome {
@@ -456,8 +504,9 @@ final class ErrorIncidentStore {
         return .loaded(decoded)
     }
 
-    init(fileURL: URL? = nil) {
+    init(fileURL: URL? = nil, asyncPersistence: Bool = false) {
         self.fileURL = fileURL
+        self.asyncPersistence = asyncPersistence
         guard let fileURL else { return }
         switch Self.loadHistory(from: fileURL) {
         case .loaded(let decoded):
@@ -466,65 +515,164 @@ final class ErrorIncidentStore {
             break
         case .unreadableOrInvalid:
             // Preserve pre-existing unreadable history instead of clobbering it on the first new event (Q9-07).
-            unavailable = true
+            _unavailable = true
             needsHistoryRecovery = true
         }
     }
+
     func record(_ incident: ErrorIncident) {
         guard incident.isValid else { return }
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         values.removeAll { $0.id == incident.id }; values.append(incident)
         while values.count > 100 { values.removeFirst() }
-        persist()
+        uncommittedAdditions.removeAll { $0.id == incident.id }
+        uncommittedAdditions.append(incident)
+        while uncommittedAdditions.count > 100 { uncommittedAdditions.removeFirst() }
+        lock.unlock()
+
+        guard fileURL != nil else { return }
+        if asyncPersistence {
+            persistQueue.async { [weak self] in
+                _ = self?.persistOnDiskWorker()
+            }
+        } else {
+            _ = persistQueue.sync { persistOnDiskWorker() }
+        }
     }
-    /// Clears persisted error history atomically. On disk write failure, restores the in-memory
-    /// snapshot so the user keeps their review/retry context and receives an honest failure result (H10-22).
+
+    /// Waits for all queued off-main incident persistence tasks to complete.
+    func flush() {
+        persistQueue.sync {}
+    }
+
+    func flushAsync(timeout: TimeInterval? = nil, completion: ((Bool) -> Void)? = nil) {
+        let settleLock = NSLock()
+        var settled = false
+        var timer: DispatchSourceTimer?
+        func finish(_ ok: Bool) {
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            settled = true
+            let t = timer; timer = nil
+            settleLock.unlock()
+            t?.cancel()
+            if let completion {
+                DispatchQueue.main.async { completion(ok) }
+            }
+        }
+        if let timeout {
+            let source = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+            source.schedule(deadline: .now() + max(0.05, timeout))
+            source.setEventHandler { finish(false) }
+            settleLock.lock(); timer = source; settleLock.unlock()
+            source.resume()
+        }
+        persistQueue.async { [weak self] in
+            guard let self else { finish(false); return }
+            let ok = self.persistOnDiskWorker()
+            finish(ok)
+        }
+    }
+
+    /// Clears persisted error history atomically under the cross-process file lock.
+    /// Writes the empty snapshot FIRST and publishes cleared in-memory state ONLY after replacement succeeds (H10-22, Q11-08).
     @discardableResult
     func clear() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        let previousValues = values
-        let previousRecovery = needsHistoryRecovery
-        let previousUnavailable = unavailable
-        values.removeAll()
-        needsHistoryRecovery = false
-        let persisted = persist()
-        if !persisted {
-            values = previousValues
-            needsHistoryRecovery = previousRecovery
-            unavailable = previousUnavailable || true
+        guard let fileURL else {
+            lock.lock()
+            values.removeAll()
+            uncommittedAdditions.removeAll()
+            needsHistoryRecovery = false
+            _unavailable = false
+            lock.unlock()
+            return true
         }
-        return persisted
+        return persistQueue.sync {
+            do {
+                let emptyData = try JSONEncoder().encode([ErrorIncident]())
+                try Self.withCrossProcessFileLock(for: fileURL) {
+                    beforeWriteForTesting?()
+                    try PrivateFileWriter.writeAtomic(emptyData, to: fileURL)
+                }
+                lock.lock()
+                values.removeAll()
+                uncommittedAdditions.removeAll()
+                needsHistoryRecovery = false
+                _unavailable = false
+                lock.unlock()
+                return true
+            } catch {
+                lock.lock()
+                _unavailable = true
+                lock.unlock()
+                return false
+            }
+        }
     }
+
+    /// Cross-process locked disk-reload merge applying ONLY this instance's uncommitted additions
+    /// so concurrent host instances never overwrite one another's incidents or resurrect cleared rows (Q11-08, Q11-16).
     @discardableResult
-    private func persist() -> Bool {
+    private func persistOnDiskWorker() -> Bool {
         guard let fileURL else { return true }
-        if needsHistoryRecovery {
-            switch Self.loadHistory(from: fileURL) {
-            case .loaded(let recovered):
-                var merged = recovered
-                for item in values {
+        lock.lock()
+        let additionsToCommit = uncommittedAdditions
+        lock.unlock()
+        if additionsToCommit.isEmpty { return true }
+
+        do {
+            let committedResult: [ErrorIncident]? = try Self.withCrossProcessFileLock(for: fileURL) {
+                var merged: [ErrorIncident]
+                switch Self.loadHistory(from: fileURL) {
+                case .loaded(let recovered):
+                    merged = recovered
+                case .absent:
+                    merged = []
+                case .unreadableOrInvalid:
+                    // Keep new events in memory without overwriting the unreadable pre-existing file (Q9-07).
+                    return nil
+                }
+                for item in additionsToCommit {
                     merged.removeAll { $0.id == item.id }
                     merged.append(item)
                 }
                 while merged.count > 100 { merged.removeFirst() }
-                values = merged
-                needsHistoryRecovery = false
-            case .absent:
-                needsHistoryRecovery = false
-            case .unreadableOrInvalid:
-                // Keep new events in memory without overwriting the unreadable pre-existing file (Q9-07).
-                unavailable = true
+                var data = try JSONEncoder().encode(merged)
+                while data.count > 65536, !merged.isEmpty {
+                    merged.removeFirst()
+                    data = try JSONEncoder().encode(merged)
+                }
+                beforeWriteForTesting?()
+                try PrivateFileWriter.writeAtomic(data, to: fileURL)
+                return merged
+            }
+
+            guard let persistedValues = committedResult else {
+                lock.lock()
+                needsHistoryRecovery = true
+                _unavailable = true
+                lock.unlock()
                 return false
             }
-        }
-        do {
-            var data = try JSONEncoder().encode(values)
-            while data.count > 65536, !values.isEmpty { values.removeFirst(); data = try JSONEncoder().encode(values) }
-            try PrivateFileWriter.writeAtomic(data, to: fileURL)
-            unavailable = false
+
+            let committedIDs = Set(additionsToCommit.map(\.id))
+            lock.lock()
+            uncommittedAdditions.removeAll { committedIDs.contains($0.id) }
+            var liveValues = persistedValues
+            for newer in uncommittedAdditions {
+                liveValues.removeAll { $0.id == newer.id }
+                liveValues.append(newer)
+            }
+            while liveValues.count > 100 { liveValues.removeFirst() }
+            values = liveValues
+            needsHistoryRecovery = false
+            _unavailable = false
+            lock.unlock()
             return true
         } catch {
-            unavailable = true
+            lock.lock()
+            _unavailable = true
+            lock.unlock()
             return false
         }
     }

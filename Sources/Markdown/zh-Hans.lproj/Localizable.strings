@@ -571,3 +571,10 @@
 "feedback tracking" = "反馈跟踪记录";
 "preferences" = "偏好设置";
 "usage statistics preference" = "使用统计偏好设置";
+
+/* Round 11 Shared & Quick Look */
+"Could not list attachment folder. Showing last known attachments; check permissions and retry." = "无法列出附件文件夹。当前显示上次已知的附件列表；请检查权限后重试。";
+"Preferences saved, but diagnostic history could not be updated" = "偏好设置已保存，但无法更新诊断历史";
+"Retry Reading Attachments" = "重试读取附件";
+"Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem." = "您的偏好设置已保存，现有的诊断历史文件已原样保留。您现在可以重启，或报告此问题。";
+"diagnostic history" = "诊断历史";

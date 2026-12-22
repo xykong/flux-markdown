@@ -566,3 +566,10 @@
 "feedback tracking" = "تتبّع الملاحظات";
 "preferences" = "التفضيلات";
 "usage statistics preference" = "تفضيل إحصاءات الاستخدام";
+
+/* Round 11 Shared & Quick Look */
+"Could not list attachment folder. Showing last known attachments; check permissions and retry." = "تعذر سرد مجلد المرفقات. يتم عرض آخر المرفقات المعروفة؛ تحقق من الأذونات وأعد المحاولة.";
+"Preferences saved, but diagnostic history could not be updated" = "تم حفظ التفضيلات، لكن تعذر تحديث سجل التشخيص";
+"Retry Reading Attachments" = "إعادة محاولة قراءة المرفقات";
+"Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem." = "تم حفظ تفضيلاتك والاحتفاظ بملف سجل التشخيص الحالي دون تغيير. يمكنك إعادة التشغيل الآن أو الإبلاغ عن هذه المشكلة.";
+"diagnostic history" = "سجل التشخيص";

@@ -956,7 +956,8 @@ enum BoundedFileReader {
         _ url: URL,
         maxBytes: Int,
         rejectSymlink: Bool = true,
-        shouldCancel: (() -> Bool)? = nil
+        shouldCancel: (() -> Bool)? = nil,
+        beforeFinalStat: (() -> Void)? = nil
     ) throws -> (data: Data, revision: FileRevisionSnapshot, changedDuringRead: Bool) {
         let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (rejectSymlink ? O_NOFOLLOW : 0)
         let fd: Int32 = url.withUnsafeFileSystemRepresentation { path -> Int32 in
@@ -981,13 +982,14 @@ enum BoundedFileReader {
         } catch {
             throw ReadWithRevisionError(underlying: error, capturedRevision: preRevision)
         }
+        beforeFinalStat?()
         var post = stat()
         let postOK = Darwin.fstat(fd, &post) == 0
         let postRevision = postOK ? FileRevisionSnapshot(post) : preRevision
         let pathRevision = revision(at: url)
         let changed = !postOK
             || postRevision != preRevision
-            || (pathRevision != nil && pathRevision != preRevision)
+            || pathRevision != preRevision
         return (data, preRevision, changed)
     }
 

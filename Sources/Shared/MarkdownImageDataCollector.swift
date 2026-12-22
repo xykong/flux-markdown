@@ -594,6 +594,55 @@ enum MarkdownImageDataCollector {
         enum ContainerFrame {
             case blockquote
             case list(contentCol: Int)
+            case footnoteDef(contentCol: Int)
+        }
+
+        /// Parses a `markdown-it-footnote` block definition marker (`[^label]:`) with <= 3 leading spaces.
+        /// Mirrors `markdown-it-footnote` 3.0.3 (`state.blkIndent += 4` relative to the enclosing container).
+        func parseFootnoteDefMarker(
+            at start: Int,
+            lineEnd: Int,
+            containerBaseCol: Int
+        ) -> (nextPos: Int, containerCol: Int, lineCol: Int)? {
+            guard start + 4 < lineEnd,
+                  units[start] == 0x5B,     // [
+                  units[start + 1] == 0x5E  // ^
+            else { return nil }
+            var pos = start + 2
+            while pos < lineEnd {
+                let u = units[pos]
+                if u == space || u == tab || u == cr || u == lf { return nil }
+                if u == 0x5D { break } // ]
+                pos += 1
+            }
+            guard pos > start + 2, pos + 1 < lineEnd, units[pos + 1] == 0x3A else { return nil } // :
+            let posAfterColon = pos + 2
+            let containerCol = containerBaseCol + 4
+            var wsPos = posAfterColon
+            var wsCols = 0
+            var curCol = containerBaseCol + (posAfterColon - start)
+            while wsPos < lineEnd && (units[wsPos] == space || units[wsPos] == tab) {
+                let adv = units[wsPos] == tab ? (4 - (curCol % 4)) : 1
+                wsCols += adv
+                curCol += adv
+                wsPos += 1
+            }
+            // In markdown-it-footnote, sCount = wsCols; if sCount < blkIndent (+4), it adds blkIndent
+            // (so first-line content is not indented code unless >= 8 columns follow the colon).
+            if wsCols >= 8 {
+                var consumePos = posAfterColon
+                var consumedCols = 0
+                var cCol = containerBaseCol + (posAfterColon - start)
+                while consumePos < lineEnd && (units[consumePos] == space || units[consumePos] == tab) {
+                    let adv = units[consumePos] == tab ? (4 - (cCol % 4)) : 1
+                    if consumedCols + adv > 4 { break }
+                    consumedCols += adv
+                    cCol += adv
+                    consumePos += 1
+                }
+                return (consumePos, containerCol, containerCol)
+            }
+            return (wsPos, containerCol, containerCol)
         }
 
         func parseListMarker(
@@ -719,7 +768,7 @@ enum MarkdownImageDataCollector {
                         matchedDepth += 1
                         continue
                     }
-                case .list(let contentCol):
+                case .list(let contentCol), .footnoteDef(let contentCol):
                     var probe = p
                     var probeCol = col
                     while probe < lineEnd && probeCol < contentCol && (units[probe] == space || units[probe] == tab) {
@@ -871,6 +920,17 @@ enum MarkdownImageDataCollector {
                     containers.append(.list(contentCol: listInfo.contentCol))
                     p = listInfo.nextPos
                     col = listInfo.contentCol
+                    openedContainer = true
+                    continue
+                }
+                if let footnoteInfo = parseFootnoteDefMarker(
+                    at: m.contentStart,
+                    lineEnd: lineEnd,
+                    containerBaseCol: col
+                ) {
+                    containers.append(.footnoteDef(contentCol: footnoteInfo.containerCol))
+                    p = footnoteInfo.nextPos
+                    col = footnoteInfo.lineCol
                     openedContainer = true
                     continue
                 }
@@ -2438,6 +2498,37 @@ enum MarkdownImageDataCollector {
                     out.append(decoded)
                     i = next
                     continue
+                }
+                // HTML5 legacy semicolon-optional named character references in attribute values (Q11-20),
+                // matching parse5 / WebKit / `entities.decodeHTMLAttribute` with longest-match and the
+                // ASCII alphanumeric / '=' trailing-character exception.
+                let maxLegacyLen = min(HTMLEntitiesTable.maxLegacyNameLength, chars.count - (i + 1))
+                if maxLegacyLen >= 2 {
+                    var matchedLegacy: (String, Int)? = nil
+                    for len in stride(from: maxLegacyLen, through: 2, by: -1) {
+                        let candidate = String(chars[(i + 1)..<(i + 1 + len)])
+                        if let mapped = HTMLEntitiesTable.legacyNamed[candidate] {
+                            let afterIdx = i + 1 + len
+                            if afterIdx < chars.count, let ascii = chars[afterIdx].asciiValue {
+                                let isAlnumOrEquals = ascii == 61
+                                    || (ascii >= 48 && ascii <= 57)
+                                    || (ascii >= 65 && ascii <= 90)
+                                    || (ascii >= 97 && ascii <= 122)
+                                if isAlnumOrEquals {
+                                    // Per HTML5 §13.2.5.73 inside attribute values, suppress decode
+                                    // when followed by ASCII alphanumeric or '='.
+                                    break
+                                }
+                            }
+                            matchedLegacy = (mapped, afterIdx)
+                            break
+                        }
+                    }
+                    if let (decoded, next) = matchedLegacy {
+                        out.append(decoded)
+                        i = next
+                        continue
+                    }
                 }
             }
             out.append(chars[i])
