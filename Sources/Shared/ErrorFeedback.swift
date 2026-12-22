@@ -13,8 +13,22 @@ final class IncidentDraft {
     var materialRevision: UInt64 = 0
     var explicitMaterialSelection = false
     private var didPrepareDefaultContent = false
-    var materialContext: FeedbackMaterialContext?
-    var includeDocument = true
+    private var explicitIncludeDocumentChoice = false
+    var materialContext: FeedbackMaterialContext? {
+        didSet {
+            if !explicitIncludeDocumentChoice {
+                let hasDoc = materialContext?.document != nil
+                includeDocument = hasDoc
+                explicitIncludeDocumentChoice = false
+            }
+        }
+    }
+    /// Defaults to false when no document material is attached (S5-26, H5-16); automatically enabled
+    /// when a document `materialContext` is populated unless the user explicitly excluded it.
+    var includeDocument = false {
+        didSet { explicitIncludeDocumentChoice = true }
+    }
+    var hasExplicitIncludeDocumentChoice: Bool { explicitIncludeDocumentChoice }
     var attachmentURL: URL?
     var shareAttachment = false
     var uploadedAttachmentReference: String?
@@ -85,6 +99,28 @@ final class IncidentDraft {
         }
         return "Operation: \(incident.kind.rawValue)\nObserved result: \(incident.displayTitle)\n" + notes + (includeDiagnostics ? "\n\n" + diagnosticsText : "")
     }
+
+    /// Complete copy/save report text matching the GitHub submission body, preserving the Incident ID
+    /// and any confirmed private/public attachment reference even when diagnostics are excluded (H5-11).
+    var finalReportText: String {
+        let attachedPublic = includeDocument && shareAttachment ? uploadedAttachment : nil
+        let attachedPrivate = includeDocument && !shareAttachment ? uploadedAttachmentReference : nil
+        let privateText = attachedPrivate.flatMap { value -> String? in
+            guard value.hasPrefix("FM-"), value.utf8.count == 67,
+                  value.dropFirst(3).utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+            return "Attachment reference: \(value) (private; maintainers only)\n\n"
+        } ?? ""
+        let attachmentPrefix = !privateText.isEmpty
+            ? privateText
+            : attachedPublic.map { "[Download reproduction ZIP](\($0.absoluteString))\n\n" } ?? ""
+        let header: String
+        if incident.kind == .general {
+            header = "Incident: \(incident.id.uuidString)\n"
+        } else {
+            header = "Operation: \(incident.kind.rawValue)\nObserved result: \(incident.displayTitle)\nIncident: \(incident.id.uuidString)\n"
+        }
+        return attachmentPrefix + header + notes + (includeDiagnostics ? "\n\n" + diagnosticsText : "")
+    }
 }
 
 /// App-owned errors share collection, recovery controls and a single feedback route.
@@ -150,7 +186,11 @@ enum ErrorFeedback {
                     return (existing, true)
                 }
                 existing.includeDiagnostics = existing.includeDiagnostics && incoming.includeDiagnostics
-                existing.includeDocument = existing.includeDocument && incoming.includeDocument
+                if incoming.hasExplicitIncludeDocumentChoice {
+                    existing.includeDocument = existing.includeDocument && incoming.includeDocument
+                } else if existing.materialContext?.document == nil {
+                    existing.includeDocument = incoming.includeDocument
+                }
                 if existing.notes.isEmpty { existing.notes = incoming.notes }
                 if existing.customDiagnostics == nil { existing.customDiagnostics = incoming.customDiagnostics }
                 if existing.materialContext == nil && incoming.materialContext != nil {
@@ -188,12 +228,17 @@ enum ErrorFeedback {
     static var preferenceProvider: () -> AppearancePreference = { .shared }
 
     @discardableResult static func capture(_ kind: FailureKind, error: Error? = nil,
-                                          phase: IncidentPhase = .failed, scope: UUID? = nil, reason: IncidentReason? = nil, targetVersion: String? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil) -> ErrorIncident {
+                                          phase: IncidentPhase = .failed, scope: UUID? = nil, reason: IncidentReason? = nil, targetVersion: String? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil, settingsOverrides: [String: Any] = [:]) -> ErrorIncident {
         let source: IncidentSource = Bundle.main.bundleIdentifier == "com.xykong.Markdown.QuickLook" ? .quicklook : .app
-        var environment = DiagnosticEnvironment.current()
-        if let targetVersion { environment["targetVersion"] = targetVersion }
+        // Resolve injected preferences BEFORE capturing environment so isolated tests never read AppearancePreference.shared (B5-35).
         let preferences = preferenceProvider()
-        let allSettings = DiagnosticSettings.sanitize(preferences.diagnosticSettings)
+        var environment = DiagnosticEnvironment.current(languagePreference: preferences.uiLanguage)
+        if let targetVersion { environment["targetVersion"] = targetVersion }
+        var rawSettings = preferences.diagnosticSettings
+        for (key, value) in settingsOverrides {
+            rawSettings[key] = value
+        }
+        let allSettings = DiagnosticSettings.sanitize(rawSettings)
         let settings = [.attribution, .update, .browser, .link, .fileRead, .fileTooLarge].contains(kind)
             ? allSettings.filter { $0.key == "uiLanguage" } : allSettings
         var incident = ErrorIncident(kind: kind, source: source, phase: phase, scope: scope, error: error,
@@ -324,7 +369,6 @@ enum ErrorFeedback {
             let draft = IncidentDraft(freshIncident)
             draft.includeDiagnostics = request.includeDiagnostics
             draft.notes = request.notes
-            draft.includeDocument = request.includeDocument ?? true
             if let transferToken = request.transferToken,
                let transfer = try? IncidentDocumentTransfer.consume(token: transferToken, in: handoffDirectory),
                transfer.request.incident.id == request.incident.id {
@@ -336,6 +380,8 @@ enum ErrorFeedback {
                     displayName: transfer.displayName
                 )
             }
+            // Only enable document attachment by default when actual document material was transferred (S5-26).
+            draft.includeDocument = (draft.materialContext?.document != nil) && (request.includeDocument ?? true)
             if request.materialReview == true {
                 if draft.materialContext == nil {
                     draft.materialContext = FeedbackMaterialContext(document: nil, sample: request.sample, originalURL: nil, provenance: "user-reviewed-fragment", mode: "sample")
@@ -426,7 +472,13 @@ enum ErrorFeedback {
         }
         let controller = IncidentReportWindow(draft: draft)
         windows[draft.incident.id] = controller
-        controller.onClose = { windows.removeValue(forKey: draft.incident.id) }
+        controller.onClose = {
+            windows.removeValue(forKey: draft.incident.id)
+            // Evict drafts that were already popped past the 100-entry bound while their window remained open (S5-30).
+            if !draftOrder.contains(draft.incident.id) {
+                drafts.removeValue(forKey: draft.incident.id)
+            }
+        }
         controller.updateStatus(failed: failed)
         if bringForward { controller.showWindow(nil); NSApp.activate(ignoringOtherApps: true); controller.window?.makeKeyAndOrderFront(nil) }
     }
@@ -440,6 +492,12 @@ enum ErrorFeedback {
     static var registeredWindowCountForTesting: Int {
         windows.count
     }
+    static func cachedDraftCountForTesting() -> Int {
+        drafts.count
+    }
+    static func hasCachedDraftForTesting(incidentID: UUID) -> Bool {
+        drafts[incidentID] != nil
+    }
 }
 
 final class RendererErrorRegistry {
@@ -452,6 +510,8 @@ final class RendererErrorRegistry {
     private var evictedOrder: [String] = []
     var sourceContext: (() -> (String, URL?)?)?
     var sourceLineOffset: (() -> Int)?
+    var sourceVirtualWrapperLines: (() -> (leading: Int, trailing: Int))?
+    var captureSettingsOverrides: (() -> [String: Any])?
     private var contexts: [String: FeedbackMaterialContext] = [:]
     func beginDocument() -> String {
         scope = UUID()
@@ -462,13 +522,23 @@ final class RendererErrorRegistry {
         contexts.removeAll()
         sourceContext = nil
         sourceLineOffset = nil
+        sourceVirtualWrapperLines = nil
+        captureSettingsOverrides = nil
         return scope.uuidString
     }
     func nativeFailure(_ kind: FailureKind, error: Error? = nil, reason: IncidentReason? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil) -> ErrorIncident {
         let key = "native:" + kind.rawValue + ":" + (reason?.rawValue ?? "none") + ":" + (renderingBlocker?.rawValue ?? "none") + ":" + (stage ?? "none")
         let codes = ErrorIncident(kind: kind, source: .app, error: error).codes
         if let existing = incidents[key], existing.codes == codes { return existing }
-        let incident = ErrorFeedback.capture(kind, error: error, scope: scope, reason: reason, renderingBlocker: renderingBlocker, stage: stage)
+        let incident = ErrorFeedback.capture(
+            kind,
+            error: error,
+            scope: scope,
+            reason: reason,
+            renderingBlocker: renderingBlocker,
+            stage: stage,
+            settingsOverrides: captureSettingsOverrides?() ?? [:]
+        )
         incidents[key] = incident
         return incident
     }
@@ -485,12 +555,26 @@ final class RendererErrorRegistry {
             }
             contexts.removeValue(forKey: oldest)
         }
-        let incident = ErrorFeedback.capture(kind, scope: scope, reason: reason)
+        let incident = ErrorFeedback.capture(
+            kind,
+            scope: scope,
+            reason: reason,
+            settingsOverrides: captureSettingsOverrides?() ?? [:]
+        )
         incidents[id] = incident
         rendererOrder.append(id)
         if let (document, url) = sourceContext?() {
             let offset = sourceLineOffset?() ?? 0
-            contexts[id] = FeedbackMaterialContext.captured(document: document, url: url, first: lineStart, last: lineEnd, startLineOffset: offset)
+            let wrapper = sourceVirtualWrapperLines?() ?? (leading: 0, trailing: 0)
+            contexts[id] = FeedbackMaterialContext.captured(
+                document: document,
+                url: url,
+                first: lineStart,
+                last: lineEnd,
+                startLineOffset: offset,
+                virtualWrapperLeadingLines: wrapper.leading,
+                virtualWrapperTrailingLines: wrapper.trailing
+            )
         }
         return incident
     }

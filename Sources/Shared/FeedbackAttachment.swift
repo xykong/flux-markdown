@@ -456,11 +456,21 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         if let uploadState { return uploadState }
         return receipt != nil ? .uploaded : .uncertain
     }
+    /// User-facing upload state: treats persisted `.uploading` jobs with no live upload task
+    /// in the current process (e.g. after crash/restart) as `.uncertain` instead of falsely
+    /// claiming an upload is still in progress (S5-29).
+    var displayUploadState: UploadState {
+        let state = effectiveUploadState
+        if state == .uploading && !FeedbackAttachmentCoordinator.isUploadActivelyRunning(incident: incident.id, key: key) {
+            return .uncertain
+        }
+        return state
+    }
     var effectiveRevision: Int { revision ?? 1 }
     var effectiveMode: String { mode ?? "document" }
 
     var statusLabelKey: String {
-        switch effectiveUploadState {
+        switch displayUploadState {
         case .staged:
             return "Staged locally (not uploaded)"
         case .uploading:
@@ -1176,6 +1186,25 @@ actor FeedbackAttachmentCoordinator {
         beforeStagedRemoveHook = hook
     }
 
+    private static let activeUploadsLock = NSLock()
+    private static var activeUploadTokens = Set<String>()
+
+    static func isUploadActivelyRunning(incident: UUID, key: String) -> Bool {
+        activeUploadsLock.lock()
+        defer { activeUploadsLock.unlock() }
+        return activeUploadTokens.contains("\(incident.uuidString):\(key)")
+    }
+
+    private static func markUploadActive(_ token: String, active: Bool) {
+        activeUploadsLock.lock()
+        if active {
+            activeUploadTokens.insert(token)
+        } else {
+            activeUploadTokens.remove(token)
+        }
+        activeUploadsLock.unlock()
+    }
+
     static func currentRevocationGeneration(for incident: UUID) -> UInt64 {
         revocationGenLock.lock()
         defer { revocationGenLock.unlock() }
@@ -1259,6 +1288,10 @@ actor FeedbackAttachmentCoordinator {
                 throw FeedbackAttachmentError.busy
             }
         }
+
+        let activeUploadToken = "\(incident.uuidString):\(expectedKey)"
+        Self.markUploadActive(activeUploadToken, active: true)
+        defer { Self.markUploadActive(activeUploadToken, active: false) }
 
         do {
             let receipt = try await client.upload(bytes, incident: job.incident.id, key: job.key, sharePublic: sharePublic)

@@ -38,10 +38,15 @@ enum DiagnosticSettings {
             return enumValue(raw, allowed: ["rich-text", "markdown", "plain-text"])
         case "codeHighlightTheme":
             return enumValue(raw, allowed: ["default", "github", "monokai", "atom-one-dark"])
-        case "baseFontSize", "finderPaneFontSize":
+        case "baseFontSize":
             guard let number = raw as? NSNumber,
                   CFGetTypeID(number) != CFBooleanGetTypeID(),
-                  number.doubleValue.isFinite, (8...72).contains(number.doubleValue) else { return "invalid" }
+                  number.doubleValue.isFinite, ErrorIncident.baseFontSizeRange.contains(number.doubleValue) else { return "invalid" }
+            return String(format: "%g", locale: Locale(identifier: "en_US_POSIX"), number.doubleValue)
+        case "finderPaneFontSize":
+            guard let number = raw as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue.isFinite, ErrorIncident.finderPaneFontSizeRange.contains(number.doubleValue) else { return "invalid" }
             return String(format: "%g", locale: Locale(identifier: "en_US_POSIX"), number.doubleValue)
         default:
             guard defaults[key] != nil, let number = raw as? NSNumber,
@@ -223,9 +228,18 @@ final class SettingsHistoryStore {
         }
     }
 
+    /// Returns a consistent in-memory snapshot merging any pending debounced slider edits
+    /// without forcing synchronous disk I/O or breaking slider coalescing (H5-13).
     func snapshot() -> SettingsHistorySnapshot {
-        flush()
-        return queue.sync { state }
+        queue.sync {
+            var copy = state
+            if !pending.isEmpty {
+                copy.events.append(contentsOf: pending.values.filter { $0.oldValue != $0.newValue })
+                copy.events.sort { $0.date < $1.date }
+                copy.events = Array(copy.events.suffix(200))
+            }
+            return copy
+        }
     }
 
     @discardableResult
@@ -330,7 +344,7 @@ enum DiagnosticEnvironment {
         return (domain?["AppleLanguages"] as? [String])?.prefix(20).joined(separator: ",") ?? "none"
     }
 
-    static func current(defaults: UserDefaults = .standard, bundle: Bundle = .main) -> [String: String] {
+    static func current(defaults: UserDefaults = .standard, bundle: Bundle = .main, languagePreference: String? = nil) -> [String: String] {
         func list(_ strings: [String]?) -> String { strings?.prefix(20).joined(separator: ",") ?? "none" }
         let appDomain = bundle.bundleIdentifier.flatMap { defaults.persistentDomain(forName: $0) } ?? [:]
         let os = ProcessInfo.processInfo.operatingSystemVersion
@@ -343,6 +357,7 @@ enum DiagnosticEnvironment {
         #else
         let architecture = "x86_64"
         #endif
+        let resolvedLang = languagePreference ?? AppearancePreference.shared.uiLanguage
         return sanitize([
             "appVersion": DisplayVersion.text(in: bundle) ?? "unknown",
             "appBuild": bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
@@ -353,7 +368,7 @@ enum DiagnosticEnvironment {
             "preferredLanguages": list(Locale.preferredLanguages),
             "bundleLocalizations": list(bundle.localizations), "bundlePreferred": list(bundle.preferredLocalizations),
             "activeLanguage": LocalizationManager.activeLanguage ?? "bundle-default",
-            "languagePreference": AppearancePreference.shared.uiLanguage
+            "languagePreference": resolvedLang
         ])
     }
 }

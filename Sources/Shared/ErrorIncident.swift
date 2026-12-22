@@ -8,7 +8,7 @@ enum IncidentPhase: String, Codable { case started, failed, completed, timeout }
 enum FailureKind: String, Codable, CaseIterable {
     case general
     case diagramExport, attribution, copy, usageSettings, update, relaunch, fileRead, fileTooLarge, reload, exportHTML, exportPDF, renderer, rendererResources, source
-    case mermaid, typst, graphviz, vega, math, search, quickLook, images, previewLimit, previewLimitBeyondApp, link, browser
+    case diagram, mermaid, typst, graphviz, vega, math, search, quickLook, images, previewLimit, previewLimitBeyondApp, link, browser
 
     var title: String {
         switch self {
@@ -25,7 +25,7 @@ enum FailureKind: String, Codable, CaseIterable {
         case .exportHTML, .exportPDF: return "Export could not be completed"
         case .rendererResources: return "Preview could not start"
         case .renderer, .source: return "Document could not be displayed"
-        case .mermaid, .typst, .graphviz, .vega, .math: return "This diagram or formula could not be displayed"
+        case .diagram, .mermaid, .typst, .graphviz, .vega, .math: return "This diagram or formula could not be displayed"
         case .search: return "Search could not be completed"
         case .quickLook: return "Quick Look could not complete this operation"
         case .images: return "Some images could not be displayed"
@@ -49,7 +49,7 @@ enum FailureKind: String, Codable, CaseIterable {
         case .exportHTML, .exportPDF: return "Try exporting again and choose another writable folder."
         case .rendererResources: return "Download and reinstall FluxMarkdown, or open the document in your editor."
         case .renderer, .source: return "Try reloading the preview, or open the document in your editor."
-        case .mermaid, .typst, .graphviz, .vega, .math: return "Check the source syntax in your editor. The rest of the document is still available."
+        case .diagram, .mermaid, .typst, .graphviz, .vega, .math: return "Check the source syntax in your editor. The rest of the document is still available."
         case .search: return "Check the search expression, or open the document in FluxMarkdown and press Command-F."
         case .quickLook: return "Open the document in FluxMarkdown. You can also run Repair Quick Look from the Help menu."
         case .images: return "Open the document in FluxMarkdown to read beyond the preview limits."
@@ -141,10 +141,13 @@ struct ErrorIncident: Codable {
         "preference-save", "relaunch",
         "usage-enable", "usage-disable",
         "signature-launch", "signature-timeout", "signature-invalid",
+        "launchservices", "launchservices-launch", "launchservices-timeout",
+        "preview-order", "editor-restore", "editor-restore-unconfirmed",
         "pluginkit-add", "pluginkit-use", "qlmanage-reset",
         "validate-input", "read-input", "load-renderer", "render-markdown",
         "prepare-export", "print-pdf", "commit-pdf", "timeout",
-        "export-diagram", "export-image", "export-timeout"
+        "export-diagram", "export-image", "export-timeout",
+        "open-document", "open-download-page", "copy-download-link"
     ]
 
     init(kind: FailureKind, source: IncidentSource, phase: IncidentPhase = .failed, scope: UUID? = nil,
@@ -209,10 +212,14 @@ struct ErrorIncident: Codable {
             }
         }
     }
+    static let baseFontSizeRange: ClosedRange<Double> = 10...32
+    static let finderPaneFontSizeRange: ClosedRange<Double> = 9...24
+
     static func cleanSettings(_ values: [String: String]) -> [String: String] {
         values.filter { key, value in
             switch key {
-            case "baseFontSize", "finderPaneFontSize": return Double(value).map { $0.isFinite && (8...72).contains($0) } ?? false
+            case "baseFontSize": return Double(value).map { $0.isFinite && Self.baseFontSizeRange.contains($0) } ?? false
+            case "finderPaneFontSize": return Double(value).map { $0.isFinite && Self.finderPaneFontSizeRange.contains($0) } ?? false
             case "enableMermaid", "enableKatex", "enableEmoji", "enableTypst", "showLineNumbers", "showCopyButtons", "collapseBlockquotesByDefault": return ["true", "false"].contains(value)
             case "preferredAppearanceMode": return ["system", "light", "dark"].contains(value)
             case "uiLanguage": return ["system", "en", "zh-Hans", "zh", "de", "fr", "es", "ar"].contains(value)
@@ -257,7 +264,7 @@ struct ErrorIncident: Codable {
         if let renderingBlocker {
             switch renderingBlocker {
             case .math: return FailureKind.math.guidance
-            case .mermaid: return FailureKind.mermaid.guidance
+            case .diagram, .mermaid, .typst, .graphviz, .vega: return FailureKind.diagram.guidance
             case .images: return "Some images could not be loaded for export. Choose the image folder or check the image paths, then try again."
             case .renderer: return "Export preparation timed out while waiting for the page to finish rendering. Try exporting again."
             default: break
@@ -268,7 +275,7 @@ struct ErrorIncident: Codable {
     }
 
     var isValid: Bool {
-        (renderingBlocker == nil || ([.math, .mermaid, .images, .renderer].contains(renderingBlocker!) && [.exportHTML, .exportPDF].contains(kind))) &&
+        (renderingBlocker == nil || ([.math, .diagram, .mermaid, .typst, .graphviz, .vega, .images, .renderer].contains(renderingBlocker!) && [.exportHTML, .exportPDF].contains(kind))) &&
         (stage == nil || Self.allowedStages.contains(stage!)) &&
         schema == 1 && (-62135596800...253402300799).contains(date.timeIntervalSince1970) && codes.count <= 8 && steps.count <= 12 &&
         (quickLookCheck?.isValid ?? true) && (updateSession?.isValid ?? true) && settingChanges.count <= 5 && settingChanges.allSatisfy(\.isValid) &&

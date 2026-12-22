@@ -50,6 +50,7 @@ final class UsageTelemetrySession {
     private var lastTick = ProcessInfo.processInfo.systemUptime
     private var lastSecond: Int = 0
     private var pendingSeconds = 0
+    private var pendingSpans: [UsageTelemetryState.ActivitySpan] = []
     private var pendingDate = Date()
     private var generation = ""
     private weak var disclosureBanner: NSView?
@@ -82,8 +83,18 @@ final class UsageTelemetrySession {
     func simulateTickForTesting(seconds: Int = 1, now: Date = Date()) { sample(seconds: seconds, now: now) }
     deinit { flush(); timer?.invalidate() }
     private func flush() {
-        if pendingSeconds > 0 { telemetry.record(source: source, seconds: pendingSeconds, views: 0, installationID: generation, now: pendingDate) }
+        if pendingSeconds > 0 {
+            telemetry.record(
+                source: source,
+                seconds: pendingSeconds,
+                views: 0,
+                installationID: generation,
+                now: pendingDate,
+                spans: pendingSpans.isEmpty ? nil : pendingSpans
+            )
+        }
         pendingSeconds = 0
+        pendingSpans.removeAll(keepingCapacity: true)
     }
     private func tick() {
         let uptime = ProcessInfo.processInfo.systemUptime
@@ -101,10 +112,11 @@ final class UsageTelemetrySession {
         }
         let second = Int(now.timeIntervalSince1970)
         if seconds > 0 { guard second != lastSecond else { return }; lastSecond = second }
-        guard let state = telemetry.readSnapshot() else { pendingSeconds = 0; return }
-        if generation != state.installationID { pendingSeconds = 0; counted = false; generation = state.installationID }
+        guard let state = telemetry.readSnapshot() else { pendingSeconds = 0; pendingSpans.removeAll(keepingCapacity: true); return }
+        if generation != state.installationID { pendingSeconds = 0; pendingSpans.removeAll(keepingCapacity: true); counted = false; generation = state.installationID }
         guard state.enabled else {
             pendingSeconds = 0
+            pendingSpans.removeAll(keepingCapacity: true)
             disclosureBanner?.removeFromSuperview()
             disclosureBanner = nil
             return
@@ -114,7 +126,18 @@ final class UsageTelemetrySession {
             disclose(in: view)
         }
         if UsageTelemetryState.day(now) != UsageTelemetryState.day(pendingDate) { flush() }
-        pendingDate = now; pendingSeconds += seconds
+        pendingDate = now
+        if seconds > 0 {
+            let endSec = Int64(second) + 1
+            let startSec = endSec - Int64(seconds)
+            if let last = pendingSpans.last, startSec <= last.end && endSec >= last.start {
+                pendingSpans[pendingSpans.count - 1].start = min(last.start, startSec)
+                pendingSpans[pendingSpans.count - 1].end = max(last.end, endSec)
+            } else {
+                pendingSpans.append(UsageTelemetryState.ActivitySpan(start: startSec, end: endSec))
+            }
+            pendingSeconds += seconds
+        }
         if !counted { telemetry.record(source: source, seconds: 0, views: 1, installationID: generation, now: now); counted = true }
         if pendingSeconds >= 15 { flush() }
     }

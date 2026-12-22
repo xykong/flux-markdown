@@ -1044,6 +1044,8 @@ struct WindowStartFinder {
 
 /// Counts lines and tracks top-level fenced code blocks in bytes fed in chunks.
 /// Fences inside list items or block quotes are not recognised.
+/// Recognizes LF (`\n`), CRLF (`\r\n`), and bare CR (`\r`) line endings uniformly (S5-09),
+/// and validates that backtick fence info strings contain no backticks (S5-10).
 struct MarkdownLineScanner {
     private(set) var offset: UInt64 = 0
     private(set) var line = 0
@@ -1056,7 +1058,54 @@ struct MarkdownLineScanner {
     private var markerByte: UInt8 = 0
     private var run = 0
     private var trailing = false
+    private var infoHasBacktick = false
     private var blank = true
+    private var pendingCR = false
+    private var pendingCROffset: UInt64 = 0
+
+    private mutating func closeCurrentLine(nextOffset: UInt64) -> Bool {
+        if run >= 3 {
+            if !inFence {
+                let validOpener = (markerByte != 0x60) || !infoHasBacktick
+                if validOpener {
+                    inFence = true
+                    fenceByte = markerByte
+                    fenceLength = run
+                }
+            } else if markerByte == fenceByte && run >= fenceLength && !trailing {
+                inFence = false
+            }
+        }
+        let wasBlank = blank
+        line += 1
+        phase = 0; leading = 0; markerByte = 0; run = 0; trailing = false; infoHasBacktick = false; blank = true
+        offset = nextOffset
+        return wasBlank
+    }
+
+    private mutating func consumeNonNewlineByte(_ byte: UInt8) {
+        let space = byte == 0x20 || byte == 0x09
+        if !space { blank = false }
+        switch phase {
+        case 0:
+            if byte == 0x20 && leading < 3 { leading += 1 }
+            else if byte == 0x60 || byte == 0x7E { phase = 1; markerByte = byte; run = 1 }
+            else { phase = 3 }
+        case 1:
+            if byte == markerByte {
+                run += 1
+            } else {
+                phase = 2
+                if !space { trailing = true }
+                if byte == 0x60 { infoHasBacktick = true }
+            }
+        case 2:
+            if !space { trailing = true }
+            if byte == 0x60 { infoHasBacktick = true }
+        default:
+            break
+        }
+    }
 
     /// Feeds bytes. After each newline, `lineEnded` receives the next line's start,
     /// whether the ended line was blank, the lines completed and whether a fence is
@@ -1072,80 +1121,100 @@ struct MarkdownLineScanner {
         let start = offset
         var index = 0
         while index < bytes.count {
-            // Once a line is known not to matter, jump to its end.
-            if !blank && (phase == 3 || (phase == 2 && trailing)) {
-                guard let newline = memchr(base + index, 0x0A, bytes.count - index) else { break }
-                index = base.distance(to: UnsafeRawPointer(newline))
+            if !pendingCR && !blank && (phase == 3 || (phase == 2 && trailing && (inFence || markerByte != 0x60 || infoHasBacktick))) {
+                let remaining = bytes.count - index
+                let lfPtr = memchr(base + index, 0x0A, remaining)
+                let lfDist = lfPtr.map { base.distance(to: UnsafeRawPointer($0)) } ?? bytes.count
+                let crSearchLen = lfDist - index
+                let crPtr = crSearchLen > 0 ? memchr(base + index, 0x0D, crSearchLen) : nil
+                let nextBreak = crPtr.map { base.distance(to: UnsafeRawPointer($0)) } ?? lfDist
+                if nextBreak >= bytes.count { break }
+                index = nextBreak
             }
             let byte = bytes[index]
             index += 1
-            if byte == 0x0A {
-                if run >= 3 {
-                    if !inFence { inFence = true; fenceByte = markerByte; fenceLength = run }
-                    else if markerByte == fenceByte && run >= fenceLength && !trailing { inFence = false }
+            let byteEndOffset = start + UInt64(index)
+
+            if pendingCR {
+                pendingCR = false
+                if byte == 0x0A {
+                    let wasBlank = closeCurrentLine(nextOffset: byteEndOffset)
+                    let snapshot = self
+                    if lineEnded(snapshot, wasBlank) { return true }
+                    continue
                 }
-                let wasBlank = blank
-                line += 1
-                phase = 0; leading = 0; markerByte = 0; run = 0; trailing = false; blank = true
-                offset = start + UInt64(index)
+                let wasBlank = closeCurrentLine(nextOffset: pendingCROffset)
+                let snapshot = self
+                if lineEnded(snapshot, wasBlank) { return true }
+            }
+
+            if byte == 0x0D {
+                pendingCR = true
+                pendingCROffset = byteEndOffset
+                offset = byteEndOffset
+                continue
+            }
+            if byte == 0x0A {
+                let wasBlank = closeCurrentLine(nextOffset: byteEndOffset)
                 let snapshot = self
                 if lineEnded(snapshot, wasBlank) { return true }
                 continue
             }
-            let space = byte == 0x20 || byte == 0x09 || byte == 0x0D
-            if !space { blank = false }
-            switch phase {
-            case 0:
-                if byte == 0x20 && leading < 3 { leading += 1 }
-                else if byte == 0x60 || byte == 0x7E { phase = 1; markerByte = byte; run = 1 }
-                else { phase = 3 }
-            case 1:
-                if byte == markerByte { run += 1 } else { phase = 2; if !space { trailing = true } }
-            case 2:
-                if !space { trailing = true }
-            default:
-                break
-            }
+            consumeNonNewlineByte(byte)
         }
         offset = start + UInt64(bytes.count)
         return false
     }
 
+    /// Flushes a trailing bare CR at EOF so final line counts and fence state stay exact.
+    @discardableResult
+    mutating func finishWithSnapshot(lineEnded: (_ state: MarkdownLineScanner, _ wasBlank: Bool) -> Bool) -> Bool {
+        guard pendingCR else { return false }
+        pendingCR = false
+        let wasBlank = closeCurrentLine(nextOffset: pendingCROffset)
+        let snapshot = self
+        return lineEnded(snapshot, wasBlank)
+    }
+
     /// Feeds one decoded fixed-width UTF-16/UTF-32 unit with its exact post-unit file byte offset
-    /// through the same top-level fence and blank-line state machine as the UTF-8 scanner (S2-16).
+    /// through the same top-level fence and blank-line state machine as the UTF-8 scanner (S2-16, S5-09, S5-10).
     mutating func feedFixedWidthScalar(
         _ scalar: UInt32,
         nextByteOffset: UInt64,
         lineEnded: (_ next: UInt64, _ wasBlank: Bool, _ lines: Int, _ inFence: Bool) -> Bool
     ) -> Bool {
-        if scalar == 0x0A {
-            if run >= 3 {
-                if !inFence { inFence = true; fenceByte = markerByte; fenceLength = run }
-                else if markerByte == fenceByte && run >= fenceLength && !trailing { inFence = false }
+        if pendingCR {
+            pendingCR = false
+            if scalar == 0x0A {
+                let wasBlank = closeCurrentLine(nextOffset: nextByteOffset)
+                return lineEnded(offset, wasBlank, line, inFence)
             }
-            let wasBlank = blank
-            line += 1
-            phase = 0; leading = 0; markerByte = 0; run = 0; trailing = false; blank = true
+            let wasBlank = closeCurrentLine(nextOffset: pendingCROffset)
+            if lineEnded(offset, wasBlank, line, inFence) { return true }
+        }
+        if scalar == 0x0D {
+            pendingCR = true
+            pendingCROffset = nextByteOffset
             offset = nextByteOffset
+            return false
+        }
+        if scalar == 0x0A {
+            let wasBlank = closeCurrentLine(nextOffset: nextByteOffset)
             return lineEnded(offset, wasBlank, line, inFence)
         }
         let byte: UInt8 = scalar <= 0x7F ? UInt8(scalar) : 0x78
-        let space = byte == 0x20 || byte == 0x09 || byte == 0x0D
-        if !space { blank = false }
-        switch phase {
-        case 0:
-            if byte == 0x20 && leading < 3 { leading += 1 }
-            else if byte == 0x60 || byte == 0x7E { phase = 1; markerByte = byte; run = 1 }
-            else { phase = 3 }
-        case 1:
-            if byte == markerByte { run += 1 } else { phase = 2; if !space { trailing = true } }
-        case 2:
-            if !space { trailing = true }
-        default:
-            break
-        }
+        consumeNonNewlineByte(byte)
         offset = nextByteOffset
         return false
+    }
+
+    @discardableResult
+    mutating func finishFixedWidth(
+        lineEnded: (_ next: UInt64, _ wasBlank: Bool, _ lines: Int, _ inFence: Bool) -> Bool
+    ) -> Bool {
+        finishWithSnapshot { state, wasBlank in
+            lineEnded(state.offset, wasBlank, state.line, state.inFence)
+        }
     }
 }
 
@@ -1398,6 +1467,15 @@ enum PreviewFileReader {
             }
             if !more { break }
         }
+        if finder.safe == nil {
+            _ = scanner.finishWithSnapshot { state, wasBlank in
+                if state.offset <= cut {
+                    lastBeforeCutScanner = state
+                    lastBeforeCutWasBlank = wasBlank
+                }
+                return finder.lineEnded(next: state.offset, wasBlank: wasBlank, lines: state.line, inFence: state.inFence)
+            }
+        }
         var chosen: (byte: UInt64, line: Int) = cut == 0 ? (0, 0) : finder.start ?? (cut, -1)
         let cutMidLine = chosen.line < 0
         if cutMidLine {
@@ -1532,6 +1610,11 @@ enum PreviewFileReader {
             pos += UInt64(usable)
             bytesScanned += UInt64(usable)
             if stopped || usable < toRead { break }
+        }
+        if finder.safe == nil {
+            _ = scanner.finishFixedWidth { next, wasBlank, lines, inFence in
+                finder.lineEnded(next: next, wasBlank: wasBlank, lines: lines, inFence: inFence)
+            }
         }
 
         // Handle start-of-file / exact-BOM boundary or mid-line cut fallback with UTF-16 surrogate alignment.

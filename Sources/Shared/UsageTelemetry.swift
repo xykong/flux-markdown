@@ -265,16 +265,34 @@ final class UsageTelemetry {
         }
         return saved
     }
-    func record(source: String, seconds: Int, views: Int, installationID: String, now: Date = Date()) {
+    func record(
+        source: String,
+        seconds: Int,
+        views: Int,
+        installationID: String,
+        now: Date = Date(),
+        spans: [UsageTelemetryState.ActivitySpan]? = nil
+    ) {
         let bundle = Bundle.main
         let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
         let os = ProcessInfo.processInfo.operatingSystemVersion
         queue.async {
             self.transaction { state in
                 guard state.enabled, state.installationID == installationID else { return }
-                let previous = state.activityEnd[source] ?? now.addingTimeInterval(-Double(seconds))
-                let duration = max(0, min(seconds, Int(now.timeIntervalSince(previous).rounded())))
-                if seconds > 0 { state.activityEnd[source] = max(previous, now) }
+                let duration: Int
+                if let spans, !spans.isEmpty {
+                    duration = state.consumeNewlyCoveredSeconds(source: source, spans: spans, at: now)
+                } else if seconds > 0 {
+                    let endSec = Int64(now.timeIntervalSince1970.rounded(.down))
+                    let startSec = endSec - Int64(seconds)
+                    duration = state.consumeNewlyCoveredSeconds(
+                        source: source,
+                        spans: [UsageTelemetryState.ActivitySpan(start: startSec, end: endSec)],
+                        at: now
+                    )
+                } else {
+                    duration = 0
+                }
                 state.record(source: source, version: version, os: "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)", at: now, seconds: duration, views: views)
             }
             if Bundle.main.bundleURL.pathExtension == "appex" {

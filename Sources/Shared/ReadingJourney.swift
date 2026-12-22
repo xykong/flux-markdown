@@ -3,6 +3,11 @@ import WebKit
 import CryptoKit
 import Combine
 
+enum ReadingViewMode: String, Codable, Equatable {
+    case preview
+    case source
+}
+
 struct ReadingSnapshot: Codable, Equatable {
     var id: String
     var hash: String
@@ -11,6 +16,7 @@ struct ReadingSnapshot: Codable, Equatable {
     var scrollY: Double
     var zoom: Double
     var sourceLine: Int?
+    var mode: ReadingViewMode?
     static let initial = ReadingSnapshot(id:"", hash:"", index:0, top:0, scrollY:0, zoom:1)
     var valid: Bool {
         let validLine = sourceLine.map { (1...10_000_000).contains($0) } ?? true
@@ -18,7 +24,7 @@ struct ReadingSnapshot: Codable, Equatable {
     }
     init?(body: Any) {
         let requiredKeys = Set(["id","hash","index","top","scrollY","zoom"])
-        let allowedKeys = requiredKeys.union(["sourceLine"])
+        let allowedKeys = requiredKeys.union(["sourceLine", "mode"])
         guard let value=body as? [String:Any],
               requiredKeys.isSubset(of: value.keys),
               Set(value.keys).isSubset(of: allowedKeys),
@@ -26,12 +32,13 @@ struct ReadingSnapshot: Codable, Equatable {
               let decoded=try? JSONDecoder().decode(Self.self,from:data), decoded.valid else {return nil}
         self=decoded
     }
-    init(id:String,hash:String,index:Int,top:Double,scrollY:Double,zoom:Double,sourceLine:Int? = nil) {
-        self.id=id;self.hash=hash;self.index=index;self.top=top;self.scrollY=scrollY;self.zoom=zoom;self.sourceLine=sourceLine
+    init(id:String,hash:String,index:Int,top:Double,scrollY:Double,zoom:Double,sourceLine:Int? = nil,mode:ReadingViewMode? = nil) {
+        self.id=id;self.hash=hash;self.index=index;self.top=top;self.scrollY=scrollY;self.zoom=zoom;self.sourceLine=sourceLine;self.mode=mode
     }
     var object: [String:Any] {
         var dict: [String:Any] = ["id":id,"hash":hash,"index":index,"top":top,"scrollY":scrollY,"zoom":zoom]
         if let sourceLine { dict["sourceLine"] = sourceLine }
+        if let mode { dict["mode"] = mode.rawValue }
         return dict
     }
 }

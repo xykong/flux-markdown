@@ -1,8 +1,28 @@
 import Foundation
 
+enum DiagramBlockerEngine: String, Codable, Equatable {
+    case mermaid
+    case vega
+    case graphviz
+    case typst
+
+    var failureKind: FailureKind {
+        switch self {
+        case .mermaid: return .mermaid
+        case .vega: return .vega
+        case .graphviz: return .graphviz
+        case .typst: return .typst
+        }
+    }
+
+    static func failureKind(for engine: DiagramBlockerEngine?) -> FailureKind {
+        engine?.failureKind ?? .diagram
+    }
+}
+
 enum RendererExportFailure: Error {
     case mathematics
-    case diagram
+    case diagram(DiagramBlockerEngine?)
     case image
     case timeout
     case renderFailed
@@ -36,7 +56,7 @@ enum RendererExportPreparation: Equatable {
     case ready(html: String?)
     case readyPackage(HTMLExportPackage)
     case mathematics
-    case diagram
+    case diagram(engine: DiagramBlockerEngine?)
     case image
     case timeout
     case renderFailed
@@ -49,7 +69,16 @@ enum RendererExportPreparation: Equatable {
             return Set(body.keys) == ["status"] ? .mathematics : nil
         }
         if status == "diagram" {
-            return Set(body.keys) == ["status"] ? .diagram : nil
+            let keys = Set(body.keys)
+            if keys == ["status"] {
+                return .diagram(engine: nil)
+            }
+            if keys == ["status", "engine"],
+               let rawEngine = body["engine"] as? String,
+               let engine = DiagramBlockerEngine(rawValue: rawEngine) {
+                return .diagram(engine: engine)
+            }
+            return nil
         }
         if status == "image" {
             return Set(body.keys) == ["status"] ? .image : nil
@@ -199,10 +228,11 @@ enum HTMLExportAssembler {
         }
     }
 
-    /// Indexes all slot tokens in ONE linear UTF-8 traversal over `html`, enforcing:
-    /// 1. Every token occurs strictly once in the entire document (never duplicated in prose/code).
+    /// Indexes all slot tokens in ONE forward linear UTF-8 HTML scan (S5-22), enforcing:
+    /// 1. Every token occurs strictly once in the entire document (never duplicated in prose/code/comments/attributes).
     /// 2. Every occurrence is a complete quoted HTML attribute value matching the slot's declared
-    ///    attribute name AND enclosed inside a permitted image start tag (S2-26).
+    ///    attribute name AND enclosed inside a permitted image start tag — with NO distance limit
+    ///    between `<img` and `srcset` (even when preceded by a large inline SVG `src` data URI).
     /// Returns nil on any missing, duplicated, non-attribute, or wrong-tag/attribute occurrence.
     private static func indexUniqueAttributeTokens(
         in html: String,
@@ -218,9 +248,6 @@ enum HTMLExportAssembler {
             expectedAttributeByToken[slot.token] = slot.attribute.lowercased()
         }
 
-        // Compute longest common UTF-8 prefix across all tokens. Production tokens from
-        // `exportHTMLPackage()` always share `__FLUX_IMG_<nonce>_` (>= 24 bytes),
-        // letting us jump directly over non-matching spans in O(N) time.
         let tokenBytesList = tokens.map { Array($0.utf8) }
         var commonPrefix = tokenBytesList[0]
         for bytes in tokenBytesList.dropFirst() {
@@ -247,65 +274,133 @@ enum HTMLExportAssembler {
         @inline(__always) func isASCIIWS(_ b: UInt8) -> Bool {
             b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0C
         }
+        @inline(__always) func isASCIIAlpha(_ b: UInt8) -> Bool {
+            (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+        }
+        @inline(__always) func isTagNameChar(_ b: UInt8) -> Bool {
+            isASCIIAlpha(b) || (b >= 0x30 && b <= 0x39)
+        }
         @inline(__always) func isAttrChar(_ b: UInt8) -> Bool {
-            (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39)
-                || b == 0x2D || b == 0x5F || b == 0x3A
+            isTagNameChar(b) || b == 0x2D || b == 0x5F || b == 0x3A
+        }
+        @inline(__always) func lowerASCII(_ b: UInt8) -> UInt8 {
+            (b >= 0x41 && b <= 0x5A) ? (b + 32) : b
+        }
+        func matchesClosingRawTag(at pos: Int, tagBytes: [UInt8]) -> Bool {
+            guard pos + 2 + tagBytes.count < n,
+                  htmlBytes[pos] == 0x3C, htmlBytes[pos + 1] == 0x2F else { return false }
+            for idx in 0..<tagBytes.count {
+                if lowerASCII(htmlBytes[pos + 2 + idx]) != tagBytes[idx] { return false }
+            }
+            let after = htmlBytes[pos + 2 + tagBytes.count]
+            return after == 0x3E || isASCIIWS(after) || after == 0x2F
         }
 
-        func isValidQuotedAttributeBoundary(startByte: Int, endByte: Int, expectedAttribute: String) -> Bool {
-            guard startByte > 0, endByte < n else { return false }
-            let openQuote = htmlBytes[startByte - 1]
-            let closeQuote = htmlBytes[endByte]
-            guard (openQuote == 0x22 || openQuote == 0x27), closeQuote == openQuote else { return false }
-
-            // 1. Walk backwards across optional whitespace to '='.
-            var p = startByte - 2
-            while p >= 0 && isASCIIWS(htmlBytes[p]) { p -= 1 }
-            guard p >= 0 && htmlBytes[p] == 0x3D else { return false } // '='
-            p -= 1
-            while p >= 0 && isASCIIWS(htmlBytes[p]) { p -= 1 }
-
-            // 2. Read attribute name immediately before '=' and match declared slot attribute.
-            let attrEnd = p + 1
-            while p >= 0 && isAttrChar(htmlBytes[p]) { p -= 1 }
-            let attrStart = p + 1
-            guard attrEnd > attrStart, p >= 0, isASCIIWS(htmlBytes[p]) else { return false }
-            let attrName = String(decoding: htmlBytes[attrStart..<attrEnd], as: UTF8.self).lowercased()
-            guard attrName == expectedAttribute else { return false }
-
-            // 3. Walk backwards to enclosing unquoted start tag '<tagName ...' (rejecting any unquoted '>' before '<').
-            let allowedTags = permittedTags(forAttribute: expectedAttribute)
-            var inQuote: UInt8? = nil
-            var tagStart = -1
-            let minScan = max(0, attrStart - 65536)
-            var q = p
-            while q >= minScan {
-                let b = htmlBytes[q]
-                if let activeQuote = inQuote {
-                    if b == activeQuote { inQuote = nil }
+        // Pass 1: Forward O(N) HTML lexical scan collecting exact permitted quoted attribute spans
+        // keyed by value start byte offset. Handles arbitrarily large attributes (e.g. inline SVG
+        // data URIs exceeding 64 KiB) with zero backward distance caps.
+        var permittedValuesByStart: [Int: (endByte: Int, attrName: String, tagName: String)] = [:]
+        let styleCloseBytes: [UInt8] = Array("style".utf8)
+        let scriptCloseBytes: [UInt8] = Array("script".utf8)
+        var rawTextEndTag: [UInt8]? = nil
+        var pos = 0
+        while pos < n {
+            if (pos & 0xFFFF) == 0, shouldCancel?() == true { return nil }
+            if let rawEnd = rawTextEndTag {
+                if htmlBytes[pos] == 0x3C && matchesClosingRawTag(at: pos, tagBytes: rawEnd) {
+                    pos += 2 + rawEnd.count
+                    while pos < n && htmlBytes[pos] != 0x3E { pos += 1 }
+                    if pos < n { pos += 1 }
+                    rawTextEndTag = nil
                 } else {
-                    if b == 0x22 || b == 0x27 {
-                        inQuote = b
-                    } else if b == 0x3E { // unquoted '>' means we are outside any start tag (prose/code)
-                        return false
-                    } else if b == 0x3C { // '<'
-                        tagStart = q
+                    pos += 1
+                }
+                continue
+            }
+            if htmlBytes[pos] != 0x3C {
+                pos += 1
+                continue
+            }
+            // Comment `<!-- ... -->`
+            if pos + 3 < n && htmlBytes[pos + 1] == 0x21 && htmlBytes[pos + 2] == 0x2D && htmlBytes[pos + 3] == 0x2D {
+                pos += 4
+                while pos + 2 < n {
+                    if htmlBytes[pos] == 0x2D && htmlBytes[pos + 1] == 0x2D && htmlBytes[pos + 2] == 0x3E {
+                        pos += 3
                         break
                     }
+                    pos += 1
                 }
-                q -= 1
+                if pos + 2 >= n { pos = n }
+                continue
             }
-            guard tagStart >= 0, tagStart + 1 < attrStart else { return false }
-            let nameStart = tagStart + 1
+            // Start tag `<tagName ...>`
+            guard pos + 1 < n, isASCIIAlpha(htmlBytes[pos + 1]) else {
+                pos += 1
+                continue
+            }
+            let nameStart = pos + 1
             var nameEnd = nameStart
-            while nameEnd < attrStart && ((htmlBytes[nameEnd] >= 0x41 && htmlBytes[nameEnd] <= 0x5A)
-                || (htmlBytes[nameEnd] >= 0x61 && htmlBytes[nameEnd] <= 0x7A)
-                || (htmlBytes[nameEnd] >= 0x30 && htmlBytes[nameEnd] <= 0x39)) {
-                nameEnd += 1
-            }
-            guard nameEnd > nameStart, nameEnd < attrStart, isASCIIWS(htmlBytes[nameEnd]) else { return false }
+            while nameEnd < n && isTagNameChar(htmlBytes[nameEnd]) { nameEnd += 1 }
             let tagName = String(decoding: htmlBytes[nameStart..<nameEnd], as: UTF8.self).lowercased()
-            return allowedTags.contains(tagName)
+            let trackTag = (tagName == "img" || tagName == "source" || tagName == "image")
+            var selfClosing = false
+            pos = nameEnd
+
+            while pos < n {
+                if (pos & 0xFFFF) == 0, shouldCancel?() == true { return nil }
+                while pos < n && isASCIIWS(htmlBytes[pos]) { pos += 1 }
+                if pos >= n { break }
+                if htmlBytes[pos] == 0x3E { // '>'
+                    pos += 1
+                    break
+                }
+                if htmlBytes[pos] == 0x2F { // '/'
+                    if pos + 1 < n && htmlBytes[pos + 1] == 0x3E {
+                        selfClosing = true
+                        pos += 2
+                        break
+                    }
+                    pos += 1
+                    continue
+                }
+                let attrStart = pos
+                while pos < n && isAttrChar(htmlBytes[pos]) { pos += 1 }
+                if pos == attrStart {
+                    pos += 1
+                    continue
+                }
+                let attrName = trackTag ? String(decoding: htmlBytes[attrStart..<pos], as: UTF8.self).lowercased() : ""
+                while pos < n && isASCIIWS(htmlBytes[pos]) { pos += 1 }
+                guard pos < n && htmlBytes[pos] == 0x3D else { continue } // boolean attribute
+                pos += 1
+                while pos < n && isASCIIWS(htmlBytes[pos]) { pos += 1 }
+                guard pos < n else { break }
+                let quote = htmlBytes[pos]
+                if quote == 0x22 || quote == 0x27 {
+                    pos += 1
+                    let valStart = pos
+                    while pos < n && htmlBytes[pos] != quote { pos += 1 }
+                    let valEnd = pos
+                    if pos < n { pos += 1 }
+                    if trackTag && permittedTags(forAttribute: attrName).contains(tagName) {
+                        permittedValuesByStart[valStart] = (endByte: valEnd, attrName: attrName, tagName: tagName)
+                    }
+                } else {
+                    while pos < n && !isASCIIWS(htmlBytes[pos]) && htmlBytes[pos] != 0x3E { pos += 1 }
+                }
+            }
+            if !selfClosing {
+                if tagName == "style" { rawTextEndTag = styleCloseBytes }
+                else if tagName == "script" { rawTextEndTag = scriptCloseBytes }
+            }
+        }
+
+        // Pass 2: Verify every token occurrence across the ENTIRE HTML matches one of the
+        // forward-indexed permitted quoted attribute values strictly once (rejecting prose/code/duplicates).
+        func isValidForwardMatchedSlot(startByte: Int, endByte: Int, expectedAttribute: String) -> Bool {
+            guard let span = permittedValuesByStart[startByte] else { return false }
+            return span.endByte == endByte && span.attrName == expectedAttribute
         }
 
         var found: [String: Range<String.Index>] = [:]
@@ -335,7 +430,7 @@ enum HTMLExportAssembler {
                         let candidate = String(decoding: htmlBytes[i..<endPos], as: UTF8.self)
                         if let expectedAttr = expectedAttributeByToken[candidate] {
                             if found[candidate] != nil { return nil }
-                            guard isValidQuotedAttributeBoundary(startByte: i, endByte: endPos, expectedAttribute: expectedAttr) else { return nil }
+                            guard isValidForwardMatchedSlot(startByte: i, endByte: endPos, expectedAttribute: expectedAttr) else { return nil }
                             let lower = stringIndex(atByteOffset: i)
                             let upper = stringIndex(atByteOffset: endPos)
                             found[candidate] = lower..<upper
@@ -371,7 +466,7 @@ enum HTMLExportAssembler {
                         if i + tLen <= n && htmlBytes[i..<(i + tLen)].elementsEqual(entry.bytes) {
                             guard let expectedAttr = expectedAttributeByToken[entry.token],
                                   found[entry.token] == nil,
-                                  isValidQuotedAttributeBoundary(startByte: i, endByte: i + tLen, expectedAttribute: expectedAttr) else { return nil }
+                                  isValidForwardMatchedSlot(startByte: i, endByte: i + tLen, expectedAttribute: expectedAttr) else { return nil }
                             let lower = stringIndex(atByteOffset: i)
                             let upper = stringIndex(atByteOffset: i + tLen)
                             found[entry.token] = lower..<upper

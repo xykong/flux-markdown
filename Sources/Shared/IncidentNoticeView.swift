@@ -137,7 +137,7 @@ final class IncidentNotice: NSView {
         weak var mountedNotice: IncidentNotice?
 
         let notice = IncidentNotice(draft: draft, recoveryTitle: "Copy Report", recovery: {
-            let reportText = draft.report
+            let reportText = draft.finalReportText
             let copied: Bool
             if let writer = copyReportWriter {
                 copied = writer(reportText)
@@ -170,9 +170,9 @@ final class IncidentNotice: NSView {
 
                     if saveButton == nil {
                         let btn = ErrorActionButton(title: ErrorFeedback.text("Save Report…")) {
-                            // Evaluate the latest draft.report lazily at Save activation so removed notes
-                            // or excluded diagnostics are never written from a stale first copy attempt (H10).
-                            let latestReport = draft.report
+                            // Evaluate the latest draft.finalReportText lazily at Save activation so removed notes
+                            // or excluded diagnostics are never written from a stale first copy attempt (H10, H5-11).
+                            let latestReport = draft.finalReportText
                             selectableTextView?.string = latestReport
                             let destination: URL?
                             if let provider = saveReportDestinationProvider {
@@ -204,12 +204,106 @@ final class IncidentNotice: NSView {
         notice.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(notice)
         NSLayoutConstraint.activate([notice.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12), notice.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12), notice.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)])
     }
+
+    override func removeFromSuperview() {
+        let parent = superview
+        super.removeFromSuperview()
+        // When a transient notice (e.g. link error) closes or is removed, restore the most recent
+        // unresolved hidden notice so ongoing reload/file errors remain actionable (H5-06).
+        if let parent {
+            Self.revealTopNotice(in: parent)
+        }
+    }
+
+    private static func revealTopNotice(in view: NSView) {
+        let notices = view.subviews.compactMap { $0 as? IncidentNotice }
+        guard !notices.isEmpty else { return }
+        if notices.contains(where: { !$0.isHidden }) { return }
+        notices.last?.isHidden = false
+    }
+
+    private static func mount(_ notice: IncidentNotice, in view: NSView, preserveOtherKinds: Bool) {
+        let existing = view.subviews.compactMap { $0 as? IncidentNotice }
+        if preserveOtherKinds {
+            for old in existing where old.failureKind == notice.failureKind {
+                old.removeFromSuperview()
+            }
+            var remaining = view.subviews.compactMap { $0 as? IncidentNotice }
+            while remaining.count >= 4 {
+                let oldest = remaining.removeFirst()
+                oldest.removeFromSuperview()
+            }
+            for prior in remaining {
+                prior.isHidden = true
+            }
+        } else {
+            for old in existing { old.removeFromSuperview() }
+        }
+        notice.isHidden = false
+        notice.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(notice)
+        NSLayoutConstraint.activate([
+            notice.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            notice.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            notice.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
+        ])
+    }
+
     @objc private func close() { onDismiss?(); removeFromSuperview() }
-    static func attach(to view: NSView, incident: ErrorIncident, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil, onDismiss: (() -> Void)? = nil) {
-        for existing in view.subviews.compactMap({ $0 as? IncidentNotice }) { existing.removeFromSuperview() }
-        let notice = IncidentNotice(incident: incident, guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery, onDismiss: onDismiss)
-        notice.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(notice)
-        NSLayoutConstraint.activate([notice.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12), notice.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12), notice.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)])
+    @discardableResult
+    static func attach(
+        to view: NSView,
+        incident: ErrorIncident,
+        guidance: String? = nil,
+        recoveryTitle: String? = nil,
+        recovery: (() -> Void)? = nil,
+        dismissesOnRecovery: Bool = true,
+        preserveOtherKinds: Bool = true,
+        onDismiss: (() -> Void)? = nil
+    ) -> IncidentNotice {
+        let notice = IncidentNotice(
+            draft: IncidentDraft(incident),
+            guidance: guidance,
+            recoveryTitle: recoveryTitle,
+            recovery: recovery,
+            dismissesOnRecovery: dismissesOnRecovery,
+            onDismiss: onDismiss
+        )
+        mount(notice, in: view, preserveOtherKinds: preserveOtherKinds)
+        return notice
+    }
+
+    /// Dedicated failure notice when handing a document off to FluxMarkdown fails in Quick Look (S5-31),
+    /// preserving the original incident's Report action and offering Reveal in Finder instead of misreporting
+    /// a feedback-page failure.
+    @discardableResult
+    static func attachDocumentHandoffFailure(
+        to view: NSView,
+        incident: ErrorIncident,
+        fileURL: URL?,
+        retryOpen: (() -> Void)? = nil
+    ) -> IncidentNotice {
+        let guidance: String
+        let recoveryTitle: String?
+        let recovery: (() -> Void)?
+        if let fileURL {
+            guidance = PreviewLimitNotice.revealGuidance
+            recoveryTitle = PreviewLimitNotice.revealTitle
+            recovery = { NSWorkspace.shared.activateFileViewerSelecting([fileURL]) }
+        } else {
+            guidance = incident.guidance
+            recoveryTitle = retryOpen != nil ? "Open in FluxMarkdown" : nil
+            recovery = retryOpen
+        }
+        return attach(
+            to: view,
+            incident: incident,
+            guidance: guidance,
+            recoveryTitle: recoveryTitle,
+            recovery: recovery,
+            dismissesOnRecovery: false,
+            preserveOtherKinds: false
+        )
     }
 
     /// Attaches an inline destination-failure notice whose "Copy Link" recovery checks pasteboard
@@ -246,14 +340,7 @@ final class IncidentNotice: NSView {
         }, dismissesOnRecovery: false)
         mountedNotice = notice
 
-        for existing in view.subviews.compactMap({ $0 as? IncidentNotice }) { existing.removeFromSuperview() }
-        notice.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(notice)
-        NSLayoutConstraint.activate([
-            notice.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            notice.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
-            notice.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
-        ])
+        mount(notice, in: view, preserveOtherKinds: true)
     }
 }
 

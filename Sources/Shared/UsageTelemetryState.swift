@@ -56,11 +56,19 @@ struct UsageUpload: Encodable {
     }
 }
 struct UsageTelemetryState: Codable {
+    struct ActivitySpan: Codable, Equatable {
+        var start: Int64
+        var end: Int64
+    }
     var enabled = true
     var disclosed = false
     var installationID = UUID().uuidString.lowercased()
     var buckets: [UsageSnapshot] = []
     var activityEnd: [String: Date] = [:]
+    /// Bounded recent half-open second intervals `[start, end)` per source so overlapping
+    /// windows closing in any order record the exact union of active seconds without losing
+    /// earlier non-overlapping seconds (S5-35).
+    var activitySpans: [String: [ActivitySpan]] = [:]
     var nextAttempt = Date.distantPast
     var lifecycle: UsageLifecycle?
     var identityOrigin = "fresh_state"
@@ -69,7 +77,7 @@ struct UsageTelemetryState: Codable {
     var v4RetryAfter = Date.distantPast
     init() {}
     enum CodingKeys: String, CodingKey {
-        case enabled, disclosed, installationID, buckets, activityEnd, nextAttempt
+        case enabled, disclosed, installationID, buckets, activityEnd, activitySpans, nextAttempt
         case lifecycle, identityOrigin, lifecycleAcknowledged, lifecycleRejection, v4RetryAfter
     }
     init(from decoder: Decoder) throws {
@@ -103,6 +111,13 @@ struct UsageTelemetryState: Codable {
             }
         }
         activityEnd = rawActivity
+        let rawSpans = try c.decodeIfPresent([String: [ActivitySpan]].self, forKey: .activitySpans) ?? [:]
+        var sanitizedSpans: [String: [ActivitySpan]] = [:]
+        for (src, spans) in rawSpans {
+            let valid = spans.filter { $0.end > $0.start }.prefix(64)
+            if !valid.isEmpty { sanitizedSpans[src] = Array(valid) }
+        }
+        activitySpans = sanitizedSpans
         let rawNext = try c.decode(Date.self, forKey: .nextAttempt)
         guard rawNext.timeIntervalSince1970.isFinite else {
             throw DecodingError.dataCorruptedError(forKey: .nextAttempt, in: c, debugDescription: "Non-finite nextAttempt")
@@ -159,6 +174,12 @@ struct UsageTelemetryState: Codable {
         buckets.removeAll { !Self.isDayWithinRetention($0.day, at: now) }
         let cutoffDate = Date(timeIntervalSince1970: TimeInterval(cutoff))
         activityEnd = activityEnd.filter { $0.value >= cutoffDate }
+        let spanCutoff = Int64(now.timeIntervalSince1970.rounded(.down)) - 3600
+        for key in Array(activitySpans.keys) {
+            let kept = (activitySpans[key] ?? []).filter { $0.end > spanCutoff }
+            if kept.isEmpty { activitySpans.removeValue(forKey: key) }
+            else { activitySpans[key] = Array(kept.suffix(64)) }
+        }
         if let existing = lifecycle, existing.first_effective_at < cutoff {
             lifecycle = nil
             lifecycleAcknowledged = true
@@ -174,6 +195,61 @@ struct UsageTelemetryState: Codable {
         let (sum, overflow) = a.addingReportingOverflow(b)
         return overflow ? Int.max : sum
     }
+    /// Merges one or more half-open second intervals `[start, end)` for `source` into the
+    /// bounded recent dedup window and returns ONLY the newly covered seconds (union semantics, S5-35).
+    mutating func consumeNewlyCoveredSeconds(source: String, spans incoming: [ActivitySpan], at now: Date) -> Int {
+        guard enabled else { return 0 }
+        let nowSec = Int64(now.timeIntervalSince1970.rounded(.down))
+        let spanCutoff = nowSec - 3600
+        var existing = (activitySpans[source] ?? []).filter { $0.end > spanCutoff && $0.end > $0.start }
+        existing.sort { $0.start < $1.start }
+
+        var newlyCovered: Int64 = 0
+        for raw in incoming where raw.end > raw.start {
+            // Subtract overlap against existing sorted disjoint intervals.
+            var cursor = raw.start
+            for seg in existing {
+                if seg.end <= cursor { continue }
+                if seg.start >= raw.end { break }
+                if seg.start > cursor {
+                    newlyCovered += (seg.start - cursor)
+                }
+                cursor = max(cursor, seg.end)
+                if cursor >= raw.end { break }
+            }
+            if cursor < raw.end {
+                newlyCovered += (raw.end - cursor)
+            }
+            // Insert and coalesce overlapping/adjacent spans.
+            existing.append(raw)
+            existing.sort { $0.start < $1.start }
+            var merged: [ActivitySpan] = []
+            merged.reserveCapacity(existing.count)
+            for seg in existing {
+                if let last = merged.last, seg.start <= last.end {
+                    merged[merged.count - 1].end = max(last.end, seg.end)
+                } else {
+                    merged.append(seg)
+                }
+            }
+            existing = Array(merged.suffix(64))
+        }
+        if existing.isEmpty {
+            activitySpans.removeValue(forKey: source)
+        } else {
+            activitySpans[source] = existing
+            if let maxEnd = existing.last?.end {
+                let endDate = Date(timeIntervalSince1970: TimeInterval(maxEnd))
+                if let prev = activityEnd[source] {
+                    activityEnd[source] = max(prev, endDate)
+                } else {
+                    activityEnd[source] = endDate
+                }
+            }
+        }
+        return Int(min(Int64(Int.max), max(0, newlyCovered)))
+    }
+
     mutating func record(source: String, version: String, os: String, at date: Date, seconds: Int, views: Int) {
         guard enabled, seconds > 0 || views > 0 else { return }
         pruneExpired(at: date)

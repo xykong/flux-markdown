@@ -652,8 +652,13 @@ enum MarkdownImageDataCollector {
         while lineStart < count {
             if (ops & 0x3FFF) == 0, shouldCancel?() == true { break }
             var lineEnd = lineStart
-            while lineEnd < count && units[lineEnd] != lf { lineEnd += 1 }
-            let nextLineStart = lineEnd < count ? lineEnd + 1 : count
+            while lineEnd < count && units[lineEnd] != lf && units[lineEnd] != cr { lineEnd += 1 }
+            let nextLineStart: Int
+            if lineEnd < count {
+                nextLineStart = (units[lineEnd] == cr && lineEnd + 1 < count && units[lineEnd + 1] == lf) ? lineEnd + 2 : lineEnd + 1
+            } else {
+                nextLineStart = count
+            }
             ops += (lineEnd - lineStart) + 1
 
             // Match existing open containers from outermost to innermost.
@@ -916,7 +921,13 @@ enum MarkdownImageDataCollector {
             var scanPos = paraStart
             while scanPos < count {
                 var lineEnd = scanPos
-                while lineEnd < count && units[lineEnd] != lf { lineEnd += 1 }
+                while lineEnd < count && units[lineEnd] != lf && units[lineEnd] != cr { lineEnd += 1 }
+                let nextScanPos: Int
+                if lineEnd < count {
+                    nextScanPos = (units[lineEnd] == cr && lineEnd + 1 < count && units[lineEnd + 1] == lf) ? lineEnd + 2 : lineEnd + 1
+                } else {
+                    nextScanPos = count
+                }
                 var wsOnly = true
                 var q = scanPos
                 while q < lineEnd {
@@ -927,10 +938,10 @@ enum MarkdownImageDataCollector {
                 }
                 if wsOnly {
                     paraEnd = scanPos
-                    scanPos = lineEnd < count ? lineEnd + 1 : count
+                    scanPos = nextScanPos
                     break
                 }
-                paraEnd = lineEnd < count ? lineEnd + 1 : count
+                paraEnd = nextScanPos
                 scanPos = paraEnd
             }
 
@@ -1232,8 +1243,9 @@ enum MarkdownImageDataCollector {
                 opened = true
                 continue
             }
-            // Unordered list marker `-`, `*`, `+` followed by space/tab.
+            // Unordered list marker `-`, `*`, `+` followed by space/tab (unless the line is a thematic break, S5-17).
             if (ch == 0x2D || ch == 0x2A || ch == 0x2B),
+               !isThematicBreakLine(units: units, from: q, lineEnd: lineEnd),
                q + 1 < lineEnd, (units[q + 1] == space || units[q + 1] == tab) {
                 var wsPos = q + 1
                 var wsCols = 0
@@ -1276,6 +1288,38 @@ enum MarkdownImageDataCollector {
             return (q, opened, false)
         }
         return (p, opened, true)
+    }
+
+    /// Returns true if `units[start..<lineEnd]` is a CommonMark thematic break (`***`, `---`, `___`,
+    /// with at least 3 matching markers and only optional spaces/tabs interspersed, S5-17).
+    private static func isThematicBreakLine(units: [UInt16], from start: Int, lineEnd: Int) -> Bool {
+        guard start < lineEnd else { return false }
+        let marker = units[start]
+        guard marker == 0x2A || marker == 0x2D || marker == 0x5F else { return false } // * - _
+        var count = 0
+        var p = start
+        while p < lineEnd {
+            let u = units[p]
+            if u == marker {
+                count += 1
+            } else if u != 0x20 && u != 0x09 {
+                return false
+            }
+            p += 1
+        }
+        return count >= 3
+    }
+
+    /// Returns true if `units[start..<lineEnd]` is a CommonMark Setext heading underline
+    /// (one or more `=` or `-`, followed only by optional spaces/tabs, S5-17).
+    private static func isSetextUnderlineLine(units: [UInt16], from start: Int, lineEnd: Int) -> Bool {
+        guard start < lineEnd else { return false }
+        let marker = units[start]
+        guard marker == 0x3D || marker == 0x2D else { return false } // = or -
+        var p = start
+        while p < lineEnd && units[p] == marker { p += 1 }
+        while p < lineEnd && (units[p] == 0x20 || units[p] == 0x09) { p += 1 }
+        return p == lineEnd
     }
 
     /// Single-pass O(N) CommonMark reference definition collector supporting blockquotes, nested list items,
@@ -1380,11 +1424,16 @@ enum MarkdownImageDataCollector {
             }
             let contentStart = stripped.contentStart
 
-            // ATX headings (`# ...`) and thematic breaks end any preceding paragraph.
-            if contentStart < lineEnd && units[contentStart] == 0x23 {
-                canStartDef = true
-                lineStart = nextLineStart
-                continue
+            // ATX headings (`# ...`), thematic breaks (`***`/`---`/`___`), and Setext heading underlines
+            // (`===`/`---` after a paragraph line) end any preceding paragraph so the next line may open a definition (S5-17).
+            if contentStart < lineEnd {
+                if units[contentStart] == 0x23
+                    || isThematicBreakLine(units: units, from: contentStart, lineEnd: lineEnd)
+                    || (!canStartDef && isSetextUnderlineLine(units: units, from: contentStart, lineEnd: lineEnd)) {
+                    canStartDef = true
+                    lineStart = nextLineStart
+                    continue
+                }
             }
 
             // A CommonMark reference definition cannot interrupt a paragraph (S2-13).
@@ -1616,16 +1665,23 @@ enum MarkdownImageDataCollector {
             if (ops & 0x3FFF) == 0, shouldCancel?() == true { break }
             ops += 1
             let u = units[i]
+            let rawU = blockUnits[i]
 
-            if u == lf {
+            if u == lf || u == cr {
                 if !lineHasContent {
                     bracketStack.removeAll(keepingCapacity: true)
                 }
                 lineHasContent = false
-                i += 1
+                if u == cr && i + 1 < len && units[i + 1] == lf {
+                    i += 2
+                } else {
+                    i += 1
+                }
                 continue
             }
-            if u != space && u != tab && u != cr && u != 0x3E {
+            // Check raw block-masked units (before inline code masking) so lines containing only
+            // an inline code span inside multi-line alt text do not look blank (S5-19).
+            if rawU != space && rawU != tab && rawU != cr && rawU != 0x3E {
                 lineHasContent = true
             }
 
@@ -1647,26 +1703,41 @@ enum MarkdownImageDataCollector {
                 if opener.isImage {
                     let closeBracket = i
                     let altStart = opener.index + 2
-                    if closeBracket + 1 < len && units[closeBracket + 1] == lParen {
-                        if let dest = parseInlineDestination(units: units, openParen: closeBracket + 1, ops: &ops) {
+                    if closeBracket + 1 < len && blockUnits[closeBracket + 1] == lParen {
+                        // Parse destination from `blockUnits` so literal backticks in filenames
+                        // (`![x](sun`set`.png)`) are never masked to spaces (S5-19).
+                        if let dest = parseInlineDestination(units: blockUnits, openParen: closeBracket + 1, ops: &ops) {
                             pathMatches.append((opener.index, dest))
                         }
-                    } else if closeBracket + 1 < len && units[closeBracket + 1] == lBracket {
-                        // Full or collapsed reference: `![alt][label]` or `![alt][]`
-                        if (closeBracket - altStart) <= maxReferenceLabelUnits,
+                    } else {
+                        // Full (`![alt][label]`), collapsed (`![alt][]`), or shortcut (`![label]`) reference (S5-18):
+                        // Enforce `maxReferenceLabelUnits` only on the lookup label, never on alt text of a full
+                        // reference, and fall back to shortcut reference when a second `[` is unclosed.
+                        var handledExplicitRef = false
+                        if closeBracket + 1 < len && blockUnits[closeBracket + 1] == lBracket,
                            let scanned = scanReferenceLabel(from: closeBracket + 2) {
-                            let labelSource = scanned.text.isEmpty ? extractLabelText(from: altStart, to: closeBracket) : scanned.text
-                            let key = referenceLabelKey(labelSource)
+                            handledExplicitRef = true
+                            let labelSource: String?
+                            if scanned.text.isEmpty {
+                                labelSource = (closeBracket - altStart) <= maxReferenceLabelUnits
+                                    ? extractLabelText(from: altStart, to: closeBracket)
+                                    : nil
+                            } else {
+                                labelSource = scanned.text
+                            }
+                            if let labelSource {
+                                let key = referenceLabelKey(labelSource)
+                                if let path = definitions[key] {
+                                    pathMatches.append((opener.index, path))
+                                }
+                            }
+                        }
+                        if !handledExplicitRef && (closeBracket - altStart) <= maxReferenceLabelUnits {
+                            let altText = extractLabelText(from: altStart, to: closeBracket)
+                            let key = referenceLabelKey(altText)
                             if let path = definitions[key] {
                                 pathMatches.append((opener.index, path))
                             }
-                        }
-                    } else if (closeBracket - altStart) <= maxReferenceLabelUnits {
-                        // Shortcut reference: `![label]`
-                        let altText = extractLabelText(from: altStart, to: closeBracket)
-                        let key = referenceLabelKey(altText)
-                        if let path = definitions[key] {
-                            pathMatches.append((opener.index, path))
                         }
                     }
                 }
@@ -2017,61 +2088,22 @@ enum MarkdownImageDataCollector {
         return destination
     }
 
-    /// Standard HTML4 / Latin-1 / Greek / punctuation named character references (case-sensitive per HTML5, S2-18).
-    private static let namedHTMLEntities: [String: String] = [
-        // Core XML & ASCII punctuation
-        "amp": "&", "AMP": "&", "lt": "<", "LT": "<", "gt": ">", "GT": ">",
-        "quot": "\"", "QUOT": "\"", "apos": "'", "nbsp": "\u{00A0}",
-        "num": "#", "quest": "?", "percnt": "%", "sol": "/", "bsol": "\\",
-        "colon": ":", "comma": ",", "period": ".", "plus": "+", "equals": "=",
-        "lpar": "(", "rpar": ")", "lsqb": "[", "rsqb": "]", "lbrace": "{", "rbrace": "}",
-        "excl": "!", "dollar": "$", "ast": "*", "lowbar": "_", "verbar": "|",
-        "tilde": "~", "commat": "@", "circ": "^",
-        // Latin-1 symbols & punctuation
-        "iexcl": "¡", "cent": "¢", "pound": "£", "curren": "¤", "yen": "¥", "brvbar": "¦",
-        "sect": "§", "uml": "¨", "copy": "©", "COPY": "©", "ordf": "ª", "laquo": "«",
-        "not": "¬", "shy": "\u{00AD}", "reg": "®", "REG": "®", "macr": "¯", "deg": "°",
-        "plusmn": "±", "sup2": "²", "sup3": "³", "acute": "´", "micro": "µ", "para": "¶",
-        "middot": "·", "cedil": "¸", "sup1": "¹", "ordm": "º", "raquo": "»",
-        "frac14": "¼", "frac12": "½", "frac34": "¾", "iquest": "¿", "times": "×", "divide": "÷",
-        // Latin-1 accented uppercase letters
-        "Agrave": "À", "Aacute": "Á", "Acirc": "Â", "Atilde": "Ã", "Auml": "Ä", "Aring": "Å",
-        "AElig": "Æ", "Ccedil": "Ç", "Egrave": "È", "Eacute": "É", "Ecirc": "Ê", "Euml": "Ë",
-        "Igrave": "Ì", "Iacute": "Í", "Icirc": "Î", "Iuml": "Ï", "ETH": "Ð", "Ntilde": "Ñ",
-        "Ograve": "Ò", "Oacute": "Ó", "Ocirc": "Ô", "Otilde": "Õ", "Ouml": "Ö", "Oslash": "Ø",
-        "Ugrave": "Ù", "Uacute": "Ú", "Ucirc": "Û", "Uuml": "Ü", "Yacute": "Ý", "THORN": "Þ",
-        // Latin-1 accented lowercase letters
-        "szlig": "ß", "agrave": "à", "aacute": "á", "acirc": "â", "atilde": "ã", "auml": "ä",
-        "aring": "å", "aelig": "æ", "ccedil": "ç", "egrave": "è", "eacute": "é", "ecirc": "ê",
-        "euml": "ë", "igrave": "ì", "iacute": "í", "icirc": "î", "iuml": "ï", "eth": "ð",
-        "ntilde": "ñ", "ograve": "ò", "oacute": "ó", "ocirc": "ô", "otilde": "õ", "ouml": "ö",
-        "oslash": "ø", "ugrave": "ù", "uacute": "ú", "ucirc": "û", "uuml": "ü", "yacute": "ý",
-        "thorn": "þ", "yuml": "ÿ",
-        // Latin Extended-A & typographic punctuation
-        "OElig": "Œ", "oelig": "œ", "Scaron": "Š", "scaron": "š", "Yuml": "Ÿ", "fnof": "ƒ",
-        "ensp": "\u{2002}", "emsp": "\u{2003}", "thinsp": "\u{2009}", "zwnj": "\u{200C}", "zwj": "\u{200D}",
-        "ndash": "–", "mdash": "—", "lsquo": "‘", "rsquo": "’", "sbquo": "‚",
-        "ldquo": "“", "rdquo": "”", "bdquo": "„", "dagger": "†", "Dagger": "‡",
-        "bull": "•", "hellip": "…", "permil": "‰", "prime": "′", "Prime": "″",
-        "lsaquo": "‹", "rsaquo": "›", "oline": "‾", "frasl": "⁄", "euro": "€", "trade": "™",
-        // Greek letters & math/arrows
-        "Alpha": "Α", "Beta": "Β", "Gamma": "Γ", "Delta": "Δ", "Epsilon": "Ε", "Zeta": "Ζ",
-        "Eta": "Η", "Theta": "Θ", "Iota": "Ι", "Kappa": "Κ", "Lambda": "Λ", "Mu": "Μ",
-        "Nu": "Ν", "Xi": "Ξ", "Omicron": "Ο", "Pi": "Π", "Rho": "Ρ", "Sigma": "Σ",
-        "Tau": "Τ", "Upsilon": "Υ", "Phi": "Φ", "Chi": "Χ", "Psi": "Ψ", "Omega": "Ω",
-        "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε", "zeta": "ζ",
-        "eta": "η", "theta": "θ", "iota": "ι", "kappa": "κ", "lambda": "λ", "mu": "μ",
-        "nu": "ν", "xi": "ξ", "omicron": "ο", "pi": "π", "rho": "ρ", "sigmaf": "ς",
-        "sigma": "σ", "tau": "τ", "upsilon": "υ", "phi": "φ", "chi": "χ", "psi": "ψ", "omega": "ω",
-        "larr": "←", "uarr": "↑", "rarr": "→", "darr": "↓", "harr": "↔",
-        "minus": "−", "infin": "∞", "ne": "≠", "le": "≤", "ge": "≥", "asymp": "≈",
-    ]
+    /// Matches markdown-it's `isValidEntityCode` for numeric character references (S5-20).
+    private static func isValidEntityCode(_ code: UInt32) -> Bool {
+        if code >= 0xD800 && code <= 0xDFFF { return false }
+        if code >= 0xFDD0 && code <= 0xFDEF { return false }
+        if (code & 0xFFFF) == 0xFFFF || (code & 0xFFFF) == 0xFFFE { return false }
+        if code <= 0x08 || code == 0x0B || (code >= 0x0E && code <= 0x1F) || (code >= 0x7F && code <= 0x9F) { return false }
+        if code > 0x10FFFF { return false }
+        return true
+    }
 
-    /// Decodes a single HTML character reference starting at `chars[start] == "&"`.
+    /// Decodes a single HTML character reference starting at `chars[start] == "&"` using the full
+    /// HTML5 named character reference table matching bundled `markdown-it` + `entities` (S5-20).
     /// Returns the decoded text and the index immediately after `;`, or nil if invalid.
     private static func decodeOneHTMLEntity(in chars: [Character], at start: Int) -> (decoded: String, nextIndex: Int)? {
         guard start + 2 < chars.count, chars[start] == "&" else { return nil }
-        let limit = min(chars.count, start + 16)
+        let limit = min(chars.count, start + 1 + HTMLEntitiesTable.maxNameLength + 1)
         var semi = start + 1
         while semi < limit && chars[semi] != ";" && chars[semi] != "&" {
             semi += 1
@@ -2083,15 +2115,15 @@ enum MarkdownImageDataCollector {
             let code: UInt32?
             if digits.hasPrefix("x") || digits.hasPrefix("X") {
                 let hex = String(digits.dropFirst())
-                code = !hex.isEmpty && hex.count <= 6 ? UInt32(hex, radix: 16) : nil
+                code = !hex.isEmpty && hex.count <= 8 ? UInt32(hex, radix: 16) : nil
             } else {
                 let dec = String(digits)
-                code = !dec.isEmpty && dec.count <= 7 ? UInt32(dec, radix: 10) : nil
+                code = !dec.isEmpty && dec.count <= 8 ? UInt32(dec, radix: 10) : nil
             }
-            guard let code, code > 0, let scalar = UnicodeScalar(code) else { return nil }
+            guard let code, isValidEntityCode(code), let scalar = UnicodeScalar(code) else { return nil }
             return (String(scalar), semi + 1)
         }
-        if let mapped = namedHTMLEntities[body] {
+        if let mapped = HTMLEntitiesTable.named[body] {
             return (mapped, semi + 1)
         }
         return nil

@@ -707,10 +707,12 @@ final class Round3SharedAndQuickLookTests: XCTestCase {
     // MARK: - R3-19 & H14: RendererExportPreparation typed blockers and linear O(N) assembly
 
     func testRendererExportPreparationDecodesTypedBlockersAndAssemblesLinearly() throws {
-        XCTAssertEqual(RendererExportPreparation.decode(["status": "diagram"]), .diagram)
+        XCTAssertEqual(RendererExportPreparation.decode(["status": "diagram"]), .diagram(engine: nil))
+        XCTAssertEqual(RendererExportPreparation.decode(["status": "diagram", "engine": "vega"]), .diagram(engine: .vega))
         XCTAssertEqual(RendererExportPreparation.decode(["status": "image"]), .image)
         XCTAssertEqual(RendererExportPreparation.decode(["status": "timeout"]), .timeout)
         XCTAssertNil(RendererExportPreparation.decode(["status": "diagram", "extra": 1]))
+        XCTAssertNil(RendererExportPreparation.decode(["status": "diagram", "engine": "unknown"]))
 
         let dir = try makeTempDir("export-linear")
         let pngURL = dir.appendingPathComponent("dot.png")

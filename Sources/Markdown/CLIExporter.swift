@@ -495,13 +495,13 @@ final class CLIExporter: NSObject {
                         stage: .prepareExport,
                         renderingBlocker: .math
                     )
-                case .diagram:
+                case .diagram(let engine):
                     self.finishOnce(
                         exitCode: 1,
                         message: "Error: export blocked by diagram rendering error in document\n",
                         reportKind: .exportPDF,
                         stage: .prepareExport,
-                        renderingBlocker: .mermaid
+                        renderingBlocker: DiagramBlockerEngine.failureKind(for: engine)
                     )
                 case .image:
                     self.finishOnce(

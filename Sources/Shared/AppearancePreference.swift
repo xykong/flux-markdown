@@ -186,8 +186,8 @@ public class AppearancePreference: ObservableObject {
     private let showLineNumbersKey = "showLineNumbers"
     private let finderPaneFontSizeKey = "finderPaneFontSize"
 
-    static let baseFontSizeRange: ClosedRange<Double> = 10...32
-    static let finderPaneFontSizeRange: ClosedRange<Double> = 9...24
+    static let baseFontSizeRange: ClosedRange<Double> = ErrorIncident.baseFontSizeRange
+    static let finderPaneFontSizeRange: ClosedRange<Double> = ErrorIncident.finderPaneFontSizeRange
 
     private static func validatedFontSize(_ raw: Any?, range: ClosedRange<Double>, defaultValue: Double) -> Double {
         let parsed: Double?

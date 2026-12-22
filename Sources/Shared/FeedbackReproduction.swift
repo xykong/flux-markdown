@@ -113,7 +113,10 @@ enum FeedbackReproduction {
     }
 
     static func relativeName(_ reference: String) -> String? {
-        guard let decoded = reference.removingPercentEncoding,
+        // Strip valid trailing image query/fragment suffixes (`lake.png?v=2`, `map.svg#detail`)
+        // using the exact same rule as preview image resolution while preserving literal `?`/`#` in filenames (S5-21).
+        let baseReference = MarkdownImageDataCollector.stripLocalImageSuffix(reference)
+        guard let decoded = baseReference.removingPercentEncoding,
               !decoded.isEmpty,
               !decoded.hasPrefix("/"),
               !decoded.contains(":"),
@@ -234,6 +237,7 @@ struct FeedbackMaterialContext {
     }
 
     /// Slices 1-based inclusive line range `[first...last]` in a single pass without splitting the entire document.
+    /// Recognizes LF (`\n`), CRLF (`\r\n`), and bare CR (`\r`) line endings uniformly (S5-09).
     private static func sliceLines(in document: String, first: Int, last: Int) -> String? {
         guard first >= 1, last >= first else { return nil }
         let utf8 = document.utf8
@@ -242,13 +246,20 @@ struct FeedbackMaterialContext {
         var rangeEnd: String.Index? = nil
         var idx = utf8.startIndex
         while idx < utf8.endIndex {
-            if utf8[idx] == 0x0A { // '\n'
+            let b = utf8[idx]
+            if b == 0x0A || b == 0x0D { // '\n' or '\r' (CRLF or bare CR)
                 if currentLine == last {
                     rangeEnd = idx
                     break
                 }
+                let nextIdx: String.Index
+                let after = utf8.index(after: idx)
+                if b == 0x0D && after < utf8.endIndex && utf8[after] == 0x0A {
+                    nextIdx = utf8.index(after: after)
+                } else {
+                    nextIdx = after
+                }
                 currentLine += 1
-                let nextIdx = utf8.index(after: idx)
                 if currentLine == first {
                     rangeStart = nextIdx
                 }
@@ -265,18 +276,63 @@ struct FeedbackMaterialContext {
         return String(document[start..<rangeEnd!])
     }
 
+    private static func lineCount(in document: String) -> Int {
+        guard !document.isEmpty else { return 0 }
+        let utf8 = document.utf8
+        var count = 1
+        var idx = utf8.startIndex
+        while idx < utf8.endIndex {
+            let b = utf8[idx]
+            let after = utf8.index(after: idx)
+            if b == 0x0A {
+                count += 1
+                idx = after
+            } else if b == 0x0D {
+                count += 1
+                idx = (after < utf8.endIndex && utf8[after] == 0x0A) ? utf8.index(after: after) : after
+            } else {
+                idx = after
+            }
+        }
+        return count
+    }
+
+    static func selectedAtReportTime(
+        document: String,
+        url: URL?
+    ) -> Self {
+        Self(
+            document: document.utf8.count <= FeedbackReproduction.inputLimit ? document : nil,
+            sample: nil,
+            originalURL: url,
+            provenance: "selected-at-report-time",
+            startLineOffset: 0
+        )
+    }
+
     static func captured(
         document: String,
         url: URL?,
         first: Int?,
         last: Int?,
-        startLineOffset: Int = 0
+        startLineOffset: Int = 0,
+        virtualWrapperLeadingLines: Int = 0,
+        virtualWrapperTrailingLines: Int = 0
     ) -> Self {
         var sample: String?
         let safeOffset = max(0, startLineOffset)
         if let first, let last, last >= first, last - first < 100 {
-            let localFirst = first - safeOffset
-            let localLast = last - safeOffset
+            var localFirst = first - safeOffset - max(0, virtualWrapperLeadingLines)
+            var localLast = last - safeOffset - max(0, virtualWrapperLeadingLines)
+            if virtualWrapperLeadingLines > 0 || virtualWrapperTrailingLines > 0 {
+                // Clamp wrapped virtual ranges (e.g. standalone `.mmd` wrapped in ```mermaid ... ```)
+                // to the actual original document line interval [1...totalLines] (S5-25).
+                let totalLines = lineCount(in: document)
+                if totalLines > 0 {
+                    localFirst = max(1, localFirst)
+                    localLast = min(totalLines, localLast)
+                }
+            }
             if localFirst > 0, localLast >= localFirst, localLast <= 1_000_000,
                let value = sliceLines(in: document, first: localFirst, last: localLast),
                value.utf8.count <= 6000 {

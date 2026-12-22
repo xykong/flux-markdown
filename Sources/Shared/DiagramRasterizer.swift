@@ -20,6 +20,7 @@ struct DiagramExportRequest {
 private final class SVGExportValidator:NSObject,XMLParserDelegate {
     var valid=true
     var width:Double=0,height:Double=0
+    var hasViewBox=false
     var nodes=0
     var styleText=""
     var inStyle=false
@@ -40,6 +41,7 @@ private final class SVGExportValidator:NSObject,XMLParserDelegate {
         if nodes==1 {
             valid=name=="svg" && namespaceURI=="http://www.w3.org/2000/svg"
             width=Double(attributes["width"] ?? "") ?? 0;height=Double(attributes["height"] ?? "") ?? 0
+            hasViewBox=attributes.contains { $0.key.caseInsensitiveCompare("viewBox") == .orderedSame && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         }
         if nodes>20000 || (["script","iframe","object","embed","audio","video","set","form","input","meta","link","base"].contains(name.lowercased()) || name.lowercased().hasPrefix("animate")){valid=false}
         for (key,value) in attributes {
@@ -65,21 +67,67 @@ final class DiagramRasterizer:NSObject,WKNavigationDelegate {
     private var webView:WKWebView?
     private var completion:((Result<Data,Error>)->Void)?
     private var timeoutWorkItem:DispatchWorkItem?
-    static func dimensions(_ svg:String)->CGSize? {
+    struct RasterizationPlan {
+        let size: CGSize
+        let rawWidth: Double
+        let rawHeight: Double
+        let hasViewBox: Bool
+    }
+    static func rasterizationPlan(_ svg:String)->RasterizationPlan? {
         guard !svg.isEmpty,svg.utf8.count<=8*1024*1024,!svg.localizedCaseInsensitiveContains("<!DOCTYPE"),!svg.localizedCaseInsensitiveContains("<!ENTITY") else{return nil}
         let validator=SVGExportValidator(),parser=XMLParser(data:Data(svg.utf8));parser.delegate=validator;parser.shouldResolveExternalEntities=false;parser.shouldProcessNamespaces=true
         guard parser.parse(),validator.valid,validator.width.isFinite,validator.height.isFinite,
               validator.width>0,validator.height>0,validator.width<=1_000_000,validator.height<=1_000_000 else{return nil}
         let scale=min(2,2048/max(validator.width,validator.height))
-        return CGSize(width:max(1,(validator.width*scale).rounded()),height:max(1,(validator.height*scale).rounded()))
+        let size=CGSize(width:max(1,(validator.width*scale).rounded()),height:max(1,(validator.height*scale).rounded()))
+        return RasterizationPlan(size:size,rawWidth:validator.width,rawHeight:validator.height,hasViewBox:validator.hasViewBox)
+    }
+    static func dimensions(_ svg:String)->CGSize? {
+        rasterizationPlan(svg)?.size
+    }
+    /// Ensures wide viewBox-less SVGs scale their full coordinate system cleanly into the capped raster viewport (S5-23),
+    /// while preserving any author-provided viewBox verbatim.
+    static func prepareSVGForRasterization(_ svg:String,plan:RasterizationPlan)->String {
+        guard !plan.hasViewBox else { return svg }
+        // Locate the root `<svg` start tag (skipping optional XML declaration / comments / whitespace).
+        var idx = svg.startIndex
+        while idx < svg.endIndex {
+            guard let lt = svg[idx...].firstIndex(of: "<") else { return svg }
+            let rest = svg[lt...]
+            if rest.hasPrefix("<!--") {
+                if let end = rest.range(of: "-->") { idx = end.upperBound; continue }
+                return svg
+            }
+            if rest.hasPrefix("<?") {
+                if let end = rest.range(of: "?>") { idx = end.upperBound; continue }
+                return svg
+            }
+            if rest.hasPrefix("<svg") {
+                let afterTag = svg.index(lt, offsetBy: 4)
+                if afterTag == svg.endIndex || svg[afterTag].isWhitespace || svg[afterTag] == ">" || svg[afterTag] == "/" {
+                    let wStr = String(format: "%g", locale: Locale(identifier: "en_US_POSIX"), plan.rawWidth)
+                    let hStr = String(format: "%g", locale: Locale(identifier: "en_US_POSIX"), plan.rawHeight)
+                    var updated = svg
+                    updated.insert(contentsOf: " viewBox=\"0 0 \(wStr) \(hStr)\"", at: afterTag)
+                    return updated
+                }
+            }
+            return svg
+        }
+        return svg
+    }
+    static func rasterizationHTML(for svg:String)->(html:String,size:CGSize)? {
+        guard let plan=rasterizationPlan(svg) else { return nil }
+        let preparedSVG=prepareSVGForRasterization(svg,plan:plan)
+        let html="<html><head><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:\"></head><body style='margin:0;overflow:hidden'><div id='flux-raster-root' style='width:100vw;height:100vh'>\(preparedSVG)</div><style>#flux-raster-root > svg{width:100vw!important;height:100vh!important;display:block}</style></body></html>"
+        return (html, plan.size)
     }
     func render(_ svg:String,completion:@escaping(Result<Data,Error>)->Void) {
-        guard let size=Self.dimensions(svg) else{completion(.failure(NSError(domain:"DiagramExport",code:1)));return}
+        guard let prepared=Self.rasterizationHTML(for:svg) else{completion(.failure(NSError(domain:"DiagramExport",code:1)));return}
         self.completion=completion
         let config=WKWebViewConfiguration();config.defaultWebpagePreferences.allowsContentJavaScript=false
-        let view=WKWebView(frame:CGRect(origin:.zero,size:size),configuration:config);webView=view;view.navigationDelegate=self
-        let html="<html><head><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:\"></head><body style='margin:0;overflow:hidden'><div style='width:100vw;height:100vh'>\(svg)</div><style>svg{width:100vw!important;height:100vh!important}</style></body></html>"
-        view.loadHTMLString(html,baseURL:nil)
+        let view=WKWebView(frame:CGRect(origin:.zero,size:prepared.size),configuration:config);webView=view;view.navigationDelegate=self
+        view.loadHTMLString(prepared.html,baseURL:nil)
         let timeout=DispatchWorkItem{[weak self] in self?.finish(.failure(NSError(domain:"DiagramExport",code:2)))}
         timeoutWorkItem=timeout
         DispatchQueue.main.asyncAfter(deadline:.now()+15,execute:timeout)

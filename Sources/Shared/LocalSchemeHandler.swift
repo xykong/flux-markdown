@@ -34,6 +34,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     private var committedBytesByPath: [String: Int] = [:]
     private var reservedBytesByPath: [String: Int] = [:]
     private var inFlightTasksByPath: [String: InFlightGroup] = [:]
+    /// Waiters popped from `inFlightTasksByPath` and currently being delivered on the main thread
+    /// so re-entrant `invalidateResources()` / generation rotation cancels every unstopped waiter cleanly (S5-16).
+    private var deliveringWaiters: [ObjectIdentifier: InFlightWaiter] = [:]
     private var pendingGenerationCancelledTasks: [ObjectIdentifier: (task: WKURLSchemeTask, token: UUID)] = [:]
     private var resourceGeneration = 0
     private var _baseDirectory: URL?
@@ -57,6 +60,14 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             }
         }
         inFlightTasksByPath.removeAll()
+        for (_, waiter) in deliveringWaiters {
+            if let active = activeTasks[waiter.key], active.token == waiter.token {
+                activeTasks.removeValue(forKey: waiter.key)
+                pendingGenerationCancelledTasks[waiter.key] = (task: waiter.task, token: waiter.token)
+                retired.append((waiter.key, waiter.token, waiter.task))
+            }
+        }
+        deliveringWaiters.removeAll()
         return retired
     }
 
@@ -548,6 +559,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             inFlightTasksByPath.removeValue(forKey: canonicalPath)
             reservedBytesByPath.removeValue(forKey: canonicalPath)
             waiters = group.waiters
+            for entry in waiters {
+                deliveringWaiters[entry.key] = entry
+            }
         } else {
             waiters = []
         }
@@ -560,6 +574,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         guard currentGeneration == generation, let result = capturedResult else {
             for entry in waiters {
                 stateLock.lock()
+                if deliveringWaiters[entry.key]?.token == entry.token {
+                    deliveringWaiters.removeValue(forKey: entry.key)
+                }
                 let taskToFail: WKURLSchemeTask?
                 if let active = activeTasks[entry.key], active.token == entry.token, active.groupID == groupID {
                     activeTasks.removeValue(forKey: entry.key)
@@ -585,7 +602,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             }
             stateLock.unlock()
 
-            // Deliver per waiter while keeping each waiter cancellable up to its own terminal callback (S2-25).
+            // Deliver per waiter while keeping each waiter cancellable up to its own terminal callback (S2-25, S5-16).
             for entry in waiters {
                 stateLock.lock()
                 let canSendResponse = isWaiterLiveLocked(entry, generation: generation, groupID: groupID)
@@ -603,6 +620,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                 let canFinish = isWaiterLiveLocked(entry, generation: generation, groupID: groupID)
                 if canFinish {
                     activeTasks.removeValue(forKey: entry.key)
+                    if deliveringWaiters[entry.key]?.token == entry.token {
+                        deliveringWaiters.removeValue(forKey: entry.key)
+                    }
                 }
                 stateLock.unlock()
                 guard canFinish else { continue }
@@ -617,6 +637,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             }
             for entry in waiters {
                 stateLock.lock()
+                if deliveringWaiters[entry.key]?.token == entry.token {
+                    deliveringWaiters.removeValue(forKey: entry.key)
+                }
                 let taskToFail: WKURLSchemeTask?
                 if let active = activeTasks[entry.key], active.token == entry.token, active.groupID == groupID {
                     activeTasks.removeValue(forKey: entry.key)
@@ -634,6 +657,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         let key = ObjectIdentifier(urlSchemeTask)
         stateLock.lock()
         pendingGenerationCancelledTasks.removeValue(forKey: key)
+        deliveringWaiters.removeValue(forKey: key)
         if let stopped = activeTasks.removeValue(forKey: key), stopped.generation == resourceGeneration {
             if var group = inFlightTasksByPath[stopped.canonicalPath], group.id == stopped.groupID {
                 group.waiters.removeAll { $0.key == key && $0.token == stopped.token }

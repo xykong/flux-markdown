@@ -180,7 +180,7 @@ struct MarkdownWebView: NSViewRepresentable {
         private func showExportBlockerFailure(_ kind: FailureKind, blocker: FailureKind, stage: String? = nil, scope: UUID) {
             guard errorRegistry.scope == scope else { return }
             switch blocker {
-            case .math, .mermaid:
+            case .math, .diagram, .mermaid, .vega, .graphviz, .typst:
                 showFailure(kind, renderingBlocker: blocker, stage: stage, recoveryTitle: "Open in External Editor", recovery: { [weak self] in
                     guard self?.errorRegistry.scope == scope else { return }
                     self?.handleOpenInExternalEditor()
@@ -624,8 +624,8 @@ struct MarkdownWebView: NSViewRepresentable {
                     case .failure(.mathematics):
                         self.showExportBlockerFailure(.exportHTML, blocker: .math, scope: exportScope)
                         return
-                    case .failure(.diagram):
-                        self.showExportBlockerFailure(.exportHTML, blocker: .mermaid, stage: "export-diagram", scope: exportScope)
+                    case .failure(.diagram(let engine)):
+                        self.showExportBlockerFailure(.exportHTML, blocker: DiagramBlockerEngine.failureKind(for: engine), stage: "export-diagram", scope: exportScope)
                         return
                     case .failure(.image):
                         self.showExportBlockerFailure(.exportHTML, blocker: .images, stage: "export-image", scope: exportScope)
@@ -1327,8 +1327,8 @@ struct MarkdownWebView: NSViewRepresentable {
                 switch decoded {
                 case .mathematics:
                     completion(.failure(.mathematics))
-                case .diagram:
-                    completion(.failure(.diagram))
+                case .diagram(let engine):
+                    completion(.failure(.diagram(engine)))
                 case .image:
                     completion(.failure(.image))
                 case .timeout:
@@ -1442,9 +1442,9 @@ struct MarkdownWebView: NSViewRepresentable {
                 case .mathematics:
                     self.finishPDFExportLifecycle()
                     self.showExportBlockerFailure(.exportPDF, blocker: .math, scope: exportScope)
-                case .diagram:
+                case .diagram(let engine):
                     self.finishPDFExportLifecycle()
-                    self.showExportBlockerFailure(.exportPDF, blocker: .mermaid, stage: "export-diagram", scope: exportScope)
+                    self.showExportBlockerFailure(.exportPDF, blocker: DiagramBlockerEngine.failureKind(for: engine), stage: "export-diagram", scope: exportScope)
                 case .image:
                     self.finishPDFExportLifecycle()
                     self.showExportBlockerFailure(.exportPDF, blocker: .images, stage: "export-image", scope: exportScope)
