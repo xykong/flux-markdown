@@ -1228,8 +1228,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 }
             }
         }
-        errorRegistry.onFailure = { [weak self] draft in
-            guard let self else { return }; IncidentNotice.fallback(in: self.view, draft: draft)
+        // Bind accepted renderer feedback handoffs to the preview document token and carry the
+        // `unconfirmed` outcome flag through to the fallback overlay so delayed timeouts preserve
+        // unconfirmed guidance and survive same-file refreshes (Q15-09, Q15-10).
+        errorRegistry.onDeliveryFailure = { [weak self] draft, unconfirmed in
+            guard let self, self.isViewLoaded else { return false }
+            guard IncidentNotice.documentToken(for: self.view) == self.currentNoticeDocumentToken else { return false }
+            IncidentNotice.fallback(in: self.view, draft: draft, unconfirmed: unconfirmed)
+            return true
         }
         WebRendererHost.registerMessageHandlers(self, on: userContentController, names: WebRendererHost.quickLookMessageHandlers)
         webConfiguration.userContentController = userContentController
@@ -2113,6 +2119,17 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         sourceOptionsObject["documentId"] = canonicalPath.map { ReadingJourneyStore.documentID(canonicalPath: $0) } ?? "quicklook-doc-\(capturedDocGen)"
         if let canonicalPath, !showsTailWindow && !followState.enabled {
             sourceOptionsObject.merge(ReadingJourneyBridge.options(canonicalPath: canonicalPath)) { _, new in new }
+        }
+        if sourceOptionsObject["readingState"] == nil {
+            // Pass validated Quick Look global/current zoom directly in render options so
+            // `beginReadingRender` cancelling an unexecuted RAF never drops zoom back to 100% (Q15-06).
+            let desiredZoomCG = pendingZoomToApplyAfterHandshake
+                ?? webView?.readingZoom
+                ?? NativeMagnifyingWebView.initialReadingZoom(from: appearancePreferences)
+            let desiredZoom = Double(desiredZoomCG)
+            if desiredZoom.isFinite && desiredZoom > 0 {
+                sourceOptionsObject["initialZoom"] = desiredZoom
+            }
         }
         guard let optionsData=try? JSONSerialization.data(withJSONObject:sourceOptionsObject),let sourceOptions=String(data:optionsData,encoding:.utf8) else {
             clearRenderBusy(token: usageRenderVersion)
@@ -3020,7 +3037,6 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     options.merge(readingOptions) { _, new in new }
                 }
                 options["filename"] = url.lastPathComponent
-                options["baseUrl"] = url.deletingLastPathComponent().path
                 let isTSV = url.pathExtension.lowercased() == "tsv"
                 if !isTSV {
                     let analysis = MarkdownImageDataCollector.analyze(
@@ -3032,11 +3048,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         shouldCancel: isObsolete
                     )
                     imageAnalysis = analysis
+                    // Derive image baseUrl from the collector's canonical directory so parent-relative
+                    // paths (`../img.png`) through symlinked directories match authorized scheme keys (Q15-07).
+                    options["baseUrl"] = analysis.canonicalBaseDirectory.path
                     if !analysis.inlinePayload.isEmpty {
                         options["imageAssets"] = analysis.inlinePayload.assets
                         options["imageAliases"] = analysis.inlinePayload.aliases
                     }
                 } else {
+                    options["baseUrl"] = url.deletingLastPathComponent().path
                     imageAnalysis = nil
                 }
             } else {
@@ -3097,6 +3117,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 var finalOptions = preparedOptions
                 finalOptions["theme"] = self.currentThemeString()
                 finalOptions["documentGeneration"] = feedbackGeneration
+                if finalOptions["readingState"] == nil {
+                    // Forward Quick Look's validated zoom in render options so a fresh document render
+                    // cancelling a queued RAF never drops saved zoom back to 100% (Q15-06).
+                    let desiredZoomCG = self.pendingZoomToApplyAfterHandshake
+                        ?? currentWebView.readingZoom
+                    let desiredZoom = Double(desiredZoomCG)
+                    if desiredZoom.isFinite && desiredZoom > 0 {
+                        finalOptions["initialZoom"] = desiredZoom
+                    }
+                }
                 guard let optionsData = try? JSONSerialization.data(withJSONObject: finalOptions, options: []),
                       let optionsJson = String(data: optionsData, encoding: .utf8) else {
                     self.clearRenderBusy(token: capturedRenderVersion)
@@ -4117,11 +4147,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }
         } else if hasUnresolvedReloadContentFailure && reloadContentRecoveryRetryRemaining > 0 {
             reloadContentRecoveryRetryRemaining -= 1
-            reloadFromDisk(onlyIfChanged: false)
+            reloadFromDisk(onlyIfChanged: false, isAutomaticRecoveryRetry: true)
         } else { reloadFromDisk(onlyIfChanged: true) }
     }
 
-    private func reloadFromDisk(force: Bool = false, onlyIfChanged: Bool = false, completion: ((QuickLookReloadOutcome) -> Void)? = nil) {
+    private var unstableTailResampleAttempts = 0
+    private static let maxUnstableTailResampleAttempts = 2
+
+    private func reloadFromDisk(force: Bool = false, onlyIfChanged: Bool = false, isAutomaticRecoveryRetry: Bool = false, completion: ((QuickLookReloadOutcome) -> Void)? = nil) {
         guard let url = currentURL else { completion?(.failed); return }
         if initialPreparationInFlight {
             if force, let completion {
@@ -4238,7 +4271,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 self.pendingSearchRequestBoundToDocument = false
                 self.showFailure(.search)
             }
-            self.handleRefreshFailure(timeoutErr, manual: force, fromTail: following)
+            self.handleRefreshFailure(timeoutErr, manual: force, fromTail: following, isAutomaticRecoveryRetry: isAutomaticRecoveryRetry)
             if !self.hasCommittedUsableRenderForCurrentDocument,
                self.pendingMarkdown != nil,
                self.isWebViewLoaded {
@@ -4346,6 +4379,28 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     if let refreshedCanonicalPath {
                         self.currentDocumentCanonicalPath = refreshedCanonicalPath
                     }
+                    // If a tail read raced with in-place truncation or file replacement, preserve
+                    // the last usable preview instead of overwriting it with an empty tail and
+                    // schedule a bounded resample (Q15-05).
+                    if snapshot.tailTruncatedOrReplaced && self.hasCommittedUsableRenderForCurrentDocument {
+                        self.previewFileSizeState = .unstable(lastObserved: snapshot.size)
+                        if self.unstableTailResampleAttempts < Self.maxUnstableTailResampleAttempts {
+                            self.unstableTailResampleAttempts += 1
+                            let handedOffCompletion = readOwner.takeCompletionForHandoff()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                                guard let self, self.documentGeneration == capturedDocGen, self.currentURL == url else {
+                                    handedOffCompletion?(.cancelled)
+                                    return
+                                }
+                                self.reloadFromDisk(force: force, onlyIfChanged: false, isAutomaticRecoveryRetry: true, completion: handedOffCompletion)
+                            }
+                            return
+                        }
+                        self.unstableTailResampleAttempts = 0
+                        readOwner.settle(.failed)
+                        return
+                    }
+                    self.unstableTailResampleAttempts = 0
                     self.consecutiveReloadTimeouts = 0
                     self.reloadStallBackoffUntil = nil
                     self.lastReloadFailureOriginatedFromTail = false
@@ -4411,7 +4466,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.pendingSearchRequestBoundToDocument = false
                         self.showFailure(.search)
                     }
-                    self.handleRefreshFailure(error, manual: force, fromTail: following)
+                    self.handleRefreshFailure(error, manual: force, fromTail: following, isAutomaticRecoveryRetry: isAutomaticRecoveryRetry)
                     // If an early Follow refresh failed before ANY usable render (Preview OR Source)
                     // committed for this document, submit the already-read head once so the preview
                     // is never left blank/hidden without repeatedly rebuilding visible Source views (Q11-02, Q12-07).
@@ -4426,9 +4481,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
     }
 
-    private func handleRefreshFailure(_ error: Error, manual: Bool = false, fromTail: Bool = false) {
+    private func handleRefreshFailure(_ error: Error, manual: Bool = false, fromTail: Bool = false, isAutomaticRecoveryRetry: Bool = false) {
         hasUnresolvedReloadContentFailure = true
-        reloadContentRecoveryRetryRemaining = 1
+        // Grant the automatic recovery retry once per failing revision or explicit manual attempt;
+        // never let a failing automatic recovery read replenish its own retry allowance (Q15-04).
+        if !isAutomaticRecoveryRetry {
+            reloadContentRecoveryRetryRemaining = 1
+        }
         guard followState.failedAttempt(manual: manual) else { return }
         if fromTail {
             lastReloadFailureOriginatedFromTail = true

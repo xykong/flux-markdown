@@ -1407,8 +1407,11 @@ enum PreviewFileReader {
         /// enabling byte-faithful reload synchronization for TSV documents without a second read (H8-04).
         var rawData: Data? = nil
         /// True when descriptor or path revision changed while reading the snapshot so callers can
-        /// retry for a consistent size/content pair before size-dependent actions like Search (Q13-08).
+        /// retry for a consistent size/content pair before size-dependent actions like Search (Q13-08, Q15-05).
         var changedDuringRead: Bool = false
+        /// True when a tail read observed in-place truncation, short read, or file replacement so
+        /// callers preserve the last usable preview and resample instead of displaying an empty tail (Q15-05).
+        var tailTruncatedOrReplaced: Bool = false
     }
     static let previewLimit = 500 * 1024
     /// Default bounded prefix-scan budget for ordinary non-append-only growing files in Follow mode (Q7-09).
@@ -1442,7 +1445,7 @@ enum PreviewFileReader {
         return try PreviewFileRevision(status)
     }
 
-    private static func openRegularFile(_ url: URL, rejectSymlink: Bool = false) throws -> (file: FileHandle, revision: PreviewFileRevision) {
+    private static func openRegularFile(_ url: URL, rejectSymlink: Bool = false) throws -> (file: FileHandle, revision: PreviewFileRevision, fileRevision: BoundedFileReader.FileRevisionSnapshot) {
         let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (rejectSymlink ? O_NOFOLLOW : 0)
         let fd: Int32 = url.withUnsafeFileSystemRepresentation { path -> Int32 in
             guard let path else { errno = EINVAL; return -1 }
@@ -1461,9 +1464,12 @@ enum PreviewFileReader {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
         do {
+            // Derive both revision representations from ONE opening fstat so head/tail reads
+            // never compare against a second pre-read stat after an intervening resize (Q15-05).
             let revision = try PreviewFileRevision(status)
+            let fileRevision = BoundedFileReader.FileRevisionSnapshot(status)
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            return (handle, revision)
+            return (handle, revision, fileRevision)
         } catch {
             Darwin.close(fd)
             throw error
@@ -1499,13 +1505,8 @@ enum PreviewFileReader {
         onRevisionOpened: ((PreviewFileRevision) -> Void)? = nil
     ) throws -> (snapshot: Snapshot, fileRevision: BoundedFileReader.FileRevisionSnapshot, changedDuringRead: Bool) {
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
-        let (file, revision) = try openRegularFile(url, rejectSymlink: rejectSymlink)
+        let (file, revision, preFileRevision) = try openRegularFile(url, rejectSymlink: rejectSymlink)
         defer { try? file.close() }
-        var preStat = stat()
-        guard Darwin.fstat(file.fileDescriptor, &preStat) == 0 else {
-            throw BoundedFileReader.mapPOSIXError(errno)
-        }
-        let preFileRevision = BoundedFileReader.FileRevisionSnapshot(preStat)
         onRevisionOpened?(revision)
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
         let data = try file.read(upToCount: limit + 1) ?? Data()
@@ -1514,7 +1515,10 @@ enum PreviewFileReader {
         let postOK = Darwin.fstat(file.fileDescriptor, &postStat) == 0
         let postFileRevision = postOK ? BoundedFileReader.FileRevisionSnapshot(postStat) : preFileRevision
         let pathRevision = BoundedFileReader.revision(at: url)
+        let expectedHeadBytes = min(UInt64(limit), preFileRevision.size)
+        let shortRead = UInt64(data.count) < expectedHeadBytes
         let changedDuringRead = !postOK
+            || shortRead
             || postFileRevision != preFileRevision
             || pathRevision != preFileRevision
         let truncated = data.count > limit
@@ -1548,6 +1552,39 @@ enum PreviewFileReader {
     /// Reuses a previous checkpoint only when the file revision is identical or the OS
     /// enforces append-only semantics (`UF_APPEND`/`SF_APPEND`), preventing silent line
     /// or fence corruption from in-place middle-of-file edits.
+    private static func evaluateTailReadStability(
+        file: FileHandle,
+        url: URL,
+        openFileRevision: BoundedFileReader.FileRevisionSnapshot,
+        expectedBytes: UInt64,
+        actualBytes: Int
+    ) -> (changedDuringRead: Bool, shrunkOrReplaced: Bool) {
+        let shortRead = UInt64(actualBytes) < expectedBytes
+        var postStat = stat()
+        let postOK = Darwin.fstat(file.fileDescriptor, &postStat) == 0
+        guard postOK else {
+            return (true, true)
+        }
+        let postFileRevision = BoundedFileReader.FileRevisionSnapshot(postStat)
+        let pathRevision = BoundedFileReader.revision(at: url)
+        let fdIdentityChanged = postFileRevision.identity != openFileRevision.identity
+        let pathIdentityChanged = pathRevision == nil || pathRevision!.identity != openFileRevision.identity
+        let shrunk = postFileRevision.size < openFileRevision.size || (pathRevision?.size ?? 0) < openFileRevision.size
+        let shrunkOrReplaced = shortRead || fdIdentityChanged || pathIdentityChanged || shrunk
+        if shrunkOrReplaced {
+            return (true, true)
+        }
+        // Pure append beyond the fully read opening window on the same inode lets a busy growing log
+        // make forward progress; the next poll naturally advances from `openFileRevision.size` (Q15-05).
+        let pureAppendOnly = (postFileRevision.size > openFileRevision.size || (pathRevision?.size ?? 0) > openFileRevision.size)
+            && !shortRead
+        if pureAppendOnly {
+            return (false, false)
+        }
+        let inPlaceModified = postFileRevision != openFileRevision || pathRevision != openFileRevision
+        return (inPlaceModified, false)
+    }
+
     static func readTail(
         _ url: URL,
         window: Int,
@@ -1555,10 +1592,11 @@ enum PreviewFileReader {
         preferredEncoding: String.Encoding? = nil,
         rejectSymlink: Bool = false,
         maxPrefixScanBytes: UInt64 = defaultMaxPrefixScanBytes,
-        shouldCancel: (() -> Bool)? = nil
+        shouldCancel: (() -> Bool)? = nil,
+        beforeFinalTailSeekForTesting: (() -> Void)? = nil
     ) throws -> Snapshot {
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
-        let (file, revision) = try openRegularFile(url, rejectSymlink: rejectSymlink)
+        let (file, revision, openFileRevision) = try openRegularFile(url, rejectSymlink: rejectSymlink)
         defer { try? file.close() }
         let size = revision.size
         let cut = size > UInt64(window) ? size - UInt64(window) : 0
@@ -1569,11 +1607,14 @@ enum PreviewFileReader {
             if let fixedUTF = DocumentTextDecoder.detectFixedWidthUTF(headerSample) {
                 return try readFixedWidthUTFTail(
                     file: file,
+                    url: url,
                     revision: revision,
+                    openFileRevision: openFileRevision,
                     cut: cut,
                     info: fixedUTF,
                     maxPrefixScanBytes: maxPrefixScanBytes,
-                    shouldCancel: shouldCancel
+                    shouldCancel: shouldCancel,
+                    beforeFinalTailSeekForTesting: beforeFinalTailSeekForTesting
                 )
             }
             detectedEncoding = DocumentTextDecoder.detectEncoding(fromSample: headerSample, truncated: size > UInt64(headerSample.count))
@@ -1720,8 +1761,18 @@ enum PreviewFileReader {
                 encoding: detectedEncoding
             )
         }
+        beforeFinalTailSeekForTesting?()
+        if shouldCancel?() == true { throw CocoaError(.userCancelled) }
+        let expectedTailBytes = size >= chosen.byte ? (size - chosen.byte) : 0
         try file.seek(toOffset: chosen.byte)
-        let data = try file.read(upToCount: Int(size - chosen.byte)) ?? Data()
+        let data = try file.read(upToCount: Int(expectedTailBytes)) ?? Data()
+        let tailStability = evaluateTailReadStability(
+            file: file,
+            url: url,
+            openFileRevision: openFileRevision,
+            expectedBytes: expectedTailBytes,
+            actualBytes: data.count
+        )
 
         // Only inherit a prior non-UTF-8 encoding for a demonstrably continuous tail window (cut > 0
         // and non-shrinking size); when the whole file fits (cut == 0), fresh BOM/whole-file detection
@@ -1815,21 +1866,26 @@ enum PreviewFileReader {
             revision: revision,
             startByte: chosen.byte,
             startLine: prefixScanBounded ? 0 : chosen.line,
-            tailCheckpoint: checkpoint,
+            tailCheckpoint: tailStability.changedDuringRead ? nil : checkpoint,
             bytesScanned: bytesReadForScan,
             prefixScanBounded: prefixScanBounded,
             encoding: finalEncoding,
-            hasIncompleteTrailingSequence: hasIncompleteTrailingSequence
+            hasIncompleteTrailingSequence: hasIncompleteTrailingSequence,
+            changedDuringRead: tailStability.changedDuringRead,
+            tailTruncatedOrReplaced: tailStability.shrunkOrReplaced
         )
     }
 
     private static func readFixedWidthUTFTail(
         file: FileHandle,
+        url: URL,
         revision: PreviewFileRevision,
+        openFileRevision: BoundedFileReader.FileRevisionSnapshot,
         cut: UInt64,
         info: DocumentTextDecoder.FixedWidthUTFInfo,
         maxPrefixScanBytes: UInt64 = defaultMaxPrefixScanBytes,
-        shouldCancel: (() -> Bool)?
+        shouldCancel: (() -> Bool)?,
+        beforeFinalTailSeekForTesting: (() -> Void)? = nil
     ) throws -> Snapshot {
         let size = revision.size
         let bom = UInt64(info.bomLength)
@@ -1925,9 +1981,18 @@ enum PreviewFileReader {
             chosen = (startByte, finder.linesBeforeCut)
         }
 
+        beforeFinalTailSeekForTesting?()
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
+        let expectedTailBytes = size >= chosen.byte ? (size - chosen.byte) : 0
         try file.seek(toOffset: chosen.byte)
-        let rawTail = try file.read(upToCount: Int(size - chosen.byte)) ?? Data()
+        let rawTail = try file.read(upToCount: Int(expectedTailBytes)) ?? Data()
+        let tailStability = evaluateTailReadStability(
+            file: file,
+            url: url,
+            openFileRevision: openFileRevision,
+            expectedBytes: expectedTailBytes,
+            actualBytes: rawTail.count
+        )
         let decoded = try DocumentTextDecoder.decodeFixedWidthUTF(rawTail, encoding: info.encoding, truncated: true)
         return Snapshot(
             content: decoded,
@@ -1938,7 +2003,9 @@ enum PreviewFileReader {
             tailCheckpoint: nil,
             bytesScanned: bytesScanned,
             prefixScanBounded: prefixScanBounded,
-            encoding: info.encoding
+            encoding: info.encoding,
+            changedDuringRead: tailStability.changedDuringRead,
+            tailTruncatedOrReplaced: tailStability.shrunkOrReplaced
         )
     }
 

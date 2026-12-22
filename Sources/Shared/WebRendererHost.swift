@@ -334,7 +334,9 @@ enum WebRendererHost {
                     return
                 }
                 guard parentWritable, let webView, let window, webView.window === window else {
-                    runner.releaseDestinationTicketIfUnused()
+                    // Preflight failure after user confirmed a PDF destination must report `.failed`
+                    // to DestinationPublicationQueue rather than silent `.cancelled` so quit warns (Q15-02).
+                    runner.releaseDestinationTicketIfUnused(outcome: .failed)
                     if arbiter.tryCancelBeforeCommit() {
                         completion(false)
                     }
@@ -554,9 +556,9 @@ final class PDFPrintOperationRunner: NSObject {
         return ticket
     }
 
-    func releaseDestinationTicketIfUnused() {
+    func releaseDestinationTicketIfUnused(outcome: DestinationPublicationQueue.PublicationOutcome = .cancelled) {
         if let ticket = claimDestinationTicket() {
-            DestinationPublicationQueue.shared.cancelTicket(ticket)
+            DestinationPublicationQueue.shared.cancelTicket(ticket, outcome: outcome)
         }
     }
 

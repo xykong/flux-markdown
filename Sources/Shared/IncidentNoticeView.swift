@@ -6,7 +6,10 @@ final class IncidentFeedbackControls: NSStackView {
         self.draft = draft
         super.init(frame: NSRect(x: 0, y: 0, width: 420, height: 90))
         orientation = .vertical; alignment = .leading; spacing = 8
-        let info = NSTextField(wrappingLabelWithString: ErrorFeedback.disclosure)
+        // Alert feedback controls submit directly to GitHub via "Report This Problem" (`review: false`),
+        // so Quick Look must show action-specific direct-GitHub help rather than host-review copy (Q15-13).
+        let disclosureText = ErrorFeedback.isQuickLookProcess ? ErrorFeedback.reportActionHelp : ErrorFeedback.disclosure
+        let info = NSTextField(wrappingLabelWithString: disclosureText)
         info.font = .systemFont(ofSize: 11); info.textColor = .secondaryLabelColor
         let include = NSButton(checkboxWithTitle: ErrorFeedback.text("Include diagnostics"), target: self, action: #selector(toggle(_:)))
         include.state = draft.includeDiagnostics ? .on : .off
@@ -600,12 +603,16 @@ final class IncidentNotice: NSView {
         mount(notice, in: view, preserveOtherKinds: true)
     }
 
+    private static var suppressedVisibilityHostDepth: [ObjectIdentifier: Int] = [:]
+
     override func removeFromSuperview() {
         let parent = superview
         super.removeFromSuperview()
         // When a transient notice (e.g. link error or feedback fallback) closes or is removed,
         // restore the most recent unresolved hidden notice so ongoing errors remain actionable (H5-06, Q8-07).
-        if let parent {
+        // Suppress intermediate notifications while `mount(_:in:preserveOtherKinds:)` is atomically
+        // replacing a notice so observers never see a transient zero-notice gap (Q15-01).
+        if let parent, Self.suppressedVisibilityHostDepth[ObjectIdentifier(parent), default: 0] == 0 {
             Self.revealTopNotice(in: parent)
             NotificationCenter.default.post(name: Self.didChangeVisibilityNotification, object: parent)
         }
@@ -628,6 +635,19 @@ final class IncidentNotice: NSView {
     }
 
     private static func mount(_ notice: IncidentNotice, in view: NSView, preserveOtherKinds: Bool) {
+        let hostKey = ObjectIdentifier(view)
+        suppressedVisibilityHostDepth[hostKey, default: 0] += 1
+        defer {
+            let nextDepth = suppressedVisibilityHostDepth[hostKey, default: 1] - 1
+            if nextDepth <= 0 {
+                suppressedVisibilityHostDepth.removeValue(forKey: hostKey)
+            } else {
+                suppressedVisibilityHostDepth[hostKey] = nextDepth
+            }
+            if suppressedVisibilityHostDepth[hostKey, default: 0] == 0 {
+                NotificationCenter.default.post(name: Self.didChangeVisibilityNotification, object: view)
+            }
+        }
         let existing = view.subviews.compactMap { $0 as? IncidentNotice }
         var keepNewerOnTop = false
         if notice.isFallbackOverlay {
@@ -682,7 +702,6 @@ final class IncidentNotice: NSView {
             bottom,
         ])
         notice.updatePreferredScrollHeight()
-        NotificationCenter.default.post(name: Self.didChangeVisibilityNotification, object: view)
     }
 
     @objc private func close() {

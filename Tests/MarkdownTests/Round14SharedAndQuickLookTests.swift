@@ -761,6 +761,7 @@ final class Round14SharedAndQuickLookTests: XCTestCase {
         XCTAssertFalse(winA.isUploadingOrDeletingForTesting, "Late timed-out prepare must not start an automatic upload")
 
         // Window A can now recover cleanly on retry!
+        winA.attachmentPrepareTimeoutForTesting = nil
         winA.setIncludeDocumentForTesting(true)
         XCTAssertTrue(waitUntil(timeout: 3.0) { winA.isRevealEnabledForTesting && draftA.attachmentURL != nil })
     }

@@ -187,18 +187,29 @@ final class UsageTelemetrySession {
             return
         }
         if !state.disclosed {
-            if IncidentNotice.hasVisibleNotice(in: view) {
+            if IncidentNotice.hasVisibleNotice(in: view) || !isCurrentlyVisibleForDisclosure(in: view) {
                 // Defer first-use disclosure AND suspend usage recording while a recovery notice
                 // occupies the bottom edge so no reading time or view count is recorded before
-                // the user has visibly seen the first-use explanation and Turn Off control (Q8-14, Q14-12).
+                // the user has visibly seen the first-use explanation and Turn Off control (Q8-14, Q14-12, Q15-01).
                 pendingDeferredDisclosure = true
                 pendingSeconds = 0
                 pendingSpans.removeAll(keepingCapacity: true)
                 return
             } else {
+                let expectedEpoch = sessionEpoch
+                let expectedDoc = document
                 pendingDeferredDisclosure = false
                 disclose(in: view)
-                if let banner = disclosureBanner, !banner.isHidden {
+                // Recheck the final notice stack, host visibility, document epoch, and installation
+                // after mounting the banner before committing first-use disclosure and counting (Q15-01).
+                if let banner = disclosureBanner,
+                   banner.superview === view,
+                   !banner.isHidden,
+                   !IncidentNotice.hasVisibleNotice(in: view),
+                   sessionEpoch == expectedEpoch,
+                   document == expectedDoc,
+                   generation == state.installationID,
+                   isCurrentlyVisibleForDisclosure(in: view) {
                     telemetry.markDisclosed(for: state.installationID)
                 } else {
                     pendingDeferredDisclosure = true

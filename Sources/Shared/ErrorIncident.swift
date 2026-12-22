@@ -744,6 +744,9 @@ final class ErrorIncidentStore {
 
     func record(_ incident: ErrorIncident) {
         guard incident.isValid else { return }
+        let syncSemaphore: DispatchSemaphore? = (fileURL != nil && !asyncPersistence) ? DispatchSemaphore(value: 0) : nil
+        // Hold `lock` across revision allocation AND serial `persistQueue.async` admission so a
+        // record with revision N+1 can never enter `persistQueue` ahead of a clear whose boundary is N (Q15-03).
         lock.lock()
         nextRecordRevision &+= 1
         let rev = nextRecordRevision
@@ -752,16 +755,14 @@ final class ErrorIncidentStore {
         uncommittedAdditions.removeAll { $0.incident.id == incident.id }
         uncommittedAdditions.append(QueuedIncident(revision: rev, incident: incident))
         while uncommittedAdditions.count > 100 { uncommittedAdditions.removeFirst() }
-        lock.unlock()
-
-        guard fileURL != nil else { return }
-        if asyncPersistence {
+        if fileURL != nil {
             persistQueue.async { [weak self] in
                 _ = self?.persistOnDiskWorker(maxRevision: rev)
+                syncSemaphore?.signal()
             }
-        } else {
-            _ = persistQueue.sync { persistOnDiskWorker(maxRevision: rev) }
         }
+        lock.unlock()
+        syncSemaphore?.wait()
     }
 
     /// Waits for all queued off-main incident persistence tasks to complete.
@@ -770,9 +771,6 @@ final class ErrorIncidentStore {
     }
 
     func flushAsync(timeout: TimeInterval? = nil, completion: ((Bool) -> Void)? = nil) {
-        lock.lock()
-        let flushMaxRev = nextRecordRevision
-        lock.unlock()
         let settleLock = NSLock()
         var settled = false
         var timer: DispatchSourceTimer?
@@ -794,24 +792,25 @@ final class ErrorIncidentStore {
             settleLock.lock(); timer = source; settleLock.unlock()
             source.resume()
         }
+        lock.lock()
+        let flushMaxRev = nextRecordRevision
         persistQueue.async { [weak self] in
             guard let self else { finish(false); return }
             let ok = self.persistOnDiskWorker(maxRevision: flushMaxRev)
             finish(ok)
         }
+        lock.unlock()
     }
 
     /// Clears persisted error history asynchronously off the main thread using an absolute deadline
     /// captured at request time so an earlier blocked save cannot stretch the timeout or let an
-    /// expired clear execute after failure was already reported (Q12-10, Q14-09).
+    /// expired clear execute after failure was already reported (Q12-10, Q14-09, Q15-03).
     func clearAsync(timeout: TimeInterval = 2.0, completion: @escaping (Bool) -> Void) {
         let effectiveTimeout = max(0.05, timeout)
         let deadline = Date().addingTimeInterval(effectiveTimeout)
-        lock.lock()
-        let clearBoundaryRev = nextRecordRevision
-        lock.unlock()
         guard let fileURL else {
             lock.lock()
+            let clearBoundaryRev = nextRecordRevision
             let surviving = uncommittedAdditions.filter { $0.revision > clearBoundaryRev }
             values = surviving.map(\.incident)
             uncommittedAdditions = surviving
@@ -822,10 +821,6 @@ final class ErrorIncidentStore {
             return
         }
         let attempt = ClearAttemptState(completion: completion)
-        lock.lock()
-        pendingClearCount += 1
-        lock.unlock()
-
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
         timer.schedule(deadline: .now() + effectiveTimeout)
         timer.setEventHandler { [weak self] in
@@ -840,8 +835,12 @@ final class ErrorIncidentStore {
             }
         }
         attempt.attachTimer(timer)
-        timer.resume()
 
+        // Atomically sample `clearBoundaryRev` and enqueue `clearOnQueue` under `lock` so every
+        // subsequent `record` (revision > clearBoundaryRev) strictly executes AFTER the clear (Q15-03).
+        lock.lock()
+        let clearBoundaryRev = nextRecordRevision
+        pendingClearCount += 1
         persistQueue.async { [weak self] in
             guard let self else {
                 if let cb = attempt.settle(false) {
@@ -873,17 +872,17 @@ final class ErrorIncidentStore {
                 DispatchQueue.main.async { cb(ok) }
             }
         }
+        lock.unlock()
+        timer.resume()
     }
 
     /// Clears persisted error history atomically under the cross-process file lock.
-    /// Writes the empty snapshot FIRST and publishes cleared in-memory state ONLY after replacement succeeds (H10-22, Q11-08).
+    /// Writes the empty snapshot FIRST and publishes cleared in-memory state ONLY after replacement succeeds (H10-22, Q11-08, Q15-03).
     @discardableResult
     func clear() -> Bool {
-        lock.lock()
-        let clearBoundaryRev = nextRecordRevision
-        lock.unlock()
         guard let fileURL else {
             lock.lock()
+            let clearBoundaryRev = nextRecordRevision
             let surviving = uncommittedAdditions.filter { $0.revision > clearBoundaryRev }
             values = surviving.map(\.incident)
             uncommittedAdditions = surviving
@@ -892,9 +891,19 @@ final class ErrorIncidentStore {
             lock.unlock()
             return true
         }
-        return persistQueue.sync {
-            clearOnQueue(fileURL: fileURL, clearBoundaryRev: clearBoundaryRev, deadline: nil, attempt: nil)
+        let sem = DispatchSemaphore(value: 0)
+        var cleared = false
+        // Enqueue under `lock` without waiting synchronously while holding `lock` (Q15-03).
+        lock.lock()
+        let clearBoundaryRev = nextRecordRevision
+        persistQueue.async { [weak self] in
+            defer { sem.signal() }
+            guard let self else { return }
+            cleared = self.clearOnQueue(fileURL: fileURL, clearBoundaryRev: clearBoundaryRev, deadline: nil, attempt: nil)
         }
+        lock.unlock()
+        sem.wait()
+        return cleared
     }
 
     private func clearOnQueue(
@@ -924,12 +933,12 @@ final class ErrorIncidentStore {
             needsHistoryRecovery = false
             _unavailable = false
             let followUpMaxRev = surviving.map(\.revision).max()
-            lock.unlock()
             if let followUpMaxRev {
                 persistQueue.async { [weak self] in
                     _ = self?.persistOnDiskWorker(maxRevision: followUpMaxRev)
                 }
             }
+            lock.unlock()
             return true
         } catch {
             lock.lock()

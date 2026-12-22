@@ -1286,8 +1286,14 @@ final class RendererErrorRegistry {
     /// Returning variant allowing the host to signal whether recovery was actually presented
     /// (returning `false` lets `ErrorFeedback.report` fall back to an independent native window, H14-16).
     var onFailureHandled: ((IncidentDraft) -> Bool)?
+    /// Outcome-aware failure presenter preserving `unconfirmed` timeout semantics across Quick Look handoffs (Q15-09).
+    var onDeliveryFailure: ((IncidentDraft, Bool) -> Bool)?
     var onRecover: ((ErrorIncident) -> Void)?
     private(set) var scope = UUID()
+    /// Monotonic per-document epoch incremented ONLY on full document switches (`beginDocument()`),
+    /// staying unchanged across same-file staged reloads (`commitStagedDocument`) so accepted
+    /// in-flight feedback handoffs keep their recovery UI on same-file refreshes (Q15-10).
+    private(set) var documentEpoch: UInt64 = 0
     private var incidents: [String: ErrorIncident] = [:]
     private var rendererOrder: [String] = []
     private var evictedKinds: [String: FailureKind] = [:]
@@ -1307,6 +1313,7 @@ final class RendererErrorRegistry {
 
     func beginDocument() -> String {
         scope = UUID()
+        documentEpoch &+= 1
         stagedScope = nil
         stagedSourceContext = nil
         stagedSourceLineOffset = nil
@@ -1533,9 +1540,14 @@ final class RendererErrorRegistry {
     func handle(_ body: Any) {
         guard let body = body as? [String: Any], let event = receive(body) else { return }
         if event.action == "recover" { onRecover?(event.incident); return }
-        let generation = scope
-        let onFailureHandled: (IncidentDraft, Bool) -> Bool = { [weak self] draft, _ in
-            guard let self, self.scope == generation else { return false }
+        // Bind accepted handoff failures to the preview document epoch (not the transient render scope)
+        // so same-file content refreshes never drop failure UI while document switches still isolate overlays (Q15-09, Q15-10).
+        let capturedDocEpoch = documentEpoch
+        let onFailureHandled: (IncidentDraft, Bool) -> Bool = { [weak self] draft, unconfirmed in
+            guard let self, self.documentEpoch == capturedDocEpoch else { return false }
+            if let outcomeHandler = self.onDeliveryFailure {
+                return outcomeHandler(draft, unconfirmed)
+            }
             if let handled = self.onFailureHandled {
                 return handled(draft)
             }

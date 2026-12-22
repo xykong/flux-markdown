@@ -78,7 +78,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var saveReportAttemptID: UInt64 = 0
     private var statusErrorRevision: UInt64 = 0
     private var activeVerifyToken: UUID?
+    private var activeVerifyCancel: AttachmentPrepareCancellationToken?
+    private var activeVerifyTimeoutWorkItem: DispatchWorkItem?
     private var verifyingReviewedResources: Bool { activeVerifyToken != nil }
+    /// Test-injectable logical deadline for final attachment verification before upload (Q15-11).
+    var attachmentVerifyTimeoutForTesting: TimeInterval?
     private var uploadTask: Task<Void, Never>?
     /// Retains browser-launch failure state across note edits / diagnostics toggles until retry succeeds (H7-16).
     private var browserLaunchFailed = false
@@ -123,6 +127,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         activePrepareCancel?.cancel()
         activePrepareCancel = nil
         activePrepareToken = nil
+    }
+
+    private func cancelActiveVerify() {
+        activeVerifyTimeoutWorkItem?.cancel()
+        activeVerifyTimeoutWorkItem = nil
+        activeVerifyCancel?.cancel()
+        activeVerifyCancel = nil
+        activeVerifyToken = nil
     }
 
     private func adoptOwnedTemporaryAttachment(_ url: URL) {
@@ -195,6 +207,43 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             activeAttachmentPreparesByIncident[incidentID] = rem
         }
         attachmentPrepareCapLock.unlock()
+    }
+
+    /// Dedicated bounded concurrent queue for final pre-upload ZIP and resource verification so
+    /// a stalled volume never blocks unrelated windows or accumulates unbounded workers (Q15-11).
+    private static let attachmentVerifyQueue = DispatchQueue(
+        label: "com.xykong.Markdown.FeedbackAttachmentVerify",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private static let attachmentVerifyCapLock = NSLock()
+    private static var activeAttachmentVerifyTotal = 0
+    private static var activeAttachmentVerifiesByIncident: [UUID: Int] = [:]
+    private static let maxConcurrentAttachmentVerifiesTotal = 4
+    private static let maxConcurrentAttachmentVerifiesPerIncident = 2
+
+    private static func tryAcquireAttachmentVerifySlot(for incidentID: UUID) -> Bool {
+        attachmentVerifyCapLock.lock()
+        defer { attachmentVerifyCapLock.unlock() }
+        guard activeAttachmentVerifyTotal < maxConcurrentAttachmentVerifiesTotal,
+              (activeAttachmentVerifiesByIncident[incidentID] ?? 0) < maxConcurrentAttachmentVerifiesPerIncident else {
+            return false
+        }
+        activeAttachmentVerifyTotal += 1
+        activeAttachmentVerifiesByIncident[incidentID, default: 0] += 1
+        return true
+    }
+
+    private static func releaseAttachmentVerifySlot(for incidentID: UUID) {
+        attachmentVerifyCapLock.lock()
+        activeAttachmentVerifyTotal = max(0, activeAttachmentVerifyTotal - 1)
+        let rem = (activeAttachmentVerifiesByIncident[incidentID] ?? 1) - 1
+        if rem <= 0 {
+            activeAttachmentVerifiesByIncident.removeValue(forKey: incidentID)
+        } else {
+            activeAttachmentVerifiesByIncident[incidentID] = rem
+        }
+        attachmentVerifyCapLock.unlock()
     }
     private var displayedMaterialRevision: UInt64
     private var displayedDeleteJobState: DeleteJobBindingState = .none
@@ -740,10 +789,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             pendingConsent = nil
             reviewedPackage = nil
             reviewedResourceDigests = nil
-            activePrepareCancel?.cancel()
-            activePrepareCancel = nil
-            activePrepareToken = nil
-            activeVerifyToken = nil
+            cancelActivePrepare()
+            cancelActiveVerify()
             includeFile.isEnabled = true
             shareFile.isEnabled = draft.includeDocument
             revealFile.isEnabled = false
@@ -758,10 +805,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         pendingConsent = nil
         reviewedPackage = nil
         reviewedResourceDigests = nil
-        activePrepareCancel?.cancel()
-        activePrepareCancel = nil
-        activePrepareToken = nil
-        activeVerifyToken = nil
+        cancelActivePrepare()
+        cancelActiveVerify()
         draft.attachmentURL = nil
         draft.attachmentFingerprint = nil
         draft.attachmentZipSHA256 = nil
@@ -1036,7 +1081,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
         }
         deleteAttachment.isHidden = !hasJob
-        if uploadTask != nil || isReplacingDocument || awaitingInitialPersistedJobMetadata {
+        if uploadTask != nil || isReplacingDocument || verifyingReviewedResources || awaitingInitialPersistedJobMetadata {
             submit.isEnabled = false
             return
         }
@@ -1050,7 +1095,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
     private func setEditingEnabled(_ enabled: Bool) {
         let effective = enabled && !isReplacingDocument
-        submit.isEnabled = effective && !awaitingInitialPersistedJobMetadata && (!draft.includeDocument || persistedBlockingMessage() == nil)
+        submit.isEnabled = effective && !verifyingReviewedResources && !awaitingInitialPersistedJobMetadata && (!draft.includeDocument || persistedBlockingMessage() == nil)
         includeFile.isEnabled = effective
         shareFile.isEnabled = effective && draft.includeDocument
         chooseFileButton.isEnabled = enabled
@@ -1067,10 +1112,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         if draft.includeDiagnostics {
             // Editing notes changes `diagnostics.txt` inside the ZIP: invalidate any in-flight restored-ZIP
             // verification or preparation token so old archive bytes can never bind to new text (Q9-02).
-            activePrepareCancel?.cancel()
-            activePrepareCancel = nil
-            activePrepareToken = nil
-            activeVerifyToken = nil
+            cancelActivePrepare()
+            cancelActiveVerify()
             reviewedPackage = nil
             draft.attachmentURL = nil
             draft.attachmentFingerprint = nil
@@ -1236,10 +1279,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         guard uploadTask == nil else { sender.state = draft.includeDiagnostics ? .on : .off; return }
         pendingConsent = nil
         reviewedPackage = nil
-        activePrepareCancel?.cancel()
-        activePrepareCancel = nil
-        activePrepareToken = nil
-        activeVerifyToken = nil
+        cancelActivePrepare()
+        cancelActiveVerify()
         draft.includeDiagnostics = sender.state == .on
         draft.diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
         draft.explicitDiagnosticsChoice = true
@@ -1270,7 +1311,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
     private func prepareAttachment(consent: ConsentSnapshot? = nil) {
         guard uploadTask == nil, !isReplacingDocument else { return }
-        activeVerifyToken = nil
+        cancelActiveVerify()
         submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
         submit.isEnabled = !awaitingInitialPersistedJobMetadata
         shareFile.isEnabled = draft.includeDocument
@@ -1661,15 +1702,50 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
 
     /// Verifies that the reviewed immutable ZIP still hashes to its captured digest AND that no
-    /// referenced resource on disk has changed since review. If anything changed, updates the
-    /// reviewed package and stops for renewed user confirmation with zero network requests.
+    /// referenced resource on disk has changed since review. Runs on a bounded worker with a visible
+    /// busy state, cancellation flag, and logical deadline so a stalled filesystem never leaves
+    /// Continue silently unresponsive (Q15-11).
     private func verifyReviewedPackageAndUpload(_ reviewed: ReviewedPackage, consent: ConsentSnapshot) {
         guard uploadTask == nil, !verifyingReviewedResources else { return }
+        let incidentID = draft.incident.id
+        guard Self.tryAcquireAttachmentVerifySlot(for: incidentID) else {
+            let busyMsg = ErrorFeedback.text("Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment.")
+            attachmentInfo.stringValue = busyMsg
+            status.stringValue = busyMsg
+            syncStatusBannerAppearance(for: busyMsg)
+            updateSubmitAvailability()
+            return
+        }
+        cancelActiveVerify()
         let verifyToken = UUID()
+        let verifyCancel = AttachmentPrepareCancellationToken()
         activeVerifyToken = verifyToken
-        let capturedRevGen = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: draft.incident.id)
+        activeVerifyCancel = verifyCancel
+        let capturedRevGen = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incidentID)
         let beforeCompleteHook = beforeVerifyCompleteForTesting
         let onMainCompletedHook = onVerifyMainPathCompletedForTesting
+
+        let busyMsg = ErrorFeedback.text("Preparing current document…")
+        attachmentInfo.stringValue = busyMsg
+        status.stringValue = busyMsg
+        updateSubmitAvailability()
+
+        let verifyTimeout = attachmentVerifyTimeoutForTesting ?? defaultAttachmentPrepareTimeout
+        let timeoutWork = DispatchWorkItem { [weak self] in
+            guard let self, !self.isClosed, self.activeVerifyToken == verifyToken else { return }
+            self.activeVerifyTimeoutWorkItem = nil
+            verifyCancel.cancel()
+            self.activeVerifyCancel = nil
+            self.activeVerifyToken = nil
+            let timeoutMessage = ErrorFeedback.text("Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment.")
+            self.attachmentInfo.stringValue = timeoutMessage
+            self.status.stringValue = timeoutMessage
+            self.syncStatusBannerAppearance(for: timeoutMessage)
+            self.setEditingEnabled(true)
+            self.updateSubmitAvailability()
+        }
+        activeVerifyTimeoutWorkItem = timeoutWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + verifyTimeout, execute: timeoutWork)
 
         let snapshot = IncidentDraft(draft.incident)
         snapshot.notes = consent.notes
@@ -1680,19 +1756,26 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         snapshot.materialRevision = consent.materialRevision
 
         let hasExternalResources = !consent.resources.isEmpty
-        let incidentID = draft.incident.id
         let metadataInspector = currentMetadataInspector()
         let metadataThreadHook = Self.onMetadataInspectThreadForTesting
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        Self.attachmentVerifyQueue.async { [weak self] in
+            defer { Self.releaseAttachmentVerifySlot(for: incidentID) }
+            let isCancelled: () -> Bool = { verifyCancel.isCancelled }
             // 1. Verify the exact reviewed immutable ZIP bytes on disk still match their captured SHA-256.
             let reviewedBytesMatch: Bool = {
-                guard let data = try? BoundedFileReader.read(reviewed.url, maxBytes: FeedbackAttachmentJob.maxArchiveBytes, rejectSymlink: true) else {
+                guard !isCancelled() else { return false }
+                guard let data = try? BoundedFileReader.read(
+                    reviewed.url,
+                    maxBytes: FeedbackAttachmentJob.maxArchiveBytes,
+                    rejectSymlink: true,
+                    shouldCancel: isCancelled
+                ) else {
                     return false
                 }
                 return FeedbackAttachmentClient.digest(data) == reviewed.zipSHA256
             }()
             var persistedIsStaged = false
-            if !reviewedBytesMatch {
+            if !isCancelled() && !reviewedBytesMatch {
                 metadataThreadHook?(Thread.isMainThread)
                 if case .loaded(let meta) = metadataInspector(incidentID), meta.displayUploadState == .staged {
                     persistedIsStaged = true
@@ -1703,7 +1786,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             var rebuiltDraft: IncidentDraft? = nil
             var resourcesChanged = false
             var resourceUnavailable = false
-            if hasExternalResources {
+            if !isCancelled() && hasExternalResources {
                 do {
                     let pkg = try FeedbackReproduction.prepare(
                         source: snapshot.materialContext?.document ?? "",
@@ -1712,18 +1795,23 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                         incident: snapshot.incident.id,
                         originalURL: snapshot.materialContext?.originalURL,
                         resources: snapshot.attachmentResources,
-                        provenance: snapshot.materialContext?.provenance ?? "unknown"
+                        provenance: snapshot.materialContext?.provenance ?? "unknown",
+                        shouldCancel: isCancelled
                     )
                     let currentFingerprint = IncidentDraft.packageFingerprint(pkg)
-                    if currentFingerprint != reviewed.fingerprint {
+                    if !isCancelled() && currentFingerprint != reviewed.fingerprint {
                         resourcesChanged = true
                         // Prepare a fresh immutable ZIP for the user to inspect before reconfirming.
-                        if (try? snapshot.prepareDocumentAttachment()) != nil {
+                        if (try? snapshot.prepareDocumentAttachment(shouldCancel: isCancelled)) != nil {
                             rebuiltDraft = snapshot
                         }
                     }
+                } catch is CancellationError {
+                    // Cancelled by timeout or user edit; do not mark resource unavailable.
                 } catch {
-                    resourceUnavailable = true
+                    if !isCancelled() {
+                        resourceUnavailable = true
+                    }
                 }
             }
 
@@ -1741,8 +1829,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     onMainCompletedHook?()
                 }
                 guard let self, !self.isClosed else { return }
-                guard self.activeVerifyToken == verifyToken else { return }
+                guard self.activeVerifyToken == verifyToken, !verifyCancel.isCancelled else { return }
+                self.activeVerifyTimeoutWorkItem?.cancel()
+                self.activeVerifyTimeoutWorkItem = nil
+                self.activeVerifyCancel = nil
                 self.activeVerifyToken = nil
+                self.updateSubmitAvailability()
                 guard self.uploadTask == nil else { return }
                 // Abort if Delete ran in this window or in My Feedback while verification was running (H03).
                 guard FeedbackAttachmentCoordinator.currentRevocationGeneration(for: self.draft.incident.id) == capturedRevGen else {
@@ -2188,7 +2280,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         pendingConsent = nil
         reviewedPackage = nil
         cancelActivePrepare()
-        activeVerifyToken = nil
+        cancelActiveVerify()
         draft.includeDocument = sender.state == .on
         prepareAttachment()
     }
@@ -2218,7 +2310,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         pendingConsent = nil
         reviewedPackage = nil
         reviewedResourceDigests = nil
-        activeVerifyToken = nil
+        cancelActiveVerify()
         // Immediately invalidate old restored upload, public-sharing state, and uploaded references
         // and advance materialRevision BEFORE the async read begins so clicking Continue while B loads
         // can never submit stale document A (S2-01, H6-04, H6-15).
@@ -2358,7 +2450,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         reviewedPackage = nil
         reviewedResourceDigests = nil
         cancelActivePrepare()
-        activeVerifyToken = nil
+        cancelActiveVerify()
         commitChosenDocumentResult(Result { try FeedbackReproduction.document(url) }, url: url)
     }
 
@@ -2430,6 +2522,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     @objc private func saveReport() {
         draft.notes = notes.string
         let reportText = draft.finalReportText
+        let writtenBytes = Data(reportText.utf8)
         let expectedDraftID = draft.incident.id
         let snapshotDraft = IncidentDraft(draft.incident)
         snapshotDraft.notes = draft.notes
@@ -2449,12 +2542,6 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         guard let url = destination else { return }
         saveReportAttemptID &+= 1
         let attemptID = saveReportAttemptID
-        let capturedTextRev = draft.textEditRevision
-        let capturedDiagRev = draft.diagnosticsEditRevision
-        let capturedDiagContentRev = draft.diagnosticsContentRevision
-        let capturedMaterialRev = draft.materialRevision
-        let capturedNotes = draft.notes
-        let capturedIncludeDiag = draft.includeDiagnostics
         let capturedErrorRev = statusErrorRevision
         let writer = saveReportFileWriterForTesting ?? { text, dest in
             try PrivateFileWriter.writeAtomic(Data(text.utf8), to: dest)
@@ -2484,15 +2571,19 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 switch result {
                 case .success:
                     if windowActiveForAttempt, let self {
-                        // Preserve newer errors and avoid claiming newer edits are saved in an older snapshot (H14-15).
+                        // Preserve newer errors and compare complete current report bytes against the
+                        // written bytes so toggling attachment inclusion/sharing or editing notes/diagnostics
+                        // accurately reports a previous snapshot instead of claiming current state was saved (H14-15, Q15-12).
                         guard self.statusErrorRevision == capturedErrorRev else { return }
-                        let contentMatches = self.draft.textEditRevision == capturedTextRev
-                            && self.draft.diagnosticsEditRevision == capturedDiagRev
-                            && self.draft.diagnosticsContentRevision == capturedDiagContentRev
-                            && self.draft.materialRevision == capturedMaterialRev
-                            && self.notes.string == capturedNotes
-                            && self.draft.includeDiagnostics == capturedIncludeDiag
-                        if contentMatches {
+                        let liveCopy = IncidentDraft(self.draft.incident)
+                        liveCopy.notes = self.notes.string
+                        liveCopy.includeDiagnostics = self.draft.includeDiagnostics
+                        liveCopy.customDiagnostics = self.draft.customDiagnostics
+                        liveCopy.includeDocument = self.draft.includeDocument
+                        liveCopy.shareAttachment = self.draft.shareAttachment
+                        liveCopy.uploadedAttachment = self.draft.uploadedAttachment
+                        liveCopy.uploadedAttachmentReference = self.draft.uploadedAttachmentReference
+                        if Data(liveCopy.finalReportText.utf8) == writtenBytes {
                             self.status.stringValue = ErrorFeedback.text("Report saved.")
                         } else {
                             self.status.stringValue = ErrorFeedback.text("Previous report snapshot saved. Current edits are not in that file.")
@@ -2530,15 +2621,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             self.jobsObserver = nil
         }
         pendingConsent = nil
-        activePrepareTimeoutWorkItem?.cancel()
-        activePrepareTimeoutWorkItem = nil
-        activePrepareCancel?.cancel()
-        activePrepareCancel = nil
-        activePrepareToken = nil
+        cancelActivePrepare()
         activeDocumentReplaceTimeoutWorkItem?.cancel()
         activeDocumentReplaceTimeoutWorkItem = nil
         activeDocumentReplaceToken = nil
-        activeVerifyToken = nil
+        cancelActiveVerify()
         uploadTask?.cancel()
         // Retire temporary preparation directories created by this window (persisted journal ZIPs live elsewhere) (Q8-09).
         retireSupersededTemporaryAttachments(keeping: nil)

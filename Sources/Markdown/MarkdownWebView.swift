@@ -2223,7 +2223,10 @@ struct MarkdownWebView: NSViewRepresentable {
                 var options: [String: Any] = ["context": "app"]
                 if let url = fileURL {
                     options["filename"] = url.lastPathComponent
-                    options["baseUrl"] = url.deletingLastPathComponent().path
+                    // Use the collector's canonical directory for renderer image resolution so
+                    // parent-relative paths (`../img.png`) through symlinked directories resolve
+                    // identically to `MarkdownImageDataCollector` authorized scheme keys (Q15-07).
+                    options["baseUrl"] = imageAnalysis?.canonicalBaseDirectory.path ?? url.deletingLastPathComponent().path
                     options["canChooseImageFolder"] = true
                     if let payload = imageAnalysis?.inlinePayload, !payload.isEmpty {
                         options["imageAssets"] = payload.assets

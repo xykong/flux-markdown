@@ -214,13 +214,34 @@ enum HostReloadPolicy {
     }
 }
 
-/// Off-main-thread file monitor with immutable descriptor cleanup and generation-scoped polling.
+/// Off-main-thread file monitor with immutable descriptor cleanup and generation-isolated polling (Q15-08).
 final class HostFileMonitor {
-    private let ioQueue: DispatchQueue
+    private final class GenerationCancelToken {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+    }
+
+    private let customIOQueue: DispatchQueue?
+    private let startupTimeout: TimeInterval
     private let revisionProvider: (URL) -> BoundedFileReader.FileRevisionSnapshot?
     private let openDescriptor: (URL) -> Int32
     private let closeDescriptor: (Int32) -> Void
     private var monitorGeneration = 0
+    private var activeGenerationQueue: DispatchQueue?
+    private var activeCancelToken: GenerationCancelToken?
+    private var startupFallbackWorkItem: DispatchWorkItem?
     private var fileMonitor: DispatchSourceFileSystemObject?
     private var pollingTimer: Timer?
     private var pendingRenameWorkItem: DispatchWorkItem?
@@ -229,12 +250,14 @@ final class HostFileMonitor {
     private(set) var lastObservedDiskRevision: BoundedFileReader.FileRevisionSnapshot?
 
     init(
-        ioQueue: DispatchQueue = DispatchQueue(label: "com.xykong.Markdown.FileMonitorIO", qos: .utility),
+        ioQueue: DispatchQueue? = nil,
+        startupTimeout: TimeInterval = 5.0,
         revisionProvider: @escaping (URL) -> BoundedFileReader.FileRevisionSnapshot? = { BoundedFileReader.revision(at: $0) },
         openDescriptor: @escaping (URL) -> Int32 = { Darwin.open($0.path, O_EVTONLY) },
         closeDescriptor: @escaping (Int32) -> Void = { _ = Darwin.close($0) }
     ) {
-        self.ioQueue = ioQueue
+        self.customIOQueue = ioQueue
+        self.startupTimeout = max(0.05, startupTimeout)
         self.revisionProvider = revisionProvider
         self.openDescriptor = openDescriptor
         self.closeDescriptor = closeDescriptor
@@ -249,6 +272,19 @@ final class HostFileMonitor {
         if let rev { lastObservedDiskRevision = rev }
     }
 
+    private func ensurePollingTimerInstalled(
+        url: URL,
+        pollingInterval: TimeInterval,
+        expectedGeneration: Int,
+        isStillActive: @escaping () -> Bool,
+        onPollRevision: @escaping (BoundedFileReader.FileRevisionSnapshot) -> Void
+    ) {
+        guard monitorGeneration == expectedGeneration, pollingTimer == nil else { return }
+        pollingTimer = Timer.scheduledTimer(withTimeInterval: pollingInterval, repeats: true) { [weak self] _ in
+            self?.pollOnce(url: url, expectedGeneration: expectedGeneration, isStillActive: isStillActive, onPollRevision: onPollRevision)
+        }
+    }
+
     func start(
         url: URL,
         pollingInterval: TimeInterval = 2.0,
@@ -261,20 +297,56 @@ final class HostFileMonitor {
         stop()
         monitorGeneration += 1
         let capturedGen = monitorGeneration
+        // Give each generation its own isolated serial worker queue so a stalled retired probe
+        // on file A never blocks startup, reconciliation, or polling for file B (Q15-08).
+        let genQueue = customIOQueue ?? DispatchQueue(
+            label: "com.xykong.Markdown.FileMonitorIO.gen-\(capturedGen)",
+            qos: .utility
+        )
+        let cancelToken = GenerationCancelToken()
+        activeGenerationQueue = genQueue
+        activeCancelToken = cancelToken
         let revProvider = revisionProvider
         let openFD = openDescriptor
         let closeFD = closeDescriptor
 
-        ioQueue.async { [weak self] in
+        // Fallback timer ensures polling starts independently even if initial stat/open stalls past deadline (Q15-08).
+        let fallbackWork = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.monitorGeneration == capturedGen,
+                  !cancelToken.isCancelled,
+                  isStillActive() else { return }
+            self.startupFallbackWorkItem = nil
+            self.ensurePollingTimerInstalled(
+                url: url,
+                pollingInterval: pollingInterval,
+                expectedGeneration: capturedGen,
+                isStillActive: isStillActive,
+                onPollRevision: onPollRevision
+            )
+        }
+        startupFallbackWorkItem = fallbackWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + startupTimeout, execute: fallbackWork)
+
+        genQueue.async { [weak self] in
+            guard !cancelToken.isCancelled else { return }
             let initialRev = revProvider(url)
+            guard !cancelToken.isCancelled else { return }
             let fd = openFD(url)
+            if cancelToken.isCancelled {
+                if fd >= 0 { closeFD(fd) }
+                return
+            }
             DispatchQueue.main.async {
                 guard let self,
                       self.monitorGeneration == capturedGen,
+                      !cancelToken.isCancelled,
                       isStillActive() else {
                     if fd >= 0 { closeFD(fd) }
                     return
                 }
+                self.startupFallbackWorkItem?.cancel()
+                self.startupFallbackWorkItem = nil
                 // Keep observed disk revision separate from displayed `lastKnownRevision` on monitor startup
                 // so a file modified between wrapper read and initial stat is never marked already displayed (H13).
                 self.lastObservedDiskRevision = initialRev
@@ -282,7 +354,7 @@ final class HostFileMonitor {
 
                 // Recheck generation and activity AFTER `onInitialRevision` so calling `stop()` from
                 // the initial callback closes the unadopted descriptor once without installing handles (Q9-24).
-                guard self.monitorGeneration == capturedGen, isStillActive() else {
+                guard self.monitorGeneration == capturedGen, !cancelToken.isCancelled, isStillActive() else {
                     if fd >= 0 { closeFD(fd) }
                     return
                 }
@@ -318,9 +390,13 @@ final class HostFileMonitor {
                     self.fileMonitor = source
                 }
 
-                self.pollingTimer = Timer.scheduledTimer(withTimeInterval: pollingInterval, repeats: true) { [weak self] _ in
-                    self?.pollOnce(url: url, expectedGeneration: capturedGen, isStillActive: isStillActive, onPollRevision: onPollRevision)
-                }
+                self.ensurePollingTimerInstalled(
+                    url: url,
+                    pollingInterval: pollingInterval,
+                    expectedGeneration: capturedGen,
+                    isStillActive: isStillActive,
+                    onPollRevision: onPollRevision
+                )
             }
         }
     }
@@ -333,16 +409,23 @@ final class HostFileMonitor {
     ) {
         let targetGen = expectedGeneration ?? monitorGeneration
         guard !isPollProbeInFlight, monitorGeneration == targetGen else { return }
+        let cancelToken = activeCancelToken ?? GenerationCancelToken()
+        let queue = activeGenerationQueue ?? customIOQueue ?? DispatchQueue(
+            label: "com.xykong.Markdown.FileMonitorIO.poll-\(targetGen)",
+            qos: .utility
+        )
         isPollProbeInFlight = true
         let revProvider = revisionProvider
-        ioQueue.async { [weak self] in
+        queue.async { [weak self] in
+            guard !cancelToken.isCancelled else { return }
             let rev = revProvider(url)
+            guard !cancelToken.isCancelled else { return }
             DispatchQueue.main.async {
                 guard let self else { return }
                 if self.monitorGeneration == targetGen {
                     self.isPollProbeInFlight = false
                 }
-                guard self.monitorGeneration == targetGen, isStillActive(), let rev else { return }
+                guard self.monitorGeneration == targetGen, !cancelToken.isCancelled, isStillActive(), let rev else { return }
                 self.lastObservedDiskRevision = rev
                 onPollRevision(rev)
             }
@@ -358,6 +441,11 @@ final class HostFileMonitor {
 
     func stop() {
         monitorGeneration += 1
+        activeCancelToken?.cancel()
+        activeCancelToken = nil
+        activeGenerationQueue = nil
+        startupFallbackWorkItem?.cancel()
+        startupFallbackWorkItem = nil
         isPollProbeInFlight = false
         stopDispatchMonitor()
         pollingTimer?.invalidate()

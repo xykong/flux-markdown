@@ -57,7 +57,7 @@ final class DiagramExportBridge {
         }
 
         @discardableResult
-        func tryCancelBeforeWrite() -> Bool {
+        func tryCancelBeforeWrite(outcome: DestinationPublicationQueue.PublicationOutcome = .cancelled) -> Bool {
             lock.lock()
             let ticketToRetire = ticket
             let queueRef = queue
@@ -71,19 +71,19 @@ final class DiagramExportBridge {
             }
             lock.unlock()
             if let ticketToRetire {
-                queueRef?.cancelTicket(ticketToRetire)
+                queueRef?.cancelTicket(ticketToRetire, outcome: outcome)
             }
             return cancelled
         }
 
-        func retireUnusedTicket() {
+        func retireUnusedTicket(outcome: DestinationPublicationQueue.PublicationOutcome = .cancelled) {
             lock.lock()
             let ticketToRetire = ticket
             let queueRef = queue
             ticket = nil
             lock.unlock()
             if let ticketToRetire {
-                queueRef?.cancelTicket(ticketToRetire)
+                queueRef?.cancelTicket(ticketToRetire, outcome: outcome)
             }
         }
     }
@@ -326,7 +326,14 @@ final class DiagramExportBridge {
             let initialPasteboardChangeCount = request.action == "copy" ? self.pasteboard.changeCount : nil
             service.prepareData(request) { [weak self, weak webView] result in
                 guard let self else {
-                    writeToken?.retireUnusedTicket()
+                    let retirementOutcome: DestinationPublicationQueue.PublicationOutcome
+                    if case .failure(let error) = result,
+                       !((error as NSError).domain == NSCocoaErrorDomain && (error as NSError).code == CocoaError.userCancelled.rawValue) {
+                        retirementOutcome = .failed
+                    } else {
+                        retirementOutcome = .cancelled
+                    }
+                    writeToken?.retireUnusedTicket(outcome: retirementOutcome)
                     return
                 }
                 let stillCurrent = isCurrent() && self.scope == generation
@@ -456,9 +463,12 @@ final class DiagramExportBridge {
                         reply("cancelled")
                     }
                 case .failure(let error):
-                    writeToken?.tryCancelBeforeWrite()
+                    let isUserCancelled = (error as NSError).domain == NSCocoaErrorDomain && (error as NSError).code == CocoaError.userCancelled.rawValue
+                    // Classify non-cancellation preparation/rasterization errors as `.failed` before
+                    // retiring the confirmed destination ticket so quit-time drain reports the failure (Q15-02).
+                    writeToken?.tryCancelBeforeWrite(outcome: isUserCancelled ? .cancelled : .failed)
                     if let writeToken { self.pendingFileWrites.removeAll { $0 === writeToken } }
-                    if (error as NSError).domain == NSCocoaErrorDomain && (error as NSError).code == CocoaError.userCancelled.rawValue {
+                    if isUserCancelled {
                         reply("cancelled")
                         return
                     }
