@@ -380,7 +380,7 @@ elif cmd == "delete":
                     '#!/bin/bash\n'
                     'if [ "$1" = "--default-md-state" ]; then echo \'{}\'; exit 0; fi\n'
                     'if [ "$1" = "--repair-quicklook" ]; then\n'
-                    '  printf \'{"hasPreDisplayOrder":true,"preDisplayOrder":["com.a.QL","com.b.QL"],"wroteDisplayOrder":true,"writtenDisplayOrder":["com.xykong.Markdown.QuickLook","com.a.QL","com.b.QL"],"hasPreUserHasOrdered":false,"preUserHasOrdered":null,"wroteUserHasOrdered":true}\' > "$FLUX_QL_CHANGE_LEDGER"\n'
+                    '  printf \'{"hasPreDisplayOrder":true,"preDisplayOrder":["com.a.QL","com.b.QL"],"wroteDisplayOrder":true,"writtenDisplayOrder":["com.xykong.Markdown.QuickLook","com.a.QL","com.b.QL"],"hasPreUserHasOrdered":false,"preUserHasOrdered":null,"wroteUserHasOrdered":true,"writtenUserHasOrdered":true}\' > "$FLUX_QL_CHANGE_LEDGER"\n'
                     '  "$FLUX_DEFAULTS_BIN" write com.apple.preferences.extensions.QuickLook displayOrder -array com.xykong.Markdown.QuickLook com.a.QL com.b.QL\n'
                     '  "$FLUX_DEFAULTS_BIN" write com.apple.preferences.extensions.QuickLook userHasOrdered -bool true\n'
                     '  exit 42\n'
@@ -451,23 +451,22 @@ elif cmd == "delete":
     def test_b8_12_b8_13_wait_bounded_exit_status_and_empty_ps(self):
         for script_rel in ('scripts/diagnose-quicklook-session.sh', 'scripts/diagnose-update.sh', 'scripts/verify_truncation.sh'):
             text = (ROOT / script_rel).read_text(encoding='utf-8')
-            m = re.search(r'(WAIT_TIMED_OUT=0\nWAIT_EXIT_CODE=0\nwait_bounded\(\)\s*\{.*?\n\})', text, re.S)
+            m = re.search(r'(WAIT_TIMED_OUT=0\nWAIT_EXIT_CODE=0\n(?:[^\n]*\n)*?wait_bounded\(\)\s*\{.*?\n\})', text, re.S)
             self.assertIsNotNone(m, f'Could not extract wait_bounded from {script_rel}')
             fn_src = m.group(1)
 
             # 1. B8-12: Child exiting 143 (SIGTERM) or 153 (SIGXFSZ) -> WAIT_TIMED_OUT=0 and exact WAIT_EXIT_CODE!
             for code in (0, 1, 143, 153):
                 r = subprocess.run(
-                    ['/bin/bash', '-c', f'{fn_src}\n(exit {code}) & pid=$!; wait_bounded "$pid" 5; echo "TO=$WAIT_TIMED_OUT RC=$WAIT_EXIT_CODE"'],
+                    ['/bin/bash', '-c', f'finished=1\n{fn_src}\n(exit {code}) & pid=$!; wait_bounded "$pid" 5; echo "TO=$WAIT_TIMED_OUT RC=$WAIT_EXIT_CODE"'],
                     capture_output=True, text=True, check=True,
                 )
                 self.assertEqual(r.stdout.strip(), f'TO=0 RC={code}', f'{script_rel} misclassified exit {code}: {r.stdout}')
 
             # 2. B8-13: Empty /bin/ps status lookup on a live child MUST NOT drop into blocking wait; it must time out at max_ticks!
-            fn_empty_ps = fn_src.replace('/bin/ps -p "$pid" -o stat=', 'true')
             t0 = time.monotonic()
             r_to = subprocess.run(
-                ['/bin/bash', '-c', f'{fn_empty_ps}\nsleep 30 & pid=$!; wait_bounded "$pid" 2 || true; rc=$?; kill -KILL "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; echo "TO=$WAIT_TIMED_OUT RC=$WAIT_EXIT_CODE"'],
+                ['/bin/bash', '-c', f'finished=1\nPS_BIN=/usr/bin/true\n{fn_src}\nsleep 30 & pid=$!; wait_bounded "$pid" 2 || true; rc=$?; kill -KILL "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; echo "TO=$WAIT_TIMED_OUT RC=$WAIT_EXIT_CODE"'],
                 capture_output=True, text=True, timeout=10,
             )
             elapsed = time.monotonic() - t0
@@ -612,13 +611,17 @@ global.window = {
         self.assertIn("'candidateProvenance': candidate_provenance", script_text)
         # Execute the exact embedded provenance resolution block against two apps with distinct executable hashes!
         m = re.search(
-            r"python3 - \"\$ISSUE64_EXPORT\" \"\$FROZEN_APP\" \"\$ISSUE64_INVALID_EXIT\" \"\$ISSUE64_INVALID_REASON\" \"\$INITIAL_EXE_SHA\" \"\$INITIAL_INDEX_SHA\" <<'PY'\n(.*?)\nPY",
+            r"python3 - \"\$ISSUE64_EXPORT\" \"\$FROZEN_APP\" \"\$ISSUE64_INVALID_EXIT\" \"\$ISSUE64_INVALID_REASON\" \"\$INITIAL_EXE_SHA\" \"\$INITIAL_INDEX_SHA\" \"\$FROZEN_FIXTURE\" \"\$INITIAL_FIXTURE_SHA\" <<'PY'\n(.*?)\nPY",
             script_text,
             re.S,
         )
         self.assertIsNotNone(m)
         with tempfile.TemporaryDirectory(prefix='flux-r8-prov-') as d:
             tmp = Path(d)
+            fixture_p = tmp / 'valid-original-syntax.md'
+            fixture_bytes = b'# Fixture\n$x^2$\n'
+            fixture_p.write_bytes(fixture_bytes)
+            fixture_sha = hashlib.sha256(fixture_bytes).hexdigest()
             for label, content, with_prov in (('appA', b'binary-A', False), ('appB', b'binary-B', True)):
                 app = tmp / f'{label}/FluxMarkdown.app'
                 (app / 'Contents/MacOS').mkdir(parents=True)
@@ -640,7 +643,7 @@ global.window = {
                         'executableSha256': exe_sha,
                     }), encoding='utf-8')
                 subprocess.run(
-                    [sys.executable, '-', str(out), str(app), '1', 'mathematics-blocker-prepare-export', exe_sha, index_sha],
+                    [sys.executable, '-', str(out), str(app), '1', 'mathematics-blocker-prepare-export', exe_sha, index_sha, str(fixture_p), fixture_sha],
                     input=m.group(1), cwd=ROOT, text=True, check=True,
                 )
                 rep = json.loads((out / 'report.json').read_text(encoding='utf-8'))
@@ -653,7 +656,7 @@ global.window = {
                     self.assertIn('verified-build-record', rep['candidateProvenance'])
                     # Negative control (B9-31): mutated executable hash must fail non-zero.
                     bad = subprocess.run(
-                        [sys.executable, '-', str(out), str(app), '1', 'mathematics-blocker-prepare-export', '0' * 64, index_sha],
+                        [sys.executable, '-', str(out), str(app), '1', 'mathematics-blocker-prepare-export', '0' * 64, index_sha, str(fixture_p), fixture_sha],
                         input=m.group(1), cwd=ROOT, capture_output=True, text=True,
                     )
                     self.assertNotEqual(bad.returncode, 0)

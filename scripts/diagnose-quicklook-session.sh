@@ -306,7 +306,7 @@ wait_bounded(){
    sleep($sl) if $sl > 0;
   }
   exit 0;
- ' -- "$pid" "$budget_ms" "$PS_BIN" &
+ ' -- "$pid" "$budget_ms" "${PS_BIN:-/bin/ps}" &
  active_wait_pid=$!
  wait "$active_wait_pid" || poll_rc=$?
  active_wait_pid=

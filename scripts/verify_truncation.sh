@@ -42,7 +42,7 @@ QL_LSTART=""
 
 PS_BIN="${FLUX_PS_BIN:-/bin/ps}"
 pid_lstart() {
-    "$PS_BIN" -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//' || true
+    "${PS_BIN:-/bin/ps}" -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//' || true
 }
 pid_lstart_retry() {
     local pid=$1 val i=0
@@ -55,7 +55,7 @@ pid_lstart_retry() {
     done
 }
 pid_ppid() {
-    "$PS_BIN" -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' ' || true
+    "${PS_BIN:-/bin/ps}" -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' ' || true
 }
 mono_now_ms() {
     /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC) * 1000)'
@@ -119,7 +119,7 @@ wait_bounded() {
             sleep($sl) if $sl > 0;
         }
         exit 0;
-    ' -- "$pid" "$budget_ms" "$PS_BIN" || poll_rc=$?
+    ' -- "$pid" "$budget_ms" "${PS_BIN:-/bin/ps}" || poll_rc=$?
     if [ "$poll_rc" -eq 124 ]; then
         WAIT_TIMED_OUT=1
         WAIT_EXIT_CODE=124

@@ -98,7 +98,7 @@ packaging_failed=0
 PS_BIN="${FLUX_PS_BIN:-/bin/ps}"
 
 pid_lstart() {
-  "$PS_BIN" -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//'
+  "${PS_BIN:-/bin/ps}" -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//'
 }
 pid_lstart_retry() {
   local pid=$1 val i=0
@@ -111,7 +111,7 @@ pid_lstart_retry() {
   done
 }
 pid_ppid() {
-  "$PS_BIN" -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' '
+  "${PS_BIN:-/bin/ps}" -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' '
 }
 pid_ppid_retry() {
   local pid=$1 val i=0
@@ -186,7 +186,7 @@ wait_bounded() {
       sleep($sl) if $sl > 0;
     }
     exit 0;
-  ' -- "$pid" "$budget_ms" "$PS_BIN" &
+  ' -- "$pid" "$budget_ms" "${PS_BIN:-/bin/ps}" &
   active_wait_pid=$!
   wait "$active_wait_pid" || poll_rc=$?
   active_wait_pid=
