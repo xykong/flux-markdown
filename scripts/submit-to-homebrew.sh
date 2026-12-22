@@ -331,8 +331,18 @@ if [ -n "$(git ls-remote --heads origin "$BRANCH")" ]; then
         exit 1
     fi
     git checkout -B "$BRANCH" "$REMOTE_BRANCH_OID"
+    # Verify checked-out bytes and run style + online audit even on a resumed fork branch so the
+    # PR checklist never claims an unrun audit (B11-18).
+    cmp -s "$FROZEN_CASK" Casks/f/flux-markdown.rb || {
+        echo "❌ Error: Checked-out reused fork branch cask differs from verified frozen snapshot; aborting." >&2
+        exit 1
+    }
+    brew style Casks/f/flux-markdown.rb
+    echo "✅ Final style check passed (reused branch)"
+    brew audit --cask --new --online Casks/f/flux-markdown.rb
+    echo "✅ Online cask audit passed (reused branch)"
     REUSE_REMOTE_BRANCH=1
-    echo "✅ Reusing verified fork branch origin/$BRANCH ($REMOTE_BRANCH_OID); proceeding directly to PR creation."
+    echo "✅ Reusing verified fork branch origin/$BRANCH ($REMOTE_BRANCH_OID); proceeding to PR creation."
 fi
 
 if [ "$REUSE_REMOTE_BRANCH" -eq 0 ]; then
@@ -368,6 +378,14 @@ if [ "$REUSE_REMOTE_BRANCH" -eq 0 ]; then
     DIFF_FILES=$(git diff --name-only "upstream/master..${COMMIT_OID}")
     if [ "$COMMIT_COUNT" != "1" ] || [ "$DIFF_FILES" != "Casks/f/flux-markdown.rb" ]; then
         echo "❌ Error: Submission branch diff against upstream/master is unexpected (commits=$COMMIT_COUNT, files='$DIFF_FILES'); aborting push." >&2
+        exit 1
+    fi
+    # B11-17: Verify committed Git blob matches verified frozen cask BEFORE pushing so commit hooks
+    # or clean filters cannot alter the submitted cask after style/audit checks.
+    COMMITTED_CASK_TMP="$WORK_DIR/committed-branch-cask.rb"
+    git show "${COMMIT_OID}:Casks/f/flux-markdown.rb" > "$COMMITTED_CASK_TMP"
+    if ! cmp -s "$FROZEN_CASK" "$COMMITTED_CASK_TMP"; then
+        echo "❌ Error: Committed blob at ${COMMIT_OID}:Casks/f/flux-markdown.rb differs from verified frozen cask; aborting push." >&2
         exit 1
     fi
 
@@ -408,4 +426,4 @@ echo ""
 echo "🎉 PR created: $PR_URL"
 echo ""
 echo "📝 Temp work dir: $WORK_DIR/homebrew-cask"
-echo "   Cleanup: rm -rf $WORK_DIR"
+printf '   Cleanup: rm -rf %q\n' "$WORK_DIR"

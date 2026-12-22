@@ -238,14 +238,16 @@ class Round9ScriptsHardeningTests(unittest.TestCase):
 
             (root / 'bin').mkdir()
             real_git = shutil.which('git')
+            tag_del_flag = root / 'remote-tag-deleted'
             (root / 'bin/git').write_text(
                 f'#!/bin/bash\n'
                 f'if [ "$1" = "ls-remote" ]; then\n'
+                f'  if [ -f "{tag_del_flag}" ]; then exit 0; fi\n'
                 f'  printf "%s\\trefs/tags/v1.0.1\\n" "{annotated_tag_oid}"\n'
                 f'  printf "%s\\trefs/tags/v1.0.1^{{}}\\n" "{tag_commit}"\n'
                 f'  exit 0\n'
                 f'fi\n'
-                f'if [ "$1" = "push" ]; then exit 0; fi\n'
+                f'if [ "$1" = "push" ]; then touch "{tag_del_flag}"; exit 0; fi\n'
                 f'exec "{real_git}" "$@"\n',
                 encoding='utf-8',
             )
@@ -255,7 +257,10 @@ class Round9ScriptsHardeningTests(unittest.TestCase):
                 f'#!/bin/bash\n'
                 f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown" ]; then echo "xykong/flux-markdown"; exit 0; fi\n'
                 f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown/releases?per_page=1" ]; then echo "[]"; exit 0; fi\n'
-                f'if [ "$1" = "release" ] && [ "$2" = "view" ]; then echo \'{{"databaseId":999,"tagName":"v1.0.1","isDraft":false,"targetCommitish":"master","body":"NEW BODY 999","assets":[{{"name":"FluxMarkdown.dmg"}}]}}\'; exit 0; fi\n'
+                f'if [ "$1" = "release" ] && [ "$2" = "view" ]; then\n'
+                f'  if [ -f "{del_flag}" ]; then echo "release not found" >&2; exit 1; fi\n'
+                f'  echo \'{{"databaseId":999,"tagName":"v1.0.1","isDraft":false,"targetCommitish":"master","body":"NEW BODY 999","assets":[{{"name":"FluxMarkdown.dmg"}}]}}\'; exit 0\n'
+                f'fi\n'
                 f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown/releases/999" ]; then\n'
                 f'  if [ -f "{del_flag}" ]; then printf "HTTP/2.0 404\\r\\n\\r\\n{{\\"status\\":\\"404\\"}}\\n"; echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi\n'
                 f'  echo \'{{"id":999,"tag_name":"v1.0.1","draft":false,"body":"NEW BODY 999","assets":[{{"name":"FluxMarkdown.dmg"}}]}}\'; exit 0\n'
@@ -806,13 +811,24 @@ class Round9ScriptsHardeningTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn('Cleared phase changed', res.stderr)
 
-    # MARK: - B9-32: Legacy sourceCommit without build provenance stays unknown
+    # MARK: - B9-32 & B11-41: Legacy sourceCommit without build provenance stays unknown
 
     def test_b9_32_review_packet_does_not_promote_legacy_source_commit_to_verified(self):
-        src = (ROOT / 'scripts/issue64/build-review-packet.py').read_text(encoding='utf-8')
-        # Verify the provenance rule directly on a legacy evidence dict lacking candidateProvenance/executableSha256.
-        self.assertIn("raw_provenance.startswith('verified-build-record:')", src)
-        self.assertNotIn("export_evidence.get('candidateProvenance') != 'unknown'", src)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('build_review_packet', ROOT / 'scripts/issue64/build-review-packet.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        pdf_sha = 'a' * 64
+        legacy_evidence = {
+            'invalidExport': {'exitCode': 1, 'outputCreated': False, 'reason': 'mathematics-blocker-prepare-export', 'stage': 'prepare-export'},
+            'pdfSha256': pdf_sha,
+            'sourceCommit': '1' * 40,
+        }
+        result = mod.validate_export_evidence(legacy_evidence, pdf_sha)
+        self.assertEqual(result['candidateCommit'], 'unknown')
+        self.assertEqual(result['candidateProvenance'], 'unknown')
+        self.assertEqual(result['legacyUnverifiedSourceCommit'], '1' * 40)
+        self.assertIn('未核验', result['candidateDisplay'])
 
     # MARK: - B9-52, B9-53, B9-54, B9-55, B9-59: Diagnostics, ZIP byte-parity, and trailing-slash links
 

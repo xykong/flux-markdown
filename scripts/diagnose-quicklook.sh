@@ -21,6 +21,7 @@ fi
 
 ACTIVE_CHILD_PID=""
 ACTIVE_CHILD_LSTART=""
+ACTIVE_CHILD_PPID=""
 ACTIVE_TMP_OUT=""
 ACTIVE_TMP_ERR=""
 
@@ -31,27 +32,40 @@ pid_ppid() {
     /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' ' || true
 }
 safe_stop_owned() {
-    local pid="$1" expected_lstart="${2:-}" cur_lstart cur_ppid
+    local pid="$1" expected_lstart="${2:-}" expected_ppid="${3:-$$}" cur_lstart cur_ppid
     [ -n "$pid" ] || return 0
-    if [ -n "$expected_lstart" ]; then
+    if [ -n "$expected_lstart" ] && [ -n "$expected_ppid" ]; then
         cur_lstart=$(pid_lstart "$pid")
         cur_ppid=$(pid_ppid "$pid")
-        if [ "$cur_lstart" = "$expected_lstart" ] && [ "$cur_ppid" = "$$" ]; then
+        if [ "$cur_lstart" = "$expected_lstart" ] && [ "$cur_ppid" = "$expected_ppid" ]; then
             kill -TERM "$pid" 2>/dev/null || true
             sleep 0.1
-            if [ "$(pid_lstart "$pid")" = "$expected_lstart" ] && [ "$(pid_ppid "$pid")" = "$$" ]; then
+            if [ "$(pid_lstart "$pid")" = "$expected_lstart" ] && [ "$(pid_ppid "$pid")" = "$expected_ppid" ]; then
                 kill -KILL "$pid" 2>/dev/null || true
             fi
         fi
     fi
 }
+wait_bounded_diag() {
+    local pid="$1" max_ticks="${2:-20}" ticks=0
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$ticks" -ge "$max_ticks" ]; then
+            return 124
+        fi
+        sleep 0.05
+        ticks=$((ticks + 1))
+    done
+    wait "$pid" 2>/dev/null || true
+    return 0
+}
 cleanup_diag() {
     set +e
     if [ -n "$ACTIVE_CHILD_PID" ]; then
-        safe_stop_owned "$ACTIVE_CHILD_PID" "$ACTIVE_CHILD_LSTART"
-        wait "$ACTIVE_CHILD_PID" 2>/dev/null || true
+        safe_stop_owned "$ACTIVE_CHILD_PID" "$ACTIVE_CHILD_LSTART" "${ACTIVE_CHILD_PPID:-$$}"
+        wait_bounded_diag "$ACTIVE_CHILD_PID" 20 || true
         ACTIVE_CHILD_PID=""
         ACTIVE_CHILD_LSTART=""
+        ACTIVE_CHILD_PPID=""
     fi
     [ -n "$ACTIVE_TMP_OUT" ] && rm -f "$ACTIVE_TMP_OUT"
     [ -n "$ACTIVE_TMP_ERR" ] && rm -f "$ACTIVE_TMP_ERR"
@@ -61,22 +75,27 @@ cleanup_diag() {
 trap cleanup_diag EXIT INT TERM HUP
 
 run_bounded_output() {
-    local out_file err_file pid lstart ticks=0 max_ticks=$((CMD_TIMEOUT * 10)) rc=0
+    local out_file err_file pid lstart self_pid ticks=0 max_ticks=$((CMD_TIMEOUT * 10)) rc=0
+    # Resolve actual spawning shell PID (works inside $(...) command substitutions where $$ is parent shell, B11-23).
+    self_pid=$(exec /bin/sh -c 'echo $PPID')
     out_file=$(mktemp) || return 1
     err_file=$(mktemp) || { rm -f "$out_file"; return 1; }
     ACTIVE_TMP_OUT="$out_file"
     ACTIVE_TMP_ERR="$err_file"
+    trap cleanup_diag EXIT INT TERM HUP
     "$@" >"$out_file" 2>"$err_file" &
     pid=$!
     lstart=$(pid_lstart "$pid")
     ACTIVE_CHILD_PID="$pid"
     ACTIVE_CHILD_LSTART="$lstart"
+    ACTIVE_CHILD_PPID="$self_pid"
     while kill -0 "$pid" 2>/dev/null; do
         if [ "$ticks" -ge "$max_ticks" ]; then
-            safe_stop_owned "$pid" "$lstart"
-            wait "$pid" 2>/dev/null || true
+            safe_stop_owned "$pid" "$lstart" "$self_pid"
+            wait_bounded_diag "$pid" 20 || true
             ACTIVE_CHILD_PID=""
             ACTIVE_CHILD_LSTART=""
+            ACTIVE_CHILD_PPID=""
             rm -f "$out_file" "$err_file"
             ACTIVE_TMP_OUT=""
             ACTIVE_TMP_ERR=""
@@ -88,6 +107,7 @@ run_bounded_output() {
     wait "$pid" 2>/dev/null || rc=$?
     ACTIVE_CHILD_PID=""
     ACTIVE_CHILD_LSTART=""
+    ACTIVE_CHILD_PPID=""
     cat "$out_file"
     rm -f "$out_file" "$err_file"
     ACTIVE_TMP_OUT=""
@@ -96,18 +116,21 @@ run_bounded_output() {
 }
 
 run_bounded_status() {
-    local pid lstart ticks=0 max_ticks=$((CMD_TIMEOUT * 10)) rc=0
+    local pid lstart self_pid ticks=0 max_ticks=$((CMD_TIMEOUT * 10)) rc=0
+    self_pid=$(exec /bin/sh -c 'echo $PPID')
     "$@" >/dev/null 2>&1 &
     pid=$!
     lstart=$(pid_lstart "$pid")
     ACTIVE_CHILD_PID="$pid"
     ACTIVE_CHILD_LSTART="$lstart"
+    ACTIVE_CHILD_PPID="$self_pid"
     while kill -0 "$pid" 2>/dev/null; do
         if [ "$ticks" -ge "$max_ticks" ]; then
-            safe_stop_owned "$pid" "$lstart"
-            wait "$pid" 2>/dev/null || true
+            safe_stop_owned "$pid" "$lstart" "$self_pid"
+            wait_bounded_diag "$pid" 20 || true
             ACTIVE_CHILD_PID=""
             ACTIVE_CHILD_LSTART=""
+            ACTIVE_CHILD_PPID=""
             return 124
         fi
         sleep 0.1
@@ -116,6 +139,7 @@ run_bounded_status() {
     wait "$pid" 2>/dev/null || rc=$?
     ACTIVE_CHILD_PID=""
     ACTIVE_CHILD_LSTART=""
+    ACTIVE_CHILD_PPID=""
     return "$rc"
 }
 

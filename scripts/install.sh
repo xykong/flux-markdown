@@ -33,11 +33,73 @@ QL_ELECTION_WRITE_MARKER=""
 INSTALL_COMPLETED=false
 SIGNAL_EXIT=0
 KEEP_STAGE_ON_EXIT=false
+INITIAL_TARGET_STATE="absent"
+INITIAL_TARGET_ID=""
+CMD_TIMEOUT="${FLUX_INSTALL_CMD_TIMEOUT_SECONDS:-${FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS:-15}}"
+
+# Bounded command helper using CLOCK_MONOTONIC for registration/rollback subprocesses (B11-05, B11-06).
+run_bounded_cmd() {
+    local out_file="$1"
+    shift
+    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+        my ($timeout, $out_path, @cmd) = @ARGV;
+        $timeout = 15 unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout > 0 && $timeout <= 120;
+        my $pid = fork();
+        die "fork failed: $!\n" unless defined $pid;
+        if ($pid == 0) {
+            POSIX::setpgid(0, 0);
+            open(STDOUT, ">", $out_path) or exit 127;
+            open(STDERR, ">&STDOUT") or exit 127;
+            exec { $cmd[0] } @cmd;
+            exit 127;
+        }
+        my $now = sub { clock_gettime(CLOCK_MONOTONIC) };
+        my $deadline = $now->() + $timeout;
+        my $reaped = 0;
+        my $status = 0;
+        while ($now->() < $deadline) {
+            my $w = waitpid($pid, WNOHANG);
+            if ($w == $pid) { $status = $?; $reaped = 1; last; }
+            if ($w < 0) { $reaped = 1; $status = 1 << 8; last; }
+            sleep 0.05;
+        }
+        if (!$reaped) {
+            kill "TERM", -$pid;
+            kill "TERM", $pid;
+            my $term_deadline = $now->() + 1.0;
+            while ($now->() < $term_deadline) {
+                my $w = waitpid($pid, WNOHANG);
+                if ($w == $pid) { $status = $?; $reaped = 1; last; }
+                if ($w < 0) { $reaped = 1; last; }
+                sleep 0.05;
+            }
+            if (!$reaped) {
+                kill "KILL", -$pid;
+                kill "KILL", $pid;
+                my $kill_deadline = $now->() + 5.0;
+                while ($now->() < $kill_deadline) {
+                    my $w = waitpid($pid, WNOHANG);
+                    if ($w == $pid) { $status = $?; $reaped = 1; last; }
+                    if ($w < 0) { $reaped = 1; last; }
+                    sleep 0.05;
+                }
+            }
+            exit($reaped ? 124 : 125);
+        }
+        if (($status & 127) != 0) {
+            exit(128 + ($status & 127));
+        }
+        exit($status >> 8);
+    ' "$CMD_TIMEOUT" "$out_file" "$@"
+}
 
 # Verify an existing destination path is a genuine FluxMarkdown bundle before moving it to
-# previous.app so an unrelated file, symlink, user data folder, or other app is NEVER destroyed (B10-01).
+# previous.app and record its exact absence or dev:ino identity so an unrelated directory or
+# replacement arriving during staging is NEVER moved or discarded (B10-01, B11-01).
 verify_replaceable_target() {
     local dst="$1"
+    INITIAL_TARGET_STATE="absent"
+    INITIAL_TARGET_ID=""
     if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
         return 0
     fi
@@ -59,18 +121,49 @@ verify_replaceable_target() {
         echo "❌ Refusing to replace unrelated bundle at $dst (CFBundleIdentifier=${existing_id:-unknown}); move or remove it manually and retry." >&2
         return 1
     fi
+    INITIAL_TARGET_ID=$(/usr/bin/stat -f '%d:%i' "$dst" 2>/dev/null || true)
+    if [ -z "$INITIAL_TARGET_ID" ]; then
+        echo "❌ Refusing to replace $dst because its file identity could not be read." >&2
+        return 1
+    fi
+    INITIAL_TARGET_STATE="present"
     return 0
 }
 
 snapshot_ql_election() {
     local out_json="$1"
-    python3 - "$PLUGINKIT_BIN" "$TARGET_APP" "$out_json" <<'PY'
+    python3 - "$PLUGINKIT_BIN" "$TARGET_APP" "$out_json" "$CMD_TIMEOUT" <<'PY'
 import json, subprocess, sys
 from pathlib import Path
 
-pluginkit_bin, target_app, out_path = sys.argv[1:4]
+pluginkit_bin, target_app, out_path, timeout_raw = sys.argv[1:5]
+try:
+    timeout = float(timeout_raw)
+    if not (0 < timeout <= 120):
+        timeout = 15.0
+except Exception:
+    timeout = 15.0
+
 expected_ext = str(Path(target_app) / "Contents/PlugIns/MarkdownPreview.appex")
 target_id = "com.xykong.Markdown.QuickLook"
+
+def run_bounded(args: list[str]) -> tuple[int, str, str]:
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return (proc.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.communicate(timeout=1.0)
+            return (124, "", "timeout")
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.communicate(timeout=5.0)
+                return (124, "", "timeout")
+            except subprocess.TimeoutExpired:
+                return (125, "", "unresolved child ownership")
 
 def classify(output: str) -> str:
     lines = [ln for ln in output.splitlines() if target_id in ln]
@@ -87,9 +180,11 @@ def classify(output: str) -> str:
         return "disabled"
     return "default"
 
-res = subprocess.run([pluginkit_bin, "-m", "-A", "-D", "-v", "-i", target_id], capture_output=True, text=True)
-prior = classify(res.stdout) if res.returncode == 0 else "unknown"
-Path(out_path).write_text(json.dumps({"priorElection": prior}, sort_keys=True), encoding="utf-8")
+rc, stdout, _ = run_bounded([pluginkit_bin, "-m", "-A", "-D", "-v", "-i", target_id])
+prior = classify(stdout) if rc == 0 else "unknown"
+Path(out_path).write_text(json.dumps({"priorElection": prior, "queryRc": rc}, sort_keys=True), encoding="utf-8")
+if rc != 0:
+    raise SystemExit(rc)
 PY
 }
 
@@ -107,7 +202,13 @@ if snap_path.is_file():
         prior = str(json.loads(snap_path.read_text(encoding="utf-8")).get("priorElection", "unknown"))
     except Exception:
         prior = "unknown"
-payload = {"priorElection": prior, "wroteElection": "use"}
+if prior == "unknown":
+    sys.stderr.write("❌ Cannot journal Quick Look election write without a reliable pre-election read.\n")
+    raise SystemExit(1)
+# Only journal a reversible disabled -> enabled transition so an independent user enable is never undone (B11-03).
+if prior != "disabled":
+    raise SystemExit(0)
+payload = {"priorElection": "disabled", "wroteElection": "use"}
 fd, tmp = tempfile.mkstemp(prefix=".ql-elec-", suffix=".tmp", dir=str(marker_path.parent))
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -124,13 +225,76 @@ except BaseException:
 PY
 }
 
+verify_ql_election_enabled() {
+    python3 - "$PLUGINKIT_BIN" "$TARGET_APP" "$CMD_TIMEOUT" <<'PY'
+import os, subprocess, sys
+from pathlib import Path
+
+pluginkit_bin, target_app, timeout_raw = sys.argv[1:4]
+try:
+    timeout = float(timeout_raw)
+    if not (0 < timeout <= 120):
+        timeout = 15.0
+except Exception:
+    timeout = 15.0
+
+expected_ext = str(Path(target_app) / "Contents/PlugIns/MarkdownPreview.appex")
+expected_canon = os.path.realpath(expected_ext)
+target_id = "com.xykong.Markdown.QuickLook"
+
+proc = subprocess.Popen([pluginkit_bin, "-m", "-A", "-D", "-v", "-i", target_id], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+try:
+    stdout, stderr = proc.communicate(timeout=timeout)
+    rc = proc.returncode
+except subprocess.TimeoutExpired:
+    proc.terminate()
+    try:
+        proc.communicate(timeout=1.0)
+        rc = 124
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.communicate(timeout=5.0)
+            rc = 124
+        except subprocess.TimeoutExpired:
+            rc = 125
+    stdout, stderr = "", "timeout"
+
+if rc != 0:
+    sys.stderr.write(f"❌ Failed to verify Quick Look extension election readback (rc={rc}).\n")
+    raise SystemExit(rc)
+
+matched_lines = []
+for ln in stdout.splitlines():
+    if target_id not in ln:
+        continue
+    if expected_ext in ln or expected_canon in ln:
+        matched_lines.append(ln)
+
+if not matched_lines:
+    sys.stderr.write(f"❌ Quick Look extension readback did not report installed path {expected_ext}.\n")
+    raise SystemExit(1)
+
+if not any(ln.lstrip().startswith("+") for ln in matched_lines):
+    sys.stderr.write("❌ Quick Look extension readback did not report enabled (+) state after pluginkit -e use.\n")
+    raise SystemExit(1)
+PY
+}
+
 restore_ql_election() {
     local marker_json="$1"
-    python3 - "$PLUGINKIT_BIN" "$TARGET_APP" "$marker_json" <<'PY'
+    python3 - "$PLUGINKIT_BIN" "$TARGET_APP" "$marker_json" "$CMD_TIMEOUT" <<'PY'
 import json, subprocess, sys
 from pathlib import Path
 
-pluginkit_bin, target_app, marker_path = sys.argv[1:4]
+pluginkit_bin, target_app, marker_path, timeout_raw = sys.argv[1:5]
+try:
+    timeout = float(timeout_raw)
+    if not (0 < timeout <= 120):
+        timeout = 15.0
+except Exception:
+    timeout = 15.0
+
 expected_ext = str(Path(target_app) / "Contents/PlugIns/MarkdownPreview.appex")
 target_id = "com.xykong.Markdown.QuickLook"
 try:
@@ -139,49 +303,65 @@ except Exception as exc:
     sys.stderr.write(f"⚠️  Quick Look election rollback journal unreadable ({exc}); preserving evidence.\n")
     raise SystemExit(1)
 
-if journal.get("priorElection") != "disabled":
+if journal.get("priorElection") != "disabled" or journal.get("wroteElection") != "use":
     raise SystemExit(0)
 
-def query_state() -> tuple[bool, str]:
-    res = subprocess.run([pluginkit_bin, "-m", "-A", "-D", "-v", "-i", target_id], capture_output=True, text=True)
-    if res.returncode != 0:
-        return (False, "unknown")
-    lines = [ln for ln in res.stdout.splitlines() if target_id in ln]
+def run_bounded(args: list[str]) -> tuple[int, str, str]:
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return (proc.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.communicate(timeout=1.0)
+            return (124, "", "timeout")
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.communicate(timeout=5.0)
+                return (124, "", "timeout")
+            except subprocess.TimeoutExpired:
+                return (125, "", "unresolved child ownership")
+
+def query_state() -> tuple[int, str]:
+    rc, stdout, _ = run_bounded([pluginkit_bin, "-m", "-A", "-D", "-v", "-i", target_id])
+    if rc != 0:
+        return (rc, "unknown")
+    lines = [ln for ln in stdout.splitlines() if target_id in ln]
     if not lines:
-        return (True, "absent")
+        return (0, "absent")
     matched = [ln for ln in lines if expected_ext in ln] or lines
     has_disabled = any(ln.lstrip().startswith("-") for ln in matched)
     has_enabled = any(ln.lstrip().startswith("+") for ln in matched)
     if has_disabled and not has_enabled:
-        return (True, "disabled")
+        return (0, "disabled")
     if has_enabled and not has_disabled:
-        return (True, "enabled")
+        return (0, "enabled")
     if has_disabled:
-        return (True, "disabled")
-    return (True, "default")
+        return (0, "disabled")
+    return (0, "default")
 
-ok, live = query_state()
-if not ok:
-    sys.stderr.write("⚠️  Could not read live Quick Look extension election during rollback.\n")
-    raise SystemExit(1)
-if live == "disabled":
-    raise SystemExit(0)
-if live != "enabled":
+rc_live, live = query_state()
+if rc_live != 0:
+    sys.stderr.write(f"⚠️  Could not read live Quick Look extension election during rollback (rc={rc_live}).\n")
+    raise SystemExit(rc_live)
+if live == "disabled" or live != "enabled":
     raise SystemExit(0)
 
-r = subprocess.run([pluginkit_bin, "-e", "ignore", "-i", target_id], capture_output=True, text=True)
-if r.returncode != 0:
-    sys.stderr.write(f"⚠️  Failed to restore disabled Quick Look extension election (rc={r.returncode}).\n")
-    raise SystemExit(1)
+rc_ign, _, _ = run_bounded([pluginkit_bin, "-e", "ignore", "-i", target_id])
+if rc_ign != 0:
+    sys.stderr.write(f"⚠️  Failed to restore disabled Quick Look extension election (rc={rc_ign}).\n")
+    raise SystemExit(rc_ign)
 
-ok2, verified = query_state()
-if not ok2 or verified != "disabled":
-    sys.stderr.write(f"⚠️  Quick Look extension election rollback verification failed (got {verified}).\n")
-    raise SystemExit(1)
+rc_ver, verified = query_state()
+if rc_ver != 0 or verified != "disabled":
+    sys.stderr.write(f"⚠️  Quick Look extension election rollback verification failed (rc={rc_ver}, got {verified}).\n")
+    raise SystemExit(rc_ver if rc_ver != 0 else 1)
 PY
 }
 
-# OS-managed exclusive flock(2) on inherited FD 9 (shared with install-flux-markdown.sh).
+# OS-managed exclusive flock(2) on inherited FD 9 with CLOCK_MONOTONIC deadline (B11-30).
 acquire_install_lock() {
     mkdir -p "$APP_DIR"
     if [ -L "$LOCK_FILE" ] || [ -d "$LOCK_FILE" ]; then
@@ -189,11 +369,12 @@ acquire_install_lock() {
         return 1
     fi
     exec 9<>"$LOCK_FILE"
-    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=time,sleep -e '
+    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
         my $timeout = shift @ARGV;
+        die "invalid lock timeout\n" unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout >= 0;
         my $contention_file = $ENV{FLUX_LOCK_CONTENTION_FILE} // "";
         open(my $fh, "+<&=", 9) or die "fdopen 9 failed: $!\n";
-        my $deadline = time() + $timeout;
+        my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout;
         my $marked = 0;
         while (1) {
             exit 0 if flock($fh, LOCK_EX | LOCK_NB);
@@ -204,7 +385,7 @@ acquire_install_lock() {
                 }
                 $marked = 1;
             }
-            exit 11 if time() >= $deadline;
+            exit 11 if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
             sleep 0.05;
         }
     ' "$LOCK_TIMEOUT"; then
@@ -226,22 +407,47 @@ release_install_lock() {
 
 snapshot_ql_keys() {
     local out_json="$1"
-    python3 - "$DEFAULTS_BIN" "$out_json" <<'PY'
+    python3 - "$DEFAULTS_BIN" "$out_json" "$CMD_TIMEOUT" <<'PY'
 from __future__ import annotations
 
 import json, plistlib, subprocess, sys
 from pathlib import Path
 
-defaults_bin, out_path = sys.argv[1:3]
-domain = "com.apple.preferences.extensions.QuickLook"
-res = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True)
+defaults_bin, out_path, timeout_raw = sys.argv[1:4]
+try:
+    timeout = float(timeout_raw)
+    if not (0 < timeout <= 120):
+        timeout = 15.0
+except Exception:
+    timeout = 15.0
 
-if res.returncode == 0:
-    if not res.stdout:
+def run_bounded_bytes(args: list[str]) -> tuple[int, bytes, bytes]:
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return (proc.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.communicate(timeout=1.0)
+            return (124, b"", b"timeout")
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.communicate(timeout=5.0)
+                return (124, b"", b"timeout")
+            except subprocess.TimeoutExpired:
+                return (125, b"", b"unresolved child ownership")
+
+domain = "com.apple.preferences.extensions.QuickLook"
+res_rc, res_out, res_err = run_bounded_bytes([defaults_bin, "export", domain, "-"])
+
+if res_rc == 0:
+    if not res_out:
         sys.stderr.write("❌ Quick Look preferences export succeeded with empty output.\n")
         raise SystemExit(1)
     try:
-        data = plistlib.loads(res.stdout)
+        data = plistlib.loads(res_out)
     except Exception as exc:
         sys.stderr.write(f"❌ Failed to parse exported Quick Look preferences: {exc}\n")
         raise SystemExit(1)
@@ -275,11 +481,11 @@ if res.returncode == 0:
     Path(out_path).write_text(json.dumps(snapshot), encoding="utf-8")
     raise SystemExit(0)
 
-err_text = (res.stderr.decode("utf-8", "replace") + "\n" + res.stdout.decode("utf-8", "replace")).strip()
+err_text = (res_err.decode("utf-8", "replace") + "\n" + res_out.decode("utf-8", "replace")).strip()
 if "does not exist" in err_text.lower():
-    dom = subprocess.run([defaults_bin, "domains"], capture_output=True, text=True)
-    if dom.returncode == 0:
-        listed = {item.strip() for item in dom.stdout.split(",") if item.strip()}
+    dom_rc, dom_out, _ = run_bounded_bytes([defaults_bin, "domains"])
+    if dom_rc == 0:
+        listed = {item.strip() for item in dom_out.decode("utf-8", "replace").split(",") if item.strip()}
         if domain not in listed:
             snapshot = {
                 "state": "absent",
@@ -291,21 +497,28 @@ if "does not exist" in err_text.lower():
             Path(out_path).write_text(json.dumps(snapshot), encoding="utf-8")
             raise SystemExit(0)
 
-sys.stderr.write(f"❌ Failed to snapshot Quick Look preferences ({domain}): {err_text or f'exit {res.returncode}'}\n")
-raise SystemExit(1)
+sys.stderr.write(f"❌ Failed to snapshot Quick Look preferences ({domain}): {err_text or f'exit {res_rc}'}\n")
+raise SystemExit(res_rc if res_rc != 0 else 1)
 PY
 }
 
 restore_ql_keys() {
     local snap_json="$1"
     local journal_json="${2:-}"
-    python3 - "$DEFAULTS_BIN" "$snap_json" "$journal_json" <<'PY'
+    python3 - "$DEFAULTS_BIN" "$snap_json" "$journal_json" "$CMD_TIMEOUT" <<'PY'
 from __future__ import annotations
 
 import json, plistlib, subprocess, sys
 from pathlib import Path
 
-defaults_bin, snap_path, journal_path = sys.argv[1:4]
+defaults_bin, snap_path, journal_path, timeout_raw = sys.argv[1:5]
+try:
+    timeout = float(timeout_raw)
+    if not (0 < timeout <= 120):
+        timeout = 15.0
+except Exception:
+    timeout = 15.0
+
 domain = "com.apple.preferences.extensions.QuickLook"
 snap = json.loads(Path(snap_path).read_text(encoding="utf-8"))
 journal = None
@@ -325,17 +538,40 @@ if journal is None and snap.get("state") not in ("ok", "absent"):
     sys.stderr.write("⚠️  Quick Look preference rollback refused: initial snapshot was incomplete.\n")
     raise SystemExit(1)
 
-def export_live() -> tuple[str, dict | None]:
-    res = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True)
-    if res.returncode == 0 and res.stdout:
+def run_bounded_bytes(args: list[str]) -> tuple[int, bytes, bytes]:
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return (proc.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
         try:
-            d = plistlib.loads(res.stdout)
+            proc.communicate(timeout=1.0)
+            return (124, b"", b"timeout")
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.communicate(timeout=5.0)
+                return (124, b"", b"timeout")
+            except subprocess.TimeoutExpired:
+                return (125, b"", b"unresolved child ownership")
+
+def export_live() -> tuple[str, dict | None]:
+    rc, stdout, stderr = run_bounded_bytes([defaults_bin, "export", domain, "-"])
+    if rc == 125:
+        sys.stderr.write("⚠️  Quick Look preference read timed out with unresolved child ownership.\n")
+        raise SystemExit(125)
+    if rc == 0 and stdout:
+        try:
+            d = plistlib.loads(stdout)
             return ("ok", d) if isinstance(d, dict) else ("failed", None)
         except Exception:
             return ("failed", None)
-    err_text = (res.stderr.decode("utf-8", "replace") + res.stdout.decode("utf-8", "replace")).lower()
-    dom = subprocess.run([defaults_bin, "domains"], capture_output=True, text=True)
-    listed = {item.strip() for item in dom.stdout.split(",") if item.strip()} if dom.returncode == 0 else None
+    err_text = (stderr.decode("utf-8", "replace") + stdout.decode("utf-8", "replace")).lower()
+    dom_rc, dom_out, _ = run_bounded_bytes([defaults_bin, "domains"])
+    if dom_rc == 125:
+        raise SystemExit(125)
+    listed = {item.strip() for item in dom_out.decode("utf-8", "replace").split(",") if item.strip()} if dom_rc == 0 else None
     if "does not exist" in err_text and listed is not None and domain not in listed:
         return ("absent", {})
     return ("failed", None)
@@ -381,13 +617,17 @@ if wrote_order:
                 if not isinstance(pre_order, list) or not all(isinstance(x, str) for x in pre_order):
                     errors.append("snapshot displayOrder is not a strict string list")
                 else:
-                    r = subprocess.run([defaults_bin, "write", domain, "displayOrder", "-array", *pre_order], capture_output=True, text=True)
-                    if r.returncode != 0:
-                        errors.append(f"displayOrder restore failed: {r.stderr.strip()}")
+                    r_rc, _, r_err = run_bounded_bytes([defaults_bin, "write", domain, "displayOrder", "-array", *pre_order])
+                    if r_rc == 125:
+                        raise SystemExit(125)
+                    if r_rc != 0:
+                        errors.append(f"displayOrder restore failed: {r_err.decode('utf-8', 'replace').strip()}")
             else:
-                r = subprocess.run([defaults_bin, "delete", domain, "displayOrder"], capture_output=True, text=True)
-                if r.returncode != 0 and "does not exist" not in (r.stderr + r.stdout).lower():
-                    errors.append(f"displayOrder delete failed: {r.stderr.strip()}")
+                r_rc, r_out, r_err = run_bounded_bytes([defaults_bin, "delete", domain, "displayOrder"])
+                if r_rc == 125:
+                    raise SystemExit(125)
+                if r_rc != 0 and "does not exist" not in (r_err.decode("utf-8", "replace") + r_out.decode("utf-8", "replace")).lower():
+                    errors.append(f"displayOrder delete failed: {r_err.decode('utf-8', 'replace').strip()}")
 
 if wrote_flag:
     flag_state, flag_live = export_live()
@@ -406,13 +646,17 @@ if wrote_flag:
                     errors.append("snapshot userHasOrdered is not a bool")
                 else:
                     val = "true" if pre_flag else "false"
-                    r = subprocess.run([defaults_bin, "write", domain, "userHasOrdered", "-bool", val], capture_output=True, text=True)
-                    if r.returncode != 0:
-                        errors.append(f"userHasOrdered restore failed: {r.stderr.strip()}")
+                    r_rc, _, r_err = run_bounded_bytes([defaults_bin, "write", domain, "userHasOrdered", "-bool", val])
+                    if r_rc == 125:
+                        raise SystemExit(125)
+                    if r_rc != 0:
+                        errors.append(f"userHasOrdered restore failed: {r_err.decode('utf-8', 'replace').strip()}")
             else:
-                r = subprocess.run([defaults_bin, "delete", domain, "userHasOrdered"], capture_output=True, text=True)
-                if r.returncode != 0 and "does not exist" not in (r.stderr + r.stdout).lower():
-                    errors.append(f"userHasOrdered delete failed: {r.stderr.strip()}")
+                r_rc, r_out, r_err = run_bounded_bytes([defaults_bin, "delete", domain, "userHasOrdered"])
+                if r_rc == 125:
+                    raise SystemExit(125)
+                if r_rc != 0 and "does not exist" not in (r_err.decode("utf-8", "replace") + r_out.decode("utf-8", "replace")).lower():
+                    errors.append(f"userHasOrdered delete failed: {r_err.decode('utf-8', 'replace').strip()}")
 
 # Verify round-trip readback for every key we actually rolled back (P2-01, P2-02).
 if not errors and (check_order or check_flag):
@@ -515,13 +759,15 @@ PY_RESTORE_EXCL
                     echo "⚠️  $TARGET_APP already exists; preserving previous app backup at $STAGE_DIR/previous.app" >&2
                 fi
             fi
+            local ql_keys_rc=0
             if [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ] && [ -n "$QL_PREFS_SNAPSHOT" ] && [ -f "$QL_PREFS_SNAPSHOT" ]; then
-                if ! restore_ql_keys "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER"; then
+                restore_ql_keys "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" || ql_keys_rc=$?
+                if [ "$ql_keys_rc" -ne 0 ]; then
                     keep_stage=true
                     echo "⚠️  Quick Look preference rollback failed; snapshot preserved at $QL_PREFS_SNAPSHOT" >&2
                 fi
             fi
-            if [ -n "$QL_ELECTION_WRITE_MARKER" ] && [ -f "$QL_ELECTION_WRITE_MARKER" ]; then
+            if [ "$ql_keys_rc" -ne 125 ] && [ -n "$QL_ELECTION_WRITE_MARKER" ] && [ -f "$QL_ELECTION_WRITE_MARKER" ]; then
                 if ! restore_ql_election "$QL_ELECTION_WRITE_MARKER"; then
                     keep_stage=true
                     echo "⚠️  Quick Look extension election rollback failed; journal preserved at $QL_ELECTION_WRITE_MARKER" >&2
@@ -588,9 +834,10 @@ QL_PREFS_SNAPSHOT="$STAGE_DIR/ql-prefs-snapshot.json"
 QL_PREFS_WRITE_MARKER="$STAGE_DIR/ql-prefs-written"
 QL_ELECTION_SNAPSHOT="$STAGE_DIR/ql-election-snapshot.json"
 QL_ELECTION_WRITE_MARKER="$STAGE_DIR/ql-election-written.json"
-# Resolve Quick Look preference and election snapshots BEFORE touching target app or preferences.
+# Resolve Quick Look preference snapshot BEFORE touching target app or preferences.
+# Live Quick Look election is captured immediately before Step 5a so an independent user
+# enable during staging is never misclassified as an installer write (B11-03).
 snapshot_ql_keys "$QL_PREFS_SNAPSHOT"
-snapshot_ql_election "$QL_ELECTION_SNAPSHOT"
 
 INSTALLED_APP_PATH="$STAGE_DIR/FluxMarkdown.app"
 /usr/bin/ditto "$APP_PATH" "$INSTALLED_APP_PATH"
@@ -657,8 +904,34 @@ fi
 echo "🔓 Removing quarantine attribute and swapping into $APP_DIR..."
 /usr/bin/xattr -cr "$INSTALLED_APP_PATH"
 STAGED_OBJECT_ID=$(/usr/bin/stat -f '%d:%i' "$INSTALLED_APP_PATH")
-if [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; then
+# Only move a previously verified FluxMarkdown bundle; if destination was initially absent,
+# go straight to RENAME_EXCL so an unrelated directory created during staging is NEVER discarded (B11-01).
+if [ "$INITIAL_TARGET_STATE" = "present" ]; then
+    PRE_MOVE_ID=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
+    if [ "$PRE_MOVE_ID" != "$INITIAL_TARGET_ID" ]; then
+        echo "❌ Target $TARGET_APP changed during staging (${PRE_MOVE_ID:-absent} != $INITIAL_TARGET_ID); aborting without touching it." >&2
+        exit 1
+    fi
     mv "$TARGET_APP" "$STAGE_DIR/previous.app"
+    MOVED_PREV_ID=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR/previous.app" 2>/dev/null || true)
+    if [ "$MOVED_PREV_ID" != "$INITIAL_TARGET_ID" ]; then
+        if python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" <<'PY_RESTORE_RACE'
+import ctypes, os, sys
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+libc.renameatx_np.restype = ctypes.c_int
+rc = libc.renameatx_np(-2, os.fsencode(sys.argv[1]), -2, os.fsencode(sys.argv[2]), 0x00000004)
+if rc != 0:
+    raise SystemExit(1)
+PY_RESTORE_RACE
+        then
+            echo "❌ Target $TARGET_APP changed during backup move ($MOVED_PREV_ID != $INITIAL_TARGET_ID); restored untouched and aborting." >&2
+        else
+            KEEP_STAGE_ON_EXIT=true
+            echo "❌ Target $TARGET_APP changed during backup move ($MOVED_PREV_ID != $INITIAL_TARGET_ID); preserved moved directory at $STAGE_DIR/previous.app." >&2
+        fi
+        exit 1
+    fi
 fi
 # Atomic exclusive placement via macOS renameatx_np(RENAME_EXCL) so a concurrent non-locked
 # writer recreating FluxMarkdown.app fails cleanly instead of nesting FluxMarkdown.app/FluxMarkdown.app (P2-01).
@@ -685,32 +958,82 @@ if [ "$PLACED_OBJECT_ID" != "$STAGED_OBJECT_ID" ]; then
     exit 1
 fi
 
-# 4. Register with LaunchServices
+# 4. Register with LaunchServices (bounded, B11-05)
 echo "🔧 Registering with system..."
-"$LSREGISTER_BIN" -f "$TARGET_APP"
+LSREG_OUT="$STAGE_DIR/lsregister.out"
+run_bounded_cmd "$LSREG_OUT" "$LSREGISTER_BIN" -f "$TARGET_APP"
+rm -f "$LSREG_OUT" || true
 
 # 5. Reset QuickLook cache (before launching app)
 echo "🔄 Resetting QuickLook cache..."
-qlmanage -r
+QLM_OUT="$STAGE_DIR/qlmanage.out"
+run_bounded_cmd "$QLM_OUT" qlmanage -r
+rm -f "$QLM_OUT" || true
 
-# 5a. Enable QuickLook extension (required on macOS Ventura+)
+# 5a. Enable QuickLook extension (capture live election right before writing + require readback, B11-03, B11-04)
 echo "🔌 Enabling QuickLook extension..."
+snapshot_ql_election "$QL_ELECTION_SNAPSHOT"
 record_ql_election_write "$QL_ELECTION_SNAPSHOT" "$QL_ELECTION_WRITE_MARKER"
-"$PLUGINKIT_BIN" -e use -i com.xykong.Markdown.QuickLook
+PK_USE_OUT="$STAGE_DIR/pluginkit-use.out"
+run_bounded_cmd "$PK_USE_OUT" "$PLUGINKIT_BIN" -e use -i com.xykong.Markdown.QuickLook
+rm -f "$PK_USE_OUT" || true
+verify_ql_election_enabled
 
 # 5b. Ensure FluxMarkdown is FIRST in the QuickLook extension display order (even if already present later in the list).
 echo "📋 Setting QuickLook extension priority..."
 PRIORITY_OK=false
-if python3 - "$DEFAULTS_BIN" "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" <<'PY'
+PRIORITY_RC=0
+python3 - "$DEFAULTS_BIN" "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" "$CMD_TIMEOUT" <<'PY' || PRIORITY_RC=$?
 from __future__ import annotations
 
-import json, os, plistlib, subprocess, sys, tempfile
+import json, os, plistlib, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
-defaults_bin, snap_path, write_marker = sys.argv[1:4]
+defaults_bin, snap_path, write_marker, timeout_raw = sys.argv[1:5]
+try:
+    cmd_timeout = max(1.0, float(timeout_raw))
+except ValueError:
+    cmd_timeout = 10.0
 domain = "com.apple.preferences.extensions.QuickLook"
 target = "com.xykong.Markdown.QuickLook"
 snap = json.loads(Path(snap_path).read_text(encoding="utf-8"))
+
+def run_bounded_bytes(argv: list[str]) -> tuple[int, bytes, bytes]:
+    proc = subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=cmd_timeout)
+        return proc.returncode, out, err
+    except subprocess.TimeoutExpired:
+        for sig, grace in ((signal.SIGTERM, 1.5), (signal.SIGKILL, 1.5)):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                try:
+                    proc.send_signal(sig)
+                except OSError:
+                    pass
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            if proc.poll() is not None:
+                break
+        if proc.poll() is None:
+            sys.stderr.write(f"❌ Timed-out Quick Look priority command could not be reaped (pid={proc.pid}): {argv!r}\n")
+            raise SystemExit(125)
+        try:
+            proc.communicate(timeout=0.5)
+        except Exception:
+            pass
+        return 124, b"", b"timeout"
 
 def write_journal_atomic(path_str: str, payload: dict) -> None:
     target_path = Path(path_str)
@@ -729,26 +1052,26 @@ def write_journal_atomic(path_str: str, payload: dict) -> None:
         raise
 
 def export_current_prefs(label: str) -> dict:
-    res = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True)
-    if res.returncode == 0:
-        if not res.stdout:
+    rc, out, err = run_bounded_bytes([defaults_bin, "export", domain, "-"])
+    if rc == 0:
+        if not out:
             sys.exit(f"{label} Quick Look export succeeded with empty output")
-        parsed = plistlib.loads(res.stdout)
+        parsed = plistlib.loads(out)
         if not isinstance(parsed, dict):
             sys.exit(f"{label} Quick Look export root is not a dictionary")
         return parsed
-    err_text = (res.stderr.decode("utf-8", "replace") + "\n" + res.stdout.decode("utf-8", "replace")).lower()
+    err_text = (err.decode("utf-8", "replace") + "\n" + out.decode("utf-8", "replace")).lower()
     if "does not exist" in err_text:
-        dom = subprocess.run([defaults_bin, "domains"], capture_output=True, text=True)
-        if dom.returncode == 0:
-            listed = {item.strip() for item in dom.stdout.split(",") if item.strip()}
+        d_rc, d_out, _ = run_bounded_bytes([defaults_bin, "domains"])
+        if d_rc == 0:
+            listed = {item.strip() for item in d_out.decode("utf-8", "replace").split(",") if item.strip()}
             if domain not in listed:
                 return {}
             sys.exit(f"Failed to read current Quick Look preferences ({label}; domain still listed)")
         sys.exit(f"Failed to verify Quick Look domain absence ({label})")
-    sys.exit(f"Failed to read current Quick Look preferences before updating ({label})")
+    sys.exit(f"Failed to read current Quick Look preferences before updating ({label}, rc={rc})")
 
-# Read and type-check displayOrder immediately before writing displayOrder (P2-01, B8-09).
+# Read and type-check displayOrder immediately before writing displayOrder (P2-01, B8-09, B11-05).
 data_for_order = export_current_prefs("pre-displayOrder")
 current = data_for_order.get("displayOrder")
 if current is not None and (not isinstance(current, list) or not all(isinstance(x, str) for x in current)):
@@ -766,9 +1089,11 @@ journal = {
     "writtenUserHasOrdered": None,
 }
 write_journal_atomic(write_marker, journal)
-subprocess.run([defaults_bin, "write", domain, "displayOrder", "-array", *new_order], check=True)
+w_rc, _, w_err = run_bounded_bytes([defaults_bin, "write", domain, "displayOrder", "-array", *new_order])
+if w_rc != 0:
+    sys.exit(f"displayOrder write failed (rc={w_rc}): {w_err.decode('utf-8', 'replace').strip()}")
 
-# Re-read and type-check userHasOrdered freshly immediately before writing userHasOrdered (B8-09).
+# Re-read and type-check userHasOrdered freshly immediately before writing userHasOrdered (B8-09, B11-05).
 data_for_flag = export_current_prefs("pre-userHasOrdered")
 current_flag = data_for_flag.get("userHasOrdered")
 if current_flag is not None and type(current_flag) is not bool:
@@ -778,9 +1103,13 @@ journal["preUserHasOrdered"] = current_flag if "userHasOrdered" in data_for_flag
 journal["wroteUserHasOrdered"] = True
 journal["writtenUserHasOrdered"] = True
 write_journal_atomic(write_marker, journal)
-subprocess.run([defaults_bin, "write", domain, "userHasOrdered", "-bool", "true"], check=True)
-verify = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True, check=True)
-updated_data = plistlib.loads(verify.stdout)
+f_rc, _, f_err = run_bounded_bytes([defaults_bin, "write", domain, "userHasOrdered", "-bool", "true"])
+if f_rc != 0:
+    sys.exit(f"userHasOrdered write failed (rc={f_rc}): {f_err.decode('utf-8', 'replace').strip()}")
+v_rc, v_out, v_err = run_bounded_bytes([defaults_bin, "export", domain, "-"])
+if v_rc != 0 or not v_out:
+    sys.exit(f"Quick Look readback export failed (rc={v_rc}): {v_err.decode('utf-8', 'replace').strip()}")
+updated_data = plistlib.loads(v_out)
 if not isinstance(updated_data, dict):
     sys.exit("Quick Look readback root is not a dictionary")
 updated_order = updated_data.get("displayOrder")
@@ -790,8 +1119,12 @@ if not isinstance(updated_order, list) or updated_order != new_order:
 if type(updated_flag) is not bool or updated_flag is not True:
     sys.exit("userHasOrdered verification failed")
 PY
-then
+if [ "$PRIORITY_RC" -eq 0 ]; then
     PRIORITY_OK=true
+elif [ "$PRIORITY_RC" -eq 125 ]; then
+    KEEP_STAGE_ON_EXIT=true
+    echo "❌ Quick Look preference command left an unresolved child process; stopping further writes and preserving snapshot at $QL_PREFS_SNAPSHOT" >&2
+    exit 125
 else
     if [ -f "$QL_PREFS_WRITE_MARKER" ]; then
         echo "   ⚠️  Failed to verify QuickLook displayOrder priority; restoring prior Quick Look preference keys..." >&2
@@ -806,7 +1139,9 @@ else
         echo "   ⚠️  Could not read current QuickLook displayOrder before updating; leaving existing Quick Look preferences untouched." >&2
     fi
 fi
-qlmanage -r cache
+QLM_CACHE_OUT="$STAGE_DIR/qlmanage-cache.out"
+run_bounded_cmd "$QLM_CACHE_OUT" qlmanage -r cache
+rm -f "$QLM_CACHE_OUT" || true
 
 # 6. Launch app once to complete system registration
 echo "🚀 Launching application to complete registration..."

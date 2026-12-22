@@ -190,9 +190,11 @@ output=$(/usr/bin/mktemp -d "$parent/flux-quicklook-session.XXXXXX") || { echo '
 output=$(cd "$output" && pwd -P)
 raw="$output/raw";safe="$output/shareable"
 mkdir "$raw" "$safe" || exit 1
-self_token=$(/usr/bin/uuidgen);finder_token=$(/usr/bin/uuidgen)
-fixture="$output/flux-quicklook-probe-$finder_token.md"
-printf '# FluxMarkdown Quick Look Test\n\n**Rendered Markdown** confirms the extension was selected.\n\nThis temporary document contains no personal data.\n' > "$fixture"
+self_token=$(/usr/bin/uuidgen);finder_token=$(/usr/bin/uuidgen);finder_nonce=$(/usr/bin/uuidgen)
+# Use the same nonce-bearing filename and comment convention as QuickLookSelfTest so
+# PreviewViewController actually verifies the rendered fixture DOM before logging `rendered` (B11-25).
+fixture="$output/flux-quicklook-probe-$finder_token--$finder_nonce.md"
+printf '# FluxMarkdown Quick Look Test\n\n**Rendered Markdown** confirms the extension was selected.\n\nThis temporary document contains no personal data.\n\n<!-- flux-probe-nonce:%s -->\n' "$finder_nonce" > "$fixture"
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/PlugIns/MarkdownPreview.appex/Contents/Info.plist" 2>/dev/null || echo unknown)
 build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/PlugIns/MarkdownPreview.appex/Contents/Info.plist" 2>/dev/null || echo unknown)
 stream_state=unavailable;self_state=skipped
@@ -274,12 +276,23 @@ wait_bounded(){
 }
 stop_tree(){
  local pid=$1 expected_lstart=${2:-} expected_ppid=${3:-} cur_lstart cur_ppid child child_lstart children="" pg_rc=0
+ local health_file="${CAPTURE_HEALTH_LOG:-${safe:+$safe/collection-health.txt}}"
  [ -n "$pid" ] && [ -n "$expected_lstart" ] || return 0
  read_pid_lstart "$pid"; cur_lstart="$PID_LSTART"
- [ "$cur_lstart" = "$expected_lstart" ] || return 0
+ if [ -z "$cur_lstart" ]; then
+  return 0
+ fi
+ if [ "$cur_lstart" != "$expected_lstart" ]; then
+  [ -n "$health_file" ] && [ -d "$(/usr/bin/dirname "$health_file")" ] && printf 'cleanup-identity-mismatch=yes\n' >> "$health_file"
+  return 0
+ fi
  if [ -n "$expected_ppid" ]; then
   read_pid_ppid "$pid"; cur_ppid="$PID_PPID"
-  [ "$cur_ppid" = "$expected_ppid" ] || return 0
+  [ -n "$cur_ppid" ] || return 0
+  if [ "$cur_ppid" != "$expected_ppid" ]; then
+   [ -n "$health_file" ] && [ -d "$(/usr/bin/dirname "$health_file")" ] && printf 'cleanup-identity-mismatch=yes\n' >> "$health_file"
+   return 0
+  fi
  fi
  children=$(/usr/bin/pgrep -P "$pid" 2>/dev/null) || pg_rc=$?
  if [ "$pg_rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
@@ -288,32 +301,55 @@ stop_tree(){
   [ -n "$child_lstart" ] && stop_tree "$child" "$child_lstart" "$pid"
  done
  read_pid_lstart "$pid"; cur_lstart="$PID_LSTART"
- [ "$cur_lstart" = "$expected_lstart" ] || return 0
+ if [ -z "$cur_lstart" ]; then
+  return 0
+ fi
+ if [ "$cur_lstart" != "$expected_lstart" ]; then
+  [ -n "$health_file" ] && [ -d "$(/usr/bin/dirname "$health_file")" ] && printf 'cleanup-identity-mismatch=yes\n' >> "$health_file"
+  return 0
+ fi
+ if [ -n "$expected_ppid" ]; then
+  read_pid_ppid "$pid"; cur_ppid="$PID_PPID"
+  [ -n "$cur_ppid" ] || return 0
+  if [ "$cur_ppid" != "$expected_ppid" ]; then
+   [ -n "$health_file" ] && [ -d "$(/usr/bin/dirname "$health_file")" ] && printf 'cleanup-identity-mismatch=yes\n' >> "$health_file"
+   return 0
+  fi
+ fi
  if kill -TERM "$pid" 2>/dev/null; then
-  sleep 0.1
-  # Re-verify process identity after sleep before escalating to SIGKILL so recycled PIDs are never killed.
+  local term_sleep_rc=0
+  sleep 0.1 || term_sleep_rc=$?
+  if [ "$term_sleep_rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
+  # Re-verify BOTH lstart and parent PID after sleep before escalating to SIGKILL (B11-24).
   read_pid_lstart "$pid"
   if [ "$PID_LSTART" = "$expected_lstart" ]; then
    if [ -z "$expected_ppid" ]; then
     kill -KILL "$pid" 2>/dev/null || :
    else
     read_pid_ppid "$pid"
-    [ "$PID_PPID" != "$expected_ppid" ] || kill -KILL "$pid" 2>/dev/null || :
+    if [ "$PID_PPID" = "$expected_ppid" ]; then
+     kill -KILL "$pid" 2>/dev/null || :
+    elif [ -n "$PID_PPID" ]; then
+     [ -n "$health_file" ] && [ -d "$(/usr/bin/dirname "$health_file")" ] && printf 'cleanup-identity-mismatch=yes\n' >> "$health_file"
+    fi
    fi
   fi
  fi
 }
 capture(){
  local name=$1 limit=$2 health_file="${CAPTURE_HEALTH_LOG:-$safe/collection-health.txt}";shift 2
- local status=0 max_ticks=$(( (limit + 2) * 5 ))
+ local status=0 max_ticks=$(( (limit + 2) * 5 )) self_pid="" self_rc=0 timed_out=no out_lim=no
+ self_pid=$(exec /bin/sh -c 'echo $PPID') || self_rc=$?
+ if [ "$self_rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
+ [ -n "$self_pid" ] || self_pid="$$"
  (ulimit -f 128;exec "$@") > "$raw/$name.txt" 2> "$raw/$name.stderr" & capture_pid=$!
  read_pid_lstart_retry "$capture_pid"; capture_lstart="$PID_LSTART"
  if [ -n "$capture_lstart" ]; then
-  (trap - INT TERM; sleep "$limit"; if [ "$(pid_lstart "$capture_pid")" = "$capture_lstart" ]; then touch "$raw/$name.timeout";stop_tree "$capture_pid" "$capture_lstart";fi) </dev/null >/dev/null 2>&1 & watchdog_pid=$!
+  (trap - INT TERM; sleep "$limit"; if [ "$(pid_lstart "$capture_pid")" = "$capture_lstart" ] && [ "$(read_pid_ppid "$capture_pid"; printf '%s' "$PID_PPID")" = "$self_pid" ]; then touch "$raw/$name.timeout";stop_tree "$capture_pid" "$capture_lstart" "$self_pid";fi) </dev/null >/dev/null 2>&1 & watchdog_pid=$!
   read_pid_lstart_retry "$watchdog_pid"; watchdog_lstart="$PID_LSTART"
   wait_bounded "$capture_pid" "$max_ticks" || :
   if [ "$WAIT_TIMED_OUT" -eq 1 ]; then status=124; else status="$WAIT_EXIT_CODE"; fi
-  stop_tree "$watchdog_pid" "$watchdog_lstart" "$$"
+  stop_tree "$watchdog_pid" "$watchdog_lstart" "$self_pid"
   wait_bounded "$watchdog_pid" 10 || :
  else
   # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29).
@@ -326,9 +362,10 @@ capture(){
    status="$WAIT_EXIT_CODE"
   fi
  fi
- [ ! -f "$raw/$name.timeout" ] || status=124
+ if [ -f "$raw/$name.timeout" ]; then status=124; timed_out=yes; fi
+ if [ "$status" = 153 ]; then out_lim=yes; fi
  capture_pid=;capture_lstart=;watchdog_pid=;watchdog_lstart=
- printf '%s exit=%s timeout=%s output-limit=%s\n' "$name" "$status" "$([ -f "$raw/$name.timeout" ] && echo yes || echo no)" "$([ "$status" = 153 ] && echo yes || echo no)" >> "$health_file"
+ printf '%s exit=%s timeout=%s output-limit=%s\n' "$name" "$status" "$timed_out" "$out_lim" >> "$health_file"
  return "$status"
 }
 verify_shareable_zip(){

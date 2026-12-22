@@ -954,10 +954,18 @@ final class Round8HostAppTests: XCTestCase {
         XCTAssertTrue(controller.state.unread.contains(where: { $0.reply.id == 2 }),
                       "Reply #2 must be merged into memory before held stale save #1 completes")
 
-        // Step 4: Release stale save #1 while refresh is paused on 102 -> stale callback must NOT
-        // overwrite reply #2 in memory!
+        var save1CompletedOnMain = false
+        controller.onPersistWriteCompletedForTesting = { _ in
+            save1CompletedOnMain = true
+        }
+
+        // Step 4: Release stale save #1 while refresh is paused on 102 -> observe save #1's actual
+        // MainActor completion deterministically (B11-36) while issue 102 is STILL gated!
         releaseFirstSave.signal()
-        try await Task.sleep(nanoseconds: 120_000_000)
+        let observedSave1Callback = await waitUntilAsync(timeout: 5.0) {
+            save1CompletedOnMain
+        }
+        XCTAssertTrue(observedSave1Callback, "Save #1 main-actor completion must be observed while issue 102 is still paused")
         XCTAssertTrue(controller.state.unread.contains(where: { $0.reply.id == 2 }),
                       "Stale save #1 completion must NOT erase newly merged reply #2 from memory")
 

@@ -43,15 +43,92 @@ private final class R10GitHubURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+/// Controlled streaming URLProtocol delivering unknown-length chunks so tests can observe
+/// incremental cap cancellation BEFORE the final chunk is ever delivered (B11-28).
+private final class R10StreamingURLProtocol: URLProtocol {
+    static let lock = NSLock()
+    static var chunksToSend: [Data] = []
+    static var deliveredChunkCount = 0
+    static var cancelledDuringStream = false
+
+    static func reset() {
+        lock.lock()
+        chunksToSend = []
+        deliveredChunkCount = 0
+        cancelledDuringStream = false
+        lock.unlock()
+    }
+
+    private let stopLock = NSLock()
+    private var stopped = false
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        Self.lock.lock()
+        let chunks = Self.chunksToSend
+        Self.lock.unlock()
+
+        // Omit Content-Length completely (expectedContentLength == -1) to exercise incremental streaming cap!
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            for chunk in chunks {
+                self.stopLock.lock()
+                let isStopped = self.stopped
+                self.stopLock.unlock()
+                if isStopped { return }
+
+                Self.lock.lock()
+                Self.deliveredChunkCount += 1
+                Self.lock.unlock()
+                self.client?.urlProtocol(self, didLoad: chunk)
+                // Yield briefly so BoundedGitHubStreamDelegate's didReceive/cancel callback runs before the next chunk.
+                Thread.sleep(forTimeInterval: 0.03)
+            }
+            self.stopLock.lock()
+            let isStopped = self.stopped
+            self.stopLock.unlock()
+            if !isStopped {
+                self.client?.urlProtocolDidFinishLoading(self)
+            }
+        }
+    }
+
+    override func stopLoading() {
+        stopLock.lock()
+        stopped = true
+        stopLock.unlock()
+        Self.lock.lock()
+        Self.cancelledDuringStream = true
+        Self.lock.unlock()
+    }
+}
+
 final class Round10HostAppTests: XCTestCase {
+    private var isolation: TestEnvironmentIsolationGuard!
     private var tempDirs: [URL] = []
     private var userDefaultsSuites: [String] = []
 
+    override func setUp() {
+        super.setUp()
+        // Install shared isolation guard BEFORE any controller/incident construction (B11-02).
+        isolation = TestEnvironmentIsolationGuard(label: "r10-host")
+    }
+
     override func tearDown() {
         R10GitHubURLProtocol.reset()
+        R10StreamingURLProtocol.reset()
         FeedbackAttachmentJob.directoryOverride = nil
         FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
         ErrorFeedback.alertPresenterForTesting = nil
+        LocalizationManager.resetForTesting()
         for suite in userDefaultsSuites {
             UserDefaults.standard.removePersistentDomain(forName: suite)
         }
@@ -66,6 +143,8 @@ final class Round10HostAppTests: XCTestCase {
             try? FileManager.default.removeItem(at: dir)
         }
         tempDirs.removeAll()
+        isolation?.tearDown()
+        isolation = nil
         super.tearDown()
     }
 
@@ -733,10 +812,13 @@ final class Round10HostAppTests: XCTestCase {
         )
         try JSONEncoder().encode(state).write(to: file)
 
-        // Simulate page drift: a second matching Issue #102 moved to page 1!
+        // B11-26: Parse exact `page` query item and record requested page sequence!
+        var requestedPages: [String] = []
         R10GitHubURLProtocol.handler = { req in
-            let url = req.url?.absoluteString ?? ""
-            if url.contains("page=1") {
+            let page = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "page" })?.value ?? ""
+            requestedPages.append(page)
+            if page == "1" {
                 let rows: [[String: Any]] = [
                     [
                         "number": 102,
@@ -772,10 +854,78 @@ final class Round10HostAppTests: XCTestCase {
         XCTAssertTrue(finished)
         await controller.waitForPersistenceForTesting()
 
+        XCTAssertEqual(requestedPages, ["1"], "Drift check must explicitly probe exact page=1 before restarting")
+        XCTAssertNil(controller.state.reports.first?.discoveryProgress, "Completed restart must clear discoveryProgress")
         XCTAssertNil(
             controller.state.reports.first?.issue,
             "Page drift moving a second match to page 1 must restart and refuse ambiguous auto-link"
         )
+
+        // B11-26 positive control: unchanged page-1 boundary probes page 1, resumes page 2, and links uniquely!
+        let file2 = dir.appendingPathComponent("stable.json")
+        let inc2 = UUID()
+        var state2 = FeedbackFollowUpState()
+        state2.register(incident: inc2, date: t0)
+        state2.updateDiscoveryProgress(
+            incident: inc2,
+            progress: FeedbackDiscoveryProgress(
+                sinceISO: iso.string(from: t0.addingTimeInterval(-300)),
+                nextPage: 2,
+                matchedIssues: [],
+                ambiguous: false,
+                overLimit: false,
+                firstIssueNumber: 200,
+                firstIssueUpdatedAt: "2026-01-01T00:00:00Z"
+            )
+        )
+        try JSONEncoder().encode(state2).write(to: file2)
+
+        var stablePages: [String] = []
+        R10GitHubURLProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            guard path.hasSuffix("/issues") else {
+                return (200, [:], Data("[]".utf8))
+            }
+            let page = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "page" })?.value ?? ""
+            stablePages.append(page)
+            if page == "1" {
+                let rows: [[String: Any]] = [[
+                    "number": 200,
+                    "title": "Unchanged head",
+                    "body": "unrelated",
+                    "created_at": iso.string(from: t0),
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "user": ["login": "u0"]
+                ]]
+                return (200, ["Link": "<https://api.github.com/issues?page=2>; rel=\"next\""], try! JSONSerialization.data(withJSONObject: rows))
+            }
+            if page == "2" {
+                let rows: [[String: Any]] = [[
+                    "number": 205,
+                    "title": "Unique match on page 2",
+                    "body": "Incident: \(inc2.uuidString)",
+                    "created_at": iso.string(from: t0),
+                    "updated_at": "2025-12-31T00:00:00Z",
+                    "user": ["login": "u2"]
+                ]]
+                return (200, [:], try! JSONSerialization.data(withJSONObject: rows))
+            }
+            return (200, [:], Data("[]".utf8))
+        }
+        let ctrl2 = FeedbackFollowUpController(
+            file: file2,
+            session: makeMockSession(),
+            defaults: makeIsolatedDefaults(label: "h10-36-stable"),
+            attachmentJobsProvider: { [] }
+        )
+        ctrl2.discoveryMaxPagesPerBatchForTesting = 1
+        ctrl2.refresh(force: true)
+        let stableFinished = await waitUntil(timeout: 3.0) { !ctrl2.isRefreshingForTesting }
+        XCTAssertTrue(stableFinished)
+        await ctrl2.waitForPersistenceForTesting()
+        XCTAssertEqual(stablePages, ["1", "2"], "Unchanged boundary must probe page 1 and then fetch page 2")
+        XCTAssertEqual(ctrl2.state.reports.first?.issue?.number, 205)
     }
 
     @MainActor
@@ -790,7 +940,7 @@ final class Round10HostAppTests: XCTestCase {
             attachmentJobsProvider: { [] }
         )
 
-        // H10-37: Clicking a missing/unpersisted reply notification opens My Feedback instead of silently dropping.
+        // H10-37 part 1: Clicking a missing/unpersisted reply notification opens My Feedback instead of silently dropping.
         var openedMyFeedback = false
         controller.showMyFeedbackHookForTesting = { openedMyFeedback = true }
         controller.handleNotificationClick(replyID: "999:12345")
@@ -808,24 +958,110 @@ final class Round10HostAppTests: XCTestCase {
         let clearedDenial = await waitUntil(timeout: 1.5) { !controller.notificationsDenied }
         XCTAssertTrue(clearedDenial)
         XCTAssertEqual(controller.status, "", "Successful permission retry must clear stale denial status text")
+
+        // B11-37: Force actual persistence write failure on a newly fetched reply -> zero notifications & empty dedup log;
+        // once directory becomes writable and retry save succeeds -> deliver exactly one notification!
+        let lockedDir = dir.appendingPathComponent("locked", isDirectory: true)
+        try FileManager.default.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+        let failFile = lockedDir.appendingPathComponent("follow-up.json")
+        let id = UUID()
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        var seeded = FeedbackFollowUpState()
+        seeded.register(incident: id, date: baseDate)
+        try seeded.associate(incident: id, candidates: [FeedbackIssue(number: 410, title: "Disk Fail", body: "", author: "me", createdAt: baseDate)], manual: true)
+        try seeded.save(to: failFile)
+
+        let failDefaults = makeIsolatedDefaults(label: "h10-37-fail")
+        R10GitHubURLProtocol.handler = { _ in
+            let json = #"[{"id":77701,"user":{"login":"dev"},"body":"New reply","created_at":"2023-11-15T10:00:00Z"}]"#
+            return (200, [:], Data(json.utf8))
+        }
+        let failCtrl = FeedbackFollowUpController(
+            file: failFile,
+            session: makeMockSession(),
+            defaults: failDefaults,
+            attachmentJobsProvider: { [] }
+        )
+        var notifiedIDs: [String] = []
+        failCtrl.notificationAdder = { req, cb in
+            if let rid = req.content.userInfo["reply"] as? String {
+                notifiedIDs.append(rid)
+            }
+            cb(nil)
+        }
+        // Make directory read-only so atomic temp file creation fails during save!
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: lockedDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedDir.path) }
+
+        failCtrl.refresh(force: true)
+        let sawUnsaved = await waitUntil(timeout: 3.0) {
+            failCtrl.state.unread.count == 1 && failCtrl.hasUnsavedSessionChanges && !failCtrl.isRefreshingForTesting
+        }
+        XCTAssertTrue(sawUnsaved, "New reply must be in memory with unsaved flag when write fails")
+        await failCtrl.waitForPersistenceForTesting()
+        XCTAssertTrue(notifiedIDs.isEmpty, "Failed persistence must NOT deliver notifications for unsaved replies")
+        XCTAssertTrue((failDefaults.stringArray(forKey: "feedback.notifiedReplies") ?? []).isEmpty)
+
+        // Restore write permissions and retry save -> exactly one notification delivered and recorded!
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedDir.path)
+        var retrySaved = false
+        failCtrl.retrySaveAsync { ok in retrySaved = ok }
+        let savedNow = await waitUntil(timeout: 3.0) { retrySaved && !failCtrl.hasUnsavedSessionChanges }
+        XCTAssertTrue(savedNow)
+        failCtrl.notifyNewReplies()
+        let delivered = await waitUntil(timeout: 2.0) {
+            notifiedIDs == ["410:77701"]
+                && (failDefaults.stringArray(forKey: "feedback.notifiedReplies") ?? []).contains("410:77701")
+        }
+        XCTAssertTrue(delivered, "Exactly one notification must be delivered after retry save succeeds")
     }
 
     @MainActor
-    func testH10_38_GitHubClientEnforcesStreamingResponseLimit() async {
-        // Return >4 MiB response body -> streaming delegate must reject before buffering full response.
-        let oversized = Data(repeating: 0x20, count: 4 * 1024 * 1024 + 4096)
-        R10GitHubURLProtocol.handler = { _ in
-            (200, ["Content-Length": "\(oversized.count)"], oversized)
-        }
-        let client = FeedbackGitHubClient(session: makeMockSession(), now: Date.init)
+    func testH10_38_GitHubClientEnforcesStreamingResponseLimit() async throws {
+        // B11-28: Unknown-length chunked stream exceeding 4 MiB must cancel BEFORE delivering final chunk!
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [R10StreamingURLProtocol.self]
+        let streamSession = URLSession(configuration: config)
+        defer { streamSession.invalidateAndCancel() }
+
+        let oneMiB = Data(repeating: 0x20, count: 1024 * 1024)
+        R10StreamingURLProtocol.reset()
+        // 4 x 1 MiB (exact limit) + 4 KiB (crosses limit on chunk 5) + 1 MiB sentinel chunk 6 (must NEVER be sent!)
+        R10StreamingURLProtocol.chunksToSend = [
+            oneMiB, oneMiB, oneMiB, oneMiB,
+            Data(repeating: 0x20, count: 4096),
+            oneMiB
+        ]
+        let client = FeedbackGitHubClient(session: streamSession, now: Date.init)
         do {
             _ = try await client.fetch("issues?page=1")
-            XCTFail("Expected oversized >4 MiB GitHub response to be rejected")
+            XCTFail("Expected unknown-length >4 MiB stream to abort mid-stream")
+        } catch FeedbackGitHubError.http(let status) {
+            XCTAssertEqual(status, 200)
         } catch {
-            // expected rejection
+            XCTFail("Expected FeedbackGitHubError.http(200) overflow error, got \(error)")
         }
+        R10StreamingURLProtocol.lock.lock()
+        let delivered = R10StreamingURLProtocol.deliveredChunkCount
+        let cancelled = R10StreamingURLProtocol.cancelledDuringStream
+        R10StreamingURLProtocol.lock.unlock()
+        XCTAssertTrue(cancelled, "Streaming delegate must cancel the URLSessionDataTask upon crossing 4 MiB")
+        XCTAssertLessThan(delivered, 6, "Task must cancel at chunk 5 BEFORE sentinel chunk 6 is delivered")
         let cachedBytes = await client.cachedByteCountForTesting
         XCTAssertEqual(cachedBytes, 0)
+
+        // Exact-limit 4 MiB valid JSON control MUST succeed!
+        R10StreamingURLProtocol.reset()
+        let exactBytes = FeedbackGitHubClient.maxResponseBytes
+        let pad = String(repeating: " ", count: exactBytes - 2)
+        let exactJSON = Data(("[" + pad + "]").utf8)
+        XCTAssertEqual(exactJSON.count, exactBytes)
+        R10StreamingURLProtocol.chunksToSend = [
+            exactJSON.prefix(exactBytes / 2),
+            exactJSON.suffix(exactBytes - exactBytes / 2)
+        ]
+        let received = try await client.fetch("issues?page=exact")
+        XCTAssertEqual(received.count, exactBytes)
     }
 
     @MainActor
@@ -1015,7 +1251,42 @@ final class Round10HostAppTests: XCTestCase {
         capturedRetry?()
         XCTAssertEqual(retriedClaimID, req.claimID, "Retry must preserve the original claim ID")
 
-        // H10-55: Initial LoadState is `.loading` (not `.unavailable`).
-        XCTAssertNotEqual(UsageTelemetrySetting.LoadState.loading, .resolved(.unavailable))
+        // H10-55 & B11-38: Construct UsageTelemetrySetting with isolated unreadable telemetry, hold its
+        // initial lock, assert real initial loading UI (ProgressIndicator, no NSSwitch), then release
+        // and verify transition to resolved unavailable state without ProgressIndicator!
+        let dir = try makeTempDir(label: "h10-55-telemetry")
+        let stateFile = dir.appendingPathComponent("state.json")
+        try Data("{corrupt-json".utf8).write(to: stateFile)
+        let isolatedTelemetry = UsageTelemetry(directory: dir)
+        let lockHeld = DispatchSemaphore(value: 0)
+        let releaseLock = DispatchSemaphore(value: 0)
+        defer { releaseLock.signal() }
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = isolatedTelemetry.transaction(wait: true, lockTimeout: 5.0) { _ in
+                lockHeld.signal()
+                _ = releaseLock.wait(timeout: .now() + 5.0)
+                return true
+            }
+        }
+        XCTAssertEqual(lockHeld.wait(timeout: .now() + 2.0), .success)
+
+        func collectSubviews(in root: NSView) -> [NSView] {
+            var all = [root]
+            for sub in root.subviews { all.append(contentsOf: collectSubviews(in: sub)) }
+            return all
+        }
+        let host = NSHostingView(rootView: UsageTelemetrySetting(telemetry: isolatedTelemetry))
+        host.frame = NSRect(x: 0, y: 0, width: 420, height: 140)
+        host.layoutSubtreeIfNeeded()
+        let initialViews = collectSubviews(in: host)
+        XCTAssertTrue(initialViews.contains(where: { $0 is NSProgressIndicator }), "Initial unresolved view must render loading indicator")
+        XCTAssertFalse(initialViews.contains(where: { $0 is NSSwitch }), "Initial unresolved view must not display Off toggle")
+
+        releaseLock.signal()
+        let transitioned = pumpMain(timeout: 3.0) {
+            host.layoutSubtreeIfNeeded()
+            return !collectSubviews(in: host).contains(where: { $0 is NSProgressIndicator })
+        }
+        XCTAssertTrue(transitioned, "After blocked read finishes with corrupt file, view must leave loading state and show unavailable recovery")
     }
 }

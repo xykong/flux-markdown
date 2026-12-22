@@ -110,29 +110,40 @@ jobs:
         run: |
           /usr/bin/python3 scripts/verify-ed25519.py --help >/dev/null
           PATH="/usr/bin:/bin" /bin/bash scripts/check-links.sh CHANGELOG.md
-          /usr/bin/python3 scripts/tests/appcast-generation.test.py
-          PATH="/usr/bin:/bin:$PATH" /usr/bin/python3 scripts/tests/release-publication.test.py
-          python3 scripts/tests/macports-export.test.py
-          python3 scripts/tests/quicklook-session.test.py
-          python3 scripts/tests/update-diagnostics.test.py
-          python3 scripts/tests/round2-scripts-hardening.test.py
-          python3 scripts/tests/round6-scripts-hardening.test.py
-          python3 scripts/tests/round7-scripts-hardening.test.py
-          python3 scripts/tests/round8-scripts-hardening.test.py
-          python3 scripts/tests/round9-scripts-hardening.test.py
-          python3 scripts/tests/round10-scripts-hardening.test.py
-          python3 scripts/research/issue64-math/test_process_identity.py
-          python3 - <<'PY'
+          executed_suites=()
+          run_py_suite() {
+            local suite="$1"
+            shift
+            "$@" "$suite"
+            executed_suites+=("$suite")
+          }
+          run_py_suite scripts/tests/appcast-generation.test.py /usr/bin/python3
+          run_py_suite scripts/tests/release-publication.test.py env PATH="/usr/bin:/bin:$PATH" /usr/bin/python3
+          for suite in \
+            scripts/tests/macports-export.test.py \
+            scripts/tests/quicklook-session.test.py \
+            scripts/tests/update-diagnostics.test.py \
+            scripts/tests/round2-scripts-hardening.test.py \
+            scripts/tests/round6-scripts-hardening.test.py \
+            scripts/tests/round7-scripts-hardening.test.py \
+            scripts/tests/round8-scripts-hardening.test.py \
+            scripts/tests/round9-scripts-hardening.test.py \
+            scripts/tests/round10-scripts-hardening.test.py \
+            scripts/tests/round11-scripts-hardening.test.py
+          do
+            run_py_suite "$suite" python3
+          done
+          python3 - "${executed_suites[@]}" <<'PY'
           from pathlib import Path
           import sys
-          ci = Path('.github/workflows/ci.yml').read_text(encoding='utf-8')
-          missing = [
-              p.as_posix() for p in sorted(Path('scripts/tests').glob('*.test.py'))
-              if p.as_posix() not in ci
-          ]
-          if missing:
-              sys.exit(f'CI missing standalone Python test file(s): {missing}')
+          executed = sorted(set(sys.argv[1:]))
+          discovered = sorted(p.as_posix() for p in Path('scripts/tests').glob('*.test.py'))
+          missing = sorted(set(discovered) - set(executed))
+          extra = sorted(set(executed) - set(discovered))
+          if missing or extra:
+              sys.exit(f'CI Python test suite mismatch: missing={missing!r} extra={extra!r}')
           PY
+          python3 scripts/research/issue64-math/test_process_identity.py
           python3 Tests/scripts/test-vendor-installer.py
           bash scripts/test-install-signing.sh
           bash scripts/test-feedback-follow-up.sh

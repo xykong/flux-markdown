@@ -89,9 +89,12 @@ fail() {
 }
 
 cleanup() {
+    local code=$?
     if [ -n "$cleanup_mount" ] && [ -d "$cleanup_mount" ]; then
         if detach_dmg_mount_verified "$cleanup_mount"; then
             cleanup_mount=""
+        elif [ "$code" -eq 0 ]; then
+            exit 1
         fi
     fi
 }
@@ -304,5 +307,13 @@ for arch in "${REQUIRED_ARCHS[@]}"; do
     verify_entitlements_for_arch "$APPEX_PATH" "MarkdownPreview.appex" "$arch"
     verify_entitlements_for_arch "$LAUNCHER_PATH" "FluxMarkdownSearchLauncher.xpc" "$arch"
 done
+
+# Explicitly detach any mounted DMG BEFORE reporting success so a busy mount fails verification (B11-09).
+if [ -n "$cleanup_mount" ] && [ -d "$cleanup_mount" ]; then
+    if ! detach_dmg_mount_verified "$cleanup_mount"; then
+        fail "Failed to detach temporary DMG mount $cleanup_mount; refusing to report clean verification."
+    fi
+    cleanup_mount=""
+fi
 
 echo "✅ Release artifact verified across all bundles, architectures, versions, Sparkle config, and entitlements"

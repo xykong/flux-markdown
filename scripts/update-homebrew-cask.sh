@@ -114,6 +114,7 @@ TAP_LOCK_ACQUIRED=false
 TAP_LOCK_TIMEOUT="${FLUX_HOMEBREW_LOCK_TIMEOUT:-60}"
 verify_mount=""
 DMG_SNAPSHOT_DIR=""
+DIGESTS_FILE=""
 
 release_tap_lock() {
     if [ "$TAP_LOCK_ACQUIRED" = true ]; then
@@ -141,6 +142,10 @@ unmount_dmg() {
 }
 
 cleanup_all() {
+    if [ -n "${DIGESTS_FILE:-}" ] && [ -f "$DIGESTS_FILE" ]; then
+        rm -f "$DIGESTS_FILE" 2>/dev/null || true
+        DIGESTS_FILE=""
+    fi
     unmount_dmg
     release_tap_lock
 }
@@ -152,13 +157,15 @@ if [ -L "$TAP_LOCK_FILE" ] || [ -d "$TAP_LOCK_FILE" ]; then
     exit 1
 fi
 exec 7<>"$TAP_LOCK_FILE"
-if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=time,sleep -e '
+if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MScalar::Util=looks_like_number -e '
     my $timeout = shift @ARGV;
+    die "invalid lock timeout: $timeout\n"
+        if !defined($timeout) || !looks_like_number($timeout) || $timeout !~ /\A[0-9]+(?:\.[0-9]+)?\z/;
     open(my $fh, "+<&=", 7) or die "fdopen 7 failed: $!\n";
-    my $deadline = time() + $timeout;
+    my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout;
     while (1) {
         exit 0 if flock($fh, LOCK_EX | LOCK_NB);
-        exit 11 if time() >= $deadline;
+        exit 11 if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
         sleep 0.05;
     }
 ' "$TAP_LOCK_TIMEOUT"; then
@@ -304,12 +311,13 @@ fi
 # 2. Render AND strictly validate BOTH cask files in memory BEFORE writing either file atomically.
 echo "🔧 Rendering, validating, and converging BOTH tap cask and official cask draft..."
 DIGESTS_FILE=$(mktemp)
-python3 - "$VERSION" "$SHA256" "$CASK_FILE" "$OFFICIAL_CASK_FILE" "$DIGESTS_FILE" <<'PY_CASK'
+python3 - "$VERSION" "$SHA256" "$CASK_FILE" "$OFFICIAL_CASK_FILE" "$DIGESTS_FILE" "$TAP_HAS_ORIGIN" "$TAP_PRE_UPDATE_HEAD" "$TAP_REMOTE_BASE_OID" <<'PY_CASK'
 from __future__ import annotations
 
 import hashlib, os, pathlib, re, signal, stat, sys, tempfile
 
-version, checksum, tap_path_str, official_path_str, digests_out_path = sys.argv[1:6]
+version, checksum, tap_path_str, official_path_str, digests_out_path, tap_has_origin_raw, tap_pre_head, tap_remote_base = sys.argv[1:9]
+tap_has_origin = (tap_has_origin_raw == "1")
 expected_download_url = 'https://github.com/xykong/flux-markdown/releases/download/v#{version}/FluxMarkdown.dmg'
 expected_tap_livecheck_url = 'https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml'
 
@@ -532,6 +540,14 @@ updated_official_bytes = updated_official.encode("utf-8")
 need_tap = (original_tap_bytes != expected_tap_bytes)
 need_official = (updated_official_bytes != original_official_bytes)
 
+# B11-16: Check unpushed local commits BEFORE mutating either cask file whenever a write is needed,
+# leaving the read-only resume path intact when both files already match the target bytes.
+if (need_tap or need_official) and tap_has_origin and tap_pre_head != tap_remote_base:
+    sys.exit(
+        f"❌ Error: homebrew-tap has unpushed local commit(s) ({tap_pre_head} != origin/master {tap_remote_base}); "
+        f"refusing to modify casks or mix unrelated local work into cask update."
+    )
+
 # Stage & fsync BOTH temp files (preserving exact POSIX file modes) and defer HUP/INT/TERM across
 # the two-file replace/rollback window so neither a signal nor an error leaves split cask files
 # or alters original CRLF bytes/permissions on rollback (P2-10, B5-13).
@@ -620,6 +636,7 @@ PY_CASK
 # shellcheck disable=SC1090
 source "$DIGESTS_FILE"
 rm -f "$DIGESTS_FILE"
+DIGESTS_FILE=""
 
 verify_worktree_matches_rendered() {
     local cur_tap cur_off
@@ -689,11 +706,15 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
     COMMIT_CMD=(git commit --only -m "$COMMIT_MSG" -- "${CHANGED_FILES[@]}")
 
     print_manual_commands() {
-        echo "   cd $(pwd)"
-        echo "   git add -- ${CHANGED_FILES[*]}"
+        local quoted_dir
+        quoted_dir=$(printf '%q' "$(pwd)")
+        printf '   cd %s && \\\n' "$quoted_dir"
+        printf '   git add --'
+        printf ' %q' "${CHANGED_FILES[@]}"
+        printf ' && \\\n'
         printf '   git commit --only -m %q --' "$COMMIT_MSG"
         printf ' %q' "${CHANGED_FILES[@]}"
-        printf '\n'
+        printf ' && \\\n'
         echo "   COMMIT_OID=\$(git rev-parse --verify HEAD) && git push origin \"\${COMMIT_OID}:refs/heads/master\""
     }
 
@@ -718,6 +739,14 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
             git add -- "${CHANGED_FILES[@]}"
             "${COMMIT_CMD[@]}"
             COMMITTED_TAP_OID=$(git rev-parse --verify HEAD)
+            # B11-17: Verify exact committed Git blobs against rendered digests BEFORE pushing so
+            # any commit hook or clean filter alteration aborts before reaching origin.
+            COMMITTED_TAP_SHA=$(git show "${COMMITTED_TAP_OID}:$CASK_REL" | shasum -a 256 | awk '{print $1}')
+            COMMITTED_OFF_SHA=$(git show "${COMMITTED_TAP_OID}:$OFFICIAL_REL" | shasum -a 256 | awk '{print $1}')
+            if [ "$COMMITTED_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$COMMITTED_OFF_SHA" != "$RENDERED_OFFICIAL_SHA256" ]; then
+                echo "❌ Committed tap blobs at ${COMMITTED_TAP_OID} differ from rendered digests (expected tap=$RENDERED_TAP_SHA256 official=$RENDERED_OFFICIAL_SHA256, got tap=$COMMITTED_TAP_SHA official=$COMMITTED_OFF_SHA); refusing push." >&2
+                exit 1
+            fi
             if [ "$TAP_HAS_ORIGIN" -eq 1 ]; then
                 verify_outgoing_tap_commits_allowed "$TAP_REMOTE_BASE_OID" "$COMMITTED_TAP_OID" 0
             fi
@@ -745,7 +774,8 @@ if [ "$REMOTE_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$REMOTE_OFF_SHA" != "$R
     if [ "$LOCAL_HEAD_TAP_SHA" = "$RENDERED_TAP_SHA256" ] && [ "$LOCAL_HEAD_OFF_SHA" = "$RENDERED_OFFICIAL_SHA256" ]; then
         if git merge-base --is-ancestor "$REMOTE_MASTER_NOW" "$LOCAL_HEAD_OID" 2>/dev/null; then
             verify_outgoing_tap_commits_allowed "$REMOTE_MASTER_NOW" "$LOCAL_HEAD_OID" 0 || exit $?
-            echo "⚠️  Local homebrew-tap commit ${LOCAL_HEAD_OID} matches v$VERSION but has not been pushed to origin/master yet. Run: cd $(pwd) && git push origin ${LOCAL_HEAD_OID}:refs/heads/master" >&2
+            QUOTED_TAP_DIR=$(printf '%q' "$(pwd)")
+            echo "⚠️  Local homebrew-tap commit ${LOCAL_HEAD_OID} matches v$VERSION but has not been pushed to origin/master yet. Run: cd ${QUOTED_TAP_DIR} && git push origin ${LOCAL_HEAD_OID}:refs/heads/master" >&2
             exit 3
         fi
     fi

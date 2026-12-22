@@ -3,6 +3,31 @@
 # Downloads and verifies an older release into a disposable directory; NEVER modifies /Applications/FluxMarkdown.app.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$SCRIPT_DIR/release-repo-guard.sh" ]; then
+    # shellcheck source=scripts/release-repo-guard.sh
+    source "$SCRIPT_DIR/release-repo-guard.sh"
+else
+    detach_dmg_mount_verified() {
+        local mount_point="$1" attempt=1
+        [ -n "$mount_point" ] && [ -d "$mount_point" ] || return 0
+        while [ "$attempt" -le 5 ]; do
+            if hdiutil detach "$mount_point" -quiet >/dev/null 2>&1; then
+                rmdir "$mount_point" 2>/dev/null || true
+                return 0
+            fi
+            sleep 0.4
+            attempt=$((attempt + 1))
+        done
+        if hdiutil detach -force "$mount_point" -quiet >/dev/null 2>&1; then
+            rmdir "$mount_point" 2>/dev/null || true
+            return 0
+        fi
+        echo "⚠️  Failed to detach DMG mount: $mount_point" >&2
+        return 1
+    }
+fi
+
 # Default to a verified post-rename FluxMarkdown release (FluxMarkdown.dmg / FluxMarkdown.app).
 # Pre-rename releases (< 1.13.156, e.g. 1.6.96) automatically map to MarkdownPreviewEnhanced.dmg /
 # "Markdown Preview Enhanced.app" unless overridden with --asset-name / --bundle-name.
@@ -99,16 +124,29 @@ fi
 
 WORK_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-old-version-test.XXXXXX")
 MOUNT_DIR="$WORK_DIR/mount"
+MOUNT_ACTIVE=0
 SUCCESS=0
 
 cleanup() {
     local code=$?
-    if [ -d "$MOUNT_DIR" ]; then
-        hdiutil detach "$MOUNT_DIR" -quiet >/dev/null 2>&1 || true
-        rmdir "$MOUNT_DIR" >/dev/null 2>&1 || true
+    local detach_ok=true
+    if [ "$MOUNT_ACTIVE" -eq 1 ] && [ -d "$MOUNT_DIR" ]; then
+        if detach_dmg_mount_verified "$MOUNT_DIR"; then
+            MOUNT_ACTIVE=0
+        else
+            detach_ok=false
+        fi
     fi
-    if [ "$SUCCESS" -ne 1 ] && [ -d "$WORK_DIR" ]; then
+    # Never delete WORK_DIR while MOUNT_DIR is still mounted inside it (B11-09).
+    if [ "$SUCCESS" -ne 1 ] && [ "$detach_ok" = true ] && [ -d "$WORK_DIR" ]; then
         rm -rf "$WORK_DIR"
+    elif [ "$detach_ok" != true ] && [ -d "$WORK_DIR" ]; then
+        echo "⚠️  Retaining $WORK_DIR while mount $MOUNT_DIR remains active." >&2
+        echo "   Detach and clean up manually:" >&2
+        printf '   hdiutil detach -force %q && rm -rf %q\n' "$MOUNT_DIR" "$WORK_DIR" >&2
+        if [ "$code" -eq 0 ]; then
+            code=1
+        fi
     fi
     exit "$code"
 }
@@ -139,6 +177,7 @@ fi
 
 mkdir -p "$MOUNT_DIR"
 hdiutil attach "$OLD_DMG" -mountpoint "$MOUNT_DIR" -nobrowse -readonly -quiet
+MOUNT_ACTIVE=1
 MOUNTED_APP="$MOUNT_DIR/$BUNDLE_NAME"
 [ -d "$MOUNTED_APP" ] && [ -f "$MOUNTED_APP/Contents/Info.plist" ] || {
     echo "❌ Mounted DMG does not contain $BUNDLE_NAME" >&2
@@ -155,8 +194,11 @@ fi
 
 ISOLATED_APP="$WORK_DIR/${BUNDLE_NAME%.app}-${OLD_VERSION}.app"
 /usr/bin/ditto "$MOUNTED_APP" "$ISOLATED_APP"
-hdiutil detach "$MOUNT_DIR" -quiet
-rmdir "$MOUNT_DIR"
+if ! detach_dmg_mount_verified "$MOUNT_DIR"; then
+    echo "❌ Failed to detach DMG mount $MOUNT_DIR; refusing to declare fixture ready." >&2
+    exit 1
+fi
+MOUNT_ACTIVE=0
 /usr/bin/codesign --verify --deep --strict "$ISOLATED_APP"
 
 SUCCESS=1
@@ -165,5 +207,5 @@ echo "✅ Verified isolated old version ready at: $ISOLATED_APP"
 echo "⚠️  ACCOUNT ISOLATION WARNING (B7-36): Launching this copy keeps CFBundleIdentifier=com.xykong.Markdown"
 echo "   and shares user defaults, Sparkle caches, and launchd job labels with the installed app."
 echo "   Only launch inside a dedicated test macOS user account or snapshot VM."
-echo "   Launch with: open '$ISOLATED_APP'"
-echo "   Cleanup:     rm -rf '$WORK_DIR'"
+printf '   Launch with: open %q\n' "$ISOLATED_APP"
+printf '   Cleanup:     rm -rf %q\n' "$WORK_DIR"

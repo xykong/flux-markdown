@@ -221,13 +221,34 @@ def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS):
         pos = pm.end()
     rebuilt.append(original[pos:])
     updated = ''.join(rebuilt)
-    updated, count = re.subn(r'(<language>.*?</language>)',
-                            lambda match: match[0] + eol + eol + item_clean,
-                            updated, count=1, flags=re.S)
-    if count != 1:
-        raise ValueError('Missing appcast language insertion point')
+    # Locate the real `./channel/language` element using comment-masked XML bounds so a commented
+    # `<!-- <language>...</language> -->` example can NEVER absorb the inserted item (B11-14).
+    updated_root = ET.fromstring(updated)
+    channel_langs = updated_root.findall('./channel/language')
+    masked_updated = _mask_xml_comments(updated)
+    lang_matches = list(re.finditer(r'<language\b[^>]*>.*?</language>', masked_updated, re.S))
+    if len(channel_langs) != 1 or len(lang_matches) != 1:
+        raise ValueError(
+            f'Ambiguous or missing appcast language insertion point '
+            f'(XML channel languages={len(channel_langs)}, uncommented matches={len(lang_matches)})'
+        )
+    lang_end = lang_matches[0].end()
+    updated = updated[:lang_end] + eol + eol + item_clean + updated[lang_end:]
     updated = prune_items(updated, max_items)
-    ET.fromstring(updated)  # Validate before touching the live feed.
+    # Validate parsed XML AND require exactly one active channel item with the exact expected identity
+    # before touching the live feed (B11-14).
+    final_root = ET.fromstring(updated)
+    expected_identity = _channel_item_identity(incoming[0])
+    final_matching = [
+        _channel_item_identity(node)
+        for node in final_root.findall('./channel/item')
+        if node.findtext(version_tag) == version
+    ]
+    if final_matching != [expected_identity]:
+        raise ValueError(
+            f'Appcast write verification failed: expected single active item {expected_identity!r}, '
+            f'found {final_matching!r}'
+        )
     _atomic_write_text(path, updated)
 
 

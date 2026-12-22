@@ -7,8 +7,9 @@
 #   - Sparkle AND the Sparkle-dependent MarkdownTests target are REMOVED from
 #     project.yml + Swift sources (MacPorts manages updates)
 #
-# Usage: ./scripts/create_macports_tarball.sh [VERSION]
+# Usage: ./scripts/create_macports_tarball.sh [VERSION] [--commit OID]
 #   VERSION defaults to the content of .version
+#   --commit (or RELEASE_PACKAGE_COMMIT) pins the exact git commit OID to archive instead of re-resolving refs/tags/v$VERSION.
 
 set -euo pipefail
 
@@ -16,7 +17,36 @@ SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 PROJECT_ROOT="$SCRIPT_DIR/.."
 cd "$PROJECT_ROOT"
 
-VERSION="${1:-$(tr -d '[:space:]' < .version)}"
+VERSION=""
+PINNED_COMMIT="${RELEASE_PACKAGE_COMMIT:-}"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --commit)
+            [ "$#" -ge 2 ] || { echo "❌ Missing value for --commit" >&2; exit 2; }
+            PINNED_COMMIT="$2"
+            shift 2
+            ;;
+        -h|--help)
+            echo "Usage: $0 [VERSION] [--commit OID]"
+            exit 0
+            ;;
+        -*)
+            echo "❌ Unknown option: $1" >&2
+            exit 2
+            ;;
+        *)
+            if [ -n "$VERSION" ]; then
+                echo "❌ Unexpected positional argument: $1" >&2
+                exit 2
+            fi
+            VERSION="$1"
+            shift
+            ;;
+    esac
+done
+if [ -z "$VERSION" ]; then
+    VERSION="$(tr -d '[:space:]' < .version)"
+fi
 TARBALL_NAME="FluxMarkdown-${VERSION}-macports-source.tar.gz"
 OUTPUT_DIR="build/artifacts"
 
@@ -32,15 +62,44 @@ if ! command -v npm >/dev/null 2>&1; then
     exit 1
 fi
 
-# ── 1. Prepare invocation-unique isolated staging directory from exact git tag ──
-echo "📂 Preparing isolated staging directory from tag v${VERSION}..."
+# ── 1. Prepare invocation-unique isolated staging directory from pinned commit OID ──
+if [ -n "$PINNED_COMMIT" ]; then
+    ARCHIVE_COMMIT=$(git rev-parse --verify "${PINNED_COMMIT}^{commit}")
+    echo "📂 Preparing isolated staging directory from pinned commit ${ARCHIVE_COMMIT:0:12} (v${VERSION})..."
+else
+    ARCHIVE_COMMIT=$(git rev-parse --verify "refs/tags/v${VERSION}^{commit}")
+    echo "📂 Preparing isolated staging directory from tag v${VERSION} (${ARCHIVE_COMMIT:0:12})..."
+fi
+ARCHIVED_VERSION=$(git show "${ARCHIVE_COMMIT}:.version" | tr -d '[:space:]')
+if [ "$ARCHIVED_VERSION" != "$VERSION" ]; then
+    echo "❌ Pinned commit ${ARCHIVE_COMMIT} .version ($ARCHIVED_VERSION) does not match requested v${VERSION}; aborting." >&2
+    exit 1
+fi
+# Bind source commit provenance against frozen prep record when present BEFORE archiving or modifying Portfile (B11-07).
+PREP_RECORD="${OUTPUT_DIR}/prep-v${VERSION}.json"
+if [ -f "$PREP_RECORD" ]; then
+    python3 - "$PREP_RECORD" "$VERSION" "$ARCHIVE_COMMIT" <<'PY_PREP_BIND'
+import json, sys
+from pathlib import Path
+prep_path, version, archive_commit = sys.argv[1:4]
+try:
+    prep = json.loads(Path(prep_path).read_text(encoding="utf-8"))
+except Exception as exc:
+    sys.exit(f"❌ Unreadable prep record {prep_path} ({exc}); refusing MacPorts export.")
+if prep.get("version") != version or prep.get("commit") != archive_commit:
+    sys.exit(
+        f"❌ Source commit {archive_commit} does not match frozen prep record {prep_path} "
+        f"(version={prep.get('version')!r}, commit={prep.get('commit')!r}); refusing MacPorts export."
+    )
+PY_PREP_BIND
+fi
 STAGING_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/flux-macports-staging.XXXXXX")
 STAGING_DIR="$STAGING_ROOT/FluxMarkdown-${VERSION}"
 mkdir -p "$STAGING_DIR"
 trap 'rm -rf "$STAGING_ROOT"' EXIT
 
-# Extract ONLY the exact git tag so working-tree edits or untracked public/ assets never leak in.
-git archive "refs/tags/v$VERSION" | tar -x -C "$STAGING_DIR"
+# Extract ONLY the exact pinned commit OID so a concurrently moved tag or working-tree edit can NEVER leak in (B11-07).
+git archive "$ARCHIVE_COMMIT" | tar -x -C "$STAGING_DIR"
 
 # ── 2. Build web-renderer inside isolated tag staging using its lockfile ─────
 echo "🔨 Building web-renderer inside isolated tag staging..."
@@ -203,7 +262,7 @@ tar -czf "$STAGED_TARBALL" \
 PORTFILE="$PROJECT_ROOT/macports/Portfile"
 TARBALL_PATH="$OUTPUT_DIR/$TARBALL_NAME"
 
-python3 - "$STAGED_TARBALL" "$TARBALL_PATH" "$VERSION" "$PORTFILE" <<'PYEOF'
+python3 - "$STAGED_TARBALL" "$TARBALL_PATH" "$VERSION" "$PORTFILE" "$ARCHIVE_COMMIT" <<'PYEOF'
 from __future__ import annotations
 
 import fcntl
@@ -223,6 +282,7 @@ staged_tarball = Path(sys.argv[1])
 final_tarball = Path(sys.argv[2])
 version = sys.argv[3]
 portfile = Path(sys.argv[4])
+archive_commit = sys.argv[5]
 
 final_tarball.parent.mkdir(parents=True, exist_ok=True)
 lock_path = final_tarball.parent / ".macports-export.lock"
@@ -296,6 +356,19 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                 f"manifest {mf_path} binds sha256={frozen_sha}, rebuilt sha256={sha256}. "
                 f"Existing tarball and macports/Portfile left untouched; rebuilt copy saved at {alt_path}."
             )
+
+        # Re-verify prep record commit binding under the export lock before modifying Portfile (B11-07).
+        prep_path = final_tarball.parent / f"prep-v{version}.json"
+        if prep_path.is_file():
+            try:
+                prep_data = json.loads(prep_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                sys.exit(f"❌ Frozen prep record {prep_path} is unreadable ({exc}); refusing to update {portfile}")
+            if prep_data.get("version") != version or prep_data.get("commit") != archive_commit:
+                sys.exit(
+                    f"❌ Archived commit {archive_commit} differs from frozen prep record {prep_path} "
+                    f"({prep_data.get('commit')!r}); refusing to update {portfile}"
+                )
 
         # Require macports/Portfile to exist BEFORE replacing final_tarball, perform comment-aware
         # Tcl substitution, and validate rendered Portfile using comment-stripped checks identical

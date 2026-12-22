@@ -206,6 +206,12 @@ function extractUserFacingFromSection(sectionRaw, fullReferences) {
         }
         if (t.type === 'heading_open' && t.map) {
             pendingSubheading = secLines.slice(t.map[0], t.map[1]).join('\n').trimEnd();
+        } else if ((t.type === 'fence' || t.type === 'code_block') && t.map) {
+            const codeBlock = secLines.slice(t.map[0], t.map[1]).join('\n').trimEnd();
+            if (codeBlock) {
+                flushSubheading();
+                keptBlocks.push(codeBlock);
+            }
         } else if (t.type === 'paragraph_open' && t.map) {
             const para = secLines.slice(t.map[0], t.map[1]).join('\n').trim();
             if (para && !PLACEHOLDERS.has(para)) {

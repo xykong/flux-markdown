@@ -44,11 +44,16 @@ ql_orig_user_has_ordered=""
 ql_orig_display_order_xml=""
 ql_prior_election="unknown"
 ql_election_snap=""
+initial_target_state="absent"
+initial_target_id=""
 
 # Verify an existing destination path is a genuine FluxMarkdown bundle before moving it to
-# previous.app so an unrelated file, symlink, user data folder, or other app is NEVER destroyed (B10-01).
+# previous.app and record its exact absence or dev:ino identity so an unrelated directory or
+# replacement arriving during staging is NEVER moved or discarded (B10-01, B11-01).
 verify_replaceable_target() {
     local dst="$1"
+    initial_target_state="absent"
+    initial_target_id=""
     if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
         return 0
     fi
@@ -70,55 +75,66 @@ verify_replaceable_target() {
         printf 'Refusing to replace unrelated bundle at %s (CFBundleIdentifier=%s); move or remove it manually and retry.\n' "$dst" "${existing_id:-unknown}" >&2
         return 1
     fi
+    initial_target_id=$(/usr/bin/stat -f '%d:%i' "$dst" 2>/dev/null || true)
+    if [ -z "$initial_target_id" ]; then
+        printf 'Refusing to replace %s because its file identity could not be read.\n' "$dst" >&2
+        return 1
+    fi
+    initial_target_state="present"
     return 0
 }
 
-# Bounded command helper for shell rollback steps: enforces timeout, escalates SIGTERM -> SIGKILL
-# strictly against the owned child PID, and always reaps before returning (B10-17).
+# Bounded command helper using CLOCK_MONOTONIC: enforces timeout, escalates SIGTERM -> SIGKILL
+# strictly against the owned child PID, reaps before returning, and exits 125 if child ownership
+# remains unresolved so callers stop further writes before releasing the lock (B10-17, B11-05, B11-06).
 run_bounded_cmd() {
     local timeout_sec="${FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS:-15}"
     local out_file="$1"
     shift
-    /usr/bin/perl -MTime::HiRes=time,sleep -MPOSIX=:sys_wait_h -e '
+    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
         my ($timeout, $out_path, @cmd) = @ARGV;
-        $timeout = 15 unless defined $timeout && $timeout =~ /^\d+(?:\.\d+)?$/ && $timeout > 0 && $timeout <= 120;
+        $timeout = 15 unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout > 0 && $timeout <= 120;
         my $pid = fork();
         die "fork failed: $!\n" unless defined $pid;
         if ($pid == 0) {
+            POSIX::setpgid(0, 0);
             open(STDOUT, ">", $out_path) or exit 127;
             open(STDERR, ">&STDOUT") or exit 127;
             exec { $cmd[0] } @cmd;
             exit 127;
         }
-        my $deadline = time() + $timeout;
+        my $now = sub { clock_gettime(CLOCK_MONOTONIC) };
+        my $deadline = $now->() + $timeout;
         my $reaped = 0;
         my $status = 0;
-        while (time() < $deadline) {
+        while ($now->() < $deadline) {
             my $w = waitpid($pid, WNOHANG);
             if ($w == $pid) { $status = $?; $reaped = 1; last; }
             if ($w < 0) { $reaped = 1; $status = 1 << 8; last; }
             sleep 0.05;
         }
         if (!$reaped) {
+            kill "TERM", -$pid;
             kill "TERM", $pid;
-            my $term_deadline = time() + 1.0;
-            while (time() < $term_deadline) {
+            my $term_deadline = $now->() + 1.0;
+            while ($now->() < $term_deadline) {
                 my $w = waitpid($pid, WNOHANG);
                 if ($w == $pid) { $status = $?; $reaped = 1; last; }
                 if ($w < 0) { $reaped = 1; last; }
                 sleep 0.05;
             }
             if (!$reaped) {
+                kill "KILL", -$pid;
                 kill "KILL", $pid;
-                my $kill_deadline = time() + 5.0;
-                while (time() < $kill_deadline) {
+                my $kill_deadline = $now->() + 5.0;
+                while ($now->() < $kill_deadline) {
                     my $w = waitpid($pid, WNOHANG);
                     if ($w == $pid) { $status = $?; $reaped = 1; last; }
                     if ($w < 0) { $reaped = 1; last; }
                     sleep 0.05;
                 }
             }
-            exit 124;
+            exit($reaped ? 124 : 125);
         }
         if (($status & 127) != 0) {
             exit(128 + ($status & 127));
@@ -168,33 +184,35 @@ snapshot_ql_election() {
 
 restore_ql_election_if_changed() {
     local ledger_file="$work/ql-changes.json"
-    local prior="$ql_prior_election"
-    local should_check=false
-    if [ -f "$ledger_file" ]; then
-        local ledger_election=""
-        ledger_election=$(/usr/bin/osascript -l JavaScript - "$ledger_file" <<'JXA_ELEC' 2>/dev/null || true
+    # Require explicit ledger evidence before reversing Quick Look election so an independent user
+    # enable during staging is NEVER undone when repair fails before writing election (B11-03, H11-28).
+    if [ ! -f "$ledger_file" ]; then
+        return 0
+    fi
+    local ledger_election=""
+    ledger_election=$(/usr/bin/osascript -l JavaScript - "$ledger_file" <<'JXA_ELEC' 2>/dev/null || echo 'corrupt'
 ObjC.import('Foundation');
 function run(argv) {
     var d = $.NSData.dataWithContentsOfFile(argv[0]);
-    if (!d || d.isNil()) return '';
+    if (!d || d.isNil()) return 'corrupt';
     var j = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding)));
+    if (typeof j.pluginElectionRollbackState === 'string') {
+        if (j.pluginElectionRollbackState === 'retired' || j.pluginElectionRollbackState === 'not-needed') return 'retired';
+        if (j.pluginElectionRollbackState === 'pending') return 'wrote:' + (typeof j.priorPluginElection === 'string' ? j.priorPluginElection : 'disabled');
+        if (j.pluginElectionRollbackState === 'unknown') return 'unknown';
+    }
     if (j.wrotePluginElection === false) return 'retired';
     if (j.wrotePluginElection === true && typeof j.priorPluginElection === 'string') return 'wrote:' + j.priorPluginElection;
-    return '';
+    return 'unknown';
 }
 JXA_ELEC
-        )
-        if [ "$ledger_election" = "retired" ]; then
-            return 0
-        elif [[ "$ledger_election" == wrote:* ]]; then
-            prior="${ledger_election#wrote:}"
-            should_check=true
-        fi
-    fi
-    if [ "$prior" = "disabled" ]; then
-        should_check=true
-    fi
-    if [ "$should_check" != true ] || [ "$prior" != "disabled" ]; then
+    )
+    if [ "$ledger_election" = "retired" ]; then
+        return 0
+    elif [ "$ledger_election" = "corrupt" ] || [ "$ledger_election" = "unknown" ]; then
+        printf 'Warning: Quick Look election rollback state is %s; preserving evidence without blindly changing user election.\n' "$ledger_election" >&2
+        return 1
+    elif [[ "$ledger_election" != wrote:disabled ]]; then
         return 0
     fi
     local live_file="$work/ql-election-live.out"
@@ -203,17 +221,14 @@ JXA_ELEC
     if [ "$live_rc" -ne 0 ]; then
         rm -f "$live_file" || true
         printf 'Warning: could not read Quick Look extension election during rollback (rc=%s).\n' "$live_rc" >&2
-        return 1
+        return "$live_rc"
     fi
     local live_out=""
     live_out=$(cat "$live_file" 2>/dev/null || true)
     rm -f "$live_file" || true
     local live_state
     live_state=$(parse_ql_election_output "$live_out" "$target/Contents/PlugIns/MarkdownPreview.appex")
-    if [ "$live_state" = "disabled" ]; then
-        return 0
-    fi
-    if [ "$live_state" != "enabled" ]; then
+    if [ "$live_state" = "disabled" ] || [ "$live_state" != "enabled" ]; then
         return 0
     fi
     local ignore_file="$work/ql-election-ignore.out"
@@ -222,7 +237,7 @@ JXA_ELEC
     rm -f "$ignore_file" || true
     if [ "$ignore_rc" -ne 0 ]; then
         printf 'Warning: failed to restore disabled Quick Look extension election (rc=%s).\n' "$ignore_rc" >&2
-        return 1
+        return "$ignore_rc"
     fi
     local verify_file="$work/ql-election-verify.out"
     local verify_rc=0
@@ -232,7 +247,7 @@ JXA_ELEC
     rm -f "$verify_file" || true
     if [ "$verify_rc" -ne 0 ]; then
         printf 'Warning: could not verify restored Quick Look extension election (rc=%s).\n' "$verify_rc" >&2
-        return 1
+        return "$verify_rc"
     fi
     local verified_state
     verified_state=$(parse_ql_election_output "$verify_out" "$target/Contents/PlugIns/MarkdownPreview.appex")
@@ -243,8 +258,7 @@ JXA_ELEC
     return 0
 }
 
-# OS-managed exclusive flock(2) on inherited FD 9: automatically released by the kernel on any exit or SIGKILL,
-# eliminating stale/empty lock directories forever.
+# OS-managed exclusive flock(2) on inherited FD 9 with CLOCK_MONOTONIC deadline (B11-30).
 acquire_lock() {
     mkdir -p "$app_dir"
     if [ -L "$lock_file" ] || [ -d "$lock_file" ]; then
@@ -252,11 +266,12 @@ acquire_lock() {
         return 1
     fi
     exec 9<>"$lock_file"
-    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=time,sleep -e '
+    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
         my $timeout = shift @ARGV;
+        die "invalid lock timeout\n" unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout >= 0;
         my $contention_file = $ENV{FLUX_LOCK_CONTENTION_FILE} // "";
         open(my $fh, "+<&=", 9) or die "fdopen 9 failed: $!\n";
-        my $deadline = time() + $timeout;
+        my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout;
         my $marked = 0;
         while (1) {
             exit 0 if flock($fh, LOCK_EX | LOCK_NB);
@@ -267,7 +282,7 @@ acquire_lock() {
                 }
                 $marked = 1;
             }
-            exit 11 if time() >= $deadline;
+            exit 11 if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
             sleep 0.05;
         }
     ' "$lock_timeout"; then
@@ -287,10 +302,18 @@ release_lock() {
     fi
 }
 
-# Classify domain presence distinctly into ok / absent / failed.
+# Classify domain presence distinctly into ok / absent / failed using bounded command execution (B11-05).
 ql_domain_listed() {
-    local domains_out
-    domains_out=$("$defaults_bin" domains 2>/dev/null) || return 2
+    local dom_file="$work/ql-domains-snap.out"
+    local dom_rc=0
+    run_bounded_cmd "$dom_file" "$defaults_bin" domains || dom_rc=$?
+    if [ "$dom_rc" -ne 0 ] || [ ! -f "$dom_file" ]; then
+        rm -f "$dom_file" || true
+        return 2
+    fi
+    local domains_out=""
+    domains_out=$(cat "$dom_file" 2>/dev/null || true)
+    rm -f "$dom_file" || true
     printf '%s\n' "$domains_out" | /usr/bin/tr ',' '\n' | /usr/bin/sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | /usr/bin/grep -Fxq "$ql_domain"
 }
 
@@ -304,8 +327,11 @@ snapshot_ql_keys() {
     ql_orig_user_has_ordered=""
     ql_orig_display_order_xml=""
 
+    local export_out_file="$work/ql-export-snap.out"
     local export_err="" export_rc=0
-    export_err=$("$defaults_bin" export "$ql_domain" "$ql_snap_plist" 2>&1) || export_rc=$?
+    run_bounded_cmd "$export_out_file" "$defaults_bin" export "$ql_domain" "$ql_snap_plist" || export_rc=$?
+    [ -f "$export_out_file" ] && export_err=$(cat "$export_out_file" 2>/dev/null || true)
+    rm -f "$export_out_file" || true
     if [ "$export_rc" -eq 0 ]; then
         if [ ! -s "$ql_snap_plist" ] || ! /usr/libexec/PlistBuddy -c 'Print' "$ql_snap_plist" >/dev/null 2>&1; then
             printf 'Quick Look preference snapshot produced an invalid or empty plist.\n' >&2
@@ -456,24 +482,25 @@ function run(argv) {
             if (fm.fileExistsAtPath(errFile)) fm.removeItemAtPathError(errFile, null);
             return { status: 127, output: 'failed to launch defaults command', timedOut: false };
         }
-        var deadline = Date.now() + Math.round(cmdTimeoutSec * 1000);
+        var monoNow = function() { return Number($.NSProcessInfo.processInfo.systemUptime); };
+        var deadline = monoNow() + cmdTimeoutSec;
         var timedOut = false;
         var unreaped = false;
         while (task.isRunning) {
-            if (Date.now() >= deadline) {
+            if (monoNow() >= deadline) {
                 timedOut = true;
                 var childPid = Number(task.processIdentifier);
                 try { task.terminate; } catch (e) {}
-                var termDeadline = Date.now() + 1000;
-                while (task.isRunning && Date.now() < termDeadline) {
+                var termDeadline = monoNow() + 1.0;
+                while (task.isRunning && monoNow() < termDeadline) {
                     $.NSThread.sleepForTimeInterval(0.05);
                 }
-                // Escalate strictly against the owned unreaped NSTask child PID and wait for reaping
-                // before returning so the installer lock is NEVER released with a live writer (B10-17).
+                // Escalate strictly against the owned unreaped NSTask child PID using monotonic time
+                // and abort further writes if child exit cannot be confirmed (B10-17, B11-06).
                 if (task.isRunning && childPid > 0) {
                     try { $.kill(childPid, 9); } catch (e) {}
-                    var killDeadline = Date.now() + 5000;
-                    while (task.isRunning && Date.now() < killDeadline) {
+                    var killDeadline = monoNow() + 5.0;
+                    while (task.isRunning && monoNow() < killDeadline) {
                         $.NSThread.sleepForTimeInterval(0.05);
                     }
                 }
@@ -496,6 +523,9 @@ function run(argv) {
         if (fm.fileExistsAtPath(errFile)) fm.removeItemAtPathError(errFile, null);
         if (timedOut) {
             var msg = 'command timed out after ' + cmdTimeoutSec + 's' + (unreaped ? ' (child still running)' : '');
+            if (unreaped) {
+                throw Error('UNRESOLVED_CHILD_OWNERSHIP: ' + msg);
+            }
             return { status: 124, output: msg + '\n' + outStr + '\n' + errStr, timedOut: true };
         }
         return { status: Number(task.terminationStatus), output: outStr + '\n' + errStr, timedOut: false };
@@ -853,8 +883,21 @@ JXA_RESTORE_EXCL
                         restored_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
                         if [ -n "$prev_id" ] && [ "$restored_id" = "$prev_id" ]; then
                             if [ -d "$target/Contents/PlugIns/MarkdownPreview.appex" ]; then
-                                "$lsregister_bin" -f "$target" >/dev/null 2>&1 || true
-                                "$pluginkit_bin" -a "$target/Contents/PlugIns/MarkdownPreview.appex" >/dev/null 2>&1 || true
+                                local rereg_ls_out="$work/rereg-ls.out" rereg_pk_out="$work/rereg-pk.out"
+                                local rereg_ls_rc=0 rereg_pk_rc=0
+                                run_bounded_cmd "$rereg_ls_out" "$lsregister_bin" -f "$target" || rereg_ls_rc=$?
+                                rm -f "$rereg_ls_out" || true
+                                if [ "$rereg_ls_rc" -eq 125 ]; then
+                                    keep_work=true
+                                    printf 'Warning: restored LaunchServices registration timed out with unresolved child ownership.\n' >&2
+                                else
+                                    run_bounded_cmd "$rereg_pk_out" "$pluginkit_bin" -a "$target/Contents/PlugIns/MarkdownPreview.appex" || rereg_pk_rc=$?
+                                    rm -f "$rereg_pk_out" || true
+                                    if [ "$rereg_pk_rc" -ne 0 ]; then
+                                        keep_work=true
+                                        printf 'Warning: restored Quick Look plugin re-registration failed (rc=%s).\n' "$rereg_pk_rc" >&2
+                                    fi
+                                fi
                             fi
                             printf '%s\n' 'Registration failed; previous application restored.' >&2
                         else
@@ -874,13 +917,17 @@ JXA_RESTORE_EXCL
             fi
         fi
         if [ "$repair_started" = true ]; then
-            if ! restore_ql_keys_if_changed; then
+            local ql_keys_rc=0
+            restore_ql_keys_if_changed || ql_keys_rc=$?
+            if [ "$ql_keys_rc" -ne 0 ]; then
                 keep_work=true
                 printf 'Quick Look preference recovery failed; original snapshot preserved at %s\n' "$ql_snap_plist" >&2
             fi
-            if ! restore_ql_election_if_changed; then
-                keep_work=true
-                printf 'Quick Look extension election recovery failed; original snapshot preserved at %s\n' "$ql_election_snap" >&2
+            if [ "$ql_keys_rc" -ne 125 ]; then
+                if ! restore_ql_election_if_changed; then
+                    keep_work=true
+                    printf 'Quick Look extension election recovery failed; original snapshot preserved at %s\n' "$ql_election_snap" >&2
+                fi
             fi
         fi
     fi
@@ -911,8 +958,33 @@ staged_object_id=$(/usr/bin/stat -f '%d:%i' "$work/FluxMarkdown.app")
 # Snapshot default Markdown editor state AFTER acquiring the installer lock using the private staged copy (B5-05, B8-11).
 editor_state=$("$work/FluxMarkdown.app/Contents/MacOS/FluxMarkdown" --default-md-state)
 
-if [ -e "$target" ] || [ -L "$target" ]; then
+# Only move a previously verified FluxMarkdown bundle; if destination was initially absent,
+# go straight to RENAME_EXCL so an unrelated directory created during staging is NEVER discarded (B11-01).
+if [ "$initial_target_state" = "present" ]; then
+    pre_move_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
+    if [ "$pre_move_id" != "$initial_target_id" ]; then
+        printf 'Target %s changed during staging (%s != %s); aborting without touching it.\n' "$target" "${pre_move_id:-absent}" "$initial_target_id" >&2
+        exit 1
+    fi
     mv "$target" "$work/previous.app"
+    moved_prev_id=$(/usr/bin/stat -f '%d:%i' "$work/previous.app" 2>/dev/null || true)
+    if [ "$moved_prev_id" != "$initial_target_id" ]; then
+        if /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" <<'JXA_RESTORE_RACE'
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function run(argv) {
+    var rc = $.renameatx_np(-2, argv[0], -2, argv[1], 4);
+    if (rc !== 0) throw Error('restore race failed rc=' + rc);
+}
+JXA_RESTORE_RACE
+        then
+            printf 'Target %s changed during backup move (%s != %s); restored untouched and aborting.\n' "$target" "$moved_prev_id" "$initial_target_id" >&2
+        else
+            keep_work=true
+            printf 'Target %s changed during backup move (%s != %s); preserved moved directory at %s/previous.app.\n' "$target" "$moved_prev_id" "$initial_target_id" "$work" >&2
+        fi
+        exit 1
+    fi
 fi
 # Atomic exclusive placement via macOS renameatx_np(RENAME_EXCL) so a concurrent non-locked
 # writer recreating FluxMarkdown.app fails cleanly instead of nesting FluxMarkdown.app/FluxMarkdown.app (P2-01).

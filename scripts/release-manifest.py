@@ -107,6 +107,7 @@ def strip_tcl_comments(text: str) -> str:
 
 def build_manifest(version: str, require_prep: bool = False, target_commit=None, preferred_dmg_path=None) -> dict:
     tag = 'v' + version
+    tag_oid = git_text('rev-parse', '--verify', f'refs/tags/{tag}')
     commit = git_text('rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}')
     verify_post_tag_history(commit, target_commit)
     tag_version = git_text('show', f'{commit}:.version')
@@ -167,6 +168,7 @@ def build_manifest(version: str, require_prep: bool = False, target_commit=None,
     manifest = {
         'version': version,
         'tag': tag,
+        'tag_oid': tag_oid,
         'commit': commit,
         'dmg_path': dmg_path,
         'tag_changelog_sha256': tag_changelog_sha256,
@@ -186,6 +188,8 @@ def build_manifest(version: str, require_prep: bool = False, target_commit=None,
         prep = json.loads(prep_file.read_text(encoding='utf-8'))
         if prep.get('version') != version or prep.get('tag') != tag or prep.get('commit') != commit:
             sys.exit(f'Preparation metadata mismatch in {prep_file}')
+        if prep.get('tag_oid') and prep.get('tag_oid') != tag_oid:
+            sys.exit(f'Tag object OID ({tag_oid}) differs from frozen preparation metadata ({prep.get("tag_oid")}) in {prep_file}')
         if prep.get('changelog_sha256') and prep.get('changelog_sha256') != tag_changelog_sha256:
             sys.exit(f'Tag CHANGELOG.md digest differs from frozen preparation metadata in {prep_file}')
         if prep.get('notes_sha256') != notes_sha256:
@@ -253,9 +257,11 @@ def main(argv=None) -> int:
             target_commit=target_commit,
             preferred_dmg_path=stored_dmg_path,
         )
-        # Backward compatibility for pre-B10-04 manifests that omitted explicit 'dmg_path' key.
+        # Backward compatibility for pre-B10-04 / pre-B11-29 legacy manifests that omitted explicit keys.
         if 'dmg_path' not in stored:
             manifest.pop('dmg_path', None)
+        if 'tag_oid' not in stored:
+            manifest.pop('tag_oid', None)
         if stored != manifest:
             sys.exit('Prepared release changed: refusing publication')
         if versioned_record.is_file() and latest_record.is_file():

@@ -897,6 +897,14 @@ test('B7-22: label-merged-pr excludes lazy blockquotes, >=5-space list code, HTM
   // so `Does [not] fix #42` preserves negation and `Fixes [#42]` extracts `#42`.
   assert.deepEqual(await runBody('Does [not] fix #42\n\n[not]: guide.md'), []);
   assert.deepEqual(await runBody('Fixes [#42]\n\n[#42]: https://github.com/xykong/flux-markdown/issues/42'), [42]);
+
+  // B11-22: Intervening qualifiers (`not yet`, `not fully`, `no longer`) and inline `<code>...</code>`
+  // elements must be suppressed while a subsequent independent affirmative clause still matches!
+  assert.deepEqual(await runBody('This does not yet fix #42, but it fixes #44'), [44]);
+  assert.deepEqual(await runBody('This does not fully resolve #45; however it fixes #46'), [46]);
+  assert.deepEqual(await runBody('This no longer closes #47 and fixes #48'), [48]);
+  assert.deepEqual(await runBody('For example, <code>Fixes #43</code>. Actually fixes #44.'), [44]);
+  assert.deepEqual(await runBody('Example <CODE class="x">Closes #49</CODE> and resolves #50'), [50]);
 });
 
 test('feishu-upstream-watch workflow records authoritative generation artifacts outside evictable cache (B10-22)', () => {

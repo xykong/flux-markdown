@@ -141,7 +141,13 @@ stop_tree() {
   [ "$cur_lstart" = "$expected_lstart" ] || return 0
   if [ -n "$expected_ppid" ]; then
     cur_ppid=$(pid_ppid "$pid")
-    [ "$cur_ppid" = "$expected_ppid" ] || return 0
+    if [ -z "$cur_ppid" ]; then
+      return 0
+    fi
+    if [ "$cur_ppid" != "$expected_ppid" ]; then
+      [ -n "${safe:-}" ] && [ -d "${safe:-}" ] && echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
+      return 0
+    fi
   fi
   # Freeze parent with SIGSTOP before walking children so a looping subshell (e.g. baseline)
   # cannot spawn a replacement child between child-kill and parent-kill.
@@ -152,33 +158,25 @@ stop_tree() {
     child_lstart=$(pid_lstart "$child")
     [ -n "$child_lstart" ] && stop_tree "$child" "$child_lstart" "$pid"
   done
-  # Direct unreaped child of THIS shell cannot have its PID recycled until wait(2) runs (B10-19).
-  if [ "$expected_ppid" = "$$" ]; then
-    kill -KILL "$pid" 2>/dev/null || :
-    return 0
-  fi
+  # Always revalidate BOTH lstart and expected parent PID right before SIGKILL (even for $$)
+  # and unfreeze/record unresolved ownership on mismatch or lookup failure (B10-19, B11-24).
   cur_lstart=$(pid_lstart_retry "$pid")
-  if [ -z "$cur_lstart" ]; then
-    # Transient identity lookup failure after SIGSTOP: NEVER leave the process frozen!
+  if [ -z "$cur_lstart" ] || [ "$cur_lstart" != "$expected_lstart" ]; then
     if [ "$stopped" -eq 1 ] && kill -0 "$pid" 2>/dev/null; then
       kill -CONT "$pid" 2>/dev/null || :
       [ -n "${safe:-}" ] && [ -d "${safe:-}" ] && echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
     fi
     return 0
   fi
-  if [ "$cur_lstart" != "$expected_lstart" ]; then
-    return 0
-  fi
   if [ -n "$expected_ppid" ]; then
     cur_ppid=$(pid_ppid "$pid")
-    if [ -z "$cur_ppid" ]; then
+    if [ -z "$cur_ppid" ] || [ "$cur_ppid" != "$expected_ppid" ]; then
       if [ "$stopped" -eq 1 ] && kill -0 "$pid" 2>/dev/null; then
         kill -CONT "$pid" 2>/dev/null || :
         [ -n "${safe:-}" ] && [ -d "${safe:-}" ] && echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
       fi
       return 0
     fi
-    [ "$cur_ppid" = "$expected_ppid" ] || return 0
   fi
   kill -KILL "$pid" 2>/dev/null || :
 }
@@ -195,9 +193,9 @@ capture() {
   (ulimit -f 32; "$@") <&0 > "$raw/$label.txt" 2>&1 & pid=$!
   pid_start=$(pid_lstart_retry "$pid")
   if [ -n "$pid_start" ]; then
-    (trap - INT TERM; sleep 5; if [ "$(pid_lstart "$pid")" = "$pid_start" ]; then
+    (trap - INT TERM; sleep 5; if [ "$(pid_lstart "$pid")" = "$pid_start" ] && [ "$(pid_ppid "$pid")" = "$self_pid" ]; then
        : > "$raw/$label.timeout"
-       stop_tree "$pid" "$pid_start"
+       stop_tree "$pid" "$pid_start" "$self_pid"
      fi) </dev/null >/dev/null 2>&1 & guard=$!
     guard_start=$(pid_lstart_retry "$guard")
     wait_bounded "$pid" 35 || :
@@ -231,9 +229,9 @@ capture_stdout_only() {
   (ulimit -f 32; "$@") <&0 > "$raw/$label.txt" 2> "$raw/$label.stderr" & pid=$!
   pid_start=$(pid_lstart_retry "$pid")
   if [ -n "$pid_start" ]; then
-    (trap - INT TERM; sleep 5; if [ "$(pid_lstart "$pid")" = "$pid_start" ]; then
+    (trap - INT TERM; sleep 5; if [ "$(pid_lstart "$pid")" = "$pid_start" ] && [ "$(pid_ppid "$pid")" = "$self_pid" ]; then
        : > "$raw/$label.timeout"
-       stop_tree "$pid" "$pid_start"
+       stop_tree "$pid" "$pid_start" "$self_pid"
      fi) </dev/null >/dev/null 2>&1 & guard=$!
     guard_start=$(pid_lstart_retry "$guard")
     wait_bounded "$pid" 35 || :

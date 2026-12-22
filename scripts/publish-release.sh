@@ -12,9 +12,13 @@ VERSIONED_STATE_FILE=""
 CHECKPOINT_FILE=""
 MANIFEST_SHA256=""
 HAS_DURABLE_COMPLETE_CHECKPOINT=0
+DURABLE_GITHUB_STATUS="pending"
+DURABLE_SPARKLE_STATUS="pending"
+DURABLE_HOMEBREW_STATUS="pending"
 STAGE=preflight
 VERIFY_DIR=""
 TMP_BASELINE=""
+TMP_NOTES_PATCH=""
 COMPLETED=0
 LOCK_HELD=0
 CHECKOUT_LOCK_HELD=0
@@ -23,6 +27,7 @@ GITHUB_CHANNEL_STATUS="pending"
 SPARKLE_CHANNEL_STATUS="pending"
 HOMEBREW_CHANNEL_STATUS="pending"
 NEW_FULL_VERSION="unknown"
+FROZEN_TAG_OID=""
 
 atomic_write_status() {
     local target="$1"
@@ -35,6 +40,9 @@ atomic_write_status() {
 
 load_existing_checkpoint() {
     HAS_DURABLE_COMPLETE_CHECKPOINT=0
+    DURABLE_GITHUB_STATUS="pending"
+    DURABLE_SPARKLE_STATUS="pending"
+    DURABLE_HOMEBREW_STATUS="pending"
     local mf_path="build/artifacts/release-manifest-v${NEW_FULL_VERSION}.json"
     if [ ! -f "$mf_path" ]; then
         mf_path="build/artifacts/release-manifest.json"
@@ -44,16 +52,25 @@ load_existing_checkpoint() {
     fi
     MANIFEST_SHA256=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$mf_path" 2>/dev/null || true)
     if [ -n "$CHECKPOINT_FILE" ] && [ -f "$CHECKPOINT_FILE" ] && [ -n "$MANIFEST_SHA256" ]; then
-        if python3 - "$CHECKPOINT_FILE" "$MANIFEST_SHA256" <<'PY_CP_LOAD'
-import json, sys
+        local cp_exports=""
+        if cp_exports=$(python3 - "$CHECKPOINT_FILE" "$NEW_FULL_VERSION" "$MANIFEST_SHA256" <<'PY_CP_LOAD'
+import json, shlex, sys
 from pathlib import Path
 cp = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-if cp.get("manifest_sha256") == sys.argv[2] and cp.get("github") == "complete" and cp.get("sparkle") == "complete":
+if isinstance(cp, dict) and cp.get("version") == sys.argv[2] and cp.get("manifest_sha256") == sys.argv[3]:
+    gh = str(cp.get("github") or "pending")
+    sp = str(cp.get("sparkle") or "pending")
+    hb = str(cp.get("homebrew") or "pending")
+    print(f"DURABLE_GITHUB_STATUS={shlex.quote(gh)}")
+    print(f"DURABLE_SPARKLE_STATUS={shlex.quote(sp)}")
+    print(f"DURABLE_HOMEBREW_STATUS={shlex.quote(hb)}")
+    if gh == "complete" and sp == "complete":
+        print("HAS_DURABLE_COMPLETE_CHECKPOINT=1")
     raise SystemExit(0)
 raise SystemExit(1)
 PY_CP_LOAD
-        then
-            HAS_DURABLE_COMPLETE_CHECKPOINT=1
+        ); then
+            eval "$cp_exports"
         fi
     fi
 }
@@ -62,18 +79,42 @@ write_durable_checkpoint() {
     if [ "$LOCK_HELD" -ne 1 ] || [ -z "$CHECKPOINT_FILE" ] || [ -z "$MANIFEST_SHA256" ]; then
         return 0
     fi
-    python3 - "$CHECKPOINT_FILE" "$NEW_FULL_VERSION" "$MANIFEST_SHA256" "$GITHUB_CHANNEL_STATUS" "$SPARKLE_CHANNEL_STATUS" "$HOMEBREW_CHANNEL_STATUS" <<'PY_CP_SAVE'
-import json, os, sys, tempfile
+    # Monotonically merge verified channel results per manifest so a retry never downgrades
+    # a previously completed channel back to pending (B11-10).
+    local merged_exports
+    merged_exports=$(python3 - "$CHECKPOINT_FILE" "$NEW_FULL_VERSION" "$MANIFEST_SHA256" "$GITHUB_CHANNEL_STATUS" "$SPARKLE_CHANNEL_STATUS" "$HOMEBREW_CHANNEL_STATUS" <<'PY_CP_SAVE'
+import json, os, shlex, sys, tempfile
 from pathlib import Path
+
 out, ver, msha, gh, sp, hb = sys.argv[1:7]
+target = Path(out)
+prev = {}
+if target.is_file():
+    try:
+        parsed = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict) and parsed.get("version") == ver and parsed.get("manifest_sha256") == msha:
+            prev = parsed
+    except Exception:
+        prev = {}
+
+def merge_channel(prev_val, cur_val):
+    if prev_val == "complete" or cur_val == "complete":
+        return "complete"
+    if cur_val and cur_val != "pending":
+        return cur_val
+    return prev_val or cur_val or "pending"
+
+merged_gh = merge_channel(prev.get("github"), gh)
+merged_sp = merge_channel(prev.get("sparkle"), sp)
+merged_hb = merge_channel(prev.get("homebrew"), hb)
+
 payload = json.dumps({
     "version": ver,
     "manifest_sha256": msha,
-    "github": gh,
-    "sparkle": sp,
-    "homebrew": hb,
+    "github": merged_gh,
+    "sparkle": merged_sp,
+    "homebrew": merged_hb,
 }, indent=2, sort_keys=True) + "\n"
-target = Path(out)
 target.parent.mkdir(parents=True, exist_ok=True)
 fd, tmp = tempfile.mkstemp(prefix=".pub-cp-", suffix=".tmp", dir=str(target.parent))
 try:
@@ -88,27 +129,34 @@ except BaseException:
     except OSError:
         pass
     raise
+print(f"DURABLE_GITHUB_STATUS={shlex.quote(merged_gh)}")
+print(f"DURABLE_SPARKLE_STATUS={shlex.quote(merged_sp)}")
+print(f"DURABLE_HOMEBREW_STATUS={shlex.quote(merged_hb)}")
 PY_CP_SAVE
+    )
+    eval "$merged_exports"
 }
 
 record() {
     # Persist last-attempt status separately from durable verified channel checkpoints so a refused
-    # retry (e.g. on a feature branch) never erases previously completed publication evidence (B7-08, B9-11, B10-08).
+    # retry or mid-retry failure never downgrades previously completed channels (B7-08, B9-11, B10-08, B11-10).
     local line="$1"
     local is_verified_channel="${2:-0}"
     if [ "$LOCK_HELD" -ne 1 ] && [ "$CHECKOUT_LOCK_HELD" -ne 1 ]; then
         return 0
     fi
     atomic_write_status "$STATE_FILE" "$line"
-    if [ -n "$VERSIONED_STATE_FILE" ] && [ "$LOCK_HELD" -eq 1 ]; then
-        if [ "$is_verified_channel" -eq 1 ] || [ "$HAS_DURABLE_COMPLETE_CHECKPOINT" -ne 1 ]; then
-            atomic_write_status "$VERSIONED_STATE_FILE" "$line"
-        fi
-    fi
     if [ "$is_verified_channel" -eq 1 ]; then
         write_durable_checkpoint
-        if [ "$GITHUB_CHANNEL_STATUS" = "complete" ] && [ "$SPARKLE_CHANNEL_STATUS" = "complete" ]; then
+        if [ "$DURABLE_GITHUB_STATUS" = "complete" ] && [ "$DURABLE_SPARKLE_STATUS" = "complete" ]; then
             HAS_DURABLE_COMPLETE_CHECKPOINT=1
+        fi
+    fi
+    if [ -n "$VERSIONED_STATE_FILE" ] && [ "$LOCK_HELD" -eq 1 ]; then
+        if [ "$is_verified_channel" -eq 1 ]; then
+            atomic_write_status "$VERSIONED_STATE_FILE" "github=$DURABLE_GITHUB_STATUS sparkle=$DURABLE_SPARKLE_STATUS homebrew=$DURABLE_HOMEBREW_STATUS (v$NEW_FULL_VERSION)"
+        elif [ "$HAS_DURABLE_COMPLETE_CHECKPOINT" -ne 1 ]; then
+            atomic_write_status "$VERSIONED_STATE_FILE" "$line"
         fi
     fi
 }
@@ -119,6 +167,9 @@ cleanup() {
     fi
     if [ -n "$TMP_BASELINE" ] && [ -f "$TMP_BASELINE" ]; then
         rm -f "$TMP_BASELINE"
+    fi
+    if [ -n "$TMP_NOTES_PATCH" ] && [ -f "$TMP_NOTES_PATCH" ]; then
+        rm -f "$TMP_NOTES_PATCH"
     fi
     release_release_operation_lock
     LOCK_HELD=0
@@ -195,6 +246,21 @@ CHECKPOINT_FILE="build/artifacts/publication-checkpoint-v${NEW_FULL_VERSION}.jso
 
 STAGE="repo-validation"
 resolve_canonical_release_repo
+# Formal publication pins the canonical Homebrew tap identity and rejects local-origin bypasses (B11-15).
+if [ "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}" = "1" ]; then
+    echo "❌ Error: FLUX_ALLOW_LOCAL_TAP_ORIGIN=1 is forbidden during formal release publication." >&2
+    exit 1
+fi
+CANONICAL_HOMEBREW_TAP_REPO="xykong/homebrew-tap"
+if [ -n "${HOMEBREW_TAP_REPO:-}" ]; then
+    if [ "$(printf '%s' "$HOMEBREW_TAP_REPO" | tr '[:upper:]' '[:lower:]')" != "$CANONICAL_HOMEBREW_TAP_REPO" ]; then
+        echo "❌ Error: Alternate HOMEBREW_TAP_REPO '$HOMEBREW_TAP_REPO' is forbidden during formal release publication (expected $CANONICAL_HOMEBREW_TAP_REPO)." >&2
+        exit 1
+    fi
+fi
+if [ -n "${HOMEBREW_TAP_DIR:-}" ]; then
+    verify_origin_matches_target_repo "$CANONICAL_HOMEBREW_TAP_REPO" "$HOMEBREW_TAP_DIR"
+fi
 STAGE="preflight"
 verify_origin_matches_target_repo
 acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
@@ -253,6 +319,7 @@ if not bound_dmg:
 dmg = bound_dmg or dmg
 print(f"DMG_PATH={shlex.quote(dmg)}")
 print(f"FROZEN_COMMIT={shlex.quote(manifest['commit'])}")
+print(f"FROZEN_TAG_OID={shlex.quote(str(manifest.get('tag_oid') or ''))}")
 print(f"FROZEN_DMG_SHA256={shlex.quote(sha[dmg])}")
 print(f"FROZEN_TARBALL_SHA256={shlex.quote(sha[tar])}")
 print(f"FROZEN_NOTES_SHA256={shlex.quote(sha[notes])}")
@@ -260,24 +327,34 @@ PY
 )
 eval "$MANIFEST_EXPORTS"
 
-# Require exact local refs/tags/$TAG^{commit} (never a short ref that could match a branch).
+# Require exact local refs/tags/$TAG^{commit} and exact tag object OID when bound (B11-29).
+EXPECTED_TAG_OID=$(git rev-parse --verify "refs/tags/$TAG")
 EXPECTED_COMMIT=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
 if [ "$EXPECTED_COMMIT" != "$FROZEN_COMMIT" ]; then
     echo "❌ Local tag refs/tags/$TAG ($EXPECTED_COMMIT) differs from frozen manifest commit ($FROZEN_COMMIT)" >&2
     exit 1
 fi
+if [ -n "$FROZEN_TAG_OID" ] && [ "$EXPECTED_TAG_OID" != "$FROZEN_TAG_OID" ]; then
+    echo "❌ Local tag object refs/tags/$TAG ($EXPECTED_TAG_OID) differs from frozen manifest tag_oid ($FROZEN_TAG_OID)" >&2
+    exit 1
+fi
 
 verify_remote_tag_matches_commit() {
-    local remote_info remote_commit
+    local remote_info remote_tag_oid remote_commit
     remote_info=$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+    remote_tag_oid=$(printf '%s\n' "$remote_info" | awk -v ref="refs/tags/$TAG" '$2 == ref {print $1}' | head -n 1)
     remote_commit=$(printf '%s\n' "$remote_info" | awk -v ref="refs/tags/$TAG^{}" '$2 == ref {print $1; found=1} END {if (!found) exit 1}' 2>/dev/null \
-        || printf '%s\n' "$remote_info" | awk -v ref="refs/tags/$TAG" '$2 == ref {print $1}')
+        || printf '%s\n' "$remote_tag_oid")
     if [ -z "$remote_commit" ]; then
         echo "❌ Remote tag refs/tags/$TAG does not exist on origin; refusing publication." >&2
         exit 1
     fi
     if [ "$remote_commit" != "$EXPECTED_COMMIT" ]; then
         echo "❌ Remote tag refs/tags/$TAG ($remote_commit) does not match prepared commit ($EXPECTED_COMMIT)" >&2
+        exit 1
+    fi
+    if [ -n "$FROZEN_TAG_OID" ] && [ "$remote_tag_oid" != "$FROZEN_TAG_OID" ]; then
+        echo "❌ Remote tag object refs/tags/$TAG ($remote_tag_oid) differs from frozen manifest tag_oid ($FROZEN_TAG_OID)" >&2
         exit 1
     fi
 }
@@ -534,15 +611,62 @@ PY
 )
 eval "$RELEASE_ACTIONS"
 
+# B11-12: Re-verify immutable RELEASE_ID, tag, draft flag, and still-missing target field immediately
+# before EVERY repair mutation, and address both notes edits and asset uploads to immutable RELEASE_ID.
+recheck_draft_before_repair() {
+    local expected_repair="$1" # notes | asset:<name>
+    local cur_json
+    cur_json=$(gh api "repos/$TARGET_REPO/releases/$RELEASE_ID")
+    python3 - "$cur_json" "$RELEASE_ID" "$TAG" "$expected_repair" <<'PY_DRAFT_GUARD'
+import json, sys
+
+data = json.loads(sys.argv[1])
+expected_id, expected_tag, repair = int(sys.argv[2]), sys.argv[3], sys.argv[4]
+if data.get("id") != expected_id:
+    sys.exit(f"❌ Draft repair aborted: release ID mismatch (expected {expected_id}, got {data.get('id')!r})")
+if data.get("tag_name") != expected_tag:
+    sys.exit(f"❌ Draft repair aborted: tag_name mismatch (expected {expected_tag}, got {data.get('tag_name')!r})")
+if data.get("draft") is not True:
+    sys.exit(f"❌ Draft repair aborted: release id={expected_id} is no longer a draft (draft={data.get('draft')!r})")
+if data.get("prerelease") is True:
+    sys.exit(f"❌ Draft repair aborted: release id={expected_id} is marked prerelease")
+if repair == "notes":
+    if (data.get("body") or "").strip():
+        sys.exit(f"❌ Draft repair aborted: release id={expected_id} body is no longer empty")
+elif repair.startswith("asset:"):
+    asset_name = repair.split(":", 1)[1]
+    remote_names = {a.get("name") for a in (data.get("assets") or []) if isinstance(a, dict)}
+    if asset_name in remote_names:
+        sys.exit(f"❌ Draft repair aborted: asset {asset_name} already exists on release id={expected_id}")
+PY_DRAFT_GUARD
+}
+
 if [ "$MODE" = "draft" ] && [ "$NEED_NOTES" = "yes" ]; then
-    gh release edit "$TAG" --repo "$TARGET_REPO" --notes-file "$RELEASE_NOTES_FILE"
+    recheck_draft_before_repair "notes"
+    TMP_NOTES_PATCH=$(mktemp)
+    python3 - "$RELEASE_NOTES_FILE" "$FROZEN_NOTES_SHA256" "$TMP_NOTES_PATCH" <<'PY_NOTES_JSON'
+import hashlib, json, sys
+from pathlib import Path
+notes_bytes = Path(sys.argv[1]).read_bytes()
+if hashlib.sha256(notes_bytes).hexdigest() != sys.argv[2]:
+    sys.exit("❌ release_notes_tmp.md mutated before draft notes repair")
+Path(sys.argv[3]).write_text(json.dumps({"body": notes_bytes.decode("utf-8")}), encoding="utf-8")
+PY_NOTES_JSON
+    gh api -X PATCH "repos/$TARGET_REPO/releases/$RELEASE_ID" --input "$TMP_NOTES_PATCH" >/dev/null
+    rm -f "$TMP_NOTES_PATCH"
+    TMP_NOTES_PATCH=""
 fi
 if [ "$MODE" = "draft" ] && [ -n "$MISSING" ]; then
     IFS=',' read -r -a MISSING_ARR <<< "$MISSING"
     for name in "${MISSING_ARR[@]}"; do
         for asset in "${ASSETS[@]}"; do
             if [ "$(basename "$asset")" = "$name" ]; then
-                gh release upload "$TAG" "$asset" --repo "$TARGET_REPO"
+                recheck_draft_before_repair "asset:$name"
+                ENCODED_NAME=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$name")
+                gh api -X POST \
+                    -H "Content-Type: application/octet-stream" \
+                    "https://uploads.github.com/repos/$TARGET_REPO/releases/$RELEASE_ID/assets?name=${ENCODED_NAME}" \
+                    --input "$asset" >/dev/null
             fi
         done
     done
@@ -611,8 +735,12 @@ SPARKLE_CHANNEL_STATUS="complete"
 record "github=complete sparkle=complete homebrew=pending (v$NEW_FULL_VERSION)" 1
 
 STAGE=homebrew
-# Pass the frozen manifest DMG path & SHA-256 so Homebrew updates verify and hash the exact published bytes (B7-04, B10-04).
-FLUX_DMG_PATH="$DMG_PATH" FLUX_EXPECTED_DMG_SHA256="$FROZEN_DMG_SHA256" ./scripts/update-homebrew-cask.sh "$NEW_FULL_VERSION"
+# Pin canonical tap identity and reject local-origin bypasses; pass frozen manifest DMG path & SHA-256 (B7-04, B10-04, B11-15).
+HOMEBREW_TAP_REPO="$CANONICAL_HOMEBREW_TAP_REPO" \
+FLUX_ALLOW_LOCAL_TAP_ORIGIN=0 \
+FLUX_DMG_PATH="$DMG_PATH" \
+FLUX_EXPECTED_DMG_SHA256="$FROZEN_DMG_SHA256" \
+    ./scripts/update-homebrew-cask.sh "$NEW_FULL_VERSION"
 HOMEBREW_CHANNEL_STATUS="complete"
 COMPLETED=1
 record "github=complete sparkle=complete homebrew=complete (v$NEW_FULL_VERSION)" 1

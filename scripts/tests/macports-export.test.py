@@ -64,8 +64,9 @@ class MacPortsExportTests(unittest.TestCase):
     def test_finalization_validates_digests_and_portfile_before_replacing_tarball(self):
         # P2-11: Extract and execute the real finalization Python block from create_macports_tarball.sh.
         script = (ROOT / "scripts/create_macports_tarball.sh").read_text(encoding="utf-8")
-        pattern = r'python3 - "\$STAGED_TARBALL" "\$TARBALL_PATH" "\$VERSION" "\$PORTFILE" <<\'PYEOF\'\n(.*?)\nPYEOF'
+        pattern = r'python3 - "\$STAGED_TARBALL" "\$TARBALL_PATH" "\$VERSION" "\$PORTFILE" "\$ARCHIVE_COMMIT" <<\'PYEOF\'\n(.*?)\nPYEOF'
         block = re.findall(pattern, script, re.DOTALL)[0]
+        dummy_commit = "a" * 40
         with tempfile.TemporaryDirectory(prefix="flux-mp-fin-") as d:
             tmp = Path(d)
             staged = tmp / "staged.tar.gz"
@@ -88,7 +89,7 @@ class MacPortsExportTests(unittest.TestCase):
             (bad_bin / "openssl").write_text("#!/bin/sh\nexit 41\n", encoding="utf-8")
             (bad_bin / "openssl").chmod(0o755)
             r_openssl = subprocess.run(
-                ["python3", "-", str(staged), str(final_tar), "1.0.2", str(portfile)],
+                ["python3", "-", str(staged), str(final_tar), "1.0.2", str(portfile), dummy_commit],
                 input=block,
                 env=dict(os.environ, PATH=f"{bad_bin}:{os.environ['PATH']}"),
                 text=True, capture_output=True,
@@ -101,7 +102,7 @@ class MacPortsExportTests(unittest.TestCase):
             malformed_pf = tmp / "MalformedPortfile"
             malformed_pf.write_text("github.setup xykong flux-markdown 1.0.1 v\nchecksums rmd160 0000000000000000000000000000000000000000 size 123\n", encoding="utf-8")
             r_bad_pf = subprocess.run(
-                ["python3", "-", str(staged), str(final_tar), "1.0.2", str(malformed_pf)],
+                ["python3", "-", str(staged), str(final_tar), "1.0.2", str(malformed_pf), dummy_commit],
                 input=block, text=True, capture_output=True,
             )
             self.assertNotEqual(r_bad_pf.returncode, 0)
@@ -109,7 +110,7 @@ class MacPortsExportTests(unittest.TestCase):
 
             # 3. Single-space Portfile formatting updates all 4 fields AND replaces tarball cleanly!
             r_ok = subprocess.run(
-                ["python3", "-", str(staged), str(final_tar), "1.0.2", str(portfile)],
+                ["python3", "-", str(staged), str(final_tar), "1.0.2", str(portfile), dummy_commit],
                 input=block, text=True, capture_output=True,
             )
             self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
@@ -123,8 +124,9 @@ class MacPortsExportTests(unittest.TestCase):
         # B5-15: (1) On fresh generation (no prior tarball), Portfile replace failure deletes the newly created tarball.
         #        (2) On overwrite where rollback os.replace ALSO fails, the backup file is preserved and reported!
         script = (ROOT / "scripts/create_macports_tarball.sh").read_text(encoding="utf-8")
-        pattern = r'python3 - "\$STAGED_TARBALL" "\$TARBALL_PATH" "\$VERSION" "\$PORTFILE" <<\'PYEOF\'\n(.*?)\nPYEOF'
+        pattern = r'python3 - "\$STAGED_TARBALL" "\$TARBALL_PATH" "\$VERSION" "\$PORTFILE" "\$ARCHIVE_COMMIT" <<\'PYEOF\'\n(.*?)\nPYEOF'
         block = re.findall(pattern, script, re.DOTALL)[0]
+        dummy_commit = "a" * 40
         with tempfile.TemporaryDirectory(prefix="flux-mp-b515-") as d:
             tmp = Path(d)
             staged = tmp / "staged.tar.gz"
@@ -155,7 +157,7 @@ class MacPortsExportTests(unittest.TestCase):
                 encoding="utf-8",
             )
             r1 = subprocess.run(
-                ["python3", "-", str(staged), str(fresh_tar), "1.0.2", str(portfile)],
+                ["python3", "-", str(staged), str(fresh_tar), "1.0.2", str(portfile), dummy_commit],
                 input=block,
                 env=dict(os.environ, PYTHONPATH=str(fault1)),
                 text=True, capture_output=True,
@@ -183,7 +185,7 @@ class MacPortsExportTests(unittest.TestCase):
                 encoding="utf-8",
             )
             r2 = subprocess.run(
-                ["python3", "-", str(staged), str(existing_tar), "1.0.2", str(portfile)],
+                ["python3", "-", str(staged), str(existing_tar), "1.0.2", str(portfile), dummy_commit],
                 input=block,
                 env=dict(os.environ, PYTHONPATH=str(fault2)),
                 text=True, capture_output=True,

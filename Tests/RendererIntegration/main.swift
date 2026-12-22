@@ -1391,7 +1391,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
     func run() {
         if let filter = ProcessInfo.processInfo.environment["FLUX_WEBKIT_CASE_FILTER"] {
             cases = cases.filter { $0.0.localizedCaseInsensitiveContains(filter) }
-            guard !cases.isEmpty else { fputs("FAIL no matching integration cases\n", stderr); exit(1) }
+            guard !cases.isEmpty else { fputs("FAIL no matching integration cases\n", stderr); exitProbe(1) }
         }
         let sizingSVG: Data
         if let fixture = ProcessInfo.processInfo.environment["FLUX_SVG_SIZING_FIXTURE"] {
@@ -1491,7 +1491,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
             self.webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600), configuration: config)
             self.webView.load(URLRequest(url: RendererBundleSchemeHandler.rendererURL()))
             // The 2 MiB Follow and progressive-commit cases take about 70 s on a shared CI runner.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 240) { fputs("FAIL integration timeout\n", stderr); exit(1) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 240) { fputs("FAIL integration timeout\n", stderr); self.exitProbe(1) }
         }
         if ProcessInfo.processInfo.environment["FLUX_WEBKIT_ALLOW_NETWORK"] == "1" {
             launchWebView()
@@ -1503,7 +1503,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
             ) { list, error in
                 if let error {
                     fputs("FAIL content rule list compile: \(error)\n", stderr)
-                    exit(1)
+                    self.exitProbe(1)
                 }
                 if let list {
                     config.userContentController.add(list)
@@ -1530,18 +1530,18 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         app.setActivationPolicy(.prohibited)
     }
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard RendererBridgePolicy.accepts(message) else { print("FAIL bridge origin"); exit(1) }
+        guard RendererBridgePolicy.accepts(message) else { print("FAIL bridge origin"); exitProbe(1) }
         if message.name == "diagramAction" {
-            guard let request=DiagramExportRequest.decode(message.body,generation:"workflow-probe") else{print("FAIL diagram request validation");exit(1)}
+            guard let request=DiagramExportRequest.decode(message.body,generation:"workflow-probe") else{print("FAIL diagram request validation");exitProbe(1)}
             let directory=ProcessInfo.processInfo.environment["FLUX_WORKFLOW_ARTIFACT_DIR"] ?? CommandLine.arguments[2]
             try! FileManager.default.createDirectory(atPath:directory,withIntermediateDirectories:true)
             let destination=URL(fileURLWithPath:directory).appendingPathComponent("diagram-"+request.id+"."+(request.action=="svg" ? "svg":"png"))
             diagramExport.perform(request,destination:destination,pasteboard:diagramPasteboard){result in
                 switch result {
-                case .failure(let error):print("FAIL diagram export service: \(error)");exit(1)
+                case .failure(let error):print("FAIL diagram export service: \(error)");self.exitProbe(1)
                 case .success(let status):
                     if request.action=="copy" {
-                        guard let data=self.diagramPasteboard.data(forType:.png),NSBitmapImageRep(data:data) != nil else{print("FAIL PNG clipboard readback");exit(1)}
+                        guard let data=self.diagramPasteboard.data(forType:.png),NSBitmapImageRep(data:data) != nil else{print("FAIL PNG clipboard readback");self.exitProbe(1)}
                         try! data.write(to:destination)
                     }
                     self.workflowDiagramArtifacts.append((id: request.id, action: request.action, status: status, destination: destination))
@@ -1589,7 +1589,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                 webView.pageZoom = narrow ? 2 : 1
                 return
             }
-            guard ["space", "enter", "right", "failed-space"].contains(key) else { exit(1) }
+            guard ["space", "enter", "right", "failed-space"].contains(key) else { exitProbe(1) }
             if key == "failed-space" { failNextMathCopy = true }
             let space = key == "space" || key == "failed-space"
             let characters = space ? " " : key == "right" ? "\u{F703}" : "\r"
@@ -1618,6 +1618,8 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
     private var pasteboardsReleased = false
 
     private func exitProbe(_ code: Int32) -> Never {
+        // Centralize window/focus restoration AND global pasteboard cleanup across every exit path (B11-34).
+        releaseFocusWindowIfAcquired()
         if !pasteboardsReleased {
             pasteboardsReleased = true
             mathPasteboard.releaseGlobally()
@@ -1672,11 +1674,11 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
             // :focus-within requires an active WebKit page, not just activeElement
             // in the otherwise windowless integration harness.
             guard let policy = TestWindowPolicy(environment: ProcessInfo.processInfo.environment), policy.allowsFocus else {
-                fputs("FAIL Environment: foreground test interaction is disabled by window policy\n", stderr); exit(1)
+                fputs("FAIL Environment: foreground test interaction is disabled by window policy\n", stderr); exitProbe(1)
             }
             let window = NSWindow(contentRect: webView.frame, styleMask: [.titled], backing: .buffered, defer: false)
             guard let frame = policy.frame(size: window.frame.size, screens: NSScreen.screens.map { $0.visibleFrame }) else {
-                fputs("FAIL Environment: required test display is unavailable or too small for \(name) (\(window.frame.size))\n", stderr); exit(1)
+                fputs("FAIL Environment: required test display is unavailable or too small for \(name) (\(window.frame.size))\n", stderr); exitProbe(1)
             }
             window.setFrame(frame, display: false)
             previousApplication = NSWorkspace.shared.frontmostApplication
@@ -1728,10 +1730,10 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                         switch pkgResult {
                         case .success(let raw):
                             guard let decoded = RendererExportPreparation.decode(raw), case .readyPackage(let pkg) = decoded else {
-                                fputs("FAIL host HTML package decode mismatch: \(String(describing: raw))\n", stderr); exit(1)
+                                fputs("FAIL host HTML package decode mismatch: \(String(describing: raw))\n", stderr); self.exitProbe(1)
                             }
                             guard pkg.slots.count == 3 else {
-                                fputs("FAIL host HTML package expected 3 slots, got \(pkg.slots.count)\n", stderr); exit(1)
+                                fputs("FAIL host HTML package expected 3 slots, got \(pkg.slots.count)\n", stderr); self.exitProbe(1)
                             }
                             let assembled = HTMLExportAssembler.assemble(package: pkg, snapshot: snapshot)
                             guard case .success(let finalHTML) = assembled else {
@@ -1785,30 +1787,30 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                     guard self.workflowDiagramArtifacts.count == 3,
                           self.workflowDiagramArtifacts.map(\.action) == ["copy", "png", "svg"],
                           Set(self.workflowDiagramArtifacts.map(\.id)).count == 3 else {
-                        fputs("FAIL diagram native artifacts mismatch: \(self.workflowDiagramArtifacts)\n", stderr); exit(1)
+                        fputs("FAIL diagram native artifacts mismatch: \(self.workflowDiagramArtifacts)\n", stderr); self.exitProbe(1)
                     }
                     let pngArtifact = self.workflowDiagramArtifacts[1]
                     guard let pngData = try? Data(contentsOf: pngArtifact.destination),
                           let pngRep = NSBitmapImageRep(data: pngData),
                           pngRep.pixelsWide > 0, pngRep.pixelsHigh > 0 else {
-                        fputs("FAIL exported PNG readback invalid at \(pngArtifact.destination.path)\n", stderr); exit(1)
+                        fputs("FAIL exported PNG readback invalid at \(pngArtifact.destination.path)\n", stderr); self.exitProbe(1)
                     }
                     let svgArtifact = self.workflowDiagramArtifacts[2]
                     guard let svgData = try? Data(contentsOf: svgArtifact.destination),
                           let svgText = String(data: svgData, encoding: .utf8),
                           svgText.contains("<svg"), svgText.contains("</svg>") else {
-                        fputs("FAIL exported SVG readback invalid at \(svgArtifact.destination.path)\n", stderr); exit(1)
+                        fputs("FAIL exported SVG readback invalid at \(svgArtifact.destination.path)\n", stderr); self.exitProbe(1)
                     }
                 }
                 if name == "native production clipboard byte boundaries", self.boundaryRequestCount != 7 {
-                    print("FAIL boundary requests did not traverse native bridge"); exit(1)
+                    print("FAIL boundary requests did not traverse native bridge"); self.exitProbe(1)
                 }
                 if name == "math native keyboard copy and reference" {
                     guard self.mathPasteboard.string(forType: .string) == #"\(\frac{x}{2}\)"# else { print("FAIL mathematical clipboard source"); self.exitProbe(1) }
                 }
                 if name == "editor-style line references" {
                     guard self.receivedLinks == ["notes.md:12", "src/Foo.java:57:4"] else {
-                        print("FAIL real native linkClicked bridge mismatch: \(self.receivedLinks)"); exit(1)
+                        print("FAIL real native linkClicked bridge mismatch: \(self.receivedLinks)"); self.exitProbe(1)
                     }
                 }
                 if name == "contextual feedback bridge" {
@@ -1818,7 +1820,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                           reports[0]["generation"] as? String == "11111111-1111-1111-1111-111111111111",
                           inspects.count == 1, inspects[0]["kind"] as? String == "mermaid",
                           inspects[0]["generation"] as? String == "11111111-1111-1111-1111-111111111111",
-                          !String(describing: self.feedbackEvents).contains("SAMPLE-DO-NOT-INCLUDE") else { print("FAIL feedback payload or stale action: \(self.feedbackEvents)"); exit(1) }
+                          !String(describing: self.feedbackEvents).contains("SAMPLE-DO-NOT-INCLUDE") else { print("FAIL feedback payload or stale action: \(self.feedbackEvents)"); self.exitProbe(1) }
                 }
                 if (name == "compact feedback focus and text bounds" && ProcessInfo.processInfo.environment["FLUX_WEBKIT_SNAPSHOT_DIR"] == nil) || name == "inline math copy controls preserve text spacing" || name == "Quick Look follow timed updates" || name == "Progressive commit shows first pages quickly" || name == "Quick Look selection scope and lifecycle" || name == "block copy delayed visibility and focus" || name == "math native keyboard copy and reference" || (name.hasPrefix("Mermaid body-size") || name.hasPrefix("SVG and Mermaid")) {
                     self.releaseFocusWindowIfAcquired()
@@ -1826,16 +1828,14 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                 if (name == "compact feedback focus and text bounds" || name == "compact feedback hover collision"), let directory = ProcessInfo.processInfo.environment["FLUX_WEBKIT_SNAPSHOT_DIR"] {
                     self.webView.takeSnapshot(with: nil) { image, error in
                         guard let image, let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff), let png = bitmap.representation(using: .png, properties: [:]) else {
-                            self.releaseFocusWindowIfAcquired()
-                            print("FAIL feedback snapshot: \(String(describing: error))"); exit(1)
+                            print("FAIL feedback snapshot: \(String(describing: error))"); self.exitProbe(1)
                         }
                         do {
                             let folder = URL(fileURLWithPath: directory)
                             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                             try png.write(to: folder.appendingPathComponent(name == "compact feedback hover collision" ? "feedback-hover.png" : "feedback-focus.png"))
                         } catch {
-                            self.releaseFocusWindowIfAcquired()
-                            print("FAIL feedback snapshot save: \(error)"); exit(1)
+                            print("FAIL feedback snapshot save: \(error)"); self.exitProbe(1)
                         }
                         self.releaseFocusWindowIfAcquired()
                         print("PASS \(name) with snapshot"); self.index += 1; self.next()

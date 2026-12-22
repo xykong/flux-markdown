@@ -452,6 +452,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     var notificationAuthorizer: ((@escaping (Bool, Error?) -> Void) -> Void)?
     var attachmentClientProvider: () -> FeedbackAttachmentClient = { FeedbackAttachmentClient() }
     var beforePersistWriteHook: (() -> Void)?
+    var onPersistWriteCompletedForTesting: ((Bool) -> Void)?
     var beforeInitialLoadHook: (() -> Void)?
     var attachmentDraftHydrator: (FeedbackAttachmentJob) -> IncidentDraft = { $0.draft() }
     var showReviewedDraftHandler: (IncidentDraft) -> Void = { ErrorFeedback.showDraft($0) }
@@ -1351,6 +1352,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         self.recordFailure(key: .historySave, stage: "follow-up-save", error: error, message: msg, recoveryTitle: "Retry Save")
                     }
                     completion?(false)
+                    self.onPersistWriteCompletedForTesting?(false)
                 case .success(let merged):
                     self.clearFailure(for: .historySave)
                     if self.persistRevision == capturedRevision {
@@ -1378,6 +1380,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     }
                     NSApp?.dockTile.badgeLabel = self.unreadCount > 0 ? String(self.unreadCount) : nil
                     completion?(true)
+                    self.onPersistWriteCompletedForTesting?(true)
                 }
             }
         }

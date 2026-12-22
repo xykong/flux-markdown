@@ -149,9 +149,9 @@ if $RESUME; then
     acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
 
     # Prevent overwriting shared local DMG/notes while an earlier prepared version still has an
-    # unpublished manifest in build/artifacts/ (B9-08, B10-08).
+    # unpublished manifest in build/artifacts/ (B9-08, B10-08, B11-11).
     python3 - "$NEW_FULL_VERSION" <<'PY_UNPUB_GUARD'
-import hashlib, json, re, sys
+import hashlib, json, os, re, sys
 from pathlib import Path
 
 new_ver = sys.argv[1]
@@ -170,14 +170,29 @@ for mf in sorted(art_dir.glob("release-manifest-v*.json")):
     if cp_file.is_file():
         try:
             cp = json.loads(cp_file.read_text(encoding="utf-8"))
-            if cp.get("manifest_sha256") == mf_sha and cp.get("github") == "complete" and cp.get("sparkle") == "complete":
-                continue
-        except Exception:
-            pass
-    status_file = art_dir / f"publication-status-v{other_ver}.txt"
-    status_text = status_file.read_text(encoding="utf-8", errors="replace") if status_file.is_file() else ""
-    if "github=complete" in status_text and "sparkle=complete" in status_text:
-        continue
+        except Exception as exc:
+            sys.exit(
+                f"❌ Refusing to prepare v{new_ver}: publication checkpoint {cp_file} for v{other_ver} is unreadable ({exc}). "
+                f"Inspect or repair v{other_ver} publication state first."
+            )
+        if (
+            isinstance(cp, dict)
+            and cp.get("version") == other_ver
+            and cp.get("manifest_sha256") == mf_sha
+            and cp.get("github") == "complete"
+            and cp.get("sparkle") == "complete"
+        ):
+            continue
+        sys.exit(
+            f"❌ Refusing to prepare v{new_ver}: publication checkpoint {cp_file} does not verify completion "
+            f"of current manifest {mf} (expected manifest_sha256={mf_sha}, got {cp.get('manifest_sha256') if isinstance(cp, dict) else None!r}). "
+            f"Publish v{other_ver} with scripts/publish-release.sh or archive/remove the conflicting manifest explicitly."
+        )
+    if os.environ.get("FLUX_ALLOW_LEGACY_UNBOUND_STATUS") == "1":
+        status_file = art_dir / f"publication-status-v{other_ver}.txt"
+        status_text = status_file.read_text(encoding="utf-8", errors="replace") if status_file.is_file() else ""
+        if "github=complete" in status_text and "sparkle=complete" in status_text:
+            continue
     sys.exit(
         f"❌ Refusing to prepare v{new_ver}: unpublished release manifest {mf} exists for v{other_ver}. "
         f"Publish v{other_ver} with scripts/publish-release.sh or explicitly archive/remove its manifest first."
@@ -239,11 +254,13 @@ if tag_check.returncode == 0:
         sys.exit(f"❌ Existing local tag {tag} ({tag_check.stdout.strip()}) differs from HEAD ({head}).")
 else:
     subprocess.run(['git', 'tag', tag, head], check=True)
+tag_oid = subprocess.check_output(['git', 'rev-parse', '--verify', f'refs/tags/{tag}'], text=True).strip()
 
 payload = json.dumps({
     'version': version,
     'tag': tag,
     'commit': head,
+    'tag_oid': tag_oid,
     'notes_path': intent['notes_path'],
     'notes_sha256': intent['notes_sha256'],
     'changelog_sha256': head_changelog_sha,
@@ -315,9 +332,9 @@ else
     acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
 
     # Prevent overwriting shared local DMG/notes while an earlier prepared version still has an
-    # unpublished manifest in build/artifacts/ (B9-08, B10-08).
+    # unpublished manifest in build/artifacts/ (B9-08, B10-08, B11-11).
     python3 - "$NEW_FULL_VERSION" <<'PY_UNPUB_GUARD'
-import hashlib, json, re, sys
+import hashlib, json, os, re, sys
 from pathlib import Path
 
 new_ver = sys.argv[1]
@@ -336,14 +353,29 @@ for mf in sorted(art_dir.glob("release-manifest-v*.json")):
     if cp_file.is_file():
         try:
             cp = json.loads(cp_file.read_text(encoding="utf-8"))
-            if cp.get("manifest_sha256") == mf_sha and cp.get("github") == "complete" and cp.get("sparkle") == "complete":
-                continue
-        except Exception:
-            pass
-    status_file = art_dir / f"publication-status-v{other_ver}.txt"
-    status_text = status_file.read_text(encoding="utf-8", errors="replace") if status_file.is_file() else ""
-    if "github=complete" in status_text and "sparkle=complete" in status_text:
-        continue
+        except Exception as exc:
+            sys.exit(
+                f"❌ Refusing to prepare v{new_ver}: publication checkpoint {cp_file} for v{other_ver} is unreadable ({exc}). "
+                f"Inspect or repair v{other_ver} publication state first."
+            )
+        if (
+            isinstance(cp, dict)
+            and cp.get("version") == other_ver
+            and cp.get("manifest_sha256") == mf_sha
+            and cp.get("github") == "complete"
+            and cp.get("sparkle") == "complete"
+        ):
+            continue
+        sys.exit(
+            f"❌ Refusing to prepare v{new_ver}: publication checkpoint {cp_file} does not verify completion "
+            f"of current manifest {mf} (expected manifest_sha256={mf_sha}, got {cp.get('manifest_sha256') if isinstance(cp, dict) else None!r}). "
+            f"Publish v{other_ver} with scripts/publish-release.sh or archive/remove the conflicting manifest explicitly."
+        )
+    if os.environ.get("FLUX_ALLOW_LEGACY_UNBOUND_STATUS") == "1":
+        status_file = art_dir / f"publication-status-v{other_ver}.txt"
+        status_text = status_file.read_text(encoding="utf-8", errors="replace") if status_file.is_file() else ""
+        if "github=complete" in status_text and "sparkle=complete" in status_text:
+            continue
     sys.exit(
         f"❌ Refusing to prepare v{new_ver}: unpublished release manifest {mf} exists for v{other_ver}. "
         f"Publish v{other_ver} with scripts/publish-release.sh or explicitly archive/remove its manifest first."
@@ -638,7 +670,7 @@ cp -f release_notes_tmp.md "$VERSIONED_ARTIFACT_DIR/release_notes.md"
 
 echo "📦 Building MacPorts source tarball..."
 MACPORTS_TARBALL="build/artifacts/FluxMarkdown-${NEW_FULL_VERSION}-macports-source.tar.gz"
-if ./scripts/create_macports_tarball.sh "$NEW_FULL_VERSION"; then
+if ./scripts/create_macports_tarball.sh "$NEW_FULL_VERSION" --commit "$TAG_COMMIT"; then
     echo "✅ MacPorts tarball created: $MACPORTS_TARBALL"
     if [ -f "macports/Portfile" ]; then
         STAGED_OTHER=$(git diff --cached --name-only | awk '$0 != "macports/Portfile" && $0 != ""')

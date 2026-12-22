@@ -129,6 +129,27 @@ elif cmd == "write":
     noop = shims / "noop"
     noop.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
     noop.chmod(0o755)
+    pk_state = base / "pluginkit-state"
+    pk_state.write_text("enabled", encoding="utf-8")
+    pluginkit_shim = shims / "pluginkit"
+    expected_appex = apps / "FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex"
+    pluginkit_shim.write_text(f"""#!/usr/bin/env python3
+import pathlib, sys
+state_file = pathlib.Path({str(pk_state)!r})
+appex_path = {str(expected_appex)!r}
+args = sys.argv[1:]
+if "-e" in args:
+    mode = args[args.index("-e") + 1]
+    state_file.write_text("enabled" if mode == "use" else "disabled", encoding="utf-8")
+    sys.exit(0)
+if "-m" in args:
+    st = state_file.read_text(encoding="utf-8").strip()
+    prefix = "+" if st == "enabled" else "-"
+    print(f"{{prefix}}    com.xykong.Markdown.QuickLook(1.2.3) Path = {{appex_path}}")
+    sys.exit(0)
+sys.exit(0)
+""", encoding="utf-8")
+    pluginkit_shim.chmod(0o755)
     for tool in ("qlmanage", "open", "duti", "swift"):
         t = shims / tool
         t.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
@@ -148,7 +169,7 @@ elif cmd == "write":
         FLUX_INSTALL_APPDIR=str(apps),
         FLUX_DEFAULTS_BIN=str(defaults_shim),
         FLUX_LSREGISTER_BIN=str(noop),
-        FLUX_PLUGINKIT_BIN=str(noop),
+        FLUX_PLUGINKIT_BIN=str(pluginkit_shim),
     )
     res = subprocess.run(
         ["/bin/bash", str(temp_script), "Debug", "true", "development", str(src)],

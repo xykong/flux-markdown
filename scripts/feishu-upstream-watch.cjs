@@ -325,10 +325,12 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   const authMax = (authGen && authGen.known && Number.isInteger(authGen.maxGeneration)) ? authGen.maxGeneration : 0;
 
   if (authGen) {
-    if (!authGen.known && !allowBaselineInit) {
+    if (!authGen.known && (!allowBaselineInit || Boolean(state.version))) {
       throw new Error(
         `Cannot establish authoritative latest cursor generation outside evictable cache (${authGen.reason || 'unknown'}); ` +
-        `refusing automatic delivery to prevent replay. Re-run with initialize_baseline=true after manual verification.`
+        (state.version
+          ? `refusing delivery or recovery on restored cursor while authoritative lookup is unavailable.`
+          : `refusing automatic delivery to prevent replay. Re-run with initialize_baseline=true after manual verification.`)
       );
     }
     if (authGen.known && authMax > 0) {

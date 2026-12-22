@@ -35,12 +35,20 @@ private final class R10PromotionURLProtocol: URLProtocol {
 }
 
 final class Round10SharedAndQuickLookTests: XCTestCase {
+    private var isolation: TestEnvironmentIsolationGuard!
     private var tempDirs: [URL] = []
     private var userDefaultsSuites: [String] = []
+
+    override func setUp() {
+        super.setUp()
+        // Install shared isolation guard BEFORE any PreviewViewController / ErrorFeedback construction (B11-02).
+        isolation = TestEnvironmentIsolationGuard(label: "r10-shared")
+    }
 
     override func tearDown() {
         FeedbackAttachmentJob.directoryOverride = nil
         R10PromotionURLProtocol.reset()
+        LocalizationManager.resetForTesting()
         for suite in userDefaultsSuites {
             UserDefaults.standard.removePersistentDomain(forName: suite)
         }
@@ -56,6 +64,8 @@ final class Round10SharedAndQuickLookTests: XCTestCase {
             try? FileManager.default.removeItem(at: dir)
         }
         tempDirs.removeAll()
+        isolation?.tearDown()
+        isolation = nil
         super.tearDown()
     }
 
@@ -80,6 +90,8 @@ final class Round10SharedAndQuickLookTests: XCTestCase {
             migrateFromAppGroup: false,
             history: history
         )
+        prefs.applyLocalLanguage = { _ in }
+        prefs.applyObservedLanguage = { _ in }
         return (prefs, sharedStore, defaults, dir)
     }
 
@@ -275,7 +287,7 @@ final class Round10SharedAndQuickLookTests: XCTestCase {
         )
     }
 
-    // MARK: - Q10-05 & H10-19: Shared deadline covers BOTH shared plist AND slow settings history
+    // MARK: - Q10-05 & H10-19 & B11-35: Shared deadline covers BOTH shared plist AND slow settings history
 
     func testQ10_05_FlushSharedPreferencesSharedDeadlineCoversSlowHistoryWrite() throws {
         let dir = try makeTempDir(label: "q10-05")
@@ -283,7 +295,10 @@ final class Round10SharedAndQuickLookTests: XCTestCase {
         let history = SettingsHistoryStore(fileURL: historyURL, appVersion: "1.0.0")
         let blockWrite = DispatchSemaphore(value: 0)
         let enteredWrite = DispatchSemaphore(value: 0)
+        let enterLock = NSLock()
+        var enteredHistoryPhase = false
         history.beforeWriteForTesting = {
+            enterLock.lock(); enteredHistoryPhase = true; enterLock.unlock()
             enteredWrite.signal()
             _ = blockWrite.wait(timeout: .now() + 5)
         }
@@ -296,10 +311,17 @@ final class Round10SharedAndQuickLookTests: XCTestCase {
         var flushResult: Bool?
         var callbackCount = 0
         let start = ProcessInfo.processInfo.systemUptime
-        prefs.flushSharedPreferencesAsync(timeout: 0.2) { ok in
+        prefs.flushSharedPreferencesAsync(timeout: 0.35) { ok in
             callbackCount += 1
             flushResult = ok
         }
+
+        // B11-35: Prove the history flush phase actually entered BEFORE accepting the timeout!
+        XCTAssertEqual(enteredWrite.wait(timeout: .now() + 1.0), .success, "Flush must enter the blocked history write phase before timing out")
+        enterLock.lock()
+        let didEnterBeforeTimeout = enteredHistoryPhase
+        enterLock.unlock()
+        XCTAssertTrue(didEnterBeforeTimeout)
 
         XCTAssertTrue(
             pumpMainRunLoop(timeout: 1.5) { flushResult != nil },
@@ -309,10 +331,12 @@ final class Round10SharedAndQuickLookTests: XCTestCase {
         XCTAssertEqual(flushResult, false)
         XCTAssertLessThan(elapsed, 1.2)
 
-        // Release blocked history write and verify late completion does not double-invoke callback.
-        _ = enteredWrite.wait(timeout: .now() + 1.0)
+        // Release blocked history write, wait deterministically for history queue AND main-queue drain, then verify single settlement.
         blockWrite.signal()
-        _ = pumpMainRunLoop(timeout: 0.25) { false }
+        history.waitForQueueDrainForTesting()
+        let mainDrained = expectation(description: "main queue drained after history write")
+        DispatchQueue.main.async { mainDrained.fulfill() }
+        wait(for: [mainDrained], timeout: 2.0)
         XCTAssertEqual(callbackCount, 1, "flushSharedPreferencesAsync must settle strictly once")
     }
 
@@ -435,34 +459,64 @@ final class Round10SharedAndQuickLookTests: XCTestCase {
         )
     }
 
-    // MARK: - Q10-09: TSV probe files correlate logs without requiring Markdown self-test fixture verification
+    // MARK: - Q10-09 & B11-27: Nonce-bearing TSV probe skips Markdown verifyQuickLookProbe while Markdown positive control runs it
 
     func testQ10_09_TSVProbeFileDoesNotRequireMarkdownSelfTestVerification() throws {
         let dir = try makeTempDir(label: "q10-09")
         let token = UUID().uuidString
-        let tsvProbe = dir.appendingPathComponent("flux-quicklook-probe-\(token).tsv")
+        let nonce = UUID().uuidString
+        let tsvProbe = dir.appendingPathComponent("flux-quicklook-probe-\(token)--\(nonce).tsv")
         try "colA\tcolB\n1\t2\n".write(to: tsvProbe, atomically: true, encoding: .utf8)
+        let mdProbe = dir.appendingPathComponent("flux-quicklook-probe-\(token)--\(nonce).md")
+        try QuickLookProbeEvidence.fixture(nonce: nonce).write(to: mdProbe, atomically: true, encoding: .utf8)
 
         let (prefs, _, _, _) = try makeIsolatedPreferences(label: "q10-09-prefs")
-        let vc = PreviewViewController()
-        vc.appearancePreferences = prefs
-        _ = vc.view
-        vc.setWebViewLoadedForTesting(true)
-        vc.simulateRendererReadyForTesting()
-        var capturedScripts: [String] = []
-        vc.asyncScriptRunnerForTesting = { script, done in
-            capturedScripts.append(script)
-            done(.success(true))
+
+        // 1. Nonce-bearing TSV probe: must render via async script runner WITHOUT invoking window.verifyQuickLookProbe.
+        let tsvVC = PreviewViewController()
+        tsvVC.appearancePreferences = prefs
+        _ = tsvVC.view
+        tsvVC.webView?.stopLoading()
+        tsvVC.setWebViewLoadedForTesting(true)
+        var tsvScripts: [String] = []
+        tsvVC.asyncScriptRunnerForTesting = { script, done in
+            tsvScripts.append(script)
+            done(.success(["result": [:], "status": ["status": "completed"]]))
         }
+        let tsvExp = expectation(description: "prepare nonce TSV probe")
+        tsvVC.preparePreviewOfFile(at: tsvProbe) { _ in tsvExp.fulfill() }
+        wait(for: [tsvExp], timeout: 5.0)
+        XCTAssertTrue(pumpMainRunLoop(timeout: 2.0) { !tsvScripts.isEmpty }, "TSV probe must actually execute a render script")
 
-        let prepExp = expectation(description: "prepare tsv probe")
-        vc.preparePreviewOfFile(at: tsvProbe) { _ in prepExp.fulfill() }
-        wait(for: [prepExp], timeout: 5.0)
-
-        XCTAssertNotNil(QuickLookProbeEvidence.token(for: tsvProbe))
+        XCTAssertNotNil(QuickLookProbeEvidence.probeInfo(for: tsvProbe)?.nonce)
         XCTAssertFalse(
-            capturedScripts.contains { $0.contains("selfTestProbe") },
-            "Ordinary TSV probe files must not demand Markdown self-test fixture verification"
+            tsvScripts.contains { $0.contains("verifyQuickLookProbe") },
+            "Nonce-bearing TSV probe must not invoke Markdown window.verifyQuickLookProbe"
+        )
+
+        // 2. Nonce-bearing Markdown positive control: MUST invoke window.verifyQuickLookProbe!
+        let mdVC = PreviewViewController()
+        mdVC.appearancePreferences = prefs
+        _ = mdVC.view
+        mdVC.webView?.stopLoading()
+        mdVC.setWebViewLoadedForTesting(true)
+        var mdScripts: [String] = []
+        mdVC.asyncScriptRunnerForTesting = { script, done in
+            mdScripts.append(script)
+            done(.success([
+                "result": [:],
+                "status": ["status": "completed"],
+                "probe": ["ok": false, "reason": "wrong-dom"]
+            ]))
+        }
+        let mdExp = expectation(description: "prepare nonce Markdown probe")
+        mdVC.preparePreviewOfFile(at: mdProbe) { _ in mdExp.fulfill() }
+        wait(for: [mdExp], timeout: 5.0)
+        XCTAssertTrue(pumpMainRunLoop(timeout: 2.0) { !mdScripts.isEmpty }, "Markdown probe must execute render script")
+
+        XCTAssertTrue(
+            mdScripts.contains { $0.contains("verifyQuickLookProbe") },
+            "Nonce-bearing Markdown positive control must invoke window.verifyQuickLookProbe"
         )
     }
 

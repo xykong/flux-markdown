@@ -390,7 +390,13 @@ if existing is not None:
     final_local_commit = first_non_null(existing.get("local_tag_commit"), initial_snapshot.get("local_tag_commit"), cur_local_commit)
 
     prior_steps = existing.get("steps") if isinstance(existing.get("steps"), dict) else {}
-    effective_gh_st = "deleted" if (gh_st == "skipped" and prior_steps.get("github_release") == "deleted") else gh_st
+    # Never let a later "skipped" turn an unresolved ("pending"/"unknown"/"still-present") or
+    # already "deleted" GitHub step into "skipped" (B8-02, B11-20).
+    prev_gh_st = prior_steps.get("github_release")
+    if gh_st == "skipped" and prev_gh_st in ("deleted", "unknown", "pending", "still-present"):
+        effective_gh_st = prev_gh_st
+    else:
+        effective_gh_st = gh_st
     effective_rt_st = "deleted" if (rt_st == "skipped" and prior_steps.get("remote_tag") == "deleted") else rt_st
     effective_lt_st = "deleted" if (lt_st == "skipped" and prior_steps.get("local_tag") == "deleted") else lt_st
     transitions = list(existing.get("transitions") or []) if isinstance(existing.get("transitions"), list) else []
@@ -458,29 +464,21 @@ except BaseException:
 PY_DEL_REC
 }
 
-GH_STEP_STATUS=$([ "$HAS_GH_RELEASE" = true ] && echo "pending" || echo "skipped")
-REMOTE_TAG_STEP_STATUS=$([ "$HAS_REMOTE_TAG" = true ] && echo "pending" || echo "skipped")
-LOCAL_TAG_STEP_STATUS=$([ "$HAS_LOCAL_TAG" = true ] && echo "pending" || echo "skipped")
-update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "initial-plan"
-
-if [ "$HAS_GH_RELEASE" = true ]; then
-    echo "🗑️  Deleting verified GitHub Release id=$RELEASE_ID (draft=$RELEASE_DRAFT) on $TARGET_REPO..."
-    gh api -X DELETE "repos/$TARGET_REPO/releases/$RELEASE_ID"
-    # Confirm deletion by definite HTTP 404 status code extracted from the readback response so
-    # 5xx/proxy bodies mentioning "Not Found" (e.g. `HTTP 502`) are NEVER mistaken for 404 (B7-09, B8-05, B9-03).
-    READBACK_ERR_FILE=$(mktemp)
-    READBACK_OUT=""
-    READBACK_RC=0
-    READBACK_OUT=$(gh api "repos/$TARGET_REPO/releases/$RELEASE_ID" --include 2>"$READBACK_ERR_FILE") || READBACK_RC=$?
-    READBACK_ERR=$(cat "$READBACK_ERR_FILE")
-    rm -f "$READBACK_ERR_FILE"
-    if [ "$READBACK_RC" -eq 0 ]; then
-        GH_STEP_STATUS="still-present"
-        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "readback-still-present"
-        echo "❌ GitHub Release id=$RELEASE_ID still present after DELETE; inspect $DELETE_RECOVERY_FILE" >&2
-        exit 1
+verify_release_id_deleted_readback() {
+    local target_rid="$1"
+    READBACK_VERDICT="unknown"
+    READBACK_DETAIL=""
+    local rb_err_file rb_out="" rb_rc=0 rb_err="" rb_status=""
+    rb_err_file=$(mktemp)
+    rb_out=$(gh api "repos/$TARGET_REPO/releases/$target_rid" --include 2>"$rb_err_file") || rb_rc=$?
+    rb_err=$(cat "$rb_err_file")
+    rm -f "$rb_err_file"
+    if [ "$rb_rc" -eq 0 ]; then
+        READBACK_VERDICT="still-present"
+        READBACK_DETAIL="readback-still-present"
+        return 0
     fi
-    READBACK_STATUS=$(python3 - "$READBACK_OUT" "$READBACK_ERR" <<'PY_RB_STATUS'
+    rb_status=$(python3 - "$rb_out" "$rb_err" <<'PY_RB_STATUS'
 import json, re, sys
 
 stdout_text, stderr_text = sys.argv[1], sys.argv[2]
@@ -517,36 +515,152 @@ else:
     print("unknown")
 PY_RB_STATUS
     )
-    if [ "$READBACK_STATUS" != "404" ]; then
-        GH_STEP_STATUS="unknown"
-        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "readback-inconclusive-error"
-        echo "❌ Post-DELETE readback for release id=$RELEASE_ID returned an inconclusive error (not definite HTTP 404); stopping before deleting tags. Inspect $DELETE_RECOVERY_FILE" >&2
-        [ -n "$READBACK_ERR" ] && printf '%s\n' "$READBACK_ERR" >&2
-        exit 1
+    if [ "$rb_status" != "404" ]; then
+        READBACK_VERDICT="unknown"
+        READBACK_DETAIL="readback-inconclusive-error"
+        [ -n "$rb_err" ] && printf '%s\n' "$rb_err" >&2
+        return 0
     fi
     if ! verify_github_repo_access >/dev/null 2>&1; then
+        READBACK_VERDICT="unknown"
+        READBACK_DETAIL="readback-repo-access-unverified"
+        return 0
+    fi
+    READBACK_VERDICT="deleted"
+    READBACK_DETAIL="readback-confirmed-404"
+    return 0
+}
+
+# B11-20: Before assuming a missing tag lookup means "skipped", check if a prior journal for this
+# incarnation left an unresolved (pending/unknown/still-present) GitHub release_id that must be
+# reconciled by immutable ID before allowing tag cleanup.
+PRIOR_UNRESOLVED_RELEASE_ID=""
+if [ "$HAS_GH_RELEASE" = false ]; then
+    PRIOR_UNRESOLVED_RELEASE_ID=$(python3 - "$DELETE_RECOVERY_FILE" "$LEGACY_RECOVERY_FILE" "$TARGET_REPO" "$VERSION" <<'PY_PRIOR_UNRES'
+import json, sys
+from pathlib import Path
+rec_p, leg_p, repo, ver = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3].lower(), sys.argv[4]
+for cand in (rec_p, leg_p):
+    if not cand.is_file():
+        continue
+    try:
+        data = json.loads(cand.read_text(encoding="utf-8"))
+    except Exception:
+        break
+    if not isinstance(data, dict):
+        break
+    if str(data.get("repo") or "").strip().lower() != repo or data.get("version") != ver:
+        break
+    st = (data.get("steps") or {}).get("github_release")
+    rid = data.get("release_id")
+    if st in ("pending", "unknown", "still-present") and isinstance(rid, int) and rid > 0:
+        print(rid)
+    break
+PY_PRIOR_UNRES
+    )
+fi
+
+GH_STEP_STATUS=$([ "$HAS_GH_RELEASE" = true ] && echo "pending" || { [ -n "$PRIOR_UNRESOLVED_RELEASE_ID" ] && echo "unknown" || echo "skipped"; })
+REMOTE_TAG_STEP_STATUS=$([ "$HAS_REMOTE_TAG" = true ] && echo "pending" || echo "skipped")
+LOCAL_TAG_STEP_STATUS=$([ "$HAS_LOCAL_TAG" = true ] && echo "pending" || echo "skipped")
+update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "initial-plan"
+
+if [ "$HAS_GH_RELEASE" = true ]; then
+    echo "🗑️  Deleting verified GitHub Release id=$RELEASE_ID (draft=$RELEASE_DRAFT) on $TARGET_REPO..."
+    DELETE_RC=0
+    DELETE_ERR_FILE=$(mktemp)
+    gh api -X DELETE "repos/$TARGET_REPO/releases/$RELEASE_ID" 2>"$DELETE_ERR_FILE" || DELETE_RC=$?
+    DELETE_ERR=$(cat "$DELETE_ERR_FILE")
+    rm -f "$DELETE_ERR_FILE"
+    if [ "$DELETE_RC" -ne 0 ]; then
         GH_STEP_STATUS="unknown"
-        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "readback-repo-access-unverified"
-        echo "❌ Repository access check failed after DELETE readback; refusing to assume release deletion or touch tags. Inspect $DELETE_RECOVERY_FILE" >&2
+        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "delete-transport-or-api-error"
+        echo "❌ GitHub DELETE call for release id=$RELEASE_ID failed (rc=$DELETE_RC); recorded unknown state and stopping before touching tags. Inspect $DELETE_RECOVERY_FILE" >&2
+        [ -n "$DELETE_ERR" ] && printf '%s\n' "$DELETE_ERR" >&2
+        exit 1
+    fi
+    # Confirm deletion by definite HTTP 404 status code extracted from the readback response so
+    # 5xx/proxy bodies mentioning "Not Found" (e.g. `HTTP 502`) are NEVER mistaken for 404 (B7-09, B8-05, B9-03).
+    verify_release_id_deleted_readback "$RELEASE_ID"
+    if [ "$READBACK_VERDICT" = "still-present" ]; then
+        GH_STEP_STATUS="still-present"
+        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "$READBACK_DETAIL"
+        echo "❌ GitHub Release id=$RELEASE_ID still present after DELETE; inspect $DELETE_RECOVERY_FILE" >&2
+        exit 1
+    elif [ "$READBACK_VERDICT" != "deleted" ]; then
+        GH_STEP_STATUS="unknown"
+        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "$READBACK_DETAIL"
+        echo "❌ Post-DELETE readback for release id=$RELEASE_ID returned an inconclusive error ($READBACK_DETAIL); stopping before deleting tags. Inspect $DELETE_RECOVERY_FILE" >&2
         exit 1
     fi
     GH_STEP_STATUS="deleted"
-    update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "readback-confirmed-404"
+    update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "$READBACK_DETAIL"
     echo "   ✅ GitHub Release id=$RELEASE_ID deleted."
+elif [ -n "$PRIOR_UNRESOLVED_RELEASE_ID" ]; then
+    echo "🔍 Reconciling unresolved prior GitHub Release id=$PRIOR_UNRESOLVED_RELEASE_ID from recovery journal..."
+    verify_release_id_deleted_readback "$PRIOR_UNRESOLVED_RELEASE_ID"
+    if [ "$READBACK_VERDICT" = "still-present" ]; then
+        GH_STEP_STATUS="still-present"
+        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "reconcile-still-present"
+        echo "❌ Prior GitHub Release id=$PRIOR_UNRESOLVED_RELEASE_ID is still present; refusing tag deletion. Inspect $DELETE_RECOVERY_FILE" >&2
+        exit 1
+    elif [ "$READBACK_VERDICT" != "deleted" ]; then
+        GH_STEP_STATUS="unknown"
+        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "reconcile-$READBACK_DETAIL"
+        echo "❌ Could not confirm deletion of prior GitHub Release id=$PRIOR_UNRESOLVED_RELEASE_ID ($READBACK_DETAIL); refusing tag deletion. Inspect $DELETE_RECOVERY_FILE" >&2
+        exit 1
+    fi
+    GH_STEP_STATUS="deleted"
+    update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "reconcile-confirmed-404"
+    echo "   ✅ Prior GitHub Release id=$PRIOR_UNRESOLVED_RELEASE_ID confirmed deleted (HTTP 404)."
 else
     echo "   ⚠️  GitHub Release not found (skipping)."
+fi
+
+if [ "$HAS_REMOTE_TAG" = true ] || [ "$HAS_LOCAL_TAG" = true ]; then
+    # B11-19: Re-verify NO GitHub release exists for $TAG immediately before deleting any tag,
+    # so a concurrently recreated release reusing the same tag object is never orphaned!
+    TAG_PRE_VIEW_ERR=$(mktemp)
+    TAG_PRE_VIEW_RC=0
+    TAG_PRE_VIEW_OUT=$(gh release view "$TAG" --repo "$TARGET_REPO" --json databaseId,tagName 2>"$TAG_PRE_VIEW_ERR") || TAG_PRE_VIEW_RC=$?
+    TAG_PRE_VIEW_ERR_TEXT=$(cat "$TAG_PRE_VIEW_ERR")
+    rm -f "$TAG_PRE_VIEW_ERR"
+    if [ "$TAG_PRE_VIEW_RC" -eq 0 ]; then
+        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "aborted-new-release-reuses-tag"
+        echo "❌ A GitHub release for $TAG now exists ($TAG_PRE_VIEW_OUT); aborting tag deletion to avoid orphaning it. Inspect $DELETE_RECOVERY_FILE" >&2
+        exit 1
+    elif ! printf '%s' "$TAG_PRE_VIEW_ERR_TEXT" | grep -qiE 'release not found'; then
+        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "aborted-inconclusive-pre-tag-release-check"
+        echo "❌ Could not confirm release absence for $TAG before tag deletion: $TAG_PRE_VIEW_ERR_TEXT" >&2
+        exit 1
+    fi
 fi
 
 if [ "$HAS_REMOTE_TAG" = true ]; then
     echo "🗑️  Deleting Remote Tag refs/tags/$TAG (expected oid=$REMOTE_TAG_OID)..."
     if ! git push --force-with-lease="refs/tags/$TAG:$REMOTE_TAG_OID" origin ":refs/tags/$TAG"; then
         REMOTE_TAG_STEP_STATUS="failed"
-        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS"
+        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-push-failed"
         echo "❌ Failed to delete remote tag refs/tags/$TAG; inspect recovery log: $DELETE_RECOVERY_FILE" >&2
         exit 1
     fi
+    # B11-19: Confirm remote tag is actually absent on origin before recording deleted or deleting local tag.
+    POST_REMOTE_OUT=$(git ls-remote --tags origin "refs/tags/$TAG" 2>"$GH_ERR_FILE") || {
+        REMOTE_TAG_STEP_STATUS="unknown"
+        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-postcheck-failed"
+        echo "❌ Failed to confirm remote tag deletion via git ls-remote; stopping before deleting local tag." >&2
+        cat "$GH_ERR_FILE" >&2
+        exit 1
+    }
+    POST_REMOTE_OID=$(printf '%s\n' "$POST_REMOTE_OUT" | awk -v ref="refs/tags/$TAG" '$2 == ref {print $1}' | head -n 1)
+    if [ -n "$POST_REMOTE_OID" ]; then
+        REMOTE_TAG_STEP_STATUS="still-present"
+        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-still-advertised"
+        echo "❌ Remote tag refs/tags/$TAG is still advertised ($POST_REMOTE_OID) after push delete; stopping before deleting local tag. Inspect $DELETE_RECOVERY_FILE" >&2
+        exit 1
+    fi
     REMOTE_TAG_STEP_STATUS="deleted"
-    update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS"
+    update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-confirmed-absent"
     echo "   ✅ Remote tag deleted."
 else
     echo "   ⚠️  Remote tag not found (skipping)."

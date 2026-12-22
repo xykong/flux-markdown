@@ -463,6 +463,11 @@ final class SettingsHistoryStore {
         }
     }
 
+    /// Waits synchronously for all already-enqueued writes on the private history queue to finish (B11-35).
+    func waitForQueueDrainForTesting() {
+        queue.sync {}
+    }
+
     @discardableResult
     func clear(settings: [String: Any]) -> Bool {
         let sanitized = DiagnosticSettings.sanitize(settings)

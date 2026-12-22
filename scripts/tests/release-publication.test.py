@@ -126,11 +126,11 @@ case "$1" in
       fi
       exit 0
     fi
-    if [ "${{MISSING_REMOTE_TAG:-0}}" = 1 ]; then
+    if [ "${{MISSING_REMOTE_TAG:-0}}" = 1 ] || [ -f mock_remote_tag_deleted ]; then
       exit 0
     fi
     if [ "${{ANNOTATED_REMOTE_TAG:-0}}" = 1 ]; then
-      printf '%s\\trefs/tags/v1.0.1\\n' "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      printf '%s\\trefs/tags/v1.0.1\\n' "${{ANNOTATED_REMOTE_TAG_OID:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}}"
       printf '%s\\trefs/tags/v1.0.1^{{}}\\n' "${{REMOTE_TAG_SHA:-{self.tag_commit}}}"
       exit 0
     fi
@@ -142,6 +142,8 @@ case "$1" in
     for arg in "$@"; do
       if [[ "$arg" == *:refs/heads/master ]]; then
         printf '%s' "${{arg%%:refs/heads/master}}" > mock_remote_master_oid
+      elif [[ "$arg" == :refs/tags/* ]]; then
+        touch mock_remote_tag_deleted
       fi
     done
     exit 0;;
@@ -246,10 +248,48 @@ if args[:2] == ['api', '-X'] and len(args) >= 4 and args[2] == 'PATCH' and args[
     if st is None:
         sys.stderr.write('gh: Not Found (HTTP 404)\\n')
         raise SystemExit(1)
+    req_id = int(args[3].rsplit('/', 1)[-1])
+    if st.get('id') != req_id:
+        sys.stderr.write(f'gh: Not Found release {req_id} (HTTP 404)\\n')
+        raise SystemExit(1)
     if '-F' in args and 'draft=false' in args:
         st['draft'] = False
+    if '--input' in args:
+        in_path = Path(args[args.index('--input') + 1])
+        patch_data = json.loads(in_path.read_text(encoding='utf-8'))
+        if 'body' in patch_data:
+            st['body'] = patch_data['body']
+        if 'draft' in patch_data:
+            st['draft'] = bool(patch_data['draft'])
     save_state(st)
     print(json.dumps(to_api_json(st)))
+    raise SystemExit(0)
+
+if args[:2] == ['api', '-X'] and len(args) >= 4 and args[2] == 'POST' and any('uploads.github.com/repos/xykong/flux-markdown/releases/' in tok for tok in args):
+    import urllib.parse
+    st = load_state()
+    if st is None:
+        sys.stderr.write('gh: Not Found (HTTP 404)\\n')
+        raise SystemExit(1)
+    endpoint = next(tok for tok in args if 'uploads.github.com/repos/xykong/flux-markdown/releases/' in tok)
+    parsed_url = urllib.parse.urlparse(endpoint)
+    parts = parsed_url.path.strip('/').split('/')
+    req_id = int(parts[4])
+    if st.get('id') != req_id:
+        sys.stderr.write(f'gh: Not Found release {req_id} (HTTP 404)\\n')
+        raise SystemExit(1)
+    qs = urllib.parse.parse_qs(parsed_url.query)
+    asset_name = (qs.get('name') or [''])[0]
+    src = Path(args[args.index('--input') + 1])
+    if not asset_name or not src.is_file():
+        sys.stderr.write(f'missing upload asset or file: {asset_name} / {src}\\n')
+        raise SystemExit(1)
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, assets_dir / asset_name)
+    if asset_name not in st['assets']:
+        st['assets'].append(asset_name)
+    save_state(st)
+    print(json.dumps({'name': asset_name, 'state': 'uploaded'}))
     raise SystemExit(0)
 
 if args[:2] == ['api', '-X'] and len(args) >= 4 and args[2] == 'DELETE' and args[3].startswith('repos/xykong/flux-markdown/releases/'):
@@ -446,8 +486,8 @@ raise SystemExit(99)
         result = self.run_publish()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         gh_log = (self.root / 'gh.log').read_text()
-        self.assertIn('release upload v1.0.1', gh_log)
-        self.assertIn('FluxMarkdown-1.0.1-macports-source.tar.gz', gh_log)
+        self.assertIn('uploads.github.com/repos/xykong/flux-markdown/releases/777/assets?name=FluxMarkdown-1.0.1-macports-source.tar.gz', gh_log)
+        self.assertNotIn('release upload v1.0.1', gh_log)
         self.assertTrue((self.root / 'mock_remote_assets/FluxMarkdown-1.0.1-macports-source.tar.gz').is_file())
         state = json.loads((self.root / 'mock_release_state.json').read_text())
         self.assertFalse(state['draft'], 'Draft must be promoted to published after missing asset upload verifies')
@@ -472,7 +512,24 @@ raise SystemExit(99)
         self.assertEqual(appcast_text.count('<sparkle:shortVersionString>1.0.1</sparkle:shortVersionString>'), 1)
 
     def test_annotated_remote_tag_resolves_peeled_commit_sha(self):
-        result = self.run_publish({'ANNOTATED_REMOTE_TAG': '1'})
+        # B11-29: Replace lightweight tag with a real annotated tag, bind its tag_oid into prep/manifest,
+        # verify a mismatched remote tag object OID pointing at the same commit is REJECTED, and verify
+        # the exact matching annotated tag object OID succeeds!
+        git_run(self.root, 'tag', '-f', '-a', 'v1.0.1', '-m', 'Annotated release v1.0.1', self.tag_commit)
+        annotated_oid = git(self.root, 'rev-parse', '--verify', 'refs/tags/v1.0.1')
+        self.assertNotEqual(annotated_oid, self.tag_commit)
+        prep_path = self.root / 'build/artifacts/prep-v1.0.1.json'
+        prep = json.loads(prep_path.read_text(encoding='utf-8'))
+        prep['tag_oid'] = annotated_oid
+        prep_path.write_text(json.dumps(prep, indent=2) + '\n', encoding='utf-8')
+        (self.root / 'build/artifacts/release-manifest-v1.0.1.json').unlink()
+        subprocess.run([sys.executable, 'scripts/release-manifest.py', 'write'], cwd=self.root, env=clean_git_env(), check=True)
+
+        mismatched = self.run_publish({'ANNOTATED_REMOTE_TAG': '1', 'ANNOTATED_REMOTE_TAG_OID': 'b' * 40})
+        self.assertNotEqual(mismatched.returncode, 0)
+        self.assertIn('differs from frozen manifest tag_oid', mismatched.stderr)
+
+        result = self.run_publish({'ANNOTATED_REMOTE_TAG': '1', 'ANNOTATED_REMOTE_TAG_OID': annotated_oid})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_preflight_refusal_overwrites_stale_prior_success_status(self):

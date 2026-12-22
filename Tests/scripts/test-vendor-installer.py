@@ -84,6 +84,30 @@ elif cmd == "delete":
         self.noop_shim.write_text('#!/bin/bash\nexit 0\n')
         self.noop_shim.chmod(0o755)
 
+        self.pluginkit_state_file = self.base / 'pluginkit-election.state'
+        self.pluginkit_state_file.write_text('enabled', encoding='utf-8')
+        self.pluginkit_shim = self.shims / 'pluginkit'
+        expected_appex = self.apps / 'FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex'
+        self.pluginkit_shim.write_text(
+            f'#!/usr/bin/env python3\n'
+            f'import pathlib, sys\n'
+            f'sf = pathlib.Path({str(self.pluginkit_state_file)!r})\n'
+            f'appex = {str(expected_appex)!r}\n'
+            f'args = sys.argv[1:]\n'
+            f'if "-e" in args:\n'
+            f'    mode = args[args.index("-e") + 1]\n'
+            f'    sf.write_text("enabled" if mode == "use" else "disabled", encoding="utf-8")\n'
+            f'    sys.exit(0)\n'
+            f'if "-m" in args:\n'
+            f'    st = sf.read_text(encoding="utf-8").strip() if sf.exists() else "enabled"\n'
+            f'    prefix = "+" if st == "enabled" else "-"\n'
+            f'    print(f"{{prefix}}    com.xykong.Markdown.QuickLook(1.0.1) Path = {{appex}}")\n'
+            f'    sys.exit(0)\n'
+            f'sys.exit(0)\n',
+            encoding='utf-8',
+        )
+        self.pluginkit_shim.chmod(0o755)
+
         # Shared blocked-system-tool PATH so NO dev installer test can ever leak real
         # qlmanage, open, duti, or swift invocations onto the live host (B5-06).
         self.blocked_tools_dir = self.base / 'blocked-tools'
@@ -514,7 +538,7 @@ elif cmd == "delete":
                             FLUX_INSTALL_APPDIR=str(self.apps),
                             FLUX_DEFAULTS_BIN=str(defaults_used),
                             FLUX_LSREGISTER_BIN=str(lsregister_used),
-                            FLUX_PLUGINKIT_BIN=str(self.noop_shim),
+                            FLUX_PLUGINKIT_BIN=str(self.pluginkit_shim),
                         )
                         cmd = (
                             ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src), '--appdir', str(self.apps)]
@@ -631,7 +655,7 @@ elif cmd == "delete":
             FLUX_INSTALL_APPDIR=str(self.apps),
             FLUX_DEFAULTS_BIN=str(partial_defaults),
             FLUX_LSREGISTER_BIN=str(self.noop_shim),
-            FLUX_PLUGINKIT_BIN=str(self.noop_shim),
+            FLUX_PLUGINKIT_BIN=str(self.pluginkit_shim),
         )
         res = subprocess.run(
             ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(src)],
@@ -751,7 +775,7 @@ elif cmd == "delete":
                     FLUX_INSTALL_APPDIR=str(self.apps),
                     FLUX_DEFAULTS_BIN=str(self.defaults_shim),
                     FLUX_LSREGISTER_BIN=str(self.noop_shim),
-                    FLUX_PLUGINKIT_BIN=str(self.noop_shim),
+                    FLUX_PLUGINKIT_BIN=str(self.pluginkit_shim),
                 )
                 cmd = (
                     ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src), '--appdir', str(self.apps)]
@@ -799,7 +823,7 @@ elif cmd == "delete":
             FLUX_INSTALL_APPDIR=str(self.apps),
             FLUX_DEFAULTS_BIN=str(self.defaults_shim),
             FLUX_LSREGISTER_BIN=str(self.noop_shim),
-            FLUX_PLUGINKIT_BIN=str(self.noop_shim),
+            FLUX_PLUGINKIT_BIN=str(self.pluginkit_shim),
         )
         proc = subprocess.Popen(
             ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(src)],
@@ -856,7 +880,7 @@ elif cmd == "delete":
             FLUX_INSTALL_APPDIR=str(self.apps),
             FLUX_DEFAULTS_BIN=str(concurrent_defaults),
             FLUX_LSREGISTER_BIN=str(self.noop_shim),
-            FLUX_PLUGINKIT_BIN=str(self.noop_shim),
+            FLUX_PLUGINKIT_BIN=str(self.pluginkit_shim),
         )
         res = subprocess.run(
             ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(src)],

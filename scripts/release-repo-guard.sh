@@ -159,13 +159,15 @@ _acquire_flock_fd() {
     else
         exec 8<>"$lock_file"
     fi
-    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=time,sleep -e '
+    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MScalar::Util=looks_like_number -e '
         my ($fd, $timeout) = @ARGV;
+        die "invalid lock timeout: $timeout\n"
+            if !defined($timeout) || !looks_like_number($timeout) || $timeout !~ /\A[0-9]+(?:\.[0-9]+)?\z/;
         open(my $fh, "+<&=", $fd) or die "fdopen $fd failed: $!\n";
-        my $deadline = time() + $timeout;
+        my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout;
         while (1) {
             exit 0 if flock($fh, LOCK_EX | LOCK_NB);
-            exit 11 if time() >= $deadline;
+            exit 11 if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
             sleep 0.05;
         }
     ' "$fd_num" "$timeout"; then

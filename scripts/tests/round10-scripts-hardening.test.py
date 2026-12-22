@@ -209,16 +209,40 @@ class Round10ScriptsHardeningTests(unittest.TestCase):
             self.assertEqual(r_v.returncode, 42, r_v.stdout + r_v.stderr)
             self.assertEqual(election_file.read_text(encoding='utf-8').strip(), 'disabled', 'Vendor rollback must restore disabled Quick Look election')
 
-            # 2. Dev installer: prior extension disabled -> Step 5a enables -> `open` fails -> rollback disables it again!
+            # 2. Dev installer: prior extension disabled -> Step 5a enables -> `open` fails (exit 77) -> rollback disables it again!
+            # B11-04: Assert exact ordered sequence (enable -> open exit 77 -> ignore) so an early exit cannot pass vacuously!
             apps_d = tmp / 'apps-dev'
             apps_d.mkdir()
             make_disposable_app(apps_d / 'FluxMarkdown.app', version='1.0.0', build='1', with_nested=True)
             election_file.write_text('disabled', encoding='utf-8')
+            dev_order_log = tmp / 'dev-election-order.log'
+            pk_dev = tmp / 'pluginkit-dev'
+            pk_dev.write_text(
+                f'#!/usr/bin/env python3\n'
+                f'import pathlib, sys\n'
+                f'ef = pathlib.Path({str(election_file)!r})\n'
+                f'log = pathlib.Path({str(dev_order_log)!r})\n'
+                f'appex = {str(apps_d / "FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex")!r}\n'
+                f'args = sys.argv[1:]\n'
+                f'if "-e" in args:\n'
+                f'    mode = args[args.index("-e") + 1]\n'
+                f'    ef.write_text("enabled" if mode == "use" else "disabled", encoding="utf-8")\n'
+                f'    with log.open("a", encoding="utf-8") as fh: fh.write(f"pluginkit:{{mode}}\\n")\n'
+                f'    sys.exit(0)\n'
+                f'if "-m" in args:\n'
+                f'    st = ef.read_text(encoding="utf-8").strip()\n'
+                f'    prefix = "+" if st == "enabled" else "-"\n'
+                f'    print(f"{{prefix}}    com.xykong.Markdown.QuickLook(1.0.1) Path = {{appex}}")\n'
+                f'    sys.exit(0)\n'
+                f'sys.exit(0)\n',
+                encoding='utf-8',
+            )
+            pk_dev.chmod(0o755)
             tools = tmp / 'tools'
             tools.mkdir()
             (tools / 'qlmanage').write_text('#!/bin/bash\nexit 0\n', encoding='utf-8')
             (tools / 'qlmanage').chmod(0o755)
-            (tools / 'open').write_text('#!/bin/bash\nexit 77\n', encoding='utf-8')
+            (tools / 'open').write_text(f'#!/bin/bash\necho "open:77" >> "{dev_order_log}"\nexit 77\n', encoding='utf-8')
             (tools / 'open').chmod(0o755)
             ok_src = make_disposable_app(tmp / 'src-dev/FluxMarkdown.app', version='1.0.1', build='2', with_nested=True)
             r_d = subprocess.run(
@@ -229,11 +253,16 @@ class Round10ScriptsHardeningTests(unittest.TestCase):
                     FLUX_INSTALL_APPDIR=str(apps_d),
                     FLUX_DEFAULTS_BIN=str(defaults_shim),
                     FLUX_LSREGISTER_BIN=str(noop),
-                    FLUX_PLUGINKIT_BIN=str(pk_shim),
+                    FLUX_PLUGINKIT_BIN=str(pk_dev),
                 ),
                 capture_output=True, text=True, timeout=30,
             )
-            self.assertNotEqual(r_d.returncode, 0)
+            self.assertEqual(r_d.returncode, 77, r_d.stdout + r_d.stderr)
+            self.assertEqual(
+                dev_order_log.read_text(encoding='utf-8').splitlines(),
+                ['pluginkit:use', 'open:77', 'pluginkit:ignore'],
+                'Dev installer must enable, reach exit 77, and then roll back with ignore in exact order',
+            )
             self.assertEqual(election_file.read_text(encoding='utf-8').strip(), 'disabled', 'Dev rollback must restore disabled Quick Look election')
 
     # MARK: - B10-17: Vendor rollback bounds every defaults call and reaps SIGTERM-ignoring writer before lock release
@@ -362,10 +391,14 @@ class Round10ScriptsHardeningTests(unittest.TestCase):
 
             (root / 'bin').mkdir()
             real_git = shutil.which('git')
+            tag_del_flag = root / 'remote-tag-deleted'
             (root / 'bin/git').write_text(
                 f'#!/bin/bash\n'
-                f'if [ "$1" = "ls-remote" ]; then printf "%s\\trefs/tags/v1.0.1\\n" "{tag_oid}"; exit 0; fi\n'
-                f'if [ "$1" = "push" ]; then exit 0; fi\n'
+                f'if [ "$1" = "ls-remote" ]; then\n'
+                f'  if [ -f "{tag_del_flag}" ]; then exit 0; fi\n'
+                f'  printf "%s\\trefs/tags/v1.0.1\\n" "{tag_oid}"; exit 0\n'
+                f'fi\n'
+                f'if [ "$1" = "push" ]; then touch "{tag_del_flag}"; exit 0; fi\n'
                 f'exec "{real_git}" "$@"\n',
                 encoding='utf-8',
             )
@@ -375,7 +408,10 @@ class Round10ScriptsHardeningTests(unittest.TestCase):
                 f'#!/bin/bash\n'
                 f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown" ]; then echo "xykong/flux-markdown"; exit 0; fi\n'
                 f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown/releases?per_page=1" ]; then echo "[]"; exit 0; fi\n'
-                f'if [ "$1" = "release" ] && [ "$2" = "view" ]; then echo \'{{"databaseId":777,"tagName":"v1.0.1","isDraft":false,"targetCommitish":"master","body":"BODY 777","assets":[]}}\'; exit 0; fi\n'
+                f'if [ "$1" = "release" ] && [ "$2" = "view" ]; then\n'
+                f'  if [ -f "{del_flag}" ]; then echo "release not found" >&2; exit 1; fi\n'
+                f'  echo \'{{"databaseId":777,"tagName":"v1.0.1","isDraft":false,"targetCommitish":"master","body":"BODY 777","assets":[]}}\'; exit 0\n'
+                f'fi\n'
                 f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown/releases/777" ]; then\n'
                 f'  if [ -f "{del_flag}" ]; then printf "HTTP/2.0 404\\r\\n\\r\\n{{\\"status\\":\\"404\\"}}\\n"; echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi\n'
                 f'  echo \'{{"id":777,"tag_name":"v1.0.1","draft":false,"body":"BODY 777","assets":[]}}\'; exit 0\n'
@@ -619,14 +655,36 @@ class Round10ScriptsHardeningTests(unittest.TestCase):
             # Measurement budget was 1.5s + bounded cleanup (< 8s total, definitely not doubled 2x measurement!).
             self.assertLess(elapsed, 6.0, f'Hung ps must respect single monotonic 1.5s deadline (took {elapsed:.2f}s)')
 
-    # MARK: - B10-27: build-review-packet.py accepts pdfSha256 alias and rejects conflicting digests
+    # MARK: - B10-27 & B11-41: build-review-packet.py accepts pdfSha256 alias and rejects conflicting digests
 
     def test_b10_27_review_packet_accepts_pdfSha256_alias_and_rejects_conflict(self):
-        src = (ROOT / 'scripts/issue64/build-review-packet.py').read_text(encoding='utf-8')
-        runner_src = (ROOT / 'scripts/test-issue64-product-export.sh').read_text(encoding='utf-8')
-        self.assertIn("'candidatePDFSha256': valid_pdf_sha", runner_src)
-        self.assertIn("raw_legacy_sha = export_evidence.get('pdfSha256')", src)
-        self.assertIn('Conflicting candidatePDFSha256', src)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('build_review_packet', ROOT / 'scripts/issue64/build-review-packet.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        pdf_sha = 'b' * 64
+        exe_sha = 'c' * 64
+        commit_sha = 'd' * 40
+        base = {
+            'invalidExport': {'exitCode': 1, 'outputCreated': False, 'reason': 'mathematics-blocker-prepare-export', 'stage': 'prepare-export'},
+            'candidateCommit': commit_sha,
+            'executableSha256': exe_sha,
+            'candidateProvenance': 'verified-build-record:run-123',
+        }
+        # Canonical alias alone, legacy alias alone, and agreeing pair all succeed.
+        for extra in (
+            {'candidatePDFSha256': pdf_sha},
+            {'pdfSha256': pdf_sha},
+            {'candidatePDFSha256': pdf_sha, 'pdfSha256': pdf_sha},
+        ):
+            res = mod.validate_export_evidence({**base, **extra}, pdf_sha)
+            self.assertEqual(res['candidateCommit'], commit_sha)
+            self.assertEqual(res['candidateProvenance'], 'verified-build-record:run-123')
+        # Conflicting pair and mismatch against actual PDF digest must both raise ValueError.
+        with self.assertRaisesRegex(ValueError, 'Conflicting candidatePDFSha256'):
+            mod.validate_export_evidence({**base, 'candidatePDFSha256': pdf_sha, 'pdfSha256': 'e' * 64}, pdf_sha)
+        with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+            mod.validate_export_evidence({**base, 'candidatePDFSha256': 'f' * 64}, pdf_sha)
 
     # MARK: - B10-33: test-issue64-system-quicklook.sh installs EXIT cleanup trap
 

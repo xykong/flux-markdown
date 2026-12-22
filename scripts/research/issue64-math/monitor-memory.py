@@ -51,12 +51,15 @@ signal.signal(signal.SIGINT, _handle_signal)
 
 def processes(timeout: float = 5.0):
     # Fetch pid, rss, stat, lstart (5 whitespace tokens: Day Mon DD HH:MM:SS YYYY), and comm
-    # in ONE atomic LC_ALL=C ps snapshot on every sample with a hard timeout so a hung `ps`
-    # can never block cleanup or bypass the overall monitor deadline (P2-13, B7-27, B9-29).
+    # in ONE atomic LC_ALL=C ps snapshot on every sample with a hard timeout respecting the exact
+    # positive remaining budget without inflating short intervals (P2-13, B7-27, B9-29, B11-39).
+    effective_timeout = float(timeout)
+    if not math.isfinite(effective_timeout) or effective_timeout <= 0:
+        raise TimeoutError('Memory monitor exceeded overall deadline before ps lookup')
     rows = subprocess.check_output(
         ['ps', '-eo', 'pid=,rss=,stat=,lstart=,comm='],
         text=True,
-        timeout=max(0.5, float(timeout)),
+        timeout=effective_timeout,
         env=dict(os.environ, LC_ALL='C'),
     ).splitlines()
     table = {}
@@ -239,7 +242,11 @@ try:
                 final_remaining = monitor_deadline - time.monotonic()
                 if final_remaining <= 0:
                     raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
-                inspect_reported(final_reported, processes(timeout=min(5.0, final_remaining)), post_exit=True)
+                final_procs = processes(timeout=min(5.0, final_remaining))
+                # Recheck monotonic deadline after the last lookup so an overrun never passes as ok (B11-39).
+                if monitor_deadline - time.monotonic() <= 0:
+                    raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
+                inspect_reported(final_reported, final_procs, post_exit=True)
                 if not identity_verified and not (out / 'process-identity.json').exists():
                     write_json_atomic(out / 'process-identity.json', {
                         'runId': run_id,

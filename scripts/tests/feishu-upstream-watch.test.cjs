@@ -533,4 +533,16 @@ test('stale prefix-cache restore behind authoritative generation blocks replay u
   assert.equal(res.hasPending, false);
   assert.equal(reconciled.generation, 4);
   assert.equal(reconciled.comments['1'], comment.updated_at);
+
+  // B11-21: Outage (known=false) + stale non-empty cursor + initialize_baseline=true MUST fail closed
+  // and NEVER queue a duplicate pending webhook!
+  const outageRetry = structuredClone(staleRestoredSnapshot);
+  assert.throws(
+    () => prepareNextDelivery(outageRetry, issue, [comment], () => {}, {
+      allowBaselineInit: true,
+      authoritativeGeneration: { known: false, maxGeneration: 0, reason: 'api-503' },
+    }),
+    /refusing delivery or recovery on restored cursor/i
+  );
+  assert.equal(outageRetry.pending, undefined, 'Outage + stale cursor + initialize_baseline must never queue a pending webhook');
 });
