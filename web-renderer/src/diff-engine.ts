@@ -20,7 +20,7 @@ export interface CharDiff {
  * never monopolize the renderer thread synchronously (W14-13).
  */
 const MAX_LINE_DIFF_EDIT_LENGTH = 1500;
-const MAX_LINE_DIFF_TIMEOUT_MS = 150;
+const MAX_LINE_DIFF_TIMEOUT_MS = 500;
 const MAX_CHAR_DIFF_LINE_LENGTH = 800;
 const MAX_CHAR_DIFF_EDIT_LENGTH = 160;
 const MAX_CHAR_DIFF_TIMEOUT_MS = 30;
