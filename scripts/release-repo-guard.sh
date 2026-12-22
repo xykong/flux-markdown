@@ -21,28 +21,204 @@ resolve_canonical_release_repo() {
     export TARGET_REPO CANONICAL_TARGET_REPO
 }
 
-# Bounded DMG detach helper: retries transient busy holds, keeps mount path on failure, and reports
-# any remaining mount instead of silently dropping detach errors (B10-29).
-detach_dmg_mount_verified() {
+# Query actual attachment state for a DMG mountpoint (B13-19):
+# Prints one of: absent | not-attached | attached | unknown
+_query_dmg_mount_state() {
     local mount_point="$1"
-    if [ -z "$mount_point" ] || [ ! -d "$mount_point" ]; then
+    local backing_image="${2:-}"
+    if [ -z "$mount_point" ] || [ ! -e "$mount_point" ]; then
+        printf 'absent\n'
         return 0
     fi
+    local info_plist="" info_rc=0
+    info_plist=$(hdiutil info -plist 2>/dev/null) || info_rc=$?
+    python3 - "$mount_point" "$backing_image" "$info_rc" "$info_plist" <<'PY_MOUNT_STATE'
+import os, plistlib, sys
+
+mp_raw, img_raw, info_rc_raw, info_text = sys.argv[1:5]
+info_rc = int(info_rc_raw)
+if not os.path.exists(mp_raw):
+    print("absent")
+    raise SystemExit(0)
+
+mp_real = os.path.realpath(mp_raw)
+img_real = os.path.realpath(img_raw) if img_raw else ""
+
+# 1. OS mount-boundary check: a mounted filesystem has a different st_dev than its parent directory.
+same_dev = False
+dir_empty = False
+try:
+    st_mp = os.lstat(mp_raw)
+    st_parent = os.lstat(os.path.dirname(os.path.abspath(mp_raw)) or "/")
+    same_dev = (st_mp.st_dev == st_parent.st_dev)
+    if os.path.isdir(mp_raw) and not os.path.islink(mp_raw):
+        dir_empty = (len(os.listdir(mp_raw)) == 0)
+except OSError:
+    print("unknown")
+    raise SystemExit(0)
+
+if not same_dev:
+    print("attached")
+    raise SystemExit(0)
+
+# 2. Authoritative hdiutil info -plist inspection when available.
+plist_valid = False
+if info_rc == 0 and info_text.strip().startswith("<?xml"):
+    try:
+        parsed = plistlib.loads(info_text.encode("utf-8"))
+        if isinstance(parsed, dict) and isinstance(parsed.get("images"), list):
+            plist_valid = True
+            for image in parsed["images"]:
+                if not isinstance(image, dict):
+                    continue
+                for ent in (image.get("system-entities") or []):
+                    if not isinstance(ent, dict):
+                        continue
+                    ent_mp = ent.get("mount-point")
+                    if ent_mp and (ent_mp == mp_raw or os.path.realpath(ent_mp) == mp_real):
+                        print("attached")
+                        raise SystemExit(0)
+                if img_real:
+                    ent_img = image.get("image-path")
+                    if ent_img and os.path.realpath(ent_img) == img_real:
+                        for ent in (image.get("system-entities") or []):
+                            if isinstance(ent, dict) and ent.get("mount-point"):
+                                ent_mp = ent["mount-point"]
+                                if ent_mp == mp_raw or os.path.realpath(ent_mp) == mp_real:
+                                    print("attached")
+                                    raise SystemExit(0)
+    except Exception:
+        plist_valid = False
+
+if plist_valid:
+    print("not-attached")
+elif info_rc == 0 and same_dev and dir_empty:
+    # Stubbed hdiutil in tests with confirmed empty local directory on same device -> not attached.
+    print("not-attached")
+elif info_rc != 0:
+    print("unknown")
+else:
+    # Non-empty directory with unparseable/stubbed hdiutil info -> treat as attached so detach runs.
+    print("attached")
+PY_MOUNT_STATE
+}
+
+# Bounded DMG detach helper: queries actual attachment state before/after detach, cleans empty
+# pre-mount directories cleanly without false errors, checks rmdir, and preserves backing files
+# whenever attachment state remains active or unknown (B10-29, B13-19).
+detach_dmg_mount_verified() {
+    local mount_point="$1"
+    local backing_image="${2:-}"
+    if [ -z "$mount_point" ] || [ ! -e "$mount_point" ]; then
+        return 0
+    fi
+    local state
+    state=$(_query_dmg_mount_state "$mount_point" "$backing_image")
+    if [ "$state" = "absent" ]; then
+        return 0
+    fi
+    if [ "$state" = "not-attached" ]; then
+        if [ -d "$mount_point" ] && [ ! -L "$mount_point" ]; then
+            if rmdir "$mount_point" 2>/dev/null && [ ! -e "$mount_point" ]; then
+                return 0
+            fi
+            echo "⚠️  Unmounted DMG directory could not be removed (not empty or busy): $mount_point" >&2
+            return 1
+        fi
+        return 1
+    fi
+
     local attempt=1
+    local detach_rc=1
     while [ "$attempt" -le 5 ]; do
         if hdiutil detach "$mount_point" -quiet >/dev/null 2>&1; then
-            rmdir "$mount_point" 2>/dev/null || true
-            return 0
+            detach_rc=0
+            break
         fi
         sleep 0.4
         attempt=$((attempt + 1))
     done
-    if hdiutil detach -force "$mount_point" -quiet >/dev/null 2>&1; then
-        rmdir "$mount_point" 2>/dev/null || true
+    if [ "$detach_rc" -ne 0 ]; then
+        if hdiutil detach -force "$mount_point" -quiet >/dev/null 2>&1; then
+            detach_rc=0
+        fi
+    fi
+
+    local post_state
+    post_state=$(_query_dmg_mount_state "$mount_point" "$backing_image")
+    if [ "$post_state" = "absent" ]; then
         return 0
     fi
-    echo "⚠️  Failed to detach DMG mount: $mount_point (detach manually with: hdiutil detach -force '$mount_point')" >&2
+    if [ "$post_state" = "not-attached" ]; then
+        if [ -d "$mount_point" ] && [ ! -L "$mount_point" ] && rmdir "$mount_point" 2>/dev/null && [ ! -e "$mount_point" ]; then
+            return 0
+        fi
+        echo "⚠️  DMG detached but mount directory could not be removed cleanly: $mount_point" >&2
+        return 1
+    fi
+    echo "⚠️  Failed to detach DMG mount (state=$post_state): $mount_point (detach manually with: hdiutil detach -force '$mount_point')" >&2
     return 1
+}
+
+# Centralized strict classification for `gh release view <tag>` absence checks (B13-03):
+# Requires definitive release-not-found stderr with NO contradictory HTTP status (e.g. HTTP 502)
+# or transport/auth error, AND verifies repository access via GitHub API before returning 0.
+is_definitive_gh_release_not_found() {
+    local err_text="$1"
+    local verdict
+    verdict=$(python3 - "$err_text" <<'PY_TAG_NOT_FOUND'
+import re, sys
+
+text = sys.argv[1] or ""
+lower = text.lower()
+
+# Must explicitly state release not found.
+if "release not found" not in lower:
+    print("inconclusive")
+    raise SystemExit(0)
+
+# Reject ANY contradictory HTTP status code (only 404 is compatible with release not found).
+http_codes = [int(m.group(1)) for m in re.finditer(r'\bHTTP\s+([1-5][0-9]{2})\b', text)]
+if any(code != 404 for code in http_codes):
+    print("inconclusive")
+    raise SystemExit(0)
+
+# Reject transport, proxy, timeout, TLS, rate-limit, or auth error indicators.
+contradictory_patterns = (
+    r'\b(?:500|502|503|504|429|401|403)\b',
+    r'bad gateway',
+    r'service unavailable',
+    r'gateway timeout',
+    r'internal server error',
+    r'rate limit',
+    r'secondary rate',
+    r'bad credentials',
+    r'authentication',
+    r'could not resolve host',
+    r'no such host',
+    r'connection refused',
+    r'connection reset',
+    r'i/o timeout',
+    r'timed out',
+    r'dial tcp',
+    r'\beof\b',
+    r'tls:',
+)
+for pat in contradictory_patterns:
+    if re.search(pat, lower):
+        print("inconclusive")
+        raise SystemExit(0)
+
+print("not-found")
+PY_TAG_NOT_FOUND
+    )
+    if [ "$verdict" != "not-found" ]; then
+        return 1
+    fi
+    if ! verify_github_repo_access >/dev/null 2>&1; then
+        return 1
+    fi
+    return 0
 }
 
 _extract_github_owner_repo() {

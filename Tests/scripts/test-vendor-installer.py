@@ -179,6 +179,7 @@ elif cmd == "delete":
             '    "hasPreUserHasOrdered": has_pre_flag,\n'
             '    "preUserHasOrdered": pre_flag if has_pre_flag else None,\n'
             '    "wroteUserHasOrdered": True,\n'
+            '    "writtenUserHasOrdered": True,\n'
             '}\n'
             'if ledger_path and os.environ.get("FLUX_TEST_OMIT_LEDGER") != "1":\n'
             '    pathlib.Path(ledger_path).write_text(json.dumps(ledger), encoding="utf-8")\n'
@@ -413,10 +414,20 @@ elif cmd == "delete":
             if proc.stderr:
                 proc.stderr.close()
 
+        # B13-04: Because the first installer was SIGKILLed while its detached repair worker was
+        # still alive in its own process group, the pre-exec ownership marker MUST block an
+        # overlapping second install until the surviving worker exits!
         good_src = self.app(self.base / 'src-after-kill', 'recovered')
-        res = self.invoke(good_src, extra_env={'FLUX_INSTALL_LOCK_TIMEOUT': '3'})
+        blocked = self.invoke(good_src, extra_env={'FLUX_INSTALL_LOCK_TIMEOUT': '0.5'})
+        self.assertNotEqual(blocked.returncode, 0, 'Overlapping install must block while SIGKILL-orphaned worker is still active')
+
+        # Release the surviving worker so its process group exits cleanly; next install must now
+        # retire the ownership marker and succeed immediately!
+        never_release.write_text('release', encoding='utf-8')
+        res = self.invoke(good_src, extra_env={'FLUX_INSTALL_LOCK_TIMEOUT': '5'})
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual((self.apps / 'FluxMarkdown.app/Contents/Resources/marker').read_text(), 'recovered')
+        self.assertFalse((self.apps / '.flux-install.unresolved-owner').exists())
 
     def test_failed_fresh_install_leaves_no_application(self):
         source = self.app(self.base / 'source', 'new', True)

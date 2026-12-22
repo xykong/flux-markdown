@@ -61,8 +61,8 @@ MOUNT_DIR=""
 KEEP_WORK_ON_EXIT=0
 cleanup() {
     local detach_ok=true
-    if [ -n "$MOUNT_DIR" ] && [ -d "$MOUNT_DIR" ]; then
-        if detach_dmg_mount_verified "$MOUNT_DIR"; then
+    if [ -n "$MOUNT_DIR" ] && [ -e "$MOUNT_DIR" ]; then
+        if detach_dmg_mount_verified "$MOUNT_DIR" "${DMG_FILE:-}"; then
             MOUNT_DIR=""
         else
             detach_ok=false
@@ -253,7 +253,7 @@ if ! xcrun stapler validate "$APP_PATH" >/dev/null 2>&1 && ! xcrun stapler valid
     exit 1
 fi
 
-detach_dmg_mount_verified "$MOUNT_DIR" || { echo "❌ Failed to detach DMG mount: $MOUNT_DIR" >&2; exit 1; }
+detach_dmg_mount_verified "$MOUNT_DIR" "$DMG_FILE" || { echo "❌ Failed to detach DMG mount: $MOUNT_DIR" >&2; exit 1; }
 MOUNT_DIR=""
 echo "✅ Bundle identity, Developer ID signature, Gatekeeper, and notarization ticket verified"
 

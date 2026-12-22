@@ -36,7 +36,22 @@ KEEP_STAGE_ON_EXIT=false
 UNRESOLVED_CHILD_OWNERSHIP=false
 INITIAL_TARGET_STATE="absent"
 INITIAL_TARGET_ID=""
-CMD_TIMEOUT="${FLUX_INSTALL_CMD_TIMEOUT_SECONDS:-${FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS:-15}}"
+# B13-13: Parse ONE finite positive timeout <= 120s ONCE before staging and share it across
+# every command supervisor (shell, election snapshot/readback/rollback, preference snapshot/writer/rollback).
+RAW_CMD_TIMEOUT="${FLUX_INSTALL_CMD_TIMEOUT_SECONDS:-${FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS:-15}}"
+CMD_TIMEOUT=$(python3 - "$RAW_CMD_TIMEOUT" <<'PY_TIMEOUT'
+import math, sys
+raw = sys.argv[1].strip()
+try:
+    v = float(raw)
+    if math.isfinite(v) and 0 < v <= 120:
+        print(f"{v:g}")
+    else:
+        print("15")
+except ValueError:
+    print("15")
+PY_TIMEOUT
+)
 LOCK_UNRESOLVED_FILE="$APP_DIR/.flux-install.unresolved-owner"
 
 # Record an unresolved process group so subsequent installers wait until group quiescence (B12-08, B12-09).
@@ -49,120 +64,288 @@ mark_unresolved_child_ownership() {
     fi
 }
 
-# Bounded command helper using CLOCK_MONOTONIC for registration/rollback subprocesses (B11-05, B11-06, B12-09).
-# Tracks process-group quiescence independently of leader PID reaping through TERM -> KILL escalation,
-# returning 125 when any member of the owned process group cannot be confirmed dead.
+# Single shared CLOCK_MONOTONIC process-group supervisor used by ALL shell AND Python steps
+# (B11-05, B11-06, B12-09, B13-04, B13-10, B13-11, B13-13, B13-14):
+# - Defers HUP/INT/TERM so group interrupts still stop & reap the owned worker group cleanly.
+# - Persists checked fsynced in-flight ownership BEFORE releasing the worker to exec, retiring
+#   the ownership marker ONLY after confirmed group quiescence.
+# - Checks surviving group members on EVERY normal exit as well as timeouts/interrupts.
+PERL_GROUP_SUPERVISOR='
+use strict;
+use warnings;
+use IO::Handle;
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
+use POSIX qw(:sys_wait_h :errno_h);
+
+my ($timeout, $out_path, $err_path, $unresolved_path, @cmd) = @ARGV;
+$timeout = 15 unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout > 0 && $timeout <= 120;
+
+my $interrupted_sig = 0;
+my %sig_num = (HUP => 1, INT => 2, TERM => 15);
+for my $s (keys %sig_num) {
+    next if defined($SIG{$s}) && $SIG{$s} eq "IGNORE";
+    my $n = $sig_num{$s};
+    $SIG{$s} = sub { $interrupted_sig ||= $n; };
+}
+
+pipe(my $gate_r, my $gate_w) or die "pipe failed: $!\n";
+my $orig_ppid = getppid();
+my $pid = fork();
+die "fork failed: $!\n" unless defined $pid;
+if ($pid == 0) {
+    close($gate_w);
+    POSIX::close(9);
+    POSIX::setpgid(0, 0);
+    $SIG{HUP} = "DEFAULT";
+    $SIG{INT} = "DEFAULT";
+    $SIG{TERM} = "DEFAULT";
+    my $buf = "";
+    my $nread = POSIX::read(fileno($gate_r), $buf, 1);
+    close($gate_r);
+    exit(126) if !defined($nread) || $nread != 1 || $buf ne "G";
+    open(STDOUT, ">", $out_path) or exit 127;
+    if (defined $err_path && length($err_path) && $err_path ne $out_path) {
+        open(STDERR, ">", $err_path) or exit 127;
+    } else {
+        open(STDERR, ">&STDOUT") or exit 127;
+    }
+    exec { $cmd[0] } @cmd;
+    exit 127;
+}
+close($gate_r);
+POSIX::setpgid($pid, $pid);
+
+my $now = sub { clock_gettime(CLOCK_MONOTONIC) };
+my $group_alive = sub {
+    $! = 0;
+    my $res = kill(0, -$pid);
+    return 1 if $res > 0;
+    return 1 if $! == POSIX::EPERM;
+    return 0;
+};
+my $write_atomic_owner = sub {
+    return 1 unless defined $unresolved_path && length($unresolved_path);
+    my $tmp = "$unresolved_path.tmp.$$";
+    open(my $uf, ">", $tmp) or return 0;
+    if (!(print $uf "$pid\n") || !$uf->flush() || !defined($uf->sync())) {
+        close($uf);
+        unlink($tmp);
+        return 0;
+    }
+    if (!close($uf)) {
+        unlink($tmp);
+        return 0;
+    }
+    if (!rename($tmp, $unresolved_path)) {
+        unlink($tmp);
+        return 0;
+    }
+    return 1;
+};
+my $retire_owner = sub {
+    return unless defined $unresolved_path && length($unresolved_path);
+    if (open(my $rf, "<", $unresolved_path)) {
+        my $cur = <$rf>;
+        close($rf);
+        $cur =~ s/^\s+|\s+$//g if defined $cur;
+        unlink($unresolved_path) if defined $cur && $cur eq "$pid";
+    }
+};
+
+if (!$write_atomic_owner->()) {
+    close($gate_w);
+    kill "KILL", -$pid;
+    kill "KILL", $pid;
+    my $kd = $now->() + 2.0;
+    while ($now->() < $kd) {
+        my $w = waitpid($pid, WNOHANG);
+        last if ($w == $pid || $w < 0) && !$group_alive->();
+        sleep 0.02;
+    }
+    exit 125;
+}
+my $nw = POSIX::write(fileno($gate_w), "G", 1);
+close($gate_w);
+if (!defined($nw) || $nw != 1) {
+    kill "KILL", -$pid;
+    kill "KILL", $pid;
+    waitpid($pid, 0);
+    $retire_owner->() if !$group_alive->();
+    exit 125;
+}
+
+my $deadline = $now->() + $timeout;
+my $reaped = 0;
+my $status = 0;
+my $timed_out = 0;
+while (1) {
+    if ($interrupted_sig || getppid() != $orig_ppid) { last; }
+    my $w = waitpid($pid, WNOHANG);
+    if ($w == $pid) { $status = $?; $reaped = 1; last; }
+    if ($w < 0) { $reaped = 1; $status = 1 << 8; last; }
+    if ($now->() >= $deadline) { $timed_out = 1; last; }
+    sleep 0.05;
+}
+
+if (!$reaped) {
+    $SIG{HUP} = "IGNORE";
+    $SIG{INT} = "IGNORE";
+    $SIG{TERM} = "IGNORE";
+    kill "TERM", -$pid;
+    kill "TERM", $pid;
+    my $term_deadline = $now->() + 1.0;
+    while ($now->() < $term_deadline) {
+        if (!$reaped) {
+            my $w = waitpid($pid, WNOHANG);
+            if ($w == $pid) { $status = $?; $reaped = 1; }
+            elsif ($w < 0) { $reaped = 1; }
+        }
+        last if $reaped && !$group_alive->();
+        sleep 0.05;
+    }
+    if (!$reaped || $group_alive->()) {
+        kill "KILL", -$pid;
+        kill "KILL", $pid if !$reaped;
+        my $kill_deadline = $now->() + 5.0;
+        while ($now->() < $kill_deadline) {
+            if (!$reaped) {
+                my $w = waitpid($pid, WNOHANG);
+                if ($w == $pid) { $status = $?; $reaped = 1; }
+                elsif ($w < 0) { $reaped = 1; }
+            }
+            last if $reaped && !$group_alive->();
+            sleep 0.05;
+        }
+    }
+    if (!$reaped || $group_alive->()) {
+        $write_atomic_owner->();
+        exit 125;
+    }
+    $retire_owner->();
+    exit(128 + $interrupted_sig) if $interrupted_sig;
+    exit 124 if $timed_out;
+    exit 143;
+}
+
+if ($group_alive->()) {
+    $SIG{HUP} = "IGNORE";
+    $SIG{INT} = "IGNORE";
+    $SIG{TERM} = "IGNORE";
+    my $grace = $now->() + 0.5;
+    while ($now->() < $grace && $group_alive->()) { sleep 0.02; }
+    if ($group_alive->()) {
+        kill "TERM", -$pid;
+        my $td = $now->() + 1.0;
+        while ($now->() < $td && $group_alive->()) { sleep 0.05; }
+        if ($group_alive->()) {
+            kill "KILL", -$pid;
+            my $kd = $now->() + 5.0;
+            while ($now->() < $kd && $group_alive->()) { sleep 0.05; }
+        }
+        if ($group_alive->()) {
+            $write_atomic_owner->();
+            exit 125;
+        }
+    }
+}
+$retire_owner->();
+exit(128 + $interrupted_sig) if $interrupted_sig;
+if (($status & 127) != 0) {
+    exit(128 + ($status & 127));
+}
+exit($status >> 8);
+'
+export FLUX_INSTALL_PERL_SUPERVISOR="$PERL_GROUP_SUPERVISOR"
+
+# Shared Python snippet delegating every supervised subprocess to PERL_GROUP_SUPERVISOR while
+# deferring HUP/INT/TERM in Python until the Perl supervisor finishes stopping & reaping its group!
+PY_SUPERVISED_RUNNER='
+import math as _m, os as _os, signal as _sig, subprocess as _sp, tempfile as _tf
+
+_PY_INTERRUPTED = 0
+def _py_install_signal_deferral():
+    for _name in ("SIGHUP", "SIGINT", "SIGTERM"):
+        _sn = getattr(_sig, _name, None)
+        if _sn is None:
+            continue
+        if _sig.getsignal(_sn) == _sig.SIG_IGN:
+            continue
+        def _handler(_signum, _frame):
+            global _PY_INTERRUPTED
+            if _PY_INTERRUPTED == 0:
+                _PY_INTERRUPTED = _signum
+        _sig.signal(_sn, _handler)
+
+_py_install_signal_deferral()
+
+def run_supervised_bytes(argv, timeout_val, unresolved_path):
+    perl_src = _os.environ["FLUX_INSTALL_PERL_SUPERVISOR"]
+    t_str = f"{timeout_val:g}" if (_m.isfinite(timeout_val) and 0 < timeout_val <= 120) else "15"
+    out_fd, out_p = _tf.mkstemp(prefix=".flux-sup-out-")
+    err_fd, err_p = _tf.mkstemp(prefix=".flux-sup-err-")
+    _os.close(out_fd)
+    _os.close(err_fd)
+    try:
+        proc = _sp.Popen(
+            ["/usr/bin/perl", "-e", perl_src, "--", t_str, out_p, err_p, unresolved_path, *argv],
+            close_fds=True,
+        )
+        while True:
+            try:
+                rc = proc.wait()
+                break
+            except KeyboardInterrupt:
+                continue
+        with open(out_p, "rb") as _fo:
+            out_b = _fo.read()
+        with open(err_p, "rb") as _fe:
+            err_b = _fe.read()
+        if rc == 125:
+            return (125, out_b, err_b)
+        if _PY_INTERRUPTED and rc == 0:
+            rc = 128 + _PY_INTERRUPTED
+        return (rc, out_b, err_b)
+    finally:
+        for _p in (out_p, err_p):
+            try:
+                _os.unlink(_p)
+            except OSError:
+                pass
+'
+export FLUX_INSTALL_PY_RUNNER="$PY_SUPERVISED_RUNNER"
+
 run_bounded_cmd() {
     local out_file="$1"
     shift
     local rc=0
-    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h,:errno_h -e '
-        my ($timeout, $out_path, $unresolved_path, @cmd) = @ARGV;
-        $timeout = 15 unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout > 0 && $timeout <= 120;
-        my $orig_ppid = getppid();
-        my $pid = fork();
-        die "fork failed: $!\n" unless defined $pid;
-        if ($pid == 0) {
-            POSIX::close(9);
-            POSIX::setpgid(0, 0);
-            open(STDOUT, ">", $out_path) or exit 127;
-            open(STDERR, ">&STDOUT") or exit 127;
-            exec { $cmd[0] } @cmd;
-            exit 127;
-        }
-        POSIX::setpgid($pid, $pid);
-        my $now = sub { clock_gettime(CLOCK_MONOTONIC) };
-        my $group_alive = sub {
-            $! = 0;
-            my $res = kill(0, -$pid);
-            return 1 if $res > 0;
-            return 1 if $! == POSIX::EPERM;
-            return 0;
-        };
-        my $deadline = $now->() + $timeout;
-        my $reaped = 0;
-        my $status = 0;
-        while ($now->() < $deadline) {
-            if (getppid() != $orig_ppid) { last; }
-            my $w = waitpid($pid, WNOHANG);
-            if ($w == $pid) { $status = $?; $reaped = 1; last; }
-            if ($w < 0) { $reaped = 1; $status = 1 << 8; last; }
-            sleep 0.05;
-        }
-        if (!$reaped) {
-            kill "TERM", -$pid;
-            kill "TERM", $pid;
-            my $term_deadline = $now->() + 1.0;
-            while ($now->() < $term_deadline) {
-                if (!$reaped) {
-                    my $w = waitpid($pid, WNOHANG);
-                    if ($w == $pid) { $status = $?; $reaped = 1; }
-                    elsif ($w < 0) { $reaped = 1; }
-                }
-                last if $reaped && !$group_alive->();
-                sleep 0.05;
-            }
-            if (!$reaped || $group_alive->()) {
-                kill "KILL", -$pid;
-                kill "KILL", $pid if !$reaped;
-                my $kill_deadline = $now->() + 5.0;
-                while ($now->() < $kill_deadline) {
-                    if (!$reaped) {
-                        my $w = waitpid($pid, WNOHANG);
-                        if ($w == $pid) { $status = $?; $reaped = 1; }
-                        elsif ($w < 0) { $reaped = 1; }
-                    }
-                    last if $reaped && !$group_alive->();
-                    sleep 0.05;
-                }
-            }
-            if (!$reaped || $group_alive->()) {
-                if (defined $unresolved_path && length($unresolved_path)) {
-                    if (open(my $uf, ">", "$unresolved_path.tmp.$$")) {
-                        print $uf "$pid\n";
-                        close($uf);
-                        rename("$unresolved_path.tmp.$$", $unresolved_path);
-                    }
-                }
-                exit 125;
-            }
-            exit 124;
-        }
-        # Leader exited within budget; if stray group descendants still linger, wait briefly then kill group.
-        if ($group_alive->()) {
-            my $grace = $now->() + 0.5;
-            while ($now->() < $grace && $group_alive->()) { sleep 0.02; }
-            if ($group_alive->()) {
-                kill "TERM", -$pid;
-                my $td = $now->() + 1.0;
-                while ($now->() < $td && $group_alive->()) { sleep 0.05; }
-                if ($group_alive->()) {
-                    kill "KILL", -$pid;
-                    my $kd = $now->() + 5.0;
-                    while ($now->() < $kd && $group_alive->()) { sleep 0.05; }
-                }
-                if ($group_alive->()) {
-                    if (defined $unresolved_path && length($unresolved_path)) {
-                        if (open(my $uf, ">", "$unresolved_path.tmp.$$")) {
-                            print $uf "$pid\n";
-                            close($uf);
-                            rename("$unresolved_path.tmp.$$", $unresolved_path);
-                        }
-                    }
-                    exit 125;
-                }
-            }
-        }
-        if (($status & 127) != 0) {
-            exit(128 + ($status & 127));
-        }
-        exit($status >> 8);
-    ' "$CMD_TIMEOUT" "$out_file" "$LOCK_UNRESOLVED_FILE" "$@" || rc=$?
+    /usr/bin/perl -e "$PERL_GROUP_SUPERVISOR" -- "$CMD_TIMEOUT" "$out_file" "$out_file" "$LOCK_UNRESOLVED_FILE" "$@" || rc=$?
     if [ "$rc" -eq 125 ]; then
         UNRESOLVED_CHILD_OWNERSHIP=true
         KEEP_STAGE_ON_EXIT=true
     fi
     return "$rc"
+}
+
+validate_staged_nested_identifiers() {
+    local bundle_path="$1"
+    if ! validate_flux_bundle_at_path "$bundle_path"; then
+        echo "❌ Refusing staged bundle at $bundle_path: host CFBundleIdentifier is not com.xykong.Markdown." >&2
+        return 1
+    fi
+    local ext_plist="$bundle_path/Contents/PlugIns/MarkdownPreview.appex/Contents/Info.plist"
+    local xpc_plist="$bundle_path/Contents/PlugIns/MarkdownPreview.appex/Contents/XPCServices/FluxMarkdownSearchLauncher.xpc/Contents/Info.plist"
+    local ext_id="" xpc_id=""
+    ext_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$ext_plist" 2>/dev/null || true)
+    if [ "$ext_id" != "com.xykong.Markdown.QuickLook" ]; then
+        echo "❌ Refusing staged bundle at $bundle_path: MarkdownPreview.appex CFBundleIdentifier=${ext_id:-unknown} (expected com.xykong.Markdown.QuickLook)." >&2
+        return 1
+    fi
+    xpc_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$xpc_plist" 2>/dev/null || true)
+    if [ "$xpc_id" != "com.xykong.Markdown.SearchLauncher" ]; then
+        echo "❌ Refusing staged bundle at $bundle_path: FluxMarkdownSearchLauncher.xpc CFBundleIdentifier=${xpc_id:-unknown} (expected com.xykong.Markdown.SearchLauncher)." >&2
+        return 1
+    fi
+    return 0
 }
 
 validate_flux_bundle_at_path() {
@@ -225,73 +408,21 @@ snapshot_ql_election() {
     local rc=0
     python3 - "$PLUGINKIT_BIN" "$TARGET_APP" "$out_json" "$CMD_TIMEOUT" "$LOCK_UNRESOLVED_FILE" <<'PY' || rc=$?
 from __future__ import annotations
-
-import errno, json, os, re, signal, subprocess, sys, time
+import json, math, os, re, sys
 from pathlib import Path
+exec(os.environ["FLUX_INSTALL_PY_RUNNER"], globals())
 
 pluginkit_bin, target_app, out_path, timeout_raw, unresolved_path = sys.argv[1:6]
-try:
-    timeout = float(timeout_raw)
-    if not (0 < timeout <= 120):
-        timeout = 15.0
-except Exception:
-    timeout = 15.0
-
+timeout = float(timeout_raw)
 expected_ext = str(Path(target_app) / "Contents/PlugIns/MarkdownPreview.appex")
 expected_norm = os.path.normpath(expected_ext)
 expected_canon = os.path.realpath(expected_ext)
 target_id = "com.xykong.Markdown.QuickLook"
 id_re = re.compile(r'^\s*([+\-!?])?\s*' + re.escape(target_id) + r'(?=$|\(|\s)')
 
-def group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
 def run_bounded(args: list[str]) -> tuple[int, str, str]:
-    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-    try:
-        out, err = proc.communicate(timeout=timeout)
-        if group_alive(proc.pid):
-            for sig, grace in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 5.0)):
-                try:
-                    os.killpg(proc.pid, sig)
-                except ProcessLookupError:
-                    break
-                dl = time.monotonic() + grace
-                while time.monotonic() < dl and group_alive(proc.pid):
-                    time.sleep(0.05)
-                if not group_alive(proc.pid):
-                    break
-            if group_alive(proc.pid):
-                Path(unresolved_path).write_text(f"{proc.pid}\n", encoding="utf-8")
-                return (125, "", "unresolved group ownership")
-        return (proc.returncode, out, err)
-    except subprocess.TimeoutExpired:
-        for sig, grace in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 5.0)):
-            try:
-                os.killpg(proc.pid, sig)
-            except ProcessLookupError:
-                pass
-            dl = time.monotonic() + grace
-            while time.monotonic() < dl:
-                if proc.poll() is not None and not group_alive(proc.pid):
-                    break
-                time.sleep(0.05)
-            if proc.poll() is not None and not group_alive(proc.pid):
-                break
-        if proc.poll() is None or group_alive(proc.pid):
-            Path(unresolved_path).write_text(f"{proc.pid}\n", encoding="utf-8")
-            return (125, "", "unresolved child ownership")
-        try:
-            proc.communicate(timeout=0.5)
-        except Exception:
-            pass
-        return (124, "", "timeout")
+    c, ob, eb = run_supervised_bytes(args, timeout, unresolved_path)
+    return (c, ob.decode("utf-8", "replace"), eb.decode("utf-8", "replace"))
 
 def extract_path(line: str) -> str | None:
     m = re.search(r'(?:^|\s)(/.*)$', line.rstrip())
@@ -382,61 +513,20 @@ verify_ql_election_enabled() {
     local rc=0
     python3 - "$PLUGINKIT_BIN" "$TARGET_APP" "$CMD_TIMEOUT" "$LOCK_UNRESOLVED_FILE" <<'PY' || rc=$?
 from __future__ import annotations
-
-import os, re, signal, subprocess, sys, time
+import os, re, sys
 from pathlib import Path
+exec(os.environ["FLUX_INSTALL_PY_RUNNER"], globals())
 
 pluginkit_bin, target_app, timeout_raw, unresolved_path = sys.argv[1:5]
-try:
-    timeout = float(timeout_raw)
-    if not (0 < timeout <= 120):
-        timeout = 15.0
-except Exception:
-    timeout = 15.0
-
+timeout = float(timeout_raw)
 expected_ext = str(Path(target_app) / "Contents/PlugIns/MarkdownPreview.appex")
 expected_norm = os.path.normpath(expected_ext)
 expected_canon = os.path.realpath(expected_ext)
 target_id = "com.xykong.Markdown.QuickLook"
 id_re = re.compile(r'^\s*([+\-!?])?\s*' + re.escape(target_id) + r'(?=$|\(|\s)')
 
-def group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-proc = subprocess.Popen([pluginkit_bin, "-m", "-A", "-D", "-v", "-i", target_id], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-try:
-    stdout, stderr = proc.communicate(timeout=timeout)
-    rc = proc.returncode
-except subprocess.TimeoutExpired:
-    for sig, grace in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 5.0)):
-        try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            pass
-        dl = time.monotonic() + grace
-        while time.monotonic() < dl:
-            if proc.poll() is not None and not group_alive(proc.pid):
-                break
-            time.sleep(0.05)
-        if proc.poll() is not None and not group_alive(proc.pid):
-            break
-    if proc.poll() is None or group_alive(proc.pid):
-        Path(unresolved_path).write_text(f"{proc.pid}\n", encoding="utf-8")
-        rc = 125
-    else:
-        try:
-            proc.communicate(timeout=0.5)
-        except Exception:
-            pass
-        rc = 124
-    stdout, stderr = "", "timeout"
-
+rc, stdout_b, _ = run_supervised_bytes([pluginkit_bin, "-m", "-A", "-D", "-v", "-i", target_id], timeout, unresolved_path)
+stdout = stdout_b.decode("utf-8", "replace")
 if rc != 0:
     sys.stderr.write(f"❌ Failed to verify Quick Look extension election readback (rc={rc}).\n")
     raise SystemExit(rc)
@@ -482,18 +572,12 @@ restore_ql_election() {
     local rc=0
     python3 - "$PLUGINKIT_BIN" "$TARGET_APP" "$marker_json" "$CMD_TIMEOUT" "$LOCK_UNRESOLVED_FILE" <<'PY' || rc=$?
 from __future__ import annotations
-
-import json, os, re, signal, subprocess, sys, time
+import json, os, re, sys
 from pathlib import Path
+exec(os.environ["FLUX_INSTALL_PY_RUNNER"], globals())
 
 pluginkit_bin, target_app, marker_path, timeout_raw, unresolved_path = sys.argv[1:6]
-try:
-    timeout = float(timeout_raw)
-    if not (0 < timeout <= 120):
-        timeout = 15.0
-except Exception:
-    timeout = 15.0
-
+timeout = float(timeout_raw)
 expected_ext = str(Path(target_app) / "Contents/PlugIns/MarkdownPreview.appex")
 expected_norm = os.path.normpath(expected_ext)
 expected_canon = os.path.realpath(expected_ext)
@@ -517,41 +601,9 @@ def matches_prior(state: str) -> bool:
         return state in ("default", "absent")
     return state == "disabled"
 
-def group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
 def run_bounded(args: list[str]) -> tuple[int, str, str]:
-    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-    try:
-        out, err = proc.communicate(timeout=timeout)
-        return (proc.returncode, out, err)
-    except subprocess.TimeoutExpired:
-        for sig, grace in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 5.0)):
-            try:
-                os.killpg(proc.pid, sig)
-            except ProcessLookupError:
-                pass
-            dl = time.monotonic() + grace
-            while time.monotonic() < dl:
-                if proc.poll() is not None and not group_alive(proc.pid):
-                    break
-                time.sleep(0.05)
-            if proc.poll() is not None and not group_alive(proc.pid):
-                break
-        if proc.poll() is None or group_alive(proc.pid):
-            Path(unresolved_path).write_text(f"{proc.pid}\n", encoding="utf-8")
-            return (125, "", "unresolved child ownership")
-        try:
-            proc.communicate(timeout=0.5)
-        except Exception:
-            pass
-        return (124, "", "timeout")
+    c, ob, eb = run_supervised_bytes(args, timeout, unresolved_path)
+    return (c, ob.decode("utf-8", "replace"), eb.decode("utf-8", "replace"))
 
 def query_state() -> tuple[int, str]:
     rc, stdout, _ = run_bounded([pluginkit_bin, "-m", "-A", "-D", "-v", "-i", target_id])
@@ -643,24 +695,40 @@ acquire_install_lock() {
         return 1
     fi
     LOCK_ACQUIRED=true
-    # Gate against any prior unresolved child process group before starting a new install (B12-08, B12-09).
-    if [ -f "$LOCK_UNRESOLVED_FILE" ]; then
+    # Gate against any prior unresolved child process group AND fail closed on invalid/unreadable
+    # ownership markers before starting a new install (B12-08, B12-09, B13-11).
+    if [ -e "$LOCK_UNRESOLVED_FILE" ] || [ -L "$LOCK_UNRESOLVED_FILE" ]; then
+        if [ -L "$LOCK_UNRESOLVED_FILE" ] || [ ! -f "$LOCK_UNRESOLVED_FILE" ]; then
+            echo "❌ Invalid installer ownership marker $LOCK_UNRESOLVED_FILE; resolve manually before retrying." >&2
+            release_install_lock
+            return 1
+        fi
         if ! /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:errno_h -e '
             my ($path, $timeout) = @ARGV;
-            open(my $fh, "<", $path) or exit 0;
-            my $pgid = <$fh>; close($fh);
+            open(my $fh, "<", $path) or do {
+                warn "Unreadable installer ownership marker $path ($!); refusing overlapping install.\n";
+                exit 2;
+            };
+            my $pgid = do { local $/; <$fh> };
+            close($fh);
             $pgid =~ s/^\s+|\s+$//g if defined $pgid;
-            exit 0 unless defined $pgid && $pgid =~ /^\d+$/ && $pgid > 0;
+            if (!defined($pgid) || $pgid !~ /^\d+$/ || $pgid <= 0) {
+                warn "Corrupt or empty installer ownership marker $path; verify no helper is running and remove it explicitly.\n";
+                exit 2;
+            }
             my $dl = clock_gettime(CLOCK_MONOTONIC) + $timeout;
             while (1) {
                 $! = 0;
                 my $alive = kill(0, -$pgid) > 0 || $! == POSIX::EPERM;
-                if (!$alive) { unlink($path); exit 0; }
+                if (!$alive) {
+                    unlink($path) or do { warn "Could not remove retired ownership marker $path: $!\n"; exit 2; };
+                    exit 0;
+                }
                 exit 1 if clock_gettime(CLOCK_MONOTONIC) >= $dl;
                 sleep 0.05;
             }
-        ' "$LOCK_UNRESOLVED_FILE" "$LOCK_TIMEOUT"; then
-            echo "❌ A previous installer helper process group is still running; refusing overlapping install." >&2
+        ' -- "$LOCK_UNRESOLVED_FILE" "$LOCK_TIMEOUT"; then
+            echo "❌ A previous installer helper ownership marker ($LOCK_UNRESOLVED_FILE) is active or invalid; refusing overlapping install." >&2
             release_install_lock
             return 1
         fi
@@ -683,67 +751,15 @@ snapshot_ql_keys() {
     local rc=0
     python3 - "$DEFAULTS_BIN" "$out_json" "$CMD_TIMEOUT" "$LOCK_UNRESOLVED_FILE" <<'PY' || rc=$?
 from __future__ import annotations
-
-import json, os, plistlib, signal, subprocess, sys, time
+import json, os, plistlib, sys
 from pathlib import Path
+exec(os.environ["FLUX_INSTALL_PY_RUNNER"], globals())
 
 defaults_bin, out_path, timeout_raw, unresolved_path = sys.argv[1:5]
-try:
-    timeout = float(timeout_raw)
-    if not (0 < timeout <= 120):
-        timeout = 15.0
-except Exception:
-    timeout = 15.0
-
-def group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+timeout = float(timeout_raw)
 
 def run_bounded_bytes(args: list[str]) -> tuple[int, bytes, bytes]:
-    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-    try:
-        out, err = proc.communicate(timeout=timeout)
-        if group_alive(proc.pid):
-            for sig, grace in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 5.0)):
-                try:
-                    os.killpg(proc.pid, sig)
-                except ProcessLookupError:
-                    break
-                dl = time.monotonic() + grace
-                while time.monotonic() < dl and group_alive(proc.pid):
-                    time.sleep(0.05)
-                if not group_alive(proc.pid):
-                    break
-            if group_alive(proc.pid):
-                Path(unresolved_path).write_text(f"{proc.pid}\n", encoding="utf-8")
-                return (125, b"", b"unresolved group ownership")
-        return (proc.returncode, out, err)
-    except subprocess.TimeoutExpired:
-        for sig, grace in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 5.0)):
-            try:
-                os.killpg(proc.pid, sig)
-            except ProcessLookupError:
-                pass
-            dl = time.monotonic() + grace
-            while time.monotonic() < dl:
-                if proc.poll() is not None and not group_alive(proc.pid):
-                    break
-                time.sleep(0.05)
-            if proc.poll() is not None and not group_alive(proc.pid):
-                break
-        if proc.poll() is None or group_alive(proc.pid):
-            Path(unresolved_path).write_text(f"{proc.pid}\n", encoding="utf-8")
-            return (125, b"", b"unresolved child ownership")
-        try:
-            proc.communicate(timeout=0.5)
-        except Exception:
-            pass
-        return (124, b"", b"timeout")
+    return run_supervised_bytes(args, timeout, unresolved_path)
 
 domain = "com.apple.preferences.extensions.QuickLook"
 res_rc, res_out, res_err = run_bounded_bytes([defaults_bin, "export", domain, "-"])
@@ -819,17 +835,12 @@ restore_ql_keys() {
     local rc=0
     python3 - "$DEFAULTS_BIN" "$snap_json" "$journal_json" "$CMD_TIMEOUT" "$LOCK_UNRESOLVED_FILE" <<'PY' || rc=$?
 from __future__ import annotations
-
-import json, os, plistlib, signal, subprocess, sys, time
+import json, os, plistlib, sys
 from pathlib import Path
+exec(os.environ["FLUX_INSTALL_PY_RUNNER"], globals())
 
 defaults_bin, snap_path, journal_path, timeout_raw, unresolved_path = sys.argv[1:6]
-try:
-    timeout = float(timeout_raw)
-    if not (0 < timeout <= 120):
-        timeout = 15.0
-except Exception:
-    timeout = 15.0
+timeout = float(timeout_raw)
 
 domain = "com.apple.preferences.extensions.QuickLook"
 snap = json.loads(Path(snap_path).read_text(encoding="utf-8"))
@@ -850,55 +861,44 @@ if journal is None and snap.get("state") not in ("ok", "absent"):
     sys.stderr.write("⚠️  Quick Look preference rollback refused: initial snapshot was incomplete.\n")
     raise SystemExit(1)
 
-def group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+# B13-09: Strictly validate the entire Quick Look journal BEFORE issuing ANY preference write or
+# deletion. Require actual booleans, typed written values for every recorded write, and typed prior
+# values whenever hasPre* is true. Permit deletion ONLY when hasPre* is explicitly False!
+if isinstance(journal, dict):
+    w_ord = journal.get("wroteDisplayOrder")
+    w_flg = journal.get("wroteUserHasOrdered")
+    if type(w_ord) is not bool or type(w_flg) is not bool:
+        sys.stderr.write("⚠️  Incomplete Quick Look preference journal: wroteDisplayOrder/wroteUserHasOrdered must be booleans; refusing mutation.\n")
+        raise SystemExit(1)
+    if w_ord:
+        wr_ord = journal.get("writtenDisplayOrder")
+        hp_ord = journal.get("hasPreDisplayOrder")
+        pr_ord = journal.get("preDisplayOrder")
+        if not isinstance(wr_ord, list) or not all(isinstance(x, str) for x in wr_ord):
+            sys.stderr.write("⚠️  Incomplete Quick Look preference journal: missing/invalid writtenDisplayOrder; refusing mutation.\n")
+            raise SystemExit(1)
+        if type(hp_ord) is not bool:
+            sys.stderr.write("⚠️  Incomplete Quick Look preference journal: hasPreDisplayOrder must be boolean; refusing mutation.\n")
+            raise SystemExit(1)
+        if hp_ord and (not isinstance(pr_ord, list) or not all(isinstance(x, str) for x in pr_ord)):
+            sys.stderr.write("⚠️  Incomplete Quick Look preference journal: hasPreDisplayOrder=true requires strict string list preDisplayOrder; refusing mutation.\n")
+            raise SystemExit(1)
+    if w_flg:
+        wr_flg = journal.get("writtenUserHasOrdered")
+        hp_flg = journal.get("hasPreUserHasOrdered")
+        pr_flg = journal.get("preUserHasOrdered")
+        if type(wr_flg) is not bool:
+            sys.stderr.write("⚠️  Incomplete Quick Look preference journal: missing/invalid writtenUserHasOrdered; refusing mutation.\n")
+            raise SystemExit(1)
+        if type(hp_flg) is not bool:
+            sys.stderr.write("⚠️  Incomplete Quick Look preference journal: hasPreUserHasOrdered must be boolean; refusing mutation.\n")
+            raise SystemExit(1)
+        if hp_flg and type(pr_flg) is not bool:
+            sys.stderr.write("⚠️  Incomplete Quick Look preference journal: hasPreUserHasOrdered=true requires boolean preUserHasOrdered; refusing mutation.\n")
+            raise SystemExit(1)
 
 def run_bounded_bytes(args: list[str]) -> tuple[int, bytes, bytes]:
-    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-    try:
-        out, err = proc.communicate(timeout=timeout)
-        if group_alive(proc.pid):
-            for sig, grace in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 5.0)):
-                try:
-                    os.killpg(proc.pid, sig)
-                except ProcessLookupError:
-                    break
-                dl = time.monotonic() + grace
-                while time.monotonic() < dl and group_alive(proc.pid):
-                    time.sleep(0.05)
-                if not group_alive(proc.pid):
-                    break
-            if group_alive(proc.pid):
-                Path(unresolved_path).write_text(f"{proc.pid}\n", encoding="utf-8")
-                return (125, b"", b"unresolved group ownership")
-        return (proc.returncode, out, err)
-    except subprocess.TimeoutExpired:
-        for sig, grace in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 5.0)):
-            try:
-                os.killpg(proc.pid, sig)
-            except ProcessLookupError:
-                pass
-            dl = time.monotonic() + grace
-            while time.monotonic() < dl:
-                if proc.poll() is not None and not group_alive(proc.pid):
-                    break
-                time.sleep(0.05)
-            if proc.poll() is not None and not group_alive(proc.pid):
-                break
-        if proc.poll() is None or group_alive(proc.pid):
-            Path(unresolved_path).write_text(f"{proc.pid}\n", encoding="utf-8")
-            return (125, b"", b"unresolved child ownership")
-        try:
-            proc.communicate(timeout=0.5)
-        except Exception:
-            pass
-        return (124, b"", b"timeout")
+    return run_supervised_bytes(args, timeout, unresolved_path)
 
 def export_live() -> tuple[str, dict | None]:
     rc, stdout, stderr = run_bounded_bytes([defaults_bin, "export", domain, "-"])
@@ -1058,7 +1058,18 @@ cleanup() {
     fi
     if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
         if [ "$INSTALL_COMPLETED" != true ]; then
-            if { [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; } && [ -n "$STAGED_OBJECT_ID" ]; then
+            # B13-05: Skip public isolation when the private staged bundle is still in place
+            # (placement never occurred), and check live dev:ino == STAGED_OBJECT_ID before moving!
+            if [ ! -e "$STAGE_DIR/FluxMarkdown.app" ] && [ ! -L "$STAGE_DIR/FluxMarkdown.app" ] && { [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; } && [ -n "$STAGED_OBJECT_ID" ]; then
+                local pre_iso_id
+                pre_iso_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
+                if [ "$pre_iso_id" != "$STAGED_OBJECT_ID" ]; then
+                    if [ -e "$STAGE_DIR/previous.app" ] || [ -L "$STAGE_DIR/previous.app" ] || [ "$PLACED" = true ]; then
+                        keep_stage=true
+                        can_restore_previous=false
+                        echo "⚠️  $TARGET_APP ownership changed before rollback deletion (${pre_iso_id:-absent} != $STAGED_OBJECT_ID); leaving current target untouched and preserving backup at $STAGE_DIR/previous.app" >&2
+                    fi
+                else
                 # B12-04: Move current public path into a private rollback slot via RENAME_EXCL and
                 # verify the moved object matches STAGED_OBJECT_ID BEFORE any recursive deletion!
                 local rollback_slot="$STAGE_DIR/rollback-target.app"
@@ -1105,9 +1116,11 @@ PY_RESTORE_INTERVENING
                     can_restore_previous=false
                     echo "⚠️  Could not isolate $TARGET_APP into private rollback slot; leaving current target untouched and preserving backup at $STAGE_DIR/previous.app" >&2
                 fi
+                fi
             fi
             # Decouple preserving diagnostic files (`keep_stage`) from restoring `previous.app` (B7-13),
-            # and restore using atomic RENAME_EXCL + dev:ino verification (B7-18).
+            # restore using atomic RENAME_EXCL + dev:ino verification (B7-18), AND re-register restored
+            # host & extension with bounded helpers before checking election (B13-07).
             if [ "$can_restore_previous" = true ] && { [ -e "$STAGE_DIR/previous.app" ] || [ -L "$STAGE_DIR/previous.app" ]; }; then
                 if [ ! -e "$TARGET_APP" ] && [ ! -L "$TARGET_APP" ]; then
                     local prev_id restored_id
@@ -1128,7 +1141,40 @@ PY_RESTORE_EXCL
                     then
                         restored_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
                         if [ -n "$prev_id" ] && [ "$restored_id" = "$prev_id" ]; then
-                            echo "⚠️  Installation failed; previous $TARGET_APP restored." >&2
+                            local rereg_ok=true
+                            if [ "$UNRESOLVED_CHILD_OWNERSHIP" = true ]; then
+                                rereg_ok=false
+                                keep_stage=true
+                                echo "⚠️  Skipped restored LaunchServices/Quick Look re-registration because a previous helper has unresolved child ownership." >&2
+                            elif [ -d "$TARGET_APP/Contents/PlugIns/MarkdownPreview.appex" ]; then
+                                local rereg_ls_out="$STAGE_DIR/rereg-ls.out" rereg_pk_out="$STAGE_DIR/rereg-pk.out"
+                                local rereg_ls_rc=0 rereg_pk_rc=0
+                                run_bounded_cmd "$rereg_ls_out" "$LSREGISTER_BIN" -f "$TARGET_APP" || rereg_ls_rc=$?
+                                if [ "$rereg_ls_rc" -eq 0 ]; then
+                                    rm -f "$rereg_ls_out" || true
+                                else
+                                    rereg_ok=false
+                                    keep_stage=true
+                                    if [ "$rereg_ls_rc" -eq 125 ]; then UNRESOLVED_CHILD_OWNERSHIP=true; fi
+                                    echo "⚠️  Restored LaunchServices registration failed (rc=$rereg_ls_rc); failure log preserved at $rereg_ls_out" >&2
+                                fi
+                                if [ "$UNRESOLVED_CHILD_OWNERSHIP" != true ]; then
+                                    run_bounded_cmd "$rereg_pk_out" "$PLUGINKIT_BIN" -a "$TARGET_APP/Contents/PlugIns/MarkdownPreview.appex" || rereg_pk_rc=$?
+                                    if [ "$rereg_pk_rc" -eq 0 ]; then
+                                        rm -f "$rereg_pk_out" || true
+                                    else
+                                        rereg_ok=false
+                                        keep_stage=true
+                                        if [ "$rereg_pk_rc" -eq 125 ]; then UNRESOLVED_CHILD_OWNERSHIP=true; fi
+                                        echo "⚠️  Restored Quick Look plugin re-registration failed (rc=$rereg_pk_rc); failure log preserved at $rereg_pk_out" >&2
+                                    fi
+                                fi
+                            fi
+                            if [ "$rereg_ok" = true ]; then
+                                echo "⚠️  Installation failed; previous $TARGET_APP restored and re-registered." >&2
+                            else
+                                echo "⚠️  Installation failed; previous $TARGET_APP restored on disk, but re-registration recovery was incomplete (see warnings above)." >&2
+                            fi
                         else
                             keep_stage=true
                             echo "⚠️  Restored $TARGET_APP identity mismatch ($restored_id != $prev_id)." >&2
@@ -1239,6 +1285,8 @@ snapshot_ql_keys "$QL_PREFS_SNAPSHOT"
 
 INSTALLED_APP_PATH="$STAGE_DIR/FluxMarkdown.app"
 /usr/bin/ditto "$APP_PATH" "$INSTALLED_APP_PATH"
+# B13-06: Verify staged host bundle ID AND both nested extension/XPC identifiers BEFORE moving any existing app!
+validate_staged_nested_identifiers "$INSTALLED_APP_PATH"
 
 if [ "$INSTALL_MODE" = "development" ]; then
     APP_ENTITLEMENTS="$PROJECT_ROOT/Sources/Markdown/Markdown.entitlements"
@@ -1383,80 +1431,23 @@ PRIORITY_OK=false
 PRIORITY_RC=0
 python3 - "$DEFAULTS_BIN" "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" "$CMD_TIMEOUT" "$LOCK_UNRESOLVED_FILE" <<'PY' || PRIORITY_RC=$?
 from __future__ import annotations
-
-import json, os, plistlib, signal, subprocess, sys, tempfile, time
+import json, os, plistlib, sys, tempfile
 from pathlib import Path
+exec(os.environ["FLUX_INSTALL_PY_RUNNER"], globals())
 
 defaults_bin, snap_path, write_marker, timeout_raw, unresolved_path = sys.argv[1:6]
-try:
-    cmd_timeout = max(1.0, float(timeout_raw))
-except ValueError:
-    cmd_timeout = 10.0
+# B13-13: Use the exact unified finite timeout parsed before staging (0 < t <= 120, honoring fractional limits).
+cmd_timeout = float(timeout_raw)
 domain = "com.apple.preferences.extensions.QuickLook"
 target = "com.xykong.Markdown.QuickLook"
 snap = json.loads(Path(snap_path).read_text(encoding="utf-8"))
 
-def group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
 def run_bounded_bytes(argv: list[str]) -> tuple[int, bytes, bytes]:
-    proc = subprocess.Popen(
-        argv,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
-    try:
-        out, err = proc.communicate(timeout=cmd_timeout)
-        if group_alive(proc.pid):
-            for sig, grace in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 5.0)):
-                try:
-                    os.killpg(proc.pid, sig)
-                except ProcessLookupError:
-                    break
-                dl = time.monotonic() + grace
-                while time.monotonic() < dl and group_alive(proc.pid):
-                    time.sleep(0.05)
-                if not group_alive(proc.pid):
-                    break
-            if group_alive(proc.pid):
-                Path(unresolved_path).write_text(f"{proc.pid}\n", encoding="utf-8")
-                sys.stderr.write(f"❌ Quick Look priority command left surviving process-group member (pgid={proc.pid}): {argv!r}\n")
-                raise SystemExit(125)
-        return proc.returncode, out, err
-    except subprocess.TimeoutExpired:
-        for sig, grace in ((signal.SIGTERM, 1.5), (signal.SIGKILL, 5.0)):
-            try:
-                os.killpg(proc.pid, sig)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                try:
-                    proc.send_signal(sig)
-                except OSError:
-                    pass
-            deadline = time.monotonic() + grace
-            while time.monotonic() < deadline:
-                if proc.poll() is not None and not group_alive(proc.pid):
-                    break
-                time.sleep(0.05)
-            if proc.poll() is not None and not group_alive(proc.pid):
-                break
-        if proc.poll() is None or group_alive(proc.pid):
-            Path(unresolved_path).write_text(f"{proc.pid}\n", encoding="utf-8")
-            sys.stderr.write(f"❌ Timed-out Quick Look priority command could not be reaped cleanly (pgid={proc.pid}): {argv!r}\n")
-            raise SystemExit(125)
-        try:
-            proc.communicate(timeout=0.5)
-        except Exception:
-            pass
-        return 124, b"", b"timeout"
+    rc, out, err = run_supervised_bytes(argv, cmd_timeout, unresolved_path)
+    if rc == 125:
+        sys.stderr.write(f"❌ Quick Look priority command left unresolved child ownership: {argv!r}\n")
+        raise SystemExit(125)
+    return rc, out, err
 
 def write_journal_atomic(path_str: str, payload: dict) -> None:
     target_path = Path(path_str)
@@ -1574,9 +1565,11 @@ QLM_CACHE_OUT="$STAGE_DIR/qlmanage-cache.out"
 run_bounded_cmd "$QLM_CACHE_OUT" qlmanage -r cache
 rm -f "$QLM_CACHE_OUT" || true
 
-# 6. Launch app once to complete system registration
+# 6. Launch app once to complete system registration (supervised with bounded group helper, B13-14)
 echo "🚀 Launching application to complete registration..."
-open -g "$TARGET_APP" --args --register-only
+OPEN_REG_OUT="$STAGE_DIR/open-register.out"
+run_bounded_cmd "$OPEN_REG_OUT" open -g "$TARGET_APP" --args --register-only
+rm -f "$OPEN_REG_OUT" || true
 sleep 2
 
 # Re-verify target object identity before committing and discarding backup (P2-01).
@@ -1595,19 +1588,33 @@ if [ "$KEEP_STAGE_ON_EXIT" = false ] && [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR"
     STAGE_DIR=""
 fi
 
-# 7. Post-commit: set as default handler for .md files (isolated private temp dir if falling back to Swift)
+# 7. Post-commit: set as default handler for .md files (all commands supervised with bounded group
+# helper so a stalled duti/swift helper never holds FD 9 indefinitely, B13-14).
 echo "🔗 Setting as default handler for Markdown files..."
 BUNDLE_ID="com.xykong.Markdown"
 DEFAULT_HANDLER_OK=true
 
 if command -v duti >/dev/null 2>&1; then
     echo "   Using duti to set default associations..."
+    SWIFT_TMP_DIR=$(umask 077 && mktemp -d)
+    DUTI_OUT="$SWIFT_TMP_DIR/duti.out"
     for uti in net.daringfireball.markdown .md .markdown .mdown; do
-        if ! duti -s "$BUNDLE_ID" "$uti" all; then
-            echo "   ⚠️  duti failed for $uti" >&2
+        DUTI_RC=0
+        run_bounded_cmd "$DUTI_OUT" duti -s "$BUNDLE_ID" "$uti" all || DUTI_RC=$?
+        if [ "$DUTI_RC" -ne 0 ]; then
+            if [ "$DUTI_RC" -eq 124 ]; then
+                echo "   ⚠️  duti timed out for $uti (incomplete default association)" >&2
+            elif [ "$DUTI_RC" -eq 125 ]; then
+                echo "   ⚠️  duti left unresolved child ownership for $uti; skipping remaining association writes" >&2
+                DEFAULT_HANDLER_OK=false
+                break
+            else
+                echo "   ⚠️  duti failed for $uti (rc=$DUTI_RC)" >&2
+            fi
             DEFAULT_HANDLER_OK=false
         fi
     done
+    rm -f "$DUTI_OUT" || true
     if [ "$DEFAULT_HANDLER_OK" = true ]; then
         echo "   ✓ Default associations set via duti"
     fi
@@ -1615,6 +1622,7 @@ else
     echo "   Using Swift LaunchServices API (duti not available)..."
     SWIFT_TMP_DIR=$(umask 077 && mktemp -d)
     SWIFT_HELPER="$SWIFT_TMP_DIR/set_default_handler.swift"
+    SWIFT_OUT="$SWIFT_TMP_DIR/set_default_handler.out"
     cat << 'EOF' > "$SWIFT_HELPER"
 import Foundation
 import CoreServices
@@ -1640,9 +1648,18 @@ for type in types {
 }
 exit(allSuccess ? 0 : 1)
 EOF
-    if ! swift "$SWIFT_HELPER"; then
+    SWIFT_RC=0
+    run_bounded_cmd "$SWIFT_OUT" swift "$SWIFT_HELPER" || SWIFT_RC=$?
+    [ -s "$SWIFT_OUT" ] && cat "$SWIFT_OUT"
+    if [ "$SWIFT_RC" -ne 0 ]; then
         DEFAULT_HANDLER_OK=false
-        echo "   ⚠️  Automatic default app setting failed." >&2
+        if [ "$SWIFT_RC" -eq 124 ]; then
+            echo "   ⚠️  Automatic default app setting timed out (incomplete)." >&2
+        elif [ "$SWIFT_RC" -eq 125 ]; then
+            echo "   ⚠️  Automatic default app setting left unresolved child ownership." >&2
+        else
+            echo "   ⚠️  Automatic default app setting failed (rc=$SWIFT_RC)." >&2
+        fi
         echo "   📝 You can set it manually or install duti: brew install duti" >&2
     fi
 fi

@@ -65,30 +65,91 @@ if [ "$VERSION_ARG_PROVIDED" -eq 1 ]; then
     fi
 fi
 
-if [ -z "$DMG_PATH" ]; then
-    if [ -f "build/artifacts/release-manifest-v${VERSION}.json" ]; then
-        DMG_PATH=$(python3 - "build/artifacts/release-manifest-v${VERSION}.json" <<'PY'
-import json, sys
+# B13-23: Resolve the same manifest candidates as publish-release.sh (both versioned manifest and
+# latest-only release-manifest.json), failing closed on unreadable, mismatched, or digestless manifests!
+MANIFEST_DMG_META=$(python3 - "$VERSION" "${DMG_PATH:-}" "${FLUX_EXPECTED_DMG_SHA256:-}" <<'PY_HB_MF'
+import json, re, shlex, sys
 from pathlib import Path
-m = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
-dp = m.get('dmg_path')
-if not dp:
-    for k in (m.get('sha256') or {}).keys():
-        if k.endswith('.dmg'):
-            dp = k
-            break
-print(dp or '')
-PY
+
+version, explicit_dmg, explicit_sha = sys.argv[1:4]
+art_dir = Path("build/artifacts")
+versioned_mf = art_dir / f"release-manifest-v{version}.json"
+latest_mf = art_dir / "release-manifest.json"
+
+def load_matching_manifest(path: Path, *, required_version_match: bool):
+    if not (path.exists() or path.is_symlink()):
+        return None
+    if path.is_symlink() or not path.is_file():
+        sys.exit(f"❌ Error: Invalid release manifest entry {path}; refusing Homebrew cask update.")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("manifest root is not a JSON object")
+    except Exception as exc:
+        sys.exit(f"❌ Error: Unreadable release manifest {path} ({exc}); refusing Homebrew cask update.")
+    mver = str(data.get("version") or "").strip()
+    if mver != version:
+        if required_version_match:
+            sys.exit(f"❌ Error: Versioned manifest {path} version ({mver!r}) does not match {version}.")
+        return None
+    return data
+
+v_data = load_matching_manifest(versioned_mf, required_version_match=True)
+l_data = load_matching_manifest(latest_mf, required_version_match=False)
+
+if v_data is not None and l_data is not None and v_data != l_data:
+    sys.exit(
+        f"❌ Error: Shared {latest_mf} disagrees with {versioned_mf} for v{version}; refusing ambiguous Homebrew cask update."
+    )
+
+chosen = v_data if v_data is not None else l_data
+resolved_dmg = explicit_dmg
+resolved_sha = explicit_sha
+
+if chosen is not None:
+    sha_map = chosen.get("sha256")
+    if not isinstance(sha_map, dict):
+        sys.exit(f"❌ Error: Matching release manifest for v{version} lacks a valid sha256 map; refusing cask update.")
+    dmg_entries = [(k, v) for k, v in sha_map.items() if isinstance(k, str) and k.endswith(".dmg")]
+    bound_dmg = chosen.get("dmg_path")
+    if bound_dmg is not None and not isinstance(bound_dmg, str):
+        sys.exit(f"❌ Error: Matching release manifest for v{version} has invalid dmg_path; refusing cask update.")
+    if bound_dmg:
+        bound_sha = sha_map.get(bound_dmg)
+        if not (isinstance(bound_sha, str) and re.fullmatch(r"[0-9a-f]{64}", bound_sha)):
+            sys.exit(
+                f"❌ Error: Matching release manifest for v{version} binds dmg_path={bound_dmg!r} without a valid 64-hex SHA-256; refusing cask update."
+            )
+    else:
+        if len(dmg_entries) != 1:
+            sys.exit(
+                f"❌ Error: Matching release manifest for v{version} has ambiguous/missing DMG digest entries ({len(dmg_entries)}); refusing cask update."
+            )
+        bound_dmg, bound_sha = dmg_entries[0]
+        if not (isinstance(bound_sha, str) and re.fullmatch(r"[0-9a-f]{64}", bound_sha)):
+            sys.exit(
+                f"❌ Error: Matching release manifest for v{version} has invalid DMG SHA-256 ({bound_sha!r}); refusing cask update."
+            )
+    if not resolved_dmg:
+        resolved_dmg = bound_dmg
+    if resolved_sha and resolved_sha != bound_sha:
+        sys.exit(
+            f"❌ Error: FLUX_EXPECTED_DMG_SHA256 ({resolved_sha}) disagrees with matching release manifest digest ({bound_sha}); refusing cask update."
         )
-    fi
-    if [ -z "$DMG_PATH" ]; then
-        if [ -f "build/artifacts/v${VERSION}/FluxMarkdown.dmg" ]; then
-            DMG_PATH="build/artifacts/v${VERSION}/FluxMarkdown.dmg"
-        else
-            DMG_PATH="build/artifacts/FluxMarkdown.dmg"
-        fi
-    fi
-fi
+    if not resolved_sha:
+        resolved_sha = bound_sha
+
+if not resolved_dmg:
+    if (art_dir / f"v{version}/FluxMarkdown.dmg").is_file():
+        resolved_dmg = str(art_dir / f"v{version}/FluxMarkdown.dmg")
+    else:
+        resolved_dmg = "build/artifacts/FluxMarkdown.dmg"
+
+print(f"DMG_PATH={shlex.quote(resolved_dmg)}")
+print(f"MANIFEST_BOUND_DMG_SHA={shlex.quote(resolved_sha)}")
+PY_HB_MF
+)
+eval "$MANIFEST_DMG_META"
 
 if [ ! -f "$DMG_PATH" ]; then
     echo "❌ Error: DMG not found at $DMG_PATH" >&2
@@ -126,14 +187,14 @@ release_tap_lock() {
 
 unmount_dmg() {
     local detach_ok=true
-    if [ -n "${verify_mount:-}" ] && [ -d "$verify_mount" ]; then
-        if detach_dmg_mount_verified "$verify_mount"; then
+    if [ -n "${verify_mount:-}" ] && [ -e "$verify_mount" ]; then
+        if detach_dmg_mount_verified "$verify_mount" "${DMG_SNAPSHOT:-}"; then
             verify_mount=""
         else
             detach_ok=false
         fi
     fi
-    # Remove snapshot ONLY after detach is confirmed so an active mount never loses its backing file (B10-29).
+    # Remove snapshot ONLY after detach is confirmed so an active mount never loses its backing file (B10-29, B13-19).
     if [ "$detach_ok" = true ] && [ -n "${DMG_SNAPSHOT_DIR:-}" ] && [ -d "$DMG_SNAPSHOT_DIR" ]; then
         rm -rf "$DMG_SNAPSHOT_DIR" 2>/dev/null || true
         DMG_SNAPSHOT_DIR=""
@@ -213,24 +274,7 @@ if ! [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
     echo "❌ Error: Failed to calculate valid 64-hex SHA256 for $DMG_SNAPSHOT (got: '$SHA256')" >&2
     exit 1
 fi
-EXPECTED_DMG_SHA="${FLUX_EXPECTED_DMG_SHA256:-}"
-if [ -z "$EXPECTED_DMG_SHA" ] && [ -f "build/artifacts/release-manifest-v${VERSION}.json" ]; then
-    EXPECTED_DMG_SHA=$(python3 - "build/artifacts/release-manifest-v${VERSION}.json" "$DMG_PATH" <<'PY'
-import json, sys
-from pathlib import Path
-m = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
-sha = m.get('sha256') or {}
-dp = m.get('dmg_path') or sys.argv[2]
-val = sha.get(dp) or sha.get('build/artifacts/FluxMarkdown.dmg', '')
-if not val:
-    for k, v in sha.items():
-        if k.endswith('.dmg'):
-            val = v
-            break
-print(val)
-PY
-    )
-fi
+EXPECTED_DMG_SHA="${MANIFEST_BOUND_DMG_SHA:-${FLUX_EXPECTED_DMG_SHA256:-}}"
 if [ -n "$EXPECTED_DMG_SHA" ] && [ "$SHA256" != "$EXPECTED_DMG_SHA" ]; then
     echo "❌ Error: DMG snapshot SHA-256 ($SHA256) does not match frozen release SHA-256 ($EXPECTED_DMG_SHA); refusing cask update." >&2
     exit 1

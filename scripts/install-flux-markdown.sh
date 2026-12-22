@@ -105,117 +105,217 @@ verify_replaceable_target() {
     return 0
 }
 
-# Bounded command helper using CLOCK_MONOTONIC: tracks BOTH leader PID reaping AND full
-# process-group quiescence through SIGTERM -> SIGKILL escalation, returning 125 and persisting
-# unresolved-ownership state whenever any process-group member survives (B10-17, B11-05, B11-06, B12-08, B12-09).
+# Bounded command helper using CLOCK_MONOTONIC:
+# - Defers HUP/INT/TERM inside the supervisor so a group-wide interrupt still stops & reaps the
+#   owned worker process group before exiting (B13-04).
+# - Persists a checked, fsynced in-flight ownership record BEFORE releasing the worker to exec,
+#   and retires it ONLY after confirmed process-group quiescence (B13-04, B13-11).
+# - Tracks BOTH leader PID reaping AND full process-group quiescence through SIGTERM -> SIGKILL
+#   escalation, returning 125 whenever any process-group member survives (B10-17, B11-05, B11-06, B12-08, B12-09).
+PERL_GROUP_SUPERVISOR='
+use strict;
+use warnings;
+use IO::Handle;
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
+use POSIX qw(:sys_wait_h :errno_h);
+
+my ($timeout, $out_path, $err_path, $unresolved_path, $marker_path, @cmd) = @ARGV;
+$timeout = 15 unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout > 0 && $timeout <= 120;
+
+my $interrupted_sig = 0;
+my %sig_num = (HUP => 1, INT => 2, TERM => 15);
+for my $s (keys %sig_num) {
+    next if defined($SIG{$s}) && $SIG{$s} eq "IGNORE";
+    my $n = $sig_num{$s};
+    $SIG{$s} = sub { $interrupted_sig ||= $n; };
+}
+
+pipe(my $gate_r, my $gate_w) or die "pipe failed: $!\n";
+my $orig_ppid = getppid();
+my $pid = fork();
+die "fork failed: $!\n" unless defined $pid;
+if ($pid == 0) {
+    close($gate_w);
+    POSIX::close(9);
+    POSIX::setpgid(0, 0);
+    $SIG{HUP} = "DEFAULT";
+    $SIG{INT} = "DEFAULT";
+    $SIG{TERM} = "DEFAULT";
+    my $buf = "";
+    my $nread = POSIX::read(fileno($gate_r), $buf, 1);
+    close($gate_r);
+    exit(126) if !defined($nread) || $nread != 1 || $buf ne "G";
+    open(STDOUT, ">", $out_path) or exit 127;
+    if (defined $err_path && length($err_path) && $err_path ne $out_path) {
+        open(STDERR, ">", $err_path) or exit 127;
+    } else {
+        open(STDERR, ">&STDOUT") or exit 127;
+    }
+    exec { $cmd[0] } @cmd;
+    exit 127;
+}
+close($gate_r);
+POSIX::setpgid($pid, $pid);
+
+my $now = sub { clock_gettime(CLOCK_MONOTONIC) };
+my $group_alive = sub {
+    $! = 0;
+    my $res = kill(0, -$pid);
+    return 1 if $res > 0;
+    return 1 if $! == POSIX::EPERM;
+    return 0;
+};
+my $write_atomic_owner = sub {
+    my ($path) = @_;
+    return 1 unless defined $path && length($path);
+    my $tmp = "$path.tmp.$$";
+    open(my $uf, ">", $tmp) or return 0;
+    if (!(print $uf "$pid\n") || !$uf->flush() || !defined($uf->sync())) {
+        close($uf);
+        unlink($tmp);
+        return 0;
+    }
+    if (!close($uf)) {
+        unlink($tmp);
+        return 0;
+    }
+    if (!rename($tmp, $path)) {
+        unlink($tmp);
+        return 0;
+    }
+    return 1;
+};
+my $retire_owner = sub {
+    return unless defined $unresolved_path && length($unresolved_path);
+    if (open(my $rf, "<", $unresolved_path)) {
+        my $cur = <$rf>;
+        close($rf);
+        $cur =~ s/^\s+|\s+$//g if defined $cur;
+        unlink($unresolved_path) if defined $cur && $cur eq "$pid";
+    }
+};
+my $mark_unresolved_extra = sub {
+    if (defined $marker_path && length($marker_path)) {
+        $write_atomic_owner->($marker_path);
+    }
+    if (defined $unresolved_path && length($unresolved_path)) {
+        $write_atomic_owner->($unresolved_path);
+    }
+};
+
+# Checked prerequisite: persist in-flight group ownership BEFORE releasing child to exec!
+if (!$write_atomic_owner->($unresolved_path)) {
+    close($gate_w);
+    kill "KILL", -$pid;
+    kill "KILL", $pid;
+    my $kd = $now->() + 2.0;
+    while ($now->() < $kd) {
+        my $w = waitpid($pid, WNOHANG);
+        last if ($w == $pid || $w < 0) && !$group_alive->();
+        sleep 0.02;
+    }
+    $mark_unresolved_extra->();
+    exit 125;
+}
+my $nw = POSIX::write(fileno($gate_w), "G", 1);
+close($gate_w);
+if (!defined($nw) || $nw != 1) {
+    kill "KILL", -$pid;
+    kill "KILL", $pid;
+    waitpid($pid, 0);
+    $retire_owner->() if !$group_alive->();
+    exit 125;
+}
+
+my $deadline = $now->() + $timeout;
+my $reaped = 0;
+my $status = 0;
+my $timed_out = 0;
+while (1) {
+    if ($interrupted_sig || getppid() != $orig_ppid) { last; }
+    my $w = waitpid($pid, WNOHANG);
+    if ($w == $pid) { $status = $?; $reaped = 1; last; }
+    if ($w < 0) { $reaped = 1; $status = 1 << 8; last; }
+    if ($now->() >= $deadline) { $timed_out = 1; last; }
+    sleep 0.05;
+}
+
+if (!$reaped) {
+    $SIG{HUP} = "IGNORE";
+    $SIG{INT} = "IGNORE";
+    $SIG{TERM} = "IGNORE";
+    kill "TERM", -$pid;
+    kill "TERM", $pid;
+    my $term_deadline = $now->() + 1.0;
+    while ($now->() < $term_deadline) {
+        if (!$reaped) {
+            my $w = waitpid($pid, WNOHANG);
+            if ($w == $pid) { $status = $?; $reaped = 1; }
+            elsif ($w < 0) { $reaped = 1; }
+        }
+        last if $reaped && !$group_alive->();
+        sleep 0.05;
+    }
+    if (!$reaped || $group_alive->()) {
+        kill "KILL", -$pid;
+        kill "KILL", $pid if !$reaped;
+        my $kill_deadline = $now->() + 5.0;
+        while ($now->() < $kill_deadline) {
+            if (!$reaped) {
+                my $w = waitpid($pid, WNOHANG);
+                if ($w == $pid) { $status = $?; $reaped = 1; }
+                elsif ($w < 0) { $reaped = 1; }
+            }
+            last if $reaped && !$group_alive->();
+            sleep 0.05;
+        }
+    }
+    if (!$reaped || $group_alive->()) {
+        $mark_unresolved_extra->();
+        exit 125;
+    }
+    $retire_owner->();
+    exit(128 + $interrupted_sig) if $interrupted_sig;
+    exit 124 if $timed_out;
+    exit 143;
+}
+
+if ($group_alive->()) {
+    $SIG{HUP} = "IGNORE";
+    $SIG{INT} = "IGNORE";
+    $SIG{TERM} = "IGNORE";
+    my $grace = $now->() + 0.5;
+    while ($now->() < $grace && $group_alive->()) { sleep 0.02; }
+    if ($group_alive->()) {
+        kill "TERM", -$pid;
+        my $td = $now->() + 1.0;
+        while ($now->() < $td && $group_alive->()) { sleep 0.05; }
+        if ($group_alive->()) {
+            kill "KILL", -$pid;
+            my $kd = $now->() + 5.0;
+            while ($now->() < $kd && $group_alive->()) { sleep 0.05; }
+        }
+        if ($group_alive->()) {
+            $mark_unresolved_extra->();
+            exit 125;
+        }
+    }
+}
+$retire_owner->();
+exit(128 + $interrupted_sig) if $interrupted_sig;
+if (($status & 127) != 0) {
+    exit(128 + ($status & 127));
+}
+exit($status >> 8);
+'
+
 run_bounded_cmd_streams() {
     local timeout_sec="${FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS:-15}"
     local out_file="$1"
     local err_file="$2"
     shift 2
     local rc=0
-    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h,:errno_h -e '
-        my ($timeout, $out_path, $err_path, $unresolved_path, @cmd) = @ARGV;
-        $timeout = 15 unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout > 0 && $timeout <= 120;
-        my $orig_ppid = getppid();
-        my $pid = fork();
-        die "fork failed: $!\n" unless defined $pid;
-        if ($pid == 0) {
-            POSIX::close(9);
-            POSIX::setpgid(0, 0);
-            open(STDOUT, ">", $out_path) or exit 127;
-            if (defined $err_path && length($err_path) && $err_path ne $out_path) {
-                open(STDERR, ">", $err_path) or exit 127;
-            } else {
-                open(STDERR, ">&STDOUT") or exit 127;
-            }
-            exec { $cmd[0] } @cmd;
-            exit 127;
-        }
-        POSIX::setpgid($pid, $pid);
-        my $now = sub { clock_gettime(CLOCK_MONOTONIC) };
-        my $group_alive = sub {
-            $! = 0;
-            my $res = kill(0, -$pid);
-            return 1 if $res > 0;
-            return 1 if $! == POSIX::EPERM;
-            return 0;
-        };
-        my $record_unresolved = sub {
-            if (defined $unresolved_path && length($unresolved_path)) {
-                if (open(my $uf, ">", "$unresolved_path.tmp.$$")) {
-                    print $uf "$pid\n";
-                    close($uf);
-                    rename("$unresolved_path.tmp.$$", $unresolved_path);
-                }
-            }
-        };
-        my $deadline = $now->() + $timeout;
-        my $reaped = 0;
-        my $status = 0;
-        while ($now->() < $deadline) {
-            if (getppid() != $orig_ppid) { last; }
-            my $w = waitpid($pid, WNOHANG);
-            if ($w == $pid) { $status = $?; $reaped = 1; last; }
-            if ($w < 0) { $reaped = 1; $status = 1 << 8; last; }
-            sleep 0.05;
-        }
-        if (!$reaped) {
-            kill "TERM", -$pid;
-            kill "TERM", $pid;
-            my $term_deadline = $now->() + 1.0;
-            while ($now->() < $term_deadline) {
-                if (!$reaped) {
-                    my $w = waitpid($pid, WNOHANG);
-                    if ($w == $pid) { $status = $?; $reaped = 1; }
-                    elsif ($w < 0) { $reaped = 1; }
-                }
-                last if $reaped && !$group_alive->();
-                sleep 0.05;
-            }
-            if (!$reaped || $group_alive->()) {
-                kill "KILL", -$pid;
-                kill "KILL", $pid if !$reaped;
-                my $kill_deadline = $now->() + 5.0;
-                while ($now->() < $kill_deadline) {
-                    if (!$reaped) {
-                        my $w = waitpid($pid, WNOHANG);
-                        if ($w == $pid) { $status = $?; $reaped = 1; }
-                        elsif ($w < 0) { $reaped = 1; }
-                    }
-                    last if $reaped && !$group_alive->();
-                    sleep 0.05;
-                }
-            }
-            if (!$reaped || $group_alive->()) {
-                $record_unresolved->();
-                exit 125;
-            }
-            exit 124;
-        }
-        if ($group_alive->()) {
-            my $grace = $now->() + 0.5;
-            while ($now->() < $grace && $group_alive->()) { sleep 0.02; }
-            if ($group_alive->()) {
-                kill "TERM", -$pid;
-                my $td = $now->() + 1.0;
-                while ($now->() < $td && $group_alive->()) { sleep 0.05; }
-                if ($group_alive->()) {
-                    kill "KILL", -$pid;
-                    my $kd = $now->() + 5.0;
-                    while ($now->() < $kd && $group_alive->()) { sleep 0.05; }
-                }
-                if ($group_alive->()) {
-                    $record_unresolved->();
-                    exit 125;
-                }
-            }
-        }
-        if (($status & 127) != 0) {
-            exit(128 + ($status & 127));
-        }
-        exit($status >> 8);
-    ' "$timeout_sec" "$out_file" "$err_file" "$lock_unresolved_file" "$@" || rc=$?
+    /usr/bin/perl -e "$PERL_GROUP_SUPERVISOR" -- "$timeout_sec" "$out_file" "$err_file" "$lock_unresolved_file" "" "$@" || rc=$?
     if [ "$rc" -eq 125 ]; then
         unresolved_child_ownership=true
         keep_work_on_exit=true
@@ -261,7 +361,7 @@ parse_ql_election_output() {
         my @keys = keys %states;
         if (@keys > 1) { print "ambiguous"; exit 0; }
         print $keys[0];
-    ' "$output" "$expected_ext"
+    ' -- "$output" "$expected_ext"
 }
 
 snapshot_ql_election() {
@@ -297,15 +397,22 @@ function run(argv) {
     if (!d || d.isNil()) return 'corrupt';
     var j = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding)));
     if (!j || typeof j !== 'object') return 'corrupt';
-    var validPrior = (j.priorPluginElection === 'disabled' || j.priorPluginElection === 'default');
+    var validPrior = (j.priorPluginElection === 'disabled' || j.priorPluginElection === 'default' || j.priorPluginElection === 'absent');
+    var mappedPrior = (j.priorPluginElection === 'disabled') ? 'disabled' : 'default';
     var st = j.pluginElectionRollbackState;
     if (typeof st === 'string') {
         if (st === 'retired' || st === 'not-needed') {
             if (j.wrotePluginElection === true && st === 'not-needed') return 'unknown';
             return 'retired';
         }
+        if (st === 'retired-ledger-failed') {
+            // H13-22: Native helper verified election rollback before ledger retirement write failed;
+            // re-verify live state against prior election (no-op if already restored).
+            if (j.wrotePluginElection === true && validPrior) return 'wrote:' + mappedPrior;
+            return 'unknown';
+        }
         if (st === 'pending') {
-            if (j.wrotePluginElection === true && validPrior) return 'wrote:' + j.priorPluginElection;
+            if (j.wrotePluginElection === true && validPrior) return 'wrote:' + mappedPrior;
             return 'unknown';
         }
         if (st === 'unknown') return 'unknown';
@@ -313,7 +420,7 @@ function run(argv) {
     }
     if (typeof st === 'undefined' && typeof j.wrotePluginElection === 'undefined') return 'retired';
     if (j.wrotePluginElection === false) return 'retired';
-    if (j.wrotePluginElection === true && validPrior) return 'wrote:' + j.priorPluginElection;
+    if (j.wrotePluginElection === true && validPrior) return 'wrote:' + mappedPrior;
     return 'unknown';
 }
 JXA_ELEC
@@ -418,23 +525,40 @@ acquire_lock() {
         return 1
     fi
     lock_acquired=true
-    if [ -f "$lock_unresolved_file" ]; then
+    # B13-11: Treat any existing but symlinked, unreadable, empty, or malformed unresolved-owner
+    # marker as unresolved (fail closed) instead of allowing a competing install to proceed!
+    if [ -e "$lock_unresolved_file" ] || [ -L "$lock_unresolved_file" ]; then
+        if [ -L "$lock_unresolved_file" ] || [ ! -f "$lock_unresolved_file" ]; then
+            printf 'Invalid installer ownership marker %s; resolve manually before retrying.\n' "$lock_unresolved_file" >&2
+            release_lock
+            return 1
+        fi
         if ! /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:errno_h -e '
             my ($path, $timeout) = @ARGV;
-            open(my $fh, "<", $path) or exit 0;
-            my $pgid = <$fh>; close($fh);
+            open(my $fh, "<", $path) or do {
+                warn "Unreadable installer ownership marker $path ($!); refusing overlapping install.\n";
+                exit 2;
+            };
+            my $pgid = do { local $/; <$fh> };
+            close($fh);
             $pgid =~ s/^\s+|\s+$//g if defined $pgid;
-            exit 0 unless defined $pgid && $pgid =~ /^\d+$/ && $pgid > 0;
+            if (!defined($pgid) || $pgid !~ /^\d+$/ || $pgid <= 0) {
+                warn "Corrupt or empty installer ownership marker $path; verify no helper is running and remove it explicitly.\n";
+                exit 2;
+            }
             my $dl = clock_gettime(CLOCK_MONOTONIC) + $timeout;
             while (1) {
                 $! = 0;
                 my $alive = kill(0, -$pgid) > 0 || $! == POSIX::EPERM;
-                if (!$alive) { unlink($path); exit 0; }
+                if (!$alive) {
+                    unlink($path) or do { warn "Could not remove retired ownership marker $path: $!\n"; exit 2; };
+                    exit 0;
+                }
                 exit 1 if clock_gettime(CLOCK_MONOTONIC) >= $dl;
                 sleep 0.05;
             }
-        ' "$lock_unresolved_file" "$lock_timeout"; then
-            printf 'Previous installer helper process group is still active; refusing overlapping install.\n' >&2
+        ' -- "$lock_unresolved_file" "$lock_timeout"; then
+            printf 'Previous installer helper ownership marker (%s) is active or invalid; refusing overlapping install.\n' "$lock_unresolved_file" >&2
             release_lock
             return 1
         fi
@@ -575,14 +699,48 @@ restore_ql_keys_if_changed() {
         local unresolved_marker="$work/.unresolved-child-ownership"
         rm -f "$unresolved_marker" || true
         local jxa_rc=0
-        /usr/bin/osascript -l JavaScript - "$defaults_bin" "$ql_domain" "$ledger_file" "$work/ql-ledger-live.plist" "$work/ql-ledger-verify.plist" "$unresolved_marker" "$lock_unresolved_file" <<'JXA_LEDGER' || jxa_rc=$?
+        /usr/bin/osascript -l JavaScript - "$defaults_bin" "$ql_domain" "$ledger_file" "$work/ql-ledger-live.plist" "$work/ql-ledger-verify.plist" "$unresolved_marker" "$lock_unresolved_file" "$PERL_GROUP_SUPERVISOR" <<'JXA_LEDGER' || jxa_rc=$?
 ObjC.import('Foundation');
 function run(argv) {
-    var defaultsBin = argv[0], domain = argv[1], ledgerPath = argv[2], livePath = argv[3], verifyPath = argv[4], unresolvedMarker = argv[5], lockUnresolvedPath = argv[6];
+    var defaultsBin = argv[0], domain = argv[1], ledgerPath = argv[2], livePath = argv[3], verifyPath = argv[4], unresolvedMarker = argv[5], lockUnresolvedPath = argv[6], perlSupervisor = argv[7];
     var fm = $.NSFileManager.defaultManager;
     var ledgerData = $.NSData.dataWithContentsOfFile(ledgerPath);
     if (!ledgerData || ledgerData.isNil()) throw Error('Could not read change ledger');
     var ledger = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(ledgerData, $.NSUTF8StringEncoding)));
+    if (!ledger || typeof ledger !== 'object' || Array.isArray(ledger)) throw Error('Invalid change ledger root');
+    function isStrictStringArray(v) {
+        if (!Array.isArray(v)) return false;
+        for (var i = 0; i < v.length; i++) if (typeof v[i] !== 'string') return false;
+        return true;
+    }
+    // B13-09: Strictly validate the entire Quick Look ledger BEFORE issuing ANY preference write
+    // or deletion. Permit deletion ONLY when hasPre* === false is explicitly proven; reject
+    // missing/mistyped written* or pre* fields without touching live defaults.
+    if (typeof ledger.wroteDisplayOrder !== 'boolean' || typeof ledger.wroteUserHasOrdered !== 'boolean') {
+        throw Error('Incomplete Quick Look change ledger: wroteDisplayOrder/wroteUserHasOrdered must be booleans');
+    }
+    if (ledger.wroteDisplayOrder) {
+        if (!isStrictStringArray(ledger.writtenDisplayOrder)) {
+            throw Error('Incomplete Quick Look change ledger: missing or invalid writtenDisplayOrder');
+        }
+        if (typeof ledger.hasPreDisplayOrder !== 'boolean') {
+            throw Error('Incomplete Quick Look change ledger: hasPreDisplayOrder must be boolean');
+        }
+        if (ledger.hasPreDisplayOrder && !isStrictStringArray(ledger.preDisplayOrder)) {
+            throw Error('Incomplete Quick Look change ledger: hasPreDisplayOrder=true requires strict string array preDisplayOrder');
+        }
+    }
+    if (ledger.wroteUserHasOrdered) {
+        if (typeof ledger.writtenUserHasOrdered !== 'boolean') {
+            throw Error('Incomplete Quick Look change ledger: missing or invalid writtenUserHasOrdered');
+        }
+        if (typeof ledger.hasPreUserHasOrdered !== 'boolean') {
+            throw Error('Incomplete Quick Look change ledger: hasPreUserHasOrdered must be boolean');
+        }
+        if (ledger.hasPreUserHasOrdered && typeof ledger.preUserHasOrdered !== 'boolean') {
+            throw Error('Incomplete Quick Look change ledger: hasPreUserHasOrdered=true requires boolean preUserHasOrdered');
+        }
+    }
     function arraysEq(a, b) {
         if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
         for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
@@ -598,29 +756,6 @@ function run(argv) {
             cmdTimeoutSec = parsedTimeout;
         }
     }
-    // Delegate execution to Perl process-group supervisor so non-leader group members are tracked
-    // through TERM -> KILL escalation and unresolved ownership always maps to shell exit 125 (B12-08, B12-09).
-    var perlSupervisor = [
-        'use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);',
-        'use POSIX qw(:sys_wait_h :errno_h);',
-        'my ($timeout, $out_path, $err_path, $marker_path, $lock_unres, @cmd) = @ARGV;',
-        'my $pid = fork(); die "fork failed: $!\n" unless defined $pid;',
-        'if ($pid == 0) { POSIX::setpgid(0, 0); open(STDOUT, ">", $out_path) or exit 127; open(STDERR, ">", $err_path) or exit 127; exec { $cmd[0] } @cmd; exit 127; }',
-        'POSIX::setpgid($pid, $pid);',
-        'my $now = sub { clock_gettime(CLOCK_MONOTONIC) };',
-        'my $ga = sub { $! = 0; my $r = kill(0, -$pid); return 1 if $r > 0 || $! == POSIX::EPERM; return 0; };',
-        'my $mark = sub { for my $p ($marker_path, $lock_unres) { next unless defined $p && length($p); if (open(my $f, ">", "$p.tmp.$$")) { print $f "$pid\n"; close($f); rename("$p.tmp.$$", $p); } } };',
-        'my $dl = $now->() + $timeout; my ($reaped, $st) = (0, 0);',
-        'while ($now->() < $dl) { my $w = waitpid($pid, WNOHANG); if ($w == $pid) { $st = $?; $reaped = 1; last; } if ($w < 0) { $reaped = 1; $st = 1<<8; last; } sleep 0.05; }',
-        'if (!$reaped) {',
-        '  kill "TERM", -$pid; kill "TERM", $pid; my $td = $now->() + 1.0;',
-        '  while ($now->() < $td) { if (!$reaped) { my $w = waitpid($pid, WNOHANG); if ($w == $pid) { $st = $?; $reaped = 1; } elsif ($w < 0) { $reaped = 1; } } last if $reaped && !$ga->(); sleep 0.05; }',
-        '  if (!$reaped || $ga->()) { kill "KILL", -$pid; kill "KILL", $pid if !$reaped; my $kd = $now->() + 5.0; while ($now->() < $kd) { if (!$reaped) { my $w = waitpid($pid, WNOHANG); if ($w == $pid) { $st = $?; $reaped = 1; } elsif ($w < 0) { $reaped = 1; } } last if $reaped && !$ga->(); sleep 0.05; } }',
-        '  if (!$reaped || $ga->()) { $mark->(); exit 125; } exit 124;',
-        '}',
-        'if ($ga->()) { my $g = $now->() + 0.5; while ($now->() < $g && $ga->()) { sleep 0.02; } if ($ga->()) { kill "TERM", -$pid; my $td = $now->() + 1.0; while ($now->() < $td && $ga->()) { sleep 0.05; } if ($ga->()) { kill "KILL", -$pid; my $kd = $now->() + 5.0; while ($now->() < $kd && $ga->()) { sleep 0.05; } } if ($ga->()) { $mark->(); exit 125; } } }',
-        'exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));'
-    ].join('\n');
     function runCmd(args) {
         cmdSeq += 1;
         var outFile = livePath + '.cmd-' + cmdSeq + '.out';
@@ -631,7 +766,7 @@ function run(argv) {
         fm.createFileAtPathContentsAttributes(errFile, $.NSData.data, $({ NSFilePosixPermissions: 0o600 }));
         var task = $.NSTask.alloc.init;
         task.executableURL = $.NSURL.fileURLWithPath('/usr/bin/perl');
-        var fullArgs = ['-e', perlSupervisor, String(cmdTimeoutSec), outFile, errFile, unresolvedMarker, lockUnresolvedPath, defaultsBin].concat(args);
+        var fullArgs = ['-e', perlSupervisor, '--', String(cmdTimeoutSec), outFile, errFile, lockUnresolvedPath, unresolvedMarker, defaultsBin].concat(args);
         task.arguments = $(fullArgs);
         var launched = false;
         try {
@@ -848,7 +983,8 @@ JXA_MATCH
         return 0
     fi
 
-    # Only touch displayOrder when confirmed written by repair.
+    # Only touch displayOrder when confirmed written by repair; route EVERY legacy defaults command
+    # through run_bounded_cmd and halt immediately on rc 125 unresolved ownership (B13-12).
     if [ "$should_restore_order" = true ]; then
         if [ "$ql_has_display_order" = true ]; then
             local expected_count=0 count=0 idx=0 item
@@ -873,33 +1009,45 @@ JXA_MATCH
             done
             count=${#items[@]}
             if [ "$restore_rc" -eq 0 ] && [ "$count" -eq "$expected_count" ]; then
+                local leg_ord_out="$work/ql-legacy-order.out" leg_ord_rc=0
                 if [ "$count" -gt 0 ]; then
-                    "$defaults_bin" write "$ql_domain" displayOrder -array "${items[@]}" || {
-                        printf '%s\n' 'Warning: failed to restore Quick Look displayOrder preference.' >&2
-                        restore_rc=1
-                    }
+                    run_bounded_cmd "$leg_ord_out" "$defaults_bin" write "$ql_domain" displayOrder -array "${items[@]}" || leg_ord_rc=$?
                 else
-                    "$defaults_bin" write "$ql_domain" displayOrder -array || {
-                        printf '%s\n' 'Warning: failed to restore empty Quick Look displayOrder preference.' >&2
-                        restore_rc=1
-                    }
+                    run_bounded_cmd "$leg_ord_out" "$defaults_bin" write "$ql_domain" displayOrder -array || leg_ord_rc=$?
+                fi
+                rm -f "$leg_ord_out" || true
+                if [ "$leg_ord_rc" -eq 125 ]; then
+                    return 125
+                elif [ "$leg_ord_rc" -ne 0 ]; then
+                    printf '%s\n' 'Warning: failed to restore Quick Look displayOrder preference.' >&2
+                    restore_rc=1
                 fi
             else
                 restore_rc=1
             fi
         elif [ "$after_has_order" = true ]; then
-            "$defaults_bin" delete "$ql_domain" displayOrder || {
+            local leg_del_out="$work/ql-legacy-order-del.out" leg_del_rc=0
+            run_bounded_cmd "$leg_del_out" "$defaults_bin" delete "$ql_domain" displayOrder || leg_del_rc=$?
+            rm -f "$leg_del_out" || true
+            if [ "$leg_del_rc" -eq 125 ]; then
+                return 125
+            elif [ "$leg_del_rc" -ne 0 ]; then
                 printf '%s\n' 'Warning: failed to remove added Quick Look displayOrder preference.' >&2
                 restore_rc=1
-            }
+            fi
         fi
     fi
 
-    # Re-read and type-check userHasOrdered freshly immediately before restoring it in legacy mode (B8-09).
-    if [ "$should_restore_flag" = true ]; then
+    # Re-read and type-check userHasOrdered freshly immediately before restoring it in legacy mode (B8-09, B13-12).
+    if [ "$should_restore_flag" = true ] && [ "$unresolved_child_ownership" != true ]; then
         local flag_recheck_plist="$work/ql-domain-flag-recheck.plist"
+        local flag_recheck_err="$work/ql-domain-flag-recheck.err"
         local fr_rc=0 fr_flag="" fr_flag_xml=""
-        "$defaults_bin" export "$ql_domain" "$flag_recheck_plist" >/dev/null 2>&1 || fr_rc=$?
+        run_bounded_cmd "$flag_recheck_err" "$defaults_bin" export "$ql_domain" "$flag_recheck_plist" || fr_rc=$?
+        rm -f "$flag_recheck_err" || true
+        if [ "$fr_rc" -eq 125 ]; then
+            return 125
+        fi
         if [ "$fr_rc" -eq 0 ] && [ -s "$flag_recheck_plist" ] && /usr/libexec/PlistBuddy -c 'Print :userHasOrdered' "$flag_recheck_plist" >/dev/null 2>&1; then
             fr_flag_xml=$(/usr/libexec/PlistBuddy -x -c 'Print :userHasOrdered' "$flag_recheck_plist" 2>/dev/null || true)
             if /usr/bin/perl -0777 -ne 'exit((m{<plist\b[^>]*>\s*<true\s*/>\s*</plist>}s) ? 0 : 1)' <<<"$fr_flag_xml"; then
@@ -907,27 +1055,35 @@ JXA_MATCH
             fi
         fi
         if [ "$fr_flag" = "true" ]; then
+            local leg_flag_out="$work/ql-legacy-flag.out" leg_flag_rc=0
             if [ "$ql_has_user_has_ordered" = true ]; then
-                "$defaults_bin" write "$ql_domain" userHasOrdered -bool "$ql_orig_user_has_ordered" || {
-                    printf '%s\n' 'Warning: failed to restore Quick Look userHasOrdered preference.' >&2
-                    restore_rc=1
-                }
+                run_bounded_cmd "$leg_flag_out" "$defaults_bin" write "$ql_domain" userHasOrdered -bool "$ql_orig_user_has_ordered" || leg_flag_rc=$?
             else
-                "$defaults_bin" delete "$ql_domain" userHasOrdered || {
-                    printf '%s\n' 'Warning: failed to remove added Quick Look userHasOrdered preference.' >&2
-                    restore_rc=1
-                }
+                run_bounded_cmd "$leg_flag_out" "$defaults_bin" delete "$ql_domain" userHasOrdered || leg_flag_rc=$?
+            fi
+            rm -f "$leg_flag_out" || true
+            if [ "$leg_flag_rc" -eq 125 ]; then
+                return 125
+            elif [ "$leg_flag_rc" -ne 0 ]; then
+                printf '%s\n' 'Warning: failed to restore Quick Look userHasOrdered preference.' >&2
+                restore_rc=1
             fi
         else
             should_restore_flag=false
         fi
     fi
 
-    # Verify round-trip readback after restoring keys (P2-02).
-    if [ "$restore_rc" -eq 0 ]; then
+    # Verify round-trip readback after restoring keys using bounded command supervision (P2-02, B13-12).
+    if [ "$restore_rc" -eq 0 ] && [ "$unresolved_child_ownership" != true ]; then
         local verify_plist="$work/ql-domain-verify.plist"
+        local verify_err_file="$work/ql-domain-verify.err"
         local v_err="" v_rc=0 v_has_order=false v_order_xml="" v_has_flag=false v_flag=""
-        v_err=$("$defaults_bin" export "$ql_domain" "$verify_plist" 2>&1) || v_rc=$?
+        run_bounded_cmd "$verify_err_file" "$defaults_bin" export "$ql_domain" "$verify_plist" || v_rc=$?
+        [ -f "$verify_err_file" ] && v_err=$(cat "$verify_err_file" 2>/dev/null || true)
+        rm -f "$verify_err_file" || true
+        if [ "$v_rc" -eq 125 ]; then
+            return 125
+        fi
         if [ "$v_rc" -eq 0 ] && [ -s "$verify_plist" ] && /usr/libexec/PlistBuddy -c 'Print' "$verify_plist" >/dev/null 2>&1; then
             if /usr/libexec/PlistBuddy -c 'Print :displayOrder' "$verify_plist" >/dev/null 2>&1; then
                 v_has_order=true
@@ -940,7 +1096,9 @@ JXA_MATCH
         elif [ "$v_rc" -ne 0 ] && printf '%s\n' "$v_err" | /usr/bin/grep -qi 'does not exist'; then
             local listed_rc=0
             ql_domain_listed || listed_rc=$?
-            if [ "$listed_rc" -ne 1 ]; then
+            if [ "$listed_rc" -eq 125 ]; then
+                return 125
+            elif [ "$listed_rc" -ne 1 ]; then
                 restore_rc=1
             fi
         else
@@ -984,7 +1142,18 @@ cleanup() {
     fi
     if { [ "$status" -ne 0 ] || [ "$install_completed" != true ]; } && [ -n "$work" ] && [ -d "$work" ]; then
         local can_restore_previous=true
-        if { [ -e "$target" ] || [ -L "$target" ]; } && [ -n "$staged_object_id" ]; then
+        # B13-05: Skip public isolation completely when the private staged bundle is still in place
+        # (placement never happened), and before isolating check live target dev:ino == staged_object_id!
+        if [ ! -e "$work/FluxMarkdown.app" ] && [ ! -L "$work/FluxMarkdown.app" ] && { [ -e "$target" ] || [ -L "$target" ]; } && [ -n "$staged_object_id" ]; then
+            local pre_iso_id
+            pre_iso_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
+            if [ "$pre_iso_id" != "$staged_object_id" ]; then
+                if [ -e "$work/previous.app" ] || [ -L "$work/previous.app" ] || [ "$placed" = true ]; then
+                    keep_work=true
+                    can_restore_previous=false
+                    printf 'Target %s ownership changed before rollback deletion (%s != %s); leaving current installation untouched and preserving backup at %s/previous.app\n' "$target" "${pre_iso_id:-absent}" "$staged_object_id" "$work" >&2
+                fi
+            else
             # B12-04: Atomically move current public path to a private rollback slot via RENAME_EXCL
             # and verify moved object identity against staged_object_id BEFORE any recursive deletion!
             local rollback_slot="$work/rollback-target.app"
@@ -1028,6 +1197,7 @@ JXA_RESTORE_INTERVENING
                 keep_work=true
                 can_restore_previous=false
                 printf 'Could not isolate %s into private rollback slot; leaving current installation untouched and preserving backup at %s/previous.app\n' "$target" "$work" >&2
+            fi
             fi
         fi
         if [ "$can_restore_previous" = true ]; then

@@ -367,7 +367,8 @@ test('secret-backed issue classification is isolated from PR workflows and seria
 test('merged PR labeling uses trusted base workflow without secrets, checkout, or run steps', () => {
   const labeling = parseWorkflowYaml('label-merged-pr.yml');
   assert.deepEqual(getTriggerNames(labeling), ['pull_request_target']);
-  assert.equal(labeling.permissions?.issues, 'write');
+  // B13-47: Assert complete minimal permission map (no unused pull-requests: read).
+  assert.deepEqual(labeling.permissions, { issues: 'write' });
   assert.equal(containsSecretRef(labeling), false);
   const steps = Object.values(labeling.jobs).flatMap((j) => j.steps || []);
   for (const step of steps) {
@@ -934,6 +935,17 @@ test('B7-22: label-merged-pr excludes lazy blockquotes, >=5-space list code, HTM
   assert.deepEqual(await runBody('This no longer closes #47 and fixes #48'), [48]);
   assert.deepEqual(await runBody('For example, <code>Fixes #43</code>. Actually fixes #44.'), [44]);
   assert.deepEqual(await runBody('Example <CODE class="x">Closes #49</CODE> and resolves #50'), [50]);
+
+  // B13-24: Inline HTML comment containing `]` inside link/image labels must NOT prematurely close
+  // the label and expose hidden link titles or image alt text!
+  assert.deepEqual(await runBody('See [guide<!-- ] -->](doc.md "Fixes #42") and Fixes #96.'), [96]);
+  assert.deepEqual(await runBody('See ![Fixes #42<!-- ] -->](img.png "Closes #43") and resolves #97.'), [97]);
+
+  // B13-25: Negated intent constructions ("not intended to", "does not aim to", "not meant to")
+  // skip the negated reference while affirmative intent and later clauses still label!
+  assert.deepEqual(await runBody('This change is not intended to fix #42, but it resolves #43.'), [43]);
+  assert.deepEqual(await runBody('This patch does not aim to close #42; it fixes #98.'), [98]);
+  assert.deepEqual(await runBody('This change is intended to fix #99.'), [99]);
 });
 
 test('feishu-upstream-watch workflow records authoritative generation artifacts outside evictable cache (B10-22)', () => {

@@ -641,3 +641,91 @@ test('B12-39: malformed structured pending updatedAt is rejected without clearin
   assert.equal(tzState.pending, undefined);
   assert.equal(tzState.comments['1'], '2026-11-12T00:00:00Z');
 });
+
+test('B13-26: structured pending rejects mismatched commentId/URL anchor, leading zeros, and wrong eventKind', async () => {
+  const baseState = {
+    version: 1,
+    generation: 2,
+    metadata: JSON.stringify({ state: 'open', labels: ['hosting-request'], title: 'Hosting request' }),
+    comments: {},
+  };
+
+  // 1. Mismatched commentId (43) vs URL anchor (#issuecomment-42) MUST fail closed on retry, delivered, and deliverPending!
+  const mismatch = structuredClone(baseState);
+  mismatch.pending = {
+    eventKind: 'comment_created',
+    url: 'https://github.com/xykong/flux-markdown/issues/5412#issuecomment-42',
+    text: 'About comment 42',
+    nextState: { commentId: '43', updatedAt: '2026-11-12T00:00:00Z' },
+  };
+  assert.throws(() => prepareNextDelivery(mismatch, issue, [comment], () => {}, { resolvePending: 'retry' }));
+  assert.throws(() => prepareNextDelivery(mismatch, issue, [comment], () => {}, { resolvePending: 'delivered' }));
+  await assert.rejects(deliverPending(mismatch, async () => { throw new Error('must not send'); }, () => {}));
+  assert.ok(mismatch.pending, 'Mismatched pending record must be preserved for recovery');
+
+  // 2. Leading-zero commentId ("042") rejected!
+  const leadingZero = structuredClone(baseState);
+  leadingZero.pending = {
+    eventKind: 'comment_created',
+    url: 'https://github.com/xykong/flux-markdown/issues/5412#issuecomment-42',
+    text: 'About comment 42',
+    nextState: { commentId: '042', updatedAt: '2026-11-12T00:00:00Z' },
+  };
+  assert.throws(() => prepareNextDelivery(leadingZero, issue, [comment], () => {}, { resolvePending: 'retry' }));
+  await assert.rejects(deliverPending(leadingZero, async () => { throw new Error('must not send'); }, () => {}));
+
+  // 3. Wrong eventKind (issue_updated on a comment transition) rejected!
+  const wrongKind = structuredClone(baseState);
+  wrongKind.pending = {
+    eventKind: 'issue_updated',
+    url: 'https://github.com/xykong/flux-markdown/issues/5412#issuecomment-1',
+    text: 'About comment 1',
+    nextState: { commentId: '1', updatedAt: '2026-11-12T00:00:00Z' },
+  };
+  assert.throws(() => prepareNextDelivery(wrongKind, issue, [comment], () => {}, { resolvePending: 'retry' }));
+});
+
+test('B13-27: mixed active + higher expired generation inventory enforces max observed floor on stale check, baseline init, and advance', async () => {
+  const mixedAuth = {
+    known: true,
+    maxGeneration: 3,
+    expiredMaxGeneration: 5,
+    activeCount: 1,
+    expiredCount: 1,
+    latestArtifact: 'upstream-5412-gen-3-committed-1-1',
+  };
+  const restoredBehind = {
+    version: 1,
+    generation: 3,
+    metadata: JSON.stringify({ state: 'open', labels: ['hosting-request'], title: 'Hosting request' }),
+    comments: {},
+  };
+
+  // 1. Restored generation 3 trails expired generation 5 -> MUST block automatic delivery!
+  assert.throws(
+    () => prepareNextDelivery(structuredClone(restoredBehind), issue, [comment], () => {}, {
+      allowBaselineInit: false,
+      authoritativeGeneration: mixedAuth,
+    }),
+    /behind authoritative latest generation \(5\)/i
+  );
+
+  // 2. Explicit initialize_baseline=true reconciles above max(3, 5)=5 -> generation 6!
+  const baselineRec = structuredClone(restoredBehind);
+  const resBase = prepareNextDelivery(baselineRec, issue, [comment], () => {}, {
+    allowBaselineInit: true,
+    authoritativeGeneration: mixedAuth,
+  });
+  assert.equal(resBase.status, 'baseline-initialized');
+  assert.equal(baselineRec.generation, 6);
+
+  // 3. Even a state already at generation 5 advances above effectiveFloor(5) -> generation 6 on new event!
+  const atFloor = structuredClone(restoredBehind);
+  atFloor.generation = 5;
+  const resEvent = prepareNextDelivery(atFloor, issue, [comment], () => {}, {
+    allowBaselineInit: false,
+    authoritativeGeneration: mixedAuth,
+  });
+  assert.equal(resEvent.status, 'pending-prepared');
+  assert.equal(atFloor.generation, 6);
+});

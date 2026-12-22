@@ -45,17 +45,22 @@ done
 cleanup() {
     local code=$?
     local detach_ok=true
-    if [ -n "$VERIFY_MOUNT" ] && [ -d "$VERIFY_MOUNT" ]; then
-        if detach_dmg_mount_verified "$VERIFY_MOUNT"; then
+    if [ -n "$VERIFY_MOUNT" ] && [ -e "$VERIFY_MOUNT" ]; then
+        if detach_dmg_mount_verified "$VERIFY_MOUNT" "${TMP_DMG:-}"; then
             VERIFY_MOUNT=""
         else
             detach_ok=false
         fi
     fi
-    # Retain staged DMG backing image while a mount remains active (B11-09).
-    if [ "$detach_ok" = true ] && [ -n "$TMP_DMG" ] && [ -f "$TMP_DMG" ]; then
-        rm -f "$TMP_DMG"
-    elif [ "$detach_ok" != true ] && [ -n "$TMP_DMG" ] && [ -f "$TMP_DMG" ]; then
+    # Retain staged DMG backing image & private stage dir while a mount remains active (B11-09, B13-18, B13-19).
+    if [ "$detach_ok" = true ]; then
+        if [ -n "${TMP_DMG:-}" ] && [ -f "$TMP_DMG" ]; then
+            rm -f "$TMP_DMG"
+        fi
+        if [ -n "${TMP_DMG_STAGE_DIR:-}" ] && [ -d "$TMP_DMG_STAGE_DIR" ]; then
+            rm -rf "$TMP_DMG_STAGE_DIR"
+        fi
+    elif [ -n "${TMP_DMG:-}" ] && [ -f "$TMP_DMG" ]; then
         echo "⚠️  Retaining staged DMG $TMP_DMG while mount $VERIFY_MOUNT remains active." >&2
     fi
     if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
@@ -237,9 +242,12 @@ else
     cp assets/dmg/background@2x.png "$TMP_DIR/.background/background@2x.png"
 fi
 
-# 5. Create DMG into a staging path, verify it, then atomically replace DMG_OUTPUT.
+# 5. Create DMG inside a private 0700 staging directory on the destination filesystem, capture its
+# exact (dev, ino, size, sha256) BEFORE attach, verify it, and require identical identity + digest
+# immediately before atomic placement (B13-18, B13-19).
 echo "💿 Creating styled DMG using create-dmg..."
-TMP_DMG="$DMG_OUTPUT_DIR/.${DMG_OUTPUT_NAME}.staging.$$.dmg"
+TMP_DMG_STAGE_DIR=$(umask 077 && mktemp -d "$DMG_OUTPUT_DIR/.${DMG_OUTPUT_NAME}.stage.XXXXXX")
+TMP_DMG="$TMP_DMG_STAGE_DIR/${DMG_OUTPUT_NAME}"
 rm -f "$TMP_DMG"
 
 # Volume name must change to bypass Finder cache for the layout
@@ -256,8 +264,22 @@ create-dmg \
   "$TMP_DMG" \
   "$TMP_DIR/"
 
+STAGED_DMG_SNAPSHOT=$(python3 - "$TMP_DMG" <<'PY_PRE_ATTACH_DMG'
+import hashlib, json, os, stat, sys
+p = sys.argv[1]
+st = os.lstat(p)
+if not stat.S_ISREG(st.st_mode):
+    sys.exit(f"❌ Staged DMG is not a regular file before attach: {p}")
+h = hashlib.sha256()
+with open(p, "rb") as f:
+    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+        h.update(chunk)
+print(json.dumps({"dev": st.st_dev, "ino": st.st_ino, "size": st.st_size, "sha256": h.hexdigest()}))
+PY_PRE_ATTACH_DMG
+)
+
 echo "🔐 Verifying release entitlements and packaged contents on staged DMG (single mount)..."
-VERIFY_MOUNT=$(mktemp -d)
+VERIFY_MOUNT=$(umask 077 && mktemp -d)
 hdiutil attach "$TMP_DMG" -mountpoint "$VERIFY_MOUNT" -nobrowse -readonly -quiet
 ./scripts/verify-release-entitlements.sh --expected-version "$EXPECTED_VERSION" "$VERIFY_MOUNT/$APP_BUNDLE"
 
@@ -274,16 +296,34 @@ if [ -n "$PACKAGE_COMMIT" ]; then
         exit 1
     fi
 fi
-detach_dmg_mount_verified "$VERIFY_MOUNT" || exit 1
+detach_dmg_mount_verified "$VERIFY_MOUNT" "$TMP_DMG" || exit 1
 VERIFY_MOUNT=""
 
-# B12-35: Atomic file-replacement semantics (os.replace refuses overwriting a directory) + staged dev:ino check.
-python3 - "$TMP_DMG" "$DMG_OUTPUT" <<'PY_PUB_DMG'
-import os, stat, sys
-src, dst = sys.argv[1], sys.argv[2]
+# B12-35 & B13-18: Verify staged file identity AND SHA-256 still match the pre-attach snapshot
+# BEFORE atomic os.replace, and re-verify destination dev:ino after placement!
+python3 - "$TMP_DMG" "$DMG_OUTPUT" "$STAGED_DMG_SNAPSHOT" <<'PY_PUB_DMG'
+import hashlib, json, os, stat, sys
+src, dst, snap_raw = sys.argv[1:4]
+expected = json.loads(snap_raw)
 st_src = os.lstat(src)
 if not stat.S_ISREG(st_src.st_mode):
     sys.exit(f"❌ Staged DMG is not a regular file: {src}")
+h = hashlib.sha256()
+with open(src, "rb") as f:
+    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+        h.update(chunk)
+actual_sha = h.hexdigest()
+if (
+    st_src.st_dev != expected["dev"]
+    or st_src.st_ino != expected["ino"]
+    or st_src.st_size != expected["size"]
+    or actual_sha != expected["sha256"]
+):
+    sys.exit(
+        f"❌ Staged DMG at {src} changed during mount verification "
+        f"(expected dev:ino={expected['dev']}:{expected['ino']} size={expected['size']} sha={expected['sha256'][:12]}, "
+        f"got dev:ino={st_src.st_dev}:{st_src.st_ino} size={st_src.st_size} sha={actual_sha[:12]}); refusing placement"
+    )
 if os.path.isdir(dst) and not os.path.islink(dst):
     sys.exit(f"❌ Refusing to publish DMG onto directory destination: {dst}")
 os.replace(src, dst)
@@ -292,6 +332,8 @@ if not stat.S_ISREG(st_dst.st_mode) or (st_dst.st_dev, st_dst.st_ino) != (st_src
     sys.exit(f"❌ Published DMG at {dst} does not match staged file identity")
 PY_PUB_DMG
 TMP_DMG=""
+rmdir "$TMP_DMG_STAGE_DIR" 2>/dev/null || true
+TMP_DMG_STAGE_DIR=""
 
 echo ""
 echo "✅ DMG created successfully at: $DMG_OUTPUT"

@@ -124,15 +124,15 @@ fi
 
 WORK_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-old-version-test.XXXXXX")
 MOUNT_DIR="$WORK_DIR/mount"
-MOUNT_ACTIVE=0
+MOUNT_ATTEMPTED=0
 SUCCESS=0
 
 cleanup() {
     local code=$?
     local detach_ok=true
-    if [ "$MOUNT_ACTIVE" -eq 1 ] && [ -d "$MOUNT_DIR" ]; then
-        if detach_dmg_mount_verified "$MOUNT_DIR"; then
-            MOUNT_ACTIVE=0
+    if [ "$MOUNT_ATTEMPTED" -eq 1 ] && [ -e "$MOUNT_DIR" ]; then
+        if detach_dmg_mount_verified "$MOUNT_DIR" "${OLD_DMG:-}"; then
+            MOUNT_ATTEMPTED=0
         else
             detach_ok=false
         fi
@@ -176,8 +176,9 @@ if [ -n "$EXPECTED_SHA256" ] && [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
 fi
 
 mkdir -p "$MOUNT_DIR"
+# Record mount attempt BEFORE hdiutil attach so an interrupt mid-attach ALWAYS queries & detaches (B13-19).
+MOUNT_ATTEMPTED=1
 hdiutil attach "$OLD_DMG" -mountpoint "$MOUNT_DIR" -nobrowse -readonly -quiet
-MOUNT_ACTIVE=1
 MOUNTED_APP="$MOUNT_DIR/$BUNDLE_NAME"
 [ -d "$MOUNTED_APP" ] && [ -f "$MOUNTED_APP/Contents/Info.plist" ] || {
     echo "❌ Mounted DMG does not contain $BUNDLE_NAME" >&2
@@ -194,11 +195,11 @@ fi
 
 ISOLATED_APP="$WORK_DIR/${BUNDLE_NAME%.app}-${OLD_VERSION}.app"
 /usr/bin/ditto "$MOUNTED_APP" "$ISOLATED_APP"
-if ! detach_dmg_mount_verified "$MOUNT_DIR"; then
+if ! detach_dmg_mount_verified "$MOUNT_DIR" "$OLD_DMG"; then
     echo "❌ Failed to detach DMG mount $MOUNT_DIR; refusing to declare fixture ready." >&2
     exit 1
 fi
-MOUNT_ACTIVE=0
+MOUNT_ATTEMPTED=0
 /usr/bin/codesign --verify --deep --strict "$ISOLATED_APP"
 
 SUCCESS=1

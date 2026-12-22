@@ -547,7 +547,7 @@ GH_ERR_TEXT=$(cat "$GH_VIEW_ERR")
 rm -f "$GH_VIEW_ERR"
 
 if [ "$GH_VIEW_RC" -ne 0 ]; then
-    if printf '%s' "$GH_ERR_TEXT" | grep -qiE 'release not found'; then
+    if is_definitive_gh_release_not_found "$GH_ERR_TEXT"; then
         gh release create "$TAG" "${ASSETS[@]}" --repo "$TARGET_REPO" --verify-tag \
             --title "$TAG" --notes-file "$RELEASE_NOTES_FILE" --draft --prerelease=false
         GH_RELEASE_JSON=$(gh release view "$TAG" --repo "$TARGET_REPO" --json databaseId,tagName,isDraft,isPrerelease,body,assets)
@@ -725,12 +725,16 @@ if [ "$PINNED_APPCAST_SHA256" != "$FROZEN_APPCAST_SHA256" ]; then
     exit 1
 fi
 python3 "$SCRIPT_DIR/release-manifest.py" verify --target-commit "$SPARKLE_PUSH_COMMIT"
+# B13-20: Re-verify remote tag object AND peeled commit immediately before pushing Sparkle appcast!
+verify_remote_tag_matches_commit
 git push origin "${SPARKLE_PUSH_COMMIT}:refs/heads/master"
 REMOTE_MASTER_OID=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
 if [ -z "$REMOTE_MASTER_OID" ] || [ "$REMOTE_MASTER_OID" != "$SPARKLE_PUSH_COMMIT" ]; then
     echo "❌ Remote origin/master (${REMOTE_MASTER_OID:-<empty>}) does not match pushed Sparkle commit ($SPARKLE_PUSH_COMMIT)." >&2
     exit 1
 fi
+# B13-20: Re-verify remote tag object AND peeled commit in post-push readback before recording completion!
+verify_remote_tag_matches_commit
 SPARKLE_CHANNEL_STATUS="complete"
 record "github=complete sparkle=complete homebrew=pending (v$NEW_FULL_VERSION)" 1
 

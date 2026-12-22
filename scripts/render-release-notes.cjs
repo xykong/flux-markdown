@@ -369,12 +369,34 @@ function collectNormalizedSemantics(markdownText) {
         }
     }
 
+    function renderInlinePreservingCodeWhitespace(children) {
+        if (!Array.isArray(children) || children.length === 0) return '';
+        let out = '';
+        let proseChunk = [];
+        const flushProse = () => {
+            if (proseChunk.length === 0) return;
+            const renderedProse = mdSafe.renderer.renderInline(proseChunk, mdSafe.options, {});
+            out += renderedProse.replace(/\s+/g, ' ');
+            proseChunk = [];
+        };
+        for (const child of children) {
+            if (child.type === 'code_inline') {
+                // B13-22: Preserve inline <code> content verbatim (including repeated spaces!).
+                flushProse();
+                out += mdSafe.renderer.renderInline([child], mdSafe.options, {});
+            } else {
+                proseChunk.push(child);
+            }
+        }
+        flushProse();
+        return out.trim();
+    }
+
     for (let i = 0; i < tokens.length; i++) {
         const t = tokens[i];
         if (t.type === 'inline') {
             walkInline(t);
-            const rendered = mdSafe.renderer.renderInline(t.children || [], mdSafe.options, {});
-            const normalized = rendered.replace(/\s+/g, ' ').trim();
+            const normalized = renderInlinePreservingCodeWhitespace(t.children || []);
             items.push(normalized);
             if (!isPureArtworkInline(t) && normalized) {
                 blocks.push(`inline:${normalized}`);

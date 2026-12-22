@@ -103,9 +103,10 @@ function writeFileAtomic(file, content) {
  *   'cleared'  - pending record was resolved and removed
  *   'replay'   - structured pending record is preserved intact for verbatim retry delivery
  */
-// B12-39: Validate and canonicalize structured pending transitions as strictly as legacy cursors:
-// require EXACTLY ONE complete transition (metadata OR commentId+valid ISO-8601 updatedAt) before
-// sending, replaying, or clearing, and retain malformed pending evidence for recovery.
+// B12-39 & B13-26: Validate and canonicalize structured pending transitions as strictly as legacy cursors:
+// require EXACTLY ONE complete transition (metadata OR canonical positive commentId+valid ISO-8601 updatedAt)
+// whose commentId matches the stored URL `#issuecomment-<id>` anchor and whose eventKind agrees with the
+// transition before sending, replaying, or clearing; retain inconsistent records for explicit recovery.
 function parseCanonicalCursorTransition(pending) {
   if (!pending || typeof pending !== 'object') return null;
   const ns = pending.nextState;
@@ -113,8 +114,11 @@ function parseCanonicalCursorTransition(pending) {
   const hasMetaKey = ns.metadata !== undefined;
   const hasCommentKey = ns.commentId !== undefined || ns.updatedAt !== undefined;
   if (hasMetaKey === hasCommentKey) return null; // must have exactly one transition type
-  const target = pending.url || 'pending';
+  const target = typeof pending.url === 'string' ? pending.url.trim() : '';
+  const eventKind = typeof pending.eventKind === 'string' ? pending.eventKind.trim() : '';
   if (hasMetaKey) {
+    if (eventKind && eventKind !== 'issue_updated') return null;
+    if (/#issuecomment-/.test(target)) return null;
     if (typeof ns.metadata !== 'string' || !ns.metadata.trim()) return null;
     try {
       const canonicalMeta = parseCanonicalMetadataCursor(ns.metadata);
@@ -123,13 +127,18 @@ function parseCanonicalCursorTransition(pending) {
       return null;
     }
   }
+  if (eventKind && eventKind !== 'comment_created' && eventKind !== 'comment_edited') return null;
   const rawCommentId = (typeof ns.commentId === 'string' || typeof ns.commentId === 'number')
     ? String(ns.commentId).trim()
     : '';
-  if (!/^\d+$/.test(rawCommentId)) return null;
+  // Reject non-canonical IDs including leading zeros (e.g. "042") or "0".
+  if (!/^[1-9]\d*$/.test(rawCommentId)) return null;
+  // Require stored URL anchor to carry the exact matching canonical comment ID.
+  const urlMatch = target.match(/#issuecomment-([1-9]\d*)$/);
+  if (!urlMatch || urlMatch[1] !== rawCommentId) return null;
   if (typeof ns.updatedAt !== 'string' || !ns.updatedAt.trim()) return null;
   try {
-    const canonicalUpdatedAt = normalizeIsoTimestamp(ns.updatedAt.trim(), target);
+    const canonicalUpdatedAt = normalizeIsoTimestamp(ns.updatedAt.trim(), target || 'pending');
     return { kind: 'comment', commentId: rawCommentId, updatedAt: canonicalUpdatedAt };
   } catch {
     return null;
@@ -377,6 +386,9 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   const authMax = (authGen && authGen.known && Number.isInteger(authGen.maxGeneration)) ? authGen.maxGeneration : 0;
   const authExpiredMax = (authGen && authGen.known && Number.isInteger(authGen.expiredMaxGeneration)) ? authGen.expiredMaxGeneration : 0;
   const authExpiredCount = (authGen && authGen.known && Number.isInteger(authGen.expiredCount)) ? authGen.expiredCount : 0;
+  // B13-27: Compute max observed generation across BOTH active and expired artifacts before stale
+  // and baseline decisions so an older active artifact can never hide a higher expired generation!
+  const effectiveFloor = Math.max(authMax, authExpiredMax);
   const restoredGen = Number.isInteger(state.generation) && state.generation >= 0 ? state.generation : 0;
   const isEstablishedWatcher = Boolean(state.version) || restoredGen > 0 || restoredFromV1 || authExpiredCount > 0 || authExpiredMax > 0;
 
@@ -399,10 +411,11 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
         `Re-run with initialize_baseline=true after verifying Feishu.`
       );
     }
-    if (authGen.known && authMax > 0) {
-      if (restoredGen < authMax && !allowBaselineInit) {
+    if (authGen.known && effectiveFloor > 0) {
+      if (restoredGen < effectiveFloor && !allowBaselineInit) {
         throw new Error(
-          `Restored cache snapshot generation (${restoredGen}) is behind authoritative latest generation (${authMax}); ` +
+          `Restored cache snapshot generation (${restoredGen}) is behind authoritative latest generation (${effectiveFloor}) ` +
+          `[active=${authMax}, expired=${authExpiredMax}]; ` +
           `refusing automatic delivery to prevent replaying an already-delivered notification. ` +
           `Re-run with initialize_baseline=true after verifying Feishu.`
         );
@@ -410,7 +423,6 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     }
   }
 
-  const effectiveFloor = Math.max(authMax, authExpiredMax);
   const pendingAction = resolvePendingIfRequested(
     state,
     issue,
@@ -427,7 +439,7 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   }
 
   const needsReconcileBaseline = allowBaselineInit && (
-    (authMax > 0 && restoredGen < authMax)
+    (effectiveFloor > 0 && restoredGen < effectiveFloor)
     || (authGen && authGen.known && authMax === 0 && isEstablishedWatcher)
   );
   if (!state.version || needsReconcileBaseline) {
@@ -450,7 +462,7 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   if (state.metadata !== currentMeta) {
     const statusAction = issue.state === 'closed' ? 'closed' : 'edited';
     const bodyOnly = clean(`Parameter Foundry 上游申请有更新\n${issue.title}\n状态：${issue.state}\n标签：${issue.labels.map(l => l.name).join(', ')}`);
-    advanceGeneration(state, authMax);
+    advanceGeneration(state, effectiveFloor);
     state.pending = {
       eventKind: 'issue_updated',
       action: statusAction,
@@ -468,7 +480,7 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     if (sameTimestampInstant(state.comments[c.id], c.updated_at)) continue;
     const isEdit = Boolean(state.comments[c.id]);
     const bodyOnly = clean(`Parameter Foundry 上游申请 · ${isEdit ? '评论已编辑' : '新评论'}\n${c.user?.login || 'GitHub'}\n${String(c.body || '').slice(0, 700)}`);
-    advanceGeneration(state, authMax);
+    advanceGeneration(state, effectiveFloor);
     state.pending = {
       eventKind: isEdit ? 'comment_edited' : 'comment_created',
       action: isEdit ? 'edited' : 'created',
@@ -484,7 +496,7 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   }
 
   if (restoredFromV1 || pendingAction === 'resolved' || pendingAction === 'cleared') {
-    advanceGeneration(state, authMax);
+    advanceGeneration(state, effectiveFloor);
     save();
     if (restoredFromV1) {
       return { status: 'migrated-v1', hasPending: false, generation: state.generation };

@@ -124,7 +124,7 @@ if not data.get("isDraft", False):
 if data.get("assets"):
     sys.exit(f"❌ Refusing to re-prepare {tag}: draft release already has uploaded assets. Use scripts/publish-release.sh to verify/resume.")
 PY
-    elif printf '%s' "$gh_err" | grep -qiE 'release not found'; then
+    elif is_definitive_gh_release_not_found "$gh_err"; then
         return 0
     else
         echo "❌ Error: Failed to verify GitHub release state for $tag on $TARGET_REPO: $gh_err" >&2
@@ -132,25 +132,13 @@ PY
     fi
 }
 
-check_remote_tag_absent() {
-    local tag="$1"
-    local remote_out
-    remote_out=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
-    if [ -n "$remote_out" ]; then
-        echo "❌ Error: Remote tag refs/tags/$tag already exists on origin. Use --resume only for a prepared local tag, or investigate the conflict before releasing." >&2
-        exit 1
-    fi
-}
-
-if $RESUME; then
-    NEW_FULL_VERSION="$CURRENT_FULL_VERSION"
-    TAG="v$NEW_FULL_VERSION"
-    # Serialize prepare/resume/publish/delete for the same repo + version via shared OS flock (B7-01).
-    acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
-
-    # Prevent overwriting frozen evidence for EITHER this exact version OR an earlier unpublished version
-    # BEFORE moving notes, DMG, or tarball inputs (B9-08, B10-08, B11-11, B12-13).
-    python3 - "$NEW_FULL_VERSION" <<'PY_UNPUB_GUARD'
+# Unified guard for both fresh and resumed preparation (B9-08, B10-08, B11-11, B12-13, B13-15):
+# Treats build/artifacts/release-manifest.json as an independent candidate alongside versioned
+# manifests, deduplicates identical bytes, and refuses overwriting ANY unpublished release evidence
+# without a verified completion checkpoint for those exact manifest bytes.
+guard_unpublished_manifests() {
+    local new_ver="$1"
+    python3 - "$new_ver" <<'PY_UNPUB_GUARD'
 import hashlib, json, os, re, sys
 from pathlib import Path
 
@@ -158,31 +146,55 @@ new_ver = sys.argv[1]
 art_dir = Path("build/artifacts")
 if not art_dir.is_dir():
     raise SystemExit(0)
+
 same_mf = art_dir / f"release-manifest-v{new_ver}.json"
 if same_mf.exists() or same_mf.is_symlink():
     sys.exit(
-        f"❌ Refusing fresh preparation for v{new_ver}: versioned manifest {same_mf} already exists. "
+        f"❌ Refusing preparation for v{new_ver}: versioned manifest {same_mf} already exists. "
         f"Preserve or explicitly archive prior release evidence before preparing v{new_ver}."
     )
+
+candidates = []
+for mf in sorted(art_dir.glob("release-manifest-v*.json")):
+    if re.fullmatch(r"release-manifest-v(\d+\.\d+\.\d+)\.json", mf.name):
+        candidates.append(mf)
 latest_mf = art_dir / "release-manifest.json"
-if latest_mf.is_file():
+if latest_mf.exists() or latest_mf.is_symlink():
+    candidates.append(latest_mf)
+
+seen_identities = set()
+for mf in candidates:
+    if mf.is_symlink() or not mf.is_file():
+        sys.exit(f"❌ Refusing preparation for v{new_ver}: invalid release manifest entry {mf}.")
     try:
-        latest_data = json.loads(latest_mf.read_text(encoding="utf-8"))
+        raw_bytes = mf.read_bytes()
+        data = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("manifest root is not a JSON object")
     except Exception as exc:
-        sys.exit(f"❌ Refusing fresh preparation for v{new_ver}: {latest_mf} is unreadable ({exc}).")
-    if isinstance(latest_data, dict) and latest_data.get("version") == new_ver:
+        sys.exit(f"❌ Refusing preparation for v{new_ver}: {mf} is unreadable ({exc}).")
+
+    m = re.fullmatch(r"release-manifest-v(\d+\.\d+\.\d+)\.json", mf.name)
+    other_ver = m.group(1) if m else str(data.get("version") or "").strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", other_ver):
+        sys.exit(f"❌ Refusing preparation for v{new_ver}: {mf} has missing or invalid version ({other_ver!r}).")
+    if m and data.get("version") and data.get("version") != other_ver:
         sys.exit(
-            f"❌ Refusing fresh preparation for v{new_ver}: {latest_mf} already binds v{new_ver}. "
+            f"❌ Refusing preparation for v{new_ver}: {mf} version field ({data.get('version')!r}) "
+            f"disagrees with filename version ({other_ver!r})."
+        )
+    if other_ver == new_ver:
+        sys.exit(
+            f"❌ Refusing preparation for v{new_ver}: {mf} already binds v{new_ver}. "
             f"Preserve or explicitly archive prior release evidence before preparing v{new_ver}."
         )
-for mf in sorted(art_dir.glob("release-manifest-v*.json")):
-    m = re.fullmatch(r"release-manifest-v(\d+\.\d+\.\d+)\.json", mf.name)
-    if not m:
+
+    mf_sha = hashlib.sha256(raw_bytes).hexdigest()
+    ident = (other_ver, mf_sha)
+    if ident in seen_identities:
         continue
-    other_ver = m.group(1)
-    if other_ver == new_ver:
-        sys.exit(f"❌ Refusing fresh preparation for v{new_ver}: versioned manifest {mf} already exists.")
-    mf_sha = hashlib.sha256(mf.read_bytes()).hexdigest()
+    seen_identities.add(ident)
+
     cp_file = art_dir / f"publication-checkpoint-v{other_ver}.json"
     if cp_file.is_file():
         try:
@@ -215,6 +227,27 @@ for mf in sorted(art_dir.glob("release-manifest-v*.json")):
         f"Publish v{other_ver} with scripts/publish-release.sh or explicitly archive/remove its manifest first."
     )
 PY_UNPUB_GUARD
+}
+
+check_remote_tag_absent() {
+    local tag="$1"
+    local remote_out
+    remote_out=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
+    if [ -n "$remote_out" ]; then
+        echo "❌ Error: Remote tag refs/tags/$tag already exists on origin. Use --resume only for a prepared local tag, or investigate the conflict before releasing." >&2
+        exit 1
+    fi
+}
+
+if $RESUME; then
+    NEW_FULL_VERSION="$CURRENT_FULL_VERSION"
+    TAG="v$NEW_FULL_VERSION"
+    # Serialize prepare/resume/publish/delete for the same repo + version via shared OS flock (B7-01).
+    acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
+
+    # Prevent overwriting frozen evidence for EITHER this exact version OR an earlier unpublished version
+    # (including latest-only release-manifest.json) BEFORE moving notes, DMG, or tarball inputs (B13-15).
+    guard_unpublished_manifests "$NEW_FULL_VERSION"
 
     VERSIONED_MANIFEST="build/artifacts/release-manifest-v${NEW_FULL_VERSION}.json"
     PREP_FILE="build/artifacts/prep-v${NEW_FULL_VERSION}.json"
@@ -350,72 +383,8 @@ else
     acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
 
     # Prevent overwriting frozen evidence for EITHER this exact version OR an earlier unpublished version
-    # BEFORE moving notes, DMG, or tarball inputs (B9-08, B10-08, B11-11, B12-13).
-    python3 - "$NEW_FULL_VERSION" <<'PY_UNPUB_GUARD'
-import hashlib, json, os, re, sys
-from pathlib import Path
-
-new_ver = sys.argv[1]
-art_dir = Path("build/artifacts")
-if not art_dir.is_dir():
-    raise SystemExit(0)
-same_mf = art_dir / f"release-manifest-v{new_ver}.json"
-if same_mf.exists() or same_mf.is_symlink():
-    sys.exit(
-        f"❌ Refusing fresh preparation for v{new_ver}: versioned manifest {same_mf} already exists. "
-        f"Preserve or explicitly archive prior release evidence before preparing v{new_ver}."
-    )
-latest_mf = art_dir / "release-manifest.json"
-if latest_mf.is_file():
-    try:
-        latest_data = json.loads(latest_mf.read_text(encoding="utf-8"))
-    except Exception as exc:
-        sys.exit(f"❌ Refusing fresh preparation for v{new_ver}: {latest_mf} is unreadable ({exc}).")
-    if isinstance(latest_data, dict) and latest_data.get("version") == new_ver:
-        sys.exit(
-            f"❌ Refusing fresh preparation for v{new_ver}: {latest_mf} already binds v{new_ver}. "
-            f"Preserve or explicitly archive prior release evidence before preparing v{new_ver}."
-        )
-for mf in sorted(art_dir.glob("release-manifest-v*.json")):
-    m = re.fullmatch(r"release-manifest-v(\d+\.\d+\.\d+)\.json", mf.name)
-    if not m:
-        continue
-    other_ver = m.group(1)
-    if other_ver == new_ver:
-        sys.exit(f"❌ Refusing fresh preparation for v{new_ver}: versioned manifest {mf} already exists.")
-    mf_sha = hashlib.sha256(mf.read_bytes()).hexdigest()
-    cp_file = art_dir / f"publication-checkpoint-v{other_ver}.json"
-    if cp_file.is_file():
-        try:
-            cp = json.loads(cp_file.read_text(encoding="utf-8"))
-        except Exception as exc:
-            sys.exit(
-                f"❌ Refusing to prepare v{new_ver}: publication checkpoint {cp_file} for v{other_ver} is unreadable ({exc}). "
-                f"Inspect or repair v{other_ver} publication state first."
-            )
-        if (
-            isinstance(cp, dict)
-            and cp.get("version") == other_ver
-            and cp.get("manifest_sha256") == mf_sha
-            and cp.get("github") == "complete"
-            and cp.get("sparkle") == "complete"
-        ):
-            continue
-        sys.exit(
-            f"❌ Refusing to prepare v{new_ver}: publication checkpoint {cp_file} does not verify completion "
-            f"of current manifest {mf} (expected manifest_sha256={mf_sha}, got {cp.get('manifest_sha256') if isinstance(cp, dict) else None!r}). "
-            f"Publish v{other_ver} with scripts/publish-release.sh or archive/remove the conflicting manifest explicitly."
-        )
-    if os.environ.get("FLUX_ALLOW_LEGACY_UNBOUND_STATUS") == "1":
-        status_file = art_dir / f"publication-status-v{other_ver}.txt"
-        status_text = status_file.read_text(encoding="utf-8", errors="replace") if status_file.is_file() else ""
-        if "github=complete" in status_text and "sparkle=complete" in status_text:
-            continue
-    sys.exit(
-        f"❌ Refusing to prepare v{new_ver}: unpublished release manifest {mf} exists for v{other_ver}. "
-        f"Publish v{other_ver} with scripts/publish-release.sh or explicitly archive/remove its manifest first."
-    )
-PY_UNPUB_GUARD
+    # (including latest-only release-manifest.json) BEFORE moving notes, DMG, or tarball inputs (B13-15).
+    guard_unpublished_manifests "$NEW_FULL_VERSION"
     # Ensure monotonic Sparkle build number against previous .version and existing appcast.xml.
     if [ "$build" -le "$prev_build" ]; then
         echo "❌ Error: Computed build ($build) is not greater than previous build ($prev_build)." >&2
@@ -661,11 +630,37 @@ if cl_sha != prep.get('changelog_sha256'):
 PY_PREPUSH
 python3 scripts/release-manifest.py verify-history --prep-only "$TAG_COMMIT" "$APPROVED_PUSH_COMMIT"
 
-# Atomically push the EXACT pinned approved commit OID and EXACT tag object OID (never mutable names) to origin (B9-02, B10-06).
-git push --atomic origin "${APPROVED_PUSH_COMMIT}:refs/heads/master" "${TAG_OBJECT_OID}:refs/tags/$TAG"
+# B13-01: On --resume when HEAD has a post-tag Portfile commit, validate that outgoing Portfile
+# blob against the retained verified digest AND staged tarball BEFORE pushing it to origin/master.
+# If the binding is missing or mismatched (e.g. previous exporter check rejected the blob), hold back
+# the branch update to TAG_COMMIT until regeneration passes verify-portfile-blob!
+INITIAL_MASTER_PUSH_COMMIT="$APPROVED_PUSH_COMMIT"
+PORTFILE_DIGEST_FILE="build/artifacts/.portfile-verified-v${NEW_FULL_VERSION}.sha256"
+if [ "$APPROVED_PUSH_COMMIT" != "$TAG_COMMIT" ]; then
+    RETAINED_PORTFILE_SHA=""
+    if [ -f "$PORTFILE_DIGEST_FILE" ]; then
+        RETAINED_PORTFILE_SHA=$(tr -d '[:space:]' < "$PORTFILE_DIGEST_FILE")
+    fi
+    if [[ "$RETAINED_PORTFILE_SHA" =~ ^[0-9a-f]{64}$ ]] \
+        && [ -f "build/artifacts/FluxMarkdown-${NEW_FULL_VERSION}-macports-source.tar.gz" ] \
+        && python3 scripts/release-manifest.py verify-portfile-blob "$APPROVED_PUSH_COMMIT" "$NEW_FULL_VERSION" "$RETAINED_PORTFILE_SHA" >/dev/null 2>&1; then
+        INITIAL_MASTER_PUSH_COMMIT="$APPROVED_PUSH_COMMIT"
+    else
+        echo "ℹ️  Holding back unverified post-tag Portfile commit ${APPROVED_PUSH_COMMIT:0:12} until MacPorts regeneration verifies it."
+        INITIAL_MASTER_PUSH_COMMIT="$TAG_COMMIT"
+    fi
+fi
+
+# Atomically push the EXACT pinned verified commit OID and EXACT tag object OID (never mutable names) to origin (B9-02, B10-06, B13-01).
+REMOTE_MASTER_BEFORE_PUSH=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
+if [ "$INITIAL_MASTER_PUSH_COMMIT" = "$TAG_COMMIT" ] && [ -n "$REMOTE_MASTER_BEFORE_PUSH" ] && [ "$REMOTE_MASTER_BEFORE_PUSH" = "$TAG_COMMIT" ]; then
+    git push origin "${TAG_OBJECT_OID}:refs/tags/$TAG"
+else
+    git push --atomic origin "${INITIAL_MASTER_PUSH_COMMIT}:refs/heads/master" "${TAG_OBJECT_OID}:refs/tags/$TAG"
+fi
 REMOTE_MASTER_OID=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
-if [ -z "$REMOTE_MASTER_OID" ] || [ "$REMOTE_MASTER_OID" != "$APPROVED_PUSH_COMMIT" ]; then
-    echo "❌ Remote origin/master (${REMOTE_MASTER_OID:-<empty>}) does not match pushed commit ($APPROVED_PUSH_COMMIT)." >&2
+if [ -z "$REMOTE_MASTER_OID" ] || [ "$REMOTE_MASTER_OID" != "$INITIAL_MASTER_PUSH_COMMIT" ]; then
+    echo "❌ Remote origin/master (${REMOTE_MASTER_OID:-<empty>}) does not match pushed commit ($INITIAL_MASTER_PUSH_COMMIT)." >&2
     exit 1
 fi
 REMOTE_TAG_INFO=$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
@@ -758,9 +753,17 @@ if FLUX_PORTFILE_DIGEST_OUT="$PORTFILE_DIGEST_FILE" ./scripts/create_macports_ta
             echo "✅ macports/Portfile committed"
         else
             python3 scripts/release-manifest.py verify-portfile-blob "$PORTFILE_PUSH_COMMIT" "$NEW_FULL_VERSION" "$EXPECTED_PORTFILE_SHA"
+            if [ "$PORTFILE_PUSH_COMMIT" != "$INITIAL_MASTER_PUSH_COMMIT" ]; then
+                git push origin "${PORTFILE_PUSH_COMMIT}:refs/heads/master"
+                REMOTE_AFTER_PF=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
+                if [ -z "$REMOTE_AFTER_PF" ] || [ "$REMOTE_AFTER_PF" != "$PORTFILE_PUSH_COMMIT" ]; then
+                    echo "❌ Remote origin/master (${REMOTE_AFTER_PF:-<empty>}) does not match pushed Portfile commit ($PORTFILE_PUSH_COMMIT)." >&2
+                    exit 1
+                fi
+            fi
         fi
     fi
-    rm -f "$PORTFILE_DIGEST_FILE" || true
+    # Retain $PORTFILE_DIGEST_FILE ONLY after verification succeeds (removed cleanly once manifest is written, or kept for --resume verification).
 else
     rm -f "$PORTFILE_DIGEST_FILE" || true
     echo "❌ MacPorts tarball creation failed; release preparation stopped" >&2
@@ -768,6 +771,7 @@ else
 fi
 
 python3 scripts/release-manifest.py write --target-commit "$PORTFILE_PUSH_COMMIT"
+rm -f "$PORTFILE_DIGEST_FILE" || true
 # Default to prepare-only so final artifacts are always verified before public release.
 if [ "${RELEASE_PREPARE_ONLY:-1}" != 0 ]; then
     echo "Release artifacts prepared. Validate installation, then run scripts/publish-release.sh."

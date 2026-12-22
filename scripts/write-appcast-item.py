@@ -47,19 +47,62 @@ def _channel_item_identity(node: ET.Element):
     )
 
 
-def _find_verified_channel_item_matches(xml_text: str, *, include_ws: bool = False):
-    """Locate exact text spans of real `./channel/item` children, rejecting commented or ambiguous matches (B10-28)."""
+def _expand_span_across_real_ws(
+    xml_text: str,
+    start: int,
+    end: int,
+    *,
+    include_leading_blank_lines: bool = False,
+    include_trailing_line: bool = False,
+) -> tuple[int, int]:
+    """Expand a bare <item>...</item> span ONLY across actual whitespace in original `xml_text`
+    (never across space-masked XML comments!), preserving adjacent comments verbatim (B13-42)."""
+    s = start
+    if include_leading_blank_lines:
+        # Exact original-bytes equivalent of `(?:[ \t]*\r?\n)*[ \t]*`:
+        # walk backwards over horizontal spaces/tabs and preceding newline-terminated whitespace,
+        # stopping immediately at any non-whitespace character (including `>` of `<!-- keep -->`).
+        while s > 0 and xml_text[s - 1] in (' ', '\t'):
+            s -= 1
+        while s > 0 and xml_text[s - 1] == '\n':
+            prev = s - 1
+            if prev > 0 and xml_text[prev - 1] == '\r':
+                prev -= 1
+            while prev > 0 and xml_text[prev - 1] in (' ', '\t'):
+                prev -= 1
+            s = prev
+    else:
+        while s > 0 and xml_text[s - 1] in (' ', '\t'):
+            s -= 1
+
+    e = end
+    if include_trailing_line:
+        probe = e
+        while probe < len(xml_text) and xml_text[probe] in (' ', '\t'):
+            probe += 1
+        if probe < len(xml_text) and xml_text[probe] == '\r' and probe + 1 < len(xml_text) and xml_text[probe + 1] == '\n':
+            e = probe + 2
+        elif probe < len(xml_text) and xml_text[probe] == '\n':
+            e = probe + 1
+        else:
+            e = probe
+    return s, e
+
+
+def _find_verified_channel_item_spans(xml_text: str, *, include_ws: bool = False):
+    """Locate exact (start, end) text spans of real `./channel/item` children, expanding only over
+    actual original whitespace so adjacent XML comments are never consumed (B10-28, B13-42)."""
     root = ET.fromstring(xml_text)
     channel_items = root.findall('./channel/item')
     masked = _mask_xml_comments(xml_text)
-    pattern = r'[ \t]*<item\b[^>]*>.*?</item>[ \t]*(?:\r?\n)?' if include_ws else r'<item\b[^>]*>.*?</item>'
-    matches = list(re.finditer(pattern, masked, re.S))
-    if len(matches) != len(channel_items):
+    bare_matches = list(re.finditer(r'<item\b[^>]*>.*?</item>', masked, re.S))
+    if len(bare_matches) != len(channel_items):
         raise ValueError(
-            f'Ambiguous appcast item boundaries (regex matched {len(matches)}, XML channel has {len(channel_items)} items)'
+            f'Ambiguous appcast item boundaries (regex matched {len(bare_matches)}, XML channel has {len(channel_items)} items)'
         )
+    spans = []
     identities = []
-    for idx, (m, xml_node) in enumerate(zip(matches, channel_items)):
+    for idx, (m, xml_node) in enumerate(zip(bare_matches, channel_items)):
         raw_slice = xml_text[m.start():m.end()]
         parsed = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw_slice}</rss>')
         if len(parsed) != 1 or parsed[0].tag != 'item':
@@ -69,22 +112,46 @@ def _find_verified_channel_item_matches(xml_text: str, *, include_ws: bool = Fal
         if actual_id != expected_id:
             raise ValueError(f'Appcast item boundary identity mismatch at index {idx}: {actual_id!r} != {expected_id!r}')
         identities.append(expected_id)
-    return matches, identities
+        if include_ws:
+            # Expand across real horizontal spaces + trailing newline ONLY when not followed on the
+            # same line by a comment/tag (avoid swallowing same-line adjacent comments!).
+            s = m.start()
+            # Only consume leading horizontal whitespace if preceded by start-of-line (not `<!-- keep -->`).
+            ws_s = s
+            while ws_s > 0 and xml_text[ws_s - 1] in (' ', '\t'):
+                ws_s -= 1
+            if ws_s == 0 or xml_text[ws_s - 1] == '\n':
+                s = ws_s
+            e = m.end()
+            ws_e = e
+            while ws_e < len(xml_text) and xml_text[ws_e] in (' ', '\t'):
+                ws_e += 1
+            if ws_e < len(xml_text) and xml_text[ws_e] == '\r' and ws_e + 1 < len(xml_text) and xml_text[ws_e + 1] == '\n':
+                # Only absorb trailing EOL if we also started on our own line (so `<!-- a --><item/>` keeps line break cleanly).
+                if s == 0 or xml_text[s - 1] == '\n':
+                    e = ws_e + 2
+            elif ws_e < len(xml_text) and xml_text[ws_e] == '\n':
+                if s == 0 or xml_text[s - 1] == '\n':
+                    e = ws_e + 1
+            spans.append((s, e))
+        else:
+            spans.append((m.start(), m.end()))
+    return spans, identities
 
 
 def prune_items(xml_text, max_items):
     if max_items is None or max_items <= 0:
         return xml_text
-    matches, identities = _find_verified_channel_item_matches(xml_text, include_ws=True)
-    expected_count = min(len(matches), max_items)
-    if len(matches) > max_items:
+    spans, identities = _find_verified_channel_item_spans(xml_text, include_ws=True)
+    expected_count = min(len(spans), max_items)
+    if len(spans) > max_items:
         kept = []
         pos = 0
-        for idx, match in enumerate(matches):
-            kept.append(xml_text[pos:match.start()])
+        for idx, (s, e) in enumerate(spans):
+            kept.append(xml_text[pos:s])
             if idx < max_items:
-                kept.append(xml_text[match.start():match.end()])
-            pos = match.end()
+                kept.append(xml_text[s:e])
+            pos = e
         kept.append(xml_text[pos:])
         xml_text = ''.join(kept)
     eol = '\r\n' if '\r\n' in xml_text else '\n'
@@ -100,31 +167,34 @@ def prune_items(xml_text, max_items):
 
 
 def _extract_item_blocks(xml_text: str):
-    matches, _ = _find_verified_channel_item_matches(xml_text, include_ws=False)
+    bare_spans, _ = _find_verified_channel_item_spans(xml_text, include_ws=False)
     version_tag = f'{{{SPARKLE}}}shortVersionString'
     items = []
-    for m in matches:
-        raw = xml_text[m.start():m.end()]
+    for s, e in bare_spans:
+        raw = xml_text[s:e]
         node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw}</rss>')[0]
         items.append((node.findtext(version_tag), raw))
-    ws_matches, _ = _find_verified_channel_item_matches(xml_text, include_ws=True)
+    ws_spans, _ = _find_verified_channel_item_spans(xml_text, include_ws=True)
     parts = []
     pos = 0
-    for m in ws_matches:
-        parts.append(xml_text[pos:m.start()])
-        pos = m.end()
+    for s, e in ws_spans:
+        parts.append(xml_text[pos:s])
+        pos = e
     parts.append(xml_text[pos:])
     skeleton = ''.join(parts)
     skeleton = re.sub(r'(?:[ \t]*\r?\n)+', '\n', skeleton).strip()
     return skeleton, items
 
 
-def _validate_managed_target_item(raw_item: str, target_version: str) -> None:
-    """Reject duplicate, missing, or delivery-restricting fields/attributes on a target appcast <item> (B7-10, B12-18)."""
-    node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw_item}</rss>')[0]
+def validate_managed_item_element(node: ET.Element, target_version: str) -> None:
+    """Shared strict appcast <item> validator (B7-10, B12-18, B13-21):
+    Enforces allowed direct child tags, leaf-only scalar elements (ZERO nested XML children inside
+    description/version/title/etc.), strictly empty <enclosure>, and whitespace-only structural text/tails."""
     ns = {'s': SPARKLE}
     if node.attrib:
         raise ValueError(f'Target appcast <item> for {target_version} contains unexpected attributes: {sorted(node.attrib.keys())!r}')
+    if (node.text or '').strip():
+        raise ValueError(f'Target appcast <item> for {target_version} contains unexpected text outside child elements')
     allowed_child_tags = {
         'title',
         'link',
@@ -140,7 +210,20 @@ def _validate_managed_target_item(raw_item: str, target_version: str) -> None:
             raise ValueError(
                 f'Target appcast item for {target_version} contains unexpected/delivery-restricting element <{child.tag}>'
             )
-        if child.tag != 'enclosure' and child.attrib:
+        if (child.tail or '').strip():
+            raise ValueError(
+                f'Target appcast item for {target_version} contains unexpected trailing text after <{child.tag}>'
+            )
+        if list(child):
+            raise ValueError(
+                f'Target appcast item <{child.tag}> for {target_version} must be a leaf element without nested XML children'
+            )
+        if child.tag == 'enclosure':
+            if (child.text or '').strip():
+                raise ValueError(
+                    f'Target appcast item <enclosure> for {target_version} must be empty without inner text'
+                )
+        elif child.attrib:
             raise ValueError(
                 f'Target appcast item <{child.tag}> for {target_version} contains unexpected attributes: {sorted(child.attrib.keys())!r}'
             )
@@ -175,6 +258,11 @@ def _validate_managed_target_item(raw_item: str, target_version: str) -> None:
         enc_type = enclosures[0].get('type')
         if enc_type is not None and enc_type != 'application/octet-stream':
             raise ValueError(f'Target appcast item enclosure MIME type must be application/octet-stream (got {enc_type!r})')
+
+
+def _validate_managed_target_item(raw_item: str, target_version: str) -> None:
+    node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw_item}</rss>')[0]
+    validate_managed_item_element(node, target_version)
 
 
 def verify_baseline_diff(
@@ -227,23 +315,26 @@ def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS):
     version_tag = f'{{{SPARKLE}}}shortVersionString'
     if incoming[0].findtext(version_tag) != version:
         raise ValueError('Release item version mismatch')
-    matches, _ = _find_verified_channel_item_matches(original, include_ws=False)
+    bare_spans, _ = _find_verified_channel_item_spans(original, include_ws=False)
 
-    # Preserve all unrelated bytes (including exact CRLF/LF line endings and XML comments),
-    # while removing any existing real channel item for `version` together with its separating blank lines (B9-73, B10-28).
-    masked = _mask_xml_comments(original)
-    padded_matches = list(re.finditer(r'(?:[ \t]*\r?\n)*[ \t]*<item\b[^>]*>.*?</item>', masked, re.S))
-    if len(padded_matches) != len(matches):
-        raise ValueError('Ambiguous appcast item boundaries')
+    # Preserve all unrelated bytes (including exact CRLF/LF line endings and adjacent XML comments!),
+    # expanding removal bounds ONLY across actual original whitespace (B9-73, B10-28, B13-42).
     rebuilt = []
     pos = 0
-    for pm, bare_m in zip(padded_matches, matches):
-        raw_bare = original[bare_m.start():bare_m.end()]
+    for bare_s, bare_e in bare_spans:
+        raw_bare = original[bare_s:bare_e]
         node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw_bare}</rss>')[0]
-        rebuilt.append(original[pos:pm.start()])
-        if node.findtext(version_tag) != version:
-            rebuilt.append(original[pm.start():pm.end()])
-        pos = pm.end()
+        if node.findtext(version_tag) == version:
+            # Expand strictly over real original leading whitespace/blank lines, never over adjacent comments!
+            rem_s, rem_e = _expand_span_across_real_ws(
+                original, bare_s, bare_e, include_leading_blank_lines=True, include_trailing_line=False
+            )
+            rem_s = max(pos, rem_s)
+            rebuilt.append(original[pos:rem_s])
+            pos = rem_e
+        else:
+            rebuilt.append(original[pos:bare_e])
+            pos = bare_e
     rebuilt.append(original[pos:])
     updated = ''.join(rebuilt)
     # Locate the real `./channel/language` element using comment-masked XML bounds so a commented

@@ -372,9 +372,15 @@ allowed_child_tags = {
     'enclosure',
 }
 allowed_enc_attrs = {'url', 'length', 'type', f'{{{NS["s"]}}}edSignature'}
+# B13-21: Require leaf-only scalar elements, strictly empty <enclosure>, and whitespace-only
+# structural text/tails so extra XML nodes inside <description>, <sparkle:version>, or <enclosure>
+# NEVER pass as identical.
 schema_ok = (
     not item.attrib
+    and not (item.text or '').strip()
     and all(child.tag in allowed_child_tags for child in list(item))
+    and all(not (child.tail or '').strip() for child in list(item))
+    and all(len(list(child)) == 0 for child in list(item))
     and all((child.tag == 'enclosure') or not child.attrib for child in list(item))
 )
 cardinality_ok = schema_ok and all(
@@ -383,7 +389,12 @@ cardinality_ok = schema_ok and all(
 )
 enclosures = item.findall('enclosure')
 enc = enclosures[0] if len(enclosures) == 1 else None
-enc_attrs_ok = enc is not None and set(enc.attrib.keys()) == allowed_enc_attrs
+enc_attrs_ok = (
+    enc is not None
+    and set(enc.attrib.keys()) == allowed_enc_attrs
+    and len(list(enc)) == 0
+    and not (enc.text or '').strip()
+)
 # Compare CDATA HTML verbatim after trimming ONLY outer CDATA wrapper whitespace/line endings so
 # whitespace, double spaces, newlines, and indentation inside `<pre><code>` are never collapsed (B9-15).
 def normalize_cdata_wrapper(raw: str) -> str:
