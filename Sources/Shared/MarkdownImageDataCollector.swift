@@ -2009,6 +2009,13 @@ enum MarkdownImageDataCollector {
                             continue
                         }
                     }
+                } else if i + 1 < len && blockUnits[i + 1] == lParen {
+                    // Consume a valid nested inline link's destination and title (e.g. `![See [docs](ref.md "a]")](chart.png)`)
+                    // so a `]` inside the inner title never prematurely pops the outer image opener (Q12-16).
+                    if let parsed = parseInlineDestinationWithEnd(units: blockUnits, openParen: i + 1, ops: &ops) {
+                        i = parsed.nextIndex
+                        continue
+                    }
                 }
                 i += 1
                 continue

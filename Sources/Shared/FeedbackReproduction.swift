@@ -103,9 +103,14 @@ enum FeedbackReproduction {
     }
 
     /// Descriptor-safe read of a user-selected document with `O_NOFOLLOW` + `fstat` regular-file verification.
+    /// Validates BOTH raw input size and decoded UTF-8 byte count against `inputLimit` so UTF-16 files whose
+    /// decoded UTF-8 exceeds 20 MiB fail fast with the size error instead of committing nil material (Q12-23).
     static func document(_ url: URL) throws -> Snapshot {
         let data = try BoundedFileReader.read(url, maxBytes: inputLimit, rejectSymlink: true)
         let source = try DocumentTextDecoder.decode(data).text
+        guard source.utf8.count <= inputLimit else {
+            throw CocoaError(.fileReadTooLarge)
+        }
         return Snapshot(source: source)
     }
 

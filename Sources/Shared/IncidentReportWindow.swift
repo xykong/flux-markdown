@@ -106,7 +106,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let rootStd = IncidentDraft.attachmentDirectory.standardizedFileURL.path
         let rootPrefix = rootStd.hasSuffix("/") ? rootStd : rootStd + "/"
         if url.standardizedFileURL.path.hasPrefix(rootPrefix) {
-            ownedTemporaryAttachmentURLs.insert(url)
+            if ownedTemporaryAttachmentURLs.insert(url).inserted {
+                IncidentDraft.retainActiveTemporaryAttachmentDirectory(for: url)
+            }
         }
         retireSupersededTemporaryAttachments(keeping: url)
     }
@@ -116,6 +118,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let toRemove = ownedTemporaryAttachmentURLs.filter { $0.standardizedFileURL.path != keepPath }
         for url in toRemove {
             ownedTemporaryAttachmentURLs.remove(url)
+            IncidentDraft.releaseActiveTemporaryAttachmentDirectory(for: url)
             IncidentDraft.retireTemporaryAttachment(at: url)
         }
     }
@@ -1833,12 +1836,48 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             status.stringValue = ErrorFeedback.text("Could not copy the report. Select the text or save it instead.")
         }
     }
+    /// Test hooks for asynchronous DestinationPublicationQueue-ordered Save Report verification (Q12-02).
+    var saveReportDestinationProviderForTesting: (() -> URL?)?
+    var saveReportFileWriterForTesting: ((String, URL) throws -> Void)?
+    var reportPublicationQueue: DestinationPublicationQueue = .shared
+
+    func saveReportForTesting() {
+        saveReport()
+    }
+
     @objc private func saveReport() {
         draft.notes = notes.string
-        let panel = NSSavePanel(); panel.nameFieldStringValue = "FluxMarkdown-report.md"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do { try draft.finalReportText.write(to: url, atomically: true, encoding: .utf8) }
-        catch { status.stringValue = ErrorFeedback.text("Could not save the report. You can copy it instead.") }
+        let reportText = draft.finalReportText
+        let expectedDraftID = draft.incident.id
+        let destination: URL?
+        if let provider = saveReportDestinationProviderForTesting {
+            destination = provider()
+        } else {
+            let panel = NSSavePanel(); panel.nameFieldStringValue = "FluxMarkdown-report.md"
+            destination = panel.runModal() == .OK ? panel.url : nil
+        }
+        guard let url = destination else { return }
+        let writer = saveReportFileWriterForTesting ?? { text, dest in
+            try PrivateFileWriter.writeAtomic(Data(text.utf8), to: dest)
+        }
+        let ticket = reportPublicationQueue.reserveTicket()
+        reportPublicationQueue.enqueueConfirmedWrite(ticket: ticket, to: url) { [weak self] isSuperseded, done in
+            guard !isSuperseded() else {
+                done()
+                return
+            }
+            let result = Result { try writer(reportText, url) }
+            done()
+            DispatchQueue.main.async {
+                guard let self, !self.isClosed, self.draft.incident.id == expectedDraftID else { return }
+                switch result {
+                case .success:
+                    self.status.stringValue = ErrorFeedback.text("Report saved.")
+                case .failure:
+                    self.status.stringValue = ErrorFeedback.text("Could not save the report. You can copy it instead.")
+                }
+            }
+        }
     }
     func windowWillClose(_ notification: Notification) {
         isClosed = true

@@ -210,8 +210,10 @@ public class AppearancePreference: ObservableObject {
 
     static func validatedBool(_ raw: Any?, defaultValue: Bool) -> Bool {
         guard let raw else { return defaultValue }
+        if let n = raw as? NSNumber {
+            return CFGetTypeID(n) == CFBooleanGetTypeID() ? n.boolValue : defaultValue
+        }
         if let b = raw as? Bool { return b }
-        if let n = raw as? NSNumber { return n.boolValue }
         return defaultValue
     }
 
@@ -261,10 +263,7 @@ public class AppearancePreference: ObservableObject {
     }
 
     public var enableMermaid: Bool {
-        get {
-            guard sharedStore.object(forKey: enableMermaidKey) != nil else { return true }
-            return sharedStore.bool(forKey: enableMermaidKey)
-        }
+        get { Self.validatedBool(sharedStore.object(forKey: enableMermaidKey), defaultValue: true) }
         set {
             objectWillChange.send()
             recordSetting(key: enableMermaidKey, newValue: newValue, source: .settings)
@@ -274,10 +273,7 @@ public class AppearancePreference: ObservableObject {
     }
 
     public var enableKatex: Bool {
-        get {
-            guard sharedStore.object(forKey: enableKatexKey) != nil else { return true }
-            return sharedStore.bool(forKey: enableKatexKey)
-        }
+        get { Self.validatedBool(sharedStore.object(forKey: enableKatexKey), defaultValue: true) }
         set {
             objectWillChange.send()
             recordSetting(key: enableKatexKey, newValue: newValue, source: .settings)
@@ -287,10 +283,7 @@ public class AppearancePreference: ObservableObject {
     }
 
     public var enableEmoji: Bool {
-        get {
-            guard sharedStore.object(forKey: enableEmojiKey) != nil else { return true }
-            return sharedStore.bool(forKey: enableEmojiKey)
-        }
+        get { Self.validatedBool(sharedStore.object(forKey: enableEmojiKey), defaultValue: true) }
         set {
             objectWillChange.send()
             recordSetting(key: enableEmojiKey, newValue: newValue, source: .settings)
@@ -300,10 +293,7 @@ public class AppearancePreference: ObservableObject {
     }
 
     public var enableTypst: Bool {
-        get {
-            guard sharedStore.object(forKey: enableTypstKey) != nil else { return true }
-            return sharedStore.bool(forKey: enableTypstKey)
-        }
+        get { Self.validatedBool(sharedStore.object(forKey: enableTypstKey), defaultValue: true) }
         set {
             objectWillChange.send()
             recordSetting(key: enableTypstKey, newValue: newValue, source: .settings)
@@ -313,10 +303,7 @@ public class AppearancePreference: ObservableObject {
     }
 
     public var collapseBlockquotesByDefault: Bool {
-        get {
-            guard sharedStore.object(forKey: collapseBlockquotesByDefaultKey) != nil else { return false }
-            return sharedStore.bool(forKey: collapseBlockquotesByDefaultKey)
-        }
+        get { Self.validatedBool(sharedStore.object(forKey: collapseBlockquotesByDefaultKey), defaultValue: false) }
         set {
             objectWillChange.send()
             recordSetting(key: collapseBlockquotesByDefaultKey, newValue: newValue, source: .settings)
@@ -326,7 +313,7 @@ public class AppearancePreference: ObservableObject {
     }
 
     public var uiLanguage: String {
-        get { sharedStore.string(forKey: uiLanguageKey) ?? "system" }
+        get { Self.validatedUILanguage(sharedStore.object(forKey: uiLanguageKey) as? String) }
         set {
             objectWillChange.send()
             recordSetting(key: uiLanguageKey, newValue: newValue, source: .settings)
@@ -348,10 +335,7 @@ public class AppearancePreference: ObservableObject {
     }
 
     public var showLineNumbers: Bool {
-        get {
-            guard sharedStore.object(forKey: showLineNumbersKey) != nil else { return false }
-            return sharedStore.bool(forKey: showLineNumbersKey)
-        }
+        get { Self.validatedBool(sharedStore.object(forKey: showLineNumbersKey), defaultValue: false) }
         set {
             objectWillChange.send()
             recordSetting(key: showLineNumbersKey, newValue: newValue, source: .settings)
@@ -361,10 +345,7 @@ public class AppearancePreference: ObservableObject {
     }
 
     public var showCopyButtons: Bool {
-        get {
-            guard sharedStore.object(forKey: showCopyButtonsKey) != nil else { return true }
-            return sharedStore.bool(forKey: showCopyButtonsKey)
-        }
+        get { Self.validatedBool(sharedStore.object(forKey: showCopyButtonsKey), defaultValue: true) }
         set {
             objectWillChange.send()
             recordSetting(key: showCopyButtonsKey, newValue: newValue, source: .settings)

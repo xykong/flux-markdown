@@ -663,40 +663,65 @@ struct MarkdownApp: App {
         }
     }
 
-    /// Clears error history and surfaces a safe Retry / Report alert without recording a new
-    /// incident into the history store being cleared when disk persistence fails (H10-22).
+    /// Clears error history asynchronously off the main thread and surfaces a safe Retry / Report
+    /// alert without blocking UI input on disk locks or recording a new incident into the history
+    /// store being cleared when disk persistence fails (H10-22, Q12-10).
     static func clearErrorHistoryWithRecovery(
-        clearAction: @escaping () -> Bool = { ErrorFeedback.clearHistory() },
+        clearAction: (() -> Bool)? = nil,
+        clearActionAsync: ((@escaping (Bool) -> Void) -> Void)? = nil,
         presentAlert: ((NSAlert) -> NSApplication.ModalResponse)? = nil,
         reportIncident: ((IncidentDraft) -> Void)? = nil
     ) {
-        guard !clearAction() else { return }
-        let incident = ErrorIncident(
-            kind: .general,
-            source: .app,
-            phase: .failed,
-            environment: DiagnosticEnvironment.current(languagePreference: ErrorFeedback.preferenceProvider().uiLanguage),
-            settings: DiagnosticSettings.sanitize(ErrorFeedback.preferenceProvider().diagnosticSettings),
-            stage: "history-clear"
-        )
-        let draft = IncidentDraft(incident)
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = NSLocalizedString("Could Not Clear Error History", comment: "Clear error history failure title")
-        alert.informativeText = NSLocalizedString("Previous error records could not be removed from disk and were kept in place. Check disk permissions and try again.", comment: "Clear error history failure body")
-        // Bind shared disclosure, diagnostic opt-out, and Review Feedback controls to the same frozen draft (H11-33).
-        alert.accessoryView = IncidentFeedbackControls(draft: draft)
-        alert.addButton(withTitle: NSLocalizedString("Try Again", comment: "Retry button"))
-        alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
-        alert.addButton(withTitle: NSLocalizedString("Close", comment: "Close button"))
-        let response = presentAlert?(alert) ?? alert.runModal()
-        if response == .alertFirstButtonReturn {
-            clearErrorHistoryWithRecovery(clearAction: clearAction, presentAlert: presentAlert, reportIncident: reportIncident)
-        } else if response == .alertSecondButtonReturn {
-            if let reportIncident {
-                reportIncident(draft)
-            } else {
-                ErrorFeedback.report(draft, failure: { ErrorFeedback.showDraft($0, failed: true) })
+        let handleResult: (Bool) -> Void = { cleared in
+            guard !cleared else { return }
+            let incident = ErrorIncident(
+                kind: .general,
+                source: .app,
+                phase: .failed,
+                environment: DiagnosticEnvironment.current(languagePreference: ErrorFeedback.preferenceProvider().uiLanguage),
+                settings: DiagnosticSettings.sanitize(ErrorFeedback.preferenceProvider().diagnosticSettings),
+                stage: "history-clear"
+            )
+            let draft = IncidentDraft(incident)
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = NSLocalizedString("Could Not Clear Error History", comment: "Clear error history failure title")
+            alert.informativeText = NSLocalizedString("Previous error records could not be removed from disk and were kept in place. Check disk permissions and try again.", comment: "Clear error history failure body")
+            // Bind shared disclosure, diagnostic opt-out, and Review Feedback controls to the same frozen draft (H11-33).
+            alert.accessoryView = IncidentFeedbackControls(draft: draft)
+            alert.addButton(withTitle: NSLocalizedString("Try Again", comment: "Retry button"))
+            alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
+            alert.addButton(withTitle: NSLocalizedString("Close", comment: "Close button"))
+            let response = presentAlert?(alert) ?? alert.runModal()
+            if response == .alertFirstButtonReturn {
+                clearErrorHistoryWithRecovery(
+                    clearAction: clearAction,
+                    clearActionAsync: clearActionAsync,
+                    presentAlert: presentAlert,
+                    reportIncident: reportIncident
+                )
+            } else if response == .alertSecondButtonReturn {
+                if let reportIncident {
+                    reportIncident(draft)
+                } else {
+                    ErrorFeedback.report(draft, failure: { ErrorFeedback.showDraft($0, failed: true) })
+                }
+            }
+        }
+
+        if let clearAction {
+            handleResult(clearAction())
+        } else if let clearActionAsync {
+            clearActionAsync { ok in
+                if Thread.isMainThread {
+                    handleResult(ok)
+                } else {
+                    DispatchQueue.main.async { handleResult(ok) }
+                }
+            }
+        } else {
+            ErrorFeedback.clearHistoryAsync { ok in
+                handleResult(ok)
             }
         }
     }

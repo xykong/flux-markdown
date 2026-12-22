@@ -89,20 +89,63 @@ final class IncidentDraft {
         }
     }
 
+    /// Thread-safe reference count of live temporary preparation directories currently owned by
+    /// open `IncidentReportWindow` instances or active preparations so sweeps never delete a
+    /// reviewed ZIP while its window is still open (Q12-18).
+    private static let activeTempDirLock = NSLock()
+    private static var activeTempDirCounts: [String: Int] = [:]
+
+    private static func normalizedTempPrepDirPath(for zipOrDirURL: URL) -> String {
+        let std = zipOrDirURL.standardizedFileURL
+        if std.lastPathComponent == "FluxMarkdown-reproduction.zip" {
+            return std.deletingLastPathComponent().standardizedFileURL.path
+        }
+        return std.path
+    }
+
+    static func retainActiveTemporaryAttachmentDirectory(for url: URL) {
+        let key = normalizedTempPrepDirPath(for: url)
+        activeTempDirLock.lock()
+        activeTempDirCounts[key, default: 0] += 1
+        activeTempDirLock.unlock()
+    }
+
+    static func releaseActiveTemporaryAttachmentDirectory(for url: URL) {
+        let key = normalizedTempPrepDirPath(for: url)
+        activeTempDirLock.lock()
+        if let count = activeTempDirCounts[key] {
+            if count <= 1 {
+                activeTempDirCounts.removeValue(forKey: key)
+            } else {
+                activeTempDirCounts[key] = count - 1
+            }
+        }
+        activeTempDirLock.unlock()
+    }
+
+    static func activeTemporaryAttachmentDirectoryPaths() -> Set<String> {
+        activeTempDirLock.lock()
+        defer { activeTempDirLock.unlock() }
+        return Set(activeTempDirCounts.keys)
+    }
+
     /// Sweeps expired (>24h) and over-budget leaf preparation folders under `attachmentDirectory`,
     /// checking each leaf prep folder's modification time so repeated preparations under one
-    /// incident cannot indefinitely refresh the parent folder's mtime (Q8-09).
+    /// incident cannot indefinitely refresh the parent folder's mtime (Q8-09). Atomically excludes
+    /// directories currently owned by open report windows or in-flight preparations (Q12-18).
     static func sweepTemporaryAttachments(
         in root: URL = IncidentDraft.attachmentDirectory,
         excluding keptDirs: Set<URL> = [],
         maxAge: TimeInterval = 86400,
-        maxTotalBytes: UInt64 = IncidentDraft.maxTemporaryAttachmentBytes
+        maxTotalBytes: UInt64 = IncidentDraft.maxTemporaryAttachmentBytes,
+        now: Date = Date()
     ) {
         let fm = FileManager.default
         guard fm.fileExists(atPath: root.path) else { return }
         guard (try? root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else { return }
-        let keptPaths = Set(keptDirs.map { $0.standardizedFileURL.path })
-        let cutoff = Date().addingTimeInterval(-maxAge)
+        var keptPaths = Set(keptDirs.map { $0.standardizedFileURL.path })
+        keptPaths.formUnion(activeTemporaryAttachmentDirectoryPaths())
+        let cutoff = now.addingTimeInterval(-maxAge)
         var survivors: [(url: URL, date: Date, bytes: UInt64)] = []
         guard let incidentFolders = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey]) else { return }
         for incidentDir in incidentFolders where UUID(uuidString: incidentDir.lastPathComponent) != nil {
@@ -159,8 +202,10 @@ final class IncidentDraft {
         // Give each preparation its own immutable private directory so concurrent/reopened preparations never overwrite a reviewed ZIP.
         let prepFolder = incidentFolder.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: prepFolder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        Self.retainActiveTemporaryAttachmentDirectory(for: prepFolder)
         var succeeded = false
         defer {
+            Self.releaseActiveTemporaryAttachmentDirectory(for: prepFolder)
             if !succeeded {
                 try? FileManager.default.removeItem(at: prepFolder)
             }
@@ -462,6 +507,18 @@ enum ErrorFeedback {
         }
         notifyHistoryChanged()
         return cleared
+    }
+
+    /// Asynchronously clears persisted error history without blocking the UI thread on file locks (Q12-10).
+    static func clearHistoryAsync(timeout: TimeInterval = 2.0, completion: @escaping (Bool) -> Void) {
+        store.clearAsync(timeout: timeout) { cleared in
+            if cleared {
+                drafts = drafts.filter { windows[$0.key] != nil }
+                draftOrder = draftOrder.filter { drafts[$0] != nil }
+            }
+            notifyHistoryChanged()
+            completion(cleared)
+        }
     }
 
     /// Returns a read-only view of the latest live parent diagnostic settings for an incident,

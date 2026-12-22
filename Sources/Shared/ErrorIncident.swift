@@ -340,6 +340,9 @@ struct ErrorIncident: Codable {
         }.joined(separator: "&")
     }
 
+    /// Test counter tracking URL query-encoding passes inside `feedbackURLWithMetadata` (Q12-11).
+    static var urlBuildCountForTesting: Int = 0
+
     func feedbackURLWithMetadata(
         includeDiagnostics: Bool = true,
         notes: String = "",
@@ -348,7 +351,7 @@ struct ErrorIncident: Codable {
         attachmentReference: String? = nil,
         customDiagnostics: String? = nil
     ) -> (url: URL, truncated: Bool) {
-        var c = URLComponents(string: "https://github.com/xykong/flux-markdown/issues/new")!
+        let maxBytes = 6000
         let privateText = attachmentReference.flatMap { value -> String? in
             guard value.hasPrefix("FM-"), value.utf8.count == 67, value.dropFirst(3).utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
             return "\n\nAttachment reference: \(value) (private; maintainers only)\n"
@@ -364,44 +367,86 @@ struct ErrorIncident: Codable {
         var omissionNotice = ""
         var diagnostic = includeDiagnostics ? (customDiagnostics ?? report) : ""
         let issueTitle = kind == .general ? titleForReport : "[\(kind.rawValue)] \(titleForReport)"
-        func items() -> [URLQueryItem] {
-            let description = omissionNotice + fixedHeader + userNotes
+
+        func buildURL(omission: String, notesValue: String, diagValue: String) -> URL {
+            Self.urlBuildCountForTesting &+= 1
+            var c = URLComponents(string: "https://github.com/xykong/flux-markdown/issues/new")!
+            let description = omission + fixedHeader + notesValue
             var items = [URLQueryItem(name: "title", value: issueTitle)]
             if useTemplate {
                 items.append(URLQueryItem(name: "template", value: "app_error.yml"))
                 items.append(URLQueryItem(name: "description", value: attachmentText + description))
-                if !diagnostic.isEmpty { items.append(URLQueryItem(name: "diagnostics", value: diagnostic)) }
+                if !diagValue.isEmpty { items.append(URLQueryItem(name: "diagnostics", value: diagValue)) }
             } else {
                 // GitHub's plain issue editor works before a new template is published.
-                items.append(URLQueryItem(name: "body", value: attachmentText + description + (diagnostic.isEmpty ? "" : "\n\n" + diagnostic)))
+                items.append(URLQueryItem(name: "body", value: attachmentText + description + (diagValue.isEmpty ? "" : "\n\n" + diagValue)))
             }
-            return items
+            Self.applyFormQueryItems(items, to: &c)
+            return c.url!
         }
-        Self.applyFormQueryItems(items(), to: &c)
+
+        var url = buildURL(omission: omissionNotice, notesValue: userNotes, diagValue: diagnostic)
         var truncated = false
-        if notes.count > 600 || c.url!.absoluteString.utf8.count > 6000 {
+        if notes.count > 600 || url.absoluteString.utf8.count > maxBytes {
             truncated = true
             omissionNotice = "[Some details omitted; the full report is retained locally.]\n"
-            Self.applyFormQueryItems(items(), to: &c)
+            url = buildURL(omission: omissionNotice, notesValue: userNotes, diagValue: diagnostic)
         }
-        while c.url!.absoluteString.utf8.count > 6000 && !diagnostic.isEmpty {
+        // Binary search the longest diagnostic line prefix fitting within `maxBytes` (O(log N) URL builds
+        // instead of quadratic line-by-line re-encoding on 64 KiB multiline custom diagnostics, Q12-11).
+        if url.absoluteString.utf8.count > maxBytes && !diagnostic.isEmpty {
             truncated = true
-            let lines = diagnostic.components(separatedBy: "\n")
-            if lines.count > 1 {
-                diagnostic = lines.dropLast().joined(separator: "\n")
-            } else {
+            let emptyDiagURL = buildURL(omission: omissionNotice, notesValue: userNotes, diagValue: "")
+            if emptyDiagURL.absoluteString.utf8.count > maxBytes {
                 diagnostic = ""
+                url = emptyDiagURL
+            } else {
+                let diagLines = diagnostic.split(separator: "\n", omittingEmptySubsequences: false)
+                var lo = 0
+                var hi = diagLines.count - 1
+                var bestURL = emptyDiagURL
+                var bestCount = 0
+                while lo <= hi {
+                    let mid = (lo + hi) / 2
+                    let candidate = mid == 0 ? "" : diagLines.prefix(mid).joined(separator: "\n")
+                    let candidateURL = buildURL(omission: omissionNotice, notesValue: userNotes, diagValue: candidate)
+                    if candidateURL.absoluteString.utf8.count <= maxBytes {
+                        bestCount = mid
+                        bestURL = candidateURL
+                        lo = mid + 1
+                    } else {
+                        hi = mid - 1
+                    }
+                }
+                diagnostic = bestCount == 0 ? "" : diagLines.prefix(bestCount).joined(separator: "\n")
+                url = bestURL
             }
-            Self.applyFormQueryItems(items(), to: &c)
         }
-        // Trim user-entered notes by whole graphemes (down to empty) while preserving the fixed
-        // Incident header and attachment reference so even a single long combining grapheme fits <= 6000 bytes (H25).
-        while c.url!.absoluteString.utf8.count > 6000 && !userNotes.isEmpty {
+        // Binary search the longest user-entered grapheme prefix fitting within `maxBytes` while
+        // preserving the fixed Incident header and attachment reference (H25, Q12-11).
+        if url.absoluteString.utf8.count > maxBytes && !userNotes.isEmpty {
             truncated = true
-            userNotes.removeLast()
-            Self.applyFormQueryItems(items(), to: &c)
+            let chars = Array(userNotes)
+            var lo = 0
+            var hi = chars.count - 1
+            var bestURL = buildURL(omission: omissionNotice, notesValue: "", diagValue: diagnostic)
+            var bestCount = 0
+            while lo <= hi {
+                let mid = (lo + hi) / 2
+                let candidate = String(chars.prefix(mid))
+                let candidateURL = buildURL(omission: omissionNotice, notesValue: candidate, diagValue: diagnostic)
+                if candidateURL.absoluteString.utf8.count <= maxBytes {
+                    bestCount = mid
+                    bestURL = candidateURL
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            userNotes = String(chars.prefix(bestCount))
+            url = bestURL
         }
-        return (c.url!, truncated)
+        return (url, truncated)
     }
 
     func feedbackURL(
@@ -434,7 +479,11 @@ final class ErrorIncidentStore {
     private static let fileLockTableLock = NSLock()
     private static var processLocksByPath: [String: NSLock] = [:]
 
-    private static func withCrossProcessFileLock<T>(for fileURL: URL, _ body: () throws -> T) throws -> T {
+    private static func withCrossProcessFileLock<T>(
+        for fileURL: URL,
+        timeout: TimeInterval? = nil,
+        _ body: () throws -> T
+    ) throws -> T {
         let dir = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let lockURL = dir.appendingPathComponent(".\(fileURL.lastPathComponent).lock")
@@ -449,7 +498,15 @@ final class ErrorIncidentStore {
             localLock = created
         }
         fileLockTableLock.unlock()
-        localLock.lock()
+
+        let deadlineDate = timeout.map { Date().addingTimeInterval(max(0.05, $0)) }
+        if let deadlineDate {
+            guard localLock.lock(before: deadlineDate) else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+            }
+        } else {
+            localLock.lock()
+        }
         defer { localLock.unlock() }
 
         let fd: Int32 = lockURL.withUnsafeFileSystemRepresentation { path in
@@ -460,12 +517,32 @@ final class ErrorIncidentStore {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         defer { Darwin.close(fd) }
-        while flock(fd, LOCK_EX) != 0 {
-            if errno == EINTR { continue }
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        if let deadlineDate {
+            while true {
+                if flock(fd, LOCK_EX | LOCK_NB) == 0 { break }
+                let err = errno
+                if err == EINTR { continue }
+                if err != EWOULDBLOCK {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+                }
+                if Date() >= deadlineDate {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                }
+                usleep(15_000)
+            }
+        } else {
+            while flock(fd, LOCK_EX) != 0 {
+                if errno == EINTR { continue }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
         }
         defer { _ = flock(fd, LOCK_UN) }
         return try body()
+    }
+
+    private struct QueuedIncident {
+        let revision: UInt64
+        let incident: ErrorIncident
     }
 
     private let fileURL: URL?
@@ -473,7 +550,8 @@ final class ErrorIncidentStore {
     private let lock = NSRecursiveLock()
     private let persistQueue = DispatchQueue(label: "com.xykong.Markdown.ErrorIncidentStore.IO", qos: .utility)
     private var values: [ErrorIncident] = []
-    private var uncommittedAdditions: [ErrorIncident] = []
+    private var nextRecordRevision: UInt64 = 0
+    private var uncommittedAdditions: [QueuedIncident] = []
     private var needsHistoryRecovery = false
     private var _unavailable = false
     var beforeWriteForTesting: (() -> Void)?
@@ -526,10 +604,12 @@ final class ErrorIncidentStore {
     func record(_ incident: ErrorIncident) {
         guard incident.isValid else { return }
         lock.lock()
+        nextRecordRevision &+= 1
+        let rev = nextRecordRevision
         values.removeAll { $0.id == incident.id }; values.append(incident)
         while values.count > 100 { values.removeFirst() }
-        uncommittedAdditions.removeAll { $0.id == incident.id }
-        uncommittedAdditions.append(incident)
+        uncommittedAdditions.removeAll { $0.incident.id == incident.id }
+        uncommittedAdditions.append(QueuedIncident(revision: rev, incident: incident))
         while uncommittedAdditions.count > 100 { uncommittedAdditions.removeFirst() }
         lock.unlock()
 
@@ -577,44 +657,88 @@ final class ErrorIncidentStore {
         }
     }
 
+    /// Clears persisted error history asynchronously off the main thread with bounded lock acquisition,
+    /// keeping existing history visible until replacement succeeds and preserving records added after
+    /// the clear request (Q12-10).
+    func clearAsync(timeout: TimeInterval = 2.0, completion: @escaping (Bool) -> Void) {
+        lock.lock()
+        let clearBoundaryRev = nextRecordRevision
+        lock.unlock()
+        guard let fileURL else {
+            lock.lock()
+            let surviving = uncommittedAdditions.filter { $0.revision > clearBoundaryRev }
+            values = surviving.map(\.incident)
+            uncommittedAdditions = surviving
+            needsHistoryRecovery = false
+            _unavailable = false
+            lock.unlock()
+            DispatchQueue.main.async { completion(true) }
+            return
+        }
+        persistQueue.async { [weak self] in
+            guard let self else {
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+            let ok = self.clearOnQueue(fileURL: fileURL, clearBoundaryRev: clearBoundaryRev, lockTimeout: timeout)
+            DispatchQueue.main.async { completion(ok) }
+        }
+    }
+
     /// Clears persisted error history atomically under the cross-process file lock.
     /// Writes the empty snapshot FIRST and publishes cleared in-memory state ONLY after replacement succeeds (H10-22, Q11-08).
     @discardableResult
     func clear() -> Bool {
+        lock.lock()
+        let clearBoundaryRev = nextRecordRevision
+        lock.unlock()
         guard let fileURL else {
             lock.lock()
-            values.removeAll()
-            uncommittedAdditions.removeAll()
+            let surviving = uncommittedAdditions.filter { $0.revision > clearBoundaryRev }
+            values = surviving.map(\.incident)
+            uncommittedAdditions = surviving
             needsHistoryRecovery = false
             _unavailable = false
             lock.unlock()
             return true
         }
         return persistQueue.sync {
-            do {
-                let emptyData = try JSONEncoder().encode([ErrorIncident]())
-                try Self.withCrossProcessFileLock(for: fileURL) {
-                    beforeWriteForTesting?()
-                    try PrivateFileWriter.writeAtomic(emptyData, to: fileURL)
-                }
-                lock.lock()
-                values.removeAll()
-                uncommittedAdditions.removeAll()
-                needsHistoryRecovery = false
-                _unavailable = false
-                lock.unlock()
-                return true
-            } catch {
-                lock.lock()
-                _unavailable = true
-                lock.unlock()
-                return false
+            clearOnQueue(fileURL: fileURL, clearBoundaryRev: clearBoundaryRev, lockTimeout: nil)
+        }
+    }
+
+    private func clearOnQueue(fileURL: URL, clearBoundaryRev: UInt64, lockTimeout: TimeInterval?) -> Bool {
+        do {
+            let emptyData = try JSONEncoder().encode([ErrorIncident]())
+            try Self.withCrossProcessFileLock(for: fileURL, timeout: lockTimeout) {
+                beforeWriteForTesting?()
+                try PrivateFileWriter.writeAtomic(emptyData, to: fileURL)
             }
+            lock.lock()
+            let surviving = uncommittedAdditions.filter { $0.revision > clearBoundaryRev }
+            values = surviving.map(\.incident)
+            uncommittedAdditions = surviving
+            needsHistoryRecovery = false
+            _unavailable = false
+            let needsFollowUpWrite = !surviving.isEmpty
+            lock.unlock()
+            if needsFollowUpWrite {
+                persistQueue.async { [weak self] in
+                    _ = self?.persistOnDiskWorker()
+                }
+            }
+            return true
+        } catch {
+            lock.lock()
+            _unavailable = true
+            lock.unlock()
+            return false
         }
     }
 
     /// Cross-process locked disk-reload merge applying ONLY this instance's uncommitted additions
-    /// so concurrent host instances never overwrite one another's incidents or resurrect cleared rows (Q11-08, Q11-16).
+    /// and acknowledging strictly the captured `(UUID, revision)` pairs so an older write never
+    /// drops newer supplemental diagnostics recorded for the same incident UUID (Q11-08, Q11-16, Q12-09).
     @discardableResult
     private func persistOnDiskWorker() -> Bool {
         guard let fileURL else { return true }
@@ -635,9 +759,9 @@ final class ErrorIncidentStore {
                     // Keep new events in memory without overwriting the unreadable pre-existing file (Q9-07).
                     return nil
                 }
-                for item in additionsToCommit {
-                    merged.removeAll { $0.id == item.id }
-                    merged.append(item)
+                for entry in additionsToCommit {
+                    merged.removeAll { $0.id == entry.incident.id }
+                    merged.append(entry.incident)
                 }
                 while merged.count > 100 { merged.removeFirst() }
                 var data = try JSONEncoder().encode(merged)
@@ -658,13 +782,16 @@ final class ErrorIncidentStore {
                 return false
             }
 
-            let committedIDs = Set(additionsToCommit.map(\.id))
+            var committedRevisionByID: [UUID: UInt64] = [:]
+            for entry in additionsToCommit {
+                committedRevisionByID[entry.incident.id] = entry.revision
+            }
             lock.lock()
-            uncommittedAdditions.removeAll { committedIDs.contains($0.id) }
+            uncommittedAdditions.removeAll { committedRevisionByID[$0.incident.id] == $0.revision }
             var liveValues = persistedValues
             for newer in uncommittedAdditions {
-                liveValues.removeAll { $0.id == newer.id }
-                liveValues.append(newer)
+                liveValues.removeAll { $0.id == newer.incident.id }
+                liveValues.append(newer.incident)
             }
             while liveValues.count > 100 { liveValues.removeFirst() }
             values = liveValues
@@ -734,6 +861,7 @@ extension PreviewLimitNotice {
     static let openInAppGuidance = "Open the document in FluxMarkdown to read beyond the preview limits."
     static let revealTitle = "Reveal in Finder"
     static let revealGuidance = "The file is too large to open in FluxMarkdown. Reveal it in Finder to open it with another editor."
+    static let copyPNGFallbackGuidance = "Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead."
 
     static func recovery(for kind: FailureKind, followAvailable: Bool, isBeyondAppLimit: Bool = false) -> Recovery {
         if kind == .previewLimitBeyondApp || (kind == .previewLimit && isBeyondAppLimit) {

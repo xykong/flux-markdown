@@ -591,3 +591,4 @@
 "The linked heading or line could not be found in this document." = "Die verknüpfte Überschrift oder Zeile wurde in diesem Dokument nicht gefunden.";
 "The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it." = "Die gespeicherte ZIP-Datei hat sich geändert oder ist nicht mehr verfügbar. Speichern Sie zuerst eine neue ZIP-Datei.";
 "This Issue has too many comments to sync automatically. Open it on GitHub to check for newer replies." = "Dieses Issue enthält zu viele Kommentare für eine automatische Synchronisierung. Öffnen Sie es auf GitHub, um neuere Antworten zu prüfen.";
+"Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead." = "Direktes Speichern ist in dieser übergroßen Vorschau nicht verfügbar. Sie können dieses Diagramm stattdessen als PNG kopieren.";

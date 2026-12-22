@@ -802,6 +802,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         self.state.mergeRecoveredDiskHistory(
                             loaded,
                             untrackedIncidents: self.pendingUntrackedIncidents,
+                            loadedPrimariesFromDisk: self.persistedLinkedIssueByIncident,
                             loadedConflictsFromDisk: self.loadedConflictsFromDisk,
                             clearedUnlinkedConflicts: self.pendingClearedUnlinkedConflicts,
                             compact: false
@@ -1085,7 +1086,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     completion?(false)
                 case .success(let recovered):
                     if let recovered {
-                        self.state.mergeRecoveredDiskHistory(recovered, loadedConflictsFromDisk: self.loadedConflictsFromDisk)
+                        self.state.mergeRecoveredDiskHistory(
+                            recovered,
+                            loadedPrimariesFromDisk: self.persistedLinkedIssueByIncident,
+                            loadedConflictsFromDisk: self.loadedConflictsFromDisk
+                        )
                         self.recordDurableSnapshotBaseline(recovered)
                     } else {
                         self.loadedFromDiskIncidents = []
@@ -1110,7 +1115,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         guard historyUnavailable else { return true }
         do {
             if let recovered = try FeedbackFollowUpState.loadIfPresent(from: file) {
-                state.mergeRecoveredDiskHistory(recovered, loadedConflictsFromDisk: loadedConflictsFromDisk)
+                state.mergeRecoveredDiskHistory(
+                    recovered,
+                    loadedPrimariesFromDisk: persistedLinkedIssueByIncident,
+                    loadedConflictsFromDisk: loadedConflictsFromDisk
+                )
                 recordDurableSnapshotBaseline(recovered)
             } else {
                 loadedFromDiskIncidents = []
@@ -1272,6 +1281,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         filteredLocal.mergeRecoveredDiskHistory(
             disk,
             untrackedIncidents: pendingUntrackedIncidents,
+            loadedPrimariesFromDisk: persistedLinkedIssueByIncident,
             loadedConflictsFromDisk: loadedConflictsFromDisk,
             clearedUnlinkedConflicts: pendingClearedUnlinkedConflicts,
             clearedCommentCursors: pendingClearedCommentCursors,
@@ -1294,6 +1304,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
         let localSnapshot = state
         let loadedIDs = loadedFromDiskIncidents
+        let loadedPrimaries = persistedLinkedIssueByIncident
         let loadedConflicts = loadedConflictsFromDisk
         let untrackedIDs = pendingUntrackedIncidents
         let resolutions = pendingConflictResolutions
@@ -1313,6 +1324,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         from: localSnapshot,
                         loadedFromDisk: loadedIDs,
                         untracked: untrackedIDs,
+                        loadedPrimariesFromDisk: loadedPrimaries,
                         loadedConflictsFromDisk: loadedConflicts,
                         conflictResolutions: resolutions,
                         clearedUnlinkedConflicts: clearedConflicts,
@@ -1395,6 +1407,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
         let localSnapshot = state
         let loadedIDs = loadedFromDiskIncidents
+        let loadedPrimaries = persistedLinkedIssueByIncident
         let loadedConflicts = loadedConflictsFromDisk
         let untrackedIDs = pendingUntrackedIncidents
         let resolutions = pendingConflictResolutions
@@ -1407,6 +1420,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         from: localSnapshot,
                         loadedFromDisk: loadedIDs,
                         untracked: untrackedIDs,
+                        loadedPrimariesFromDisk: loadedPrimaries,
                         loadedConflictsFromDisk: loadedConflicts,
                         conflictResolutions: resolutions,
                         clearedUnlinkedConflicts: clearedConflicts,

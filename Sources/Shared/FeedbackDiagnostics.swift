@@ -160,16 +160,27 @@ final class SettingsHistoryStore {
         case unreadable
     }
 
+    private struct SequencedEvent {
+        let seq: UInt64
+        let event: SettingChange
+    }
+
+    private struct SequencedStartup {
+        let seq: UInt64
+        let startup: DiagnosticStartup
+    }
+
     private let fileURL: URL
     private let queue = DispatchQueue(label: "com.xykong.Markdown.SettingsHistory", qos: .utility)
     private let stateLock = NSLock()
     private var state = SettingsHistorySnapshot()
     private var session = UUID()
     private let appVersion: String
-    private var pending: [String: SettingChange] = [:]
-    private var uncommittedEvents: [SettingChange] = []
-    private var uncommittedStartups: [DiagnosticStartup] = []
-    private var uncommittedKnownSettings: [String: String] = [:]
+    private var mutationSequence: UInt64 = 0
+    private var pending: [String: (seq: UInt64, event: SettingChange)] = [:]
+    private var uncommittedEvents: [SequencedEvent] = []
+    private var uncommittedStartups: [SequencedStartup] = []
+    private var uncommittedKnownSettings: [String: (seq: UInt64, value: String)] = [:]
     private var scheduled: DispatchWorkItem?
     private var hasDirtyState = false
     private var inFlightClearCount = 0
@@ -259,29 +270,47 @@ final class SettingsHistoryStore {
         stateLock.unlock()
     }
 
+    private func trimBoundsLocked() {
+        if state.events.count > 200 {
+            state.events.removeFirst(state.events.count - 200)
+        }
+        if uncommittedEvents.count > 200 {
+            uncommittedEvents.removeFirst(uncommittedEvents.count - 200)
+        }
+        if state.startups.count > 20 {
+            state.startups.removeFirst(state.startups.count - 20)
+        }
+        if uncommittedStartups.count > 20 {
+            uncommittedStartups.removeFirst(uncommittedStartups.count - 20)
+        }
+    }
+
     private func recordLocked(key: String, old: String, new: String, source: SettingChangeSource,
                               oldWasDefault: Bool, date: Date) {
+        mutationSequence &+= 1
+        let seq = mutationSequence
         state.knownSettings[key] = new
-        uncommittedKnownSettings[key] = new
+        uncommittedKnownSettings[key] = (seq, new)
         guard old != new else { return }
-        if DiagnosticSettings.sliders.contains(key), var event = pending[key], event.source == source {
-            event.newValue = new
-            event.date = date
-            pending[key] = event
+        if DiagnosticSettings.sliders.contains(key), var entry = pending[key], entry.event.source == source {
+            entry.event.newValue = new
+            entry.event.date = date
+            pending[key] = (seq, entry.event)
         } else {
             let event = SettingChange(session: session, date: date, appVersion: appVersion, key: key,
                                       oldValue: old, newValue: new, oldWasDefault: oldWasDefault, source: source)
             if DiagnosticSettings.sliders.contains(key) {
-                if let earlier = pending.removeValue(forKey: key), earlier.oldValue != earlier.newValue {
-                    state.events.append(earlier)
-                    uncommittedEvents.append(earlier)
+                if let earlier = pending.removeValue(forKey: key), earlier.event.oldValue != earlier.event.newValue {
+                    state.events.append(earlier.event)
+                    uncommittedEvents.append(SequencedEvent(seq: earlier.seq, event: earlier.event))
                 }
-                pending[key] = event
+                pending[key] = (seq, event)
             } else {
                 state.events.append(event)
-                uncommittedEvents.append(event)
+                uncommittedEvents.append(SequencedEvent(seq: seq, event: event))
             }
         }
+        trimBoundsLocked()
     }
 
     func observe(settings: [String: Any]) {
@@ -301,7 +330,8 @@ final class SettingsHistoryStore {
                 recordLocked(key: key, old: previous, new: settings[key]!, source: .externalObserved,
                              oldWasDefault: false, date: Date())
             } else if state.knownSettings[key] == nil {
-                uncommittedKnownSettings[key] = settings[key]!
+                mutationSequence &+= 1
+                uncommittedKnownSettings[key] = (mutationSequence, settings[key]!)
             }
         }
         state.knownSettings = settings
@@ -313,9 +343,11 @@ final class SettingsHistoryStore {
         let env = DiagnosticEnvironment.sanitize(environment)
         stateLock.lock()
         observeLocked(safe)
+        mutationSequence &+= 1
         let startup = DiagnosticStartup(session: session, date: Date(), environment: env, settings: safe)
         state.startups.append(startup)
-        uncommittedStartups.append(startup)
+        uncommittedStartups.append(SequencedStartup(seq: mutationSequence, startup: startup))
+        trimBoundsLocked()
         scheduleWriteLocked()
         stateLock.unlock()
     }
@@ -408,11 +440,17 @@ final class SettingsHistoryStore {
         var copy = state
         if !pending.isEmpty {
             let existingIDs = Set(copy.events.map(\.id))
-            for event in pending.values where event.oldValue != event.newValue && !existingIDs.contains(event.id) {
-                copy.events.append(event)
+            for entry in pending.values where entry.event.oldValue != entry.event.newValue && !existingIDs.contains(entry.event.id) {
+                copy.events.append(entry.event)
             }
             copy.events.sort { $0.date < $1.date }
+        }
+        // Apply retention bounds unconditionally even while storage writes are failing (Q12-19).
+        if copy.events.count > 200 {
             copy.events = Array(copy.events.suffix(200))
+        }
+        if copy.startups.count > 20 {
+            copy.startups = Array(copy.startups.suffix(20))
         }
         stateLock.unlock()
         return copy
@@ -420,9 +458,12 @@ final class SettingsHistoryStore {
 
     /// Clears persisted settings history off the main thread without discarding prior in-memory
     /// history, pending events, or the unreadable-file guard until atomic replacement succeeds (H9-38, Q11-06).
+    /// Captures a mutation sequence boundary so concurrent local edits made while clearing replay onto
+    /// the cleared baseline with their true source instead of being misclassified as external (Q12-20).
     func clearAsync(settings: [String: Any], completion: @escaping (Bool) -> Void) {
         let sanitized = DiagnosticSettings.sanitize(settings)
         stateLock.lock()
+        let clearBoundarySeq = mutationSequence
         inFlightClearCount += 1
         stateLock.unlock()
         queue.async { [weak self] in
@@ -430,7 +471,7 @@ final class SettingsHistoryStore {
                 DispatchQueue.main.async { completion(false) }
                 return
             }
-            let ok = self.clearCandidateOnQueue(sanitizedSettings: sanitized)
+            let ok = self.clearCandidateOnQueue(sanitizedSettings: sanitized, clearBoundarySeq: clearBoundarySeq)
             self.stateLock.lock()
             self.inFlightClearCount = max(0, self.inFlightClearCount - 1)
             self.stateLock.unlock()
@@ -446,8 +487,11 @@ final class SettingsHistoryStore {
     @discardableResult
     func clear(settings: [String: Any]) -> Bool {
         let sanitized = DiagnosticSettings.sanitize(settings)
+        stateLock.lock()
+        let clearBoundarySeq = mutationSequence
+        stateLock.unlock()
         return queue.sync {
-            clearCandidateOnQueue(sanitizedSettings: sanitized)
+            clearCandidateOnQueue(sanitizedSettings: sanitized, clearBoundarySeq: clearBoundarySeq)
         }
     }
 
@@ -487,9 +531,10 @@ final class SettingsHistoryStore {
 
     /// Writes a separate reset candidate under the cross-process file lock and publishes cleared state
     /// ONLY if replacement succeeds, keeping prior state, `pending` events, scheduled write, and
-    /// `unreadableExistingFile` intact on failure (Q11-06).
+    /// `unreadableExistingFile` intact on failure (Q11-06). Replays any local mutations newer than
+    /// `clearBoundarySeq` onto the freshly cleared baseline and reschedules persistence (Q12-20).
     @discardableResult
-    private func clearCandidateOnQueue(sanitizedSettings: [String: String]) -> Bool {
+    private func clearCandidateOnQueue(sanitizedSettings: [String: String], clearBoundarySeq: UInt64) -> Bool {
         stateLock.lock()
         let hook = _beforeWriteForTesting
         stateLock.unlock()
@@ -506,13 +551,31 @@ final class SettingsHistoryStore {
             scheduled?.cancel()
             scheduled = nil
             clearGeneration &+= 1
-            pending = [:]
-            uncommittedEvents.removeAll()
-            uncommittedStartups.removeAll()
-            uncommittedKnownSettings.removeAll()
+            let survivingEvents = uncommittedEvents.filter { $0.seq > clearBoundarySeq }
+            let survivingStartups = uncommittedStartups.filter { $0.seq > clearBoundarySeq }
+            let survivingPending = pending.filter { $0.value.seq > clearBoundarySeq }
+            let survivingKnown = uncommittedKnownSettings.filter { $0.value.seq > clearBoundarySeq }
+
+            var replayed = candidate
+            replayed.events = survivingEvents.map(\.event)
+            replayed.startups = survivingStartups.map(\.startup)
+            for (k, entry) in survivingKnown {
+                replayed.knownSettings[k] = entry.value
+            }
+
+            pending = survivingPending
+            uncommittedEvents = survivingEvents
+            uncommittedStartups = survivingStartups
+            uncommittedKnownSettings = survivingKnown
             unreadableExistingFile = false
-            state = candidate
-            hasDirtyState = false
+            state = replayed
+            trimBoundsLocked()
+            let hasPostClearEdits = !(uncommittedEvents.isEmpty && uncommittedStartups.isEmpty && uncommittedKnownSettings.isEmpty && pending.isEmpty)
+            if hasPostClearEdits {
+                scheduleWriteLocked()
+            } else {
+                hasDirtyState = false
+            }
             stateLock.unlock()
             return true
         } catch {
@@ -523,23 +586,31 @@ final class SettingsHistoryStore {
     @discardableResult
     private func writeOnQueue() -> Bool {
         stateLock.lock()
+        // Freeze any non-noop pending slider events into `uncommittedEvents` at write snapshot time
+        // so further slider edits during disk I/O allocate a distinct UUID instead of mutating an
+        // already-persisting event ID (Q12-08).
+        let frozenPending = pending
+        pending = [:]
+        for (_, entry) in frozenPending where entry.event.oldValue != entry.event.newValue {
+            state.events.append(entry.event)
+            uncommittedEvents.append(SequencedEvent(seq: entry.seq, event: entry.event))
+        }
+        trimBoundsLocked()
         let capturedClearGen = clearGeneration
         let capturedState = state
         let capturedUnreadable = unreadableExistingFile
-        let capturedPending = pending
         let capturedEvents = uncommittedEvents
-        let capturedEventIDs = Set(capturedEvents.map(\.id))
+        let capturedEventIDs = Set(capturedEvents.map(\.event.id))
         let capturedStartups = uncommittedStartups
-        let capturedStartupCount = capturedStartups.count
+        let capturedStartupSeqs = Set(capturedStartups.map(\.seq))
         let capturedKnown = uncommittedKnownSettings
         let hook = _beforeWriteForTesting
         stateLock.unlock()
 
         do {
-            let flushedPendingEvents = capturedPending.values.filter { $0.oldValue != $0.newValue }
-            let localEventsToMerge = capturedEvents + flushedPendingEvents
-            let localStartupsToMerge = capturedStartups
-            let localKnownToMerge = capturedKnown
+            let localEventsToMerge = capturedEvents.map(\.event)
+            let localStartupsToMerge = capturedStartups.map(\.startup)
+            let localKnownToMerge = capturedKnown.mapValues(\.value)
 
             let writtenSnapshot: SettingsHistorySnapshot? = try DiagnosticHistoryFileLock.withLock(for: fileURL) {
                 var merged: SettingsHistorySnapshot
@@ -572,10 +643,6 @@ final class SettingsHistoryStore {
                         merged.knownSettings = capturedState.knownSettings
                     } else {
                         merged = capturedState
-                        var seenEventIDs = Set(merged.events.map(\.id))
-                        for event in flushedPendingEvents where seenEventIDs.insert(event.id).inserted {
-                            merged.events.append(event)
-                        }
                     }
                     merged.warning = nil
                 case .unreadable:
@@ -601,32 +668,28 @@ final class SettingsHistoryStore {
             }
 
             unreadableExistingFile = false
-            uncommittedEvents.removeAll { capturedEventIDs.contains($0.id) }
-            if capturedStartupCount > 0 {
-                uncommittedStartups.removeFirst(min(capturedStartupCount, uncommittedStartups.count))
-            }
-            for (k, v) in capturedKnown where uncommittedKnownSettings[k] == v {
-                uncommittedKnownSettings.removeValue(forKey: k)
-            }
-            for (k, ev) in capturedPending {
-                if let live = pending[k], live.id == ev.id && live.newValue == ev.newValue && live.date == ev.date {
-                    pending.removeValue(forKey: k)
+            uncommittedEvents.removeAll { capturedEventIDs.contains($0.event.id) }
+            uncommittedStartups.removeAll { capturedStartupSeqs.contains($0.seq) }
+            for (k, capturedEntry) in capturedKnown {
+                if let liveEntry = uncommittedKnownSettings[k], liveEntry.seq == capturedEntry.seq {
+                    uncommittedKnownSettings.removeValue(forKey: k)
                 }
             }
             // Preserve any new mutations that arrived while disk I/O was in flight.
             if !uncommittedEvents.isEmpty {
                 var seenIDs = Set(committed.events.map(\.id))
-                for event in uncommittedEvents where seenIDs.insert(event.id).inserted {
-                    committed.events.append(event)
+                for entry in uncommittedEvents where seenIDs.insert(entry.event.id).inserted {
+                    committed.events.append(entry.event)
                 }
             }
             if !uncommittedStartups.isEmpty {
-                committed.startups.append(contentsOf: uncommittedStartups)
+                committed.startups.append(contentsOf: uncommittedStartups.map(\.startup))
             }
-            for (k, v) in uncommittedKnownSettings {
-                committed.knownSettings[k] = v
+            for (k, entry) in uncommittedKnownSettings {
+                committed.knownSettings[k] = entry.value
             }
             state = committed
+            trimBoundsLocked()
             hasDirtyState = !(uncommittedEvents.isEmpty && uncommittedStartups.isEmpty && uncommittedKnownSettings.isEmpty && pending.isEmpty)
             return true
         } catch {

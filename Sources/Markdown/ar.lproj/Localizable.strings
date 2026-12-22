@@ -586,3 +586,4 @@
 "The linked heading or line could not be found in this document." = "تعذر العثور على العنوان أو السطر المرتبط في هذا المستند.";
 "The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it." = "تغيّر ملف ZIP المحفوظ أو لم يعد متاحًا. احفظ ملف ZIP جديدًا قبل إظهاره.";
 "This Issue has too many comments to sync automatically. Open it on GitHub to check for newer replies." = "يحتوي هذا الـ Issue على عدد كبير جدًا من التعليقات لمزامنتها تلقائيًا. افتحه على GitHub للتحقق من الردود الأحدث.";
+"Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead." = "الحفظ المباشر غير متاح لهذه المعاينة الكبيرة جدًا. يمكنك نسخ هذا المخطط بصيغة PNG بدلاً من ذلك.";

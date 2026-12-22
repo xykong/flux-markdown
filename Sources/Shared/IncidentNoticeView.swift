@@ -205,6 +205,8 @@ final class IncidentNotice: NSView {
         Self.fallback(in: parent, draft: draft)
     }
     static var saveReportDestinationProvider: (() -> URL?)?
+    static var saveReportFileWriterForTesting: ((String, URL) throws -> Void)?
+    static var saveReportPublicationQueue: DestinationPublicationQueue = .shared
     static func fallback(in view: NSView, draft: IncidentDraft) {
         let status = NSTextField(wrappingLabelWithString: ErrorFeedback.text("The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown."))
         var selectableBox: NSScrollView?
@@ -259,11 +261,27 @@ final class IncidentNotice: NSView {
                                 destination = panel.runModal() == .OK ? panel.url : nil
                             }
                             if let destination {
-                                do {
-                                    try latestReport.write(to: destination, atomically: true, encoding: .utf8)
-                                    status.stringValue = ErrorFeedback.text("Report saved.")
-                                } catch {
-                                    status.stringValue = ErrorFeedback.text("Could not save the report.")
+                                let writer = saveReportFileWriterForTesting ?? { report, url in
+                                    try PrivateFileWriter.writeAtomic(Data(report.utf8), to: url)
+                                }
+                                let pubQueue = saveReportPublicationQueue
+                                let ticket = pubQueue.reserveTicket()
+                                pubQueue.enqueueConfirmedWrite(ticket: ticket, to: destination) { [weak mountedNotice, weak status] isSuperseded, done in
+                                    guard !isSuperseded() else {
+                                        done()
+                                        return
+                                    }
+                                    let writeResult = Result { try writer(latestReport, destination) }
+                                    done()
+                                    DispatchQueue.main.async {
+                                        guard let notice = mountedNotice, notice.superview != nil, notice.draft === draft else { return }
+                                        switch writeResult {
+                                        case .success:
+                                            status?.stringValue = ErrorFeedback.text("Report saved.")
+                                        case .failure:
+                                            status?.stringValue = ErrorFeedback.text("Could not save the report.")
+                                        }
+                                    }
                                 }
                             }
                         }

@@ -326,3 +326,4 @@
 "Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it.";
 "Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "Could not read attachment metadata. Local deletion record was preserved; check permissions and retry.";
 "Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally.";
+"Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead." = "Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead.";

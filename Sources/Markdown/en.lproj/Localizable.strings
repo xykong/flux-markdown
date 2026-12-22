@@ -591,3 +591,4 @@
 "The linked heading or line could not be found in this document." = "The linked heading or line could not be found in this document.";
 "The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it." = "The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it.";
 "This Issue has too many comments to sync automatically. Open it on GitHub to check for newer replies." = "This Issue has too many comments to sync automatically. Open it on GitHub to check for newer replies.";
+"Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead." = "Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead.";

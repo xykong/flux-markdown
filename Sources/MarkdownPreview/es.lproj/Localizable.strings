@@ -326,3 +326,4 @@
 "Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "El registro del adjunto vuelve a ser legible. Revíselo y haga clic en «Eliminar archivo adjunto subido» para quitarlo.";
 "Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "No se pudieron leer los metadatos del adjunto. Se conservó el registro local de eliminación; compruebe los permisos y vuelva a intentarlo.";
 "Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "El registro local del adjunto está dañado y no puede eliminar cargas remotas. Haga clic de nuevo para descartarlo localmente.";
+"Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead." = "No se puede guardar directamente desde esta vista previa de gran tamaño. Puedes copiar este diagrama como PNG en su lugar.";

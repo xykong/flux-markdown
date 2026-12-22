@@ -8,9 +8,10 @@ final class DiagramExportBridge {
     var openForReading: (URL, @escaping (Bool) -> Void) -> Void = SearchLaunchClient.openForReading
     /// Optional test observer capturing `(id, generation, status)` replies delivered to the renderer.
     var replyObserver: ((String, String, String) -> Void)?
-    /// Injectable file writer (defaults to validated atomic `DiagramExportService.write`) executed on `fileWriteQueue` (H8-06).
+    /// Injectable file writer (defaults to validated atomic `DiagramExportService.write`) executed via `publicationQueue` (H8-06, Q12-01).
     var fileWriter: (Data, URL) throws -> Void = { try DiagramExportService.write($0, to: $1) }
-    private let fileWriteQueue = DispatchQueue(label: "com.xykong.Markdown.DiagramExportWriteIO", qos: .userInitiated)
+    /// Shared confirmation-ordered destination queue preventing older rasterizations from overwriting newer exports (Q12-01).
+    var publicationQueue: DestinationPublicationQueue = .shared
     /// Optional test override bypassing NSSavePanel so off-main file writing can be tested deterministically (H8-06).
     var saveDestinationProviderForTesting: ((String) -> URL?)?
     /// Optional test hook capturing detached late-write recovery presentation after navigation/close (Q11-17).
@@ -24,11 +25,28 @@ final class DiagramExportBridge {
     private var activeNotices: [WeakNoticeBox] = []
     private var pendingFileWrites: [PendingFileWrite] = []
 
-    /// Coordinates cancellation vs committed execution between main-thread scope retirement and `fileWriteQueue` (Q9-05).
+    /// Coordinates cancellation vs committed execution and destination ticket retirement across
+    /// main-thread scope retirement and `DestinationPublicationQueue` (Q9-05, Q12-01).
     private final class PendingFileWrite {
         private enum State { case queued, claimed, cancelled }
         private let lock = NSLock()
         private var state: State = .queued
+        private var ticket: DestinationPublicationQueue.Ticket?
+        private weak var queue: DestinationPublicationQueue?
+
+        init(ticket: DestinationPublicationQueue.Ticket? = nil, queue: DestinationPublicationQueue? = nil) {
+            self.ticket = ticket
+            self.queue = queue
+        }
+
+        func takeTicketForEnqueue() -> DestinationPublicationQueue.Ticket? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard state == .queued else { return nil }
+            let t = ticket
+            ticket = nil
+            return t
+        }
 
         func tryClaimForWrite() -> Bool {
             lock.lock()
@@ -41,10 +59,32 @@ final class DiagramExportBridge {
         @discardableResult
         func tryCancelBeforeWrite() -> Bool {
             lock.lock()
-            defer { lock.unlock() }
-            guard state == .queued else { return false }
-            state = .cancelled
-            return true
+            let ticketToRetire = ticket
+            let queueRef = queue
+            ticket = nil
+            let cancelled: Bool
+            if state == .queued {
+                state = .cancelled
+                cancelled = true
+            } else {
+                cancelled = false
+            }
+            lock.unlock()
+            if let ticketToRetire {
+                queueRef?.cancelTicket(ticketToRetire)
+            }
+            return cancelled
+        }
+
+        func retireUnusedTicket() {
+            lock.lock()
+            let ticketToRetire = ticket
+            let queueRef = queue
+            ticket = nil
+            lock.unlock()
+            if let ticketToRetire {
+                queueRef?.cancelTicket(ticketToRetire)
+            }
         }
     }
 
@@ -204,7 +244,7 @@ final class DiagramExportBridge {
                 IncidentNotice.attach(
                     to: webView,
                     incident: incident,
-                    guidance: PreviewLimitNotice.revealGuidance,
+                    guidance: PreviewLimitNotice.copyPNGFallbackGuidance,
                     recoveryTitle: "Copy PNG",
                     recovery: copyLocalPNG,
                     dismissesOnRecovery: false
@@ -238,7 +278,8 @@ final class DiagramExportBridge {
             guard isCurrent(), self.scope == generation else { reply("cancelled"); return }
             if let provider = self.saveDestinationProviderForTesting {
                 if let url = provider("Diagram." + request.action) {
-                    run(url, attemptToken: attemptToken)
+                    let ticket = self.publicationQueue.reserveTicket()
+                    run(url, attemptToken: attemptToken, destinationTicket: ticket)
                 } else {
                     reply("cancelled")
                 }
@@ -250,24 +291,51 @@ final class DiagramExportBridge {
             if let window = webView.window {
                 panel.beginSheetModal(for: window) { [weak self] result in
                     guard let self, isCurrent(), self.scope == generation else { reply("cancelled"); return }
-                    if result == .OK { run(panel.url, attemptToken: attemptToken) } else { reply("cancelled") }
+                    if result == .OK, let url = panel.url {
+                        let ticket = self.publicationQueue.reserveTicket()
+                        run(url, attemptToken: attemptToken, destinationTicket: ticket)
+                    } else {
+                        reply("cancelled")
+                    }
                 }
-            } else if panel.runModal() == .OK {
+            } else if panel.runModal() == .OK, let url = panel.url {
                 guard isCurrent(), self.scope == generation else { reply("cancelled"); return }
-                run(panel.url, attemptToken: attemptToken)
+                let ticket = self.publicationQueue.reserveTicket()
+                run(url, attemptToken: attemptToken, destinationTicket: ticket)
             } else {
                 reply("cancelled")
             }
         }
-        func run(_ destination: URL?, attemptToken: UInt64) {
-            guard isCurrent(), self.scope == generation else { reply("cancelled"); return }
+        func run(_ destination: URL?, attemptToken: UInt64, destinationTicket: DestinationPublicationQueue.Ticket? = nil) {
+            let pubQueue = self.publicationQueue
+            guard isCurrent(), self.scope == generation else {
+                if let destinationTicket { pubQueue.cancelTicket(destinationTicket) }
+                reply("cancelled")
+                return
+            }
+            let writeToken: PendingFileWrite?
+            if let destinationTicket {
+                let token = PendingFileWrite(ticket: destinationTicket, queue: pubQueue)
+                self.pendingFileWrites.append(token)
+                writeToken = token
+            } else {
+                writeToken = nil
+            }
             let initialPasteboardChangeCount = request.action == "copy" ? self.pasteboard.changeCount : nil
             service.prepareData(request) { [weak self, weak webView] result in
-                guard let self else { return }
+                guard let self else {
+                    writeToken?.retireUnusedTicket()
+                    return
+                }
                 let stillCurrent = isCurrent() && self.scope == generation
                 switch result {
                 case .success(let data):
-                    guard stillCurrent else { reply("cancelled"); return }
+                    guard stillCurrent else {
+                        writeToken?.tryCancelBeforeWrite()
+                        if let writeToken { self.pendingFileWrites.removeAll { $0 === writeToken } }
+                        reply("cancelled")
+                        return
+                    }
                     if request.action == "copy" {
                         // Do not let an older diagram copy overwrite a newer diagram copy or external clipboard change.
                         guard self.latestCopyAttemptToken == attemptToken else { reply("cancelled"); return }
@@ -287,18 +355,24 @@ final class DiagramExportBridge {
                             presentFailure(error, in: webView, attemptToken: attemptToken)
                         }
                     } else if let destination {
-                        // Perform blocking file write + readback verification off the main thread (H8-06).
-                        // Share a cancellation/claim state with `fileWriteQueue` so retired queued writes
-                        // never overwrite destination, while already-claimed writes retain an operation-scoped
-                        // native recovery path even after navigation or view close (Q9-05, Q11-17).
+                        // Publish through the shared confirmation-ordered DestinationPublicationQueue using
+                        // the ticket reserved at panel confirmation so an older slow rasterization can never
+                        // overwrite a newer confirmed export to the same file path (H8-06, Q9-05, Q11-17, Q12-01).
                         let writer = self.fileWriter
-                        let writeQueue = self.fileWriteQueue
                         let destProvider = self.saveDestinationProviderForTesting
                         let detachedPresenter = self.detachedFailurePresenterForTesting
                         let exportAction = request.action
                         let originalScope = UUID(uuidString: generation)
-                        let writeToken = PendingFileWrite()
-                        self.pendingFileWrites.append(writeToken)
+                        let activeToken = writeToken ?? {
+                            let fallback = PendingFileWrite(ticket: pubQueue.reserveTicket(), queue: pubQueue)
+                            self.pendingFileWrites.append(fallback)
+                            return fallback
+                        }()
+                        guard let claimedTicket = activeToken.takeTicketForEnqueue() else {
+                            self.pendingFileWrites.removeAll { $0 === activeToken }
+                            reply("cancelled")
+                            return
+                        }
 
                         func presentDetachedWriteFailure(_ writeError: Error, preparedData: Data) {
                             let incident = ErrorFeedback.capture(.diagramExport, error: writeError, scope: originalScope, stage: "export-diagram")
@@ -314,8 +388,14 @@ final class DiagramExportBridge {
                                     chosenDestination = (panel.runModal() == .OK) ? panel.url : nil
                                 }
                                 guard let retryDestination = chosenDestination else { return }
-                                writeQueue.async {
+                                let retryTicket = pubQueue.reserveTicket()
+                                pubQueue.enqueueConfirmedWrite(ticket: retryTicket, to: retryDestination) { isSuperseded, done in
+                                    guard !isSuperseded() else {
+                                        done()
+                                        return
+                                    }
                                     let retryResult = Result { try writer(preparedData, retryDestination) }
+                                    done()
                                     if case .failure(let retryError) = retryResult {
                                         DispatchQueue.main.async {
                                             presentDetachedWriteFailure(retryError, preparedData: preparedData)
@@ -330,17 +410,19 @@ final class DiagramExportBridge {
                             }
                         }
 
-                        writeQueue.async { [weak self, weak webView] in
-                            guard writeToken.tryClaimForWrite() else {
+                        pubQueue.enqueueConfirmedWrite(ticket: claimedTicket, to: destination) { [weak self, weak webView] isSuperseded, done in
+                            guard !isSuperseded(), activeToken.tryClaimForWrite() else {
+                                done()
                                 DispatchQueue.main.async {
-                                    self?.pendingFileWrites.removeAll { $0 === writeToken }
+                                    self?.pendingFileWrites.removeAll { $0 === activeToken }
                                     reply("cancelled")
                                 }
                                 return
                             }
                             let writeResult = Result { try writer(data, destination) }
+                            done()
                             DispatchQueue.main.async {
-                                self?.pendingFileWrites.removeAll { $0 === writeToken }
+                                self?.pendingFileWrites.removeAll { $0 === activeToken }
                                 let currentAfterWrite = (self != nil) && isCurrent() && self?.scope == generation
                                 switch writeResult {
                                 case .success:
@@ -359,9 +441,13 @@ final class DiagramExportBridge {
                             }
                         }
                     } else {
+                        writeToken?.tryCancelBeforeWrite()
+                        if let writeToken { self.pendingFileWrites.removeAll { $0 === writeToken } }
                         reply("cancelled")
                     }
                 case .failure(let error):
+                    writeToken?.tryCancelBeforeWrite()
+                    if let writeToken { self.pendingFileWrites.removeAll { $0 === writeToken } }
                     if (error as NSError).domain == NSCocoaErrorDomain && (error as NSError).code == CocoaError.userCancelled.rawValue {
                         reply("cancelled")
                         return

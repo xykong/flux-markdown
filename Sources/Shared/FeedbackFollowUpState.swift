@@ -18,7 +18,7 @@ enum FeedbackAuthorIdentity {
 
     static func displayName(for raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return isKnown(trimmed) ? trimmed : ErrorFeedback.text("Unknown author")
+        return isKnown(trimmed) ? trimmed : NSLocalizedString("Unknown author", comment: "Error guidance and contextual feedback")
     }
 
     static func isSameKnownAuthor(_ lhs: String, _ rhs: String) -> Bool {
@@ -193,6 +193,7 @@ struct FeedbackFollowUpState: Codable {
     mutating func mergeRecoveredDiskHistory(
         _ disk: FeedbackFollowUpState,
         untrackedIncidents: Set<UUID> = [],
+        loadedPrimariesFromDisk: [UUID: Int] = [:],
         loadedConflictsFromDisk: [UUID: Int] = [:],
         clearedUnlinkedConflicts: [UUID: Int] = [:],
         clearedCommentCursors: [UUID: String] = [:],
@@ -301,9 +302,11 @@ struct FeedbackFollowUpState: Codable {
                             merged.reports[existingIdx].conflictingIssue = sessionConflict
                         }
                         merged.merge(number: diskIssue.number, replies: sessionReport.replies, preferIncomingOnTie: false, compact: false)
-                    } else {
-                        // Conflicting Issue numbers for the same incident: keep diskIssue intact and record
-                        // the conflict without mixing replies, read marks, or lastReplyDate cursors (S2-09, H6-10).
+                    } else if loadedPrimariesFromDisk[sessionReport.incident] != sessionIssue.number {
+                        // Conflicting NEW local Issue association for the same incident: keep diskIssue intact
+                        // and record the conflict without mixing replies/cursors. If `sessionIssue` was merely
+                        // the stale primary loaded from disk before another session switched Issues, preserve
+                        // disk's chosen primary and conflict slot without resurrecting the resolved pair (S2-09, H6-10, Q12-03).
                         merged.reports[existingIdx].conflictingIssue = sessionIssue
                     }
                 } else if diskIssue == nil, sessionIssue == nil {
@@ -448,6 +451,7 @@ struct FeedbackFollowUpState: Codable {
         from local: FeedbackFollowUpState,
         loadedFromDisk: Set<UUID>,
         untracked: Set<UUID>,
+        loadedPrimariesFromDisk: [UUID: Int] = [:],
         loadedConflictsFromDisk: [UUID: Int] = [:],
         conflictResolutions: [UUID: FeedbackConflictResolution] = [:],
         clearedUnlinkedConflicts: [UUID: Int] = [:],
@@ -485,6 +489,7 @@ struct FeedbackFollowUpState: Codable {
         }
         filteredLocal.mergeRecoveredDiskHistory(
             resolvedDisk,
+            loadedPrimariesFromDisk: loadedPrimariesFromDisk,
             loadedConflictsFromDisk: loadedConflictsFromDisk,
             clearedUnlinkedConflicts: clearedUnlinkedConflicts,
             clearedCommentCursors: clearedCommentCursors,

@@ -1320,6 +1320,11 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
             "baseFontSize": 999.0,
             "codeHighlightTheme": "nonexistent-theme",
             "showLineNumbers": true,
+            "enableMermaid": "true",
+            "enableKatex": 1,
+            "showCopyButtons": "false",
+            "collapseBlockquotesByDefault": "yes",
+            "uiLanguage": "xx-Unsupported",
         ]
         try PropertyListSerialization.data(fromPropertyList: badDict, format: .xml, options: 0).write(to: invalidPlist)
         let interactiveBad = AppearancePreference(
@@ -1334,6 +1339,16 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
         XCTAssertEqual(cliBadSnap.fontSize, intBadSnap.fontSize)
         XCTAssertEqual(cliBadSnap.codeHighlightTheme, intBadSnap.codeHighlightTheme)
         XCTAssertEqual(cliBadSnap.showLineNumbers, intBadSnap.showLineNumbers)
+        XCTAssertEqual(cliBadSnap.enableMermaid, intBadSnap.enableMermaid)
+        XCTAssertTrue(intBadSnap.enableMermaid)
+        XCTAssertEqual(cliBadSnap.enableKatex, intBadSnap.enableKatex)
+        XCTAssertTrue(intBadSnap.enableKatex)
+        XCTAssertEqual(cliBadSnap.showCopyButtons, intBadSnap.showCopyButtons)
+        XCTAssertTrue(intBadSnap.showCopyButtons)
+        XCTAssertEqual(cliBadSnap.collapseBlockquotesByDefault, intBadSnap.collapseBlockquotesByDefault)
+        XCTAssertFalse(intBadSnap.collapseBlockquotesByDefault)
+        XCTAssertEqual(cliBadSnap.uiLanguage, intBadSnap.uiLanguage)
+        XCTAssertEqual(intBadSnap.uiLanguage, "system")
         XCTAssertFalse(FileManager.default.fileExists(atPath: missingPlist.path))
     }
 }

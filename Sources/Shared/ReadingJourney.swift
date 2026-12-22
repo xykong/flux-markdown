@@ -184,7 +184,7 @@ final class ReadingJourneyStore:ObservableObject {
         pendingTargetCursor = next
         pending.removeAll()
         changed()
-        DocumentOpenSupport.resolveForOpeningAsync(entry.url) { result in
+        DocumentOpenSupport.resolveForOpeningWithCanonicalPathAsync(entry.url) { result in
             guard self.navigationToken == token else { return }
             switch result {
             case .failure(let error):
@@ -201,8 +201,9 @@ final class ReadingJourneyStore:ObservableObject {
                         ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
                     }
                 }
-            case .success(let resolvedURL):
-                let resolvedKey = Self.path(resolvedURL)
+            case .success(let resolved):
+                let resolvedURL = resolved.url
+                let resolvedKey = resolved.canonicalPath
                 self.pending[resolvedKey] = (token, entry.state)
                 controller.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
                     let complete = {
@@ -234,7 +235,7 @@ final class ReadingJourneyStore:ObservableObject {
                                 self.committedCursor = next
                             }
                             self.pendingTargetCursor = nil
-                            self.save(entry.state, for: resolvedURL)
+                            self.save(entry.state, for: resolvedURL, canonicalPath: resolvedKey)
                             self.changed()
                             NotificationCenter.default.post(name: Self.restore, object: resolvedURL)
                         }

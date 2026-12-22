@@ -326,3 +326,4 @@
 "Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "附件记录已恢复可读。请确认后点击“删除已上传的附件”以将其移除。";
 "Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "无法读取附件元数据。已保留本地删除记录；请检查权限后重试。";
 "Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "本地附件记录已损坏，无法删除远端上传。再次点击可仅丢弃本地记录。";
+"Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead." = "此超大文件预览不支持直接保存，您可以改为将此图表复制为 PNG。";

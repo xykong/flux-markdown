@@ -133,9 +133,30 @@ final class UsageTelemetry {
         cacheLock.unlock()
     }
 
-    /// Lightweight read-only snapshot used by the 1 Hz session timer:
+    /// Optional test hook invoked right before filesystem stat/read in `readSnapshot()` (Q12-13).
+    var beforeSnapshotReadForTesting: (() -> Void)?
+
+    /// Pure in-memory cache peek performing ZERO filesystem I/O so main-thread callers never stall (Q12-13).
+    func peekCachedSnapshot() -> Snapshot? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cachedSnapshot
+    }
+
+    /// Reads and validates the persisted telemetry snapshot off the calling thread (Q12-13).
+    func readSnapshotAsync(completion: @escaping (Snapshot?) -> Void) {
+        queue.async { [weak self] in
+            let snap = self?.readSnapshot()
+            DispatchQueue.main.async {
+                completion(snap)
+            }
+        }
+    }
+
+    /// Lightweight read-only snapshot used by background workers and tests:
     /// checks file stat metadata without flock or JSONEncoder double-encoding.
     func readSnapshot() -> Snapshot? {
+        beforeSnapshotReadForTesting?()
         let file = directory.appendingPathComponent("counters.json")
         let meta = fileStat(file)
         cacheLock.lock()
@@ -152,7 +173,9 @@ final class UsageTelemetry {
 
         if !meta.exists {
             // Initialize persisted state once so both processes share the same installationID.
-            return transaction(wait: false) { Snapshot(enabled: $0.enabled, installationID: $0.installationID, disclosed: $0.disclosed) }
+            // Use a short bounded wait so a concurrent off-main `readSnapshotAsync` initializing
+            // `counters.json` for the first time does not cause a spurious EWOULDBLOCK nil return.
+            return transaction(wait: true, lockTimeout: 0.25) { Snapshot(enabled: $0.enabled, installationID: $0.installationID, disclosed: $0.disclosed) }
         }
         do {
             let data = try BoundedFileReader.read(file, maxBytes: 1024 * 1024)

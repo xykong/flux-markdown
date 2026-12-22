@@ -591,3 +591,4 @@
 "The linked heading or line could not be found in this document." = "在此文档中未找到链接指向的标题或行。";
 "The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it." = "已保存的 ZIP 文件已变更或不再可用。请先保存新的 ZIP，再在访达中显示。";
 "This Issue has too many comments to sync automatically. Open it on GitHub to check for newer replies." = "此 Issue 评论过多，无法自动同步。请在 GitHub 上打开以查看最新回复。";
+"Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead." = "此超大文件预览不支持直接保存，您可以改为将此图表复制为 PNG。";

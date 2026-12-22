@@ -59,6 +59,8 @@ final class UsageTelemetrySession {
     private var disclosureBottomConstraint: NSLayoutConstraint?
     private var bottomOverlayInset: CGFloat = 0
     private var pendingDeferredDisclosure = false
+    private var snapshotReadInFlight = false
+    private var sessionEpoch: UInt64 = 0
     private var noticeObserver: NSObjectProtocol?
     private let source: String
     private let telemetry: UsageTelemetry
@@ -76,7 +78,14 @@ final class UsageTelemetrySession {
     }
     func attach(_ view: NSView, document: URL?) {
         self.view = view
-        if self.document != document { flush(); self.document = document; counted = false; ready = false }
+        if self.document != document {
+            flush()
+            self.document = document
+            counted = false
+            ready = false
+            pendingDeferredDisclosure = false
+            sessionEpoch &+= 1
+        }
         if timer == nil {
             lastTick = ProcessInfo.processInfo.systemUptime
             timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
@@ -91,10 +100,10 @@ final class UsageTelemetrySession {
         }
         sample(seconds: 0, now: now)
     }
-    func rendering() { flush(); ready = false }
+    func rendering() { flush(); ready = false; sessionEpoch &+= 1 }
     /// Pauses reading counters during renderer termination while preserving session identity,
     /// visibility, and view-counted state so same-window recovery resumes seconds without double-counting views.
-    func pauseForRendererLoss() { flush(); timer?.invalidate(); timer = nil; ready = false }
+    func pauseForRendererLoss() { flush(); timer?.invalidate(); timer = nil; ready = false; sessionEpoch &+= 1 }
     func stop() {
         flush()
         timer?.invalidate()
@@ -104,6 +113,7 @@ final class UsageTelemetrySession {
         document = nil
         hostVisible = false
         pendingDeferredDisclosure = false
+        sessionEpoch &+= 1
         view = nil
     }
     /// Test hook allowing deterministic tick advancement without waiting for a 1s RunLoop timer.
@@ -133,18 +143,37 @@ final class UsageTelemetrySession {
         guard elapsed > 0, elapsed < 2.5 else { flush(); return }
         sample(seconds: 1)
     }
-    private func sample(seconds: Int, now: Date = Date()) {
-        guard ready, document != nil, let view else { return }
-        if source == "quicklook" {
-            guard hostVisible else { flush(); return }
-        } else {
-            guard let window = view.window, window.isVisible, !window.isMiniaturized,
-                  window.occlusionState.contains(.visible), NSApp.isActive, window.isKeyWindow else { flush(); return }
+    private func requestSnapshotRefresh(now: Date, pendingTickSeconds: Int = 0) {
+        guard !snapshotReadInFlight, ready, let expectedDoc = document, let expectedView = view else { return }
+        snapshotReadInFlight = true
+        let expectedEpoch = sessionEpoch
+        telemetry.readSnapshotAsync { [weak self, weak expectedView] state in
+            guard let self else { return }
+            self.snapshotReadInFlight = false
+            guard self.sessionEpoch == expectedEpoch,
+                  self.document == expectedDoc,
+                  let currentView = self.view,
+                  let expectedView,
+                  currentView === expectedView,
+                  self.isCurrentlyVisibleForDisclosure(in: currentView) else {
+                return
+            }
+            guard let state else {
+                self.pendingSeconds = 0
+                self.pendingSpans.removeAll(keepingCapacity: true)
+                return
+            }
+            self.applySnapshot(state, in: currentView, seconds: pendingTickSeconds, now: now)
         }
-        let second = Int(now.timeIntervalSince1970)
-        if seconds > 0 { guard second != lastSecond else { return }; lastSecond = second }
-        guard let state = telemetry.readSnapshot() else { pendingSeconds = 0; pendingSpans.removeAll(keepingCapacity: true); return }
-        if generation != state.installationID { pendingSeconds = 0; pendingSpans.removeAll(keepingCapacity: true); counted = false; generation = state.installationID }
+    }
+
+    private func applySnapshot(_ state: UsageTelemetry.Snapshot, in view: NSView, seconds: Int, now: Date) {
+        if generation != state.installationID {
+            pendingSeconds = 0
+            pendingSpans.removeAll(keepingCapacity: true)
+            counted = false
+            generation = state.installationID
+        }
         guard state.enabled else {
             pendingSeconds = 0
             pendingSpans.removeAll(keepingCapacity: true)
@@ -163,9 +192,12 @@ final class UsageTelemetrySession {
                 telemetry.markDisclosed(for: state.installationID)
                 disclose(in: view)
             }
+        } else {
+            pendingDeferredDisclosure = false
         }
         if UsageTelemetryState.day(now) != UsageTelemetryState.day(pendingDate) { flush() }
         pendingDate = now
+        let second = Int(now.timeIntervalSince1970)
         if seconds > 0 {
             let endSec = Int64(second) + 1
             let startSec = endSec - Int64(seconds)
@@ -177,8 +209,31 @@ final class UsageTelemetrySession {
             }
             pendingSeconds += seconds
         }
-        if !counted { telemetry.record(source: source, seconds: 0, views: 1, installationID: generation, now: now); counted = true }
+        if !counted {
+            telemetry.record(source: source, seconds: 0, views: 1, installationID: generation, now: now)
+            counted = true
+        }
         if pendingSeconds >= 15 { flush() }
+    }
+
+    private func sample(seconds: Int, now: Date = Date()) {
+        guard ready, document != nil, let view else { return }
+        if source == "quicklook" {
+            guard hostVisible else { flush(); return }
+        } else {
+            guard let window = view.window, window.isVisible, !window.isMiniaturized,
+                  window.occlusionState.contains(.visible), NSApp.isActive, window.isKeyWindow else { flush(); return }
+        }
+        let second = Int(now.timeIntervalSince1970)
+        if seconds > 0 { guard second != lastSecond else { return }; lastSecond = second }
+        // Coalesce an off-main filesystem snapshot refresh so the 1 Hz UI timer NEVER runs stat/read/write
+        // on the main thread; suspend accounting while initial consent state is still unknown (Q12-13).
+        if let cached = telemetry.peekCachedSnapshot() {
+            applySnapshot(cached, in: view, seconds: seconds, now: now)
+            requestSnapshotRefresh(now: now, pendingTickSeconds: 0)
+        } else {
+            requestSnapshotRefresh(now: now, pendingTickSeconds: 0)
+        }
     }
     func setBottomInset(_ inset: CGFloat) {
         let clamped = max(0, inset)
@@ -209,22 +264,14 @@ final class UsageTelemetrySession {
             return
         }
         guard pendingDeferredDisclosure else { return }
-        // Revalidate readiness, active document, visibility, and current installation before
-        // marking first-use disclosure as shown (Q9-15).
+        // Revalidate readiness, active document, visibility, and current installation without main-thread I/O
+        // before marking first-use disclosure as shown (Q9-15, Q12-13).
         guard isCurrentlyVisibleForDisclosure(in: view) else { return }
-        guard let state = telemetry.readSnapshot(), state.enabled, !state.disclosed else {
-            pendingDeferredDisclosure = false
-            return
+        let now = Date()
+        if let cached = telemetry.peekCachedSnapshot() {
+            applySnapshot(cached, in: view, seconds: 0, now: now)
         }
-        if generation != state.installationID {
-            pendingSeconds = 0
-            pendingSpans.removeAll(keepingCapacity: true)
-            counted = false
-            generation = state.installationID
-        }
-        pendingDeferredDisclosure = false
-        telemetry.markDisclosed(for: state.installationID)
-        disclose(in: view)
+        requestSnapshotRefresh(now: now, pendingTickSeconds: 0)
     }
     private func disclose(in view: NSView) {
         let banner = NSStackView(); banner.orientation = .vertical; banner.alignment = .leading

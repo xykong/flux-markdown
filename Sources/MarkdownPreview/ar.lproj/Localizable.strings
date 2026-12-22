@@ -321,3 +321,4 @@
 "Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "أصبح سجل المرفق قابلاً للقراءة مرة أخرى. راجعه وانقر على «حذف المرفق المرفوع» لإزالته.";
 "Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "تعذرت قراءة البيانات الوصفية للمرفق. تم الاحتفاظ بسجل الحذف المحلي؛ تحقق من الأذونات وأعد المحاولة.";
 "Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "سجل المرفق المحلي تالف ولا يمكنه حذف الملفات المرفوعة عن بُعد. انقر مرة أخرى لتجاهله محلياً.";
+"Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead." = "الحفظ المباشر غير متاح لهذه المعاينة الكبيرة جدًا. يمكنك نسخ هذا المخطط بصيغة PNG بدلاً من ذلك.";
