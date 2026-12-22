@@ -529,12 +529,10 @@ final class Round2FeedbackConsentTests: XCTestCase {
             try? FileManager.default.removeItem(at: dir)
         }
 
-        let oldVal = UserDefaults.standard.object(forKey: "feedback.followReplies")
-        defer {
-            if let oldVal { UserDefaults.standard.set(oldVal, forKey: "feedback.followReplies") }
-            else { UserDefaults.standard.removeObject(forKey: "feedback.followReplies") }
-        }
-        UserDefaults.standard.set(true, forKey: "feedback.followReplies")
+        let suite = "Round2FeedbackConsentTests.\(UUID().uuidString)"
+        let isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        isolatedDefaults.set(true, forKey: "feedback.followReplies")
 
         let file = dir.appendingPathComponent("state.json")
         var state = FeedbackFollowUpState()
@@ -548,7 +546,12 @@ final class Round2FeedbackConsentTests: XCTestCase {
 
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [R2SuspendGitHubProtocol.self]
-        let controller = FeedbackFollowUpController(file: file, session: URLSession(configuration: config))
+        let controller = FeedbackFollowUpController(
+            file: file,
+            session: URLSession(configuration: config),
+            defaults: isolatedDefaults,
+            attachmentJobsProvider: { [] }
+        )
         controller.refresh(force: true)
         await fulfillment(of: [hit], timeout: 2)
 

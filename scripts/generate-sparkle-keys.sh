@@ -164,23 +164,59 @@ if [ "$HAVE_EXISTING" -eq 1 ]; then
     echo "📦 Previous keys backed up to: $BACKUP_DIR"
 fi
 
-# Switch active key pair cleanly and roll back the first move if the second fails so the active
-# pair is never split across two generations (P2-09).
+# Switch active key pair cleanly with deferred HUP/INT/TERM handling and verified rollback
+# so the active pair can never be split across two generations on error or signal (P2-09, B5-10).
+rollback_private_key() {
+    if [ -n "$BACKUP_DIR" ] && [ -e "$BACKUP_DIR/sparkle_private_key.pem" ]; then
+        if ! cp -p "$BACKUP_DIR/sparkle_private_key.pem" "$PRIVATE_KEY_FILE"; then
+            echo "❌ Failed to restore previous private key; manual recovery required from backup: $BACKUP_DIR" >&2
+            return 1
+        fi
+        chmod 600 "$PRIVATE_KEY_FILE" || true
+    else
+        if ! rm -f "$PRIVATE_KEY_FILE"; then
+            echo "❌ Failed to remove partial new private key: $PRIVATE_KEY_FILE" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
+DEFERRED_SIG=0
+trap 'DEFERRED_SIG=1' HUP
+trap 'DEFERRED_SIG=2' INT
+trap 'DEFERRED_SIG=15' TERM
+
+if [ "$DEFERRED_SIG" -ne 0 ]; then
+    echo "❌ Interrupted before activating candidate key pair; existing keys preserved." >&2
+    exit $((128 + DEFERRED_SIG))
+fi
+
 if ! mv "$STAGE_PRIV" "$PRIVATE_KEY_FILE"; then
     echo "❌ Failed to activate new private key; existing key pair preserved." >&2
     exit 1
 fi
+
+if [ "$DEFERRED_SIG" -ne 0 ]; then
+    echo "⚠️  Interrupted between private and public key activation; rolling back private key..." >&2
+    rollback_private_key || true
+    exit $((128 + DEFERRED_SIG))
+fi
+
 if ! mv "$STAGE_PUB" "$PUBLIC_KEY_FILE"; then
     echo "❌ Failed to activate new public key; restoring previous key pair..." >&2
-    if [ -n "$BACKUP_DIR" ] && [ -e "$BACKUP_DIR/sparkle_private_key.pem" ]; then
-        cp -p "$BACKUP_DIR/sparkle_private_key.pem" "$PRIVATE_KEY_FILE" || true
-    else
-        rm -f "$PRIVATE_KEY_FILE" || true
+    if ! rollback_private_key; then
+        echo "❌ Key pair rollback incomplete; recover both keys from: ${BACKUP_DIR:-<no backup>}" >&2
     fi
     exit 1
 fi
+
 chmod 600 "$PRIVATE_KEY_FILE"
 chmod 644 "$PUBLIC_KEY_FILE"
+trap - HUP INT TERM
+if [ "$DEFERRED_SIG" -ne 0 ]; then
+    exit $((128 + DEFERRED_SIG))
+fi
 
 echo "✅ Candidate keys generated and verified successfully!"
 echo ""

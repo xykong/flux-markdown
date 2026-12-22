@@ -200,6 +200,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -212,21 +214,45 @@ portfile = Path(sys.argv[4])
 final_tarball.parent.mkdir(parents=True, exist_ok=True)
 lock_path = final_tarball.parent / ".macports-export.lock"
 
+
+def compute_rmd160(payload: bytes) -> str:
+    proc = subprocess.run(["openssl", "dgst", "-rmd160"], input=payload, capture_output=True)
+    if proc.returncode == 0:
+        out = proc.stdout.decode("utf-8", "replace").strip().split()
+        if out and re.fullmatch(r"[0-9a-f]{40}", out[-1]):
+            return out[-1]
+    err_text = proc.stderr.decode("utf-8", "replace").strip()
+    err_lower = err_text.lower()
+    if any(tok in err_lower for tok in ("unsupported", "unknown option", "invalid digest", "legacy")):
+        for cmd in (
+            ["openssl", "dgst", "-provider", "legacy", "-provider", "default", "-rmd160"],
+            ["/usr/bin/openssl", "dgst", "-rmd160"],
+        ):
+            try:
+                fb = subprocess.run(cmd, input=payload, capture_output=True)
+            except OSError:
+                continue
+            if fb.returncode == 0:
+                out = fb.stdout.decode("utf-8", "replace").strip().split()
+                if out and re.fullmatch(r"[0-9a-f]{40}", out[-1]):
+                    return out[-1]
+            err_text = fb.stderr.decode("utf-8", "replace").strip() or err_text
+    sys.exit(f"❌ Failed to calculate rmd160 digest: {err_text or f'rc={proc.returncode}'}")
+
+
 with open(lock_path, "w", encoding="utf-8") as lock_file:
     fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
     try:
-        # Compute ALL digests on the staged tarball BEFORE touching the final tarball or Portfile (P2-11).
+        # Compute ALL digests on the exact staged tarball bytes BEFORE touching final tarball or Portfile (P2-11).
         data = staged_tarball.read_bytes()
         sha256 = hashlib.sha256(data).hexdigest()
         size = len(data)
-        rmd_proc = subprocess.run(["openssl", "dgst", "-rmd160", str(staged_tarball)], capture_output=True, text=True, check=True)
-        rmd160 = rmd_proc.stdout.strip().split()[-1]
-        if not re.fullmatch(r"[0-9a-f]{40}", rmd160):
-            sys.exit(f"❌ Unexpected rmd160 digest from openssl: {rmd160!r}")
+        rmd160 = compute_rmd160(data)
 
         # Prepare and verify updated Portfile in memory + temp file BEFORE replacing final tarball (P2-11).
         ptmp = None
         if portfile.is_file():
+            orig_pf_mode = stat.S_IMODE(portfile.stat().st_mode)
             orig_pf = portfile.read_text(encoding="utf-8")
             text = orig_pf
             checks = [
@@ -249,6 +275,7 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                 sys.exit("❌ Rendered macports/Portfile failed post-substitution verification")
             pfd, ptmp = tempfile.mkstemp(prefix=".Portfile.", suffix=".tmp", dir=str(portfile.parent))
             try:
+                os.fchmod(pfd, orig_pf_mode)
                 with os.fdopen(pfd, "w", encoding="utf-8") as handle:
                     handle.write(text)
                     handle.flush()
@@ -260,40 +287,86 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                     pass
                 raise
 
-        # Stage final tarball copy in destination directory, keep rollback backup of existing tarball, then swap both.
+        # Stage final tarball copy in destination directory, distinguish fresh vs pre-existing tarball,
+        # defer HUP/INT/TERM across the two-file swap, remove newly created tar on second-step failure,
+        # and NEVER delete a pre-existing backup if rollback fails (B5-15).
+        had_existing_tar = final_tarball.is_file()
+        tar_mode = stat.S_IMODE(final_tarball.stat().st_mode) if had_existing_tar else 0o644
         fd, tmp_tar = tempfile.mkstemp(prefix=f".{final_tarball.name}.", suffix=".tmp", dir=str(final_tarball.parent))
+        os.fchmod(fd, tar_mode)
         os.close(fd)
         tar_backup = None
+        preserve_tar_backup = False
         tar_replaced = False
+        deferred_sig = []
+        prev_handlers = {}
+
+        def _defer_sig(signum, _frame):
+            if not deferred_sig:
+                deferred_sig.append(signum)
+
         try:
+            for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _defer_sig)
+
             shutil.copyfile(staged_tarball, tmp_tar)
             with open(tmp_tar, "rb") as tf:
                 os.fsync(tf.fileno())
-            if final_tarball.is_file():
+            if had_existing_tar:
                 bfd, tar_backup = tempfile.mkstemp(prefix=f".{final_tarball.name}.bak.", dir=str(final_tarball.parent))
+                os.fchmod(bfd, tar_mode)
                 os.close(bfd)
                 shutil.copyfile(final_tarball, tar_backup)
+            if deferred_sig:
+                raise SystemExit(128 + deferred_sig[0])
+
             os.replace(tmp_tar, final_tarball)
             tmp_tar = None
             tar_replaced = True
+            if deferred_sig and ptmp is not None:
+                raise SystemExit(128 + deferred_sig[0])
             if ptmp is not None:
                 os.replace(ptmp, portfile)
                 ptmp = None
         except BaseException:
-            if tar_replaced and tar_backup is not None and os.path.exists(tar_backup):
-                try:
-                    os.replace(tar_backup, final_tarball)
-                    tar_backup = None
-                except OSError:
-                    pass
+            if tar_replaced:
+                if had_existing_tar:
+                    if tar_backup is not None and os.path.exists(tar_backup):
+                        try:
+                            os.replace(tar_backup, final_tarball)
+                            tar_backup = None
+                        except OSError as rb_err:
+                            preserve_tar_backup = True
+                            sys.stderr.write(
+                                f"❌ Failed to restore previous tarball {final_tarball} after Portfile update failure "
+                                f"({rb_err}); backup preserved at: {tar_backup}\n"
+                            )
+                else:
+                    try:
+                        os.unlink(final_tarball)
+                    except OSError as rm_err:
+                        sys.stderr.write(
+                            f"⚠️  Failed to remove newly created tarball {final_tarball} after Portfile failure: {rm_err}\n"
+                        )
             raise
         finally:
-            for leftover in (tmp_tar, ptmp, tar_backup):
+            for leftover in (tmp_tar, ptmp):
                 if leftover is not None and os.path.exists(leftover):
                     try:
                         os.unlink(leftover)
                     except OSError:
                         pass
+            if tar_backup is not None and not preserve_tar_backup and os.path.exists(tar_backup):
+                try:
+                    os.unlink(tar_backup)
+                except OSError:
+                    pass
+            for sig, handler in prev_handlers.items():
+                signal.signal(sig, handler)
+
+        if deferred_sig:
+            raise SystemExit(128 + deferred_sig[0])
 
         print("")
         print(f"✅ Created: {final_tarball}")

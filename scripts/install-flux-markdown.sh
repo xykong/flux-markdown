@@ -19,9 +19,9 @@ identifier=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$source_app
 /usr/bin/codesign --verify --deep --strict "$source_app"
 # Preserve the legacy third-party tap's quarantine handling, without altering bytes.
 /usr/bin/xattr -cr "$source_app"
-editor_state=$("$source_app/Contents/MacOS/FluxMarkdown" --default-md-state)
 mkdir -p "$app_dir"
 target="$app_dir/FluxMarkdown.app"
+editor_state=""
 
 defaults_bin="${FLUX_DEFAULTS_BIN:-/usr/bin/defaults}"
 lsregister_bin="${FLUX_LSREGISTER_BIN:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
@@ -219,10 +219,17 @@ restore_ql_keys_if_changed() {
             local -a items
             items=()
             while [ "$idx" -lt "$expected_count" ]; do
-                if ! item=$(/usr/libexec/PlistBuddy -c "Print :displayOrder:$idx" "$ql_snap_plist" 2>/dev/null); then
+                local item_raw=""
+                # Preserve trailing LF characters inside array items by appending a sentinel
+                # after PlistBuddy's own single trailing newline and stripping only that exact 2-char suffix (B5-04).
+                if ! item_raw=$({ /usr/libexec/PlistBuddy -c "Print :displayOrder:$idx" "$ql_snap_plist" 2>/dev/null; rc=$?; printf 'X'; exit "$rc"; }); then
                     printf 'Warning: failed to read Quick Look displayOrder item %s during rollback.\n' "$idx" >&2
                     restore_rc=1
                     break
+                fi
+                item="${item_raw%$'\nX'}"
+                if [ "$item" = "$item_raw" ]; then
+                    item="${item_raw%X}"
                 fi
                 items+=("$item")
                 idx=$((idx + 1))
@@ -309,6 +316,9 @@ on_signal() {
 
 cleanup() {
     local status=$?
+    # Disable errexit inside cleanup so a secondary failure (e.g. rm failing on target)
+    # NEVER aborts Quick Look preference rollback, backup reporting, or lock release (B5-01).
+    set +e
     # Shield rollback against a second signal and prevent re-entrant EXIT dispatch (P1-01).
     trap '' HUP INT TERM
     trap - EXIT
@@ -323,11 +333,15 @@ cleanup() {
             local current_id
             current_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
             if [ "$current_id" = "$staged_object_id" ]; then
-                rm -rf "$target"
-                placed=true
+                if rm -rf "$target"; then
+                    placed=true
+                else
+                    keep_work=true
+                    printf 'Failed to remove staged %s during rollback; backup preserved at %s/previous.app\n' "$target" "$work" >&2
+                fi
             elif [ "$placed" = true ]; then
                 keep_work=true
-                printf 'Target %s ownership changed during rollback; leaving current installation untouched.\n' "$target" >&2
+                printf 'Target %s ownership changed during rollback; leaving current installation untouched and preserving backup at %s/previous.app\n' "$target" "$work" >&2
             fi
         fi
         if [ "$keep_work" = false ]; then
@@ -359,7 +373,7 @@ cleanup() {
         fi
     fi
     if [ "$keep_work" = false ] && [ -n "$work" ] && [ -d "$work" ]; then
-        rm -rf "$work"
+        rm -rf "$work" || true
     fi
     release_lock
     exit "$status"
@@ -370,6 +384,9 @@ trap 'on_signal 15' TERM
 trap cleanup EXIT
 
 acquire_lock
+# Snapshot default Markdown editor state AFTER acquiring the installer lock so concurrent
+# user/installer changes made while waiting on the lock are never reverted (B5-05).
+editor_state=$("$source_app/Contents/MacOS/FluxMarkdown" --default-md-state)
 work=$(umask 077 && mktemp -d "$app_dir/.flux-install.XXXXXX")
 # Resolve snapshot errors BEFORE copying, placing, modifying preferences, or starting repair.
 snapshot_ql_keys

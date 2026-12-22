@@ -127,13 +127,15 @@ final class FeedbackDiagnosticsTests: XCTestCase {
         let history = SettingsHistoryStore(fileURL: file)
         let prefs = AppearancePreference(sharedStore: shared, localStore: defaults,
                                          migrateFromAppGroup: false, history: history)
-        let previousLanguageOverride = UserDefaults.standard.object(forKey: "AppleLanguages")
-        defer {
-            if let previousLanguageOverride { UserDefaults.standard.set(previousLanguageOverride, forKey: "AppleLanguages") }
-            else { UserDefaults.standard.removeObject(forKey: "AppleLanguages") }
-            LocalizationManager.apply(languageCode: "system")
-        }
+        // B5-37: Inject local & observed language callbacks so this test NEVER writes UserDefaults.standard["AppleLanguages"]
+        // or converts inherited global AppleLanguages into a persistent app-domain override.
+        var appliedLocalLanguages: [String] = []
+        var appliedObservedLanguages: [String] = []
+        prefs.applyLocalLanguage = { appliedLocalLanguages.append($0) }
+        prefs.applyObservedLanguage = { appliedObservedLanguages.append($0) }
         prefs.uiLanguage = "zh"
+        XCTAssertEqual(appliedLocalLanguages, ["zh"])
+        XCTAssertTrue(appliedObservedLanguages.isEmpty)
         prefs.currentMode = .dark
         prefs.baseFontSize = 18
         prefs.codeHighlightTheme = "github"
@@ -194,6 +196,8 @@ final class FeedbackDiagnosticsTests: XCTestCase {
         XCTAssertTrue(report.contains("26.0.0"))
         XCTAssertTrue(report.contains("27.0.1"))
         XCTAssertLessThan(report.range(of: "de → fr")!.lowerBound, report.range(of: "en → de")!.lowerBound)
+        // snapshot() is intentionally non-flushing (H5-13); flush explicitly before inspecting persisted file permissions.
+        store.flush()
         let permissions = (try! FileManager.default.attributesOfItem(atPath: file.path))[.posixPermissions] as! NSNumber
         XCTAssertEqual(permissions.intValue, 0o600)
     }

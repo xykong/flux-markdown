@@ -14,8 +14,27 @@ reference_path = root / 'output/pdf/issue64-independent-reference.pdf'
 reference = fitz.open(reference_path)
 candidate = fitz.open(out / 'candidate.pdf')
 export_evidence = json.loads((out / 'app-export-evidence.json').read_text())
-assert export_evidence['invalidExport']['exitCode'] != 0 and not export_evidence['invalidExport']['outputCreated']
-assert export_evidence['candidatePDFSha256'] == hashlib.sha256((out / 'candidate.pdf').read_bytes()).hexdigest()
+invalid_export = export_evidence.get('invalidExport')
+if not isinstance(invalid_export, dict):
+    raise SystemExit('Missing invalidExport object in app-export-evidence.json')
+if invalid_export.get('exitCode') != 1 or invalid_export.get('outputCreated') is not False:
+    raise SystemExit(
+        f"Invalid export must exit cleanly with code 1 and create no output file "
+        f"(got exitCode={invalid_export.get('exitCode')!r}, outputCreated={invalid_export.get('outputCreated')!r})"
+    )
+# Require explicit mathematics-blocker evidence so crashes or unrelated CLI failures are never presented as math rejection (B5-32).
+reason_text = str(invalid_export.get('reason') or invalid_export.get('stage') or invalid_export.get('stderr') or '').lower()
+if 'math' not in reason_text and 'prepare-export' not in reason_text:
+    raise SystemExit(f"Invalid export evidence lacks mathematics rejection proof: {invalid_export!r}")
+actual_candidate_sha = hashlib.sha256((out / 'candidate.pdf').read_bytes()).hexdigest()
+if export_evidence.get('candidatePDFSha256') != actual_candidate_sha:
+    raise SystemExit(
+        f"candidate.pdf SHA-256 mismatch (evidence={export_evidence.get('candidatePDFSha256')!r}, actual={actual_candidate_sha!r})"
+    )
+source_commit = str(export_evidence.get('sourceCommit') or export_evidence.get('candidateCommit') or '').strip()
+if not source_commit:
+    raise SystemExit('Missing sourceCommit in app-export-evidence.json')
+candidate_commit_short = source_commit[:7]
 # PDF-point viewports, checked against the original complete pages. No formula is re-typeset here.
 reference_boxes = {
 'M01': (64,157,114,176), 'M02': (64,196,99,214), 'M03': (64,230,114,251),
@@ -55,15 +74,15 @@ page=r'''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="vie
 <main><h1>逐项公式对比</h1><p class="intro">每行只看一项：对比左、中两列，在右侧选择。字体和字号不同可以接受；重点看公式内容、结构和编号。</p>
 <div class="table-wrap"><table><colgroup><col class="compare"><col class="compare"><col class="feedback-col"></colgroup><thead><tr><th>① 正确参照</th><th>② App 实际输出</th><th>③ 你的判断</th></tr></thead><tbody>__ROWS__</tbody></table></div>
 <section class="footer"><p>选完后点击下面的按钮，把生成的文字复制回聊天。不确定的项目选“无法判断”即可。</p><button class="primary" id="generate">生成反馈摘要</button><span class="progress" id="progress" aria-live="polite">已判断 0 / 13 项</span><textarea id="report" hidden readonly aria-label="复制回聊天的反馈摘要"></textarea>
-<details class="sources"><summary>参照来源与完整 PDF（无需先看）</summary><p>左侧 M01–M11 截自独立 TeX 编译参照，M13 使用浏览器原生 MathML；中间有效公式截自候选 App 的实际 PDF。M12 比较错误导出行为。图片仅裁取对应区域，没有重新绘制公式。此页不自动上传反馈。</p>__LINKS__<p>候选实现：868237a。点击公式图片可放大。编号跳转可在候选 PDF 中点击 (1) 检查。</p></details></section></main>
+<details class="sources"><summary>参照来源与完整 PDF（无需先看）</summary><p>左侧 M01–M11 截自独立 TeX 编译参照，M13 使用浏览器原生 MathML；中间有效公式截自候选 App 的实际 PDF。M12 比较错误导出行为。图片仅裁取对应区域，没有重新绘制公式。此页不自动上传反馈。</p>__LINKS__<p>候选实现：__CANDIDATE_COMMIT__。点击公式图片可放大。编号跳转可在候选 PDF 中点击 (1) 检查。</p></details></section></main>
 <dialog id="zoom"><button type="button" id="closeZoom">关闭</button><img id="zoomImage" alt="放大的公式"></dialog>
 <script>const rows=[...document.querySelectorAll('tr[data-case]')],dialog=document.getElementById('zoom');function update(){const n=rows.filter(r=>r.querySelector('input:checked')).length;document.getElementById('progress').textContent='已判断 '+n+' / 13 项';rows.forEach(r=>r.classList.toggle('done',!!r.querySelector('input:checked')));}document.querySelectorAll('input[type=radio]').forEach(i=>i.onchange=update);document.querySelectorAll('.formula-image').forEach(b=>b.onclick=()=>{document.getElementById('zoomImage').src=b.querySelector('img').src;dialog.showModal();});document.getElementById('closeZoom').onclick=()=>dialog.close();document.getElementById('generate').onclick=()=>{const lines=rows.map(r=>{const selected=r.querySelector('input:checked');const note=r.querySelector('textarea').value.trim();return r.dataset.case+'：'+(selected?selected.value:'未核对')+(note?'；'+note:'');});const report=document.getElementById('report');report.value='Issue 64 公式复核\n'+lines.join('\n');report.hidden=false;report.focus();report.select();};</script></html>'''
 links=[]
 for path,label,name in [(reference_path,'独立参照 PDF','reference.pdf'),(out/'candidate.pdf','App 输出 PDF','candidate.pdf'),(out/'numbering-contracts.pdf','补充编号案例 PDF','numbering-contracts.pdf')]:
     links.append(f'<a download="{name}" href="{uri(path,"application/pdf")}">{label}</a>')
-page=page.replace('__ROWS__',''.join(rows)).replace('__LINKS__',''.join(links))
+page=page.replace('__ROWS__',''.join(rows)).replace('__LINKS__',''.join(links)).replace('__CANDIDATE_COMMIT__',html.escape(candidate_commit_short))
 (out/'index.html').write_text(page)
-manifest={'layout':'one item per row; reference / actual output / feedback','candidateCommit':'868237a','reviewerSignOff':False,'originalCases':len(cases),'referencePDF':str(reference_path.relative_to(root)),'referenceCropBoxes':reference_boxes,'candidateCropBoxes':candidate_boxes,'files':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in [reference_path,out/'candidate.pdf',out/'app-export-evidence.json',out/'index.html',*sorted(items.glob('*.png'))]}}
+manifest={'layout':'one item per row; reference / actual output / feedback','candidateCommit':source_commit,'reviewerSignOff':False,'originalCases':len(cases),'referencePDF':str(reference_path.relative_to(root)),'referenceCropBoxes':reference_boxes,'candidateCropBoxes':candidate_boxes,'files':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in [reference_path,out/'candidate.pdf',out/'app-export-evidence.json',out/'index.html',*sorted(items.glob('*.png'))]}}
 receipt_path = out / 'human-review.json'
 if receipt_path.exists():
     receipt = json.loads(receipt_path.read_text())

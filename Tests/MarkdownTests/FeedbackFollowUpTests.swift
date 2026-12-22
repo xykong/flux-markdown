@@ -38,14 +38,17 @@ final class FeedbackFollowUpTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let incident = ErrorIncident(kind: .math, source: .quicklook)
         FeedbackGitHubFixture.incident = incident.id; FeedbackGitHubFixture.calls = []; FeedbackGitHubFixture.handler = nil
+        let suite = "FeedbackFollowUpTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "feedback.followReplies")
         let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [FeedbackGitHubFixture.self]
-        let controller = FeedbackFollowUpController(file: root.appendingPathComponent("state.json"), session: URLSession(configuration: configuration))
-        let oldValue = UserDefaults.standard.object(forKey: "feedback.followReplies")
-        defer {
-            if let oldValue { UserDefaults.standard.set(oldValue, forKey: "feedback.followReplies") }
-            else { UserDefaults.standard.removeObject(forKey: "feedback.followReplies") }
-        }
-        UserDefaults.standard.set(true, forKey: "feedback.followReplies")
+        let controller = FeedbackFollowUpController(
+            file: root.appendingPathComponent("state.json"),
+            session: URLSession(configuration: configuration),
+            defaults: defaults,
+            attachmentJobsProvider: { [] }
+        )
         controller.register(incident)
         for _ in 0..<100 {
             if controller.unreadCount == 1 { break }
@@ -133,8 +136,16 @@ extension FeedbackFollowUpTests {
         try state.associate(incident: id, candidates: [FeedbackIssue(number: 73, title: "Test", body: "Incident: \(id.uuidString)", author: "reporter", createdAt: date)])
         state.merge(number: 73, replies: [FeedbackReply(id: 1, author: "maintainer", body: "First", createdAt: date), FeedbackReply(id: 2, author: "other", body: "Second", createdAt: date)])
         try state.save(to: file)
+        let suite = "FeedbackFollowUpTests.click.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
         var accepted = false, opened: URL?
-        let controller = FeedbackFollowUpController(file: file, openURL: { opened = $0; return accepted })
+        let controller = FeedbackFollowUpController(
+            file: file,
+            openURL: { opened = $0; return accepted },
+            defaults: defaults,
+            attachmentJobsProvider: { [] }
+        )
         let clicked = try XCTUnwrap(controller.state.unread.first)
         controller.open(clicked); XCTAssertEqual(controller.unreadCount, 2)
         accepted = true; controller.open(clicked)
@@ -152,9 +163,10 @@ extension FeedbackFollowUpTests {
         var state = FeedbackFollowUpState(); state.register(incident: id, date: date)
         try state.associate(incident: id, candidates: [FeedbackIssue(number: 73, title: "Test", body: "Incident: \(id.uuidString)", author: "reporter", createdAt: date)])
         try state.save(to: file)
-        let oldEnabled = UserDefaults.standard.object(forKey: "feedback.followReplies")
-        defer { if let oldEnabled { UserDefaults.standard.set(oldEnabled, forKey: "feedback.followReplies") } else { UserDefaults.standard.removeObject(forKey: "feedback.followReplies") } }
-        UserDefaults.standard.set(true, forKey: "feedback.followReplies")
+        let suite = "FeedbackFollowUpTests.etag.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "feedback.followReplies")
         var now = Date(), mode = 0, requests = 0, conditionalRequests = 0
         FeedbackGitHubFixture.handler = { request in
             requests += 1
@@ -166,7 +178,13 @@ extension FeedbackFollowUpTests {
             return (200, ["ETag":"fixture-page"], rows)
         }
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [FeedbackGitHubFixture.self]
-        let controller = FeedbackFollowUpController(file: file, session: URLSession(configuration: config), now: { now })
+        let controller = FeedbackFollowUpController(
+            file: file,
+            session: URLSession(configuration: config),
+            now: { now },
+            defaults: defaults,
+            attachmentJobsProvider: { [] }
+        )
         func settle() async throws { try await Task.sleep(nanoseconds: 150_000_000) }
         controller.refresh(force: true); try await settle()
         XCTAssertEqual(controller.unreadCount, 101, "all pages merged")
@@ -199,7 +217,10 @@ extension FeedbackFollowUpTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("state.json"), id = UUID()
         var state = FeedbackFollowUpState(); state.register(incident: id, date: Date()); try state.save(to: file)
-        let controller = FeedbackFollowUpController(file: file)
+        let suite = "FeedbackFollowUpTests.live.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let controller = FeedbackFollowUpController(file: file, defaults: defaults, attachmentJobsProvider: { [] })
         controller.link("https://github.com/xykong/flux-markdown/issues/73", incident: id)
         for _ in 0..<200 {
             if controller.state.reports.first?.issue != nil { break }

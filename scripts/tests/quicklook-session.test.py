@@ -108,6 +108,28 @@ class EvidenceTests(unittest.TestCase):
         x=self.summarize([event('prepared')]*1100,observed='SECRET',stream='SECRET')
         self.assertTrue(x['capture']['eventLimitReached']);self.assertNotIn('SECRET',json.dumps(x));self.assertLess(len(json.dumps(x)),30000)
 
+    def test_b5_23_mixed_context_attempt_and_b5_24_corrupt_array_elements_disable_correlation(self):
+        # B5-23: Same attempt switching between compact and quicklook must NEVER claim correlated-mismatch or compact-only!
+        a1 = '11111111-1111-4111-8111-111111111111'
+        compact_first = self.summarize(
+            [event('rendered', attempt=a1, context='compact'), event('rendered', attempt=a1, context='quicklook')],
+            observed='blank',
+        )
+        self.assertEqual(compact_first['visibleOutcomeCorrelation'], 'uncorrelated-mixed-context')
+        self.assertFalse(compact_first['visibleOutcomeMismatch'])
+        quicklook_first = self.summarize(
+            [event('rendered', attempt=a1, context='quicklook'), event('rendered', attempt=a1, context='compact')],
+            observed='blank',
+        )
+        self.assertEqual(quicklook_first['visibleOutcomeCorrelation'], 'uncorrelated-mixed-context')
+        self.assertFalse(quicklook_first['visibleOutcomeMismatch'])
+
+        # B5-24: JSON array containing a corrupt element (null) must increment invalidRecords and disable correlation!
+        corrupt_array = self.summarize(json.dumps([event('rendered'), None]), observed='blank')
+        self.assertEqual(corrupt_array['capture']['invalidRecords'], 1)
+        self.assertEqual(corrupt_array['visibleOutcomeCorrelation'], 'uncorrelated-incomplete-capture')
+        self.assertFalse(corrupt_array['visibleOutcomeMismatch'])
+
 class LifecycleTests(unittest.TestCase):
     def app(self, p, body):
         app=p/'Mock.app';(app/'Contents/MacOS').mkdir(parents=True)

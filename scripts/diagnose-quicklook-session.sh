@@ -25,7 +25,12 @@ function run(args){
     if (trimmed.length>0) {
         try {
             var parsed=JSON.parse(trimmed);
-            if (Array.isArray(parsed)) records=parsed;
+            if (Array.isArray(parsed)) {
+                parsed.forEach(function(item){
+                    if (item && typeof item==='object' && !Array.isArray(item)) records.push(item);
+                    else invalid++;
+                });
+            }
             else if (parsed && typeof parsed==='object') records=[parsed];
             else invalid++;
         }
@@ -64,8 +69,13 @@ function run(args){
         if(canonical(e.processImagePath)!==canonical(cfg.expectedExecutable)||m[2]!==cfg.version||m[3]!==cfg.build){target.identityMismatches++;target.status='identity-mismatch';return;}
         target.lastStage=m[6];target.status=m[6]==='rendered'?'rendered':m[6]==='renderUnverified'?'render-unverified':/Failed$|Timeout$/.test(m[6])?'explicit-failure':'unconfirmed';
         var attempt=target.attempts.filter(function(a){return a.id===m[4];})[0];
-        if(!attempt && target.attempts.length<20){attempt={id:m[4]};target.attempts.push(attempt);}
-        if(attempt){attempt.context=m[5];attempt.lastStage=m[6];attempt.status=target.status;}
+        if(!attempt && target.attempts.length<20){attempt={id:m[4],contexts:[]};target.attempts.push(attempt);}
+        if(attempt){
+            if(attempt.contexts.indexOf(m[5])<0)attempt.contexts.push(m[5]);
+            attempt.context=attempt.contexts.length===1?attempt.contexts[0]:'mixed';
+            attempt.lastStage=m[6];
+            attempt.status=target.status;
+        }
         else out.capture.eventLimitReached=true;
         if(target.events.length<80)target.events.push({attempt:m[4],context:m[5],stage:m[6],errorDomain:m[7],errorCode:Number(m[8]),pid:Number.isInteger(e.processID)&&e.processID>0?e.processID:null});
         else out.capture.eventLimitReached=true;
@@ -80,8 +90,9 @@ function run(args){
     var correlationCaptureComplete=streamComplete && out.capture.invalidRecords===0;
     var visualObservationPresent=['rendered','plain-text','blank','error'].indexOf(out.observed)>=0;
     var negativeObserved=['plain-text','blank','error'].indexOf(out.observed)>=0;
-    var fullAttempts=out.finder.attempts.filter(function(a){return a.context==='quicklook';});
-    var compactAttempts=out.finder.attempts.filter(function(a){return a.context==='compact';});
+    var fullAttempts=out.finder.attempts.filter(function(a){return a.contexts&&a.contexts.length===1&&a.contexts[0]==='quicklook';});
+    var compactAttempts=out.finder.attempts.filter(function(a){return a.contexts&&a.contexts.length===1&&a.contexts[0]==='compact';});
+    var mixedContextAttempts=out.finder.attempts.filter(function(a){return a.contexts&&a.contexts.length>1;});
     if(!correlationCaptureComplete){
         out.visibleOutcomeCorrelation='uncorrelated-incomplete-capture';
         out.visibleOutcomeMismatch=false;
@@ -94,6 +105,9 @@ function run(args){
     }else if(out.finder.attempts.length===1 && fullAttempts.length===1 && fullAttempts[0].status==='rendered'){
         out.visibleOutcomeCorrelation=negativeObserved?'correlated-mismatch':'correlated';
         out.visibleOutcomeMismatch=negativeObserved;
+    }else if(mixedContextAttempts.length>0){
+        out.visibleOutcomeCorrelation='uncorrelated-mixed-context';
+        out.visibleOutcomeMismatch=false;
     }else if(out.finder.attempts.length>1){
         out.visibleOutcomeCorrelation='uncorrelated-mixed-attempts';
         out.visibleOutcomeMismatch=false;

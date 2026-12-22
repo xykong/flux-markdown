@@ -210,9 +210,19 @@ final class AuditEpic4Tests: XCTestCase {
             migrateFromAppGroup: false,
             history: nil
         )
+        pref.applyLocalLanguage = { _ in }
+        pref.applyObservedLanguage = { _ in }
         let prev = ErrorFeedback.preferenceProvider
+        let prevLang = DiagnosticEnvironment.defaultLanguageProvider
+        var sharedFallbackCalls = 0
         ErrorFeedback.preferenceProvider = { pref }
+        DiagnosticEnvironment.defaultLanguageProvider = {
+            sharedFallbackCalls += 1
+            XCTFail("ErrorFeedback.capture must use isolated preference language, not AppearancePreference.shared")
+            return "system"
+        }
         defer {
+            DiagnosticEnvironment.defaultLanguageProvider = prevLang
             ErrorFeedback.preferenceProvider = prev
             UserDefaults().removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: dir)
@@ -220,6 +230,7 @@ final class AuditEpic4Tests: XCTestCase {
 
         let exp = expectation(description: "off-main report dispatches to main")
         let incident = ErrorFeedback.capture(.reload)
+        XCTAssertEqual(sharedFallbackCalls, 0)
         let draft = IncidentDraft(incident)
         DispatchQueue.global(qos: .userInitiated).async {
             ErrorFeedback.report(draft, review: false, openURL: { _ in

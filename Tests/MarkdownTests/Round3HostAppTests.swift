@@ -259,7 +259,14 @@ final class Round3HostAppTests: XCTestCase {
     @MainActor
     func testFeedbackFollowUpControllerRetainsFailedCopyLinkAcrossStatusRefreshes() throws {
         let dir = try makeTempDir("followup-link")
-        let controller = FeedbackFollowUpController(file: dir.appendingPathComponent("fu.json"))
+        let suite = "Round3HostAppTests.fu.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let controller = FeedbackFollowUpController(
+            file: dir.appendingPathComponent("fu.json"),
+            defaults: defaults,
+            attachmentJobsProvider: { [] }
+        )
         let replyURL = URL(string: "https://github.com/xykong/flux-markdown/issues/42#issuecomment-99")!
 
         XCTAssertFalse(controller.copyReplyLink(replyURL, forItemID: "reply-99", writer: { _ in false }))

@@ -276,3 +276,55 @@ test('dismissed PR review labels review author separately and only shows authori
   assert.doesNotMatch(msg404WithTimeline, /审核作者：GitHub/);
   assert.match(msg404WithTimeline, /操作者：maintainer-dismisser/);
 });
+
+test('B5-22: review_dismissed timeline lookup paginates past the first 100 events in both normal and 404 paths', async () => {
+  const run = {
+    id: 999,
+    event: 'pull_request_review',
+    repository: { full_name: 'xykong/flux-markdown' },
+    pull_requests: [{ number: 42 }],
+  };
+  const event = {
+    eventName: 'pull_request_review',
+    runId: 999,
+    payload: {
+      action: 'dismissed',
+      repository: { full_name: 'xykong/flux-markdown' },
+      pull_request: { number: 42 },
+      review: { id: 188 },
+    },
+  };
+  const requestedPages = [];
+  const page1 = Array.from({ length: 100 }, (_, i) => ({ event: 'commented', id: i + 1 }));
+  const page2 = [
+    { event: 'review_dismissed', actor: { login: 'page2-dismisser' }, dismissed_review: { review_id: 188 } },
+  ];
+  const githubPaginated = {
+    rest: {
+      pulls: {
+        get: async () => ({
+          data: { number: 42, title: 'Big PR', html_url: 'https://github.com/xykong/flux-markdown/pull/42' },
+        }),
+        getReview: async () => ({
+          data: {
+            state: 'DISMISSED',
+            user: { login: 'reviewer-alice' },
+            body: 'Review body',
+            html_url: 'https://github.com/xykong/flux-markdown/pull/42#pullrequestreview-188',
+          },
+        }),
+      },
+      issues: {
+        listEventsForTimeline: async ({ page = 1 }) => {
+          requestedPages.push(page);
+          return { data: page === 1 ? page1 : page === 2 ? page2 : [] };
+        },
+      },
+    },
+  };
+  const resolved = await resolveTrustedReviewEvent({ run, event, expectedRepo: 'xykong/flux-markdown', github: githubPaginated });
+  assert.deepEqual(requestedPages, [1, 2]);
+  const text = buildMessage(resolved.eventName, resolved.payload).content.text;
+  assert.match(text, /审核作者：reviewer-alice/);
+  assert.match(text, /操作者：page2-dismisser/);
+});

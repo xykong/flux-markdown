@@ -4,11 +4,14 @@ final class ErrorIncidentTests: XCTestCase {
     private var isolatedPrefDir: URL!
     private var isolatedPrefSuite: String!
     private var previousPreferenceProvider: (() -> AppearancePreference)?
+    private var previousDefaultLanguageProvider: (() -> String)?
+    private var defaultLanguageProviderCalls = 0
 
     override func setUpWithError() throws {
         try super.setUpWithError()
-        // P2-03: Inject an isolated temporary AppearancePreference before any ErrorFeedback.capture call
-        // so XCTests never instantiate AppearancePreference.shared or trigger real-home migration.
+        // P2-03 & B5-35: Inject an isolated temporary AppearancePreference AND poison the
+        // fallback DiagnosticEnvironment.defaultLanguageProvider so any accidental access to
+        // AppearancePreference.shared fails the test immediately.
         isolatedPrefDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ErrorIncidentTests-pref-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: isolatedPrefDir, withIntermediateDirectories: true)
@@ -20,15 +23,29 @@ final class ErrorIncidentTests: XCTestCase {
             migrateFromAppGroup: false,
             history: nil
         )
+        pref.applyLocalLanguage = { _ in }
+        pref.applyObservedLanguage = { _ in }
         previousPreferenceProvider = ErrorFeedback.preferenceProvider
         ErrorFeedback.preferenceProvider = { pref }
+        defaultLanguageProviderCalls = 0
+        previousDefaultLanguageProvider = DiagnosticEnvironment.defaultLanguageProvider
+        DiagnosticEnvironment.defaultLanguageProvider = { [weak self] in
+            self?.defaultLanguageProviderCalls += 1
+            XCTFail("ErrorFeedback.capture must pass isolated preference language instead of invoking AppearancePreference.shared")
+            return "system"
+        }
     }
 
     override func tearDownWithError() throws {
+        if let prevLang = previousDefaultLanguageProvider {
+            DiagnosticEnvironment.defaultLanguageProvider = prevLang
+            previousDefaultLanguageProvider = nil
+        }
         if let prev = previousPreferenceProvider {
             ErrorFeedback.preferenceProvider = prev
             previousPreferenceProvider = nil
         }
+        XCTAssertEqual(defaultLanguageProviderCalls, 0, "Production AppearancePreference.shared factory must never be called")
         if let suite = isolatedPrefSuite {
             UserDefaults().removePersistentDomain(forName: suite)
             isolatedPrefSuite = nil

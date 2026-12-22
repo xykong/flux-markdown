@@ -27,7 +27,7 @@ TARGET_APP="$APP_DIR/FluxMarkdown.app"
 STAGED_OBJECT_ID=""
 PLACED=false
 QL_PREFS_SNAPSHOT=""
-QL_PREFS_MODIFIED=false
+QL_PREFS_WRITE_MARKER=""
 INSTALL_COMPLETED=false
 SIGNAL_EXIT=0
 KEEP_STAGE_ON_EXIT=false
@@ -237,6 +237,9 @@ on_signal() {
 
 cleanup() {
     local status=$?
+    # Disable errexit inside cleanup so a secondary failure (e.g. rm failing on target)
+    # NEVER aborts Quick Look preference rollback, backup reporting, or lock release (B5-01).
+    set +e
     # Shield rollback against a second signal and prevent re-entrant EXIT dispatch (P1-01).
     trap '' HUP INT TERM
     trap - EXIT
@@ -246,20 +249,18 @@ cleanup() {
         status=1
     fi
     local keep_stage="$KEEP_STAGE_ON_EXIT"
-    if [ -n "$TEMP_QUICKLOOK_ENTITLEMENTS" ] && [ -f "$TEMP_QUICKLOOK_ENTITLEMENTS" ]; then
-        rm -f "$TEMP_QUICKLOOK_ENTITLEMENTS"
-    fi
-    if [ -n "$SWIFT_TMP_DIR" ] && [ -d "$SWIFT_TMP_DIR" ]; then
-        rm -rf "$SWIFT_TMP_DIR"
-    fi
     if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
-        if [ "$status" -ne 0 ] || [ "$INSTALL_COMPLETED" != true ]; then
+        if [ "$INSTALL_COMPLETED" != true ]; then
             if { [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; } && [ -n "$STAGED_OBJECT_ID" ]; then
                 local current_id
                 current_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
                 if [ "$current_id" = "$STAGED_OBJECT_ID" ]; then
-                    rm -rf "$TARGET_APP"
-                    PLACED=true
+                    if rm -rf "$TARGET_APP"; then
+                        PLACED=true
+                    else
+                        keep_stage=true
+                        echo "❌ Failed to remove staged $TARGET_APP during rollback; preserving previous app backup at $STAGE_DIR/previous.app" >&2
+                    fi
                 elif [ "$PLACED" = true ]; then
                     keep_stage=true
                     echo "⚠️  $TARGET_APP ownership changed during rollback; leaving current target untouched and preserving backup at $STAGE_DIR/previous.app" >&2
@@ -278,7 +279,7 @@ cleanup() {
                     echo "⚠️  $TARGET_APP already exists; preserving previous app backup at $STAGE_DIR/previous.app" >&2
                 fi
             fi
-            if [ "$QL_PREFS_MODIFIED" = true ] && [ -n "$QL_PREFS_SNAPSHOT" ] && [ -f "$QL_PREFS_SNAPSHOT" ]; then
+            if [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ] && [ -n "$QL_PREFS_SNAPSHOT" ] && [ -f "$QL_PREFS_SNAPSHOT" ]; then
                 if ! restore_ql_keys "$QL_PREFS_SNAPSHOT"; then
                     keep_stage=true
                     echo "⚠️  Quick Look preference rollback failed; snapshot preserved at $QL_PREFS_SNAPSHOT" >&2
@@ -286,8 +287,14 @@ cleanup() {
             fi
         fi
         if [ "$keep_stage" = false ]; then
-            rm -rf "$STAGE_DIR"
+            rm -rf "$STAGE_DIR" || true
         fi
+    fi
+    if [ -n "$TEMP_QUICKLOOK_ENTITLEMENTS" ] && [ -f "$TEMP_QUICKLOOK_ENTITLEMENTS" ]; then
+        rm -f "$TEMP_QUICKLOOK_ENTITLEMENTS" || true
+    fi
+    if [ -n "$SWIFT_TMP_DIR" ] && [ -d "$SWIFT_TMP_DIR" ]; then
+        rm -rf "$SWIFT_TMP_DIR" || true
     fi
     release_install_lock
     exit "$status"
@@ -335,6 +342,7 @@ echo "📋 Acquiring installer lock and staging bundle on target volume..."
 acquire_install_lock
 STAGE_DIR=$(umask 077 && mktemp -d "$APP_DIR/.flux-dev-install.XXXXXX")
 QL_PREFS_SNAPSHOT="$STAGE_DIR/ql-prefs-snapshot.json"
+QL_PREFS_WRITE_MARKER="$STAGE_DIR/ql-prefs-written"
 # Resolve Quick Look preference snapshot errors BEFORE touching target app or preferences.
 snapshot_ql_keys "$QL_PREFS_SNAPSHOT"
 
@@ -402,14 +410,13 @@ echo "🔌 Enabling QuickLook extension..."
 # 5b. Ensure FluxMarkdown is FIRST in the QuickLook extension display order (even if already present later in the list).
 echo "📋 Setting QuickLook extension priority..."
 PRIORITY_OK=false
-QL_PREFS_MODIFIED=true
-if python3 - "$DEFAULTS_BIN" "$QL_PREFS_SNAPSHOT" <<'PY'
+if python3 - "$DEFAULTS_BIN" "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" <<'PY'
 from __future__ import annotations
 
 import json, plistlib, subprocess, sys
 from pathlib import Path
 
-defaults_bin, snap_path = sys.argv[1:3]
+defaults_bin, snap_path, write_marker = sys.argv[1:4]
 domain = "com.apple.preferences.extensions.QuickLook"
 target = "com.xykong.Markdown.QuickLook"
 snap = json.loads(Path(snap_path).read_text(encoding="utf-8"))
@@ -442,6 +449,9 @@ if current is not None and (not isinstance(current, list) or not all(isinstance(
     sys.exit("Current Quick Look displayOrder is not a strict string list")
 order = [item for item in (current or []) if item != target]
 new_order = [target] + order
+# Record modification intent ONLY immediately before the first actual write so a failed
+# pre-write read never overwrites concurrent system changes with an older snapshot (B5-03).
+Path(write_marker).write_text("1\n", encoding="utf-8")
 subprocess.run([defaults_bin, "write", domain, "displayOrder", "-array", *new_order], check=True)
 subprocess.run([defaults_bin, "write", domain, "userHasOrdered", "-bool", "true"], check=True)
 verify = subprocess.run([defaults_bin, "export", domain, "-"], capture_output=True, check=True)
@@ -458,13 +468,17 @@ PY
 then
     PRIORITY_OK=true
 else
-    echo "   ⚠️  Failed to verify QuickLook displayOrder priority; restoring prior Quick Look preference keys..." >&2
-    if restore_ql_keys "$QL_PREFS_SNAPSHOT"; then
-        QL_PREFS_MODIFIED=false
+    if [ -f "$QL_PREFS_WRITE_MARKER" ]; then
+        echo "   ⚠️  Failed to verify QuickLook displayOrder priority; restoring prior Quick Look preference keys..." >&2
+        if restore_ql_keys "$QL_PREFS_SNAPSHOT"; then
+            rm -f "$QL_PREFS_WRITE_MARKER"
+        else
+            KEEP_STAGE_ON_EXIT=true
+            echo "❌ Quick Look preference rollback failed; snapshot preserved at $QL_PREFS_SNAPSHOT" >&2
+            exit 1
+        fi
     else
-        KEEP_STAGE_ON_EXIT=true
-        echo "❌ Quick Look preference rollback failed; snapshot preserved at $QL_PREFS_SNAPSHOT" >&2
-        exit 1
+        echo "   ⚠️  Could not read current QuickLook displayOrder before updating; leaving existing Quick Look preferences untouched." >&2
     fi
 fi
 qlmanage -r cache
@@ -474,7 +488,16 @@ echo "🚀 Launching application to complete registration..."
 open -g "$TARGET_APP" --args --register-only
 sleep 2
 
-# 7. Set as default handler for .md files (isolated private temp dir if falling back to Swift)
+# Commit the installed application and Quick Look registration BEFORE modifying optional default
+# file associations so interrupting Step 7 can never roll back/remove the installed app while
+# leaving dangling .md associations pointing at a rolled-back bundle (B5-02).
+INSTALL_COMPLETED=true
+if [ "$KEEP_STAGE_ON_EXIT" = false ] && [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+    rm -rf "$STAGE_DIR" || true
+    STAGE_DIR=""
+fi
+
+# 7. Post-commit: set as default handler for .md files (isolated private temp dir if falling back to Swift)
 echo "🔗 Setting as default handler for Markdown files..."
 BUNDLE_ID="com.xykong.Markdown"
 DEFAULT_HANDLER_OK=true
@@ -525,8 +548,6 @@ EOF
         echo "   📝 You can set it manually or install duti: brew install duti" >&2
     fi
 fi
-
-INSTALL_COMPLETED=true
 
 echo ""
 echo "════════════════════════════════════════════════════════════════"

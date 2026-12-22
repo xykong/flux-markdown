@@ -179,11 +179,40 @@ def verify(payload_path: Path, sig_b64: str, pub_b64: str, backend: str = "auto"
                 rc, detail = _run_openssl_verify(candidate, payload_path, sig, pub)
                 if rc == 0:
                     return 0
-                if "unknown option" in detail.lower() or "unsupported" in detail.lower() or "could not allocate" in detail.lower():
-                    sys.stderr.write(f"OpenSSL backend error ({candidate}): {detail}\n")
-                    return 2
-                sys.stderr.write("VERIFICATION_RESULT=INVALID\n")
-                return 1
+                detail_lower = detail.lower()
+                io_or_tool_error = (
+                    rc != 1
+                    or any(
+                        tok in detail_lower
+                        for tok in (
+                            "unknown option",
+                            "unsupported",
+                            "could not allocate",
+                            "no such file",
+                            "permission denied",
+                            "error reading",
+                            "cannot open",
+                            "unable to load",
+                            "i/o error",
+                            "input/output error",
+                            "is a directory",
+                            "usage:",
+                        )
+                    )
+                )
+                confirmed_mismatch = (
+                    rc == 1
+                    and not io_or_tool_error
+                    and (
+                        "signature verification failure" in detail_lower
+                        or "verification failure" in detail_lower
+                    )
+                )
+                if confirmed_mismatch:
+                    sys.stderr.write("VERIFICATION_RESULT=INVALID\n")
+                    return 1
+                sys.stderr.write(f"OpenSSL backend error ({candidate}, rc={rc}): {detail}\n")
+                return 2
         if backend == "openssl":
             sys.stderr.write("No OpenSSL binary supporting Ed25519 pkeyutl -rawin was found.\n")
             return 2

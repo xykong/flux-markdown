@@ -10,7 +10,8 @@ from pathlib import Path
 import sys
 source = (Path(sys.argv[1]) / 'Sources/Shared/RendererBundleSchemeHandler.swift').read_text()
 needle = 'let data = try Data(contentsOf: fileURL)'
-assert source.count(needle) == 1
+if source.count(needle) != 1:
+    raise SystemExit(f'Expected exactly 1 occurrence of instrumentation needle in RendererBundleSchemeHandler.swift (got {source.count(needle)})')
 source = source.replace(needle, needle + '\n            fputs("ASSET \\(data.count) \\(url.absoluteString)\\n", stderr)')
 (Path(sys.argv[2]) / 'RendererBundleSchemeHandler.swift').write_text(source)
 PY

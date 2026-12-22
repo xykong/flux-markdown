@@ -349,3 +349,61 @@ test('verifyRemoteCheckpoint refuses unconfirmed pending/committed cache save or
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('B5-19: legacy delivered cursor canonicalizes metadata JSON and rejects invalid comment timestamps without clearing pending', () => {
+  const issue = {
+    title: 'Request',
+    state: 'open',
+    state_reason: null,
+    labels: [{ name: 'zeta' }, { name: 'alpha' }],
+    html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412',
+  };
+  const comments = [
+    { id: 5, updated_at: '2026-12-22T01:00:00Z', body: 'hi', user: { login: 'u' }, html_url: `${issue.html_url}#issuecomment-5` },
+  ];
+
+  // 1. Pretty-printed metadata JSON with unsorted labels is canonicalized so it does NOT immediately re-queue!
+  const stateMeta = {
+    version: 1,
+    metadata: JSON.stringify(['Old', 'open', null, []]),
+    comments: { '5': '2026-12-22T01:00:00Z' },
+    pending: issue.html_url,
+  };
+  const prettyCursor = 'metadata:\n' + JSON.stringify(['Request', 'open', null, ['zeta', 'alpha']], null, 2);
+  const resMeta = prepareNextDelivery(stateMeta, issue, comments, () => {}, {
+    resolvePending: 'delivered',
+    legacyCursor: prettyCursor,
+  });
+  assert.equal(resMeta.hasPending, false, 'Canonicalized metadata cursor must match current metadata without re-queueing');
+  assert.equal(resMeta.status, 'up-to-date');
+
+  // 2. Malformed metadata schema is rejected and leaves pending intact.
+  const stateBadMeta = { version: 1, metadata: 'old', comments: {}, pending: issue.html_url };
+  assert.throws(
+    () => prepareNextDelivery(stateBadMeta, issue, comments, () => {}, {
+      resolvePending: 'delivered',
+      legacyCursor: 'metadata:{"not":"an-array"}',
+    }),
+    /schema/i
+  );
+  assert.equal(stateBadMeta.pending, issue.html_url);
+
+  // 3. Malformed comment timestamp (`comment:5:typo`) is rejected while preserving pending!
+  const stateBadTs = { version: 1, metadata: stateMeta.metadata, comments: {}, pending: `${issue.html_url}#issuecomment-5` };
+  assert.throws(
+    () => prepareNextDelivery(stateBadTs, issue, comments, () => {}, {
+      resolvePending: 'delivered',
+      legacyCursor: 'comment:5:typo',
+    }),
+    /ISO-8601/i
+  );
+  assert.equal(stateBadTs.pending, `${issue.html_url}#issuecomment-5`);
+
+  // 4. Valid older ISO-8601 timestamp IS accepted and queues the newer edit!
+  const resOldTs = prepareNextDelivery(stateBadTs, issue, comments, () => {}, {
+    resolvePending: 'delivered',
+    legacyCursor: 'comment:5:2026-12-21T00:00:00Z',
+  });
+  assert.equal(resOldTs.hasPending, true);
+  assert.equal(resOldTs.status, 'pending-prepared');
+});

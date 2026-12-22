@@ -22,11 +22,24 @@ enum WebRendererHost {
         "selectionCopy",
     ]
 
+    /// Weak proxy preventing WKUserContentController from strongly retaining view controllers or
+    /// coordinators if a view is torn down before `viewWillDisappear` runs (B5-41).
+    private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+        weak var target: WKScriptMessageHandler?
+        init(_ target: WKScriptMessageHandler) {
+            self.target = target
+        }
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            target?.userContentController(userContentController, didReceive: message)
+        }
+    }
+
     static func registerMessageHandlers(_ handler: WKScriptMessageHandler,
                                         on controller: WKUserContentController,
                                         names: [String]) {
+        let proxy = WeakScriptMessageHandler(handler)
         for name in names {
-            controller.add(handler, name: name)
+            controller.add(proxy, name: name)
         }
     }
 

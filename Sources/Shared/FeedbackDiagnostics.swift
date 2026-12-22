@@ -344,6 +344,10 @@ enum DiagnosticEnvironment {
         return (domain?["AppleLanguages"] as? [String])?.prefix(20).joined(separator: ",") ?? "none"
     }
 
+    /// Injectable fallback language provider used only when a caller does not explicitly pass
+    /// `languagePreference`. Tests can replace this to assert `AppearancePreference.shared` is never touched (B5-35).
+    static var defaultLanguageProvider: () -> String = { AppearancePreference.shared.uiLanguage }
+
     static func current(defaults: UserDefaults = .standard, bundle: Bundle = .main, languagePreference: String? = nil) -> [String: String] {
         func list(_ strings: [String]?) -> String { strings?.prefix(20).joined(separator: ",") ?? "none" }
         let appDomain = bundle.bundleIdentifier.flatMap { defaults.persistentDomain(forName: $0) } ?? [:]
@@ -357,7 +361,7 @@ enum DiagnosticEnvironment {
         #else
         let architecture = "x86_64"
         #endif
-        let resolvedLang = languagePreference ?? AppearancePreference.shared.uiLanguage
+        let resolvedLang = languagePreference ?? defaultLanguageProvider()
         return sanitize([
             "appVersion": DisplayVersion.text(in: bundle) ?? "unknown",
             "appBuild": bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",

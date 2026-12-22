@@ -131,16 +131,48 @@ if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
     exit 0
 fi
 
+# Re-verify ALL target identities (GitHub Release ID + tag + draft state, remote tag OID,
+# and local tag OID) BEFORE issuing the first destructive delete operation (B5-09).
 if [ "$HAS_GH_RELEASE" = true ]; then
-    echo "🗑️  Revalidating and deleting GitHub Release id=$RELEASE_ID on $TARGET_REPO..."
     RECHECK_JSON=$(gh api "repos/$TARGET_REPO/releases/$RELEASE_ID")
-    python3 - "$RECHECK_JSON" "$RELEASE_ID" "$TAG" <<'PY'
+    python3 - "$RECHECK_JSON" "$RELEASE_ID" "$TAG" "$RELEASE_DRAFT" <<'PY'
 import json, sys
 data = json.loads(sys.argv[1])
-rid, tag = int(sys.argv[2]), sys.argv[3]
-if data.get('id') != rid or data.get('tag_name') != tag:
-    sys.exit(f"❌ Release {rid} changed while awaiting confirmation (got id={data.get('id')!r}, tag={data.get('tag_name')!r}); aborting")
+rid, tag, expected_draft = int(sys.argv[2]), sys.argv[3], sys.argv[4]
+actual_draft = bool(data.get('draft', False))
+expected_draft_bool = (expected_draft == 'true')
+if data.get('id') != rid or data.get('tag_name') != tag or actual_draft != expected_draft_bool:
+    sys.exit(
+        f"❌ Release {rid} changed while awaiting confirmation "
+        f"(expected id={rid}, tag={tag}, draft={expected_draft_bool}; "
+        f"got id={data.get('id')!r}, tag={data.get('tag_name')!r}, draft={actual_draft!r}); aborting"
+    )
 PY
+fi
+
+if [ "$HAS_REMOTE_TAG" = true ]; then
+    RECHECK_REMOTE_OUT=$(git ls-remote --tags origin "refs/tags/$TAG" 2>"$GH_ERR_FILE") || {
+        echo "❌ Error: Failed to re-verify remote tag refs/tags/$TAG before deletion:" >&2
+        cat "$GH_ERR_FILE" >&2
+        exit 1
+    }
+    RECHECK_REMOTE_OID=$(printf '%s\n' "$RECHECK_REMOTE_OUT" | awk -v ref="refs/tags/$TAG" '$2 == ref {print $1}' | head -n 1)
+    if [ "$RECHECK_REMOTE_OID" != "$REMOTE_TAG_OID" ]; then
+        echo "❌ Remote tag refs/tags/$TAG changed while awaiting confirmation (expected $REMOTE_TAG_OID, got ${RECHECK_REMOTE_OID:-<absent>}); aborting." >&2
+        exit 1
+    fi
+fi
+
+if [ "$HAS_LOCAL_TAG" = true ]; then
+    RECHECK_LOCAL_OID=$(git rev-parse --verify "refs/tags/$TAG" 2>/dev/null || true)
+    if [ "$RECHECK_LOCAL_OID" != "$LOCAL_TAG_OID" ]; then
+        echo "❌ Local tag refs/tags/$TAG changed while awaiting confirmation (expected $LOCAL_TAG_OID, got ${RECHECK_LOCAL_OID:-<absent>}); aborting." >&2
+        exit 1
+    fi
+fi
+
+if [ "$HAS_GH_RELEASE" = true ]; then
+    echo "🗑️  Deleting verified GitHub Release id=$RELEASE_ID (draft=$RELEASE_DRAFT) on $TARGET_REPO..."
     gh api -X DELETE "repos/$TARGET_REPO/releases/$RELEASE_ID"
     echo "   ✅ GitHub Release id=$RELEASE_ID deleted."
 else

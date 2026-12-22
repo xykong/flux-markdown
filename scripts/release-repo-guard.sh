@@ -33,39 +33,52 @@ PY
 }
 
 verify_origin_matches_target_repo() {
+    local expected_repo="${1:-$TARGET_REPO}"
+    local repo_dir="${2:-}"
     local fetch_url fetch_repo expected_lower push_urls_raw push_url push_repo push_count
-    fetch_url=$(git remote get-url origin 2>/dev/null) || {
-        echo "❌ Error: git remote 'origin' is not configured." >&2
-        return 1
-    }
-    push_urls_raw=$(git remote get-url --push --all origin 2>/dev/null) || {
-        echo "❌ Error: git push URL for remote 'origin' is not configured." >&2
-        return 1
-    }
+    if [ -n "$repo_dir" ]; then
+        fetch_url=$(git -C "$repo_dir" remote get-url origin 2>/dev/null) || {
+            echo "❌ Error: git remote 'origin' is not configured in $repo_dir." >&2
+            return 1
+        }
+        push_urls_raw=$(git -C "$repo_dir" remote get-url --push --all origin 2>/dev/null) || {
+            echo "❌ Error: git push URL for remote 'origin' is not configured in $repo_dir." >&2
+            return 1
+        }
+    else
+        fetch_url=$(git remote get-url origin 2>/dev/null) || {
+            echo "❌ Error: git remote 'origin' is not configured." >&2
+            return 1
+        }
+        push_urls_raw=$(git remote get-url --push --all origin 2>/dev/null) || {
+            echo "❌ Error: git push URL for remote 'origin' is not configured." >&2
+            return 1
+        }
+    fi
 
     fetch_repo=$(_extract_github_owner_repo "$fetch_url" 2>/dev/null || true)
-    expected_lower=$(printf '%s' "$TARGET_REPO" | tr '[:upper:]' '[:lower:]')
+    expected_lower=$(printf '%s' "$expected_repo" | tr '[:upper:]' '[:lower:]')
 
     if [ "$(printf '%s' "$fetch_repo" | tr '[:upper:]' '[:lower:]')" != "$expected_lower" ]; then
-        echo "❌ Error: origin fetch URL ($fetch_url) does not match target repository $TARGET_REPO." >&2
+        echo "❌ Error: origin fetch URL ($fetch_url) does not match target repository $expected_repo." >&2
         return 1
     fi
 
-    # Expand ALL effective push URLs and reject multiple targets or any mismatched target (P2-05).
+    # Expand ALL effective push URLs and reject multiple targets or any mismatched target (P2-05, B5-14).
     push_count=0
     while IFS= read -r push_url; do
         [ -n "$push_url" ] || continue
         push_count=$((push_count + 1))
         push_repo=$(_extract_github_owner_repo "$push_url" 2>/dev/null || true)
         if [ "$(printf '%s' "$push_repo" | tr '[:upper:]' '[:lower:]')" != "$expected_lower" ]; then
-            echo "❌ Error: origin push URL ($push_url) does not match target repository $TARGET_REPO." >&2
+            echo "❌ Error: origin push URL ($push_url) does not match target repository $expected_repo." >&2
             return 1
         fi
     done <<EOF
 $push_urls_raw
 EOF
     if [ "$push_count" -ne 1 ]; then
-        echo "❌ Error: origin must resolve to exactly 1 push URL matching $TARGET_REPO (found $push_count)." >&2
+        echo "❌ Error: origin must resolve to exactly 1 push URL matching $expected_repo (found $push_count)." >&2
         return 1
     fi
 }

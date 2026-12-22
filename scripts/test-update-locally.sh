@@ -257,8 +257,9 @@ PY
 )
 
 # If the source bundle includes Sparkle.framework, run an in-process Objective-C check against
-# Sparkle's own SUAppcastItem / SUStandardVersionComparator via dlopen (no Headers required) so we
-# prove the bundled Sparkle.framework itself parses the HTTP feed and selects the candidate (P2-07).
+# Sparkle's own SUAppcastItem / SUStandardVersionComparator via dlopen (no Headers required) to
+# verify item construction, version ordering, and minimumSystemVersion compatibility (including a
+# negative control for an incompatible minimumSystemVersion) (P2-07, B5-12).
 SPARKLE_BIN="$SOURCE_APP/Contents/Frameworks/Sparkle.framework/Sparkle"
 if [ -f "$SPARKLE_BIN" ] && [ -x /usr/bin/clang ]; then
     SPARKLE_PROBE_SRC="$WORK_DIR/sparkle_probe.m"
@@ -270,6 +271,7 @@ if [ -f "$SPARKLE_BIN" ] && [ -x /usr/bin/clang ]; then
 @protocol FluxSUAppcastItem <NSObject>
 @property (nonatomic, copy, readonly) NSString *versionString;
 @property (nonatomic, copy, readonly) NSString *displayVersionString;
+@property (nonatomic, copy, readonly, nullable) NSString *minimumSystemVersion;
 @property (nonatomic, readonly, nullable) NSURL *fileURL;
 - (nullable instancetype)initWithDictionary:(NSDictionary *)dict
                               relativeToURL:(nullable NSURL *)appcastURL
@@ -307,21 +309,23 @@ int main(int argc, const char *argv[]) {
         NSString *encURLStr = [[enc attributeForName:@"url"] stringValue];
         NSString *verStr = [[[item elementsForName:@"sparkle:version"] firstObject] stringValue];
         NSString *shortVer = [[[item elementsForName:@"sparkle:shortVersionString"] firstObject] stringValue];
+        NSString *minSysVer = [[[item elementsForName:@"sparkle:minimumSystemVersion"] firstObject] stringValue];
         NSString *edSig = [[enc attributeForName:@"sparkle:edSignature"] stringValue];
         NSString *length = [[enc attributeForName:@"length"] stringValue];
-        NSDictionary *dict = @{
+        NSMutableDictionary *dict = [@{
             @"title": [[[item elementsForName:@"title"] firstObject] stringValue] ?: @"",
             @"sparkle:version": verStr ?: @"",
             @"sparkle:shortVersionString": shortVer ?: @"",
             @"enclosure": @{
                 @"url": encURLStr ?: @"",
-                @"sparkle:version": verStr ?: @"",
-                @"sparkle:shortVersionString": shortVer ?: @"",
                 @"sparkle:edSignature": edSig ?: @"",
                 @"length": length ?: @"",
                 @"type": @"application/octet-stream",
             },
-        };
+        } mutableCopy];
+        if (minSysVer.length > 0) {
+            dict[@"sparkle:minimumSystemVersion"] = minSysVer;
+        }
         NSString *errMsg = nil;
         id<FluxSUAppcastItem> parsed = [[itemCls alloc] initWithDictionary:dict
                                                              relativeToURL:[NSURL URLWithString:feedURLStr]
@@ -339,13 +343,39 @@ int main(int argc, const char *argv[]) {
             fprintf(stderr, "Sparkle did not consider candidate newer than old build\n");
             return 1;
         }
+        NSOperatingSystemVersion osVer = [[NSProcessInfo processInfo] operatingSystemVersion];
+        NSString *currentOS = [NSString stringWithFormat:@"%ld.%ld.%ld",
+            (long)osVer.majorVersion, (long)osVer.minorVersion, (long)osVer.patchVersion];
+        if (minSysVer.length > 0) {
+            if (![parsed.minimumSystemVersion isEqualToString:minSysVer]) {
+                fprintf(stderr, "Sparkle minimumSystemVersion mismatch: %s\n", [parsed.minimumSystemVersion UTF8String]);
+                return 1;
+            }
+            if ([cmp compareVersion:parsed.minimumSystemVersion toVersion:currentOS] == NSOrderedDescending) {
+                fprintf(stderr, "Candidate minimumSystemVersion %s exceeds current macOS %s\n",
+                    [parsed.minimumSystemVersion UTF8String], [currentOS UTF8String]);
+                return 1;
+            }
+        }
+        // Negative control: an item requiring macOS 99.0 must be detected as incompatible with current macOS (B5-12).
+        NSMutableDictionary *incompatDict = [dict mutableCopy];
+        incompatDict[@"sparkle:minimumSystemVersion"] = @"99.0";
+        NSString *incompatErr = nil;
+        id<FluxSUAppcastItem> incompatItem = [[itemCls alloc] initWithDictionary:incompatDict
+                                                                   relativeToURL:[NSURL URLWithString:feedURLStr]
+                                                                   failureReason:&incompatErr];
+        if (!incompatItem || ![incompatItem.minimumSystemVersion isEqualToString:@"99.0"] ||
+            [cmp compareVersion:incompatItem.minimumSystemVersion toVersion:currentOS] != NSOrderedDescending) {
+            fprintf(stderr, "Negative control failed: minimumSystemVersion=99.0 was not rejected as incompatible\n");
+            return 1;
+        }
         return 0;
     }
 }
 OBJC
     /usr/bin/clang -fobjc-arc -framework Foundation "$SPARKLE_PROBE_SRC" -o "$SPARKLE_PROBE_BIN"
     "$SPARKLE_PROBE_BIN" "$SPARKLE_BIN" "$APPCAST_FEED_URI" "$OLD_BUILD" "$ORIG_VERSION"
-    echo "✅ Real Sparkle.framework SUAppcastItem parsed loopback HTTP feed and selected v$ORIG_VERSION"
+    echo "✅ Sparkle.framework SUAppcastItem constructed item & SUStandardVersionComparator verified v$ORIG_VERSION ordering + minimumSystemVersion compatibility (live Sparkle UI upgrade not executed)"
     rm -f "$SPARKLE_PROBE_SRC" "$SPARKLE_PROBE_BIN"
 fi
 

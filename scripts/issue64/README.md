@@ -1,10 +1,24 @@
 # Issue 64 production end-to-end checks
 
-Run from the repository with installed renderer dependencies, Xcode command-line tools and a macOS desktop session:
+Run from the repository with installed renderer dependencies, Xcode command-line tools and a macOS desktop session.
+
+### Non-interactive product evidence (default background window policy)
+
+To validate the built application's CLI export and resource closure without requiring foreground window focus or a secondary display:
 
 ```sh
-scripts/test-issue64-math.sh
+scripts/test-issue64-product-export.sh /path/to/FluxMarkdown.app /tmp/new-issue64-export-evidence
 ```
+
+### Full suite (including interactive keyboard/focus checks)
+
+By default, `TestWindowPolicy` uses `secondary-background` (`allowsFocus == false`), which intentionally blocks focus-dependent interactive cases with `blocked-environment` so unattended runs never steal focus. To run the complete end-to-end suite including interactive keyboard cases locally, attach a secondary display (or explicitly opt into foreground policy on an unlocked desktop session) and pass `FLUX_TEST_WINDOW_POLICY=secondary-foreground`:
+
+```sh
+FLUX_TEST_WINDOW_POLICY=secondary-foreground scripts/test-issue64-math.sh
+```
+
+Running `scripts/test-issue64-math.sh` without overriding `FLUX_TEST_WINDOW_POLICY` still runs and retains all non-interactive checks before reporting `blocked-environment` and exiting non-zero at the first focus-dependent interactive case.
 
 The command verifies every original attachment file against its recorded hash, runs the renderer tests/build and complete native WebKit suite, and executes the unmodified corpus with real math/diagram engines. It derives a valid mathematical document by removing only the intentional unknown-command line and including the original MathML. It verifies matrix/cases structure, Chinese text, reference targets, failed-export rejection and recovery.
 

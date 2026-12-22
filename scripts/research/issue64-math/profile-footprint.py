@@ -58,14 +58,19 @@ with (out / 'monitor.log').open('w') as log:
         print(out)
     finally:
         if monitor.poll() is None:
-            # Stop the owned probe before its monitor, so no child workload is orphaned.
-            identity_file = out / 'process-identity.json'
-            if identity_file.exists():
-                import os
-                import signal
-                try:
-                    os.kill(json.loads(identity_file.read_text())['probePid'], signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+            # Signal monitor-memory.py with SIGTERM first; its signal handler cleanly terminates,
+            # waits, and reaps the child probe even when process-identity.json was never written (B5-31).
             monitor.terminate()
-            monitor.wait(timeout=10)
+            try:
+                monitor.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                identity_file = out / 'process-identity.json'
+                if identity_file.exists():
+                    import os
+                    import signal
+                    try:
+                        os.kill(json.loads(identity_file.read_text())['probePid'], signal.SIGKILL)
+                    except (OSError, KeyError, ValueError):
+                        pass
+                monitor.kill()
+                monitor.wait(timeout=5)

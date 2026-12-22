@@ -15,6 +15,39 @@ function assertPositiveInt(value, label) {
   return value;
 }
 
+const MAX_TIMELINE_PAGES = 20;
+
+async function findReviewDismissalActor({ github, owner, repo, prNumber, reviewId }) {
+  if (typeof github.rest.issues?.listEventsForTimeline !== 'function') {
+    return null;
+  }
+  let dismissalActor = null;
+  try {
+    // Paginate through all timeline pages (bounded at MAX_TIMELINE_PAGES) so dismissal events
+    // beyond the first 100 timeline items are still located accurately (B5-22).
+    for (let page = 1; page <= MAX_TIMELINE_PAGES; page++) {
+      const { data: timeline } = await github.rest.issues.listEventsForTimeline({
+        owner,
+        repo,
+        issue_number: prNumber,
+        per_page: 100,
+        page,
+      });
+      if (!Array.isArray(timeline) || timeline.length === 0) break;
+      for (const ev of timeline) {
+        if (ev?.event === 'review_dismissed' && ev?.dismissed_review?.review_id === reviewId && ev?.actor?.login) {
+          dismissalActor = ev.actor.login;
+        }
+      }
+      if (timeline.length < 100) break;
+    }
+  } catch {
+    // Leave dismissalActor unset when authoritative timeline lookup is unavailable.
+    return null;
+  }
+  return dismissalActor;
+}
+
 /**
  * Bind an untrusted workflow_run review artifact to trusted GitHub run metadata and authoritative API objects.
  * Never forwards unverified reviewer identities, review states, or arbitrary off-repo URLs.
@@ -80,27 +113,9 @@ async function resolveTrustedReviewEvent({ run, event, expectedRepo, github }) {
       }
       const reviewAuthor = review.user?.login || 'GitHub';
       const isDismissed = action === 'dismissed' || String(review.state || '').toUpperCase() === 'DISMISSED';
-      let dismissalActor = null;
-      if (isDismissed && typeof github.rest.issues?.listEventsForTimeline === 'function') {
-        try {
-          const { data: timeline } = await github.rest.issues.listEventsForTimeline({
-            owner,
-            repo,
-            issue_number: prNumber,
-            per_page: 100,
-          });
-          if (Array.isArray(timeline)) {
-            const match = [...timeline].reverse().find(
-              ev => ev?.event === 'review_dismissed' && ev?.dismissed_review?.review_id === reviewId && ev?.actor?.login
-            );
-            if (match?.actor?.login) {
-              dismissalActor = match.actor.login;
-            }
-          }
-        } catch {
-          // Leave dismissalActor unset when authoritative timeline lookup is unavailable.
-        }
-      }
+      const dismissalActor = isDismissed
+        ? await findReviewDismissalActor({ github, owner, repo, prNumber, reviewId })
+        : null;
       return {
         eventName: 'pull_request_review',
         payload: {
@@ -120,27 +135,9 @@ async function resolveTrustedReviewEvent({ run, event, expectedRepo, github }) {
     } catch (err) {
       if (err?.status !== 404) throw err;
       const isDismissed = action === 'dismissed';
-      let dismissalActor = null;
-      if (isDismissed && typeof github.rest.issues?.listEventsForTimeline === 'function') {
-        try {
-          const { data: timeline } = await github.rest.issues.listEventsForTimeline({
-            owner,
-            repo,
-            issue_number: prNumber,
-            per_page: 100,
-          });
-          if (Array.isArray(timeline)) {
-            const match = [...timeline].reverse().find(
-              ev => ev?.event === 'review_dismissed' && ev?.dismissed_review?.review_id === reviewId && ev?.actor?.login
-            );
-            if (match?.actor?.login) {
-              dismissalActor = match.actor.login;
-            }
-          }
-        } catch {
-          // Leave dismissalActor unset when authoritative timeline lookup is unavailable.
-        }
-      }
+      const dismissalActor = isDismissed
+        ? await findReviewDismissalActor({ github, owner, repo, prNumber, reviewId })
+        : null;
       return {
         eventName: 'pull_request_review',
         payload: {

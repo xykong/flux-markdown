@@ -4,6 +4,37 @@ const path = require('node:path');
 
 const clean = value => String(value || '').replace(/</g, '＜').replace(/>/g, '＞');
 const metadata = issue => JSON.stringify([issue.title, issue.state, issue.state_reason, issue.labels.map(l => l.name).sort()]);
+const ISO8601_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function parseCanonicalMetadataCursor(rawJson) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new Error('Invalid JSON in metadata legacy_cursor.');
+  }
+  if (!Array.isArray(parsed) || parsed.length !== 4) {
+    throw new Error('Invalid metadata legacy_cursor schema: expected 4-element array [title, state, state_reason, labels].');
+  }
+  const [title, issueState, stateReason, labels] = parsed;
+  if (typeof title !== 'string' || typeof issueState !== 'string' || !issueState) {
+    throw new Error('Invalid metadata legacy_cursor: title and state must be strings.');
+  }
+  if (stateReason !== null && typeof stateReason !== 'string') {
+    throw new Error('Invalid metadata legacy_cursor: state_reason must be string or null.');
+  }
+  if (!Array.isArray(labels) || !labels.every(item => typeof item === 'string')) {
+    throw new Error('Invalid metadata legacy_cursor: labels must be an array of strings.');
+  }
+  return JSON.stringify([title, issueState, stateReason, [...labels].sort()]);
+}
+
+function validateIsoTimestamp(value, target) {
+  if (!ISO8601_RE.test(value) || Number.isNaN(Date.parse(value))) {
+    throw new Error(`Invalid ISO-8601 updated_at timestamp (${value}) in legacy_cursor for ${target}.`);
+  }
+  return value;
+}
 
 function writeFileAtomic(file, content) {
   const dir = path.dirname(file);
@@ -78,10 +109,7 @@ function resolvePendingIfRequested(state, issue, comments, save, resolvePending,
           `Invalid legacy_cursor for ${target}: expected '${prefix}<updated_at>' or 'deleted:${commentId}'.`
         );
       }
-      const confirmedUpdatedAt = cursor.slice(prefix.length).trim();
-      if (!confirmedUpdatedAt) {
-        throw new Error(`Empty updated_at in legacy_cursor for ${target}.`);
-      }
+      const confirmedUpdatedAt = validateIsoTimestamp(cursor.slice(prefix.length).trim(), target);
       if (!state.comments || typeof state.comments !== 'object') state.comments = {};
       state.comments[commentId] = confirmedUpdatedAt;
       delete state.pending;
@@ -102,12 +130,7 @@ function resolvePendingIfRequested(state, issue, comments, save, resolvePending,
     if (!cursor.startsWith(metaPrefix) || cursor.length <= metaPrefix.length) {
       throw new Error(`Invalid legacy_cursor for metadata record ${target}: expected 'metadata:<json>'.`);
     }
-    const confirmedMeta = cursor.slice(metaPrefix.length);
-    try {
-      JSON.parse(confirmedMeta);
-    } catch {
-      throw new Error(`Invalid JSON in metadata legacy_cursor for ${target}.`);
-    }
+    const confirmedMeta = parseCanonicalMetadataCursor(cursor.slice(metaPrefix.length));
     state.metadata = confirmedMeta;
     delete state.pending;
     save();

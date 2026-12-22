@@ -353,53 +353,115 @@ final class WindowSizePersistenceTests: XCTestCase {
         )
     }
 
-    // MARK: - Window Resize Intent Tests
+    // MARK: - Window Resize Intent Tests (B5-39: drive real PreviewViewController resize notifications)
 
-    func testWindowResizeIntent_OnlySavesWithMatchingStartAndEnd() {
-        // This test verifies the concept that we only save if we saw
-        // a matching willStartLiveResize for the same window
-
-        let window1 = NSWindow()
-        let window2 = NSWindow()
-
-        // Simulate seeing start for window1
-        let window1Id = ObjectIdentifier(window1)
-        var seenStartForWindow: ObjectIdentifier? = window1Id
-
-        // End event for window1 should be allowed to save
-        let endWindow1Id = ObjectIdentifier(window1)
-        let shouldSave1 = (seenStartForWindow == endWindow1Id)
-        XCTAssertTrue(shouldSave1, "Should save when start and end match")
-
-        // End event for window2 should NOT be allowed to save
-        let endWindow2Id = ObjectIdentifier(window2)
-        let shouldSave2 = (seenStartForWindow == endWindow2Id)
-        XCTAssertFalse(shouldSave2, "Should NOT save when start and end don't match")
-
-        // No start event should NOT allow save
-        seenStartForWindow = nil
-        let shouldSave3 = (seenStartForWindow != nil)
-        XCTAssertFalse(shouldSave3, "Should NOT save when no start event seen")
+    private func makeIsolatedPreviewControllerForResize(
+        label: String
+    ) throws -> (PreviewViewController, AppearancePreference, () -> Void) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("win-resize-\(label)-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let suite = "com.fluxmarkdown.test.winresize.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let prefs = AppearancePreference(
+            sharedStore: SharedPreferenceStore(fileURL: dir.appendingPathComponent("prefs.plist")),
+            localStore: defaults,
+            migrateFromAppGroup: false,
+            history: nil
+        )
+        prefs.applyLocalLanguage = { _ in }
+        prefs.applyObservedLanguage = { _ in }
+        let prevProvider = PreviewViewController.defaultAppearancePreferencesProvider
+        let prevBoot = PreviewViewController.localizationBootstrapper
+        PreviewViewController.defaultAppearancePreferencesProvider = { prefs }
+        PreviewViewController.localizationBootstrapper = { _ in }
+        let controller = PreviewViewController()
+        let cleanup = {
+            controller.viewWillDisappear()
+            PreviewViewController.defaultAppearancePreferencesProvider = prevProvider
+            PreviewViewController.localizationBootstrapper = prevBoot
+            UserDefaults().removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        return (controller, prefs, cleanup)
     }
 
-    func testWindowResizeIntent_ResetsAfterMismatch() {
-        // If we see an end event without a matching start,
-        // we should reset the flag to prevent false positives
+    func testWindowResizeIntent_OnlySavesWithMatchingStartAndEnd() throws {
+        let (controller, prefs, cleanup) = try makeIsolatedPreviewControllerForResize(label: "match")
+        defer { cleanup() }
 
-        var seenStartForWindow: ObjectIdentifier? = ObjectIdentifier(NSWindow())
+        let initialSize = prefs.quickLookSize
+        let window1 = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 920, height: 740),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let window2 = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 880, height: 660),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        defer { window1.orderOut(nil); window2.orderOut(nil) }
 
-        // Simulate mismatched end event (different window)
-        let mismatchedEndId = ObjectIdentifier(NSWindow())
-        if seenStartForWindow != mismatchedEndId {
-            seenStartForWindow = nil  // Reset
-        }
+        window1.contentView = controller.view
+        controller.enableResizeTrackingForTesting()
+        controller.view.frame = NSRect(x: 0, y: 0, width: 920, height: 740)
+        controller.viewDidLayout()
 
-        XCTAssertNil(seenStartForWindow, "Flag should reset after mismatched end event")
+        // 1. End notification WITHOUT any prior start on window1 must NOT save.
+        NotificationCenter.default.post(name: NSWindow.didEndLiveResizeNotification, object: window1)
+        XCTAssertEqual(prefs.quickLookSize, initialSize, "End without start must not persist quickLookSize")
 
-        // Subsequent end events should also be rejected
-        let anotherEndId = ObjectIdentifier(NSWindow())
-        let shouldSave = (seenStartForWindow == anotherEndId)
-        XCTAssertFalse(shouldSave, "Should NOT save after flag reset")
+        // 2. Start on foreign window2 followed by end on window1 must NOT save.
+        NotificationCenter.default.post(name: NSWindow.willStartLiveResizeNotification, object: window2)
+        NotificationCenter.default.post(name: NSWindow.didEndLiveResizeNotification, object: window1)
+        XCTAssertEqual(prefs.quickLookSize, initialSize, "Foreign window start must not arm window1 save")
+
+        // 3. Matching start + end on window1 DOES persist the updated current size!
+        controller.view.frame = NSRect(x: 0, y: 0, width: 980, height: 760)
+        controller.viewDidLayout()
+        NotificationCenter.default.post(name: NSWindow.willStartLiveResizeNotification, object: window1)
+        NotificationCenter.default.post(name: NSWindow.didEndLiveResizeNotification, object: window1)
+        XCTAssertEqual(prefs.quickLookSize, CGSize(width: 980, height: 760), "Matching start + end on owned window must persist quickLookSize")
+    }
+
+    func testWindowResizeIntent_ResetsAfterMismatch() throws {
+        let (controller, prefs, cleanup) = try makeIsolatedPreviewControllerForResize(label: "reset")
+        defer { cleanup() }
+
+        let window1 = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 940, height: 720),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let window2 = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 860, height: 640),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        defer { window1.orderOut(nil); window2.orderOut(nil) }
+
+        window1.contentView = controller.view
+        controller.enableResizeTrackingForTesting()
+        controller.view.frame = NSRect(x: 0, y: 0, width: 940, height: 720)
+        controller.viewDidLayout()
+
+        // Valid paired resize saves 940x720 AND resets sawLiveResizeStartForWindow to nil.
+        NotificationCenter.default.post(name: NSWindow.willStartLiveResizeNotification, object: window1)
+        NotificationCenter.default.post(name: NSWindow.didEndLiveResizeNotification, object: window1)
+        XCTAssertEqual(prefs.quickLookSize, CGSize(width: 940, height: 720))
+
+        // Foreign window notifications and a subsequent unpaired end after programmatic resize must NOT overwrite 940x720!
+        controller.view.frame = NSRect(x: 0, y: 0, width: 1080, height: 820)
+        controller.viewDidLayout()
+        NotificationCenter.default.post(name: NSWindow.willStartLiveResizeNotification, object: window2)
+        NotificationCenter.default.post(name: NSWindow.didEndLiveResizeNotification, object: window2)
+        NotificationCenter.default.post(name: NSWindow.didEndLiveResizeNotification, object: window1)
+        XCTAssertEqual(prefs.quickLookSize, CGSize(width: 940, height: 720), "Unpaired end event after reset must not save new size")
     }
 
     func testWindowResizeTracking_RejectsFullScreenTransition() {
@@ -546,10 +608,15 @@ final class WindowSizePersistenceTests: XCTestCase {
         let localDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         let sharedStore = SharedPreferenceStore(fileURL: dir.appendingPathComponent("shared.plist"))
         let pref = AppearancePreference(sharedStore: sharedStore, localStore: localDefaults, migrateFromAppGroup: false, history: nil)
+        pref.applyLocalLanguage = { _ in }
+        pref.applyObservedLanguage = { _ in }
         let previousProvider = PreviewViewController.defaultAppearancePreferencesProvider
+        let previousBootstrapper = PreviewViewController.localizationBootstrapper
         PreviewViewController.defaultAppearancePreferencesProvider = { pref }
+        PreviewViewController.localizationBootstrapper = { _ in }
         return (pref, {
             PreviewViewController.defaultAppearancePreferencesProvider = previousProvider
+            PreviewViewController.localizationBootstrapper = previousBootstrapper
             UserDefaults().removePersistentDomain(forName: suiteName)
             try? FileManager.default.removeItem(at: dir)
         })

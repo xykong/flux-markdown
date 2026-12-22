@@ -303,7 +303,10 @@ final class Round4HostAppTests: XCTestCase {
         let jobB = try FeedbackAttachmentJob.prepare(draftB, zip: zipB, expectedZipSHA256: try XCTUnwrap(draftB.attachmentZipSHA256))
         XCTAssertNotEqual(jobA.key, jobB.key)
 
-        let controller = FeedbackFollowUpController(file: dir.appendingPathComponent("fu.json"))
+        let suite = "Round4HostAppTests.h05.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let controller = FeedbackFollowUpController(file: dir.appendingPathComponent("fu.json"), defaults: defaults)
         controller.attachmentClientProvider = { self.makeIsolatedClient() }
         controller.deleteAttachmentJob(jobA)
         try await Task.sleep(nanoseconds: 150_000_000)
@@ -743,7 +746,14 @@ final class Round4HostAppTests: XCTestCase {
     @MainActor
     func testH23CopyLinkClearsMatchingGlobalStatusOnSuccessOrDismissWithoutErasingUnrelatedStatus() throws {
         let dir = try makeTempDir("h23-copy-link")
-        let controller = FeedbackFollowUpController(file: dir.appendingPathComponent("fu.json"))
+        let suite = "Round4HostAppTests.h23.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let controller = FeedbackFollowUpController(
+            file: dir.appendingPathComponent("fu.json"),
+            defaults: defaults,
+            attachmentJobsProvider: { [] }
+        )
         let replyURL = URL(string: "https://github.com/xykong/flux-markdown/issues/77#issuecomment-1")!
 
         XCTAssertFalse(controller.copyReplyLink(replyURL, forItemID: "r1", writer: { _ in false }))

@@ -96,9 +96,11 @@ jobs:
                 throw new Error(`Responses API returned non-completed status: ${data.status}`);
               }
               // Extract assistant output_text across multi-item Responses payloads (e.g. leading
-              // reasoning items without `content`), explicitly rejecting refusals or missing text (P2-15).
+              // reasoning items without `content`), concatenating parts within each assistant message
+              // directly without injecting newlines, and failing closed on ANY refusal or conflicting
+              // classification payload (P2-15, B5-21).
               const outputItems = Array.isArray(data.output) ? data.output : [];
-              const textChunks = [];
+              const messageTexts = [];
               const refusals = [];
               for (const item of outputItems) {
                 if (!item || typeof item !== 'object') continue;
@@ -108,30 +110,48 @@ jobs:
                   throw new Error(`Assistant message item has non-completed status: ${item.status}`);
                 }
                 if (!Array.isArray(item.content)) continue;
+                let msgText = '';
                 for (const part of item.content) {
                   if (!part || typeof part !== 'object') continue;
                   if (part.type === 'refusal') {
                     refusals.push(String(part.refusal || 'refused'));
-                  } else if ((!part.type || part.type === 'output_text') && typeof part.text === 'string' && part.text.trim()) {
-                    textChunks.push(part.text.trim());
+                  } else if ((!part.type || part.type === 'output_text') && typeof part.text === 'string') {
+                    msgText += part.text;
                   }
                 }
-              }
-              if (textChunks.length === 0 && typeof data.output_text === 'string' && data.output_text.trim()) {
-                textChunks.push(data.output_text.trim());
-              }
-              if (textChunks.length === 0) {
-                if (refusals.length > 0) {
-                  throw new Error(`AI refused classification: ${refusals.join('; ')}`);
+                const trimmedMsg = msgText.trim();
+                if (trimmedMsg) {
+                  messageTexts.push(trimmedMsg);
                 }
+              }
+              if (refusals.length > 0) {
+                throw new Error(`AI refused classification: ${refusals.join('; ')}`);
+              }
+              if (messageTexts.length === 0 && typeof data.output_text === 'string' && data.output_text.trim()) {
+                messageTexts.push(data.output_text.trim());
+              }
+              if (messageTexts.length === 0) {
                 throw new Error('No assistant output_text found in Responses API payload');
               }
-              const content = textChunks.join('\n').trim();
-              console.log('AI response:', content);
 
-              const jsonMatch = content.match(/\{[\s\S]*\}/);
-              if (!jsonMatch) throw new Error('No JSON in response: ' + content);
-              classification = JSON.parse(jsonMatch[0]);
+              const parseClassificationPayload = (text) => {
+                const jsonMatch = text.match(/\{[\s\S]*\}/);
+                if (!jsonMatch) throw new Error('No JSON in response: ' + text);
+                return JSON.parse(jsonMatch[0]);
+              };
+              const canonicalize = (obj) => JSON.stringify({
+                type: typeof obj?.type === 'string' ? obj.type : null,
+                components: Array.isArray(obj?.components) ? [...obj.components].sort() : [],
+                platforms: Array.isArray(obj?.platforms) ? [...obj.platforms].sort() : [],
+              });
+
+              const parsedCandidates = messageTexts.map(parseClassificationPayload);
+              const firstCanonical = canonicalize(parsedCandidates[0]);
+              if (parsedCandidates.some(c => canonicalize(c) !== firstCanonical)) {
+                throw new Error('Conflicting classification payloads across assistant messages; skipping labeling');
+              }
+              classification = parsedCandidates[0];
+              console.log('AI response:', messageTexts[0]);
             } catch (err) {
               console.error('AI classification failed:', err.message);
               return;

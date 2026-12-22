@@ -4,6 +4,41 @@ import XCTest
 
 @MainActor
 final class QuickLookSearchTests: XCTestCase {
+    private var isolatedPrefDir: URL?
+    private var isolatedPrefSuite: String?
+    private var previousPrefsProvider: (() -> AppearancePreference)?
+    private var previousBootstrapper: ((String) -> Void)?
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ql-search-pref-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let suite = "com.fluxmarkdown.test.qlsearch.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let pref = AppearancePreference(
+            sharedStore: SharedPreferenceStore(fileURL: dir.appendingPathComponent("prefs.plist")),
+            localStore: defaults,
+            migrateFromAppGroup: false,
+            history: nil
+        )
+        pref.applyLocalLanguage = { _ in }
+        pref.applyObservedLanguage = { _ in }
+        isolatedPrefDir = dir
+        isolatedPrefSuite = suite
+        previousPrefsProvider = PreviewViewController.defaultAppearancePreferencesProvider
+        previousBootstrapper = PreviewViewController.localizationBootstrapper
+        PreviewViewController.defaultAppearancePreferencesProvider = { pref }
+        PreviewViewController.localizationBootstrapper = { _ in }
+    }
+
+    override func tearDownWithError() throws {
+        if let prev = previousPrefsProvider { PreviewViewController.defaultAppearancePreferencesProvider = prev }
+        if let prevBoot = previousBootstrapper { PreviewViewController.localizationBootstrapper = prevBoot }
+        if let suite = isolatedPrefSuite { UserDefaults().removePersistentDomain(forName: suite) }
+        if let dir = isolatedPrefDir { try? FileManager.default.removeItem(at: dir) }
+        try super.tearDownWithError()
+    }
+
     private final class OpenRecorder { var urls: [URL] = [] }
     private final class RecordingWebView: InteractiveWebView {
         var scripts: [String] = []

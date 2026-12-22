@@ -4,6 +4,43 @@ import XCTest
 
 @MainActor
 final class QuickLookLifecycleSecurityTests: XCTestCase {
+    private var isolatedPrefDir: URL?
+    private var isolatedPrefSuite: String?
+    private var previousPrefsProvider: (() -> AppearancePreference)?
+    private var previousBootstrapper: ((String) -> Void)?
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        // B5-36: Isolate both defaultAppearancePreferencesProvider and localizationBootstrapper
+        // BEFORE any PreviewViewController construction so real home preferences and AppleLanguages are untouched.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ql-lifecycle-pref-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let suite = "com.fluxmarkdown.test.qllifecycle.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let pref = AppearancePreference(
+            sharedStore: SharedPreferenceStore(fileURL: dir.appendingPathComponent("prefs.plist")),
+            localStore: defaults,
+            migrateFromAppGroup: false,
+            history: nil
+        )
+        pref.applyLocalLanguage = { _ in }
+        pref.applyObservedLanguage = { _ in }
+        isolatedPrefDir = dir
+        isolatedPrefSuite = suite
+        previousPrefsProvider = PreviewViewController.defaultAppearancePreferencesProvider
+        previousBootstrapper = PreviewViewController.localizationBootstrapper
+        PreviewViewController.defaultAppearancePreferencesProvider = { pref }
+        PreviewViewController.localizationBootstrapper = { _ in }
+    }
+
+    override func tearDownWithError() throws {
+        if let prev = previousPrefsProvider { PreviewViewController.defaultAppearancePreferencesProvider = prev }
+        if let prevBoot = previousBootstrapper { PreviewViewController.localizationBootstrapper = prevBoot }
+        if let suite = isolatedPrefSuite { UserDefaults().removePersistentDomain(forName: suite) }
+        if let dir = isolatedPrefDir { try? FileManager.default.removeItem(at: dir) }
+        try super.tearDownWithError()
+    }
+
     private func projectRoot() -> URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

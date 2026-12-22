@@ -558,8 +558,41 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
     private func makePreviewController(
         prefs: AppearancePreference? = nil
     ) -> (PreviewViewController, R4RecordingWebView) {
+        // B5-36: Inject BOTH isolated defaultAppearancePreferencesProvider AND no-op localizationBootstrapper
+        // BEFORE constructing PreviewViewController so AppearancePreference.shared and UserDefaults.standard["AppleLanguages"]
+        // are NEVER touched during construction!
+        let prevProvider = PreviewViewController.defaultAppearancePreferencesProvider
+        let prevBoot = PreviewViewController.localizationBootstrapper
+        let resolvedPrefs: AppearancePreference
+        if let prefs {
+            resolvedPrefs = prefs
+        } else {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("r4-ql-pref-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let suite = "com.fluxmarkdown.test.r4.makevc.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            let isolated = AppearancePreference(
+                sharedStore: SharedPreferenceStore(fileURL: dir.appendingPathComponent("prefs.plist")),
+                localStore: defaults,
+                migrateFromAppGroup: false,
+                history: nil
+            )
+            isolated.applyLocalLanguage = { _ in }
+            isolated.applyObservedLanguage = { _ in }
+            addTeardownBlock {
+                UserDefaults().removePersistentDomain(forName: suite)
+                try? FileManager.default.removeItem(at: dir)
+            }
+            resolvedPrefs = isolated
+        }
+        PreviewViewController.defaultAppearancePreferencesProvider = { resolvedPrefs }
+        PreviewViewController.localizationBootstrapper = { _ in }
+        defer {
+            PreviewViewController.defaultAppearancePreferencesProvider = prevProvider
+            PreviewViewController.localizationBootstrapper = prevBoot
+        }
+
         let controller = PreviewViewController(nibName: nil, bundle: nil)
-        if let prefs { controller.appearancePreferences = prefs }
         controller.view = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         let webView = R4RecordingWebView(frame: controller.view.bounds, configuration: WKWebViewConfiguration())
         controller.webView = webView

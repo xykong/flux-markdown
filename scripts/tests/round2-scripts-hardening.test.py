@@ -380,6 +380,7 @@ exit 99
             (repo / 'scripts/homebrew').mkdir(parents=True)
             (repo / 'build/artifacts').mkdir(parents=True)
             shutil.copy(ROOT / 'scripts/update-homebrew-cask.sh', repo / 'scripts/update-homebrew-cask.sh')
+            shutil.copy(ROOT / 'scripts/release-repo-guard.sh', repo / 'scripts/release-repo-guard.sh')
             shutil.copy(ROOT / 'scripts/homebrew/flux-markdown-installer.rb.in', repo / 'scripts/homebrew/flux-markdown-installer.rb.in')
             (repo / '.version').write_text('1.2.3\n')
             (repo / 'build/artifacts/FluxMarkdown.dmg').write_bytes(b'not-a-dmg')
@@ -399,7 +400,7 @@ exit 99
             res = subprocess.run(
                 ['/bin/bash', 'scripts/update-homebrew-cask.sh'],
                 cwd=repo,
-                env=dict(os.environ, HOMEBREW_TAP_DIR=str(tap)),
+                env=dict(os.environ, HOMEBREW_TAP_DIR=str(tap), FLUX_ALLOW_LOCAL_TAP_ORIGIN='1'),
                 capture_output=True, text=True
             )
             self.assertNotEqual(res.returncode, 0)
@@ -407,13 +408,36 @@ exit 99
             self.assertEqual((tap / 'Casks/flux-markdown.rb').read_text(), 'original-tap\n')
             self.assertEqual((tap / 'Drafts/flux-markdown-official.rb').read_text(), 'original-official\n')
 
-            # On master, missing official draft must fail!
+            # B5-14: On master without FLUX_ALLOW_LOCAL_TAP_ORIGIN=1, mismatched or dual tap push URLs MUST be rejected!
             subprocess.run(['git', 'branch', '-m', 'master'], cwd=tap, check=True)
+            subprocess.run(['git', 'remote', 'add', 'origin', 'https://github.com/wrong/homebrew-tap.git'], cwd=tap, check=True)
+            res_wrong_origin = subprocess.run(
+                ['/bin/bash', 'scripts/update-homebrew-cask.sh'],
+                cwd=repo,
+                env=dict(os.environ, HOMEBREW_TAP_DIR=str(tap)),
+                capture_output=True, text=True
+            )
+            self.assertNotEqual(res_wrong_origin.returncode, 0)
+            self.assertIn('xykong/homebrew-tap', res_wrong_origin.stderr)
+
+            subprocess.run(['git', 'remote', 'set-url', 'origin', 'https://github.com/xykong/homebrew-tap.git'], cwd=tap, check=True)
+            subprocess.run(['git', 'config', '--add', 'remote.origin.pushurl', 'https://github.com/xykong/homebrew-tap.git'], cwd=tap, check=True)
+            subprocess.run(['git', 'config', '--add', 'remote.origin.pushurl', 'https://github.com/other/mirror-tap.git'], cwd=tap, check=True)
+            res_dual_push = subprocess.run(
+                ['/bin/bash', 'scripts/update-homebrew-cask.sh'],
+                cwd=repo,
+                env=dict(os.environ, HOMEBREW_TAP_DIR=str(tap)),
+                capture_output=True, text=True
+            )
+            self.assertNotEqual(res_dual_push.returncode, 0)
+            self.assertIn('origin push URL', res_dual_push.stderr)
+
+            # On master, missing official draft must fail!
             (tap / 'Drafts/flux-markdown-official.rb').unlink()
             res2 = subprocess.run(
                 ['/bin/bash', 'scripts/update-homebrew-cask.sh'],
                 cwd=repo,
-                env=dict(os.environ, HOMEBREW_TAP_DIR=str(tap)),
+                env=dict(os.environ, HOMEBREW_TAP_DIR=str(tap), FLUX_ALLOW_LOCAL_TAP_ORIGIN='1'),
                 capture_output=True, text=True
             )
             self.assertNotEqual(res2.returncode, 0)
@@ -424,7 +448,7 @@ exit 99
                 res_arg = subprocess.run(
                     ['/bin/bash', 'scripts/update-homebrew-cask.sh', *bad_args],
                     cwd=repo,
-                    env=dict(os.environ, HOMEBREW_TAP_DIR=str(tap)),
+                    env=dict(os.environ, HOMEBREW_TAP_DIR=str(tap), FLUX_ALLOW_LOCAL_TAP_ORIGIN='1'),
                     capture_output=True, text=True
                 )
                 self.assertEqual(res_arg.returncode, 2, f'Args {bad_args} must fail with exit 2: {res_arg.stderr}')
@@ -441,6 +465,7 @@ exit 99
             (repo / 'scripts/homebrew').mkdir(parents=True)
             (repo / 'build/artifacts').mkdir(parents=True)
             shutil.copy(ROOT / 'scripts/update-homebrew-cask.sh', repo / 'scripts/update-homebrew-cask.sh')
+            shutil.copy(ROOT / 'scripts/release-repo-guard.sh', repo / 'scripts/release-repo-guard.sh')
             shutil.copy(ROOT / 'scripts/homebrew/flux-markdown-installer.rb.in', repo / 'scripts/homebrew/flux-markdown-installer.rb.in')
             (repo / '.version').write_text('1.2.3\n')
 
@@ -494,7 +519,7 @@ exit 99
             subprocess.run(['git', 'push', '-u', 'origin', 'master'], cwd=tap, check=True, capture_output=True)
 
             # P3-11: Explicit empty version argument ("") must be rejected (not silently fall back to .version).
-            env = dict(os.environ, HOMEBREW_TAP_DIR=str(tap), CI='1')
+            env = dict(os.environ, HOMEBREW_TAP_DIR=str(tap), CI='1', FLUX_ALLOW_LOCAL_TAP_ORIGIN='1')
             r_empty = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', ''], cwd=repo, env=env, capture_output=True, text=True)
             self.assertNotEqual(r_empty.returncode, 0)
             r_dup_empty = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '', '1.2.3'], cwd=repo, env=env, capture_output=True, text=True)
@@ -892,6 +917,202 @@ exit 99
         parent_doc = (ROOT / 'Tests/fixtures/images/parent-link-test.md').read_text(encoding='utf-8')
         self.assertIn('../test-image.png', parent_doc)
         self.assertTrue((ROOT / 'Tests/fixtures/images' / '../test-image.png').resolve().is_file())
+
+    def test_round5_scripts_regressions(self):
+        import re
+
+        # B5-11: OpenSSL operational/I/O error (rc=2) returns exit 2 (NOT exit 1 VERIFICATION_RESULT=INVALID).
+        with tempfile.TemporaryDirectory(prefix='flux-b511-') as d:
+            tmp = Path(d)
+            payload = tmp / 'payload.bin'
+            payload.write_bytes(b'hello-world')
+            fake_ossl = tmp / 'openssl'
+            fake_ossl.write_text(
+                '#!/bin/bash\n'
+                'if [ "$1" = "version" ]; then echo "OpenSSL 3.2.0"; exit 0; fi\n'
+                'in_file=""\n'
+                'prev=""\n'
+                'for arg in "$@"; do\n'
+                '  if [ "$prev" = "-in" ]; then in_file="$arg"; fi\n'
+                '  prev="$arg"\n'
+                'done\n'
+                'case "$in_file" in\n'
+                '  *rfc8032-v2.bin)\n'
+                '    sig_file=""\n'
+                '    p=""\n'
+                '    for arg in "$@"; do\n'
+                '      if [ "$p" = "-sigfile" ]; then sig_file="$arg"; fi\n'
+                '      p="$arg"\n'
+                '    done\n'
+                '    first_byte=$(od -An -tx1 -N1 "$sig_file" | tr -d " \\n")\n'
+                '    if [ "$first_byte" = "92" ]; then echo "Signature Verified Successfully"; exit 0; fi\n'
+                '    echo "Signature Verification Failure" >&2; exit 1;;\n'
+                '  *)\n'
+                '    echo "Error reading payload: Input/output error" >&2; exit 2;;\n'
+                'esac\n',
+                encoding='utf-8',
+            )
+            fake_ossl.chmod(0o755)
+            r_io = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/verify-ed25519.py'), '--backend', 'openssl', '--openssl', str(fake_ossl),
+                 str(payload), 'A' * 86 + '==', 'B' * 43 + '='],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_io.returncode, 2, r_io.stdout + r_io.stderr)
+            self.assertNotIn('VERIFICATION_RESULT=INVALID', r_io.stderr)
+
+        # B5-17 & B5-18: release.sh changelog extractor rejects duplicate Unreleased & internal-only + nested sub-bullets.
+        rel_sh = (ROOT / 'scripts/release.sh').read_text(encoding='utf-8')
+        m_rel = re.search(
+            r'python3 - "\$CHANGELOG_FILE" "\$NEW_FULL_VERSION" "\$DATE_STR" "\$TEMP_CHANGELOG" > "\$TMP_NOTES" <<\'PY\'\n(.*?)\nPY',
+            rel_sh, re.S,
+        )
+        self.assertIsNotNone(m_rel)
+        with tempfile.TemporaryDirectory(prefix='flux-b517-') as d:
+            tmp = Path(d)
+            dup = tmp / 'dup.md'
+            dup.write_text('## [Unreleased]\n- User fix\n\n## [Unreleased]\n- Other\n', encoding='utf-8')
+            r_dup = subprocess.run([sys.executable, '-c', m_rel.group(1), str(dup), '2.0.1', '2026-12-22', str(tmp / 'out1.md')], capture_output=True, text=True)
+            self.assertNotEqual(r_dup.returncode, 0)
+            self.assertIn('exactly 1', r_dup.stderr)
+
+            internal_only = tmp / 'internal.md'
+            internal_only.write_text('## [Unreleased]\n- **Build**: internal\n  - Internal detail\n', encoding='utf-8')
+            r_int = subprocess.run([sys.executable, '-c', m_rel.group(1), str(internal_only), '2.0.1', '2026-12-22', str(tmp / 'out2.md')], capture_output=True, text=True)
+            self.assertNotEqual(r_int.returncode, 0, f'Internal bullet with nested sub-bullet must fail: {r_int.stdout}')
+
+            mixed = tmp / 'mixed.md'
+            mixed.write_text('## [Unreleased]\n- **Build**: internal\n  - Secret child\n- **Fix**: visible change\n', encoding='utf-8')
+            r_mix = subprocess.run([sys.executable, '-c', m_rel.group(1), str(mixed), '2.0.1', '2026-12-22', str(tmp / 'out3.md')], capture_output=True, text=True)
+            self.assertEqual(r_mix.returncode, 0, r_mix.stderr)
+            self.assertNotIn('Secret child', r_mix.stdout)
+            self.assertIn('visible change', r_mix.stdout)
+
+        # B5-25 & B5-26: check-links.sh block-aware scanner (blockquote ref-def, indented/bq-fenced code, ATX heading isolation, HTML entities).
+        with tempfile.TemporaryDirectory(prefix='flux-b525-') as d:
+            tmp = Path(d)
+            (tmp / 'a&b.md').write_text('# Target\n', encoding='utf-8')
+            ok_doc = tmp / 'ok.md'
+            ok_doc.write_text(
+                'Entity links: [amp](a&amp;b.md) and [num](a&#38;b.md#sec)\n\n'
+                '    [indented](missing-indented.md)\n\n'
+                '> ```markdown\n'
+                '> [fenced-in-bq](missing-bq-fence.md)\n'
+                '> ```\n',
+                encoding='utf-8',
+            )
+            r_ok = subprocess.run(['/bin/bash', str(ROOT / 'scripts/check-links.sh'), str(ok_doc)], capture_output=True, text=True)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+
+            bq_ref = tmp / 'bq-ref.md'
+            bq_ref.write_text('> [x][id]\n>\n> [id]: missing-in-bq.md\n', encoding='utf-8')
+            r_bq = subprocess.run(['/bin/bash', str(ROOT / 'scripts/check-links.sh'), str(bq_ref)], capture_output=True, text=True)
+            self.assertEqual(r_bq.returncode, 1, 'Broken ref-def inside blockquote must fail check-links.sh')
+
+            atx_doc = tmp / 'atx.md'
+            atx_doc.write_text('Paragraph with orphan ` backtick\n# Heading [broken](missing-heading.md) `\n', encoding='utf-8')
+            r_atx = subprocess.run(['/bin/bash', str(ROOT / 'scripts/check-links.sh'), str(atx_doc)], capture_output=True, text=True)
+            self.assertEqual(r_atx.returncode, 1, 'Orphan backtick must not swallow link in following ATX heading')
+
+        # B5-27: verify_truncation.sh exits non-zero when log stream & qlmanage fail.
+        with tempfile.TemporaryDirectory(prefix='flux-b527-') as d:
+            tmp = Path(d)
+            doc = tmp / 'large.md'
+            doc.write_text('# large\n', encoding='utf-8')
+            fail_tool = tmp / 'fail33'
+            fail_tool.write_text('#!/bin/bash\nexit 33\n', encoding='utf-8')
+            fail_tool.chmod(0o755)
+            r_trunc = subprocess.run(
+                ['/bin/bash', str(ROOT / 'scripts/verify_truncation.sh'), str(doc)],
+                env=dict(os.environ, FLUX_LOG_BIN=str(fail_tool), FLUX_QLMANAGE_BIN=str(fail_tool)),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(r_trunc.returncode, 0)
+
+        # B5-28, B5-29, B5-30, B5-31: monitor-memory.py locking, lstart failure race, zero-sample rejection, SIGTERM reaping.
+        with tempfile.TemporaryDirectory(prefix='flux-b528-') as d:
+            tmp = Path(d)
+            mock_bin = tmp / 'bin'
+            mock_bin.mkdir()
+            ps_lstart_fail = mock_bin / 'ps'
+            ps_lstart_fail.write_text(
+                '#!/bin/bash\n'
+                'if [ "$1" = "-p" ]; then exit 1; fi\n'
+                'echo "999999 4096 S /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent"\n',
+                encoding='utf-8',
+            )
+            ps_lstart_fail.chmod(0o755)
+            probe37 = tmp / 'probe37'
+            probe37.write_text('#!/bin/bash\necho "PROBE_WEB_CONTENT_PID 999999" >&2\nexit 37\n', encoding='utf-8')
+            probe37.chmod(0o755)
+            out29 = tmp / 'out29'
+            r29 = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/research/issue64-math/monitor-memory.py'), str(probe37), str(out29)],
+                env=dict(os.environ, PATH=f'{mock_bin}:{os.environ["PATH"]}'),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r29.returncode, 37, r29.stdout + r29.stderr)
+            s29 = json.loads((out29 / 'samples.json').read_text(encoding='utf-8'))
+            self.assertEqual(s29['exit'], 37)
+            self.assertFalse(s29['identityVerified'])
+
+            ps_empty = tmp / 'bin-empty'
+            ps_empty.mkdir()
+            (ps_empty / 'ps').write_text('#!/bin/bash\nexit 0\n', encoding='utf-8')
+            (ps_empty / 'ps').chmod(0o755)
+            probe0 = tmp / 'probe0'
+            probe0.write_text('#!/bin/bash\necho "PROBE_WEB_CONTENT_PID 888888" >&2\nexit 0\n', encoding='utf-8')
+            probe0.chmod(0o755)
+            out30 = tmp / 'out30'
+            r30 = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/research/issue64-math/monitor-memory.py'), str(probe0), str(out30)],
+                env=dict(os.environ, PATH=f'{ps_empty}:{os.environ["PATH"]}'),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(r30.returncode, 0, 'Zero live samples + unverified identity must fail non-zero')
+            s30 = json.loads((out30 / 'samples.json').read_text(encoding='utf-8'))
+            self.assertFalse(s30['identityVerified'])
+
+            import signal, time
+            out31 = tmp / 'out31'
+            marker31 = tmp / 'probe-started'
+            orphan_done = tmp / 'orphan-completed'
+            slow_probe = tmp / 'slow-probe'
+            slow_probe.write_text(
+                f'#!/bin/bash\n'
+                f'touch "{marker31}"\n'
+                f'sleep 10\n'
+                f'touch "{orphan_done}"\n',
+                encoding='utf-8',
+            )
+            slow_probe.chmod(0o755)
+            mon = subprocess.Popen(
+                [sys.executable, str(ROOT / 'scripts/research/issue64-math/monitor-memory.py'), str(slow_probe), str(out31)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                dl = time.time() + 10
+                while not marker31.exists() and time.time() < dl:
+                    time.sleep(0.05)
+                self.assertTrue(marker31.exists())
+                mon.send_signal(signal.SIGTERM)
+                mon.communicate(timeout=10)
+            finally:
+                if mon.poll() is None:
+                    mon.kill()
+                    mon.wait(timeout=5)
+            time.sleep(0.2)
+            self.assertFalse(orphan_done.exists(), 'Probe child must be terminated when monitor receives SIGTERM')
+
+        # B5-32 & B5-33: No acceptance `assert` statements in build-review-packet.py, benchmark-production.sh, compare.py, compare.sh!
+        for rel in (
+            'scripts/issue64/build-review-packet.py',
+            'scripts/research/issue64-math/benchmark-production.sh',
+            'scripts/research/issue64-math/compare.py',
+            'scripts/research/issue64-math/compare.sh',
+        ):
+            txt = (ROOT / rel).read_text(encoding='utf-8')
+            self.assertNotIn('assert ', txt, f'{rel} must not use assert (stripped under PYTHONOPTIMIZE=1)')
 
 
 if __name__ == '__main__':

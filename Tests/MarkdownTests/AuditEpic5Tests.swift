@@ -30,7 +30,29 @@ final class AuditEpic5Tests: XCTestCase {
     }
 
     @MainActor
-    func testPreviewViewControllerDeallocatesCleanlyAfterCleanup() {
+    func testPreviewViewControllerDeallocatesCleanlyAfterCleanup() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("audit5-pref-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let suite = "com.fluxmarkdown.test.audit5.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let pref = AppearancePreference(
+            sharedStore: SharedPreferenceStore(fileURL: dir.appendingPathComponent("prefs.plist")),
+            localStore: defaults,
+            migrateFromAppGroup: false,
+            history: nil
+        )
+        pref.applyLocalLanguage = { _ in }
+        pref.applyObservedLanguage = { _ in }
+        let prevPrefs = PreviewViewController.defaultAppearancePreferencesProvider
+        let prevBoot = PreviewViewController.localizationBootstrapper
+        PreviewViewController.defaultAppearancePreferencesProvider = { pref }
+        PreviewViewController.localizationBootstrapper = { _ in }
+        defer {
+            PreviewViewController.defaultAppearancePreferencesProvider = prevPrefs
+            PreviewViewController.localizationBootstrapper = prevBoot
+            UserDefaults().removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
         weak var weakController: PreviewViewController?
         autoreleasepool {
             let controller = PreviewViewController()

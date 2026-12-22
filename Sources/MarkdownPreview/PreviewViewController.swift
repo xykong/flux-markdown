@@ -477,6 +477,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private static let compactHeightThreshold: CGFloat = 500
     
     private var keyDownEventMonitor: Any?
+    var eventMonitorInstaller: (NSEvent.EventTypeMask, @escaping (NSEvent) -> NSEvent?) -> Any? = { mask, handler in
+        NSEvent.addLocalMonitorForEvents(matching: mask, handler: handler)
+    }
+    var eventMonitorRemover: (Any) -> Void = { NSEvent.removeMonitor($0) }
     
     private var activeReadToken: Int?
     private var isFileReadInFlight: Bool { activeReadToken != nil }
@@ -680,7 +684,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     private func installKeyDownMonitorIfNeeded() {
         guard keyDownEventMonitor == nil else { return }
-        keyDownEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        keyDownEventMonitor = eventMonitorInstaller(.keyDown) { [weak self] event in
             os_log("🔵 Local event monitor triggered", log: self?.logger ?? .default, type: .debug)
             guard let self else { return event }
             return self.handleMonitoredKeyDownEvent(event)
@@ -1017,7 +1021,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         pendingResume = nil
         toastPresenter.dismiss()
         if let keyDownEventMonitor {
-            NSEvent.removeMonitor(keyDownEventMonitor)
+            eventMonitorRemover(keyDownEventMonitor)
             self.keyDownEventMonitor = nil
         }
         
@@ -1074,7 +1078,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         saveSizeWorkItem?.cancel()
         resizeTrackingWorkItem?.cancel()
         if let keyDownEventMonitor {
-            NSEvent.removeMonitor(keyDownEventMonitor)
+            eventMonitorRemover(keyDownEventMonitor)
             self.keyDownEventMonitor = nil
         }
     }
@@ -2636,6 +2640,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
         resizeTrackingWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: item)
+    }
+
+    /// Enables live-resize tracking immediately in unit tests without sleeping 2 seconds (B5-39).
+    internal func enableResizeTrackingForTesting() {
+        resizeTrackingWorkItem?.cancel()
+        resizeTrackingWorkItem = nil
+        isResizeTrackingEnabled = true
     }
     
     private func setupWindowResizeObservers() {

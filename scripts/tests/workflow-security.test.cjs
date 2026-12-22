@@ -714,3 +714,113 @@ test('feishu-upstream-watch workflow verifies exact-key pending & committed cach
   assert.equal(verifyCommitted.with['restore-keys'], undefined, 'verify-committed-save must NOT use restore-keys');
   assert.match(String(verifyCommitted.with.key), /-committed$/);
 });
+
+test('B5-20: label-merged-pr ignores 4-space indented code and fences inside HTML comments', async () => {
+  const wf = parseWorkflowYaml('label-merged-pr.yml');
+  const step = wf.jobs['mark-pending-release-on-merge'].steps[0];
+  const script = step.with.script;
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runScript = new AsyncFunction('github', 'context', 'core', script);
+
+  const labeled = [];
+  const github = {
+    rest: {
+      issues: {
+        get: async ({ issue_number }) => ({ data: { number: issue_number, labels: [] } }),
+        addLabels: async ({ issue_number, labels }) => { labeled.push({ issue_number, labels }); },
+      },
+    },
+  };
+  const context = {
+    repo: { owner: 'xykong', repo: 'flux-markdown' },
+    payload: {
+      repository: { default_branch: 'master' },
+      pull_request: {
+        number: 200,
+        merged: true,
+        base: { ref: 'master' },
+        body: '    Fixes #51\r\n\r\n<!--\r\n~~~\r\n-->\r\nFixes #52\r\n',
+      },
+    },
+  };
+  await runScript(github, context, { setFailed: (m) => { throw new Error(m); } });
+  assert.deepEqual(labeled, [{ issue_number: 52, labels: ['pending-release'] }]);
+});
+
+test('B5-21: classify-issues joins split output_text parts without newlines and fails closed on mixed refusal', async () => {
+  const wf = parseWorkflowYaml('classify-issues.yml');
+  const step = wf.jobs['classify-issue'].steps[0];
+  const script = step.with.script;
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runScript = new AsyncFunction('github', 'context', 'core', 'fetch', 'process', script);
+
+  const makeEnv = (title, body) => ({
+    env: {
+      AZURE_OPENAI_ENDPOINT: 'https://example.invalid/responses',
+      AZURE_OPENAI_API_KEY: 'key',
+      ISSUE_TITLE: title,
+      ISSUE_BODY: body,
+    },
+  });
+  const context = { repo: { owner: 'xykong', repo: 'flux-markdown' }, payload: { issue: { number: 301 } } };
+
+  // 1. Split JSON token ("bu" + "g") across output_text parts joins cleanly without inserting \n!
+  const splitLabels = [];
+  const splitGithub = {
+    rest: {
+      issues: {
+        get: async () => ({ data: { title: 'Crash', body: 'Repro', labels: [] } }),
+        listLabelsForRepo: () => {},
+        addLabels: async ({ labels }) => { splitLabels.push(...labels); },
+      },
+    },
+    paginate: async () => [{ name: 'bug' }, { name: 'renderer' }],
+  };
+  const splitFetch = async () => ({
+    ok: true,
+    json: async () => ({
+      status: 'completed',
+      output: [{
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [
+          { type: 'output_text', text: '{"type":"bu' },
+          { type: 'output_text', text: 'g","components":["renderer"],"platforms":[]}' },
+        ],
+      }],
+    }),
+  });
+  await runScript(splitGithub, context, {}, splitFetch, makeEnv('Crash', 'Repro'));
+  assert.deepEqual(splitLabels, ['bug', 'renderer']);
+
+  // 2. Mixed refusal + output_text fails closed and applies ZERO labels!
+  const refusalLabels = [];
+  const refusalGithub = {
+    rest: {
+      issues: {
+        get: async () => ({ data: { title: 'Crash', body: 'Repro', labels: [] } }),
+        listLabelsForRepo: () => {},
+        addLabels: async ({ labels }) => { refusalLabels.push(...labels); },
+      },
+    },
+    paginate: async () => [{ name: 'bug' }],
+  };
+  const refusalFetch = async () => ({
+    ok: true,
+    json: async () => ({
+      status: 'completed',
+      output: [{
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [
+          { type: 'refusal', refusal: 'policy refusal' },
+          { type: 'output_text', text: '{"type":"bug","components":[],"platforms":[]}' },
+        ],
+      }],
+    }),
+  });
+  await runScript(refusalGithub, context, {}, refusalFetch, makeEnv('Crash', 'Repro'));
+  assert.deepEqual(refusalLabels, [], 'Mixed refusal + output_text must fail closed with zero labels');
+});

@@ -9,7 +9,8 @@ import json, math, sys
 results = json.load(open(sys.argv[1]))
 for count in ['100', '1000']:
     samples = sorted(results[count]['samples'])
-    assert len(samples) == 30
+    if len(samples) != 30:
+        raise SystemExit(f'Expected 30 samples for count={count}, got {len(samples)}')
     print(count, 'items p50/p95 ms:', samples[14], samples[math.ceil(.95 * len(samples)) - 1], 'DOM bytes:', results[count]['domBytes'])
 PY
 printf 'Production benchmark evidence: %s\n' "$MATH_BENCH"

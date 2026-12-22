@@ -119,6 +119,81 @@ class MacPortsExportTests(unittest.TestCase):
             self.assertIn(f"size {len(b'new-tarball-payload')}", updated_pf)
             self.assertNotIn("0000000000000000000000000000000000000000", updated_pf)
 
+    def test_b5_15_fresh_tarball_removed_and_failed_backup_rollback_preserved(self):
+        # B5-15: (1) On fresh generation (no prior tarball), Portfile replace failure deletes the newly created tarball.
+        #        (2) On overwrite where rollback os.replace ALSO fails, the backup file is preserved and reported!
+        script = (ROOT / "scripts/create_macports_tarball.sh").read_text(encoding="utf-8")
+        pattern = r'python3 - "\$STAGED_TARBALL" "\$TARBALL_PATH" "\$VERSION" "\$PORTFILE" <<\'PYEOF\'\n(.*?)\nPYEOF'
+        block = re.findall(pattern, script, re.DOTALL)[0]
+        with tempfile.TemporaryDirectory(prefix="flux-mp-b515-") as d:
+            tmp = Path(d)
+            staged = tmp / "staged.tar.gz"
+            staged.write_bytes(b"fresh-tarball-bytes")
+            portfile = tmp / "Portfile"
+            portfile.write_text(
+                "github.setup xykong flux-markdown 1.0.1 v\n"
+                "checksums rmd160 0000000000000000000000000000000000000000 \\\n"
+                " sha256 0000000000000000000000000000000000000000000000000000000000000000 \\\n"
+                " size 123\n",
+                encoding="utf-8",
+            )
+            # 1. Fresh tarball (no pre-existing final_tar): fail 2nd os.replace (Portfile) -> fresh tarball MUST be unlinked!
+            fresh_tar = tmp / "out1/FluxMarkdown-1.0.2-macports-source.tar.gz"
+            fault1 = tmp / "fault1"
+            fault1.mkdir()
+            (fault1 / "sitecustomize.py").write_text(
+                "import os\n"
+                "_orig = os.replace\n"
+                "_n = 0\n"
+                "def _r(src, dst):\n"
+                "    global _n\n"
+                "    _n += 1\n"
+                "    if _n == 2:\n"
+                "        raise OSError('Simulated Portfile swap failure')\n"
+                "    return _orig(src, dst)\n"
+                "os.replace = _r\n",
+                encoding="utf-8",
+            )
+            r1 = subprocess.run(
+                ["python3", "-", str(staged), str(fresh_tar), "1.0.2", str(portfile)],
+                input=block,
+                env=dict(os.environ, PYTHONPATH=str(fault1)),
+                text=True, capture_output=True,
+            )
+            self.assertNotEqual(r1.returncode, 0)
+            self.assertFalse(fresh_tar.exists(), "Newly created tarball must be unlinked when Portfile swap fails")
+
+            # 2. Pre-existing tarball where BOTH 2nd replace (Portfile) AND 3rd replace (rollback) fail -> backup preserved!
+            existing_tar = tmp / "out2/FluxMarkdown-1.0.2-macports-source.tar.gz"
+            existing_tar.parent.mkdir(parents=True)
+            existing_tar.write_bytes(b"precious-old-tarball")
+            fault2 = tmp / "fault2"
+            fault2.mkdir()
+            (fault2 / "sitecustomize.py").write_text(
+                "import os\n"
+                "_orig = os.replace\n"
+                "_n = 0\n"
+                "def _r(src, dst):\n"
+                "    global _n\n"
+                "    _n += 1\n"
+                "    if _n >= 2:\n"
+                "        raise OSError('Simulated swap and rollback failure')\n"
+                "    return _orig(src, dst)\n"
+                "os.replace = _r\n",
+                encoding="utf-8",
+            )
+            r2 = subprocess.run(
+                ["python3", "-", str(staged), str(existing_tar), "1.0.2", str(portfile)],
+                input=block,
+                env=dict(os.environ, PYTHONPATH=str(fault2)),
+                text=True, capture_output=True,
+            )
+            self.assertNotEqual(r2.returncode, 0)
+            self.assertIn("backup preserved at:", r2.stderr)
+            backups = list(existing_tar.parent.glob("*.bak.*"))
+            self.assertEqual(len(backups), 1, f"Backup tarball must be preserved when rollback fails: {backups}")
+            self.assertEqual(backups[0].read_bytes(), b"precious-old-tarball")
+
 
 if __name__ == "__main__":
     unittest.main()

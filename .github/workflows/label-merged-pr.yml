@@ -32,41 +32,146 @@ jobs:
             const prBody = (pr.body || '').replace(/\r\n?/g, '\n');
             const prNumber = pr.number;
 
-            // Strip fenced code blocks line-by-line (supporting CRLF normalized above and CommonMark
-            // closing fences of >= opening length), then HTML comments, inline code spans, and blockquotes (P3-16).
-            const stripFences = (text) => {
+            // Strip Markdown blocks in CommonMark block-lexical order (HTML comments, fenced code blocks,
+            // 4-space/tab indented code blocks, blockquotes, and balanced inline code spans) so fences
+            // inside HTML comments or indented code examples never corrupt block state or mislabel issues (B5-20).
+            const stripInlineCodeSpans = (line) => {
+              let out = '';
+              let i = 0;
+              while (i < line.length) {
+                if (line[i] === '\\' && i + 1 < line.length) {
+                  out += line.slice(i, i + 2);
+                  i += 2;
+                  continue;
+                }
+                if (line[i] === '`') {
+                  let end = i;
+                  while (end < line.length && line[end] === '`') end++;
+                  const len = end - i;
+                  let j = end;
+                  let matched = -1;
+                  while (j < line.length) {
+                    if (line[j] === '`') {
+                      let k = j;
+                      while (k < line.length && line[k] === '`') k++;
+                      if (k - j === len) {
+                        matched = k;
+                        break;
+                      }
+                      j = k;
+                    } else {
+                      j++;
+                    }
+                  }
+                  if (matched !== -1) {
+                    out += ' ';
+                    i = matched;
+                    continue;
+                  }
+                  out += line.slice(i, end);
+                  i = end;
+                  continue;
+                }
+                out += line[i++];
+              }
+              return out;
+            };
+
+            const stripMarkdownNonProse = (text) => {
               const out = [];
               let inFence = false;
               let fenceChar = '';
               let fenceLen = 0;
-              for (const line of text.split('\n')) {
-                if (!inFence) {
-                  const open = line.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
-                  if (open && (open[1][0] === '~' || !open[2].includes('`'))) {
-                    inFence = true;
-                    fenceChar = open[1][0];
-                    fenceLen = open[1].length;
-                    out.push('');
-                    continue;
-                  }
-                  out.push(line);
-                } else {
+              let inHtmlComment = false;
+              let canStartIndentedCode = true;
+              let inIndentedCode = false;
+
+              for (const rawLine of text.split('\n')) {
+                if (inFence) {
                   const closeRe = new RegExp(`^[ ]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
-                  if (closeRe.test(line)) {
+                  if (closeRe.test(rawLine)) {
                     inFence = false;
                     fenceChar = '';
                     fenceLen = 0;
+                    canStartIndentedCode = true;
                   }
                   out.push('');
+                  continue;
                 }
+
+                let line = rawLine;
+                if (inHtmlComment) {
+                  const endIdx = line.indexOf('-->');
+                  if (endIdx === -1) {
+                    out.push('');
+                    continue;
+                  }
+                  inHtmlComment = false;
+                  line = line.slice(endIdx + 3);
+                  canStartIndentedCode = true;
+                  if (!line.trim()) {
+                    out.push('');
+                    continue;
+                  }
+                }
+
+                if (!line.trim()) {
+                  inIndentedCode = false;
+                  canStartIndentedCode = true;
+                  out.push('');
+                  continue;
+                }
+
+                if ((canStartIndentedCode || inIndentedCode) && /^(?: {4}|\t)/.test(line)) {
+                  inIndentedCode = true;
+                  canStartIndentedCode = false;
+                  out.push('');
+                  continue;
+                }
+                inIndentedCode = false;
+
+                if (/^[ ]{0,3}>/.test(line)) {
+                  canStartIndentedCode = true;
+                  out.push('');
+                  continue;
+                }
+
+                const openFence = line.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
+                if (openFence && (openFence[1][0] === '~' || !openFence[2].includes('`'))) {
+                  inFence = true;
+                  fenceChar = openFence[1][0];
+                  fenceLen = openFence[1].length;
+                  canStartIndentedCode = true;
+                  out.push('');
+                  continue;
+                }
+
+                // Strip inline and multiline HTML comments before scanning inline code/links.
+                let cleaned = '';
+                let pos = 0;
+                while (pos < line.length) {
+                  const startIdx = line.indexOf('<!--', pos);
+                  if (startIdx === -1) {
+                    cleaned += line.slice(pos);
+                    break;
+                  }
+                  cleaned += line.slice(pos, startIdx);
+                  const closeIdx = line.indexOf('-->', startIdx + 4);
+                  if (closeIdx === -1) {
+                    inHtmlComment = true;
+                    break;
+                  }
+                  cleaned += ' ';
+                  pos = closeIdx + 3;
+                }
+
+                canStartIndentedCode = !cleaned.trim();
+                out.push(stripInlineCodeSpans(cleaned));
               }
               return out.join('\n');
             };
 
-            const strippedBody = stripFences(prBody)
-              .replace(/<!--[\s\S]*?-->/g, ' ')
-              .replace(/`+[^`\n]*`+/g, ' ')
-              .replace(/^[ ]{0,3}>.*$/gm, '');
+            const strippedBody = stripMarkdownNonProse(prBody);
 
             // Match explicit word-bounded keywords while rejecting preceding negations
             // (e.g., "does not fix #12", "won't close #13", "not resolve #14").

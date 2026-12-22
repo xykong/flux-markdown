@@ -69,6 +69,42 @@ def verify_post_tag_history(tag_commit: str) -> None:
             )
 
 
+def compute_rmd160(payload: bytes) -> str:
+    proc = subprocess.run(['openssl', 'dgst', '-rmd160'], input=payload, capture_output=True)
+    if proc.returncode == 0:
+        tokens = proc.stdout.decode('utf-8', 'replace').strip().split()
+        if tokens and re.fullmatch(r'[0-9a-f]{40}', tokens[-1]):
+            return tokens[-1]
+    err_text = proc.stderr.decode('utf-8', 'replace').strip()
+    err_lower = err_text.lower()
+    if any(tok in err_lower for tok in ('unsupported', 'unknown option', 'invalid digest', 'legacy')):
+        for cmd in (
+            ['openssl', 'dgst', '-provider', 'legacy', '-provider', 'default', '-rmd160'],
+            ['/usr/bin/openssl', 'dgst', '-rmd160'],
+        ):
+            try:
+                fb = subprocess.run(cmd, input=payload, capture_output=True)
+            except OSError:
+                continue
+            if fb.returncode == 0:
+                tokens = fb.stdout.decode('utf-8', 'replace').strip().split()
+                if tokens and re.fullmatch(r'[0-9a-f]{40}', tokens[-1]):
+                    return tokens[-1]
+            err_text = fb.stderr.decode('utf-8', 'replace').strip() or err_text
+    sys.exit(f'Failed to compute RIPEMD-160 digest for MacPorts tarball: {err_text or f"rc={proc.returncode}"}')
+
+
+def strip_tcl_comments(text: str) -> str:
+    out_lines = []
+    for raw_line in text.splitlines():
+        if re.match(r'^\s*#', raw_line):
+            continue
+        # Remove unquoted inline Tcl comments (preceded by semicolon + optional whitespace).
+        cleaned = re.sub(r';\s*#.*$', ';', raw_line)
+        out_lines.append(cleaned)
+    return '\n'.join(out_lines)
+
+
 def build_manifest(version: str) -> dict:
     tag = 'v' + version
     commit = git_text('rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}')
@@ -88,27 +124,36 @@ def build_manifest(version: str) -> dict:
     ]
     tarball_bytes = Path(tarball_path).read_bytes()
     tarball_sha256 = hashlib.sha256(tarball_bytes).hexdigest()
+    tarball_rmd160 = compute_rmd160(tarball_bytes)
     tarball_size = len(tarball_bytes)
 
-    # Verify macports/Portfile matches the prepared tarball version, size, and SHA-256 (P2-11).
+    # Require macports/Portfile to exist and match version, rmd160, sha256, and size exactly once
+    # outside Tcl comments on the exact same tarball bytes (P2-11, B5-16).
     portfile = Path('macports/Portfile')
-    if portfile.is_file():
-        pf_text = portfile.read_text(encoding='utf-8')
-        m_ver = re.search(r'^\s*github\.setup\s+xykong\s+flux-markdown\s+(\S+)\s+v\b', pf_text, re.M)
-        m_sha = re.search(r'\bsha256\s+([0-9a-f]{64})\b', pf_text)
-        m_size = re.search(r'\bsize\s+(\d+)\b', pf_text)
-        if not m_ver or m_ver.group(1) != version:
-            sys.exit(f'macports/Portfile version mismatch: expected {version}, found {m_ver.group(1) if m_ver else None!r}')
-        if not m_sha or m_sha.group(1) != tarball_sha256:
-            sys.exit(f'macports/Portfile sha256 mismatch: expected {tarball_sha256}, found {m_sha.group(1) if m_sha else None!r}')
-        if not m_size or int(m_size.group(1)) != tarball_size:
-            sys.exit(f'macports/Portfile size mismatch: expected {tarball_size}, found {m_size.group(1) if m_size else None!r}')
+    if not portfile.is_file():
+        sys.exit('Missing required macports/Portfile; refusing publication manifest')
+    pf_bytes = portfile.read_bytes()
+    pf_active = strip_tcl_comments(pf_bytes.decode('utf-8'))
+    ver_matches = re.findall(r'^\s*github\.setup\s+xykong\s+flux-markdown\s+(\S+)\s+v\b', pf_active, re.M)
+    rmd_matches = re.findall(r'\brmd160\s+([0-9a-f]+)\b', pf_active)
+    sha_matches = re.findall(r'\bsha256\s+([0-9a-f]+)\b', pf_active)
+    size_matches = re.findall(r'\bsize\s+(\d+)\b', pf_active)
+    if ver_matches != [version]:
+        sys.exit(f'macports/Portfile version mismatch: expected [{version!r}], found {ver_matches!r}')
+    if rmd_matches != [tarball_rmd160]:
+        sys.exit(f'macports/Portfile rmd160 mismatch: expected [{tarball_rmd160!r}], found {rmd_matches!r}')
+    if sha_matches != [tarball_sha256]:
+        sys.exit(f'macports/Portfile sha256 mismatch: expected [{tarball_sha256!r}], found {sha_matches!r}')
+    if [int(s) for s in size_matches] != [tarball_size]:
+        sys.exit(f'macports/Portfile size mismatch: expected [{tarball_size}], found {size_matches!r}')
 
     manifest = {
         'version': version,
         'tag': tag,
         'commit': commit,
         'tag_changelog_sha256': tag_changelog_sha256,
+        'macports_portfile_sha256': hashlib.sha256(pf_bytes).hexdigest(),
+        'macports_tarball_rmd160': tarball_rmd160,
         'sha256': {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in paths},
     }
 

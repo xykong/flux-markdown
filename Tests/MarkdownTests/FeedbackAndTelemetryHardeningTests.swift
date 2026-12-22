@@ -589,12 +589,12 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
 
-        let oldEnabled = UserDefaults.standard.object(forKey: "feedback.followReplies")
-        defer {
-            if let oldEnabled { UserDefaults.standard.set(oldEnabled, forKey: "feedback.followReplies") }
-            else { UserDefaults.standard.removeObject(forKey: "feedback.followReplies") }
-        }
-        UserDefaults.standard.set(true, forKey: "feedback.followReplies")
+        // B5-38: Use an isolated UUID UserDefaults suite and empty attachment jobs provider
+        // so tests never touch UserDefaults.standard or the live FeedbackUploads directory.
+        let suite = "FeedbackHardeningTests.\(UUID().uuidString)"
+        let isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        isolatedDefaults.set(true, forKey: "feedback.followReplies")
 
         let file = root.appendingPathComponent("state.json")
         let base = Date(timeIntervalSince1970: 1_700_000_000)
@@ -627,16 +627,16 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
 
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [IsolatedGitHubProtocol.self]
-        let controller = FeedbackFollowUpController(file: file, session: URLSession(configuration: config))
+        let controller = FeedbackFollowUpController(
+            file: file,
+            session: URLSession(configuration: config),
+            defaults: isolatedDefaults,
+            attachmentJobsProvider: { [] }
+        )
 
         // Delivery-gated notification test: first attempt fails, second succeeds.
         let notifLogKey = "feedback.notifiedReplies"
-        let oldNotif = UserDefaults.standard.object(forKey: notifLogKey)
-        UserDefaults.standard.removeObject(forKey: notifLogKey)
-        defer {
-            if let oldNotif { UserDefaults.standard.set(oldNotif, forKey: notifLogKey) }
-            else { UserDefaults.standard.removeObject(forKey: notifLogKey) }
-        }
+        isolatedDefaults.removeObject(forKey: notifLogKey)
         var shouldFailNotif = true
         var notifAttempts = 0
         controller.notificationAdder = { _, done in
@@ -652,14 +652,14 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
         XCTAssertEqual(controller.unreadCount, 1, "Healthy issue #20 must still receive replies despite discovery & #10 failures")
         try await Task.sleep(nanoseconds: 40_000_000)
         XCTAssertEqual(notifAttempts, 1)
-        XCTAssertFalse((UserDefaults.standard.stringArray(forKey: notifLogKey) ?? []).contains("20:501"))
+        XCTAssertFalse((isolatedDefaults.stringArray(forKey: notifLogKey) ?? []).contains("20:501"))
 
         // Second notification attempt succeeds -> now recorded in dedup log.
         shouldFailNotif = false
         controller.notifyNewReplies()
         try await Task.sleep(nanoseconds: 40_000_000)
         XCTAssertEqual(notifAttempts, 2)
-        XCTAssertTrue((UserDefaults.standard.stringArray(forKey: notifLogKey) ?? []).contains("20:501"))
+        XCTAssertTrue((isolatedDefaults.stringArray(forKey: notifLogKey) ?? []).contains("20:501"))
 
         // Denied authorization sets notificationsDenied flag.
         controller.notificationAuthorizer = { done in done(false, nil) }

@@ -1,9 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/release-repo-guard.sh
+source "$SCRIPT_DIR/release-repo-guard.sh"
+
 VERSION_FILE=".version"
 DMG_PATH="build/artifacts/FluxMarkdown.dmg"
 TAP_DIR="${HOMEBREW_TAP_DIR:-../homebrew-tap}"
+EXPECTED_TAP_REPO="${HOMEBREW_TAP_REPO:-xykong/homebrew-tap}"
 CASK_REL="Casks/flux-markdown.rb"
 OFFICIAL_REL="Drafts/flux-markdown-official.rb"
 CASK_FILE="$TAP_DIR/$CASK_REL"
@@ -76,6 +81,12 @@ TAP_BRANCH=$(git -C "$TAP_DIR" branch --show-current)
 if [ "$TAP_BRANCH" != "master" ]; then
     echo "❌ Error: homebrew-tap must be on branch 'master' (current: '${TAP_BRANCH:-detached}')." >&2
     exit 1
+fi
+
+# Verify tap origin fetch URL AND unique effective push URL match the expected tap repository
+# before modifying files, printing push instructions, or claiming published-tap parity (B5-14).
+if [ "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}" != "1" ]; then
+    verify_origin_matches_target_repo "$EXPECTED_TAP_REPO" "$TAP_DIR"
 fi
 
 for rel in "$CASK_REL" "$OFFICIAL_REL"; do
@@ -171,7 +182,7 @@ echo "🔧 Rendering, validating, and converging BOTH tap cask and official cask
 python3 - "$VERSION" "$SHA256" "$CASK_FILE" "$OFFICIAL_CASK_FILE" <<'PY_CASK'
 from __future__ import annotations
 
-import os, pathlib, re, sys, tempfile
+import os, pathlib, re, signal, stat, sys, tempfile
 
 version, checksum, tap_path_str, official_path_str = sys.argv[1:5]
 expected_download_url = 'https://github.com/xykong/flux-markdown/releases/download/v#{version}/FluxMarkdown.dmg'
@@ -341,11 +352,12 @@ def replace_top_level_metadata(content: str, new_version: str, new_checksum: str
     return "".join(out_lines), v_subs, s_subs
 
 
-def stage_temp_file(path: pathlib.Path, content: str) -> str:
+def stage_temp_bytes(path: pathlib.Path, payload: bytes, mode: int) -> str:
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         return tmp_name
@@ -357,8 +369,8 @@ def stage_temp_file(path: pathlib.Path, content: str) -> str:
         raise
 
 
-def atomic_write(path: pathlib.Path, content: str) -> None:
-    tmp_name = stage_temp_file(path, content)
+def atomic_write_bytes(path: pathlib.Path, payload: bytes, mode: int) -> None:
+    tmp_name = stage_temp_bytes(path, payload, mode)
     try:
         os.replace(tmp_name, path)
     except BaseException:
@@ -373,8 +385,12 @@ expected_tap = template.replace("@VERSION@", version).replace("@SHA256@", checks
 
 tap_path = pathlib.Path(tap_path_str)
 official_path = pathlib.Path(official_path_str)
-original_tap = tap_path.read_text(encoding="utf-8")
-original_official = official_path.read_text(encoding="utf-8")
+original_tap_bytes = tap_path.read_bytes()
+original_official_bytes = official_path.read_bytes()
+original_tap_mode = stat.S_IMODE(tap_path.stat().st_mode)
+original_official_mode = stat.S_IMODE(official_path.stat().st_mode)
+original_tap = original_tap_bytes.decode("utf-8")
+original_official = original_official_bytes.decode("utf-8")
 
 updated_official, v_subs, s_subs = replace_top_level_metadata(original_official, version, checksum)
 if v_subs != 1 or s_subs != 1:
@@ -386,25 +402,53 @@ if v_subs != 1 or s_subs != 1:
 validate_rendered_cask(str(tap_path), expected_tap, role="tap")
 validate_rendered_cask(str(official_path), updated_official, role="official")
 
-need_tap = (original_tap != expected_tap)
-need_official = (updated_official != original_official)
+expected_tap_bytes = expected_tap.encode("utf-8")
+updated_official_bytes = updated_official.encode("utf-8")
+need_tap = (original_tap_bytes != expected_tap_bytes)
+need_official = (updated_official_bytes != original_official_bytes)
 
-# Stage & fsync BOTH temp files before replacing either target; roll back tap if official replace fails (P2-10).
-tap_tmp = stage_temp_file(tap_path, expected_tap) if need_tap else None
-official_tmp = stage_temp_file(official_path, updated_official) if need_official else None
+# Stage & fsync BOTH temp files (preserving exact POSIX file modes) and defer HUP/INT/TERM across
+# the two-file replace/rollback window so neither a signal nor an error leaves split cask files
+# or alters original CRLF bytes/permissions on rollback (P2-10, B5-13).
+tap_tmp = None
+official_tmp = None
 tap_replaced = False
+deferred_sig: list[int] = []
+prev_handlers: dict[int, object] = {}
+
+
+def _defer_signal(signum: int, _frame: object) -> None:
+    if not deferred_sig:
+        deferred_sig.append(signum)
+
+
 try:
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        prev_handlers[sig] = signal.getsignal(sig)
+        signal.signal(sig, _defer_signal)
+
+    tap_tmp = stage_temp_bytes(tap_path, expected_tap_bytes, original_tap_mode) if need_tap else None
+    official_tmp = stage_temp_bytes(official_path, updated_official_bytes, original_official_mode) if need_official else None
+
+    if deferred_sig:
+        raise SystemExit(128 + deferred_sig[0])
+
     if tap_tmp is not None:
         os.replace(tap_tmp, tap_path)
         tap_tmp = None
         tap_replaced = True
+    if deferred_sig and official_tmp is not None:
+        # Interrupted strictly between first and second replace: roll back tap to preserve exact pair consistency.
+        atomic_write_bytes(tap_path, original_tap_bytes, original_tap_mode)
+        tap_replaced = False
+        raise SystemExit(128 + deferred_sig[0])
     if official_tmp is not None:
         os.replace(official_tmp, official_path)
         official_tmp = None
 except BaseException:
     if tap_replaced:
         try:
-            atomic_write(tap_path, original_tap)
+            atomic_write_bytes(tap_path, original_tap_bytes, original_tap_mode)
         except OSError as rollback_err:
             sys.stderr.write(f"⚠️  Failed to roll back {tap_path} after second cask replace failure: {rollback_err}\n")
     raise
@@ -415,6 +459,11 @@ finally:
                 os.unlink(leftover)
             except OSError:
                 pass
+    for sig, handler in prev_handlers.items():
+        signal.signal(sig, handler)
+
+if deferred_sig:
+    raise SystemExit(128 + deferred_sig[0])
 
 if need_tap:
     print(f"✅ Tap cask updated: {tap_path}")

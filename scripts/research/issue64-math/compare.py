@@ -6,13 +6,17 @@ for engine in ['svg','chtml']:
     for i in range(20):
         t=time.monotonic();r=subprocess.run([str(p/'probe-traced'),f'flux-renderer://bundle/{engine}.html?cold=1',str(p),str(p/'compare.js'),str(p/'cases.json'),'25'],capture_output=True,text=True,check=True,timeout=30)
         v=json.loads(r.stdout)
-        assert 'JS: CSP' not in r.stderr
-        assert v['sample']['assistiveCount']==13 and v['sample']['mathCount']==13 and v['sample']['errors']==1
-        assert not any(f['status']=='loading' for f in v['sample']['fontStatus'])
+        if 'JS: CSP' in r.stderr:
+            raise SystemExit(f'Unexpected CSP violation in {engine} cold run {i}')
+        if not (v['sample']['assistiveCount']==13 and v['sample']['mathCount']==13 and v['sample']['errors']==1):
+            raise SystemExit(f'Unexpected math sample counts in {engine} cold run {i}: {v["sample"]!r}')
+        if any(f['status']=='loading' for f in v['sample']['fontStatus']):
+            raise SystemExit(f'Fonts still loading in {engine} cold run {i}: {v["sample"]["fontStatus"]!r}')
         assets=[{'bytes':int(line.split(' ',2)[1]),'url':line.split(' ',2)[2]} for line in r.stderr.splitlines() if line.startswith('ASSET ')]
         cold.append({'startupMs':v['startupMs'],'firstMs':v['firstMs'],'processWallMs':round((time.monotonic()-t)*1000,3)})
     r=subprocess.run([str(p/'probe-traced'),f'flux-renderer://bundle/{engine}.html',str(p),str(p/'compare.js'),str(p/'cases.json'),'175'],capture_output=True,text=True,check=True,timeout=180)
-    assert 'JS: CSP' not in r.stderr
+    if 'JS: CSP' in r.stderr:
+        raise SystemExit(f'Unexpected CSP violation in {engine} warm run')
     v=json.loads(r.stdout)
     out['engines'][engine]={'cold':cold,'firstRequestAssets':assets,'sample':v['sample'],'warm':v['measurements']}
     print(engine,'complete',flush=True)

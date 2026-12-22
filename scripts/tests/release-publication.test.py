@@ -57,7 +57,18 @@ class PublicationTests(unittest.TestCase):
 
         (self.root / 'release_notes_tmp.md').write_text('notes\n')
         (self.root / 'build/artifacts/FluxMarkdown.dmg').write_bytes(b'dmg-bytes')
-        (self.root / 'build/artifacts/FluxMarkdown-1.0.1-macports-source.tar.gz').write_bytes(b'tar-bytes')
+        tar_bytes = b'tar-bytes'
+        (self.root / 'build/artifacts/FluxMarkdown-1.0.1-macports-source.tar.gz').write_bytes(tar_bytes)
+        tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+        tar_rmd = subprocess.check_output(['/usr/bin/openssl', 'dgst', '-rmd160'], input=tar_bytes).decode('utf-8').strip().split()[-1]
+        (self.root / 'macports').mkdir(exist_ok=True)
+        (self.root / 'macports/Portfile').write_text(
+            f'github.setup xykong flux-markdown 1.0.1 v\n'
+            f'checksums rmd160 {tar_rmd} \\\n'
+            f'          sha256 {tar_sha} \\\n'
+            f'          size {len(tar_bytes)}\n',
+            encoding='utf-8',
+        )
         # Generate real versioned & shared release manifests with REAL release-manifest.py!
         subprocess.run([sys.executable, 'scripts/release-manifest.py', 'write'], cwd=self.root, check=True)
 
@@ -525,30 +536,68 @@ raise SystemExit(99)
         check = subprocess.run(['git', 'rev-parse', '--verify', 'refs/tags/v1.0.1'], cwd=self.root, capture_output=True)
         self.assertNotEqual(check.returncode, 0)
 
-    def test_release_manifest_verifies_macports_portfile_version_size_and_sha256(self):
-        # P2-11: Manifest verification must fail if macports/Portfile disagrees with tarball version/size/sha256.
-        import hashlib
+    def test_release_manifest_verifies_macports_portfile_version_rmd160_size_and_sha256(self):
+        # P2-11 & B5-16: Manifest verification requires macports/Portfile to exist and match version, rmd160, sha256, size.
         tar_path = self.root / 'build/artifacts/FluxMarkdown-1.0.1-macports-source.tar.gz'
         tar_bytes = tar_path.read_bytes()
         tar_sha = hashlib.sha256(tar_bytes).hexdigest()
-        pf_dir = self.root / 'macports'
-        pf_dir.mkdir(exist_ok=True)
-        pf = pf_dir / 'Portfile'
-        pf.write_text(
-            f'github.setup xykong flux-markdown 1.0.1 v\n'
-            f'checksums rmd160 {"a" * 40} \\\n'
-            f'          sha256 {tar_sha} \\\n'
-            f'          size {len(tar_bytes)}\n',
-            encoding='utf-8',
-        )
+        tar_rmd = subprocess.check_output(['/usr/bin/openssl', 'dgst', '-rmd160'], input=tar_bytes).decode('utf-8').strip().split()[-1]
+        pf = self.root / 'macports/Portfile'
+        orig_pf = pf.read_text(encoding='utf-8')
         ok = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, capture_output=True, text=True)
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
 
-        # Mismatched sha256 in Portfile MUST be rejected by release-manifest.py!
-        pf.write_text(pf.read_text().replace(tar_sha, 'f' * 64), encoding='utf-8')
+        # Mismatched rmd160 MUST be rejected (B5-16)!
+        pf.write_text(orig_pf.replace(tar_rmd, 'a' * 40), encoding='utf-8')
+        bad_rmd = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, capture_output=True, text=True)
+        self.assertNotEqual(bad_rmd.returncode, 0)
+        self.assertIn('rmd160 mismatch', bad_rmd.stderr)
+
+        # Mismatched sha256 MUST be rejected!
+        pf.write_text(orig_pf.replace(tar_sha, 'f' * 64), encoding='utf-8')
         bad = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, capture_output=True, text=True)
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn('sha256 mismatch', bad.stderr)
+
+        # Missing macports/Portfile MUST be rejected (B5-16)!
+        pf.unlink()
+        missing = subprocess.run([sys.executable, 'scripts/release-manifest.py', 'verify'], cwd=self.root, capture_output=True, text=True)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('Missing required macports/Portfile', missing.stderr)
+
+    def test_delete_release_aborts_if_draft_becomes_published_before_confirmation(self):
+        # B5-09 (P1): If a draft release transitions to published while awaiting confirmation,
+        # delete_release.sh MUST abort with ZERO DELETE API calls and leave tags intact!
+        flip_bin = self.root / 'flip-gh-bin'
+        flip_bin.mkdir()
+        flip_log = self.root / 'flip-gh.log'
+        (flip_bin / 'gh').write_text(
+            f'#!/bin/bash\n'
+            f'echo "$*" >> "{flip_log}"\n'
+            f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown" ]; then echo "xykong/flux-markdown"; exit 0; fi\n'
+            f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown/releases?per_page=1" ]; then echo "[]"; exit 0; fi\n'
+            f'if [ "$1" = "release" ] && [ "$2" = "view" ]; then\n'
+            f'  echo \'{{"databaseId":10,"tagName":"v1.0.1","isDraft":true,"targetCommitish":"master"}}\'\n'
+            f'  exit 0\n'
+            f'fi\n'
+            f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown/releases/10" ]; then\n'
+            f'  echo \'{{"id":10,"tag_name":"v1.0.1","draft":false}}\'\n'
+            f'  exit 0\n'
+            f'fi\n'
+            f'exit 99\n',
+            encoding='utf-8',
+        )
+        (flip_bin / 'gh').chmod(0o755)
+        flip_env = dict(self.env, PATH=f"{flip_bin}:{self.env['PATH']}")
+        res = subprocess.run(
+            ['/bin/bash', 'scripts/delete_release.sh', '1.0.1'],
+            cwd=self.root, env=flip_env, input='y\n', text=True, capture_output=True
+        )
+        self.assertNotEqual(res.returncode, 0, 'Publishing a draft while awaiting confirmation must abort deletion')
+        self.assertIn('draft=False', res.stderr)
+        log_text = flip_log.read_text(encoding='utf-8')
+        self.assertNotIn('-X DELETE', log_text, 'Zero DELETE calls may be sent when draft status changed')
+        self.assertEqual(git(self.root, 'rev-parse', '--verify', 'refs/tags/v1.0.1'), self.tag_commit)
 
 
 if __name__ == '__main__':

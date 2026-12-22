@@ -62,6 +62,41 @@ final class QuickLookFollowStateTests: XCTestCase {
 }
 
 final class QuickLookFollowButtonTests: XCTestCase {
+    private var tempDir: URL?
+    private var suiteName: String?
+    private var previousPrefsProvider: (() -> AppearancePreference)?
+    private var previousBootstrapper: ((String) -> Void)?
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ql-follow-btn-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let suite = "com.fluxmarkdown.test.qlfollowbtn.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let pref = AppearancePreference(
+            sharedStore: SharedPreferenceStore(fileURL: dir.appendingPathComponent("prefs.plist")),
+            localStore: defaults,
+            migrateFromAppGroup: false,
+            history: nil
+        )
+        pref.applyLocalLanguage = { _ in }
+        pref.applyObservedLanguage = { _ in }
+        tempDir = dir
+        suiteName = suite
+        previousPrefsProvider = PreviewViewController.defaultAppearancePreferencesProvider
+        previousBootstrapper = PreviewViewController.localizationBootstrapper
+        PreviewViewController.defaultAppearancePreferencesProvider = { pref }
+        PreviewViewController.localizationBootstrapper = { _ in }
+    }
+
+    override func tearDownWithError() throws {
+        if let prev = previousPrefsProvider { PreviewViewController.defaultAppearancePreferencesProvider = prev }
+        if let prevBoot = previousBootstrapper { PreviewViewController.localizationBootstrapper = prevBoot }
+        if let suite = suiteName { UserDefaults().removePersistentDomain(forName: suite) }
+        if let dir = tempDir { try? FileManager.default.removeItem(at: dir) }
+        try super.tearDownWithError()
+    }
+
     func testFollowButtonStaysPressedAndReleasesWhenStopped() {
         let controller = PreviewViewController()
         controller.currentURL = URL(fileURLWithPath: "/private/tmp/flux-follow-button-test.md")
@@ -107,7 +142,29 @@ final class QuickLookFollowButtonTests: XCTestCase {
 }
 
 final class QuickLookEarlyCleanupTests: XCTestCase {
-    func testEarlyAndRepeatedDisappearanceWithoutWebViewIsSafe() {
+    func testEarlyAndRepeatedDisappearanceWithoutWebViewIsSafe() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ql-early-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let suite = "com.fluxmarkdown.test.qlearly.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let pref = AppearancePreference(
+            sharedStore: SharedPreferenceStore(fileURL: dir.appendingPathComponent("prefs.plist")),
+            localStore: defaults,
+            migrateFromAppGroup: false,
+            history: nil
+        )
+        pref.applyLocalLanguage = { _ in }
+        pref.applyObservedLanguage = { _ in }
+        let prevPrefs = PreviewViewController.defaultAppearancePreferencesProvider
+        let prevBoot = PreviewViewController.localizationBootstrapper
+        PreviewViewController.defaultAppearancePreferencesProvider = { pref }
+        PreviewViewController.localizationBootstrapper = { _ in }
+        defer {
+            PreviewViewController.defaultAppearancePreferencesProvider = prevPrefs
+            PreviewViewController.localizationBootstrapper = prevBoot
+            UserDefaults().removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
         let controller = PreviewViewController()
         controller.loadView() // Reproduces the captured test-run crash before renderer creation.
         controller.currentURL = URL(fileURLWithPath: "/private/tmp/early-cleanup.md")

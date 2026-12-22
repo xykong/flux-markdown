@@ -37,19 +37,26 @@
 
 ### 测试 2: 主应用模式
 
-1. **用主应用打开本测试指南自身**（本文档包含同目录本地链接、宽表格文档链接与外部链接）：
+1. **用主应用打开本测试指南，验证子目录本地链接、宽表格文档链接与外部链接**：
    ```bash
    open -a "FluxMarkdown" Tests/TEST_LINK_ALERT.md
    ```
+   分别点击以下链接：
+   - 子目录阅读流链接：[linked.md](fixtures/reading-workflow/linked.md) — 应在主应用中直接打开并支持应用内返回/前进历史
+   - 宽表格文档链接：[wide.md](fixtures/reading-workflow/wide.md) — 应在主应用中直接打开并验证水平滚动/宽表排版，同时支持返回/前进历史
+   - 本地图片测试文档：[images-test.md](fixtures/images-test.md) — 应在主应用中直接打开并支持返回/前进历史
+   - 外部链接：[FluxMarkdown 仓库](https://github.com/xykong/flux-markdown) — 应在系统默认浏览器中打开（不进入应用内文档返回/前进历史）
 
-2. **分别验证以下链接**：
-   - 本地阅读流链接：[linked.md](fixtures/reading-workflow/linked.md) — 应在主应用中直接打开并支持返回/前进历史
-   - 本地图片测试文档：[images-test.md](fixtures/images-test.md) — 应在主应用中直接打开
-   - 外部链接：[FluxMarkdown 仓库](https://github.com/xykong/flux-markdown) — 应在默认浏览器中打开
+2. **用主应用打开阅读流同目录夹具，验证同目录相对路径链接**：
+   ```bash
+   open -a "FluxMarkdown" Tests/fixtures/reading-workflow/origin.md
+   ```
+   - 点击同目录相对链接 `linked.md`，确认直接在当前文档窗口内跳转，并可通过返回/前进按钮回到 `origin.md`
 
 3. **期望行为**：
    - ✅ 不显示 QuickLook 沙盒限制提示
-   - ✅ 直接打开对应目标，且支持返回/前进导航
+   - ✅ 本地文档链接（同目录、子目录、宽表格文档）在应用内直接打开并纳入返回/前进历史
+   - ✅ 外部 `https://` 链接交由系统默认浏览器打开，不影响应用内文档历史栈
 
 ---
 

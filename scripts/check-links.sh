@@ -22,6 +22,7 @@ cd "$ROOT_DIR"
 python3 - "$ROOT_DIR" "$@" <<'PY'
 from __future__ import annotations
 
+import html
 import os
 import re
 import subprocess
@@ -30,38 +31,79 @@ import urllib.parse
 from pathlib import Path
 
 
-def strip_fenced_code_blocks(text: str) -> str:
-    """Replace fenced code blocks (``` or ~~~ with matching fence length >= 3) with empty lines."""
-    lines = text.splitlines(keepends=True)
-    out = []
-    in_fence = False
-    fence_char = ''
-    fence_len = 0
-    for line in lines:
+def extract_prose_blocks(lines: list[str]) -> list[str]:
+    """Parse CommonMark block structure recursively into independent prose blocks (headings and
+    paragraphs), excluding fenced code blocks and 4-space/tab indented code blocks both at top
+    level and inside blockquotes, while preserving blockquote reference definitions and preventing
+    unmatched backticks in a paragraph from crossing into an immediately following ATX heading (B5-25)."""
+    blocks: list[str] = []
+    para: list[str] = []
+
+    def flush_para() -> None:
+        if para:
+            blocks.append('\n'.join(para))
+            para.clear()
+
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        # Blank line terminates paragraph
+        if not line.strip():
+            flush_para()
+            i += 1
+            continue
+
+        # Blockquote container: strip one leading `^[ ]{0,3}> ?` per consecutive line and recurse
+        if re.match(r'^[ ]{0,3}>', line):
+            flush_para()
+            bq_lines: list[str] = []
+            while i < n and re.match(r'^[ ]{0,3}>', lines[i]):
+                bq_lines.append(re.sub(r'^[ ]{0,3}>[ ]?', '', lines[i], count=1))
+                i += 1
+            blocks.extend(extract_prose_blocks(bq_lines))
+            continue
+
+        # Indented code block (only outside an active paragraph, per CommonMark)
+        if not para and re.match(r'^(?: {4}|\t)', line):
+            i += 1
+            while i < n and (not lines[i].strip() or re.match(r'^(?: {4}|\t)', lines[i])):
+                i += 1
+            continue
+
         stripped = line.lstrip(' ')
         leading_spaces = len(line) - len(stripped)
-        if not in_fence:
-            if leading_spaces <= 3:
-                m = re.match(r'^(`{3,}|~{3,})', stripped)
-                if m:
-                    fc = m.group(1)[0]
-                    fl = len(m.group(1))
-                    rest = stripped[fl:]
-                    # Backtick info strings cannot contain backticks per CommonMark.
-                    if fc == '~' or '`' not in rest:
-                        in_fence = True
-                        fence_char = fc
-                        fence_len = fl
-                        out.append('\n')
-                        continue
-            out.append(line)
-        else:
-            if leading_spaces <= 3 and re.match(rf'^{re.escape(fence_char)}{{{fence_len},}}[ \t]*\r?\n?$', stripped):
-                in_fence = False
-                fence_char = ''
-                fence_len = 0
-            out.append('\n')
-    return ''.join(out)
+
+        # Fenced code block (``` or ~~~)
+        if leading_spaces <= 3:
+            m_fence = re.match(r'^(`{3,}|~{3,})', stripped)
+            if m_fence:
+                fc = m_fence.group(1)[0]
+                fl = len(m_fence.group(1))
+                rest = stripped[fl:]
+                if fc == '~' or '`' not in rest:
+                    flush_para()
+                    i += 1
+                    close_re = re.compile(rf'^[ ]{{0,3}}{re.escape(fc)}{{{fl},}}[ \t]*$')
+                    while i < n:
+                        if close_re.match(lines[i]):
+                            i += 1
+                            break
+                        i += 1
+                    continue
+
+        # ATX heading interrupts a paragraph and forms its own isolated prose block
+        if leading_spaces <= 3 and re.match(r'^#{1,6}(?:[ \t]|$)', stripped):
+            flush_para()
+            blocks.append(line)
+            i += 1
+            continue
+
+        para.append(line)
+        i += 1
+
+    flush_para()
+    return blocks
 
 
 def skip_single_line_whitespace(text: str, pos: int) -> tuple[int, bool]:
@@ -102,7 +144,7 @@ def parse_destination(text: str, start: int, stop_at_rparen: bool) -> tuple[str 
         chars = []
         while i < n:
             ch = text[i]
-            if ch == '\\' and i + 1 < n and text[i + 1] in r'<>\\()[]':
+            if ch == '\\' and i + 1 < n and text[i + 1] in '!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~':
                 chars.append(text[i + 1])
                 i += 2
                 continue
@@ -192,14 +234,12 @@ def mask_inline_code_spans_in_paragraph(paragraph: str) -> str:
 
 def extract_markdown_links(text: str) -> list[str]:
     """Extract inline link destinations and reference link definitions outside code blocks/spans."""
-    cleaned = strip_fenced_code_blocks(text)
+    normalized = text.replace('\r\n', '\n').replace('\r', '\n')
+    blocks = extract_prose_blocks(normalized.split('\n'))
     destinations: list[str] = []
-    ref_def_re = re.compile(r'^[ ]{0,3}\[(?!\^)([^\]\n]+)\]:[ \t]*(?:\r?\n[ \t]*)?', re.MULTILINE)
+    ref_def_re = re.compile(r'^[ ]{0,3}\[(?!\^)([^\]\n]+)\]:[ \t]*(?:\n[ \t]*)?', re.MULTILINE)
 
-    # Split into blank-line-delimited paragraphs so inline code spans and bracket matching
-    # are strictly paragraph-scoped (matching CommonMark / markdown-it) (P3-18).
-    paragraphs = re.split(r'(?:\r?\n[ \t]*){2,}', cleaned)
-    for raw_para in paragraphs:
+    for raw_para in blocks:
         if not raw_para.strip():
             continue
         para = mask_inline_code_spans_in_paragraph(raw_para)
@@ -298,7 +338,10 @@ for path in sorted(files):
     checked_files += 1
     base_dir = path.parent
     for raw_target in extract_markdown_links(text):
-        raw_target = raw_target.strip()
+        # Decode HTML character references per CommonMark BEFORE splitting #/? so
+        # entities such as &amp; and &#38; resolve before fragment/query parsing,
+        # while keeping percent-decoding AFTER splitting #/? (B5-26).
+        raw_target = html.unescape(raw_target.strip())
         if not raw_target:
             continue
         if raw_target.startswith('#') or re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*:', raw_target):

@@ -164,15 +164,61 @@ final class AppZoomTests: XCTestCase {
         XCTAssertTrue(source.contains(".keyboardShortcut(\"0\", modifiers: .command)"))
     }
 
+    @MainActor
     func testQuickLookKeyEventMonitorIsRemovedOnDeinit() throws {
-        let source = try String(
-            contentsOf: projectRoot().appendingPathComponent("Sources/MarkdownPreview/PreviewViewController.swift"),
-            encoding: .utf8
+        // B5-41: Prove behaviorally that PreviewViewController.deinit removes the exact installed
+        // keyDown monitor handle even when viewWillDisappear was never called (not a whole-file grep).
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("app-zoom-deinit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let suite = "com.fluxmarkdown.test.appzoom.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let pref = AppearancePreference(
+            sharedStore: SharedPreferenceStore(fileURL: dir.appendingPathComponent("prefs.plist")),
+            localStore: defaults,
+            migrateFromAppGroup: false,
+            history: nil
         )
+        pref.applyLocalLanguage = { _ in }
+        pref.applyObservedLanguage = { _ in }
+        let prevPrefs = PreviewViewController.defaultAppearancePreferencesProvider
+        let prevBoot = PreviewViewController.localizationBootstrapper
+        PreviewViewController.defaultAppearancePreferencesProvider = { pref }
+        PreviewViewController.localizationBootstrapper = { _ in }
+        defer {
+            PreviewViewController.defaultAppearancePreferencesProvider = prevPrefs
+            PreviewViewController.localizationBootstrapper = prevBoot
+            UserDefaults().removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
 
-        XCTAssertTrue(source.contains("private var keyDownEventMonitor: Any?"))
-        XCTAssertTrue(source.contains("keyDownEventMonitor = NSEvent.addLocalMonitorForEvents"))
-        XCTAssertTrue(source.contains("NSEvent.removeMonitor(keyDownEventMonitor)"))
+        final class FakeMonitorToken {}
+        let token = FakeMonitorToken()
+        var installCount = 0
+        var removedTokens: [ObjectIdentifier] = []
+
+        weak var weakController: PreviewViewController?
+        autoreleasepool {
+            let controller = PreviewViewController()
+            weakController = controller
+            controller.eventMonitorInstaller = { _, _ in
+                installCount += 1
+                return token
+            }
+            controller.eventMonitorRemover = { handle in
+                removedTokens.append(ObjectIdentifier(handle as AnyObject))
+            }
+            _ = controller.view
+            // Deliberately DO NOT call viewWillDisappear(): deinit alone must remove the monitor.
+            XCTAssertEqual(installCount, 1)
+            XCTAssertTrue(removedTokens.isEmpty)
+        }
+
+        let deadline = Date().addingTimeInterval(1.5)
+        while weakController != nil && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertNil(weakController, "PreviewViewController should deallocate cleanly")
+        XCTAssertEqual(removedTokens, [ObjectIdentifier(token)], "deinit must remove the exact installed monitor handle once")
     }
 }
 

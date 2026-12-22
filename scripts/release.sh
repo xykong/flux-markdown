@@ -213,13 +213,17 @@ PY
     check_remote_release_not_published "$TAG"
     echo "🎯 Target Version: $NEW_FULL_VERSION"
 
-    echo "📝 Extracting user-facing release notes..."
+    echo "📝 Extracting user-facing release notes and validating CHANGELOG.md..."
     mkdir -p build/artifacts
     TMP_NOTES=$(mktemp "build/artifacts/.release-notes-v${NEW_FULL_VERSION}.XXXXXX")
+    DATE_STR=$(date "+%Y-%m-%d")
+    TEMP_CHANGELOG=$(mktemp "build/artifacts/.changelog-v${NEW_FULL_VERSION}.XXXXXX")
 
-    if ! python3 - "$CHANGELOG_FILE" > "$TMP_NOTES" <<'PY'
+    if ! python3 - "$CHANGELOG_FILE" "$NEW_FULL_VERSION" "$DATE_STR" "$TEMP_CHANGELOG" > "$TMP_NOTES" <<'PY'
 import re, sys
+from pathlib import Path
 
+changelog_path, new_version, date_str, out_changelog_path = sys.argv[1:5]
 BLACKLIST = ['架构', 'Architecture', '内部', 'Internal', '构建', 'Build', '测试', 'Test', 'CI', 'Refactor']
 PLACEHOLDERS = {'_无待发布的变更_', '_No unreleased changes_', '无待发布的变更'}
 
@@ -232,34 +236,81 @@ def is_user_facing(line):
                 return False
     return True
 
-with open(sys.argv[1], 'r', encoding='utf-8') as f:
-    content = f.read()
+content = Path(changelog_path).read_text(encoding='utf-8')
 
-pattern = r'^## \[Unreleased\]\n(.*?)(?=\n## \[|\Z)'
+# Reject missing/duplicate ## [Unreleased] headings and pre-existing target version sections
+# BEFORE modifying .version, CHANGELOG.md, committing, or tagging (B5-17).
+unreleased_matches = list(re.finditer(r'^## \[Unreleased\][ \t]*$', content, re.MULTILINE))
+if len(unreleased_matches) != 1:
+    sys.exit(
+        f'❌ Error: CHANGELOG.md must contain exactly 1 "## [Unreleased]" heading '
+        f'(found {len(unreleased_matches)}).'
+    )
+
+existing_version_matches = list(
+    re.finditer(rf'^## \[{re.escape(new_version)}\](?:\b|$)', content, re.MULTILINE)
+)
+if existing_version_matches:
+    sys.exit(f'❌ Error: CHANGELOG.md already contains a section for [{new_version}].')
+
+pattern = r'^## \[Unreleased\][ \t]*\r?\n(.*?)(?=\n## \[|\Z)'
 match = re.search(pattern, content, re.DOTALL | re.MULTILINE)
 if not match:
     sys.exit('❌ Error: Missing ## [Unreleased] section in CHANGELOG.md.')
 
 raw_notes = match.group(1).strip()
+
+# Filter bullet items as whole blocks: when a top-level bullet (`- ...`) is excluded as internal,
+# also drop all immediately following indented continuation lines and nested child bullets (B5-18).
 filtered_lines = []
+skipping_internal_block = False
 for line in raw_notes.split('\n'):
     stripped = line.strip()
     if stripped in PLACEHOLDERS:
+        skipping_internal_block = False
         continue
-    if stripped.startswith('-'):
+    is_top_bullet = bool(re.match(r'^-[ \t]+', line))
+    is_indented = bool(re.match(r'^[ \t]+\S', line))
+    if is_top_bullet:
         if is_user_facing(line):
+            skipping_internal_block = False
             filtered_lines.append(line)
+        else:
+            skipping_internal_block = True
+    elif skipping_internal_block:
+        if stripped == '' or is_indented:
+            continue
+        skipping_internal_block = False
+        filtered_lines.append(line)
     else:
         filtered_lines.append(line)
 
 final_notes = re.sub(r'\n{3,}', '\n\n', '\n'.join(filtered_lines)).strip()
-if not final_notes or not any(l.strip().startswith('-') for l in final_notes.splitlines()):
-    sys.exit('❌ Error: CHANGELOG.md [Unreleased] section has no user-facing entries. Document changes before releasing.')
+if not final_notes or not any(re.match(r'^-[ \t]+', l) for l in final_notes.splitlines()):
+    sys.exit('❌ Error: CHANGELOG.md [Unreleased] section has no top-level user-facing entries. Document changes before releasing.')
+
+# Prepare updated CHANGELOG in a temp file so we can pre-render it BEFORE committing or tagging (B5-17).
+u = unreleased_matches[0]
+updated_changelog = (
+    content[:u.start()]
+    + f"## [Unreleased]\n_无待发布的变更_\n\n## [{new_version}] - {date_str}"
+    + content[u.end():]
+)
+Path(out_changelog_path).write_text(updated_changelog, encoding='utf-8')
 print(final_notes)
 PY
     then
-        rm -f "$TMP_NOTES"
+        rm -f "$TMP_NOTES" "$TEMP_CHANGELOG"
         exit 1
+    fi
+
+    # Dry-run the actual Sparkle release notes renderer against the staged CHANGELOG BEFORE writing .version or tagging (B5-17).
+    if [ -f "scripts/render-release-notes.cjs" ] && [ -d "web-renderer/node_modules/markdown-it" ]; then
+        if ! node scripts/render-release-notes.cjs "$TEMP_CHANGELOG" "$NEW_FULL_VERSION" >/dev/null; then
+            echo "❌ Error: Staged CHANGELOG.md failed render-release-notes.cjs preflight; aborting before touching .version or git." >&2
+            rm -f "$TMP_NOTES" "$TEMP_CHANGELOG"
+            exit 1
+        fi
     fi
 
     VERSIONED_NOTES="build/artifacts/release-notes-v${NEW_FULL_VERSION}.md"
@@ -273,13 +324,6 @@ PY
     echo "----------------------------------------"
 
     echo "$NEW_FULL_VERSION" > "$VERSION_FILE"
-
-    DATE_STR=$(date "+%Y-%m-%d")
-    TEMP_CHANGELOG=$(mktemp)
-    sed "s/^## \[Unreleased\]$/## [Unreleased]\\
-_无待发布的变更_\\
-\\
-## [$NEW_FULL_VERSION] - $DATE_STR/" "$CHANGELOG_FILE" > "$TEMP_CHANGELOG"
     mv "$TEMP_CHANGELOG" "$CHANGELOG_FILE"
 
     echo "💾 Committing version bump (path-limited)..."

@@ -49,4 +49,4 @@ bash scripts/diagnose-quicklook-session.sh
 
 在 `log stream` 输出中查找：
 - `LocalSchemeHandler` - 本地图片授权与读取日志
-- `MarkdownImageDataCollector` - 图片发现与授权范围分析
+- `LocalResources` / `Local image failure` - 图片发现、路径校验与本地资源失败诊断日志
