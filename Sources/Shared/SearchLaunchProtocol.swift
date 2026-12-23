@@ -6,6 +6,7 @@ protocol SearchLaunchServing {
     func reportDocumentError(_ transfer: Data, reply: @escaping (Int) -> Void)
     func reportError(_ request: Data, reply: @escaping (Int) -> Void)
     func openPrefilledFeedbackIssue(_ request: Data, reply: @escaping (Int) -> Void)
+    func registerFeedbackTracking(_ registration: Data, reply: @escaping (Int) -> Void)
     func openDocument(_ request: String, reply: @escaping (Bool) -> Void)
     func openGitHubRepository(reply: @escaping (Bool) -> Void)
     func openDocumentSearch(_ request: String, reply: @escaping (Bool) -> Void)

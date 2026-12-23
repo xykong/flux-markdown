@@ -73,7 +73,7 @@ enum WebRendererHost {
     }
 
     /// Immutable preference snapshot safe to pass across threads into detached render builders.
-    struct RenderingPreferences {
+    struct RenderingPreferences: Equatable {
         let fontSize: Double
         let codeHighlightTheme: String
         let enableMermaid: Bool
@@ -86,6 +86,21 @@ enum WebRendererHost {
         let defaultCopyFormat: String
         let contentsSide: String
         let uiLanguage: String
+
+        func differsOnlyInFontSize(from other: RenderingPreferences) -> Bool {
+            fontSize != other.fontSize
+                && codeHighlightTheme == other.codeHighlightTheme
+                && enableMermaid == other.enableMermaid
+                && enableKatex == other.enableKatex
+                && enableEmoji == other.enableEmoji
+                && enableTypst == other.enableTypst
+                && collapseBlockquotesByDefault == other.collapseBlockquotesByDefault
+                && showLineNumbers == other.showLineNumbers
+                && showCopyButtons == other.showCopyButtons
+                && defaultCopyFormat == other.defaultCopyFormat
+                && contentsSide == other.contentsSide
+                && uiLanguage == other.uiLanguage
+        }
 
         init(from preference: AppearancePreference = .shared, fontSizeOverride: Double? = nil) {
             self.init(fromSnapshot: preference.sharedSnapshot(), fontSizeOverride: fontSizeOverride)

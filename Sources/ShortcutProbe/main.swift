@@ -82,10 +82,40 @@ guard let finder = NSWorkspace.shared.frontmostApplication, finder.bundleIdentif
 let finderAX = AXUIElementCreateApplication(finder.processIdentifier)
 AXUIElementSetMessagingTimeout(finderAX, 0.1)
 let initialWindowQuery = attributeWithStatus(finderAX, kAXFocusedWindowAttribute as CFString)
-guard let rawWindow = initialWindowQuery.value,
-      CFGetTypeID(rawWindow) == AXUIElementGetTypeID() else {
-    report(["permissionGranted": true, "finderFrontmost": true, "focusedWindow": false,
-            "status": "no-focused-window"], exitCode: 4)
+let hasValidAXWindow = initialWindowQuery.value.map { CFGetTypeID($0) == AXUIElementGetTypeID() } ?? false
+switch QuickLookShortcutProbeScanner.classifyInitialFocusedWindow(
+    errorCode: initialWindowQuery.error.rawValue,
+    hasAXElementValue: hasValidAXWindow
+) {
+case .inconclusiveReadError(let code):
+    report([
+        "permissionGranted": true,
+        "finderFrontmost": true,
+        "incompleteScan": true,
+        "axErrorCount": 1,
+        "axErrorCode": code,
+        "status": "inconclusive-scan",
+    ], exitCode: 5)
+case .inconclusiveUnexpectedType:
+    report([
+        "permissionGranted": true,
+        "finderFrontmost": true,
+        "incompleteScan": true,
+        "axErrorCount": 1,
+        "status": "inconclusive-scan",
+    ], exitCode: 5)
+case .noFocusedWindow:
+    report([
+        "permissionGranted": true,
+        "finderFrontmost": true,
+        "focusedWindow": false,
+        "status": "no-focused-window",
+    ], exitCode: 4)
+case .proceed:
+    break
+}
+guard let rawWindow = initialWindowQuery.value else {
+    report(["permissionGranted": true, "finderFrontmost": true, "incompleteScan": true, "axErrorCount": 1, "status": "inconclusive-scan"], exitCode: 5)
 }
 let window = unsafeBitCast(rawWindow, to: AXUIElement.self)
 var elementsByID: [Int: AXUIElement] = [0: window]

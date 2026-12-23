@@ -12,7 +12,9 @@ struct DiagramExportRequest {
               let id=value["id"] as? String,!id.isEmpty,id.utf8.count<=32,id.utf8.allSatisfy({(48...57).contains($0)}),UInt64(id) != nil,
               value["generation"] as? String==generation,
               let action=value["action"] as? String,["copy","png","svg"].contains(action),
-              let svg=value["svg"] as? String,svg.utf8.count<=8*1024*1024 else{return nil}
+              let svg=value["svg"] as? String,
+              !svg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              svg.utf8.count<=8*1024*1024 else{return nil}
         return Self(id:id,generation:generation,action:action,svg:svg)
     }
 }

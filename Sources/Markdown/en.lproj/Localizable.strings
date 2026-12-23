@@ -806,3 +806,10 @@
 "Quick Look repair completed, but its stdout result could not be written." = "Quick Look repair completed, but its stdout result could not be written.";
 "Quick Look self-test finished, but its stdout result could not be written." = "Quick Look self-test finished, but its stdout result could not be written.";
 "Could not read the saved report snapshot from local storage." = "Could not read the saved report snapshot from local storage.";
+
+/* Round 24 shared & export recovery */
+"Could not copy the report. Select the text below or choose Review Feedback." = "Could not copy the report. Select the text below or choose Review Feedback.";
+"Could not open FluxMarkdown to review this report. Select the text below to copy it manually." = "Could not open FluxMarkdown to review this report. Select the text below to copy it manually.";
+"FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually.";
+"Opened FluxMarkdown to review this report." = "Opened FluxMarkdown to review this report.";
+"YAML front matter is too large to export completely. Open the source to reduce it before exporting." = "YAML front matter is too large to export completely. Open the source to reduce it before exporting.";

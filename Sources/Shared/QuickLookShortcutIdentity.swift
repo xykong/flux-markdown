@@ -59,6 +59,30 @@ enum QuickLookShortcutProbeScanner {
         let exitCode: Int32
     }
 
+    /// Classification of the initial `kAXFocusedWindowAttribute` lookup so an AX timeout or
+    /// read failure (`.cannotComplete`) is never misreported as `focusedWindow: false` (Q24-14).
+    enum InitialFocusedWindowDecision: Equatable {
+        case proceed
+        case noFocusedWindow
+        case inconclusiveReadError(axErrorCode: Int32)
+        case inconclusiveUnexpectedType
+    }
+
+    static func classifyInitialFocusedWindow(
+        errorCode: Int32,
+        hasAXElementValue: Bool
+    ) -> InitialFocusedWindowDecision {
+        // AXError raw values: success = 0, attributeUnsupported = -25205, noValue = -25212.
+        let isAbsenceError = (errorCode == -25212 || errorCode == -25205)
+        if errorCode != 0 && !isAbsenceError {
+            return .inconclusiveReadError(axErrorCode: errorCode)
+        }
+        if errorCode == 0 {
+            return hasAXElementValue ? .proceed : .inconclusiveUnexpectedType
+        }
+        return .noFocusedWindow
+    }
+
     static func scan(
         rootID: Int,
         maxNodes: Int = 256,

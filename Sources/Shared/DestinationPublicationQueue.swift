@@ -20,13 +20,98 @@ final class DestinationPublicationQueue {
         var allSucceeded: Bool { drained && failedCount == 0 }
     }
 
+    fileprivate final class ExpectationBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private let semaphore = DispatchSemaphore(value: 0)
+        private var resolved: DestinationExpectation?
+        private var waiters: Int = 0
+
+        init(immediate: DestinationExpectation) {
+            self.resolved = immediate
+        }
+
+        init() {
+            self.resolved = nil
+        }
+
+        func fulfill(_ value: DestinationExpectation) {
+            lock.lock()
+            guard resolved == nil else {
+                lock.unlock()
+                return
+            }
+            resolved = value
+            let toSignal = waiters
+            waiters = 0
+            lock.unlock()
+            for _ in 0..<toSignal {
+                semaphore.signal()
+            }
+        }
+
+        var immediateValue: DestinationExpectation? {
+            lock.lock()
+            defer { lock.unlock() }
+            return resolved
+        }
+
+        func awaitResult(timeout: TimeInterval) -> DestinationExpectation {
+            lock.lock()
+            if let value = resolved {
+                lock.unlock()
+                return value
+            }
+            waiters += 1
+            lock.unlock()
+            let waitResult = semaphore.wait(timeout: .now() + max(0.01, timeout))
+            lock.lock()
+            if let value = resolved {
+                lock.unlock()
+                return value
+            }
+            if waitResult == .timedOut {
+                waiters = max(0, waiters - 1)
+                resolved = .captureTimedOut
+                let toSignal = waiters
+                waiters = 0
+                lock.unlock()
+                for _ in 0..<toSignal {
+                    semaphore.signal()
+                }
+                return .captureTimedOut
+            }
+            let finalValue = resolved ?? .captureTimedOut
+            lock.unlock()
+            return finalValue
+        }
+    }
+
     struct Ticket: Hashable {
         fileprivate let sequence: UInt64
-        let expectation: DestinationExpectation
+        fileprivate let expectationBox: ExpectationBox
+        fileprivate let captureTimeout: TimeInterval
 
-        fileprivate init(sequence: UInt64, expectation: DestinationExpectation = .allowOverwrite) {
+        var expectation: DestinationExpectation {
+            expectationBox.immediateValue ?? .allowOverwrite
+        }
+
+        fileprivate init(
+            sequence: UInt64,
+            expectation: DestinationExpectation = .allowOverwrite
+        ) {
             self.sequence = sequence
-            self.expectation = expectation
+            self.expectationBox = ExpectationBox(immediate: expectation)
+            self.captureTimeout = 0
+        }
+
+        fileprivate init(
+            sequence: UInt64,
+            expectationBox: ExpectationBox,
+            captureTimeout: TimeInterval
+        ) {
+            self.sequence = sequence
+            self.expectationBox = expectationBox
+            self.captureTimeout = captureTimeout
         }
 
         func hash(into hasher: inout Hasher) {
@@ -141,6 +226,22 @@ final class DestinationPublicationQueue {
     /// Optional test hook overriding volume case-sensitivity detection for deterministic
     /// case-insensitive vs case-sensitive destination key verification (Q22-02).
     var volumeCaseSensitiveOverrideForTesting: ((URL) -> Bool)?
+    /// Optional test hook overriding off-main destination metadata capture so stalled shares can
+    /// be tested without blocking the UI thread (Q24-10).
+    var destinationExpectationProviderForTesting: ((URL) -> DestinationExpectation)?
+    /// Optional bounded wait for off-main destination metadata capture (Q24-10).
+    var expectationCaptureTimeoutForTesting: TimeInterval?
+    internal var hasPendingTicketsForTesting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !inFlightTickets.isEmpty
+    }
+    private let defaultExpectationCaptureTimeout: TimeInterval = 5.0
+    private let expectationCaptureQueue = DispatchQueue(
+        label: "com.xykong.Markdown.DestinationPublication.Expectation",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
     /// Computes a stable physical destination key anchored on the nearest existing ancestor
     /// directory's kernel `(st_dev, st_ino)` identity plus volume-aware leaf case folding so
@@ -217,10 +318,24 @@ final class DestinationPublicationQueue {
         return Ticket(sequence: seq, expectation: expectation)
     }
 
-    /// Allocates a confirmation-order ticket bound to the destination's captured state
-    /// (`.mustNotExist` or `.replaceExisting(revision)`) at confirmation time (Q22-01).
+    /// Allocates a confirmation-order ticket synchronously with ZERO main-thread filesystem I/O,
+    /// immediately registering the ticket in `inFlightTickets` while capturing the destination's
+    /// `.mustNotExist` / `.replaceExisting(revision)` state off-main under a bounded deadline (Q22-01, Q24-10).
     func reserveTicket(for destinationURL: URL) -> Ticket {
-        reserveTicket(expectation: DestinationExpectation.capture(at: destinationURL))
+        lock.lock()
+        nextSequence &+= 1
+        let seq = nextSequence
+        inFlightTickets.insert(seq)
+        lock.unlock()
+
+        let box = ExpectationBox()
+        let timeout = max(0.05, expectationCaptureTimeoutForTesting ?? defaultExpectationCaptureTimeout)
+        let provider = destinationExpectationProviderForTesting ?? { DestinationExpectation.capture(at: $0) }
+        expectationCaptureQueue.async {
+            let captured = provider(destinationURL)
+            box.fulfill(captured)
+        }
+        return Ticket(sequence: seq, expectationBox: box, captureTimeout: timeout)
     }
 
     /// Retires an unused ticket that aborted before reaching destination publication.
@@ -251,13 +366,26 @@ final class DestinationPublicationQueue {
     ) -> Ticket {
         let ticket = existingTicket ?? reserveTicket()
         let mySeq = ticket.sequence
-        let ticketExpectation = ticket.expectation
+        let expectationBox = ticket.expectationBox
+        let captureTimeout = ticket.captureTimeout
         let resolver = canonicalPathResolverForTesting
         let caseOverride = volumeCaseSensitiveOverrideForTesting
 
         resolveQueue.async { [weak self] in
             guard let self else {
-                execute({ true }, ticketExpectation, nil, { _, _ in })
+                execute({ true }, expectationBox.immediateValue ?? .captureTimedOut, nil, { _, _ in })
+                return
+            }
+            let ticketExpectation = expectationBox.immediateValue ?? expectationBox.awaitResult(timeout: captureTimeout)
+            if ticketExpectation == .captureTimedOut {
+                self.lock.lock()
+                self.inFlightTickets.remove(mySeq)
+                self.recordOutcomeLocked(.failed)
+                self.pruneHighWaterLocked()
+                let waiters = self.takeDrainWaitersIfIdleLocked()
+                self.lock.unlock()
+                self.notifyDrainedWaiters(waiters)
+                execute({ false }, .captureTimedOut, nil, { _, _ in })
                 return
             }
             let destKey = resolver?(url) ?? Self.canonicalDestinationKey(for: url, volumeCaseSensitiveOverride: caseOverride)

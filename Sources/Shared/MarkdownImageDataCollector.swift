@@ -1310,6 +1310,10 @@ enum MarkdownImageDataCollector {
                     }
                 }
                 var cursorByLength: [Int: Int] = [:]
+                let lBracketUnit: UInt16 = 0x5B
+                let rBracketUnit: UInt16 = 0x5D
+                let lParenUnit: UInt16 = 0x28
+                var openBracketCount = 0
 
                 var i = paraStart
                 while i < paraEnd {
@@ -1317,6 +1321,25 @@ enum MarkdownImageDataCollector {
                     // Respect backslash-escaped punctuation (e.g. \`![cat](cat.png)\`) outside code spans!
                     if units[i] == backslashUnit && i + 1 < paraEnd && isASCIIPunctuationUnit(units[i + 1]) {
                         i += 2
+                        continue
+                    }
+                    if units[i] == lBracketUnit {
+                        openBracketCount += 1
+                        i += 1
+                        continue
+                    }
+                    if units[i] == rBracketUnit && openBracketCount > 0 {
+                        openBracketCount -= 1
+                        // Consume complete inline link/image destinations & quoted titles BEFORE
+                        // inspecting literal backticks inside link titles (e.g. `[a](x.md "`") ![p](p.png) [b](y.md "`")`),
+                        // so title backticks never pair across intervening images (Q24-07).
+                        if i + 1 < paraEnd && units[i + 1] == lParenUnit,
+                           let parsed = parseInlineDestinationWithEnd(units: units, openParen: i + 1, ops: &ops),
+                           parsed.nextIndex <= paraEnd {
+                            i = parsed.nextIndex
+                            continue
+                        }
+                        i += 1
                         continue
                     }
                     if units[i] == backtick {

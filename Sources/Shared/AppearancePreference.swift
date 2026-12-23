@@ -640,6 +640,17 @@ public class AppearancePreference: ObservableObject {
         Self.diagnosticSettings(from: sharedStore.snapshot())
     }
 
+    /// Validated in-memory diagnostic settings with ZERO disk I/O so main-thread incident
+    /// capture never blocks on a stalled preference store (Q24-06).
+    var cachedDiagnosticSettings: [String: Any] {
+        Self.diagnosticSettings(from: sharedStore.cachedSnapshot())
+    }
+
+    /// Validated in-memory UI language preference with ZERO disk I/O (Q24-06).
+    var cachedUILanguage: String {
+        Self.validatedUILanguage(sharedStore.cachedSnapshot()[uiLanguageKey] as? String)
+    }
+
     private var lastObservedSettings: [String: String] = [:]
     private var lastObservedLanguage: String?
     /// Hooks allowing tests to observe local and external language application without writing `UserDefaults.standard` (S2-31).

@@ -23,6 +23,7 @@ enum RendererExportFailure: Error {
     case mathematics
     case diagram(DiagramBlockerEngine?)
     case image(ImageBlockerDetails? = nil)
+    case frontmatterTruncated
     case timeout
     case renderFailed
     case themeSyncFailed
@@ -76,6 +77,7 @@ enum RendererExportPreparation: Equatable {
     case mathematics
     case diagram(engine: DiagramBlockerEngine?)
     case image(ImageBlockerDetails? = nil)
+    case frontmatterTruncated
     case timeout
     case renderFailed
 
@@ -120,6 +122,9 @@ enum RendererExportPreparation: Equatable {
                 canChoose = false
             }
             return .image(ImageBlockerDetails(category: category, canChooseImageFolder: canChoose))
+        }
+        if status == "frontmatterTruncated" {
+            return Set(body.keys) == ["status"] ? .frontmatterTruncated : nil
         }
         if status == "timeout" {
             return Set(body.keys) == ["status"] ? .timeout : nil

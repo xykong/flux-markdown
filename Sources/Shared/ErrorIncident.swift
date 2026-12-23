@@ -1494,6 +1494,76 @@ final class DirectFeedbackIssueLauncher {
         }
     }
 
+    /// Marker-only reply-tracking registration path that NEVER invokes the browser opener (Q24-12).
+    /// Decodes the self-contained registration payload so it works even after broker restart or
+    /// coordinator TTL expiry, and persists idempotently on `registrationIOQueue`.
+    func registerTrackingOnlyWithStatus(
+        registrationData: Data,
+        persistMarker: @escaping (PendingDirectFeedbackRegistration) -> Bool = { reg in
+            (try? reg.persist()) != nil
+        },
+        reply: @escaping (BrokerLaunchStatus) -> Void
+    ) {
+        guard let registration = PendingDirectFeedbackRegistration.decode(registrationData) else {
+            reply(.failed)
+            return
+        }
+        let incidentID = registration.incidentID
+        if trackingState(for: incidentID) == .persisted {
+            reply(.confirmed)
+            return
+        }
+        let waitTimeout = max(0.01, markerWaitTimeoutForTesting ?? defaultMarkerWaitTimeout)
+        let accepted: Bool = {
+            pendingLock.lock()
+            defer { pendingLock.unlock() }
+            guard pendingRegistrationCount < maxPendingRegistrations else {
+                recordFailedRegistrationLocked(registration)
+                scheduleAutoRetryLocked(persistMarker: persistMarker)
+                return false
+            }
+            pendingRegistrationCount += 1
+            recordTrackingStateLocked(.pending, for: incidentID)
+            return true
+        }()
+        guard accepted else {
+            reply(.confirmedTrackingPending)
+            return
+        }
+        let finishLock = NSLock()
+        var finished = false
+        let finishOnce: (BrokerLaunchStatus) -> Void = { status in
+            finishLock.lock()
+            guard !finished else { finishLock.unlock(); return }
+            finished = true
+            finishLock.unlock()
+            reply(status)
+        }
+        let timeoutItem = DispatchWorkItem {
+            finishOnce(.confirmedTrackingPending)
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + waitTimeout, execute: timeoutItem)
+        registrationIOQueue.async { [weak self] in
+            let persisted = persistMarker(registration)
+            if let self {
+                self.pendingLock.lock()
+                self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
+                if persisted {
+                    self.failedRegistrations.removeValue(forKey: incidentID)
+                    self.failedRegistrationOrder.removeAll { $0 == incidentID }
+                    self.autoRetryAttemptsByIncident.removeValue(forKey: incidentID)
+                    self.recordTrackingStateLocked(.persisted, for: incidentID)
+                } else {
+                    self.recordFailedRegistrationLocked(registration)
+                    self.scheduleAutoRetryLocked(persistMarker: persistMarker)
+                }
+                self.pendingLock.unlock()
+            }
+            timeoutItem.cancel()
+            finishOnce(persisted ? .confirmed : .confirmedTrackingPending)
+        }
+    }
+
     func launch(
         requestData: Data,
         opener: @escaping (URL) -> Bool,
@@ -2012,6 +2082,21 @@ struct PendingDirectFeedbackRegistration: Codable, Equatable {
     static let ttl: TimeInterval = 7 * 86400
     static let maxBytes = 2048
     static let maxRetained = 50
+
+    static func decode(_ data: Data) -> Self? {
+        guard data.count <= Self.maxBytes,
+              let decoded = try? JSONDecoder().decode(Self.self, from: data) else {
+            return nil
+        }
+        let validDates = (-62135596800.0...253402300799.0)
+        guard decoded.date.timeIntervalSince1970.isFinite,
+              validDates.contains(decoded.date.timeIntervalSince1970),
+              decoded.createdAt.timeIntervalSince1970.isFinite,
+              validDates.contains(decoded.createdAt.timeIntervalSince1970) else {
+            return nil
+        }
+        return decoded
+    }
 
     @discardableResult
     func persist(in directory: URL = IncidentDocumentTransfer.directory, now: Date = Date()) throws -> UUID {

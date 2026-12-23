@@ -44,6 +44,14 @@ enum SearchLaunchClient {
         }
         performWithStatusOutcome({ $0.openPrefilledFeedbackIssue(data, reply: $1) }, timeout: 8, completion: completion)
     }
+    /// Marker-only reply-tracking registration retry that NEVER launches a browser tab (Q24-12).
+    static func registerFeedbackTracking(_ data: Data, completion: @escaping (SearchLaunchOutcome) -> Void) {
+        guard PendingDirectFeedbackRegistration.decode(data) != nil else {
+            completion(.failed)
+            return
+        }
+        performWithStatusOutcome({ $0.registerFeedbackTracking(data, reply: $1) }, timeout: 8, completion: completion)
+    }
     static func open(_ url: URL, completion: @escaping (Bool) -> Void) {
         openWithOutcome(url) { completion($0 == .confirmed) }
     }

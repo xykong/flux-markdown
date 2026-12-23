@@ -29,7 +29,17 @@ enum DocumentFinderReveal {
         case unreadable(error: NSError)
     }
 
-    private static let ioQueue = DispatchQueue(label: "com.xykong.Markdown.DocumentFinderReveal", qos: .userInitiated)
+    private static let ioQueue = DispatchQueue(
+        label: "com.xykong.Markdown.DocumentFinderReveal",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private static let probeLock = NSLock()
+    private static var activePhysicalProbes = 0
+    private static let maxConcurrentPhysicalProbes = 4
+    /// Optional test override for bounded reveal inspection timeout (Q24-09).
+    static var defaultTimeoutForTesting: TimeInterval?
+    private static let defaultRevealTimeout: TimeInterval = 5.0
 
     @discardableResult
     static func reveal(
@@ -51,17 +61,65 @@ enum DocumentFinderReveal {
 
     static func revealAsync(
         _ url: URL,
+        timeout: TimeInterval? = nil,
+        isCurrent: @escaping () -> Bool = { true },
         inspector: @escaping (URL) -> Inspection = { inspect($0) },
         activateFileViewer: @escaping ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) },
         completion: @escaping (Outcome) -> Void = { _ in }
     ) {
         guard url.isFileURL else {
-            DispatchQueue.main.async { completion(.invalidURL) }
+            DispatchQueue.main.async {
+                guard isCurrent() else { return }
+                completion(.invalidURL)
+            }
             return
         }
+        let acquiredSlot: Bool = {
+            probeLock.lock()
+            defer { probeLock.unlock() }
+            guard activePhysicalProbes < maxConcurrentPhysicalProbes else { return false }
+            activePhysicalProbes += 1
+            return true
+        }()
+        guard acquiredSlot else {
+            let busyErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+            DispatchQueue.main.async {
+                guard isCurrent() else { return }
+                completion(.unreadable(error: busyErr))
+            }
+            return
+        }
+
+        let settleLock = NSLock()
+        var settled = false
+        let claimSettlement: () -> Bool = {
+            settleLock.lock()
+            defer { settleLock.unlock() }
+            guard !settled else { return false }
+            settled = true
+            return true
+        }
+
+        let effectiveTimeout = max(0.05, timeout ?? defaultTimeoutForTesting ?? defaultRevealTimeout)
+        let timeoutWork = DispatchWorkItem {
+            guard claimSettlement() else { return }
+            guard isCurrent() else { return }
+            let err = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+            completion(.unreadable(error: err))
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + effectiveTimeout, execute: timeoutWork)
+
         ioQueue.async {
             let inspection = inspector(url)
+            probeLock.lock()
+            activePhysicalProbes = max(0, activePhysicalProbes - 1)
+            probeLock.unlock()
             DispatchQueue.main.async {
+                timeoutWork.cancel()
+                guard claimSettlement() else { return }
+                // Recheck request/document currency IMMEDIATELY before activating Finder so a late
+                // stalled probe can never steal Finder focus for a retired preview (Q24-09).
+                guard isCurrent() else { return }
                 switch inspection {
                 case .exists:
                     activateFileViewer([url])

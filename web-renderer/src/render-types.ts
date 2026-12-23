@@ -32,6 +32,7 @@ export interface RenderOptions {
     defaultCopyFormat?: DefaultCopyFormat;
     followFile?: boolean;
     followAppendBase?: number;
+    followAutomaticUpdate?: boolean;
     sourceLineStart?: number;
     sourceLineStartUnknown?: boolean;
     windowStartsAfterByteZero?: boolean;
@@ -43,7 +44,7 @@ export interface RenderOptions {
     isTruncated?: boolean;
 }
 
-export type RenderResult = void | { needsFullRender: true };
+export type RenderResult = void | { needsFullRender: true } | { pausedWhileWaiting: true };
 
 export type RenderLifecycleStatus = 'idle' | 'pending' | 'completed' | 'failed' | 'invalidated';
 

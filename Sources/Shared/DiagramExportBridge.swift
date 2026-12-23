@@ -221,6 +221,9 @@ final class DiagramExportBridge {
             weak var weakWebView = webView
             func copyLocalPNG() {
                 guard isCurrent(), self.scope == generation, let currentWebView = weakWebView else { return }
+                // Reactivate the original JS request ID explicitly before retrying local Copy PNG
+                // after an earlier `failed` receipt so the terminal `copied` status is accepted (W24-10).
+                reply("retrying")
                 self.nextCopyAttemptToken &+= 1
                 let attempt = self.nextCopyAttemptToken
                 self.latestCopyAttemptToken = attempt
@@ -238,6 +241,7 @@ final class DiagramExportBridge {
                                 reply("cancelled")
                             }
                         } catch {
+                            reply("failed")
                             if let view = weakNoticeContainer ?? currentWebView {
                                 let errInc = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), stage: "export-diagram")
                                 let attached = IncidentNotice.attach(to: view, incident: errInc, recoveryTitle: "Try Again", recovery: copyLocalPNG, attemptSequence: initialSequence, noticeGroupKey: "diagram-export")
@@ -247,6 +251,7 @@ final class DiagramExportBridge {
                         }
                     case .failure(let error):
                         guard self.latestCopyAttemptToken == attempt else { return }
+                        reply("failed")
                         if let view = weakNoticeContainer ?? currentWebView {
                             let nsError = error as NSError
                             let invalid = nsError.domain == "DiagramExport" && nsError.code == 1
@@ -326,8 +331,19 @@ final class DiagramExportBridge {
             openApp()
             return
         }
-        func chooseDestination(attemptToken: UInt64) {
+        func chooseDestination(attemptToken: UInt64, isRetry: Bool = false) {
             guard isCurrent(), self.scope == generation else { reply("cancelled"); return }
+            guard !request.svg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                presentFailure(NSError(domain: "DiagramExport", code: 1), in: webView, attemptToken: attemptToken)
+                return
+            }
+            // Acknowledge acceptance BEFORE presenting the interactive save sheet so the renderer's
+            // 5-second transport watchdog never expires while the user chooses a destination (W24-02).
+            if isRetry {
+                reply("retrying")
+            } else {
+                reply("acknowledged")
+            }
             if let provider = self.saveDestinationProviderForTesting {
                 if let url = provider("Diagram." + request.action) {
                     let ticket = self.publicationQueue.reserveTicket(for: url)
@@ -569,14 +585,15 @@ final class DiagramExportBridge {
                 if invalid {
                     reload()
                 } else if request.action == "copy" {
-                    // Allocate a fresh local attempt token without advancing `lastExternalRequestID`
-                    // so the renderer's next sequential request ID is never consumed.
+                    // Explicitly signal native retry reactivation before reusing this request ID
+                    // without advancing `lastExternalRequestID` (W24-10).
+                    reply("retrying")
                     self.nextCopyAttemptToken &+= 1
                     let retryToken = self.nextCopyAttemptToken
                     self.latestCopyAttemptToken = retryToken
                     run(nil, attemptToken: retryToken)
                 } else {
-                    chooseDestination(attemptToken: attemptToken)
+                    chooseDestination(attemptToken: attemptToken, isRetry: true)
                 }
             }, noticeGroupKey: "diagram-export")
             notice = attached

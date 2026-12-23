@@ -704,6 +704,9 @@ enum ErrorFeedback {
     static var isQuickLookProcessOverrideForTesting: Bool?
     static var quickLookReportSenderForTesting: ((Data, Bool, @escaping (Bool) -> Void) -> Void)?
     static var quickLookReportOutcomeSenderForTesting: ((Data, QuickLookFeedbackTransport, @escaping (SearchLaunchOutcome) -> Void) -> Void)?
+    /// Test seam overriding marker-only reply-tracking retry from Quick Look (Q24-12).
+    static var quickLookTrackingRetrySenderForTesting: ((Data, @escaping (SearchLaunchOutcome) -> Void) -> Void)?
+    private static var pendingTrackingRetries: Set<UUID> = []
     static var isQuickLookProcess: Bool {
         isQuickLookProcessOverrideForTesting ?? (Bundle.main.bundleIdentifier == "com.xykong.Markdown.QuickLook")
     }
@@ -737,31 +740,37 @@ enum ErrorFeedback {
     /// Computes a canonical sanitized signature of the effective diagnostic settings & language
     /// preference that `capture` will freeze for `(kind, settingsOverrides)` so repeated native
     /// failures with changed settings never collapse onto an earlier attempt's incident (Q14-13).
+    /// Pass `useCachedPreferences: true` on the main thread to avoid blocking on disk `stat`/reads (Q24-06).
     static func effectiveDiagnosticDeduplicationSignature(
         for kind: FailureKind,
-        settingsOverrides: [String: Any]
+        settingsOverrides: [String: Any],
+        useCachedPreferences: Bool = false
     ) -> String {
         let preferences = preferenceProvider()
-        var rawSettings = preferences.diagnosticSettings
+        var rawSettings = useCachedPreferences ? preferences.cachedDiagnosticSettings : preferences.diagnosticSettings
         for (key, value) in settingsOverrides {
             rawSettings[key] = value
         }
         let allSettings = DiagnosticSettings.sanitize(rawSettings)
         let settings = [.attribution, .update, .browser, .link, .fileRead, .fileTooLarge].contains(kind)
             ? allSettings.filter { $0.key == "uiLanguage" } : allSettings
-        let lang = DiagnosticEnvironment.current(languagePreference: preferences.uiLanguage)["languagePreference"] ?? "unknown"
+        let uiLanguage = useCachedPreferences ? preferences.cachedUILanguage : preferences.uiLanguage
+        let lang = DiagnosticEnvironment.current(languagePreference: uiLanguage)["languagePreference"] ?? "unknown"
         let pairs = settings.keys.sorted().map { "\($0)=\(settings[$0] ?? "")" }.joined(separator: ",")
         return "lang=\(lang);\(pairs)"
     }
 
     @discardableResult static func capture(_ kind: FailureKind, error: Error? = nil,
-                                          phase: IncidentPhase = .failed, scope: UUID? = nil, reason: IncidentReason? = nil, targetVersion: String? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil, settingsOverrides: [String: Any] = [:]) -> ErrorIncident {
+                                          phase: IncidentPhase = .failed, scope: UUID? = nil, reason: IncidentReason? = nil, targetVersion: String? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil, settingsOverrides: [String: Any] = [:], useCachedPreferences: Bool = false) -> ErrorIncident {
         let source: IncidentSource = Bundle.main.bundleIdentifier == "com.xykong.Markdown.QuickLook" ? .quicklook : .app
         // Resolve injected preferences BEFORE capturing environment so isolated tests never read AppearancePreference.shared (B5-35).
+        // When `useCachedPreferences` is set (e.g. main-actor render transitions), read the validated
+        // in-memory snapshot without touching disk so a stalled home directory cannot freeze the UI (Q24-06).
         let preferences = preferenceProvider()
-        var environment = DiagnosticEnvironment.current(languagePreference: preferences.uiLanguage)
+        let uiLanguage = useCachedPreferences ? preferences.cachedUILanguage : preferences.uiLanguage
+        var environment = DiagnosticEnvironment.current(languagePreference: uiLanguage)
         if let targetVersion { environment["targetVersion"] = targetVersion }
-        var rawSettings = preferences.diagnosticSettings
+        var rawSettings = useCachedPreferences ? preferences.cachedDiagnosticSettings : preferences.diagnosticSettings
         for (key, value) in settingsOverrides {
             rawSettings[key] = value
         }
@@ -836,6 +845,72 @@ enum ErrorFeedback {
 
     /// Test override for default browser handoffs in `report(...)` so XCTest runs never launch real browser tabs (B15-09).
     static var defaultOpenURLForTesting: ((URL) -> Bool)?
+
+    /// Retries ONLY reply-tracking marker persistence for an incident whose GitHub issue form
+    /// already opened, guaranteeing no second browser tab is ever launched even after broker
+    /// restart or coordinator TTL expiry (Q24-12).
+    static func retryReplyTracking(
+        _ incomingDraft: IncidentDraft,
+        onTrackingPending: ((IncidentDraft) -> Void)? = nil,
+        onConfirmed: ((IncidentDraft) -> Void)? = nil
+    ) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async {
+                retryReplyTracking(incomingDraft, onTrackingPending: onTrackingPending, onConfirmed: onConfirmed)
+            }
+            return
+        }
+        let (draft, _) = remember(incomingDraft)
+        let incidentID = draft.incident.id
+        guard pendingTrackingRetries.insert(incidentID).inserted else { return }
+        let registration = PendingDirectFeedbackRegistration(
+            incidentID: incidentID,
+            date: draft.incident.date,
+            createdAt: Date()
+        )
+        guard let data = try? JSONEncoder().encode(registration),
+              PendingDirectFeedbackRegistration.decode(data) != nil else {
+            pendingTrackingRetries.remove(incidentID)
+            onTrackingPending?(draft)
+            return
+        }
+        let finish: (SearchLaunchOutcome) -> Void = { outcome in
+            let deliver = {
+                pendingTrackingRetries.remove(incidentID)
+                if outcome == .confirmed {
+                    windows[incidentID]?.updateStatus(failed: false, trackingPending: false)
+                    onConfirmed?(draft)
+                } else {
+                    if let window = windows[incidentID] {
+                        window.updateStatus(failed: false, trackingPending: true)
+                    } else {
+                        onTrackingPending?(draft)
+                    }
+                }
+            }
+            if Thread.isMainThread { deliver() } else { DispatchQueue.main.async(execute: deliver) }
+        }
+        if isQuickLookProcess {
+            if let sender = quickLookTrackingRetrySenderForTesting {
+                sender(data, finish)
+            } else {
+                SearchLaunchClient.registerFeedbackTracking(data, completion: finish)
+            }
+        } else {
+            DirectFeedbackIssueLauncher.shared.registerTrackingOnlyWithStatus(registrationData: data) { status in
+                switch status {
+                case .confirmed:
+                    finish(.confirmed)
+                case .confirmedTrackingPending:
+                    finish(.confirmedTrackingPending)
+                case .unconfirmed:
+                    finish(.unconfirmedTimeout)
+                case .failed:
+                    finish(.failed)
+                }
+            }
+        }
+    }
 
     static func report(_ requestDraft: IncidentDraft, review: Bool = false, failure: ((IncidentDraft) -> Void)? = nil, onDeliveryFailure: ((IncidentDraft, Bool) -> Void)? = nil, onDeliveryFailureHandled: ((IncidentDraft, Bool) -> Bool)? = nil, onTrackingPending: ((IncidentDraft) -> Void)? = nil, onConfirmed: ((IncidentDraft) -> Void)? = nil, openURL: ((URL) -> Bool)? = nil, collectSupplement: Bool = true, bringForward: Bool = true, forceInvalidateConsent: Bool = false) {
         let resolvedOpenURL: (URL) -> Bool = openURL ?? defaultOpenURLForTesting ?? { url in
@@ -1470,6 +1545,9 @@ final class RendererErrorRegistry {
     var onFailureHandled: ((IncidentDraft) -> Bool)?
     /// Outcome-aware failure presenter preserving `unconfirmed` timeout semantics across Quick Look handoffs (Q15-09).
     var onDeliveryFailure: ((IncidentDraft, Bool) -> Bool)?
+    /// Presents the non-destructive reply-tracking warning when GitHub opened yet local marker
+    /// persistence failed or timed out for a renderer-owned incident report (Q24-11).
+    var onTrackingPending: ((IncidentDraft) -> Void)?
     var onRecover: ((ErrorIncident) -> Void)?
     private(set) var scope = UUID()
     /// Monotonic per-document epoch incremented ONLY on full document switches (`beginDocument()`),
@@ -1644,9 +1722,11 @@ final class RendererErrorRegistry {
             targetScope = scope
             resolvedOverrides = explicitOverrides ?? captureSettingsOverrides?() ?? [:]
         }
+        let useCached = Thread.isMainThread
         let settingsSignature = ErrorFeedback.effectiveDiagnosticDeduplicationSignature(
             for: kind,
-            settingsOverrides: resolvedOverrides
+            settingsOverrides: resolvedOverrides,
+            useCachedPreferences: useCached
         )
         let key = "native:\(targetScope.uuidString):" + kind.rawValue + ":" + (reason?.rawValue ?? "none") + ":" + (renderingBlocker?.rawValue ?? "none") + ":" + (stage ?? "none") + ":" + settingsSignature
         let codes = ErrorIncident(kind: kind, source: .app, error: error).codes
@@ -1658,7 +1738,8 @@ final class RendererErrorRegistry {
             reason: reason,
             renderingBlocker: renderingBlocker,
             stage: stage,
-            settingsOverrides: resolvedOverrides
+            settingsOverrides: resolvedOverrides,
+            useCachedPreferences: useCached
         )
         // Cache only incidents bound to the currently committed scope; staged/pre-commit failures
         // preserve distinct identities across failed revisions (Q8-05).
@@ -1687,7 +1768,8 @@ final class RendererErrorRegistry {
             kind,
             scope: scope,
             reason: reason,
-            settingsOverrides: captureSettingsOverrides?() ?? [:]
+            settingsOverrides: captureSettingsOverrides?() ?? [:],
+            useCachedPreferences: Thread.isMainThread
         )
         incidents[id] = incident
         rendererOrder.append(id)
@@ -1769,6 +1851,10 @@ final class RendererErrorRegistry {
             }
             return false
         }
+        let onTrackingPendingCallback: (IncidentDraft) -> Void = { [weak self] draft in
+            guard let self, self.documentEpoch == capturedDocEpoch else { return }
+            self.onTrackingPending?(draft)
+        }
         let draft = IncidentDraft(event.incident)
         if let id = body["id"] as? String {
             if let ctx = contexts[id] {
@@ -1777,8 +1863,8 @@ final class RendererErrorRegistry {
                 draft.handoffMaterialUnavailableNotice = ErrorFeedback.text("The original document excerpt is no longer retained after many errors. The original error details were preserved.")
             }
         }
-        if event.action == "report" { ErrorFeedback.report(draft, onDeliveryFailureHandled: onFailureHandled) }
-        if event.action == "inspect" { ErrorFeedback.report(draft, review: true, onDeliveryFailureHandled: onFailureHandled) }
+        if event.action == "report" { ErrorFeedback.report(draft, onDeliveryFailureHandled: onFailureHandled, onTrackingPending: onTrackingPendingCallback) }
+        if event.action == "inspect" { ErrorFeedback.report(draft, review: true, onDeliveryFailureHandled: onFailureHandled, onTrackingPending: onTrackingPendingCallback) }
         if event.action == "materials" { ErrorFeedback.prepareMaterials(draft) }
         if event.action == "followUp" { ErrorFeedback.openFollowUp(event.incident) }
     }

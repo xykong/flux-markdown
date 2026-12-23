@@ -3070,6 +3070,26 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             const safe = await waitForSafeCommit(outputDiv, isCurrent, deferredEntry?.abortWait.signal);
             if (!safe || !isCurrent()) return;
         }
+        // Recheck Follow pause right before DOM replacement so an in-flight automatic tail
+        // update never replaces a preview the user paused by scrolling upward (Q24-03).
+        if (options.followAutomaticUpdate && followFile?.status().paused) {
+            if (deferredEntry) {
+                deferredEntry.cancelled = true;
+                if (activePendingDeferredRender === deferredEntry) activePendingDeferredRender = null;
+            }
+            clearStagedFeedbackGeneration(targetFeedbackGen || undefined);
+            cancelDeferredReadingRender();
+            if (
+                previousRenderStatus === 'completed'
+                && previousCommittedDomGeneration === previousRenderGeneration
+            ) {
+                renderStatus = 'completed';
+                committedDomGeneration = renderGeneration;
+                completedRenderGeneration = renderGeneration;
+            }
+            readingStatus?.waiting(true);
+            return { pausedWhileWaiting: true };
+        }
         if (deferredEntry) {
             deferredEntry.committed = true;
             if (activePendingDeferredRender === deferredEntry) activePendingDeferredRender = null;
@@ -3496,6 +3516,12 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
 }
 
 window.renderMarkdown = (text, options = {}) => {
+    // Reject automatic Follow tail renders immediately when the user already paused Follow,
+    // preserving the displayed window and lighting up the waiting-lines cue (Q24-03).
+    if (options.followAutomaticUpdate && followFile?.status().paused) {
+        readingStatus?.waiting(true);
+        return Promise.resolve({ pausedWhileWaiting: true });
+    }
     // Preflight followAppendBase synchronously BEFORE publishing a new currentRender promise so
     // a rejected append never overwrites an accepted in-flight render (W15-06).
     const preflight = preflightFollowAppend(text, options);

@@ -107,6 +107,7 @@ final class IncidentNotice: NSView {
     private weak var fallbackSelectableTextView: NSTextView?
     private weak var fallbackActionButton: NSButton?
     private var fallbackActionTitleKey: String?
+    internal var fallbackActionTitleKeyForTesting: String? { fallbackActionTitleKey }
     private var refreshAdditionalLocalization: (() -> Void)?
     private let contentStack = NSStackView()
     private let outerScrollView = NSScrollView()
@@ -606,17 +607,16 @@ final class IncidentNotice: NSView {
         let capturedToken = Self.documentToken(for: view)
 
         let notice = IncidentNotice(draft: draft, recoveryTitle: "Try Again", recovery: {
-            ErrorFeedback.report(
+            // Retry ONLY reply-tracking marker persistence without ever launching a second GitHub
+            // browser form, even after broker restart or TTL expiry (Q24-12).
+            ErrorFeedback.retryReplyTracking(
                 draft,
-                onDeliveryFailureHandled: { failedDraft, unconfirmed in
-                    guard let hostView = weakView, Self.documentToken(for: hostView) == capturedToken else { return false }
-                    Self.fallback(in: hostView, draft: failedDraft, unconfirmed: unconfirmed)
-                    return true
-                },
                 onTrackingPending: { _ in
+                    guard let hostView = weakView, Self.documentToken(for: hostView) == capturedToken else { return }
                     status.stringValue = ErrorFeedback.text(statusKey)
                 },
                 onConfirmed: { _ in
+                    guard let hostView = weakView, Self.documentToken(for: hostView) == capturedToken else { return }
                     mountedNotice?.removeFromSuperview()
                 }
             )
@@ -660,6 +660,9 @@ final class IncidentNotice: NSView {
         var selectableTextView: NSTextView?
         var saveButton: NSButton?
         weak var mountedNotice: IncidentNotice?
+        weak var weakView = view
+        let capturedToken = Self.documentToken(for: view)
+        let canSaveDirectly = !ErrorFeedback.isQuickLookProcess || saveReportDestinationProvider != nil
 
         let notice = IncidentNotice(draft: draft, recoveryTitle: "Copy Report", recovery: {
             let reportText = draft.finalReportText
@@ -674,7 +677,9 @@ final class IncidentNotice: NSView {
                 currentStatusKey = "Report copied."
                 status.stringValue = ErrorFeedback.text(currentStatusKey)
             } else {
-                currentStatusKey = "Could not copy the report. Select the text or save it instead."
+                currentStatusKey = canSaveDirectly
+                    ? "Could not copy the report. Select the text or save it instead."
+                    : "Could not copy the report. Select the text below or choose Review Feedback."
                 status.stringValue = ErrorFeedback.text(currentStatusKey)
                 // Refresh existing selectable text on repeated rejection or draft edits (H10).
                 if let existingTextView = selectableTextView {
@@ -712,7 +717,6 @@ final class IncidentNotice: NSView {
                     // file access and cannot write arbitrary folders; Q22-41), route saving through
                     // the host app rather than assuming undeclared extension write access, unless a
                     // test destination provider is injected.
-                    let canSaveDirectly = !ErrorFeedback.isQuickLookProcess || saveReportDestinationProvider != nil
                     if saveButton == nil {
                         let btn: ErrorActionButton
                         let actionTitleKey: String
@@ -806,7 +810,31 @@ final class IncidentNotice: NSView {
                         } else {
                             actionTitleKey = "Review Feedback…"
                             btn = ErrorActionButton(title: ErrorFeedback.text(actionTitleKey)) {
-                                ErrorFeedback.report(draft, review: true)
+                                // Refresh selectable text and handle Review Feedback failures/timeouts
+                                // on this same fallback overlay bound to the originating document token (Q24-13).
+                                selectableTextView?.string = draft.finalReportText
+                                ErrorFeedback.report(
+                                    draft,
+                                    review: true,
+                                    onDeliveryFailureHandled: { _, reviewUnconfirmed in
+                                        guard let hostView = weakView,
+                                              Self.documentToken(for: hostView) == capturedToken,
+                                              mountedNotice?.superview != nil else { return false }
+                                        currentStatusKey = reviewUnconfirmed
+                                            ? "FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually."
+                                            : "Could not open FluxMarkdown to review this report. Select the text below to copy it manually."
+                                        status.stringValue = ErrorFeedback.text(currentStatusKey)
+                                        selectableTextView?.string = draft.finalReportText
+                                        return true
+                                    },
+                                    onConfirmed: { _ in
+                                        guard let hostView = weakView,
+                                              Self.documentToken(for: hostView) == capturedToken,
+                                              mountedNotice?.superview != nil else { return }
+                                        currentStatusKey = "Opened FluxMarkdown to review this report."
+                                        status.stringValue = ErrorFeedback.text(currentStatusKey)
+                                    }
+                                )
                             }
                         }
                         btn.userInterfaceLayoutDirection = direction
@@ -1010,7 +1038,15 @@ final class IncidentNotice: NSView {
                 let openFolder = Self.revealOpenFolderForTesting ?? { NSWorkspace.shared.open($0) }
                 let copyWriter = Self.revealCopyTextWriterForTesting
                 let realPathWriter: (String) -> Bool = copyWriter ?? { SafePasteboard.write($0) }
-                DocumentFinderReveal.revealAsync(fileURL, inspector: inspector, activateFileViewer: activate) { outcome in
+                DocumentFinderReveal.revealAsync(
+                    fileURL,
+                    isCurrent: { [weak weakView] in
+                        guard let hostView = weakView else { return false }
+                        return Self.documentToken(for: hostView) == capturedToken
+                    },
+                    inspector: inspector,
+                    activateFileViewer: activate
+                ) { outcome in
                     guard let hostView = weakView, Self.documentToken(for: hostView) == capturedToken else { return }
                     guard let failure = DocumentFinderReveal.failurePresentation(
                         for: outcome,

@@ -363,3 +363,9 @@
 "Preview update paused while text is selected. Reload when ready to apply the latest changes." = "تم إيقاف تحديث المعاينة مؤقتًا أثناء تحديد النص. أعد التحميل عندما تكون جاهزًا لتطبيق أحدث التغييرات.";
 "Could not check the file size in time before opening FluxMarkdown. Try again, or reveal the file in Finder." = "تعذّر التحقق من حجم الملف في الوقت المناسب قبل فتح FluxMarkdown. حاول مرة أخرى، أو أظهر الملف في Finder.";
 "Could not check the file size before opening FluxMarkdown. Try again, or reveal the file in Finder." = "تعذّر التحقق من حجم الملف قبل فتح FluxMarkdown. حاول مرة أخرى، أو أظهر الملف في Finder.";
+
+/* Round 24 Quick Look feedback recovery */
+"Could not copy the report. Select the text below or choose Review Feedback." = "تعذّر نسخ التقرير. حدّد النص أدناه أو اختر «مراجعة الملاحظات».";
+"Could not open FluxMarkdown to review this report. Select the text below to copy it manually." = "تعذّر فتح FluxMarkdown لمراجعة هذا التقرير. حدّد النص أدناه لنسخه يدويًا.";
+"FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "لم يؤكّد FluxMarkdown فتح هذا التقرير في الوقت المحدّد. إذا لم تُفتح نافذة المراجعة، فحدّد النص أدناه لنسخه يدويًا.";
+"Opened FluxMarkdown to review this report." = "تم فتح FluxMarkdown لمراجعة هذا التقرير.";

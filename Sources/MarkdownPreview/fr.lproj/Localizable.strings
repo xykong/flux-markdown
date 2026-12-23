@@ -368,3 +368,9 @@
 "Preview update paused while text is selected. Reload when ready to apply the latest changes." = "La mise à jour de l’aperçu est mise en pause pendant la sélection du texte. Rechargez lorsque vous êtes prêt à appliquer les dernières modifications.";
 "Could not check the file size in time before opening FluxMarkdown. Try again, or reveal the file in Finder." = "Impossible de vérifier la taille du fichier à temps avant d’ouvrir FluxMarkdown. Réessayez ou affichez le fichier dans le Finder.";
 "Could not check the file size before opening FluxMarkdown. Try again, or reveal the file in Finder." = "Impossible de vérifier la taille du fichier avant d’ouvrir FluxMarkdown. Réessayez ou affichez le fichier dans le Finder.";
+
+/* Round 24 Quick Look feedback recovery */
+"Could not copy the report. Select the text below or choose Review Feedback." = "Impossible de copier le rapport. Sélectionnez le texte ci-dessous ou choisissez « Examiner le signalement ».";
+"Could not open FluxMarkdown to review this report. Select the text below to copy it manually." = "Impossible d’ouvrir FluxMarkdown pour examiner ce rapport. Sélectionnez le texte ci-dessous pour le copier manuellement.";
+"FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "FluxMarkdown n’a pas confirmé l’ouverture de ce rapport à temps. Si la fenêtre d’examen ne s’est pas ouverte, sélectionnez le texte ci-dessous pour le copier manuellement.";
+"Opened FluxMarkdown to review this report." = "FluxMarkdown a été ouvert pour examiner ce rapport.";

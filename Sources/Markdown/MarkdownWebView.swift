@@ -1981,6 +1981,20 @@ struct MarkdownWebView: NSViewRepresentable {
                     case .failure(.missingResource):
                         self.showExportBlockerFailure(.exportHTML, blocker: .images, stage: "export-image", scope: exportScope, attemptSequence: exportAttemptSeq)
                         return
+                    case .failure(.frontmatterTruncated):
+                        let title = self.currentFileURL != nil ? "Open in Editor" : "Save As…"
+                        self.showFailure(
+                            .exportHTML,
+                            guidance: "YAML front matter is too large to export completely. Open the source to reduce it before exporting.",
+                            recoveryTitle: title,
+                            recovery: { [weak self] in
+                                guard let self else { return }
+                                if self.currentFileURL != nil { self.handleOpenInExternalEditor() }
+                                else { self.saveUntitledDocument() }
+                            },
+                            attemptSequence: exportAttemptSeq
+                        )
+                        return
                     case .failure(.other(let error)):
                         self.showFailure(.exportHTML, error: error, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportHTML() }, attemptSequence: exportAttemptSeq)
                         return
@@ -3783,6 +3797,8 @@ struct MarkdownWebView: NSViewRepresentable {
                     completion(.failure(.diagram(engine)))
                 case .image(let details):
                     completion(.failure(.image(details)))
+                case .frontmatterTruncated:
+                    completion(.failure(.frontmatterTruncated))
                 case .timeout:
                     completion(.failure(.timeout))
                 case .renderFailed:
@@ -4072,6 +4088,21 @@ struct MarkdownWebView: NSViewRepresentable {
                     DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
                     self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                     self.showExportBlockerFailure(.exportPDF, blocker: .images, imageDetails: details, stage: "export-image", scope: exportScope, attemptSequence: pdfAttemptSeq)
+                case .frontmatterTruncated:
+                    DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
+                    self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
+                    let title = self.currentFileURL != nil ? "Open in Editor" : "Save As…"
+                    self.showFailure(
+                        .exportPDF,
+                        guidance: "YAML front matter is too large to export completely. Open the source to reduce it before exporting.",
+                        recoveryTitle: title,
+                        recovery: { [weak self] in
+                            guard let self else { return }
+                            if self.currentFileURL != nil { self.handleOpenInExternalEditor() }
+                            else { self.saveUntitledDocument() }
+                        },
+                        attemptSequence: pdfAttemptSeq
+                    )
                 case .timeout:
                     DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
                     self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)

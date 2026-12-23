@@ -1161,11 +1161,17 @@ final class Round23SharedAndQuickLookTests: XCTestCase {
         )
         XCTAssertNil(ErrorFeedback.windowForTesting(incidentID: inlineInc.id))
 
-        // Clicking Try Again reuses the EXACT same operationID and dismisses the warning on `.confirmed`.
-        nextOutcome = .confirmed
+        // Clicking Try Again routes through marker-only reply-tracking registration (Q24-12),
+        // never re-invoking openPrefilledFeedbackIssue, and dismisses the warning on `.confirmed`.
+        var retriedIncidentIDs: [UUID?] = []
+        ErrorFeedback.quickLookTrackingRetrySenderForTesting = { data, finish in
+            retriedIncidentIDs.append(PendingDirectFeedbackRegistration.decode(data)?.incidentID)
+            finish(.confirmed)
+        }
+        defer { ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil }
         warningNotice.performPrimaryRecoveryForTesting()
-        XCTAssertEqual(sentOpIDs.count, 2)
-        XCTAssertEqual(sentOpIDs[0], sentOpIDs[1], "Tracking retry must preserve operationID to avoid a second tab")
+        XCTAssertEqual(sentOpIDs.count, 1, "Tracking retry must NOT re-invoke browser open")
+        XCTAssertEqual(retriedIncidentIDs, [inlineInc.id], "Tracking retry must use marker-only registration for this incident")
         XCTAssertNil(warningNotice.superview)
     }
 

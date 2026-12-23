@@ -27,6 +27,7 @@ enum DestinationExpectation: Equatable, Sendable {
     case mustNotExist
     case replaceExisting(BoundedFileReader.FileRevisionSnapshot)
     case allowOverwrite
+    case captureTimedOut
 
     /// Captures the current leaf state via `lstat` (without following leaf symlinks).
     static func capture(at url: URL) -> DestinationExpectation {
@@ -110,6 +111,9 @@ enum PrivateFileWriter {
         useReplaceItemAtForExisting: Bool = false
     ) throws -> BoundedFileReader.FileRevisionSnapshot? {
         switch expectation {
+        case .captureTimedOut:
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+
         case .allowOverwrite:
             let rc: Int32 = stagingURL.withUnsafeFileSystemRepresentation { src in
                 guard let src else { errno = EINVAL; return -1 }
@@ -209,6 +213,9 @@ enum PrivateFileWriter {
         selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot? = nil,
         verifyWrittenBytes: Bool = false
     ) throws -> BoundedFileReader.FileRevisionSnapshot? {
+        if expectation == .captureTimedOut {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+        }
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: directoryPermissions])

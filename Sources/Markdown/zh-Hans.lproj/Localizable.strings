@@ -806,3 +806,10 @@
 "Quick Look repair completed, but its stdout result could not be written." = "快速查看修复已完成，但无法将结果写入标准输出。";
 "Quick Look self-test finished, but its stdout result could not be written." = "快速查看自检已结束，但无法将结果写入标准输出。";
 "Could not read the saved report snapshot from local storage." = "无法从本地存储读取已保存的报告快照。";
+
+/* Round 24 shared & export recovery */
+"Could not copy the report. Select the text below or choose Review Feedback." = "无法复制此报告。请选中下方文本手动复制，或选择“查看反馈”。";
+"Could not open FluxMarkdown to review this report. Select the text below to copy it manually." = "无法打开 FluxMarkdown 查看此报告。请选中下方文本手动复制。";
+"FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "FluxMarkdown 未能在限定时间内确认打开此报告。如果查看窗口未打开，请选中下方文本手动复制。";
+"Opened FluxMarkdown to review this report." = "已打开 FluxMarkdown 查看此报告。";
+"YAML front matter is too large to export completely. Open the source to reduce it before exporting." = "YAML Front Matter 过大，无法完整导出。请打开源文件缩减后再导出。";

@@ -806,3 +806,10 @@
 "Quick Look repair completed, but its stdout result could not be written." = "La reparación de Vista rápida finalizó, pero no se pudo escribir su resultado en stdout.";
 "Quick Look self-test finished, but its stdout result could not be written." = "La autocomprobación de Vista rápida finalizó, pero no se pudo escribir su resultado en stdout.";
 "Could not read the saved report snapshot from local storage." = "No se pudo leer la instantánea del informe guardada en el almacenamiento local.";
+
+/* Round 24 shared & export recovery */
+"Could not copy the report. Select the text below or choose Review Feedback." = "No se pudo copiar el informe. Seleccione el texto de abajo o elija «Revisar comentarios».";
+"Could not open FluxMarkdown to review this report. Select the text below to copy it manually." = "No se pudo abrir FluxMarkdown para revisar este informe. Seleccione el texto de abajo para copiarlo manualmente.";
+"FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "FluxMarkdown no confirmó a tiempo la apertura de este informe. Si no se abrió la ventana de revisión, seleccione el texto de abajo para copiarlo manualmente.";
+"Opened FluxMarkdown to review this report." = "Se abrió FluxMarkdown para revisar este informe.";
+"YAML front matter is too large to export completely. Open the source to reduce it before exporting." = "El bloque YAML inicial es demasiado grande para exportarlo por completo. Abra el origen para reducirlo antes de exportar.";

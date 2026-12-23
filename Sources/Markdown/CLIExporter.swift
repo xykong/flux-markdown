@@ -1201,6 +1201,14 @@ final class CLIExporter: NSObject {
                         stage: .prepareExport,
                         renderingBlocker: .images
                     )
+                case .frontmatterTruncated:
+                    self.finishOnce(
+                        exitCode: 1,
+                        localizedCauseKey: "YAML front matter is too large to export completely. Open the source to reduce it before exporting.",
+                        reportKind: .exportPDF,
+                        stage: .prepareExport,
+                        renderingBlocker: .renderer
+                    )
                 case .timeout:
                     self.finishOnce(
                         exitCode: 1,

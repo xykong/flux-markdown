@@ -499,13 +499,14 @@ private struct FeedbackAttachmentMetadataProjection: Decodable {
     let windowScope: FeedbackPreviewWindowScope?
     let startLineOffset: Int?
     let startLineUnknown: Bool?
+    let provenance: String?
 
     enum CodingKeys: String, CodingKey {
         case incident, notes, includeDiagnostics, displayName, fingerprint, key
         case receipt, sharePublic, opened, linked, created, zipSHA256, zipSize
         case uploadState, revision, mode, lastAttemptAt, uncertainDeletionRequestedAt
         case hasCustomDiagnosticsSidecar, linkedIssueNumber, resourceCount, customDiagnosticsSHA256
-        case sourceFormat, windowScope, startLineOffset, startLineUnknown
+        case sourceFormat, windowScope, startLineOffset, startLineUnknown, provenance
     }
 
     init(from decoder: Decoder) throws {
@@ -536,6 +537,7 @@ private struct FeedbackAttachmentMetadataProjection: Decodable {
         windowScope = try c.decodeIfPresent(FeedbackPreviewWindowScope.self, forKey: .windowScope)
         startLineOffset = try c.decodeIfPresent(Int.self, forKey: .startLineOffset)
         startLineUnknown = try c.decodeIfPresent(Bool.self, forKey: .startLineUnknown)
+        provenance = try c.decodeIfPresent(String.self, forKey: .provenance)
     }
 
     func toJob() throws -> FeedbackAttachmentJob {
@@ -566,7 +568,8 @@ private struct FeedbackAttachmentMetadataProjection: Decodable {
             sourceFormat: sourceFormat,
             windowScope: windowScope,
             startLineOffset: startLineOffset,
-            startLineUnknown: startLineUnknown
+            startLineUnknown: startLineUnknown,
+            provenance: provenance
         )
         try job.validateMetadata()
         return job
@@ -610,11 +613,12 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     var linkedIssueNumber: Int? = nil
     var resourceCount: Int? = nil
     var customDiagnosticsSHA256: String? = nil
-    /// Preserves source format & preview excerpt scope across app restart restoration (Q17-10).
+    /// Preserves source format, provenance & preview excerpt scope across app restart restoration (Q17-10, Q24-08).
     var sourceFormat: FeedbackDocumentFormat? = nil
     var windowScope: FeedbackPreviewWindowScope? = nil
     var startLineOffset: Int? = nil
     var startLineUnknown: Bool? = nil
+    var provenance: String? = nil
     /// Transient in-memory carrier used only when rewriting nonterminal metadata of a legacy job
     /// that has no verified `document.txt` sidecar yet, so the inline `"document"` field is never lost (S2-03).
     private var preservedInlineLegacyDocument: String? = nil
@@ -683,7 +687,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         case receipt, sharePublic, opened, linked, created, zipSHA256, zipSize
         case uploadState, revision, mode, lastAttemptAt, uncertainDeletionRequestedAt
         case hasCustomDiagnosticsSidecar, linkedIssueNumber, resourceCount, customDiagnosticsSHA256
-        case sourceFormat, windowScope, startLineOffset, startLineUnknown
+        case sourceFormat, windowScope, startLineOffset, startLineUnknown, provenance
     }
 
     init(
@@ -713,7 +717,8 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         sourceFormat: FeedbackDocumentFormat? = nil,
         windowScope: FeedbackPreviewWindowScope? = nil,
         startLineOffset: Int? = nil,
-        startLineUnknown: Bool? = nil
+        startLineUnknown: Bool? = nil,
+        provenance: String? = nil
     ) {
         self.incident = incident
         self.notes = notes
@@ -742,6 +747,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         self.windowScope = windowScope
         self.startLineOffset = startLineOffset
         self.startLineUnknown = startLineUnknown
+        self.provenance = provenance
     }
 
     init(from decoder: Decoder) throws {
@@ -773,6 +779,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         windowScope = try c.decodeIfPresent(FeedbackPreviewWindowScope.self, forKey: .windowScope)
         startLineOffset = try c.decodeIfPresent(Int.self, forKey: .startLineOffset)
         startLineUnknown = try c.decodeIfPresent(Bool.self, forKey: .startLineUnknown)
+        provenance = try c.decodeIfPresent(String.self, forKey: .provenance)
         try validateMetadata()
     }
 
@@ -809,6 +816,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         try c.encodeIfPresent(windowScope, forKey: .windowScope)
         try c.encodeIfPresent(startLineOffset, forKey: .startLineOffset)
         try c.encodeIfPresent(startLineUnknown, forKey: .startLineUnknown)
+        try c.encodeIfPresent(provenance, forKey: .provenance)
     }
 
     func validateMetadata() throws {
@@ -847,6 +855,11 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         }
         if let startLineOffset {
             guard startLineOffset >= 0, startLineOffset <= 100_000_000 else {
+                throw FeedbackAttachmentError.invalid
+            }
+        }
+        if let provenance {
+            guard !provenance.isEmpty, provenance.utf8.count <= 64 else {
                 throw FeedbackAttachmentError.invalid
             }
         }
@@ -1205,6 +1218,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                         previous.windowScope = draft.materialContext?.windowScope ?? previous.windowScope
                         previous.startLineOffset = draft.materialContext?.startLineOffset ?? previous.startLineOffset
                         previous.startLineUnknown = draft.materialContext?.startLineUnknown ?? previous.startLineUnknown
+                        previous.provenance = draft.materialContext?.provenance ?? previous.provenance
                         previous.revision = try previous.checkedNextRevision()
                         try previous.validateMetadata()
                         try PrivateFileWriter.writeAtomic(Data(previous.document.utf8), to: previous.documentFile)
@@ -1215,6 +1229,38 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                     } else {
                         throw FeedbackAttachmentError.tampered
                     }
+                }
+                // Explicit local replacement path for legacy `.staged` jobs missing their ZIP whose
+                // original `provenance` was not persisted yet, strictly requiring `.staged`, no
+                // receipt, no pending deletion, no existing ZIP, matching key, and identical inputs (Q24-08).
+                let isLegacyMissingZipStagedRepair = previous.provenance == nil
+                    && previous.effectiveUploadState == .staged
+                    && previous.receipt == nil
+                    && previous.uncertainDeletionRequestedAt == nil
+                    && !FileManager.default.fileExists(atPath: previous.zip.path)
+                    && (draft.preparedAttachmentJobKey == nil || draft.preparedAttachmentJobKey == previous.key)
+                    && previous.document == (draft.materialContext?.document ?? "")
+                    && (previous.sharePublic ?? false) == draft.shareAttachment
+                    && diagnosticsInputsMatch
+                    && (previous.resourceCount ?? 0) == draft.attachmentResources.count
+                if isLegacyMissingZipStagedRepair {
+                    try PrivateFileWriter.writeAtomic(candidateBytes, to: previous.zip)
+                    previous.fingerprint = fingerprint
+                    previous.zipSHA256 = candidateSHA
+                    previous.zipSize = candidateSize
+                    previous.notes = draft.notes
+                    previous.sourceFormat = draft.materialContext?.sourceFormat ?? previous.sourceFormat
+                    previous.windowScope = draft.materialContext?.windowScope ?? previous.windowScope
+                    previous.startLineOffset = draft.materialContext?.startLineOffset ?? previous.startLineOffset
+                    previous.startLineUnknown = draft.materialContext?.startLineUnknown ?? previous.startLineUnknown
+                    previous.provenance = draft.materialContext?.provenance ?? previous.provenance
+                    previous.revision = try previous.checkedNextRevision()
+                    try previous.validateMetadata()
+                    try PrivateFileWriter.writeAtomic(Data(previous.document.utf8), to: previous.documentFile)
+                    let encoded = try JSONEncoder().encode(previous)
+                    guard encoded.count <= maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
+                    try PrivateFileWriter.writeAtomic(encoded, to: previous.metadataFile)
+                    return try load(draft.incident.id)
                 }
                 // Retain any already prepared/uploaded revision and its delete capability rather than overwriting it.
                 throw FeedbackAttachmentError.busy
@@ -1256,7 +1302,8 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                 sourceFormat: draft.materialContext?.sourceFormat,
                 windowScope: draft.materialContext?.windowScope,
                 startLineOffset: draft.materialContext?.startLineOffset,
-                startLineUnknown: draft.materialContext?.startLineUnknown
+                startLineUnknown: draft.materialContext?.startLineUnknown,
+                provenance: draft.materialContext?.provenance
             )
 
             // Stage a complete private job directory atomically before exposing it under the incident UUID.
@@ -1477,7 +1524,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             document: resolvedDocument,
             sample: nil,
             originalURL: nil,
-            provenance: "restored-feedback-draft",
+            provenance: provenance ?? "restored-feedback-draft",
             displayName: displayName,
             startLineOffset: resolvedStartLineOffset,
             mode: effectiveMode,

@@ -263,8 +263,8 @@ final class Round22SharedAndQuickLookTests: XCTestCase {
         bridge.beforeDestinationWriteHookForTesting = { url in
             try? Data("DIAGRAM_SENTINEL".utf8).write(to: url)
         }
-        var replyStatus: String?
-        bridge.replyObserver = { _, _, status in replyStatus = status }
+        var replyStatuses: [String] = []
+        bridge.replyObserver = { _, _, status in replyStatuses.append(status) }
         let req1 = try XCTUnwrap(DiagramExportRequest.decode([
             "id": "1",
             "action": "svg",
@@ -272,8 +272,8 @@ final class Round22SharedAndQuickLookTests: XCTestCase {
             "generation": gen
         ], generation: gen))
         bridge.handleRequest(req1, webView: webView, generation: gen, fileURL: nil, quickLook: false, noticeHostView: hostView, isCurrent: { true }, reload: {})
-        XCTAssertTrue(waitUntil(timeout: 3.0) { replyStatus != nil })
-        XCTAssertEqual(replyStatus, "failed")
+        XCTAssertTrue(waitUntil(timeout: 3.0) { replyStatuses.last == "failed" })
+        XCTAssertEqual(replyStatuses, ["acknowledged", "failed"])
         XCTAssertEqual(try Data(contentsOf: diagramTarget), Data("DIAGRAM_SENTINEL".utf8))
 
         // 3. IncidentReportWindow Save Report refuses overwriting an external sentinel created after panel confirmation

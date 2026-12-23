@@ -119,6 +119,12 @@ private final class Launcher: NSObject, SearchLaunchServing {
         // opportunistically drain any previously failed tracking registrations without relaunching GitHub (Q22-38).
         DirectFeedbackIssueLauncher.shared.retryPendingRegistrations()
     }
+    func registerFeedbackTracking(_ data: Data, reply: @escaping (Int) -> Void) {
+        DirectFeedbackIssueLauncher.shared.registerTrackingOnlyWithStatus(
+            registrationData: data,
+            reply: { status in reply(status.rawValue) }
+        )
+    }
     private func deliverFeedbackRequest(_ request: IncidentFeedbackRequest, cleanupTransferToken: UUID?, reply: @escaping (Bool) -> Void) {
         let handoffToken: UUID
         do {
